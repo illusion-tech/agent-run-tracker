@@ -65,6 +65,13 @@ art report doctor
 art validate
 ```
 
+## Documentation
+
+- [CLI Design (`docs/cli-design.md`)](docs/cli-design.md) — command tree, config precedence, worktree active-run state, `--json` & exit code contracts, v0.3 roadmap.
+- [Architecture & Data Flow (`docs/architecture.md`)](docs/architecture.md) — JSONL source-of-truth vs. derived SQLite cache, `counter_stream_baselines` persistence, redaction gate, and rebase SHA backfill.
+- [Harness Adapter Guide (`docs/adapters.md`)](docs/adapters.md) — `codex_cli_jsonl` & `claude_code_otel` mappings, deduplication pitfalls, and checklist for adding new harnesses.
+- [Upstream Telemetry Contract (`schema_version = 1`)](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md) — normative event schema and redaction redlines maintained in `illusion-tech/laneflow`.
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
