@@ -12,6 +12,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fs_atomic::{SingleWriterLock, write_bytes_atomic};
 use crate::run_id::generate_run_id;
 use crate::schema::RunRole;
 
@@ -64,16 +65,21 @@ pub fn load_user_config() -> Result<UserConfig, String> {
     serde_json::from_str(&text).map_err(|err| format!("解析配置 {} 失败: {err}", path.display()))
 }
 
+pub fn config_lock_path() -> Result<PathBuf, String> {
+    let cfg_path = user_config_path()?;
+    let dir = cfg_path
+        .parent()
+        .ok_or("无法确定用户配置目录")?
+        .to_path_buf();
+    Ok(dir.join(".art-config.lock"))
+}
+
 pub fn save_user_config(config: &UserConfig) -> Result<PathBuf, String> {
     let path = user_config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("创建配置目录 {} 失败: {err}", parent.display()))?;
-    }
+    let _lock = SingleWriterLock::acquire(&config_lock_path()?)?;
     let text =
         serde_json::to_string_pretty(config).map_err(|err| format!("序列化配置失败: {err}"))?;
-    fs::write(&path, format!("{text}\n"))
-        .map_err(|err| format!("写入配置 {} 失败: {err}", path.display()))?;
+    write_bytes_atomic(&path, format!("{text}\n").as_bytes())?;
     Ok(path)
 }
 
@@ -239,7 +245,7 @@ pub fn resolve_or_prepare_producer_id(
     Ok((format!("prod_{suffix}"), true))
 }
 
-/// 将新分配的 `producer_instance_id` 持久化到本地 `producers.json`，供后续重导沿用。
+/// 将新分配的 `producer_instance_id` 持久化到本地 `producers.json`（单写者锁 + 同目录原子替换），供后续重导沿用。
 pub fn persist_producer_id(
     run_id: &str,
     adapter: &str,
@@ -248,14 +254,10 @@ pub fn persist_producer_id(
 ) -> Result<(), String> {
     let reg_path = producer_registry_path()?;
     let key = producer_registry_key(run_id, adapter, source_file)?;
+    let _lock = SingleWriterLock::acquire(&config_lock_path()?)?;
     let mut reg = load_producer_registry(&reg_path)?;
     reg.insert(key, producer_id.to_string());
-    if let Some(parent) = reg_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("创建注册表目录 {} 失败: {err}", parent.display()))?;
-    }
     let text = serde_json::to_string_pretty(&reg)
         .map_err(|err| format!("序列化生产者注册表失败: {err}"))?;
-    fs::write(&reg_path, format!("{text}\n"))
-        .map_err(|err| format!("写入生产者注册表 {} 失败: {err}", reg_path.display()))
+    write_bytes_atomic(&reg_path, format!("{text}\n").as_bytes())
 }

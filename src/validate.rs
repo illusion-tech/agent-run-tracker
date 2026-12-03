@@ -1,12 +1,21 @@
-//! 公开 JSONL 数据仓校验器（供 `agent-run-tracker validate` 与数据仓 PR CI 调用）。
+//! 公开 JSONL/JSON 数据仓校验器（供 `art validate` 与数据仓 PR CI 调用）。
+//!
+//! 严格按两阶段校验：
+//! 1. 先解析原始 `serde_json::Value`，执行禁止键名扫描与显式字段白名单校验（防止未知或禁止字段在强类型反序列化时被忽略）；
+//! 2. 再反序列化为强类型结构体，校验 `schema_version`、文件名一致性、Token 子集不变量与全局 `ingest_event_id` 唯一性。
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use crate::redaction::check_public_redaction;
+use serde_json::Value;
+
+use crate::redaction::{
+    check_public_redaction, check_raw_public_event_json, check_raw_public_pr_json,
+    check_raw_public_task_json,
+};
 use crate::run_id::validate_run_id;
-use crate::schema::{EventEnvelope, EventPayload, SCHEMA_VERSION};
+use crate::schema::{EventEnvelope, EventPayload, PrSyncRecord, SCHEMA_VERSION, TaskClosureRecord};
 use crate::store::collect_files_with_ext;
 
 #[derive(Debug, Default)]
@@ -16,7 +25,7 @@ pub struct ValidationReport {
     pub errors: Vec<String>,
 }
 
-/// 校验数据仓目录下所有 `.jsonl` 文件的 Schema、文件名一致性、Token 子集不变量、脱敏红线与幂等键唯一性。
+/// 校验数据仓目录下所有 `.jsonl`、PR `.json` 与 Task `.json` 文件的原始白名单、脱敏红线、Schema 与幂等键唯一性。
 pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     let mut report = ValidationReport::default();
     let data_dir = root.join("data").join("v1");
@@ -50,11 +59,33 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 continue;
             }
             let line_no = idx + 1;
-            let event: EventEnvelope = match serde_json::from_str(line) {
+
+            // 阶段 1：原始 JSON 脱敏与显式字段白名单校验（先于强类型反序列化）
+            let raw_val: Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(err) => {
+                    report.errors.push(format!(
+                        "{}:{line_no}: JSON 语法错误: {err}",
+                        file.display()
+                    ));
+                    continue;
+                }
+            };
+            if let Err(violations) = check_raw_public_event_json(&raw_val) {
+                for v in violations {
+                    report.errors.push(format!(
+                        "{}:{line_no}: 原始 JSON 脱敏/白名单违规: {v}",
+                        file.display()
+                    ));
+                }
+            }
+
+            // 阶段 2：强类型反序列化与契约不变量校验
+            let event: EventEnvelope = match serde_json::from_value(raw_val) {
                 Ok(ev) => ev,
                 Err(err) => {
                     report.errors.push(format!(
-                        "{}:{line_no}: JSON 解析失败: {err}",
+                        "{}:{line_no}: 事件类型校验失败: {err}",
                         file.display()
                     ));
                     continue;
@@ -100,10 +131,76 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             }
             if let Err(violations) = check_public_redaction(&event) {
                 for v in violations {
-                    report
-                        .errors
-                        .push(format!("{}:{line_no}: 脱敏违规: {v}", file.display()));
+                    let msg = format!("{}:{line_no}: 脱敏违规: {v}", file.display());
+                    if !report.errors.iter().any(|e| e.ends_with(&v)) {
+                        report.errors.push(msg);
+                    }
                 }
+            }
+        }
+    }
+
+    // 校验 data/v1 下的 prs/**/*.json 与 tasks/**/*.json
+    let mut json_files = Vec::new();
+    collect_files_with_ext(&data_dir, "json", &mut json_files)?;
+    json_files.sort();
+    for file in json_files {
+        report.files_checked += 1;
+        let content = fs::read_to_string(&file)
+            .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+        let raw_val: Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("{}: JSON 语法错误: {err}", file.display()));
+                continue;
+            }
+        };
+        let path_str = file.to_string_lossy();
+        if path_str.contains("prs") {
+            if let Err(violations) = check_raw_public_pr_json(&raw_val) {
+                for v in violations {
+                    report.errors.push(format!(
+                        "{}: PR 记录原始 JSON 脱敏/白名单违规: {v}",
+                        file.display()
+                    ));
+                }
+            }
+            match serde_json::from_value::<PrSyncRecord>(raw_val) {
+                Ok(rec) if rec.schema_version != SCHEMA_VERSION => {
+                    report.errors.push(format!(
+                        "{}: 不支持的 schema_version {}",
+                        file.display(),
+                        rec.schema_version
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => report
+                    .errors
+                    .push(format!("{}: PR 记录类型校验失败: {err}", file.display())),
+            }
+        } else if path_str.contains("tasks") {
+            if let Err(violations) = check_raw_public_task_json(&raw_val) {
+                for v in violations {
+                    report.errors.push(format!(
+                        "{}: Task 记录原始 JSON 脱敏/白名单违规: {v}",
+                        file.display()
+                    ));
+                }
+            }
+            match serde_json::from_value::<TaskClosureRecord>(raw_val) {
+                Ok(rec) if rec.schema_version != SCHEMA_VERSION => {
+                    report.errors.push(format!(
+                        "{}: 不支持的 schema_version {}",
+                        file.display(),
+                        rec.schema_version
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => report
+                    .errors
+                    .push(format!("{}: Task 记录类型校验失败: {err}", file.display())),
             }
         }
     }

@@ -30,8 +30,10 @@ pub struct ClaudeCodeRecord {
     pub effort: Option<String>,
     #[serde(default)]
     pub query_source: Option<String>,
-    pub started_at_ms: i64,
-    pub ended_at_ms: i64,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub ended_at_ms: Option<i64>,
     /// Claude Code OTel 的未缓存输入 token（不含 cache_read 与 cache_creation）。
     pub uncached_input_tokens: Option<u64>,
     #[serde(default)]
@@ -45,6 +47,8 @@ pub struct ClaudeCodeRecord {
     pub includes_subagents: bool,
     #[serde(default)]
     pub is_cumulative: bool,
+    #[serde(default)]
+    pub missing_initial_baseline: bool,
     #[serde(default)]
     pub start_time_unix_nano: Option<String>,
     #[serde(default)]
@@ -141,7 +145,22 @@ pub fn parse_claude_code_jsonl(
             None => format!("{SOURCE_NAME}:{producer_instance_id}:off:{current_offset}"),
         };
 
-        let latency_ms = u64::try_from((rec.ended_at_ms - rec.started_at_ms).max(0)).unwrap_or(0);
+        let latency_ms = match (rec.started_at_ms, rec.ended_at_ms) {
+            (Some(s), Some(e)) if e >= s => Some(u64::try_from(e - s).unwrap_or(0)),
+            _ => None,
+        };
+        let mut gap_reasons: Vec<&str> = Vec::new();
+        if rec.missing_initial_baseline {
+            gap_reasons.push("missing_initial_baseline");
+        }
+        if rec.started_at_ms.is_none() || rec.ended_at_ms.is_none() {
+            gap_reasons.push("missing_timestamp");
+        }
+        let (completeness, gap_reason) = if gap_reasons.is_empty() {
+            (Completeness::Complete, None)
+        } else {
+            (Completeness::Partial, Some(gap_reasons.join(",")))
+        };
 
         events.push(EventEnvelope {
             schema_version: SCHEMA_VERSION,
@@ -173,8 +192,8 @@ pub fn parse_claude_code_jsonl(
                     producer_instance_id: producer_instance_id.to_string(),
                     metric_mode,
                     scope,
-                    completeness: Completeness::Complete,
-                    gap_reason: None,
+                    completeness,
+                    gap_reason,
                     adapter_version: ADAPTER_VERSION.to_string(),
                 },
             },

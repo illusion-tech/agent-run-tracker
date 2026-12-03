@@ -176,7 +176,8 @@ pub struct EventEnvelope {
     #[serde(default)]
     pub native_event_id: Option<String>,
     pub run_id: String,
-    pub recorded_at_ms: i64,
+    #[serde(default)]
+    pub recorded_at_ms: Option<i64>,
     #[serde(flatten)]
     pub payload: EventPayload,
 }
@@ -220,9 +221,12 @@ pub enum EventPayload {
         raw_model_id: String,
         effort: EffortTriple,
         status: RunStatus,
-        started_at_ms: i64,
-        ended_at_ms: i64,
-        request_latency_ms: u64,
+        #[serde(default)]
+        started_at_ms: Option<i64>,
+        #[serde(default)]
+        ended_at_ms: Option<i64>,
+        #[serde(default)]
+        request_latency_ms: Option<u64>,
         usage: NormalizedUsage,
         #[serde(default)]
         raw_usage: Option<Value>,
@@ -247,8 +251,10 @@ pub enum EventPayload {
         status: ToolStatus,
         /// 实际发起的执行尝试总次数，包含首次执行（无重试为 1，重试一次成功为 2）。
         attempt_count: u32,
-        started_at_ms: i64,
-        ended_at_ms: i64,
+        #[serde(default)]
+        started_at_ms: Option<i64>,
+        #[serde(default)]
+        ended_at_ms: Option<i64>,
         provenance: Provenance,
     },
     CommitLinked {

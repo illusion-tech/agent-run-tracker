@@ -57,7 +57,7 @@ fn run_started(
         ingest_event_id: format!("test:{run_id}:start"),
         native_event_id: None,
         run_id: run_id.to_string(),
-        recorded_at_ms: 1_000,
+        recorded_at_ms: Some(1_000),
         payload: EventPayload::RunStarted {
             parent_run_id: parent_run_id.map(str::to_string),
             session_id: session_id.to_string(),
@@ -127,8 +127,8 @@ fn cumulative_counter_stream_diff_separates_interleaved_models() {
         },
     );
 
-    assert!(!out_a.reset_detected);
-    assert!(!out_b.reset_detected);
+    assert!(!out_a.stale_or_duplicate);
+    assert!(!out_b.stale_or_duplicate);
     assert_eq!(out_a.delta.input_tokens, Some(20));
     assert_eq!(out_b.delta.input_tokens, Some(5));
     assert_eq!(
@@ -259,7 +259,7 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
             ingest_event_id: "ev-fail-end".to_string(),
             native_event_id: None,
             run_id: run_fail.clone(),
-            recorded_at_ms: 5000,
+            recorded_at_ms: Some(5000),
             payload: EventPayload::RunEnded {
                 status: RunStatus::Failed,
                 ended_at_ms: 5000,
@@ -286,7 +286,7 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
             ingest_event_id: "ev-rev-end".to_string(),
             native_event_id: None,
             run_id: run_review.clone(),
-            recorded_at_ms: 9000,
+            recorded_at_ms: Some(9000),
             payload: EventPayload::RunEnded {
                 status: RunStatus::Succeeded,
                 ended_at_ms: 9000,
@@ -401,7 +401,7 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
             ingest_event_id: "link-1".to_string(),
             native_event_id: None,
             run_id: run_primary.clone(),
-            recorded_at_ms: 100,
+            recorded_at_ms: Some(100),
             payload: EventPayload::CommitLinked {
                 original_oid: oid_a.clone(),
                 main_oid: None,
@@ -415,7 +415,7 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
             ingest_event_id: "link-2".to_string(),
             native_event_id: None,
             run_id: run_primary.clone(),
-            recorded_at_ms: 200,
+            recorded_at_ms: Some(200),
             payload: EventPayload::CommitLinked {
                 original_oid: oid_b.clone(),
                 main_oid: None,
@@ -429,7 +429,7 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
             ingest_event_id: "link-3".to_string(),
             native_event_id: None,
             run_id: run_contrib.clone(),
-            recorded_at_ms: 250,
+            recorded_at_ms: Some(250),
             payload: EventPayload::CommitLinked {
                 original_oid: oid_b.clone(),
                 main_oid: None,
@@ -498,7 +498,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
         ingest_event_id: "bad-1".to_string(),
         native_event_id: None,
         run_id: run_id.clone(),
-        recorded_at_ms: 1000,
+        recorded_at_ms: Some(1000),
         payload: EventPayload::RequestCompleted {
             request_id: "r1".to_string(),
             native_message_id: None,
@@ -506,9 +506,9 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
             raw_model_id: "openai/gpt-6-astra".to_string(),
             effort: EffortTriple::default(),
             status: RunStatus::Succeeded,
-            started_at_ms: 1000,
-            ended_at_ms: 2000,
-            request_latency_ms: 1000,
+            started_at_ms: Some(1000),
+            ended_at_ms: Some(2000),
+            request_latency_ms: Some(1000),
             usage: NormalizedUsage {
                 input_tokens: Some(100),
                 output_tokens: Some(20),
@@ -544,7 +544,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
             ingest_event_id: "ok-tool-1".to_string(),
             native_event_id: None,
             run_id: run_id.clone(),
-            recorded_at_ms: 3000,
+            recorded_at_ms: Some(3000),
             payload: EventPayload::ToolCallCompleted {
                 tool_call_id: "tc-1".to_string(),
                 native_item_id: None,
@@ -554,8 +554,8 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
                 tool_category: "shell_exec".to_string(),
                 status: ToolStatus::Succeeded,
                 attempt_count: 2,
-                started_at_ms: 1500,
-                ended_at_ms: 3000,
+                started_at_ms: Some(1500),
+                ended_at_ms: Some(3000),
                 provenance: sample_provenance("test", MetricMode::Delta, MetricScope::RunSelf),
             },
         },

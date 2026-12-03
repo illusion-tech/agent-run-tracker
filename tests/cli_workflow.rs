@@ -371,7 +371,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
         ingest_event_id: "persist:start".to_string(),
         native_event_id: None,
         run_id: run_id.to_string(),
-        recorded_at_ms: 1_000,
+        recorded_at_ms: Some(1_000),
         payload: EventPayload::RunStarted {
             task_id: Some("issue#99".to_string()),
             parent_run_id: None,
@@ -402,7 +402,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             ingest_event_id: format!("persist:req:{idx}"),
             native_event_id: None,
             run_id: run_id.to_string(),
-            recorded_at_ms: ts_ms,
+            recorded_at_ms: Some(ts_ms),
             payload: EventPayload::RequestCompleted {
                 request_id: format!("{run_id}:req_{idx}"),
                 native_message_id: None,
@@ -414,9 +414,9 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
                     reported_effort: Some("high".to_string()),
                 },
                 status: RunStatus::Succeeded,
-                started_at_ms: ts_ms - 500,
-                ended_at_ms: ts_ms,
-                request_latency_ms: 500,
+                started_at_ms: Some(ts_ms - 500),
+                ended_at_ms: Some(ts_ms),
+                request_latency_ms: Some(500),
                 usage: NormalizedUsage {
                     input_tokens: Some(inp),
                     output_tokens: Some(outp),
@@ -456,7 +456,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
         ingest_event_id: "persist:end".to_string(),
         native_event_id: None,
         run_id: run_id.to_string(),
-        recorded_at_ms: 4_000,
+        recorded_at_ms: Some(4_000),
         payload: EventPayload::RunEnded {
             status: RunStatus::Succeeded,
             ended_at_ms: 4_000,

@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod config;
 pub mod dedup;
+pub mod fs_atomic;
 pub mod git_sync;
 pub mod redaction;
 pub mod run_id;

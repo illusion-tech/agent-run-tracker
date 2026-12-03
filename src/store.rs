@@ -1,14 +1,14 @@
 //! JSONL 事实源写入与本地派生 SQLite（`telemetry.db`）幂等归并查询。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
+use crate::fs_atomic::{SingleWriterLock, write_bytes_atomic};
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
 use crate::schema::{
@@ -130,24 +130,56 @@ pub fn prepare_events_for_run_file(
     })
 }
 
-/// 将 `prepare_events_for_run_file` 校验通过的事件实际追加落盘。
+/// 返回目标 Run JSONL 文件对应的单写者锁路径。
+pub fn run_write_lock_path(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> PathBuf {
+    data_repo_root
+        .join("data")
+        .join("v1")
+        .join("repos")
+        .join(repo_name)
+        .join("runs")
+        .join(year_month)
+        .join(format!(".{run_id}.jsonl.lock"))
+}
+
+/// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入立即拒绝。
+pub fn acquire_run_write_lock(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> Result<SingleWriterLock, String> {
+    validate_run_id(run_id)?;
+    let lock_path = run_write_lock_path(data_repo_root, repo_name, year_month, run_id);
+    SingleWriterLock::acquire(&lock_path)
+}
+
+/// 将 `prepare_events_for_run_file` 校验通过的事件通过同目录临时文件原子替换落盘。
 pub fn commit_prepared_run_append(
     prepared: &PreparedRunAppend,
 ) -> Result<AppendBatchStats, String> {
     if !prepared.to_write.is_empty() {
-        if let Some(parent) = prepared.path.parent() {
-            fs::create_dir_all(parent).map_err(|err| format!("创建目录失败: {err}"))?;
+        let mut buf = if prepared.path.exists() {
+            fs::read(&prepared.path)
+                .map_err(|err| format!("读取已有 JSONL {} 失败: {err}", prepared.path.display()))?
+        } else {
+            Vec::new()
+        };
+        if !buf.is_empty() && !buf.ends_with(b"\n") {
+            buf.push(b'\n');
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&prepared.path)
-            .map_err(|err| format!("打开 JSONL 失败: {err}"))?;
         for event in &prepared.to_write {
             let line =
                 serde_json::to_string(event).map_err(|err| format!("序列化事件失败: {err}"))?;
-            writeln!(file, "{line}").map_err(|err| format!("写入 JSONL 失败: {err}"))?;
+            buf.extend_from_slice(line.as_bytes());
+            buf.push(b'\n');
         }
+        write_bytes_atomic(&prepared.path, &buf)?;
     }
 
     Ok(AppendBatchStats {
@@ -157,7 +189,7 @@ pub fn commit_prepared_run_append(
     })
 }
 
-/// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
+/// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`（带单写者锁与原子替换）。
 pub fn append_events_to_run_file(
     data_repo_root: &Path,
     repo_name: &str,
@@ -165,6 +197,7 @@ pub fn append_events_to_run_file(
     run_id: &str,
     events: &[EventEnvelope],
 ) -> Result<AppendBatchStats, String> {
+    let _lock = acquire_run_write_lock(data_repo_root, repo_name, year_month, run_id)?;
     let prepared =
         prepare_events_for_run_file(data_repo_root, repo_name, year_month, run_id, events)?;
     commit_prepared_run_append(&prepared)
@@ -241,17 +274,28 @@ pub struct TaskSummary {
     pub complete_runs: usize,
     pub failed_or_cancelled_runs: usize,
     pub no_commit_runs: usize,
+    /// 完整总量（若任意纳入汇总的 Run 缺失初始基线或用量未知，则为 `None`）。
     pub input_tokens: Option<u64>,
+    /// 已观测净增量（即便缺失初始基线、完整总量未知时，仍保留已确认的观测增量）。
+    pub observed_input_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_write_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub observed_output_tokens: Option<u64>,
     pub reasoning_output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    /// 单次模型请求数（仅统计 `metric_mode = delta` 的逐请求事件，不把整轮累计快照算作单次请求）。
+    pub single_model_requests: usize,
+    /// 累计轮次快照数（`metric_mode = cumulative_snapshot`）。
+    pub cumulative_turn_snapshots: usize,
     pub effort_distribution: BTreeMap<String, usize>,
     pub tool_logical_calls: usize,
     pub tool_total_attempts: u64,
     pub tool_cumulative_time_ms: u64,
     pub tool_active_time_ms: u64,
+    /// 是否存在不确定覆盖、缺基线、缺时间戳或子树部分覆盖。
+    pub uncertain_coverage: bool,
+    pub coverage_warnings: Vec<String>,
     pub runs: Vec<RunListRow>,
 }
 
@@ -367,8 +411,11 @@ impl TelemetryDb {
                     model_id TEXT NOT NULL,
                     effective_effort TEXT,
                     scope TEXT NOT NULL,
+                    metric_mode TEXT NOT NULL,
                     completeness TEXT NOT NULL,
-                    request_latency_ms INTEGER NOT NULL,
+                    gap_reason TEXT,
+                    missing_initial_baseline INTEGER NOT NULL DEFAULT 0,
+                    request_latency_ms INTEGER,
                     input_tokens INTEGER,
                     cache_read_input_tokens INTEGER,
                     cache_write_input_tokens INTEGER,
@@ -383,8 +430,10 @@ impl TelemetryDb {
                     tool_category TEXT NOT NULL,
                     status TEXT NOT NULL,
                     attempt_count INTEGER NOT NULL,
-                    started_at_ms INTEGER NOT NULL,
-                    ended_at_ms INTEGER NOT NULL
+                    started_at_ms INTEGER,
+                    ended_at_ms INTEGER,
+                    completeness TEXT NOT NULL,
+                    gap_reason TEXT
                 );
                 CREATE TABLE IF NOT EXISTS commit_links (
                     run_id TEXT NOT NULL,
@@ -460,6 +509,17 @@ impl TelemetryDb {
                 ],
             )
             .map_err(|err| format!("持久化计数流基线失败: {err}"))?;
+        Ok(())
+    }
+
+    /// 预先登记某累计计数流的已知初始基线并持久化到 SQLite（不产出净增量）。
+    pub fn seed_counter_baseline(
+        &mut self,
+        key: CounterStreamKey,
+        snapshot: NormalizedUsage,
+    ) -> Result<(), String> {
+        self.persist_baseline(&key, &snapshot)?;
+        self.differ.seed_baseline(key, snapshot);
         Ok(())
     }
 
@@ -600,16 +660,27 @@ impl TelemetryDb {
                     }
                 }
 
+                let mut missing_initial_baseline = provenance
+                    .gap_reason
+                    .as_deref()
+                    .is_some_and(|g| g.contains("missing_initial_baseline"));
+
                 let effective_usage: NormalizedUsage = match provenance.metric_mode {
                     MetricMode::Delta => usage.clone(),
                     MetricMode::CumulativeSnapshot => {
                         if let Some(key) = counter_stream {
-                            let delta = self
-                                .differ
-                                .observe_snapshot(key.as_ref().clone(), usage)
-                                .delta;
-                            self.persist_baseline(key.as_ref(), usage)?;
-                            delta
+                            let outcome = self.differ.observe_snapshot_with_baseline_known(
+                                key.as_ref().clone(),
+                                usage,
+                                !missing_initial_baseline,
+                            );
+                            if outcome.missing_initial_baseline {
+                                missing_initial_baseline = true;
+                            }
+                            if let Some(hwm) = self.differ.current_baseline(key.as_ref()).cloned() {
+                                self.persist_baseline(key.as_ref(), &hwm)?;
+                            }
+                            outcome.delta
                         } else {
                             return Err(format!(
                                 "累计快照事件 `{}` 缺少 counter_stream 键",
@@ -623,10 +694,11 @@ impl TelemetryDb {
                     .execute(
                         "INSERT OR IGNORE INTO requests (
                             request_id, run_id, native_message_id, model_id, effective_effort,
-                            scope, completeness, request_latency_ms,
+                            scope, metric_mode, completeness, gap_reason, missing_initial_baseline,
+                            request_latency_ms,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                             output_tokens, reasoning_output_tokens
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                         params![
                             request_id,
                             event.run_id,
@@ -634,8 +706,11 @@ impl TelemetryDb {
                             model_id,
                             effort.effective().map(|(val, _)| val),
                             scope_str(provenance.scope),
+                            metric_mode_str(provenance.metric_mode),
                             completeness_str(provenance.completeness),
-                            *request_latency_ms as i64,
+                            provenance.gap_reason,
+                            i64::from(missing_initial_baseline),
+                            request_latency_ms.map(|v| v as i64),
                             effective_usage.input_tokens.map(|v| v as i64),
                             effective_usage.cache_read_input_tokens.map(|v| v as i64),
                             effective_usage.cache_write_input_tokens.map(|v| v as i64),
@@ -654,14 +729,16 @@ impl TelemetryDb {
                 attempt_count,
                 started_at_ms,
                 ended_at_ms,
+                provenance,
                 ..
             } => {
                 self.conn
                     .execute(
                         "INSERT OR IGNORE INTO tool_calls (
                             tool_call_id, run_id, parent_tool_call_id, tool_name, tool_category,
-                            status, attempt_count, started_at_ms, ended_at_ms
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                            status, attempt_count, started_at_ms, ended_at_ms,
+                            completeness, gap_reason
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         params![
                             tool_call_id,
                             event.run_id,
@@ -672,6 +749,8 @@ impl TelemetryDb {
                             *attempt_count as i64,
                             started_at_ms,
                             ended_at_ms,
+                            completeness_str(provenance.completeness),
+                            provenance.gap_reason,
                         ],
                     )
                     .map_err(|err| format!("写入 tool_call_completed 失败: {err}"))?;
@@ -1011,12 +1090,17 @@ impl TelemetryDb {
         let mut per_run_self_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
         let mut per_run_tree_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
+        let mut single_model_requests = 0usize;
+        let mut cumulative_turn_snapshots = 0usize;
+        let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
+        let mut run_has_incomplete_event: HashMap<&str, Vec<String>> = HashMap::new();
 
         for r in &runs {
             let mut rstmt = self
                 .conn
                 .prepare(
-                    "SELECT scope, model_id, COALESCE(effective_effort, 'unspecified'),
+                    "SELECT scope, metric_mode, completeness, gap_reason, missing_initial_baseline,
+                            model_id, COALESCE(effective_effort, 'unspecified'),
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                             output_tokens, reasoning_output_tokens
                      FROM requests WHERE run_id = ?1",
@@ -1025,21 +1109,57 @@ impl TelemetryDb {
             let rows = rstmt
                 .query_map(params![r.run_id], |row| {
                     let scope: String = row.get(0)?;
-                    let model_id: String = row.get(1)?;
-                    let effort: String = row.get(2)?;
+                    let metric_mode: String = row.get(1)?;
+                    let completeness: String = row.get(2)?;
+                    let gap_reason: Option<String> = row.get(3)?;
+                    let missing_baseline: bool = row.get::<_, i64>(4)? != 0;
+                    let model_id: String = row.get(5)?;
+                    let effort: String = row.get(6)?;
                     let usage = NormalizedUsage {
-                        input_tokens: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+                        input_tokens: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+                        cache_read_input_tokens: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+                        cache_write_input_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                        output_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                        reasoning_output_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                     };
-                    Ok((scope, model_id, effort, usage))
+                    Ok((
+                        scope,
+                        metric_mode,
+                        completeness,
+                        gap_reason,
+                        missing_baseline,
+                        model_id,
+                        effort,
+                        usage,
+                    ))
                 })
                 .map_err(|err| format!("查询 requests 失败: {err}"))?;
             for item in rows {
-                let (scope, model_id, effort, usage) =
-                    item.map_err(|err| format!("读取 requests 失败: {err}"))?;
+                let (
+                    scope,
+                    metric_mode,
+                    completeness,
+                    gap_reason,
+                    missing_baseline,
+                    model_id,
+                    effort,
+                    usage,
+                ) = item.map_err(|err| format!("读取 requests 失败: {err}"))?;
+                if metric_mode == "cumulative_snapshot" {
+                    cumulative_turn_snapshots += 1;
+                } else {
+                    single_model_requests += 1;
+                }
+                if missing_baseline {
+                    run_has_missing_baseline.insert(r.run_id.as_str());
+                }
+                if completeness != "complete" {
+                    let reason = gap_reason.unwrap_or_else(|| format!("request_{completeness}"));
+                    run_has_incomplete_event
+                        .entry(r.run_id.as_str())
+                        .or_default()
+                        .push(reason);
+                }
                 *effort_distribution
                     .entry(format!("{model_id}[{effort}]"))
                     .or_insert(0) += 1;
@@ -1057,44 +1177,110 @@ impl TelemetryDb {
             }
         }
 
-        let mut usages_to_sum: Vec<NormalizedUsage> = Vec::new();
-        let mut suppressed_children: HashSet<&str> = HashSet::new();
-
+        // 按树形自顶向下遍历，确保父节点 `run_tree` 在子节点/孙节点之前判定并抑制整棵子树。
+        let run_by_id: HashMap<&str, &RunRow> =
+            runs.iter().map(|r| (r.run_id.as_str(), r)).collect();
+        let mut visit_order: Vec<&str> = Vec::with_capacity(runs.len());
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&str> = runs
+            .iter()
+            .filter(|r| {
+                r.parent_run_id
+                    .as_deref()
+                    .is_none_or(|p| !run_ids.contains(p))
+            })
+            .map(|r| r.run_id.as_str())
+            .collect();
+        while let Some(id) = queue.pop_front() {
+            if visited.insert(id) {
+                visit_order.push(id);
+                if let Some(children) = children_of.get(id) {
+                    for &c in children {
+                        queue.push_back(c);
+                    }
+                }
+            }
+        }
         for r in &runs {
-            let id = r.run_id.as_str();
-            if suppressed_children.contains(id) {
+            if visited.insert(r.run_id.as_str()) {
+                visit_order.push(r.run_id.as_str());
+            }
+        }
+
+        let run_has_self_detail = |id: &str| -> bool {
+            if per_run_self_requests.get(id).is_some_and(|v| !v.is_empty()) {
+                return true;
+            }
+            run_by_id.get(id).is_some_and(|r| {
+                r.summary_scope.as_deref() == Some("run_self")
+                    && (r.summary_usage.input_tokens.is_some()
+                        || r.summary_usage.output_tokens.is_some())
+            })
+        };
+        let run_has_tree_summary = |r: &RunRow| -> bool {
+            per_run_tree_requests
+                .get(r.run_id.as_str())
+                .is_some_and(|v| !v.is_empty())
+                || (r.summary_scope.as_deref() == Some("run_tree")
+                    && (r.summary_usage.input_tokens.is_some()
+                        || r.summary_usage.output_tokens.is_some()))
+        };
+
+        let mut usages_to_sum: Vec<NormalizedUsage> = Vec::new();
+        let mut suppressed_descendants: HashSet<&str> = HashSet::new();
+        let mut included_run_ids: HashSet<&str> = HashSet::new();
+        let mut uncertain_coverage = false;
+        let mut coverage_warnings: Vec<String> = Vec::new();
+
+        for id in visit_order {
+            if suppressed_descendants.contains(id) {
                 continue;
             }
-            let children = children_of.get(id).map(Vec::as_slice).unwrap_or(&[]);
-            let any_child_has_detail = children.iter().any(|child_id| {
-                per_run_self_requests
-                    .get(child_id)
-                    .is_some_and(|v| !v.is_empty())
-            });
+            let r = run_by_id[id];
+            let descendants = collect_descendants(id, &children_of);
+            let any_desc_has_detail = descendants.iter().any(|d| run_has_self_detail(d));
+            let all_desc_have_detail = !descendants.is_empty()
+                && descendants
+                    .iter()
+                    .all(|d| run_has_self_detail(d) || run_has_tree_summary(run_by_id[d]));
 
-            if let Some(self_reqs) = per_run_self_requests.get(id)
-                && !self_reqs.is_empty()
-            {
-                usages_to_sum.extend(self_reqs.iter().cloned());
+            let has_self_reqs = per_run_self_requests.get(id).is_some_and(|v| !v.is_empty());
+
+            if has_self_reqs && (descendants.is_empty() || all_desc_have_detail) {
+                usages_to_sum.extend(per_run_self_requests[id].iter().cloned());
+                included_run_ids.insert(id);
                 continue;
             }
 
-            if !any_child_has_detail {
+            if run_has_tree_summary(r) && (descendants.is_empty() || !all_desc_have_detail) {
                 if let Some(tree_reqs) = per_run_tree_requests.get(id)
                     && !tree_reqs.is_empty()
                 {
                     usages_to_sum.extend(tree_reqs.iter().cloned());
-                    suppressed_children.extend(children.iter().copied());
-                    continue;
-                }
-                if r.summary_scope.as_deref() == Some("run_tree")
-                    && (r.summary_usage.input_tokens.is_some()
-                        || r.summary_usage.output_tokens.is_some())
-                {
+                } else {
                     usages_to_sum.push(r.summary_usage.clone());
-                    suppressed_children.extend(children.iter().copied());
-                    continue;
                 }
+                included_run_ids.insert(id);
+                if any_desc_has_detail {
+                    uncertain_coverage = true;
+                    coverage_warnings.push(format!(
+                        "partial_subtree_coverage: run `{id}` 的 run_tree 汇总已覆盖部分后代明细，已抑制全部后代避免双计"
+                    ));
+                }
+                suppressed_descendants.extend(descendants);
+                continue;
+            }
+
+            if has_self_reqs {
+                usages_to_sum.extend(per_run_self_requests[id].iter().cloned());
+                included_run_ids.insert(id);
+                if !descendants.is_empty() && !all_desc_have_detail {
+                    uncertain_coverage = true;
+                    coverage_warnings.push(format!(
+                        "incomplete_subtree: run `{id}` 存在缺少用量的后代节点"
+                    ));
+                }
+                continue;
             }
 
             if r.summary_scope.as_deref() == Some("run_self")
@@ -1102,6 +1288,7 @@ impl TelemetryDb {
                     || r.summary_usage.output_tokens.is_some())
             {
                 usages_to_sum.push(r.summary_usage.clone());
+                included_run_ids.insert(id);
             }
         }
 
@@ -1115,11 +1302,41 @@ impl TelemetryDb {
             acc
         };
 
-        let input_tokens = sum_opt(|u| u.input_tokens);
-        let cache_read_input_tokens = sum_opt(|u| u.cache_read_input_tokens);
-        let cache_write_input_tokens = sum_opt(|u| u.cache_write_input_tokens);
-        let output_tokens = sum_opt(|u| u.output_tokens);
-        let reasoning_output_tokens = sum_opt(|u| u.reasoning_output_tokens);
+        let any_included_missing_baseline = included_run_ids
+            .iter()
+            .any(|id| run_has_missing_baseline.contains(id));
+
+        let observed_input_tokens = sum_opt(|u| u.input_tokens);
+        let observed_output_tokens = sum_opt(|u| u.output_tokens);
+        let input_tokens = if any_included_missing_baseline {
+            uncertain_coverage = true;
+            coverage_warnings.push(
+                "missing_initial_baseline: 存在缺失初始基线的累计流，完整总量保持未知（仅输出已观测增量）".to_string(),
+            );
+            None
+        } else {
+            observed_input_tokens
+        };
+        let cache_read_input_tokens = if any_included_missing_baseline {
+            None
+        } else {
+            sum_opt(|u| u.cache_read_input_tokens)
+        };
+        let cache_write_input_tokens = if any_included_missing_baseline {
+            None
+        } else {
+            sum_opt(|u| u.cache_write_input_tokens)
+        };
+        let output_tokens = if any_included_missing_baseline {
+            None
+        } else {
+            observed_output_tokens
+        };
+        let reasoning_output_tokens = if any_included_missing_baseline {
+            None
+        } else {
+            sum_opt(|u| u.reasoning_output_tokens)
+        };
         let total_tokens = match (input_tokens, output_tokens) {
             (Some(i), Some(o)) => Some(i + o),
             _ => None,
@@ -1135,9 +1352,6 @@ impl TelemetryDb {
         let mut run_list = Vec::with_capacity(runs.len());
 
         for r in &runs {
-            if r.completeness.as_deref() == Some("complete") {
-                complete_runs += 1;
-            }
             if matches!(
                 r.status.as_deref(),
                 Some("failed" | "cancelled" | "aborted")
@@ -1159,7 +1373,7 @@ impl TelemetryDb {
             let mut tstmt = self
                 .conn
                 .prepare(
-                    "SELECT attempt_count, started_at_ms, ended_at_ms
+                    "SELECT attempt_count, started_at_ms, ended_at_ms, completeness, gap_reason
                      FROM tool_calls
                      WHERE run_id = ?1 AND parent_tool_call_id IS NULL",
                 )
@@ -1169,29 +1383,62 @@ impl TelemetryDb {
                 .query_map(params![r.run_id], |row| {
                     Ok((
                         row.get::<_, i64>(0)? as u64,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|err| format!("查询 tool_calls 失败: {err}"))?;
             for item in trows {
-                let (attempts, start, end) =
+                let (attempts, start, end, tc_comp, tc_gap) =
                     item.map_err(|err| format!("读取 tool_calls 失败: {err}"))?;
                 tool_logical_calls += 1;
                 tool_total_attempts += attempts;
-                intervals.push((start, end));
+                if let (Some(s), Some(e)) = (start, end) {
+                    intervals.push((s, e));
+                }
+                if tc_comp != "complete" {
+                    let reason = tc_gap.unwrap_or_else(|| format!("tool_{tc_comp}"));
+                    run_has_incomplete_event
+                        .entry(r.run_id.as_str())
+                        .or_default()
+                        .push(reason);
+                }
             }
             let (cum, act) = tool_time_stats(&intervals);
             tool_cumulative_time_ms += cum;
             tool_active_time_ms += act;
+
+            let event_gaps = run_has_incomplete_event.get(r.run_id.as_str());
+            let effective_completeness = if event_gaps.is_some() {
+                Some("partial".to_string())
+            } else {
+                r.completeness.clone()
+            };
+            let effective_gap_reason = match (&r.gap_reason, event_gaps) {
+                (Some(rg), Some(eg)) => Some(format!("{rg}; {}", eg.join(","))),
+                (Some(rg), None) => Some(rg.clone()),
+                (None, Some(eg)) => Some(eg.join(",")),
+                (None, None) => None,
+            };
+
+            if effective_completeness.as_deref() == Some("complete") {
+                complete_runs += 1;
+            } else {
+                uncertain_coverage = true;
+                if let Some(reason) = &effective_gap_reason {
+                    coverage_warnings.push(format!("run `{}`: {reason}", r.run_id));
+                }
+            }
 
             run_list.push(RunListRow {
                 run_id: r.run_id.clone(),
                 task_id: Some(task_id.to_string()),
                 role: r.role.clone(),
                 status: r.status.clone(),
-                completeness: r.completeness.clone(),
-                gap_reason: r.gap_reason.clone(),
+                completeness: effective_completeness,
+                gap_reason: effective_gap_reason,
                 commit_count: commit_count as usize,
                 wall_time_ms: r.wall_time_ms,
             });
@@ -1204,18 +1451,49 @@ impl TelemetryDb {
             failed_or_cancelled_runs,
             no_commit_runs,
             input_tokens,
+            observed_input_tokens,
             cache_read_input_tokens,
             cache_write_input_tokens,
             output_tokens,
+            observed_output_tokens,
             reasoning_output_tokens,
             total_tokens,
+            single_model_requests,
+            cumulative_turn_snapshots,
             effort_distribution,
             tool_logical_calls,
             tool_total_attempts,
             tool_cumulative_time_ms,
             tool_active_time_ms,
+            uncertain_coverage,
+            coverage_warnings,
             runs: run_list,
         })
+    }
+}
+
+fn collect_descendants<'a>(
+    root: &'a str,
+    children_of: &HashMap<&'a str, Vec<&'a str>>,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&'a str> = children_of.get(root).cloned().unwrap_or_default();
+    while let Some(node) = stack.pop() {
+        if seen.insert(node) {
+            out.push(node);
+            if let Some(kids) = children_of.get(node) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+    out
+}
+
+fn metric_mode_str(m: MetricMode) -> &'static str {
+    match m {
+        MetricMode::Delta => "delta",
+        MetricMode::CumulativeSnapshot => "cumulative_snapshot",
     }
 }
 

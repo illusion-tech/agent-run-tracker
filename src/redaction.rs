@@ -1,13 +1,274 @@
-//! 公开数据仓强制脱敏检查与红线规则。
+//! 公开数据仓强制脱敏检查与显式字段白名单。
 //!
-//! 公开 JSONL 数据仓严禁包含对话正文、Prompt、shell 命令参数原文、本机绝对路径、
-//! 个人邮箱/密钥以及私人实付账单（`cost_basis == BilledActual`）。
+//! 规则：
+//! 1. 先对原始 JSON（`serde_json::Value`）执行禁止键名、红线模式与显式字段白名单校验，
+//!    防止未知/禁止字段在反序列化为强类型结构体时被静默忽略而绕过检查；
+//! 2. 公开 JSONL/JSON 数据仓严禁包含对话正文、Prompt、shell 命令参数原文、本机绝对路径、
+//!    个人邮箱/密钥以及私人实付账单（`cost_basis == billed_actual`）。
 
 use serde_json::Value;
 
 use crate::schema::{CostBasis, EventEnvelope, EventPayload};
 
-/// 对单条事件执行公开仓库脱敏红线校验。
+const FORBIDDEN_KEYS: &[&str] = &[
+    "prompt",
+    "messages",
+    "content",
+    "stdout",
+    "stderr",
+    "command_line",
+    "shell_args",
+    "args",
+    "email",
+    "api_key",
+    "token_secret",
+    "authorization",
+    "cookie",
+];
+
+const ENVELOPE_BASE_KEYS: &[&str] = &[
+    "schema_version",
+    "ingest_event_id",
+    "native_event_id",
+    "run_id",
+    "recorded_at_ms",
+    "event_type",
+];
+
+const RUN_STARTED_KEYS: &[&str] = &[
+    "parent_run_id",
+    "session_id",
+    "task_id",
+    "role",
+    "harness_id",
+    "harness_version",
+    "base_oid",
+    "service_tier",
+    "started_at_ms",
+    "provenance",
+];
+
+const RUN_ENDED_KEYS: &[&str] = &[
+    "status",
+    "ended_at_ms",
+    "run_wall_time_ms",
+    "known_wait_time_ms",
+    "usage_summary",
+    "raw_usage",
+    "cost_usd",
+    "cost_basis",
+    "provenance",
+];
+
+const REQUEST_COMPLETED_KEYS: &[&str] = &[
+    "request_id",
+    "native_message_id",
+    "model_id",
+    "raw_model_id",
+    "effort",
+    "status",
+    "started_at_ms",
+    "ended_at_ms",
+    "request_latency_ms",
+    "usage",
+    "raw_usage",
+    "cost_usd",
+    "cost_basis",
+    "counter_stream",
+    "provenance",
+];
+
+const TOOL_CALL_COMPLETED_KEYS: &[&str] = &[
+    "tool_call_id",
+    "native_item_id",
+    "request_id",
+    "parent_tool_call_id",
+    "tool_name",
+    "tool_category",
+    "status",
+    "attempt_count",
+    "started_at_ms",
+    "ended_at_ms",
+    "provenance",
+];
+
+const COMMIT_LINKED_KEYS: &[&str] = &[
+    "original_oid",
+    "main_oid",
+    "pr_number",
+    "link_role",
+    "unresolved_reason",
+];
+
+const PROVENANCE_KEYS: &[&str] = &[
+    "source",
+    "producer_instance_id",
+    "metric_mode",
+    "scope",
+    "completeness",
+    "gap_reason",
+    "adapter_version",
+];
+
+const NORMALIZED_USAGE_KEYS: &[&str] = &[
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+];
+
+const EFFORT_TRIPLE_KEYS: &[&str] = &["configured_effort", "requested_effort", "reported_effort"];
+
+const COUNTER_STREAM_KEYS: &[&str] = &[
+    "source",
+    "producer_instance_id",
+    "scope",
+    "owner_id",
+    "metric_name",
+    "dimensions_canonical",
+    "counter_start_time",
+];
+
+const PR_SYNC_KEYS: &[&str] = &[
+    "schema_version",
+    "repo",
+    "pr_number",
+    "task_id",
+    "merged",
+    "review_rework_rounds",
+    "first_review_passed",
+    "commit_mappings",
+];
+
+const COMMIT_MAPPING_KEYS: &[&str] = &[
+    "original_oid",
+    "main_oid",
+    "primary_run_id",
+    "unresolved_reason",
+];
+
+const TASK_CLOSURE_KEYS: &[&str] = &[
+    "schema_version",
+    "repo",
+    "task_id",
+    "status",
+    "note",
+    "recorded_at_ms",
+];
+
+/// 对原始事件 JSON 执行脱敏扫描与显式字段白名单校验（必须在强类型反序列化之前调用）。
+pub fn check_raw_public_event_json(raw: &Value) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    scan_json_value(raw, "", &mut violations);
+
+    let Some(obj) = raw.as_object() else {
+        violations.push("事件顶层必须是 JSON 对象".into());
+        return Err(violations);
+    };
+
+    if obj.get("cost_basis").and_then(Value::as_str) == Some("billed_actual") {
+        violations.push("公开数据仓不得包含私人实付账单（cost_basis = billed_actual）".into());
+    }
+
+    let event_type = obj.get("event_type").and_then(Value::as_str);
+    let variant_keys: &[&str] = match event_type {
+        Some("run_started") => RUN_STARTED_KEYS,
+        Some("run_ended") => RUN_ENDED_KEYS,
+        Some("request_completed") => REQUEST_COMPLETED_KEYS,
+        Some("tool_call_completed") => TOOL_CALL_COMPLETED_KEYS,
+        Some("commit_linked") => COMMIT_LINKED_KEYS,
+        Some(other) => {
+            violations.push(format!("未知的 event_type `{other}`"));
+            &[]
+        }
+        None => {
+            violations.push("缺少字符串字段 `event_type`".into());
+            &[]
+        }
+    };
+
+    if !variant_keys.is_empty() {
+        for key in obj.keys() {
+            if !ENVELOPE_BASE_KEYS.contains(&key.as_str()) && !variant_keys.contains(&key.as_str())
+            {
+                violations.push(format!("字段 `{key}` 不在公开事件白名单中"));
+            }
+        }
+    }
+
+    if let Some(prov) = obj.get("provenance") {
+        check_object_whitelist(prov, "provenance", PROVENANCE_KEYS, &mut violations);
+    }
+    if let Some(usage) = obj.get("usage") {
+        check_object_whitelist(usage, "usage", NORMALIZED_USAGE_KEYS, &mut violations);
+    }
+    if let Some(usage_summary) = obj.get("usage_summary")
+        && !usage_summary.is_null()
+    {
+        check_object_whitelist(
+            usage_summary,
+            "usage_summary",
+            NORMALIZED_USAGE_KEYS,
+            &mut violations,
+        );
+    }
+    if let Some(effort) = obj.get("effort") {
+        check_object_whitelist(effort, "effort", EFFORT_TRIPLE_KEYS, &mut violations);
+    }
+    if let Some(cs) = obj.get("counter_stream")
+        && !cs.is_null()
+    {
+        check_object_whitelist(cs, "counter_stream", COUNTER_STREAM_KEYS, &mut violations);
+    }
+    if let Some(raw_usage) = obj.get("raw_usage")
+        && !raw_usage.is_null()
+    {
+        check_raw_usage_object(raw_usage, &mut violations);
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+/// 对原始 `prs/<bucket>/pr-<n>.json` 执行脱敏扫描与显式字段白名单校验。
+pub fn check_raw_public_pr_json(raw: &Value) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    scan_json_value(raw, "", &mut violations);
+    check_object_whitelist(raw, "", PR_SYNC_KEYS, &mut violations);
+    if let Some(mappings) = raw.get("commit_mappings").and_then(Value::as_array) {
+        for (idx, item) in mappings.iter().enumerate() {
+            check_object_whitelist(
+                item,
+                &format!("commit_mappings[{idx}]"),
+                COMMIT_MAPPING_KEYS,
+                &mut violations,
+            );
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+/// 对原始 `tasks/<bucket>/task-<n>.json` 执行脱敏扫描与显式字段白名单校验。
+pub fn check_raw_public_task_json(raw: &Value) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    scan_json_value(raw, "", &mut violations);
+    check_object_whitelist(raw, "", TASK_CLOSURE_KEYS, &mut violations);
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+/// 对单条事件执行公开仓库脱敏红线与白名单校验。
 pub fn check_public_redaction(event: &EventEnvelope) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
 
@@ -26,7 +287,13 @@ pub fn check_public_redaction(event: &EventEnvelope) -> Result<(), Vec<String>> 
     }
 
     let serialized = serde_json::to_value(event).unwrap_or(Value::Null);
-    scan_json_value(&serialized, "", &mut violations);
+    if let Err(mut raw_errs) = check_raw_public_event_json(&serialized) {
+        for err in raw_errs.drain(..) {
+            if !violations.contains(&err) {
+                violations.push(err);
+            }
+        }
+    }
 
     if violations.is_empty() {
         Ok(())
@@ -35,19 +302,44 @@ pub fn check_public_redaction(event: &EventEnvelope) -> Result<(), Vec<String>> 
     }
 }
 
-const FORBIDDEN_KEYS: &[&str] = &[
-    "prompt",
-    "messages",
-    "content",
-    "stdout",
-    "stderr",
-    "command_line",
-    "shell_args",
-    "args",
-    "email",
-    "api_key",
-    "token_secret",
-];
+fn check_object_whitelist(
+    value: &Value,
+    prefix: &str,
+    allowed: &[&str],
+    violations: &mut Vec<String>,
+) {
+    let Some(map) = value.as_object() else {
+        violations.push(format!(
+            "字段 `{}` 必须是 JSON 对象",
+            if prefix.is_empty() { "<root>" } else { prefix }
+        ));
+        return;
+    };
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let full = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            violations.push(format!("字段 `{full}` 不在公开记录白名单中"));
+        }
+    }
+}
+
+fn check_raw_usage_object(value: &Value, violations: &mut Vec<String>) {
+    let Some(map) = value.as_object() else {
+        violations.push("字段 `raw_usage` 必须是 JSON 对象或 null".into());
+        return;
+    };
+    for (k, v) in map {
+        if !(v.is_number() || v.is_null()) {
+            violations.push(format!(
+                "字段 `raw_usage.{k}` 仅允许数值或 null（禁止写入自由文本或嵌套结构）"
+            ));
+        }
+    }
+}
 
 fn scan_json_value(value: &Value, path: &str, violations: &mut Vec<String>) {
     match value {
@@ -88,24 +380,25 @@ fn scan_json_value(value: &Value, path: &str, violations: &mut Vec<String>) {
 
 fn looks_like_absolute_path(text: &str) -> bool {
     let bytes = text.as_bytes();
-    // Windows 盘符绝对路径（如 C:\... 或 E:/...）
     let windows_drive = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
-    // 常见 Unix 本机用户/系统绝对路径
     let unix_abs = text.starts_with("/Users/")
         || text.starts_with("/home/")
         || text.starts_with("/root/")
         || text.starts_with("/var/")
-        || text.starts_with("/tmp/");
+        || text.starts_with("/tmp/")
+        || text.starts_with("file://")
+        || text.starts_with("\\\\");
     windows_drive || unix_abs
 }
 
 fn looks_like_secret_token(text: &str) -> bool {
-    text.starts_with("sk-")
-        || text.starts_with("ghp_")
-        || text.starts_with("gho_")
-        || text.starts_with("github_pat_")
-        || text.starts_with("AKIA")
+    text.contains("sk-")
+        || text.contains("ghp_")
+        || text.contains("gho_")
+        || text.contains("github_pat_")
+        || text.contains("AKIA")
+        || text.contains("-----BEGIN ")
 }

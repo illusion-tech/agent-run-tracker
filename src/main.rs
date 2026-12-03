@@ -28,9 +28,9 @@ use agent_run_tracker::schema::{
     PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
 use agent_run_tracker::store::{
-    DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, append_event_to_run_file,
-    commit_prepared_run_append, prepare_events_for_run_file, write_pr_sync_file,
-    write_task_closure_file,
+    DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, acquire_run_write_lock,
+    append_event_to_run_file, commit_prepared_run_append, prepare_events_for_run_file,
+    write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -643,7 +643,7 @@ fn handle_run(
                 ingest_event_id: format!("art_cli:{run_id}:run_started"),
                 native_event_id: None,
                 run_id: run_id.clone(),
-                recorded_at_ms: started_at_ms,
+                recorded_at_ms: Some(started_at_ms),
                 payload: EventPayload::RunStarted {
                     parent_run_id: parent,
                     session_id: session_id.clone(),
@@ -747,7 +747,7 @@ fn handle_run(
                 ingest_event_id: format!("art_cli:{run_id}:commit:{original_oid}"),
                 native_event_id: None,
                 run_id: run_id.clone(),
-                recorded_at_ms: ts,
+                recorded_at_ms: Some(ts),
                 payload: EventPayload::CommitLinked {
                     original_oid: original_oid.clone(),
                     main_oid: None,
@@ -793,7 +793,7 @@ fn handle_run(
                 ingest_event_id: format!("art_cli:{run_id}:run_ended"),
                 native_event_id: None,
                 run_id: run_id.clone(),
-                recorded_at_ms: ended_at_ms,
+                recorded_at_ms: Some(ended_at_ms),
                 payload: EventPayload::RunEnded {
                     status: run_status,
                     ended_at_ms,
@@ -911,6 +911,7 @@ fn handle_ingest(
                 &counter_start,
                 &raw,
             )?;
+            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
             let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
                 .map_err(CliError::Validation)?;
             if should_persist_producer {
@@ -962,6 +963,7 @@ fn handle_ingest(
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events =
                 claude_code::parse_claude_code_jsonl(&run_id, &sess, &effective_producer_id, &raw)?;
+            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
             let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
                 .map_err(CliError::Validation)?;
             if should_persist_producer {
@@ -1227,25 +1229,43 @@ fn render_task_summary(s: &TaskSummary) {
     println!("Task: {}", s.task_id);
     println!("--------------------------------------------------------------------");
     println!(
-        "Coverage : {}/{} runs complete ({pct:.1}%)",
-        s.complete_runs, s.total_runs
+        "Coverage : {}/{} runs complete ({pct:.1}%){}",
+        s.complete_runs,
+        s.total_runs,
+        if s.uncertain_coverage {
+            "  [UNCERTAIN]"
+        } else {
+            ""
+        }
     );
     println!(
         "Quality  : runs={} failed_or_cancelled={} no_commit={}",
         s.total_runs, s.failed_or_cancelled_runs, s.no_commit_runs
     );
     println!(
-        "Tokens   : input={} (cache_read={}, cache_write={})",
+        "Requests : single_model_requests={} cumulative_turn_snapshots={}",
+        s.single_model_requests, s.cumulative_turn_snapshots
+    );
+    println!(
+        "Tokens   : input={} (observed={}, cache_read={}, cache_write={})",
         format_opt_u64(s.input_tokens),
+        format_opt_u64(s.observed_input_tokens),
         format_opt_u64(s.cache_read_input_tokens),
         format_opt_u64(s.cache_write_input_tokens)
     );
     println!(
-        "           output={} (reasoning={})  total={}",
+        "           output={} (observed={}, reasoning={})  total={}",
         format_opt_u64(s.output_tokens),
+        format_opt_u64(s.observed_output_tokens),
         format_opt_u64(s.reasoning_output_tokens),
         format_opt_u64(s.total_tokens)
     );
+    if !s.coverage_warnings.is_empty() {
+        println!("Warnings :");
+        for w in &s.coverage_warnings {
+            println!("  - {w}");
+        }
+    }
     if !s.effort_distribution.is_empty() {
         let dist: Vec<String> = s
             .effort_distribution
