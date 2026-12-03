@@ -68,6 +68,8 @@ Configuration resolution order (highest priority first):
 
 - `art ingest codex --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--counter-start <STR>] [--year-month <YYYY-MM>]`
 - `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--year-month <YYYY-MM>]`
+  - `--producer-id` defaults to `<run_id>:codex` / `<run_id>:claude-code`, so default imports across different runs never collide while re-importing the same log into the same run is deterministic.
+  - Writes are **idempotent by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` are skipped (`events_skipped_duplicate`) rather than appended twice.
 - `art ingest inspect <codex|claude-code> --file <PATH>` — dry-run parser and redaction pre-check; prints event/request/tool counts and any redaction violations without writing to disk.
 
 ### Synchronization (`art sync`)

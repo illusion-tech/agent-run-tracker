@@ -28,7 +28,7 @@ use agent_run_tracker::schema::{
 };
 use agent_run_tracker::store::{
     DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, append_event_to_run_file,
-    write_pr_sync_file, write_task_closure_file,
+    append_events_to_run_file, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -292,7 +292,7 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum IngestCommand {
-    /// 导入 Codex CLI JSONL 日志并追加到对应 Run 文件。
+    /// 导入 Codex CLI JSONL 日志并幂等追加到对应 Run 文件。
     Codex {
         #[arg(long)]
         file: PathBuf,
@@ -300,15 +300,16 @@ enum IngestCommand {
         run: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long, default_value = "codex-proc-1")]
-        producer_id: String,
+        /// 生产者实例标识（缺省按 `<run_id>:codex` 生成，确保不同 Run 互不冲突且同 Run 重导幂等）。
+        #[arg(long)]
+        producer_id: Option<String>,
         #[arg(long, default_value = "0")]
         counter_start: String,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 导入 Claude Code OTel / Agent SDK JSONL 导出并追加到对应 Run 文件。
+    /// 导入 Claude Code OTel / Agent SDK JSONL 导出并幂等追加到对应 Run 文件。
     ClaudeCode {
         #[arg(long)]
         file: PathBuf,
@@ -316,8 +317,9 @@ enum IngestCommand {
         run: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long, default_value = "claude-proc-1")]
-        producer_id: String,
+        /// 生产者实例标识（缺省按 `<run_id>:claude-code` 生成，确保不同 Run 互不冲突且同 Run 重导幂等）。
+        #[arg(long)]
+        producer_id: Option<String>,
         #[arg(long)]
         year_month: Option<String>,
     },
@@ -894,23 +896,39 @@ fn handle_ingest(
             let sess = session
                 .or_else(|| active.map(|a| a.session_id))
                 .unwrap_or_else(|| format!("sess_{run_id}"));
+            let effective_producer_id = producer_id.unwrap_or_else(|| format!("{run_id}:codex"));
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let events =
-                codex::parse_codex_jsonl(&run_id, &sess, &producer_id, &counter_start, &raw)?;
-            let mut written = 0usize;
-            for ev in &events {
-                append_event_to_run_file(&data_repo, &repo, &ym, ev)
-                    .map_err(CliError::Validation)?;
-                written += 1;
-            }
+            let events = codex::parse_codex_jsonl(
+                &run_id,
+                &sess,
+                &effective_producer_id,
+                &counter_start,
+                &raw,
+            )?;
+            let stats = append_events_to_run_file(&data_repo, &repo, &ym, &run_id, &events)
+                .map_err(CliError::Validation)?;
             if cli.json {
                 println!(
                     "{}",
-                    json!({ "ok": true, "adapter": "codex", "run_id": run_id, "events_written": written })
+                    json!({
+                        "ok": true,
+                        "adapter": "codex",
+                        "run_id": run_id,
+                        "producer_id": effective_producer_id,
+                        "events_written": stats.written,
+                        "events_skipped_duplicate": stats.skipped_duplicates,
+                    })
                 );
             } else if !cli.quiet {
-                println!("Ingested {written} codex events into {run_id}");
+                if stats.skipped_duplicates > 0 {
+                    println!(
+                        "Ingested {} codex events into {run_id} (skipped {} duplicates)",
+                        stats.written, stats.skipped_duplicates
+                    );
+                } else {
+                    println!("Ingested {} codex events into {run_id}", stats.written);
+                }
             }
             Ok(())
         }
@@ -927,22 +945,38 @@ fn handle_ingest(
             let sess = session
                 .or_else(|| active.map(|a| a.session_id))
                 .unwrap_or_else(|| format!("sess_{run_id}"));
+            let effective_producer_id =
+                producer_id.unwrap_or_else(|| format!("{run_id}:claude-code"));
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let events = claude_code::parse_claude_code_jsonl(&run_id, &sess, &producer_id, &raw)?;
-            let mut written = 0usize;
-            for ev in &events {
-                append_event_to_run_file(&data_repo, &repo, &ym, ev)
-                    .map_err(CliError::Validation)?;
-                written += 1;
-            }
+            let events =
+                claude_code::parse_claude_code_jsonl(&run_id, &sess, &effective_producer_id, &raw)?;
+            let stats = append_events_to_run_file(&data_repo, &repo, &ym, &run_id, &events)
+                .map_err(CliError::Validation)?;
             if cli.json {
                 println!(
                     "{}",
-                    json!({ "ok": true, "adapter": "claude-code", "run_id": run_id, "events_written": written })
+                    json!({
+                        "ok": true,
+                        "adapter": "claude-code",
+                        "run_id": run_id,
+                        "producer_id": effective_producer_id,
+                        "events_written": stats.written,
+                        "events_skipped_duplicate": stats.skipped_duplicates,
+                    })
                 );
             } else if !cli.quiet {
-                println!("Ingested {written} claude-code events into {run_id}");
+                if stats.skipped_duplicates > 0 {
+                    println!(
+                        "Ingested {} claude-code events into {run_id} (skipped {} duplicates)",
+                        stats.written, stats.skipped_duplicates
+                    );
+                } else {
+                    println!(
+                        "Ingested {} claude-code events into {run_id}",
+                        stats.written
+                    );
+                }
             }
             Ok(())
         }

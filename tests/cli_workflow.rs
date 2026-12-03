@@ -507,3 +507,250 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
     assert_eq!(incremental_summary.output_tokens, Some(450));
     assert_eq!(incremental_summary, rebuilt_summary);
 }
+
+#[test]
+fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
+    let tmp = temp_dir("ingest-idempotency");
+    let git_repo = tmp.join("work-repo");
+    let data_repo = tmp.join("data-repo");
+    let config_path = tmp.join("art-config.json");
+    let db_path = tmp.join("cache.sqlite");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::create_dir_all(&data_repo).unwrap();
+
+    run_git(&git_repo, &["init", "-b", "main"]);
+    run_git(&git_repo, &["config", "user.name", "Test Agent"]);
+    run_git(&git_repo, &["config", "user.email", "test@example.com"]);
+    fs::write(git_repo.join("README.md"), "hello\n").unwrap();
+    run_git(&git_repo, &["add", "."]);
+    run_git(&git_repo, &["commit", "-m", "chore: initial"]);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "init",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    let log_120 = tmp.join("codex-120.jsonl");
+    fs::write(
+        &log_120,
+        concat!(
+            r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let log_165 = tmp.join("codex-165.jsonl");
+    fs::write(
+        &log_165,
+        concat!(
+            r#"{"timestamp_ms":1712000020000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":165,"cached_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    // Run 1: default ingest (no --producer-id)
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "run",
+            "start",
+            "--task",
+            "issue#1683",
+            "--role",
+            "implementation",
+            "--harness",
+            "openai/codex/cli",
+            "--harness-version",
+            "0.1.0",
+            "--year-month",
+            "2026-04",
+        ],
+    );
+    assert!(out.status.success());
+    let run_1 = serde_json::from_slice::<Value>(&out.stdout).unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--file",
+            log_120.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let ing_1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ing_1["events_written"], 1);
+    assert_eq!(ing_1["events_skipped_duplicate"], 0);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "run", "end", "--status", "succeeded"],
+    );
+    assert!(out.status.success());
+
+    // Run 2: default ingest (no --producer-id) with a second Codex log
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "run",
+            "start",
+            "--task",
+            "issue#1683",
+            "--role",
+            "implementation",
+            "--harness",
+            "openai/codex/cli",
+            "--harness-version",
+            "0.1.0",
+            "--year-month",
+            "2026-04",
+        ],
+    );
+    assert!(out.status.success());
+    let run_2 = serde_json::from_slice::<Value>(&out.stdout).unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let ing_2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ing_2["events_written"], 1);
+    assert_eq!(ing_2["events_skipped_duplicate"], 0);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "run", "end", "--status", "succeeded"],
+    );
+    assert!(out.status.success());
+
+    let run_1_file = data_repo
+        .join("data/v1/repos/demo/runs/2026-04")
+        .join(format!("{run_1}.jsonl"));
+    let lines_before = fs::read_to_string(&run_1_file).unwrap().lines().count();
+
+    // Re-import Run 1's log (default producer_id): must be a no-op on JSONL.
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--run",
+            &run_1,
+            "--year-month",
+            "2026-04",
+            "--file",
+            log_120.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let reing_1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reing_1["events_written"], 0);
+    assert_eq!(reing_1["events_skipped_duplicate"], 1);
+    let lines_after = fs::read_to_string(&run_1_file).unwrap().lines().count();
+    assert_eq!(lines_before, lines_after);
+
+    // Re-import Run 2's log with explicit --producer-id twice: second call skips duplicate.
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--run",
+            &run_2,
+            "--year-month",
+            "2026-04",
+            "--producer-id",
+            "explicit-proc-2",
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let exp_1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(exp_1["events_written"], 1);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--run",
+            &run_2,
+            "--year-month",
+            "2026-04",
+            "--producer-id",
+            "explicit-proc-2",
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let exp_2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(exp_2["events_written"], 0);
+    assert_eq!(exp_2["events_skipped_duplicate"], 1);
+
+    // Validate and rebuild SQLite: zero duplicates, both runs preserved.
+    let out = run_art(&git_repo, &config_path, &["--json", "validate"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "validate failed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let out = run_art(&git_repo, &config_path, &["--json", "sync", "rebuild"]);
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "report", "task", "issue#1683"],
+    );
+    assert!(out.status.success());
+    let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(task_json["total_runs"], 2);
+    // 120 (run 1) + 165 (run 2 default) + 165 (run 2 explicit-proc-2) = 450
+    assert_eq!(task_json["input_tokens"], 450);
+}

@@ -37,7 +37,7 @@ Local SQLite cache (telemetry.db)      ◀── Derived index only (.gitignore'
 
 - **No cloud database**: All persistent data lives as plain append-only JSONL and small JSON files in a Git repository.
 - **Disposable SQLite cache**: `TelemetryDb` can be deleted and rebuilt at any time via `art sync rebuild`, producing identical aggregates.
-- **Idempotency key (`ingest_event_id`)**: Every event carries a globally unique `ingest_event_id`. SQLite tracks ingested IDs in `ingested_events`; re-importing the same JSONL file or event is a guaranteed no-op.
+- **Idempotency key (`ingest_event_id`)**: Every event carries a globally unique `ingest_event_id`. Both the JSONL writer (`append_events_to_run_file`, which skips any `ingest_event_id` already present in `<run_id>.jsonl`) and SQLite (`ingested_events`) enforce idempotency, so re-importing the same log file is a guaranteed no-op on both JSONL and SQLite.
 
 ## 3. Deduplication & Aggregation Rules
 

@@ -16,17 +16,62 @@ use crate::schema::{
     NormalizedUsage, PrSyncRecord, RunStatus, TaskClosureRecord,
 };
 
-/// 将单条已脱敏事件追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
+/// 批量幂等追加写入的统计结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendBatchStats {
+    pub path: PathBuf,
+    pub written: usize,
+    pub skipped_duplicates: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct ExistingEventId {
+    ingest_event_id: String,
+}
+
+/// 将单条已脱敏事件幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
+///
+/// 若目标文件中已存在相同 `ingest_event_id`，则跳过重复写入以保持 JSONL 幂等。
 pub fn append_event_to_run_file(
     data_repo_root: &Path,
     repo_name: &str,
     year_month: &str,
     event: &EventEnvelope,
 ) -> Result<PathBuf, String> {
-    validate_run_id(&event.run_id)?;
-    if let Err(violations) = check_public_redaction(event) {
-        return Err(format!("脱敏校验未通过: {}", violations.join("; ")));
+    let stats = append_events_to_run_file(
+        data_repo_root,
+        repo_name,
+        year_month,
+        &event.run_id,
+        std::slice::from_ref(event),
+    )?;
+    Ok(stats.path)
+}
+
+/// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
+///
+/// 落盘前先全量校验 Run ID 与脱敏红线；已存在于目标 JSONL（或同批次前序）中的
+/// `ingest_event_id` 会被跳过，避免重复导入导致重复行与 `art validate` 报错。
+pub fn append_events_to_run_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+    events: &[EventEnvelope],
+) -> Result<AppendBatchStats, String> {
+    validate_run_id(run_id)?;
+    for event in events {
+        if event.run_id != run_id {
+            return Err(format!(
+                "事件 run_id ({}) 与目标 run_id ({run_id}) 不一致",
+                event.run_id
+            ));
+        }
+        if let Err(violations) = check_public_redaction(event) {
+            return Err(format!("脱敏校验未通过: {}", violations.join("; ")));
+        }
     }
+
     let dir = data_repo_root
         .join("data")
         .join("v1")
@@ -35,15 +80,55 @@ pub fn append_event_to_run_file(
         .join("runs")
         .join(year_month);
     fs::create_dir_all(&dir).map_err(|err| format!("创建目录失败: {err}"))?;
-    let path = dir.join(format!("{}.jsonl", event.run_id));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|err| format!("打开 JSONL 失败: {err}"))?;
-    let line = serde_json::to_string(event).map_err(|err| format!("序列化事件失败: {err}"))?;
-    writeln!(file, "{line}").map_err(|err| format!("写入 JSONL 失败: {err}"))?;
-    Ok(path)
+    let path = dir.join(format!("{run_id}.jsonl"));
+
+    let mut seen_ids = HashSet::new();
+    if path.exists() {
+        let existing = fs::read_to_string(&path)
+            .map_err(|err| format!("读取已有 JSONL {} 失败: {err}", path.display()))?;
+        for (idx, line) in existing.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed: ExistingEventId = serde_json::from_str(line).map_err(|err| {
+                format!(
+                    "解析已有 JSONL {} 第 {} 行失败: {err}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+            seen_ids.insert(parsed.ingest_event_id);
+        }
+    }
+
+    let mut to_write = Vec::new();
+    let mut skipped_duplicates = 0usize;
+    for event in events {
+        if seen_ids.insert(event.ingest_event_id.clone()) {
+            to_write.push(event);
+        } else {
+            skipped_duplicates += 1;
+        }
+    }
+
+    if !to_write.is_empty() {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|err| format!("打开 JSONL 失败: {err}"))?;
+        for event in &to_write {
+            let line =
+                serde_json::to_string(event).map_err(|err| format!("序列化事件失败: {err}"))?;
+            writeln!(file, "{line}").map_err(|err| format!("写入 JSONL 失败: {err}"))?;
+        }
+    }
+
+    Ok(AppendBatchStats {
+        path,
+        written: to_write.len(),
+        skipped_duplicates,
+    })
 }
 
 /// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
