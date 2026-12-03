@@ -227,6 +227,9 @@ pub enum EventPayload {
         ended_at_ms: Option<i64>,
         #[serde(default)]
         request_latency_ms: Option<u64>,
+        /// 运行级 API 耗时（如 Claude Code `result.duration_api_ms`），与单次 `request_latency_ms` 严格分离。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_api_duration_ms: Option<u64>,
         usage: NormalizedUsage,
         #[serde(default)]
         raw_usage: Option<Value>,

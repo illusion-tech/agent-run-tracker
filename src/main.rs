@@ -1243,9 +1243,21 @@ fn render_task_summary(s: &TaskSummary) {
         s.total_runs, s.failed_or_cancelled_runs, s.no_commit_runs
     );
     println!(
-        "Requests : single_model_requests={} cumulative_turn_snapshots={}",
-        s.single_model_requests, s.cumulative_turn_snapshots
+        "Requests : observed_per_request={} run_level_summaries={} cumulative_turn_snapshots={} (count_known={} latency_known={})",
+        s.single_model_requests,
+        s.run_level_usage_summaries,
+        s.cumulative_turn_snapshots,
+        s.request_count_known,
+        s.request_latency_known
     );
+    if let Some(api_ms) = s.run_api_duration_ms {
+        println!(
+            "Run API  : run_api_duration_ms={api_ms} (run-level aggregate, not per-request latency)"
+        );
+    }
+    if let Some(cost) = s.estimated_cost_usd {
+        println!("Cost Est : ${cost:.6} (sdk_estimated)");
+    }
     println!(
         "Tokens   : input={} (observed={}, cache_read={}, cache_write={})",
         format_opt_u64(s.input_tokens),

@@ -417,6 +417,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
                 started_at_ms: Some(ts_ms - 500),
                 ended_at_ms: Some(ts_ms),
                 request_latency_ms: Some(500),
+                run_api_duration_ms: None,
                 usage: NormalizedUsage {
                     input_tokens: Some(inp),
                     output_tokens: Some(outp),

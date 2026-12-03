@@ -194,6 +194,7 @@ pub fn parse_codex_jsonl(
                         started_at_ms: started_at,
                         ended_at_ms: ended_at,
                         request_latency_ms: latency_ms,
+                        run_api_duration_ms: None,
                         usage,
                         raw_usage: raw_usage_val,
                         cost_usd: None,

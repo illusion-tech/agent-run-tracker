@@ -509,6 +509,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
             started_at_ms: Some(1000),
             ended_at_ms: Some(2000),
             request_latency_ms: Some(1000),
+            run_api_duration_ms: None,
             usage: NormalizedUsage {
                 input_tokens: Some(100),
                 output_tokens: Some(20),

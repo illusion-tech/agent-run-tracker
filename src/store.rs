@@ -284,10 +284,20 @@ pub struct TaskSummary {
     pub observed_output_tokens: Option<u64>,
     pub reasoning_output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
-    /// 单次模型请求数（仅统计 `metric_mode = delta` 的逐请求事件，不把整轮累计快照算作单次请求）。
+    /// SDK/价目表估算成本汇总（仅纳入未抑制的 Run，绝不含私人实付账单）。
+    pub estimated_cost_usd: Option<f64>,
+    /// 运行级 API 耗时汇总（如 Claude Code `result.duration_api_ms`），与单次请求延迟严格分离。
+    pub run_api_duration_ms: Option<u64>,
+    /// 观测到的逐请求模型调用记录数（仅统计逐请求事件，不把整轮累计快照或运行级汇总算作单次请求）。
     pub single_model_requests: usize,
+    /// 运行级按模型汇总记录数（如 Claude Code `result.modelUsage`，不含逐请求证据）。
+    pub run_level_usage_summaries: usize,
     /// 累计轮次快照数（`metric_mode = cumulative_snapshot`）。
     pub cumulative_turn_snapshots: usize,
+    /// 实际模型请求次数是否已知（仅有运行级汇总或累计快照、缺少逐请求证据时为 `false`）。
+    pub request_count_known: bool,
+    /// 单次模型请求延迟是否已知（仅有运行级 API 耗时时为 `false`）。
+    pub request_latency_known: bool,
     pub effort_distribution: BTreeMap<String, usize>,
     pub tool_logical_calls: usize,
     pub tool_total_attempts: u64,
@@ -408,6 +418,7 @@ impl TelemetryDb {
                     request_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
                     native_message_id TEXT,
+                    source TEXT NOT NULL DEFAULT '',
                     model_id TEXT NOT NULL,
                     effective_effort TEXT,
                     scope TEXT NOT NULL,
@@ -416,6 +427,8 @@ impl TelemetryDb {
                     gap_reason TEXT,
                     missing_initial_baseline INTEGER NOT NULL DEFAULT 0,
                     request_latency_ms INTEGER,
+                    run_api_duration_ms INTEGER,
+                    cost_usd REAL,
                     input_tokens INTEGER,
                     cache_read_input_tokens INTEGER,
                     cache_write_input_tokens INTEGER,
@@ -641,7 +654,9 @@ impl TelemetryDb {
                 model_id,
                 effort,
                 request_latency_ms,
+                run_api_duration_ms,
                 usage,
+                cost_usd,
                 counter_stream,
                 provenance,
                 ..
@@ -693,16 +708,17 @@ impl TelemetryDb {
                 self.conn
                     .execute(
                         "INSERT OR IGNORE INTO requests (
-                            request_id, run_id, native_message_id, model_id, effective_effort,
+                            request_id, run_id, native_message_id, source, model_id, effective_effort,
                             scope, metric_mode, completeness, gap_reason, missing_initial_baseline,
-                            request_latency_ms,
+                            request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                             output_tokens, reasoning_output_tokens
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                         params![
                             request_id,
                             event.run_id,
                             native_message_id,
+                            provenance.source,
                             model_id,
                             effort.effective().map(|(val, _)| val),
                             scope_str(provenance.scope),
@@ -711,6 +727,8 @@ impl TelemetryDb {
                             provenance.gap_reason,
                             i64::from(missing_initial_baseline),
                             request_latency_ms.map(|v| v as i64),
+                            run_api_duration_ms.map(|v| v as i64),
+                            cost_usd,
                             effective_usage.input_tokens.map(|v| v as i64),
                             effective_usage.cache_read_input_tokens.map(|v| v as i64),
                             effective_usage.cache_write_input_tokens.map(|v| v as i64),
@@ -1089,9 +1107,14 @@ impl TelemetryDb {
 
         let mut per_run_self_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
         let mut per_run_tree_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
+        let mut per_run_tree_costs: BTreeMap<&str, f64> = BTreeMap::new();
+        let mut per_run_self_costs: BTreeMap<&str, f64> = BTreeMap::new();
+        let mut per_run_api_duration_ms: BTreeMap<&str, u64> = BTreeMap::new();
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
         let mut single_model_requests = 0usize;
+        let mut run_level_usage_summaries = 0usize;
         let mut cumulative_turn_snapshots = 0usize;
+        let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
         let mut run_has_incomplete_event: HashMap<&str, Vec<String>> = HashMap::new();
 
@@ -1099,8 +1122,10 @@ impl TelemetryDb {
             let mut rstmt = self
                 .conn
                 .prepare(
-                    "SELECT scope, metric_mode, completeness, gap_reason, missing_initial_baseline,
+                    "SELECT source, native_message_id, scope, metric_mode, completeness,
+                            gap_reason, missing_initial_baseline,
                             model_id, COALESCE(effective_effort, 'unspecified'),
+                            request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                             output_tokens, reasoning_output_tokens
                      FROM requests WHERE run_id = ?1",
@@ -1108,21 +1133,30 @@ impl TelemetryDb {
                 .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
             let rows = rstmt
                 .query_map(params![r.run_id], |row| {
-                    let scope: String = row.get(0)?;
-                    let metric_mode: String = row.get(1)?;
-                    let completeness: String = row.get(2)?;
-                    let gap_reason: Option<String> = row.get(3)?;
-                    let missing_baseline: bool = row.get::<_, i64>(4)? != 0;
-                    let model_id: String = row.get(5)?;
-                    let effort: String = row.get(6)?;
+                    let source: String = row.get(0)?;
+                    let native_message_id: Option<String> = row.get(1)?;
+                    let scope: String = row.get(2)?;
+                    let metric_mode: String = row.get(3)?;
+                    let completeness: String = row.get(4)?;
+                    let gap_reason: Option<String> = row.get(5)?;
+                    let missing_baseline: bool = row.get::<_, i64>(6)? != 0;
+                    let model_id: String = row.get(7)?;
+                    let effort: String = row.get(8)?;
+                    let request_latency_ms: Option<u64> =
+                        row.get::<_, Option<i64>>(9)?.map(|v| v as u64);
+                    let run_api_duration_ms: Option<u64> =
+                        row.get::<_, Option<i64>>(10)?.map(|v| v as u64);
+                    let cost_usd: Option<f64> = row.get(11)?;
                     let usage = NormalizedUsage {
-                        input_tokens: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                        input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                        cache_read_input_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
+                        cache_write_input_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                        output_tokens: row.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+                        reasoning_output_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
                     };
                     Ok((
+                        source,
+                        native_message_id,
                         scope,
                         metric_mode,
                         completeness,
@@ -1130,12 +1164,17 @@ impl TelemetryDb {
                         missing_baseline,
                         model_id,
                         effort,
+                        request_latency_ms,
+                        run_api_duration_ms,
+                        cost_usd,
                         usage,
                     ))
                 })
                 .map_err(|err| format!("查询 requests 失败: {err}"))?;
             for item in rows {
                 let (
+                    source,
+                    native_message_id,
                     scope,
                     metric_mode,
                     completeness,
@@ -1143,12 +1182,32 @@ impl TelemetryDb {
                     missing_baseline,
                     model_id,
                     effort,
+                    request_latency_ms,
+                    run_api_duration_ms,
+                    cost_usd,
                     usage,
                 ) = item.map_err(|err| format!("读取 requests 失败: {err}"))?;
-                if metric_mode == "cumulative_snapshot" {
+                let is_cumulative = metric_mode == "cumulative_snapshot";
+                let is_run_level_summary = !is_cumulative
+                    && scope == "run_tree"
+                    && (source == "claude_code_stream_json" || native_message_id.is_none());
+                if is_cumulative {
                     cumulative_turn_snapshots += 1;
+                } else if is_run_level_summary {
+                    run_level_usage_summaries += 1;
                 } else {
                     single_model_requests += 1;
+                    if request_latency_ms.is_some() {
+                        observed_request_latency_count += 1;
+                    }
+                }
+                if let Some(api_ms) = run_api_duration_ms {
+                    let entry = per_run_api_duration_ms
+                        .entry(r.run_id.as_str())
+                        .or_insert(0);
+                    if api_ms > *entry {
+                        *entry = api_ms;
+                    }
                 }
                 if missing_baseline {
                     run_has_missing_baseline.insert(r.run_id.as_str());
@@ -1168,11 +1227,17 @@ impl TelemetryDb {
                         .entry(r.run_id.as_str())
                         .or_default()
                         .push(usage);
+                    if let Some(cost) = cost_usd {
+                        *per_run_tree_costs.entry(r.run_id.as_str()).or_insert(0.0) += cost;
+                    }
                 } else {
                     per_run_self_requests
                         .entry(r.run_id.as_str())
                         .or_default()
                         .push(usage);
+                    if let Some(cost) = cost_usd {
+                        *per_run_self_costs.entry(r.run_id.as_str()).or_insert(0.0) += cost;
+                    }
                 }
             }
         }
@@ -1444,6 +1509,29 @@ impl TelemetryDb {
             });
         }
 
+        let mut estimated_cost_usd: Option<f64> = None;
+        let mut run_api_duration_ms: Option<u64> = None;
+        for &id in &included_run_ids {
+            if let Some(&cost) = per_run_tree_costs
+                .get(id)
+                .or_else(|| per_run_self_costs.get(id))
+            {
+                estimated_cost_usd = Some(estimated_cost_usd.unwrap_or(0.0) + cost);
+            }
+            if let Some(&api_ms) = per_run_api_duration_ms.get(id) {
+                run_api_duration_ms = Some(run_api_duration_ms.unwrap_or(0) + api_ms);
+            }
+        }
+
+        let request_count_known = single_model_requests > 0
+            && run_level_usage_summaries == 0
+            && cumulative_turn_snapshots == 0;
+        let request_latency_known =
+            observed_request_latency_count > 0 && run_level_usage_summaries == 0;
+        if single_model_requests == 0 && run_level_usage_summaries > 0 {
+            coverage_warnings.push("观测到 0 条逐请求记录，实际请求数与单次延迟未知".to_string());
+        }
+
         Ok(TaskSummary {
             task_id: task_id.to_string(),
             total_runs: runs.len(),
@@ -1458,8 +1546,13 @@ impl TelemetryDb {
             observed_output_tokens,
             reasoning_output_tokens,
             total_tokens,
+            estimated_cost_usd,
+            run_api_duration_ms,
             single_model_requests,
+            run_level_usage_summaries,
             cumulative_turn_snapshots,
+            request_count_known,
+            request_latency_known,
             effort_distribution,
             tool_logical_calls,
             tool_total_attempts,

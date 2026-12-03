@@ -70,6 +70,7 @@ const REQUEST_COMPLETED_KEYS: &[&str] = &[
     "started_at_ms",
     "ended_at_ms",
     "request_latency_ms",
+    "run_api_duration_ms",
     "usage",
     "raw_usage",
     "cost_usd",
