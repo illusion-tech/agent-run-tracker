@@ -1,0 +1,509 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agent_run_tracker::schema::{
+    Completeness, CounterStreamKey, EffortTriple, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, NormalizedUsage, Provenance, RunRole, RunStatus, SCHEMA_VERSION,
+};
+use agent_run_tracker::store::{TelemetryDb, append_event_to_run_file};
+use serde_json::Value;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "art-cli-workflow-{label}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn art_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_art")
+}
+
+fn run_art(cwd: &Path, config_path: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(art_bin())
+        .current_dir(cwd)
+        .env("ART_CONFIG", config_path)
+        .args(args)
+        .output()
+        .expect("spawn art binary")
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn full_art_cli_workflow_with_active_run_and_json_output() {
+    let tmp = temp_dir("workflow");
+    let git_repo = tmp.join("work-repo");
+    let data_repo = tmp.join("data-repo");
+    let config_path = tmp.join("art-config.json");
+    let db_path = tmp.join("cache.sqlite");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::create_dir_all(&data_repo).unwrap();
+
+    // Initialize isolated git repository with an initial commit.
+    run_git(&git_repo, &["init", "-b", "main"]);
+    run_git(&git_repo, &["config", "user.name", "Test Agent"]);
+    run_git(&git_repo, &["config", "user.email", "test@example.com"]);
+    fs::write(git_repo.join("README.md"), "hello\n").unwrap();
+    run_git(&git_repo, &["add", "."]);
+    run_git(&git_repo, &["commit", "-m", "chore: initial"]);
+
+    // 1. art init
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "init",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(init_json["ok"], true);
+    assert_eq!(init_json["repo"], "demo");
+
+    // 2. art new-id
+    let out = run_art(&git_repo, &config_path, &["--json", "new-id"]);
+    assert!(out.status.success());
+    let new_id_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(new_id_json["run_id"].as_str().unwrap().starts_with("run_"));
+
+    // 3. art run start (sets worktree active run)
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "run",
+            "start",
+            "--task",
+            "issue#42",
+            "--role",
+            "implementation",
+            "--harness",
+            "openai/codex/cli",
+            "--harness-version",
+            "0.1.0",
+            "--year-month",
+            "2026-04",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "run start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run_id = start_json["run_id"].as_str().unwrap().to_string();
+
+    // 4. art run status
+    let out = run_art(&git_repo, &config_path, &["--json", "run", "status"]);
+    assert!(out.status.success());
+    let status_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status_json["active"]["run_id"], run_id);
+
+    // 5. art ingest inspect codex (dry-run)
+    let codex_log = tmp.join("codex.jsonl");
+    fs::write(
+        &codex_log,
+        concat!(
+            r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"high","usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":300,"reasoning_output_tokens":50}}"#,
+            "\n",
+            r#"{"timestamp":1712000012000,"type":"item.completed","item":{"id":"tc_1","type":"command_execution","name":"cargo_test","status":"completed","duration_ms":1200}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "inspect",
+            "codex",
+            "--file",
+            codex_log.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let inspect_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(inspect_json["ok"], true);
+    assert_eq!(inspect_json["dry_run"], true);
+    assert_eq!(inspect_json["requests"], 1);
+    assert_eq!(inspect_json["tools"], 1);
+
+    // 6. art ingest codex (uses active run automatically)
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--file",
+            codex_log.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "ingest codex failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ingest_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ingest_json["events_written"], 2);
+
+    // Make a feature commit with Agent-Run trailer and link it.
+    run_git(&git_repo, &["checkout", "-b", "feat/42"]);
+    fs::write(git_repo.join("lib.rs"), "pub fn f() -> u32 { 42 }\n").unwrap();
+    run_git(&git_repo, &["add", "."]);
+    let msg = format!("feat: add f\n\nAgent-Run: {run_id}\n");
+    run_git(&git_repo, &["commit", "-m", &msg]);
+
+    // 7. art run link-commit
+    let out = run_art(&git_repo, &config_path, &["--json", "run", "link-commit"]);
+    assert!(
+        out.status.success(),
+        "link-commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 8. art run end (clears active run)
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "run", "end", "--status", "succeeded"],
+    );
+    assert!(
+        out.status.success(),
+        "run end failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Active run should now be cleared.
+    let out = run_art(&git_repo, &config_path, &["--json", "run", "status"]);
+    assert!(out.status.success());
+    let status_after: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(status_after["active"].is_null());
+
+    // 9. art sync pr & art sync task & art sync rebuild
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "sync",
+            "pr",
+            "--pr",
+            "101",
+            "--pr-range",
+            "main..feat/42",
+            "--main-range",
+            "main..feat/42",
+            "--task",
+            "issue#42",
+            "--rework-rounds",
+            "1",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "sync pr failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json", "sync", "task", "--issue", "42", "--task", "issue#42", "--status", "closed",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "sync task failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run_art(&git_repo, &config_path, &["--json", "sync", "rebuild"]);
+    assert!(
+        out.status.success(),
+        "sync rebuild failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(db_path.exists());
+
+    // 10. art run list & art report {task, summary, doctor}
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "run", "list", "--task", "issue#42"],
+    );
+    assert!(out.status.success());
+    let list_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list_json.as_array().unwrap().len(), 1);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "report", "task", "issue#42"],
+    );
+    assert!(out.status.success());
+    let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(task_json["total_runs"], 1);
+    assert_eq!(task_json["input_tokens"], 1000);
+    assert_eq!(task_json["output_tokens"], 300);
+    assert_eq!(task_json["tool_logical_calls"], 1);
+    assert_eq!(task_json["effort_distribution"]["openai/gpt-5.4[high]"], 1);
+
+    // Human-readable report should also succeed cleanly.
+    let out = run_art(&git_repo, &config_path, &["report", "task", "issue#42"]);
+    assert!(out.status.success());
+    let task_text = String::from_utf8_lossy(&out.stdout);
+    assert!(task_text.contains("Task: issue#42"));
+
+    let out = run_art(&git_repo, &config_path, &["--json", "report", "summary"]);
+    assert!(out.status.success());
+    let summary_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary_json["total_tasks"], 1);
+    assert_eq!(summary_json["total_runs"], 1);
+
+    let out = run_art(&git_repo, &config_path, &["--json", "report", "doctor"]);
+    assert!(out.status.success());
+    let doctor_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doctor_json["completeness_gaps"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(
+        doctor_json["unresolved_commits"].as_array().unwrap().len(),
+        0
+    );
+
+    // 11. art validate -> exit 0
+    let out = run_art(&git_repo, &config_path, &["--json", "validate"]);
+    assert_eq!(out.status.code(), Some(0));
+    let val_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val_json["ok"], true);
+}
+
+#[test]
+fn validate_returns_exit_code_2_on_redaction_violation() {
+    let tmp = temp_dir("validate-fail");
+    let data_repo = tmp.join("bad-data");
+    let config_path = tmp.join("art-config.json");
+    let run_dir = data_repo
+        .join("data")
+        .join("v1")
+        .join("repos")
+        .join("demo")
+        .join("runs")
+        .join("2026-04");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    // Write an unredacted JSONL line with a secret-like token and billed_actual directly to disk.
+    let bad_event = r#"{"schema_version":1,"ingest_event_id":"bad:1","native_event_id":null,"run_id":"run_01k6z8f7q2w9x4m3n5p6q7r8s9","recorded_at_ms":1712000000000,"event_type":"run_ended","status":"failed","ended_at_ms":1712000005000,"run_wall_time_ms":5000,"cost_usd":1.23,"cost_basis":"billed_actual","provenance":{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"leaked sk-1234567890abcdefghij","adapter_version":"0.2.0"}}"#;
+    fs::write(
+        run_dir.join("run_01k6z8f7q2w9x4m3n5p6q7r8s9.jsonl"),
+        format!("{bad_event}\n"),
+    )
+    .unwrap();
+
+    let out = run_art(
+        &tmp,
+        &config_path,
+        &["validate", data_repo.to_str().unwrap()],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit code 2, got {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn counter_stream_baselines_persist_across_sqlite_reopen() {
+    let tmp = temp_dir("persist-baselines");
+    let db_path = tmp.join("persisted.sqlite");
+    let data_repo = tmp.join("data-repo");
+    let run_id = "run_01k6z8f7q2w9x4m3n5p6q7r8s9";
+
+    let started = EventEnvelope {
+        schema_version: SCHEMA_VERSION,
+        ingest_event_id: "persist:start".to_string(),
+        native_event_id: None,
+        run_id: run_id.to_string(),
+        recorded_at_ms: 1_000,
+        payload: EventPayload::RunStarted {
+            task_id: Some("issue#99".to_string()),
+            parent_run_id: None,
+            role: RunRole::Implementation,
+            harness_id: "openai/codex/cli".to_string(),
+            harness_version: "0.1.0".to_string(),
+            session_id: "sess_persist".to_string(),
+            base_oid: None,
+            service_tier: None,
+            started_at_ms: 1_000,
+            provenance: Provenance {
+                source: "art_cli".to_string(),
+                producer_instance_id: run_id.to_string(),
+                metric_mode: MetricMode::Delta,
+                scope: MetricScope::RunSelf,
+                completeness: Completeness::Complete,
+                gap_reason: None,
+                adapter_version: "0.2.0".to_string(),
+            },
+        },
+    };
+
+    let make_cumulative_req = |idx: u32, ts_ms: i64, inp: u64, outp: u64| {
+        let mut dims = BTreeMap::new();
+        dims.insert("model".to_string(), "openai/gpt-5.4".to_string());
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            ingest_event_id: format!("persist:req:{idx}"),
+            native_event_id: None,
+            run_id: run_id.to_string(),
+            recorded_at_ms: ts_ms,
+            payload: EventPayload::RequestCompleted {
+                request_id: format!("{run_id}:req_{idx}"),
+                native_message_id: None,
+                model_id: "openai/gpt-5.4".to_string(),
+                raw_model_id: "gpt-5.4".to_string(),
+                effort: EffortTriple {
+                    configured_effort: None,
+                    requested_effort: None,
+                    reported_effort: Some("high".to_string()),
+                },
+                status: RunStatus::Succeeded,
+                started_at_ms: ts_ms - 500,
+                ended_at_ms: ts_ms,
+                request_latency_ms: 500,
+                usage: NormalizedUsage {
+                    input_tokens: Some(inp),
+                    output_tokens: Some(outp),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    reasoning_output_tokens: Some(0),
+                },
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: Some(Box::new(CounterStreamKey {
+                    source: "codex".to_string(),
+                    producer_instance_id: "proc_1".to_string(),
+                    scope: "session_total".to_string(),
+                    owner_id: "sess_persist".to_string(),
+                    metric_name: "token.usage".to_string(),
+                    dimensions_canonical: dims,
+                    counter_start_time: "1000".to_string(),
+                })),
+                provenance: Provenance {
+                    source: "codex".to_string(),
+                    producer_instance_id: "proc_1".to_string(),
+                    metric_mode: MetricMode::CumulativeSnapshot,
+                    scope: MetricScope::SessionTotal,
+                    completeness: Completeness::Complete,
+                    gap_reason: None,
+                    adapter_version: "0.2.0".to_string(),
+                },
+            },
+        }
+    };
+
+    let req1 = make_cumulative_req(1, 2_000, 1_000, 200);
+    let req2 = make_cumulative_req(2, 3_000, 1_600, 450);
+    let ended = EventEnvelope {
+        schema_version: SCHEMA_VERSION,
+        ingest_event_id: "persist:end".to_string(),
+        native_event_id: None,
+        run_id: run_id.to_string(),
+        recorded_at_ms: 4_000,
+        payload: EventPayload::RunEnded {
+            status: RunStatus::Succeeded,
+            ended_at_ms: 4_000,
+            run_wall_time_ms: 3_000,
+            known_wait_time_ms: None,
+            usage_summary: None,
+            raw_usage: None,
+            cost_usd: None,
+            cost_basis: None,
+            provenance: Provenance {
+                source: "art_cli".to_string(),
+                producer_instance_id: run_id.to_string(),
+                metric_mode: MetricMode::Delta,
+                scope: MetricScope::RunSelf,
+                completeness: Completeness::Complete,
+                gap_reason: None,
+                adapter_version: "0.2.0".to_string(),
+            },
+        },
+    };
+
+    // Persist JSONL source of truth.
+    for ev in [&started, &req1, &req2, &ended] {
+        append_event_to_run_file(&data_repo, "demo", "2026-04", ev).unwrap();
+    }
+
+    // Process 1: ingest start + req1 into disk SQLite, then drop connection.
+    {
+        let mut db = TelemetryDb::open(&db_path).unwrap();
+        db.ingest_events(&[started.clone(), req1.clone()]).unwrap();
+    }
+
+    // Process 2: reopen disk SQLite and ingest req2 + end.
+    let incremental_summary = {
+        let mut db = TelemetryDb::open(&db_path).unwrap();
+        db.ingest_events(&[req2.clone(), ended.clone()]).unwrap();
+        db.task_summary("issue#99").unwrap()
+    };
+
+    // Compare against a clean in-memory rebuild from JSONL.
+    let mut fresh = TelemetryDb::open_in_memory().unwrap();
+    fresh
+        .load_repo_dir(&data_repo.join("data/v1/repos/demo"))
+        .unwrap();
+    let rebuilt_summary = fresh.task_summary("issue#99").unwrap();
+
+    assert_eq!(incremental_summary.input_tokens, Some(1_600));
+    assert_eq!(incremental_summary.output_tokens, Some(450));
+    assert_eq!(incremental_summary, rebuilt_summary);
+}

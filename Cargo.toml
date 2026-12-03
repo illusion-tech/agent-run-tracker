@@ -1,11 +1,15 @@
 [package]
 name = "agent-run-tracker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Trustworthy CLI for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories."
+description = "Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories."
 license = "Apache-2.0"
 repository = "https://github.com/illusion-tech/agent-run-tracker"
+
+[[bin]]
+name = "art"
+path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

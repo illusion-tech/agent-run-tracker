@@ -284,3 +284,15 @@ pub struct CommitOidMapping {
     #[serde(default)]
     pub unresolved_reason: Option<String>,
 }
+
+/// 无 PR 的纯调研/评审工作项闭环记录（落盘至 `tasks/<bucket>/task-<n>.json`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskClosureRecord {
+    pub schema_version: u32,
+    pub repo: String,
+    pub task_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub recorded_at_ms: i64,
+}

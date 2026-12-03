@@ -1,6 +1,7 @@
-//! `agent-run-tracker` 核心库：供 CLI 与集成测试共用。
+//! `agent-run-tracker` (`art`) 核心库：供 CLI 与集成测试共用。
 
 pub mod adapters;
+pub mod config;
 pub mod dedup;
 pub mod git_sync;
 pub mod redaction;

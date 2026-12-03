@@ -1,112 +1,1297 @@
-//! `agent-run-tracker` CLI 入口。
+//! `art` (`agent-run-tracker`) CLI 入口。
+//!
+//! 退出码约定：
+//! - `0`：成功
+//! - `1`：运行时 / IO / 参数错误
+//! - `2`：契约或公开脱敏校验失败
 
-use std::path::PathBuf;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
 
-use agent_run_tracker::run_id::generate_run_id;
-use agent_run_tracker::store::TelemetryDb;
+use agent_run_tracker::adapters::{claude_code, codex};
+use agent_run_tracker::config::{
+    ActiveRun, UserConfig, clear_active_run, current_head_oid, load_active_run, load_user_config,
+    resolve_data_repo, resolve_repo_name, save_active_run, save_user_config,
+};
+use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::redaction::check_public_redaction;
+use agent_run_tracker::run_id::{generate_run_id, validate_run_id};
+use agent_run_tracker::schema::{
+    CommitLinkRole, Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope,
+    PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
+};
+use agent_run_tracker::store::{
+    DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, append_event_to_run_file,
+    write_pr_sync_file, write_task_closure_file,
+};
 use agent_run_tracker::validate::validate_data_repo;
+
+#[derive(Debug)]
+struct GlobalOpts {
+    data_repo: Option<PathBuf>,
+    repo: Option<String>,
+    json: bool,
+    quiet: bool,
+}
+
+#[derive(Debug)]
+enum CliError {
+    Runtime(String),
+    Validation(String),
+}
+
+impl From<String> for CliError {
+    fn from(value: String) -> Self {
+        Self::Runtime(value)
+    }
+}
 
 #[derive(Parser)]
 #[command(
-    name = "agent-run-tracker",
+    name = "art",
     version,
-    about = "Trustworthy CLI for collecting, deduplicating, redacting, and summarizing AI coding agent runs."
+    about = "Agent Run Tracker — 可信采集、去重脱敏与任务级汇总 CLI"
 )]
 struct Cli {
+    /// 公开或本地 JSONL 数据仓根目录（覆盖用户配置与 ART_DATA_REPO）。
+    #[arg(long, global = true)]
+    data_repo: Option<PathBuf>,
+
+    /// 目标业务仓库名（例如 laneflow；覆盖用户配置与 ART_REPO）。
+    #[arg(long, global = true)]
+    repo: Option<String>,
+
+    /// 输出结构化 JSON，供 Agent 与脚本消费。
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// 静默常规提示输出。
+    #[arg(short, long, global = true)]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 初始化本机默认配置（绑定默认数据仓路径与仓库名）。
+    Init {
+        /// 默认 JSONL 数据仓根目录。
+        #[arg(long)]
+        data_repo: PathBuf,
+        /// 默认目标仓库名。
+        #[arg(long, default_value = "laneflow")]
+        repo: String,
+        /// 可选本地 SQLite 缓存路径。
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// 生成一个新的符合契约 §3.1 规范的 `run_<26 位小写 ULID>`。
     NewId,
+
+    /// Run 生命周期管理（自动感知当前 Git worktree 的活动 Run）。
+    Run {
+        #[command(subcommand)]
+        action: RunCommand,
+    },
+
+    /// 从 Harness 官方出口导入、归一化、脱敏并落盘事件。
+    Ingest {
+        #[command(subcommand)]
+        action: IngestCommand,
+    },
+
+    /// 与 Git / PR / 本地 SQLite 缓存同步。
+    Sync {
+        #[command(subcommand)]
+        action: SyncCommand,
+    },
+
+    /// 质量、投入、交付速度与覆盖率统计报告。
+    Report {
+        #[command(subcommand)]
+        action: ReportCommand,
+    },
+
     /// 校验公开 JSONL 数据仓的 Schema、文件名一致性、脱敏红线与幂等键唯一性。
     Validate {
-        /// 数据仓根目录（包含 `data/v1/...`）。
-        #[arg(default_value = ".")]
-        data_repo: PathBuf,
+        /// 数据仓根目录（缺省时取 --data-repo 或当前目录）。
+        data_repo: Option<PathBuf>,
     },
-    /// 从数据仓目录全量重建本地 SQLite 索引并按 Task 输出汇总。
-    Report {
-        /// 单个仓库数据目录（例如 `<data-repo>/data/v1/repos/laneflow`）。
-        repo_data_dir: PathBuf,
-        /// 目标工作项 ID（例如 `gh:illusion-tech/laneflow#1682`）。
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliRunRole {
+    Implementation,
+    Review,
+    Research,
+    Verification,
+    Triage,
+}
+
+impl From<CliRunRole> for RunRole {
+    fn from(value: CliRunRole) -> Self {
+        match value {
+            CliRunRole::Implementation => RunRole::Implementation,
+            CliRunRole::Review => RunRole::Review,
+            CliRunRole::Research => RunRole::Research,
+            CliRunRole::Verification => RunRole::Verification,
+            CliRunRole::Triage => RunRole::Triage,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliRunStatus {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Aborted,
+    Incomplete,
+}
+
+impl From<CliRunStatus> for RunStatus {
+    fn from(value: CliRunStatus) -> Self {
+        match value {
+            CliRunStatus::Succeeded => RunStatus::Succeeded,
+            CliRunStatus::Failed => RunStatus::Failed,
+            CliRunStatus::Cancelled => RunStatus::Cancelled,
+            CliRunStatus::Aborted => RunStatus::Aborted,
+            CliRunStatus::Incomplete => RunStatus::Incomplete,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliCompleteness {
+    Complete,
+    Partial,
+    Unknown,
+}
+
+impl From<CliCompleteness> for Completeness {
+    fn from(value: CliCompleteness) -> Self {
+        match value {
+            CliCompleteness::Complete => Completeness::Complete,
+            CliCompleteness::Partial => Completeness::Partial,
+            CliCompleteness::Unknown => Completeness::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliLinkRole {
+    PrimaryAuthor,
+    Contributing,
+}
+
+impl From<CliLinkRole> for CommitLinkRole {
+    fn from(value: CliLinkRole) -> Self {
+        match value {
+            CliLinkRole::PrimaryAuthor => CommitLinkRole::PrimaryAuthor,
+            CliLinkRole::Contributing => CommitLinkRole::Contributing,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliAdapterKind {
+    Codex,
+    ClaudeCode,
+}
+
+#[derive(Subcommand)]
+enum RunCommand {
+    /// 发号 `run_<ulid>`、写入 `run_started` 并激活当前 worktree 上下文。
+    Start {
+        /// 关联工作项 ID（如 `gh:illusion-tech/laneflow#1684`）。
+        #[arg(long)]
+        task: Option<String>,
+        /// 运行角色。
+        #[arg(long, value_enum, default_value_t = CliRunRole::Implementation)]
+        role: CliRunRole,
+        /// 已登记 Harness 规范 ID（如 `openai/codex/cli`）。
+        #[arg(long)]
+        harness: String,
+        /// Harness 版本号。
+        #[arg(long, default_value = "unknown")]
+        harness_version: String,
+        /// 可选父 Run ID（子 Agent 场景）。
+        #[arg(long)]
+        parent: Option<String>,
+        /// 会话 ID（缺省时自动生成）。
+        #[arg(long)]
+        session: Option<String>,
+        /// 目标年月分桶（`YYYY-MM`，缺省按当前 UTC 日期计算）。
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 查看当前 worktree 的活动 Run 上下文。
+    Status,
+
+    /// 将提交关联到当前（或指定）Run。
+    LinkCommit {
+        /// 原始提交 OID（缺省取当前目录 Git HEAD）。
+        #[arg(long)]
+        oid: Option<String>,
+        /// 关联 PR 编号。
+        #[arg(long)]
+        pr: Option<u64>,
+        /// 关联角色（主运行作者或辅助贡献）。
+        #[arg(long, value_enum, default_value_t = CliLinkRole::PrimaryAuthor)]
+        role: CliLinkRole,
+        /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
+        #[arg(long)]
+        run: Option<String>,
+        /// 显式指定年月分桶（显式传 --run 时必填）。
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 结束当前（或指定）Run，写入终态并清除活动指针。
+    End {
+        /// 终态。
+        #[arg(long, value_enum)]
+        status: CliRunStatus,
+        /// 采集完整度。
+        #[arg(long, value_enum, default_value_t = CliCompleteness::Complete)]
+        completeness: CliCompleteness,
+        /// 采集缺口原因（completeness 非 complete 时建议填写）。
+        #[arg(long)]
+        gap_reason: Option<String>,
+        /// 已知等待耗时（毫秒，如审批/CI 等待）。
+        #[arg(long)]
+        known_wait_ms: Option<u64>,
+        /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
+        #[arg(long)]
+        run: Option<String>,
+        /// 显式指定年月分桶（显式传 --run 时必填）。
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 列出历史 Run（可按 task、status 过滤）。
+    List {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum IngestCommand {
+    /// 导入 Codex CLI JSONL 日志并追加到对应 Run 文件。
+    Codex {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = "codex-proc-1")]
+        producer_id: String,
+        #[arg(long, default_value = "0")]
+        counter_start: String,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 导入 Claude Code OTel / Agent SDK JSONL 导出并追加到对应 Run 文件。
+    ClaudeCode {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = "claude-proc-1")]
+        producer_id: String,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 只解析与脱敏预检，不落盘（dry-run）。
+    Inspect {
+        #[arg(value_enum)]
+        adapter: CliAdapterKind,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value = "run_01kbg8m2q4r6t8v9x0z2b4d6f8")]
+        run: String,
+        #[arg(long, default_value = "inspect-session")]
+        session: String,
+        #[arg(long, default_value = "inspect-proc")]
+        producer_id: String,
+        #[arg(long, default_value = "0")]
+        counter_start: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncCommand {
+    /// 对齐最终入队 PR 提交序列与合入 main 后的提交序列，写入 `prs/<bucket>/pr-<n>.json`。
+    Pr {
+        #[arg(long)]
+        pr: u64,
+        /// 目标业务 Git 仓库路径（缺省取当前目录）。
+        #[arg(long)]
+        git_repo: Option<PathBuf>,
+        /// 最终入队 PR 分支范围（例如 `base..pr-head`）。
+        #[arg(long)]
+        pr_range: String,
+        /// 合入 main 后的提交范围（例如 `main_before..main_after`）。
+        #[arg(long)]
+        main_range: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        rework_rounds: u32,
+        #[arg(long)]
+        first_review_passed: Option<bool>,
+    },
+
+    /// 记录无 PR 的纯调研/评审 Task 闭环状态到 `tasks/<bucket>/task-<n>.json`。
+    Task {
+        #[arg(long)]
+        issue: u64,
+        #[arg(long)]
+        task: String,
+        #[arg(long, default_value = "closed")]
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+
+    /// 删除并从 JSONL 全量幂等重建本地 SQLite 索引缓存。
+    Rebuild {
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReportCommand {
+    /// 输出单个 Task 的全景报告（质量 / 投入 / 耗时 / 覆盖率）。
+    Task {
         task_id: String,
-        /// 可选本地 SQLite 缓存路径；缺省使用内存库。
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// 输出全局与按模型/档位分组的汇总统计。
+    Summary {
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// 诊断数据缺口（非 complete 运行与未解析 main_oid 的提交）。
+    Doctor {
         #[arg(long)]
         db: Option<PathBuf>,
     },
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+    match execute(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("error: {err}");
+        Err(CliError::Runtime(msg)) => {
+            if json_mode {
+                eprintln!(
+                    "{}",
+                    json!({ "ok": false, "kind": "runtime", "error": msg })
+                );
+            } else {
+                eprintln!("error: {msg}");
+            }
             ExitCode::FAILURE
+        }
+        Err(CliError::Validation(msg)) => {
+            if json_mode {
+                eprintln!(
+                    "{}",
+                    json!({ "ok": false, "kind": "validation", "error": msg })
+                );
+            } else {
+                eprintln!("validation error: {msg}");
+            }
+            ExitCode::from(2)
         }
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
-    match cli.command {
-        Commands::NewId => {
-            println!("{}", generate_run_id()?);
-            Ok(())
-        }
-        Commands::Validate { data_repo } => {
-            let report = validate_data_repo(&data_repo)?;
-            if report.errors.is_empty() {
-                println!(
-                    "validate ok: files={}, events={}",
-                    report.files_checked, report.events_checked
-                );
-                Ok(())
-            } else {
-                for err in &report.errors {
-                    eprintln!("- {err}");
-                }
-                Err(format!("校验失败：共 {} 项违规", report.errors.len()))
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 将 Unix 毫秒时间戳转为 UTC `YYYY-MM`（无外部日期库依赖的公历换算）。
+fn utc_year_month(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    // Howard Hinnant civil_from_days 算法
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}")
+}
+
+fn format_opt_u64(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "n/a".to_string(),
+    }
+}
+
+fn format_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn load_db_for_query(
+    data_repo: &Path,
+    repo: &str,
+    db_opt: Option<&Path>,
+    cfg: &UserConfig,
+) -> Result<(TelemetryDb, usize), CliError> {
+    let repo_dir = data_repo.join("data").join("v1").join("repos").join(repo);
+    let effective_db = db_opt
+        .map(Path::to_path_buf)
+        .or_else(|| cfg.default_db_path.clone());
+    let mut store = match effective_db {
+        Some(path) => {
+            if path.exists() {
+                fs::remove_file(&path)
+                    .map_err(|err| CliError::Runtime(format!("清理旧缓存失败: {err}")))?;
             }
+            TelemetryDb::open(&path)?
         }
-        Commands::Report {
-            repo_data_dir,
-            task_id,
+        None => TelemetryDb::open_in_memory()?,
+    };
+    let count = store.load_repo_dir(&repo_dir)?;
+    Ok((store, count))
+}
+
+fn execute(cli: Cli) -> Result<(), CliError> {
+    let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
+    let cfg = load_user_config()?;
+    let opts = GlobalOpts {
+        data_repo: cli.data_repo,
+        repo: cli.repo,
+        json: cli.json,
+        quiet: cli.quiet,
+    };
+
+    match cli.command {
+        Commands::Init {
+            data_repo,
+            repo,
             db,
         } => {
-            let mut store = match db {
-                Some(path) => {
-                    if path.exists() {
-                        std::fs::remove_file(&path)
-                            .map_err(|err| format!("清理旧 SQLite 缓存失败: {err}"))?;
-                    }
-                    TelemetryDb::open(&path)?
-                }
-                None => TelemetryDb::open_in_memory()?,
+            let new_cfg = UserConfig {
+                default_data_repo: Some(data_repo.clone()),
+                default_repo: Some(repo.clone()),
+                default_db_path: db.clone(),
             };
-            let ingested = store.load_repo_dir(&repo_data_dir)?;
-            let summary = store.task_summary(&task_id)?;
-            println!(
-                "task={} events_ingested={} runs={} complete={} failed_or_cancelled={} no_commit={} input_tokens={:?} output_tokens={:?} total_tokens={:?} tool_calls={} tool_attempts={} tool_cumulative_ms={} tool_active_ms={}",
-                summary.task_id,
-                ingested,
-                summary.total_runs,
-                summary.complete_runs,
-                summary.failed_or_cancelled_runs,
-                summary.no_commit_runs,
-                summary.input_tokens,
-                summary.output_tokens,
-                summary.total_tokens,
-                summary.tool_logical_calls,
-                summary.tool_total_attempts,
-                summary.tool_cumulative_time_ms,
-                summary.tool_active_time_ms,
-            );
+            let saved = save_user_config(&new_cfg)?;
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "config_path": saved,
+                        "data_repo": data_repo,
+                        "repo": repo,
+                        "db": db,
+                    })
+                );
+            } else if !opts.quiet {
+                println!("Initialized art config: {}", saved.display());
+                println!("  data_repo : {}", data_repo.display());
+                println!("  repo      : {repo}");
+                if let Some(db_path) = db {
+                    println!("  db_cache  : {}", db_path.display());
+                }
+            }
             Ok(())
         }
+
+        Commands::NewId => {
+            let id = generate_run_id()?;
+            if opts.json {
+                println!("{}", json!({ "run_id": id }));
+            } else {
+                println!("{id}");
+            }
+            Ok(())
+        }
+
+        Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
+        Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
+        Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
+        Commands::Report { action } => handle_report(action, &cfg, &opts),
+
+        Commands::Validate { data_repo } => {
+            let target = match data_repo.or(opts.data_repo).or(cfg.default_data_repo) {
+                Some(p) => p,
+                None => PathBuf::from("."),
+            };
+            let report = validate_data_repo(&target)?;
+            if report.errors.is_empty() {
+                if opts.json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "files_checked": report.files_checked,
+                            "events_checked": report.events_checked,
+                            "errors": [],
+                        })
+                    );
+                } else if !opts.quiet {
+                    println!(
+                        "validate ok: files={}, events={}",
+                        report.files_checked, report.events_checked
+                    );
+                }
+                Ok(())
+            } else {
+                if opts.json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "files_checked": report.files_checked,
+                            "events_checked": report.events_checked,
+                            "errors": report.errors,
+                        })
+                    );
+                } else {
+                    for err in &report.errors {
+                        eprintln!("- {err}");
+                    }
+                }
+                Err(CliError::Validation(format!(
+                    "校验失败：共 {} 项违规",
+                    report.errors.len()
+                )))
+            }
+        }
+    }
+}
+
+fn handle_run(
+    action: RunCommand,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    match action {
+        RunCommand::Start {
+            task,
+            role,
+            harness,
+            harness_version,
+            parent,
+            session,
+            year_month,
+        } => {
+            if let Some(ref p) = parent {
+                validate_run_id(p).map_err(CliError::Validation)?;
+            }
+            let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+            let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
+            let run_id = generate_run_id()?;
+            let started_at_ms = now_ms();
+            let ym = year_month.unwrap_or_else(|| utc_year_month(started_at_ms));
+            let session_id = session.unwrap_or_else(|| format!("sess_{run_id}"));
+            let base_oid = current_head_oid(cwd);
+            let run_role: RunRole = role.into();
+
+            let event = EventEnvelope {
+                schema_version: SCHEMA_VERSION,
+                ingest_event_id: format!("art_cli:{run_id}:run_started"),
+                native_event_id: None,
+                run_id: run_id.clone(),
+                recorded_at_ms: started_at_ms,
+                payload: EventPayload::RunStarted {
+                    parent_run_id: parent,
+                    session_id: session_id.clone(),
+                    task_id: task.clone(),
+                    role: run_role,
+                    harness_id: harness.clone(),
+                    harness_version: harness_version.clone(),
+                    base_oid: base_oid.clone(),
+                    service_tier: None,
+                    started_at_ms,
+                    provenance: Provenance {
+                        source: "art_cli".to_string(),
+                        producer_instance_id: run_id.clone(),
+                        metric_mode: MetricMode::Delta,
+                        scope: MetricScope::RunSelf,
+                        completeness: Completeness::Complete,
+                        gap_reason: None,
+                        adapter_version: env!("CARGO_PKG_VERSION").to_string(),
+                    },
+                },
+            };
+
+            let jsonl_path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
+                .map_err(CliError::Validation)?;
+
+            let active = ActiveRun {
+                run_id: run_id.clone(),
+                session_id: session_id.clone(),
+                task_id: task.clone(),
+                role: run_role,
+                harness_id: harness.clone(),
+                harness_version,
+                started_at_ms,
+                year_month: ym.clone(),
+                repo: repo.clone(),
+                data_repo: data_repo.clone(),
+            };
+            let ctx_path = save_active_run(cwd, &active).ok();
+
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "run_id": run_id,
+                        "session_id": session_id,
+                        "task_id": task,
+                        "base_oid": base_oid,
+                        "jsonl_path": jsonl_path,
+                        "trailer": format!("Agent-Run: {run_id}"),
+                    })
+                );
+            } else if !cli.quiet {
+                println!("Started {run_id}");
+                if let Some(ref t) = task {
+                    println!("  task     : {t}");
+                }
+                println!("  harness  : {harness}");
+                if let Some(ref oid) = base_oid {
+                    println!("  base_oid : {oid}");
+                }
+                if let Some(cp) = ctx_path {
+                    println!("  context  : {}", cp.display());
+                }
+                println!("  trailer  : Agent-Run: {run_id}");
+            }
+            Ok(())
+        }
+
+        RunCommand::Status => {
+            let active = load_active_run(cwd)?;
+            if cli.json {
+                println!("{}", json!({ "active": active }));
+            } else if let Some(a) = active {
+                let elapsed = u64::try_from((now_ms() - a.started_at_ms).max(0)).unwrap_or(0);
+                println!("Active run : {}", a.run_id);
+                println!("  task     : {}", a.task_id.as_deref().unwrap_or("n/a"));
+                println!("  harness  : {}", a.harness_id);
+                println!("  elapsed  : {}", format_ms(elapsed));
+                println!("  trailer  : Agent-Run: {}", a.run_id);
+            } else {
+                println!("No active run in current worktree.");
+            }
+            Ok(())
+        }
+
+        RunCommand::LinkCommit {
+            oid,
+            pr,
+            role,
+            run,
+            year_month,
+        } => {
+            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let original_oid = oid
+                .or_else(|| current_head_oid(cwd))
+                .ok_or_else(|| CliError::Runtime("无法确定提交 OID：请传入 --oid".to_string()))?;
+            let ts = now_ms();
+            let event = EventEnvelope {
+                schema_version: SCHEMA_VERSION,
+                ingest_event_id: format!("art_cli:{run_id}:commit:{original_oid}"),
+                native_event_id: None,
+                run_id: run_id.clone(),
+                recorded_at_ms: ts,
+                payload: EventPayload::CommitLinked {
+                    original_oid: original_oid.clone(),
+                    main_oid: None,
+                    pr_number: pr,
+                    link_role: role.into(),
+                    unresolved_reason: None,
+                },
+            };
+            let path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
+                .map_err(CliError::Validation)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "ok": true, "run_id": run_id, "original_oid": original_oid, "path": path })
+                );
+            } else if !cli.quiet {
+                println!("Linked commit {original_oid} -> {run_id}");
+            }
+            Ok(())
+        }
+
+        RunCommand::End {
+            status,
+            completeness,
+            gap_reason,
+            known_wait_ms,
+            run,
+            year_month,
+        } => {
+            let active = load_active_run(cwd).ok().flatten();
+            let (run_id, ym, data_repo, repo) =
+                resolve_run_target(cwd, cfg, cli, run.clone(), year_month)?;
+            let ended_at_ms = now_ms();
+            let started_at_ms = active
+                .as_ref()
+                .filter(|a| a.run_id == run_id)
+                .map_or(ended_at_ms, |a| a.started_at_ms);
+            let wall_ms = u64::try_from((ended_at_ms - started_at_ms).max(0)).unwrap_or(0);
+            let run_status: RunStatus = status.into();
+
+            let event = EventEnvelope {
+                schema_version: SCHEMA_VERSION,
+                ingest_event_id: format!("art_cli:{run_id}:run_ended"),
+                native_event_id: None,
+                run_id: run_id.clone(),
+                recorded_at_ms: ended_at_ms,
+                payload: EventPayload::RunEnded {
+                    status: run_status,
+                    ended_at_ms,
+                    run_wall_time_ms: wall_ms,
+                    known_wait_time_ms: known_wait_ms,
+                    usage_summary: None,
+                    raw_usage: None,
+                    cost_usd: None,
+                    cost_basis: None,
+                    provenance: Provenance {
+                        source: "art_cli".to_string(),
+                        producer_instance_id: run_id.clone(),
+                        metric_mode: MetricMode::Delta,
+                        scope: MetricScope::RunSelf,
+                        completeness: completeness.into(),
+                        gap_reason,
+                        adapter_version: env!("CARGO_PKG_VERSION").to_string(),
+                    },
+                },
+            };
+            let path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
+                .map_err(CliError::Validation)?;
+            if run.is_none() {
+                let _ = clear_active_run(cwd);
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "ok": true, "run_id": run_id, "wall_time_ms": wall_ms, "path": path })
+                );
+            } else if !cli.quiet {
+                println!(
+                    "Ended {run_id} ({:?}, wall={})",
+                    run_status,
+                    format_ms(wall_ms)
+                );
+            }
+            Ok(())
+        }
+
+        RunCommand::List { task, status, db } => {
+            let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+            let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
+            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
+            let rows = store.list_runs(task.as_deref(), status.as_deref())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+            } else {
+                render_run_table(&rows);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_run_target(
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+    explicit_run: Option<String>,
+    explicit_ym: Option<String>,
+) -> Result<(String, String, PathBuf, String), CliError> {
+    if let Some(run_id) = explicit_run {
+        validate_run_id(&run_id).map_err(CliError::Validation)?;
+        let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+        let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
+        let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
+        return Ok((run_id, ym, data_repo, repo));
+    }
+    let active = load_active_run(cwd)?.ok_or_else(|| {
+        CliError::Runtime(
+            "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>"
+                .to_string(),
+        )
+    })?;
+    let data_repo = cli.data_repo.clone().unwrap_or(active.data_repo);
+    let repo = cli.repo.clone().unwrap_or(active.repo);
+    let ym = explicit_ym.unwrap_or(active.year_month);
+    Ok((active.run_id, ym, data_repo, repo))
+}
+
+fn handle_ingest(
+    action: IngestCommand,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    match action {
+        IngestCommand::Codex {
+            file,
+            run,
+            session,
+            producer_id,
+            counter_start,
+            year_month,
+        } => {
+            let active = load_active_run(cwd).ok().flatten();
+            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let sess = session
+                .or_else(|| active.map(|a| a.session_id))
+                .unwrap_or_else(|| format!("sess_{run_id}"));
+            let raw = fs::read_to_string(&file)
+                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let events =
+                codex::parse_codex_jsonl(&run_id, &sess, &producer_id, &counter_start, &raw)?;
+            let mut written = 0usize;
+            for ev in &events {
+                append_event_to_run_file(&data_repo, &repo, &ym, ev)
+                    .map_err(CliError::Validation)?;
+                written += 1;
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "ok": true, "adapter": "codex", "run_id": run_id, "events_written": written })
+                );
+            } else if !cli.quiet {
+                println!("Ingested {written} codex events into {run_id}");
+            }
+            Ok(())
+        }
+
+        IngestCommand::ClaudeCode {
+            file,
+            run,
+            session,
+            producer_id,
+            year_month,
+        } => {
+            let active = load_active_run(cwd).ok().flatten();
+            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let sess = session
+                .or_else(|| active.map(|a| a.session_id))
+                .unwrap_or_else(|| format!("sess_{run_id}"));
+            let raw = fs::read_to_string(&file)
+                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let events = claude_code::parse_claude_code_jsonl(&run_id, &sess, &producer_id, &raw)?;
+            let mut written = 0usize;
+            for ev in &events {
+                append_event_to_run_file(&data_repo, &repo, &ym, ev)
+                    .map_err(CliError::Validation)?;
+                written += 1;
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "ok": true, "adapter": "claude-code", "run_id": run_id, "events_written": written })
+                );
+            } else if !cli.quiet {
+                println!("Ingested {written} claude-code events into {run_id}");
+            }
+            Ok(())
+        }
+
+        IngestCommand::Inspect {
+            adapter,
+            file,
+            run,
+            session,
+            producer_id,
+            counter_start,
+        } => {
+            validate_run_id(&run).map_err(CliError::Validation)?;
+            let raw = fs::read_to_string(&file)
+                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let events = match adapter {
+                CliAdapterKind::Codex => {
+                    codex::parse_codex_jsonl(&run, &session, &producer_id, &counter_start, &raw)?
+                }
+                CliAdapterKind::ClaudeCode => {
+                    claude_code::parse_claude_code_jsonl(&run, &session, &producer_id, &raw)?
+                }
+            };
+            let mut violations = Vec::new();
+            let mut requests = 0usize;
+            let mut tools = 0usize;
+            for ev in &events {
+                if let Err(mut errs) = check_public_redaction(ev) {
+                    violations.append(&mut errs);
+                }
+                match ev.payload {
+                    EventPayload::RequestCompleted { .. } => requests += 1,
+                    EventPayload::ToolCallCompleted { .. } => tools += 1,
+                    _ => {}
+                }
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": violations.is_empty(),
+                        "dry_run": true,
+                        "events": events.len(),
+                        "requests": requests,
+                        "tools": tools,
+                        "redaction_violations": violations,
+                    })
+                );
+            } else {
+                println!("Parsed {} events (DRY-RUN, not written)", events.len());
+                println!("  requests  : {requests}");
+                println!("  tools     : {tools}");
+                if violations.is_empty() {
+                    println!("  redaction : PASS (0 violations)");
+                } else {
+                    println!("  redaction : FAIL ({} violations)", violations.len());
+                    for v in &violations {
+                        eprintln!("    - {v}");
+                    }
+                }
+            }
+            if violations.is_empty() {
+                Ok(())
+            } else {
+                Err(CliError::Validation("预检发现脱敏违规".to_string()))
+            }
+        }
+    }
+}
+
+fn handle_sync(
+    action: SyncCommand,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+    let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
+
+    match action {
+        SyncCommand::Pr {
+            pr,
+            git_repo,
+            pr_range,
+            main_range,
+            task,
+            rework_rounds,
+            first_review_passed,
+        } => {
+            let repo_dir = git_repo.unwrap_or_else(|| cwd.to_path_buf());
+            let pr_commits = read_git_commits(&repo_dir, &pr_range)?;
+            let main_commits = read_git_commits(&repo_dir, &main_range)?;
+            let mappings = map_rebased_commits(&pr_commits, &main_commits);
+            let resolved = mappings.iter().filter(|m| m.main_oid.is_some()).count();
+            let record = PrSyncRecord {
+                schema_version: SCHEMA_VERSION,
+                repo: repo.clone(),
+                pr_number: pr,
+                task_id: task,
+                merged: true,
+                review_rework_rounds: rework_rounds,
+                first_review_passed,
+                commit_mappings: mappings,
+            };
+            let path = write_pr_sync_file(&data_repo, &repo, &record)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "pr": pr,
+                        "total_commits": record.commit_mappings.len(),
+                        "resolved": resolved,
+                        "path": path,
+                    })
+                );
+            } else if !cli.quiet {
+                println!(
+                    "Synced PR #{pr}: {resolved}/{} commits mapped -> {}",
+                    record.commit_mappings.len(),
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+
+        SyncCommand::Task {
+            issue,
+            task,
+            status,
+            note,
+        } => {
+            let record = TaskClosureRecord {
+                schema_version: SCHEMA_VERSION,
+                repo: repo.clone(),
+                task_id: task.clone(),
+                status: status.clone(),
+                note,
+                recorded_at_ms: now_ms(),
+            };
+            let path = write_task_closure_file(&data_repo, &repo, issue, &record)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "ok": true, "task_id": task, "status": status, "path": path })
+                );
+            } else if !cli.quiet {
+                println!("Synced task {task} ({status}) -> {}", path.display());
+            }
+            Ok(())
+        }
+
+        SyncCommand::Rebuild { db } => {
+            let db_path = db
+                .or_else(|| cfg.default_db_path.clone())
+                .unwrap_or_else(|| data_repo.join(".cache").join("telemetry.db"));
+            let (_, ingested) = load_db_for_query(&data_repo, &repo, Some(&db_path), cfg)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "ok": true, "db": db_path, "events_ingested": ingested })
+                );
+            } else if !cli.quiet {
+                println!(
+                    "Rebuilt SQLite cache ({ingested} events) -> {}",
+                    db_path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_report(
+    action: ReportCommand,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+    let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
+
+    match action {
+        ReportCommand::Task { task_id, db } => {
+            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
+            let summary = store.task_summary(&task_id)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                );
+            } else {
+                render_task_summary(&summary);
+            }
+            Ok(())
+        }
+
+        ReportCommand::Summary { db } => {
+            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
+            let summary = store.global_summary()?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                );
+            } else {
+                render_global_summary(&summary);
+            }
+            Ok(())
+        }
+
+        ReportCommand::Doctor { db } => {
+            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
+            let doctor = store.doctor_report()?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doctor).map_err(|e| e.to_string())?
+                );
+            } else {
+                render_doctor_report(&doctor);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn render_task_summary(s: &TaskSummary) {
+    let pct = if s.total_runs == 0 {
+        0.0
+    } else {
+        (s.complete_runs as f64 / s.total_runs as f64) * 100.0
+    };
+    println!("Task: {}", s.task_id);
+    println!("--------------------------------------------------------------------");
+    println!(
+        "Coverage : {}/{} runs complete ({pct:.1}%)",
+        s.complete_runs, s.total_runs
+    );
+    println!(
+        "Quality  : runs={} failed_or_cancelled={} no_commit={}",
+        s.total_runs, s.failed_or_cancelled_runs, s.no_commit_runs
+    );
+    println!(
+        "Tokens   : input={} (cache_read={}, cache_write={})",
+        format_opt_u64(s.input_tokens),
+        format_opt_u64(s.cache_read_input_tokens),
+        format_opt_u64(s.cache_write_input_tokens)
+    );
+    println!(
+        "           output={} (reasoning={})  total={}",
+        format_opt_u64(s.output_tokens),
+        format_opt_u64(s.reasoning_output_tokens),
+        format_opt_u64(s.total_tokens)
+    );
+    if !s.effort_distribution.is_empty() {
+        let dist: Vec<String> = s
+            .effort_distribution
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("Effort   : {}", dist.join(", "));
+    }
+    println!(
+        "Tools    : calls={} (attempts={})  cumulative={}  active_union={}",
+        s.tool_logical_calls,
+        s.tool_total_attempts,
+        format_ms(s.tool_cumulative_time_ms),
+        format_ms(s.tool_active_time_ms)
+    );
+    if !s.runs.is_empty() {
+        println!();
+        render_run_table(&s.runs);
+    }
+}
+
+fn render_run_table(rows: &[RunListRow]) {
+    if rows.is_empty() {
+        println!("No runs found.");
+        return;
+    }
+    println!(
+        "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}",
+        "RUN ID", "ROLE", "STATUS", "COMPLETE", "COMMITS", "WALL"
+    );
+    for r in rows {
+        println!(
+            "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}",
+            r.run_id,
+            r.role,
+            r.status.as_deref().unwrap_or("active"),
+            r.completeness.as_deref().unwrap_or("unknown"),
+            r.commit_count,
+            r.wall_time_ms
+                .map(format_ms)
+                .unwrap_or_else(|| "n/a".into())
+        );
+    }
+}
+
+fn render_global_summary(s: &GlobalSummary) {
+    let pct = if s.total_runs == 0 {
+        0.0
+    } else {
+        (s.complete_runs as f64 / s.total_runs as f64) * 100.0
+    };
+    println!("Global Summary");
+    println!("--------------------------------------------------------------------");
+    println!("Tasks    : {}", s.total_tasks);
+    println!(
+        "Runs     : {} (complete={}/{} [{pct:.1}%], failed_or_cancelled={})",
+        s.total_runs, s.complete_runs, s.total_runs, s.failed_or_cancelled_runs
+    );
+    println!(
+        "Activity : requests={}  tool_calls={}",
+        s.total_requests, s.total_tool_calls
+    );
+    if !s.model_effort_requests.is_empty() {
+        println!("Models   :");
+        for (k, v) in &s.model_effort_requests {
+            println!("  {k:<40} {v} reqs");
+        }
+    }
+}
+
+fn render_doctor_report(d: &DoctorReport) {
+    let total = d.completeness_gaps.len() + d.unresolved_commits.len();
+    if total == 0 {
+        println!("Doctor ok: 0 data gaps, 0 unresolved commits.");
+        return;
+    }
+    println!("Data gaps ({total} items)");
+    for g in &d.completeness_gaps {
+        println!(
+            "  [gap]        {}  completeness={}  reason={}",
+            g.run_id,
+            g.completeness,
+            g.gap_reason.as_deref().unwrap_or("unspecified")
+        );
+    }
+    for u in &d.unresolved_commits {
+        let pr = u
+            .pr_number
+            .map(|n| format!("pr#{n}"))
+            .unwrap_or_else(|| "pr#?".to_string());
+        println!(
+            "  [unresolved] {pr}  run={}  original={}  reason={}",
+            u.run_id,
+            &u.original_oid[..u.original_oid.len().min(12)],
+            u.unresolved_reason.as_deref().unwrap_or("pending_sync")
+        );
     }
 }

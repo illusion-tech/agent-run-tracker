@@ -6,13 +6,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
+use serde::Serialize;
 
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
 use crate::schema::{
-    Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope, NormalizedUsage,
-    PrSyncRecord, RunStatus,
+    Completeness, CounterStreamKey, EventEnvelope, EventPayload, MetricMode, MetricScope,
+    NormalizedUsage, PrSyncRecord, RunStatus, TaskClosureRecord,
 };
 
 /// 将单条已脱敏事件追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
@@ -45,8 +46,71 @@ pub fn append_event_to_run_file(
     Ok(path)
 }
 
+/// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
+pub fn write_pr_sync_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    record: &PrSyncRecord,
+) -> Result<PathBuf, String> {
+    let bucket = thousand_bucket(record.pr_number);
+    let dir = data_repo_root
+        .join("data")
+        .join("v1")
+        .join("repos")
+        .join(repo_name)
+        .join("prs")
+        .join(bucket);
+    fs::create_dir_all(&dir).map_err(|err| format!("创建 prs 目录失败: {err}"))?;
+    let path = dir.join(format!("pr-{}.json", record.pr_number));
+    let text =
+        serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
+    fs::write(&path, format!("{text}\n")).map_err(|err| format!("写入 PR 记录失败: {err}"))?;
+    Ok(path)
+}
+
+/// 将无 PR 工作项闭环记录写入 `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<n>.json`。
+pub fn write_task_closure_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    issue_number: u64,
+    record: &TaskClosureRecord,
+) -> Result<PathBuf, String> {
+    let bucket = thousand_bucket(issue_number);
+    let dir = data_repo_root
+        .join("data")
+        .join("v1")
+        .join("repos")
+        .join(repo_name)
+        .join("tasks")
+        .join(bucket);
+    fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
+    let path = dir.join(format!("task-{issue_number}.json"));
+    let text = serde_json::to_string_pretty(record)
+        .map_err(|err| format!("序列化 Task 记录失败: {err}"))?;
+    fs::write(&path, format!("{text}\n")).map_err(|err| format!("写入 Task 记录失败: {err}"))?;
+    Ok(path)
+}
+
+fn thousand_bucket(number: u64) -> String {
+    let low = (number / 1000) * 1000;
+    let high = low + 999;
+    format!("{low:04}-{high:04}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunListRow {
+    pub run_id: String,
+    pub task_id: Option<String>,
+    pub role: String,
+    pub status: Option<String>,
+    pub completeness: Option<String>,
+    pub gap_reason: Option<String>,
+    pub commit_count: usize,
+    pub wall_time_ms: Option<u64>,
+}
+
 /// 按 Task 汇总的可信统计视图。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskSummary {
     pub task_id: String,
     pub total_runs: usize,
@@ -59,13 +123,50 @@ pub struct TaskSummary {
     pub output_tokens: Option<u64>,
     pub reasoning_output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub effort_distribution: BTreeMap<String, usize>,
     pub tool_logical_calls: usize,
     pub tool_total_attempts: u64,
     pub tool_cumulative_time_ms: u64,
     pub tool_active_time_ms: u64,
+    pub runs: Vec<RunListRow>,
 }
 
-/// 本地派生的 SQLite 索引库（不入 Git，随时可由 JSONL 重建）。
+/// 全局汇总统计视图（`art report summary`）。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GlobalSummary {
+    pub total_tasks: usize,
+    pub total_runs: usize,
+    pub complete_runs: usize,
+    pub failed_or_cancelled_runs: usize,
+    pub total_requests: usize,
+    pub total_tool_calls: usize,
+    pub model_effort_requests: BTreeMap<String, usize>,
+}
+
+/// 缺口与未解析提交诊断视图（`art report doctor`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    pub completeness_gaps: Vec<CompletenessGap>,
+    pub unresolved_commits: Vec<UnresolvedCommit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CompletenessGap {
+    pub run_id: String,
+    pub task_id: Option<String>,
+    pub completeness: String,
+    pub gap_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnresolvedCommit {
+    pub run_id: String,
+    pub original_oid: String,
+    pub pr_number: Option<u64>,
+    pub unresolved_reason: Option<String>,
+}
+
+/// 本地派生的 SQLite 索引库（不入 Git，随时可由 JSONL 重建；同时持久化累计计数流基线）。
 pub struct TelemetryDb {
     conn: Connection,
     differ: CounterStreamDiffer,
@@ -73,22 +174,29 @@ pub struct TelemetryDb {
 
 impl TelemetryDb {
     pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| format!("创建数据库目录失败: {err}"))?;
+        }
         let conn = Connection::open(path).map_err(|err| format!("打开 SQLite 失败: {err}"))?;
-        let db = Self {
+        let mut db = Self {
             conn,
             differ: CounterStreamDiffer::default(),
         };
         db.init_schema()?;
+        db.load_persisted_baselines()?;
         Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|err| format!("创建内存库失败: {err}"))?;
-        let db = Self {
+        let mut db = Self {
             conn,
             differ: CounterStreamDiffer::default(),
         };
         db.init_schema()?;
+        db.load_persisted_baselines()?;
         Ok(db)
     }
 
@@ -98,6 +206,14 @@ impl TelemetryDb {
                 "
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS counter_stream_baselines (
+                    stream_key_json TEXT PRIMARY KEY,
+                    input_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_write_input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    reasoning_output_tokens INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
@@ -160,7 +276,70 @@ impl TelemetryDb {
             .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))
     }
 
-    /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差。
+    fn load_persisted_baselines(&mut self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT stream_key_json, input_tokens, cache_read_input_tokens,
+                        cache_write_input_tokens, output_tokens, reasoning_output_tokens
+                 FROM counter_stream_baselines",
+            )
+            .map_err(|err| format!("加载计数流基线失败: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let key_json: String = row.get(0)?;
+                let usage = NormalizedUsage {
+                    input_tokens: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
+                    cache_read_input_tokens: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                    cache_write_input_tokens: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    output_tokens: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                    reasoning_output_tokens: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                };
+                Ok((key_json, usage))
+            })
+            .map_err(|err| format!("查询计数流基线失败: {err}"))?;
+        for item in rows {
+            let (key_json, usage) = item.map_err(|err| format!("读取计数流基线失败: {err}"))?;
+            let key: CounterStreamKey = serde_json::from_str(&key_json)
+                .map_err(|err| format!("反序列化计数流键失败: {err}"))?;
+            self.differ.seed_baseline(key, usage);
+        }
+        Ok(())
+    }
+
+    fn persist_baseline(
+        &self,
+        key: &CounterStreamKey,
+        snapshot: &NormalizedUsage,
+    ) -> Result<(), String> {
+        let key_json =
+            serde_json::to_string(key).map_err(|err| format!("序列化计数流键失败: {err}"))?;
+        self.conn
+            .execute(
+                "INSERT INTO counter_stream_baselines (
+                    stream_key_json, input_tokens, cache_read_input_tokens,
+                    cache_write_input_tokens, output_tokens, reasoning_output_tokens
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(stream_key_json) DO UPDATE SET
+                    input_tokens = excluded.input_tokens,
+                    cache_read_input_tokens = excluded.cache_read_input_tokens,
+                    cache_write_input_tokens = excluded.cache_write_input_tokens,
+                    output_tokens = excluded.output_tokens,
+                    reasoning_output_tokens = excluded.reasoning_output_tokens",
+                params![
+                    key_json,
+                    snapshot.input_tokens.map(|v| v as i64),
+                    snapshot.cache_read_input_tokens.map(|v| v as i64),
+                    snapshot.cache_write_input_tokens.map(|v| v as i64),
+                    snapshot.output_tokens.map(|v| v as i64),
+                    snapshot.reasoning_output_tokens.map(|v| v as i64),
+                ],
+            )
+            .map_err(|err| format!("持久化计数流基线失败: {err}"))?;
+        Ok(())
+    }
+
+    /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差并持久化基线。
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
         for event in events {
@@ -283,7 +462,6 @@ impl TelemetryDb {
                 provenance,
                 ..
             } => {
-                // 并行工具调用共享同一 native_message_id 时，请求级 token 只计一次。
                 if let Some(msg_id) = native_message_id {
                     let exists: i64 = self
                         .conn
@@ -302,9 +480,12 @@ impl TelemetryDb {
                     MetricMode::Delta => usage.clone(),
                     MetricMode::CumulativeSnapshot => {
                         if let Some(key) = counter_stream {
-                            self.differ
+                            let delta = self
+                                .differ
                                 .observe_snapshot(key.as_ref().clone(), usage)
-                                .delta
+                                .delta;
+                            self.persist_baseline(key.as_ref(), usage)?;
+                            delta
                         } else {
                             return Err(format!(
                                 "累计快照事件 `{}` 缺少 counter_stream 键",
@@ -402,7 +583,6 @@ impl TelemetryDb {
         Ok(())
     }
 
-    /// 用已确认唯一的逐提交映射统一更新所有 `CommitLink`（含 `primary_author` 与 `contributing`）。
     pub fn apply_pr_sync(&self, record: &PrSyncRecord) -> Result<(), String> {
         for mapping in &record.commit_mappings {
             self.conn
@@ -422,7 +602,6 @@ impl TelemetryDb {
         Ok(())
     }
 
-    /// 查询某条 `CommitLink` 的 `(main_oid, unresolved_reason)`。
     pub fn commit_link_main_oid(
         &self,
         run_id: &str,
@@ -478,14 +657,181 @@ impl TelemetryDb {
         Ok(total)
     }
 
+    /// 列出历史 Run（可按 task_id、status 过滤）。
+    pub fn list_runs(
+        &self,
+        task_filter: Option<&str>,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<RunListRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT r.run_id, r.task_id, r.role, r.status, r.completeness, r.gap_reason,
+                        r.run_wall_time_ms,
+                        (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits
+                 FROM runs r
+                 WHERE (?1 IS NULL OR r.task_id = ?1)
+                   AND (?2 IS NULL OR r.status = ?2)
+                 ORDER BY r.run_id ASC",
+            )
+            .map_err(|err| format!("准备 list_runs 查询失败: {err}"))?;
+        let rows = stmt
+            .query_map(params![task_filter, status_filter], |row| {
+                Ok(RunListRow {
+                    run_id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    role: row.get(2)?,
+                    status: row.get(3)?,
+                    completeness: row.get(4)?,
+                    gap_reason: row.get(5)?,
+                    wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    commit_count: row.get::<_, i64>(7)? as usize,
+                })
+            })
+            .map_err(|err| format!("查询 list_runs 失败: {err}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取 list_runs 失败: {err}"))
+    }
+
+    /// 全局汇总（`art report summary`）。
+    pub fn global_summary(&self) -> Result<GlobalSummary, String> {
+        let total_tasks: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(DISTINCT task_id) FROM runs WHERE task_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| format!("查询任务数失败: {err}"))?;
+        let total_runs: i64 = self
+            .conn
+            .query_row("SELECT COUNT(1) FROM runs", [], |r| r.get(0))
+            .map_err(|err| format!("查询运行数失败: {err}"))?;
+        let complete_runs: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(1) FROM runs WHERE completeness = 'complete'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| format!("查询完整运行数失败: {err}"))?;
+        let failed_or_cancelled_runs: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(1) FROM runs WHERE status IN ('failed', 'cancelled', 'aborted')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| format!("查询失败运行数失败: {err}"))?;
+        let total_requests: i64 = self
+            .conn
+            .query_row("SELECT COUNT(1) FROM requests", [], |r| r.get(0))
+            .map_err(|err| format!("查询请求数失败: {err}"))?;
+        let total_tool_calls: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(1) FROM tool_calls WHERE parent_tool_call_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| format!("查询工具数失败: {err}"))?;
+
+        let mut model_effort_requests = BTreeMap::new();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT model_id, COALESCE(effective_effort, 'unspecified'), COUNT(1)
+                 FROM requests GROUP BY model_id, effective_effort",
+            )
+            .map_err(|err| format!("查询模型档位分布失败: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? as usize,
+                ))
+            })
+            .map_err(|err| format!("读取模型档位分布失败: {err}"))?;
+        for item in rows {
+            let (model, eff, count) = item.map_err(|err| format!("解析档位分布失败: {err}"))?;
+            model_effort_requests.insert(format!("{model}[{eff}]"), count);
+        }
+
+        Ok(GlobalSummary {
+            total_tasks: total_tasks as usize,
+            total_runs: total_runs as usize,
+            complete_runs: complete_runs as usize,
+            failed_or_cancelled_runs: failed_or_cancelled_runs as usize,
+            total_requests: total_requests as usize,
+            total_tool_calls: total_tool_calls as usize,
+            model_effort_requests,
+        })
+    }
+
+    /// 诊断采集缺口与未解析主干提交（`art report doctor`）。
+    pub fn doctor_report(&self) -> Result<DoctorReport, String> {
+        let mut gap_stmt = self
+            .conn
+            .prepare(
+                "SELECT run_id, task_id, COALESCE(completeness, 'unknown'), gap_reason
+                 FROM runs
+                 WHERE completeness IS NULL OR completeness != 'complete'
+                 ORDER BY run_id ASC",
+            )
+            .map_err(|err| format!("查询缺口失败: {err}"))?;
+        let completeness_gaps = gap_stmt
+            .query_map([], |row| {
+                Ok(CompletenessGap {
+                    run_id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    completeness: row.get(2)?,
+                    gap_reason: row.get(3)?,
+                })
+            })
+            .map_err(|err| format!("读取缺口失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("解析缺口失败: {err}"))?;
+
+        let mut unres_stmt = self
+            .conn
+            .prepare(
+                "SELECT run_id, original_oid, pr_number, unresolved_reason
+                 FROM commit_links
+                 WHERE main_oid IS NULL
+                 ORDER BY run_id ASC, original_oid ASC",
+            )
+            .map_err(|err| format!("查询未解析提交失败: {err}"))?;
+        let unresolved_commits = unres_stmt
+            .query_map([], |row| {
+                Ok(UnresolvedCommit {
+                    run_id: row.get(0)?,
+                    original_oid: row.get(1)?,
+                    pr_number: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                    unresolved_reason: row.get(3)?,
+                })
+            })
+            .map_err(|err| format!("读取未解析提交失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("解析未解析提交失败: {err}"))?;
+
+        Ok(DoctorReport {
+            completeness_gaps,
+            unresolved_commits,
+        })
+    }
+
     /// 按 Task 汇总质量/投入/耗时与覆盖率（严格执行父子作用域互斥与 null 语义保留）。
     pub fn task_summary(&self, task_id: &str) -> Result<TaskSummary, String> {
         #[derive(Debug)]
         struct RunRow {
             run_id: String,
             parent_run_id: Option<String>,
+            role: String,
             status: Option<String>,
             completeness: Option<String>,
+            gap_reason: Option<String>,
+            wall_time_ms: Option<u64>,
             summary_scope: Option<String>,
             summary_usage: NormalizedUsage,
         }
@@ -493,10 +839,11 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT run_id, parent_run_id, status, completeness, summary_scope,
+                "SELECT run_id, parent_run_id, role, status, completeness, gap_reason,
+                        run_wall_time_ms, summary_scope,
                         summary_input_tokens, summary_cache_read, summary_cache_write,
                         summary_output_tokens, summary_reasoning
-                 FROM runs WHERE task_id = ?1",
+                 FROM runs WHERE task_id = ?1 ORDER BY run_id ASC",
             )
             .map_err(|err| format!("准备 runs 查询失败: {err}"))?;
 
@@ -505,15 +852,18 @@ impl TelemetryDb {
                 Ok(RunRow {
                     run_id: row.get(0)?,
                     parent_run_id: row.get(1)?,
-                    status: row.get(2)?,
-                    completeness: row.get(3)?,
-                    summary_scope: row.get(4)?,
+                    role: row.get(2)?,
+                    status: row.get(3)?,
+                    completeness: row.get(4)?,
+                    gap_reason: row.get(5)?,
+                    wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    summary_scope: row.get(7)?,
                     summary_usage: NormalizedUsage {
-                        input_tokens: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                        input_tokens: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+                        cache_read_input_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                        cache_write_input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                        output_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                        reasoning_output_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
                     },
                 })
             })
@@ -536,12 +886,14 @@ impl TelemetryDb {
 
         let mut per_run_self_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
         let mut per_run_tree_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
+        let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
 
         for r in &runs {
             let mut rstmt = self
                 .conn
                 .prepare(
-                    "SELECT scope, input_tokens, cache_read_input_tokens, cache_write_input_tokens,
+                    "SELECT scope, model_id, COALESCE(effective_effort, 'unspecified'),
+                            input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                             output_tokens, reasoning_output_tokens
                      FROM requests WHERE run_id = ?1",
                 )
@@ -549,18 +901,24 @@ impl TelemetryDb {
             let rows = rstmt
                 .query_map(params![r.run_id], |row| {
                     let scope: String = row.get(0)?;
+                    let model_id: String = row.get(1)?;
+                    let effort: String = row.get(2)?;
                     let usage = NormalizedUsage {
-                        input_tokens: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        input_tokens: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                        cache_read_input_tokens: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                        cache_write_input_tokens: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        output_tokens: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        reasoning_output_tokens: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
                     };
-                    Ok((scope, usage))
+                    Ok((scope, model_id, effort, usage))
                 })
                 .map_err(|err| format!("查询 requests 失败: {err}"))?;
             for item in rows {
-                let (scope, usage) = item.map_err(|err| format!("读取 requests 失败: {err}"))?;
+                let (scope, model_id, effort, usage) =
+                    item.map_err(|err| format!("读取 requests 失败: {err}"))?;
+                *effort_distribution
+                    .entry(format!("{model_id}[{effort}]"))
+                    .or_insert(0) += 1;
                 if scope == "run_tree" {
                     per_run_tree_requests
                         .entry(r.run_id.as_str())
@@ -575,8 +933,6 @@ impl TelemetryDb {
             }
         }
 
-        // 父子作用域互斥：若子节点存在明细，则优先对所有节点按 run_self/request 求和并屏蔽父节点 run_tree；
-        // 仅当父节点下无任何子节点明细时，才回退使用父节点的 run_tree 汇总。
         let mut usages_to_sum: Vec<NormalizedUsage> = Vec::new();
         let mut suppressed_children: HashSet<&str> = HashSet::new();
 
@@ -652,6 +1008,7 @@ impl TelemetryDb {
         let mut tool_total_attempts = 0u64;
         let mut tool_cumulative_time_ms = 0u64;
         let mut tool_active_time_ms = 0u64;
+        let mut run_list = Vec::with_capacity(runs.len());
 
         for r in &runs {
             if r.completeness.as_deref() == Some("complete") {
@@ -703,6 +1060,17 @@ impl TelemetryDb {
             let (cum, act) = tool_time_stats(&intervals);
             tool_cumulative_time_ms += cum;
             tool_active_time_ms += act;
+
+            run_list.push(RunListRow {
+                run_id: r.run_id.clone(),
+                task_id: Some(task_id.to_string()),
+                role: r.role.clone(),
+                status: r.status.clone(),
+                completeness: r.completeness.clone(),
+                gap_reason: r.gap_reason.clone(),
+                commit_count: commit_count as usize,
+                wall_time_ms: r.wall_time_ms,
+            });
         }
 
         Ok(TaskSummary {
@@ -717,10 +1085,12 @@ impl TelemetryDb {
             output_tokens,
             reasoning_output_tokens,
             total_tokens,
+            effort_distribution,
             tool_logical_calls,
             tool_total_attempts,
             tool_cumulative_time_ms,
             tool_active_time_ms,
+            runs: run_list,
         })
     }
 }
