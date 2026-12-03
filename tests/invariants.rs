@@ -1,0 +1,587 @@
+//! 对应 LaneFlow #1683 全部可信度与去重不变量的端到端集成测试。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+use agent_run_tracker::adapters::codex::parse_codex_jsonl;
+use agent_run_tracker::dedup::{CounterStreamDiffer, tool_time_stats};
+use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::redaction::check_public_redaction;
+use agent_run_tracker::run_id::encode_run_id;
+use agent_run_tracker::schema::{
+    CommitLinkRole, Completeness, CostBasis, CounterStreamKey, EffortTriple, EventEnvelope,
+    EventPayload, MetricMode, MetricScope, NormalizedUsage, PrSyncRecord, Provenance, RunRole,
+    RunStatus, SCHEMA_VERSION, ToolStatus,
+};
+use agent_run_tracker::store::{TelemetryDb, append_event_to_run_file};
+use agent_run_tracker::validate::validate_data_repo;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "agent-run-tracker-{label}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn sample_provenance(source: &str, mode: MetricMode, scope: MetricScope) -> Provenance {
+    Provenance {
+        source: source.to_string(),
+        producer_instance_id: "inst-1".to_string(),
+        metric_mode: mode,
+        scope,
+        completeness: Completeness::Complete,
+        gap_reason: None,
+        adapter_version: "test-0.1".to_string(),
+    }
+}
+
+fn run_started(
+    run_id: &str,
+    parent_run_id: Option<&str>,
+    session_id: &str,
+    task_id: &str,
+    role: RunRole,
+) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: SCHEMA_VERSION,
+        ingest_event_id: format!("test:{run_id}:start"),
+        native_event_id: None,
+        run_id: run_id.to_string(),
+        recorded_at_ms: 1_000,
+        payload: EventPayload::RunStarted {
+            parent_run_id: parent_run_id.map(str::to_string),
+            session_id: session_id.to_string(),
+            task_id: Some(task_id.to_string()),
+            role,
+            harness_id: "openai/codex/cli".to_string(),
+            harness_version: "0.1.0".to_string(),
+            base_oid: Some("0000000000000000000000000000000000000001".to_string()),
+            service_tier: None,
+            started_at_ms: 1_000,
+            provenance: sample_provenance("test", MetricMode::Delta, MetricScope::RunSelf),
+        },
+    }
+}
+
+/// 验收 1：同一会话交错出现多模型/多维度累计快照时，按完整 `counter_stream_key` 分别求差，
+/// 绝不交叉相减或误判重置。
+#[test]
+fn cumulative_counter_stream_diff_separates_interleaved_models() {
+    let mut differ = CounterStreamDiffer::default();
+    let make_key = |model: &str| {
+        let mut dims = BTreeMap::new();
+        dims.insert("model".to_string(), model.to_string());
+        dims.insert("type".to_string(), "input".to_string());
+        CounterStreamKey {
+            source: "claude_code_otel".to_string(),
+            producer_instance_id: "proc-1".to_string(),
+            scope: "session_total".to_string(),
+            owner_id: "sess-1".to_string(),
+            metric_name: "token.usage".to_string(),
+            dimensions_canonical: dims,
+            counter_start_time: "1700000000000000000".to_string(),
+        }
+    };
+
+    let key_a = make_key("model-a");
+    let key_b = make_key("model-b");
+
+    // 交错到达：A=100, B=10, A=120, B=15 -> 净增量应为 A: +20, B: +5, 总增量 25
+    differ.seed_baseline(
+        key_a.clone(),
+        NormalizedUsage {
+            input_tokens: Some(100),
+            ..Default::default()
+        },
+    );
+    differ.seed_baseline(
+        key_b.clone(),
+        NormalizedUsage {
+            input_tokens: Some(10),
+            ..Default::default()
+        },
+    );
+
+    let out_a = differ.observe_snapshot(
+        key_a,
+        &NormalizedUsage {
+            input_tokens: Some(120),
+            ..Default::default()
+        },
+    );
+    let out_b = differ.observe_snapshot(
+        key_b,
+        &NormalizedUsage {
+            input_tokens: Some(15),
+            ..Default::default()
+        },
+    );
+
+    assert!(!out_a.reset_detected);
+    assert!(!out_b.reset_detected);
+    assert_eq!(out_a.delta.input_tokens, Some(20));
+    assert_eq!(out_b.delta.input_tokens, Some(5));
+    assert_eq!(
+        out_a.delta.input_tokens.unwrap() + out_b.delta.input_tokens.unwrap(),
+        25
+    );
+}
+
+/// 验收 2：Codex JSONL 无原生事件 ID、`item_0` 跨 started/completed 复用且重启进程重新编号，
+/// 重复导入保持幂等且不丢失终态。
+#[test]
+fn codex_jsonl_reimport_and_item_lifecycle_are_idempotent() {
+    let run_id = encode_run_id(1_700_000_000_100, [1; 10]).unwrap();
+    let task_id = "gh:illusion-tech/laneflow#1683";
+
+    let codex_log = "\
+{\"type\":\"turn.started\",\"timestamp_ms\":1000}\n\
+{\"type\":\"item.started\",\"timestamp_ms\":1100,\"item\":{\"id\":\"item_0\",\"tool_name\":\"shell\",\"tool_category\":\"shell_exec\"}}\n\
+{\"type\":\"item.completed\",\"timestamp_ms\":2100,\"item\":{\"id\":\"item_0\",\"tool_name\":\"shell\",\"tool_category\":\"shell_exec\",\"status\":\"succeeded\"}}\n\
+{\"type\":\"turn.completed\",\"timestamp_ms\":3000,\"model\":\"openai/gpt-6-astra\",\"effort\":\"high\",\"usage\":{\"input_tokens\":5000,\"cached_input_tokens\":1500,\"output_tokens\":900,\"reasoning_output_tokens\":200}}\n\
+{\"type\":\"turn.started\",\"timestamp_ms\":4000}\n\
+{\"type\":\"turn.completed\",\"timestamp_ms\":5500,\"model\":\"openai/gpt-6-astra\",\"effort\":\"high\",\"usage\":{\"input_tokens\":8000,\"cached_input_tokens\":3000,\"output_tokens\":1400,\"reasoning_output_tokens\":350}}\n";
+
+    let events = parse_codex_jsonl(&run_id, "sess-codex", "proc-a", "t0", codex_log).unwrap();
+    assert_eq!(events.len(), 3, "1 tool_call + 2 turn.completed");
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[run_started(
+        &run_id,
+        None,
+        "sess-codex",
+        task_id,
+        RunRole::Implementation,
+    )])
+    .unwrap();
+    assert_eq!(db.ingest_events(&events).unwrap(), 3);
+    // 重复导入同一日志必须完全幂等（新增 0 条）
+    assert_eq!(db.ingest_events(&events).unwrap(), 0);
+
+    let summary = db.task_summary(task_id).unwrap();
+    // 累计快照求差：第 1 轮 5000/900，第 2 轮增量 3000/500，合计 8000/1400 -> total 9400
+    assert_eq!(summary.input_tokens, Some(8000));
+    assert_eq!(summary.cache_read_input_tokens, Some(3000));
+    assert_eq!(summary.output_tokens, Some(1400));
+    assert_eq!(summary.reasoning_output_tokens, Some(350));
+    assert_eq!(summary.total_tokens, Some(9400));
+    // item_0 的 completed 没有被当作 started 重复丢弃
+    assert_eq!(summary.tool_logical_calls, 1);
+    assert_eq!(summary.tool_cumulative_time_ms, 1000);
+    assert_eq!(summary.tool_active_time_ms, 1000);
+}
+
+/// 验收 3：Claude Code OTel 补齐 input_tokens 包含关系、并行工具共享 native_message_id 去重、
+/// 父级 run_tree 与子级 run_self 严禁重复叠加。
+#[test]
+fn claude_code_normalizes_input_dedups_parallel_messages_and_parent_child_scopes() {
+    let parent_run = encode_run_id(1_700_000_000_200, [2; 10]).unwrap();
+    let child_run = encode_run_id(1_700_000_000_250, [3; 10]).unwrap();
+    let task_id = "gh:illusion-tech/laneflow#1683-claude";
+
+    // 父 Run：两条事件共享同一 message_id "msg_parallel"（并行工具），加上一条 includes_subagents=true 的 run_tree 汇总
+    let parent_log = "\
+{\"event_id\":\"e1\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
+{\"event_id\":\"e2\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
+{\"event_id\":\"e3\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":5000,\"uncached_input_tokens\":2000,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":500,\"output_tokens\":1000,\"includes_subagents\":true}\n";
+
+    // 子 Run：自身明细（input = 1000 + 1000 + 0 = 2000, output = 400）
+    let child_log = "\
+{\"event_id\":\"c1\",\"message_id\":\"msg_child\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"medium\",\"started_at_ms\":2200,\"ended_at_ms\":4000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":1000,\"output_tokens\":400,\"includes_subagents\":false}\n";
+
+    let parent_events =
+        parse_claude_code_jsonl(&parent_run, "sess-cc", "cc-1", parent_log).unwrap();
+    let child_events = parse_claude_code_jsonl(&child_run, "sess-cc", "cc-1", child_log).unwrap();
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[
+        run_started(
+            &parent_run,
+            None,
+            "sess-cc",
+            task_id,
+            RunRole::Implementation,
+        ),
+        run_started(
+            &child_run,
+            Some(&parent_run),
+            "sess-cc",
+            task_id,
+            RunRole::Research,
+        ),
+    ])
+    .unwrap();
+    db.ingest_events(&parent_events).unwrap();
+    db.ingest_events(&child_events).unwrap();
+
+    let summary = db.task_summary(task_id).unwrap();
+    // 父 run_self（共享 msg_parallel 只计一次）：input = 1000+4000+500 = 5500, output = 600
+    // 子 run_self：input = 1000+1000 = 2000, output = 400
+    // 父 run_tree（e3）不得与子明细叠加！合计应为 input = 7500, output = 1000, total = 8500
+    assert_eq!(summary.input_tokens, Some(7500));
+    assert_eq!(summary.cache_read_input_tokens, Some(5000));
+    assert_eq!(summary.cache_write_input_tokens, Some(500));
+    assert_eq!(summary.output_tokens, Some(1000));
+    assert_eq!(summary.total_tokens, Some(8500));
+}
+
+/// 验收 4：并发工具的累计耗时与活动时间（区间并集）计算正确。
+#[test]
+fn concurrent_tool_intervals_compute_cumulative_and_active_union() {
+    // 两个完全并行 10s 工具 + 一个 5s 串行工具：累计 25s，活动并集 15s
+    let (cum, act) = tool_time_stats(&[(1000, 11_000), (1000, 11_000), (15_000, 20_000)]);
+    assert_eq!(cum, 25_000);
+    assert_eq!(act, 15_000);
+}
+
+/// 验收 5 & 6：失败/取消/无 commit Run 完整保留；未知字段保留 `None`（不填 0）且覆盖率显式可查。
+#[test]
+fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
+    let run_fail = encode_run_id(1_700_000_000_300, [4; 10]).unwrap();
+    let run_review = encode_run_id(1_700_000_000_350, [5; 10]).unwrap();
+    let task_id = "gh:illusion-tech/laneflow#1683-null";
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[
+        run_started(&run_fail, None, "s1", task_id, RunRole::Implementation),
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            ingest_event_id: "ev-fail-end".to_string(),
+            native_event_id: None,
+            run_id: run_fail.clone(),
+            recorded_at_ms: 5000,
+            payload: EventPayload::RunEnded {
+                status: RunStatus::Failed,
+                ended_at_ms: 5000,
+                run_wall_time_ms: 4000,
+                known_wait_time_ms: None,
+                usage_summary: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                provenance: Provenance {
+                    source: "web_session".to_string(),
+                    producer_instance_id: "w1".to_string(),
+                    metric_mode: MetricMode::Delta,
+                    scope: MetricScope::RunSelf,
+                    completeness: Completeness::Unknown,
+                    gap_reason: Some("web_usage_api_unavailable".to_string()),
+                    adapter_version: "0.1".to_string(),
+                },
+            },
+        },
+        run_started(&run_review, None, "s2", task_id, RunRole::Review),
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            ingest_event_id: "ev-rev-end".to_string(),
+            native_event_id: None,
+            run_id: run_review.clone(),
+            recorded_at_ms: 9000,
+            payload: EventPayload::RunEnded {
+                status: RunStatus::Succeeded,
+                ended_at_ms: 9000,
+                run_wall_time_ms: 3000,
+                known_wait_time_ms: None,
+                usage_summary: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                provenance: sample_provenance("test", MetricMode::Delta, MetricScope::RunSelf),
+            },
+        },
+    ])
+    .unwrap();
+
+    let summary = db.task_summary(task_id).unwrap();
+    assert_eq!(summary.total_runs, 2);
+    assert_eq!(summary.complete_runs, 1);
+    assert_eq!(summary.failed_or_cancelled_runs, 1);
+    assert_eq!(summary.no_commit_runs, 2);
+    // 未知字段必须为 None，严禁被填成 Some(0)
+    assert_eq!(summary.input_tokens, None);
+    assert_eq!(summary.output_tokens, None);
+    assert_eq!(summary.reasoning_output_tokens, None);
+    assert_eq!(summary.total_tokens, None);
+}
+
+/// 验收 7：真实隔离 Git 仓库模拟 Merge Queue Rebase——同一 Run 产出 2 个 commit，
+/// 其中第 2 个 commit 还关联另一个 contributing Run；Rebase 后 3 条 CommitLink 全部准确回填；
+/// 若发生 squash（提交数不等），失败关闭保留 `main_oid = None`。
+#[test]
+fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
+    let repo = temp_dir("git-rebase");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    git(&["add", "base.txt"]);
+    git(&["commit", "-m", "chore: init"]);
+
+    // 切特性分支，同一主 Run R 产出 2 个 commit（A 和 B）
+    git(&["checkout", "-b", "feat/pr-demo"]);
+    let run_primary = encode_run_id(1_700_000_000_400, [6; 10]).unwrap();
+    let run_contrib = encode_run_id(1_700_000_000_410, [7; 10]).unwrap();
+
+    fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&["add", "a.txt"]);
+    let msg_a = format!("feat: first commit\n\nAgent-Run: {run_primary}\nRefs: #1683\n");
+    git(&["commit", "-m", &msg_a]);
+    let oid_a = git(&["rev-parse", "HEAD"]);
+
+    fs::write(repo.join("b.txt"), "b\n").unwrap();
+    git(&["add", "b.txt"]);
+    let msg_b = format!("feat: second commit\n\nAgent-Run: {run_primary}\nRefs: #1683\n");
+    git(&["commit", "-m", &msg_b]);
+    let oid_b = git(&["rev-parse", "HEAD"]);
+
+    let pr_commits = read_git_commits(&repo, "main..feat/pr-demo").unwrap();
+    assert_eq!(pr_commits.len(), 2);
+
+    // 主干前进一个提交，然后把 PR 分支 Rebase 到最新 main（模拟 Merge Queue 最终 Rebase）
+    git(&["checkout", "main"]);
+    fs::write(repo.join("main_adv.txt"), "advance\n").unwrap();
+    git(&["add", "main_adv.txt"]);
+    git(&["commit", "-m", "chore: advance main"]);
+    let main_before = git(&["rev-parse", "HEAD"]);
+
+    git(&["checkout", "feat/pr-demo"]);
+    git(&["rebase", "main"]);
+    git(&["checkout", "main"]);
+    git(&["merge", "--ff-only", "feat/pr-demo"]);
+
+    let main_commits = read_git_commits(&repo, &format!("{main_before}..main")).unwrap();
+    assert_eq!(main_commits.len(), 2);
+    assert_ne!(main_commits[0].oid, oid_a);
+    assert_ne!(main_commits[1].oid, oid_b);
+
+    let mappings = map_rebased_commits(&pr_commits, &main_commits);
+    assert_eq!(mappings.len(), 2);
+    assert_eq!(mappings[0].original_oid, oid_a);
+    assert_eq!(
+        mappings[0].main_oid.as_deref(),
+        Some(main_commits[0].oid.as_str())
+    );
+    assert_eq!(mappings[1].original_oid, oid_b);
+    assert_eq!(
+        mappings[1].main_oid.as_deref(),
+        Some(main_commits[1].oid.as_str())
+    );
+
+    // 写入 SQLite 并应用 PR 同步：3 条 CommitLink（含 contributing Run）全部准确回填
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            ingest_event_id: "link-1".to_string(),
+            native_event_id: None,
+            run_id: run_primary.clone(),
+            recorded_at_ms: 100,
+            payload: EventPayload::CommitLinked {
+                original_oid: oid_a.clone(),
+                main_oid: None,
+                pr_number: Some(99),
+                link_role: CommitLinkRole::PrimaryAuthor,
+                unresolved_reason: None,
+            },
+        },
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            ingest_event_id: "link-2".to_string(),
+            native_event_id: None,
+            run_id: run_primary.clone(),
+            recorded_at_ms: 200,
+            payload: EventPayload::CommitLinked {
+                original_oid: oid_b.clone(),
+                main_oid: None,
+                pr_number: Some(99),
+                link_role: CommitLinkRole::PrimaryAuthor,
+                unresolved_reason: None,
+            },
+        },
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            ingest_event_id: "link-3".to_string(),
+            native_event_id: None,
+            run_id: run_contrib.clone(),
+            recorded_at_ms: 250,
+            payload: EventPayload::CommitLinked {
+                original_oid: oid_b.clone(),
+                main_oid: None,
+                pr_number: Some(99),
+                link_role: CommitLinkRole::Contributing,
+                unresolved_reason: None,
+            },
+        },
+    ])
+    .unwrap();
+
+    db.apply_pr_sync(&PrSyncRecord {
+        schema_version: SCHEMA_VERSION,
+        repo: "laneflow".to_string(),
+        pr_number: 99,
+        task_id: Some("gh:illusion-tech/laneflow#1683".to_string()),
+        merged: true,
+        review_rework_rounds: 0,
+        first_review_passed: Some(true),
+        commit_mappings: mappings,
+    })
+    .unwrap();
+
+    assert_eq!(
+        db.commit_link_main_oid(&run_primary, &oid_a)
+            .unwrap()
+            .0
+            .as_deref(),
+        Some(main_commits[0].oid.as_str())
+    );
+    assert_eq!(
+        db.commit_link_main_oid(&run_primary, &oid_b)
+            .unwrap()
+            .0
+            .as_deref(),
+        Some(main_commits[1].oid.as_str())
+    );
+    assert_eq!(
+        db.commit_link_main_oid(&run_contrib, &oid_b)
+            .unwrap()
+            .0
+            .as_deref(),
+        Some(main_commits[1].oid.as_str())
+    );
+
+    // 额外验证：squash（2 -> 1）时失败关闭，不任意填入 SHA
+    let squashed = map_rebased_commits(&pr_commits, &main_commits[..1]);
+    assert!(
+        squashed
+            .iter()
+            .all(|m| m.main_oid.is_none() && m.unresolved_reason.is_some())
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// 验收 8：脱敏校验拦截违规字段，合规 JSONL 通过 validate 且本地 SQLite 可完全幂等重建。
+#[test]
+fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
+    let run_id = encode_run_id(1_700_000_000_500, [8; 10]).unwrap();
+    let task_id = "gh:illusion-tech/laneflow#1683-rebuild";
+
+    // 违规：私人实付账单 + 绝对路径 + prompt 键
+    let bad_event = EventEnvelope {
+        schema_version: SCHEMA_VERSION,
+        ingest_event_id: "bad-1".to_string(),
+        native_event_id: None,
+        run_id: run_id.clone(),
+        recorded_at_ms: 1000,
+        payload: EventPayload::RequestCompleted {
+            request_id: "r1".to_string(),
+            native_message_id: None,
+            model_id: "openai/gpt-6-astra".to_string(),
+            raw_model_id: "openai/gpt-6-astra".to_string(),
+            effort: EffortTriple::default(),
+            status: RunStatus::Succeeded,
+            started_at_ms: 1000,
+            ended_at_ms: 2000,
+            request_latency_ms: 1000,
+            usage: NormalizedUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                ..Default::default()
+            },
+            raw_usage: Some(
+                serde_json::json!({"prompt": "secret", "cwd": "C:\\Users\\alice\\repo"}),
+            ),
+            cost_usd: Some(0.05),
+            cost_basis: Some(CostBasis::BilledActual),
+            counter_stream: None,
+            provenance: sample_provenance("test", MetricMode::Delta, MetricScope::Request),
+        },
+    };
+    let violations = check_public_redaction(&bad_event).unwrap_err();
+    assert!(violations.len() >= 3, "{violations:?}");
+
+    // 合规写入数据仓目录，跑 validate，然后重建两遍 SQLite 断言结果一致
+    let data_root = temp_dir("data-repo");
+    append_event_to_run_file(
+        &data_root,
+        "laneflow",
+        "2026-12",
+        &run_started(&run_id, None, "s-ok", task_id, RunRole::Implementation),
+    )
+    .unwrap();
+    append_event_to_run_file(
+        &data_root,
+        "laneflow",
+        "2026-12",
+        &EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            ingest_event_id: "ok-tool-1".to_string(),
+            native_event_id: None,
+            run_id: run_id.clone(),
+            recorded_at_ms: 3000,
+            payload: EventPayload::ToolCallCompleted {
+                tool_call_id: "tc-1".to_string(),
+                native_item_id: None,
+                request_id: None,
+                parent_tool_call_id: None,
+                tool_name: "cargo_test".to_string(),
+                tool_category: "shell_exec".to_string(),
+                status: ToolStatus::Succeeded,
+                attempt_count: 2,
+                started_at_ms: 1500,
+                ended_at_ms: 3000,
+                provenance: sample_provenance("test", MetricMode::Delta, MetricScope::RunSelf),
+            },
+        },
+    )
+    .unwrap();
+
+    let report = validate_data_repo(&data_root).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.files_checked, 1);
+    assert_eq!(report.events_checked, 2);
+
+    let repo_dir = data_root.join("data/v1/repos/laneflow");
+    let db_path = data_root.join("telemetry.db");
+
+    let mut db1 = TelemetryDb::open(&db_path).unwrap();
+    db1.load_repo_dir(&repo_dir).unwrap();
+    let s1 = db1.task_summary(task_id).unwrap();
+    drop(db1);
+
+    fs::remove_file(&db_path).unwrap();
+    let mut db2 = TelemetryDb::open(&db_path).unwrap();
+    db2.load_repo_dir(&repo_dir).unwrap();
+    let s2 = db2.task_summary(task_id).unwrap();
+    assert_eq!(s1, s2);
+    assert_eq!(s2.tool_total_attempts, 2);
+    assert_eq!(s2.tool_cumulative_time_ms, 1500);
+
+    let _ = fs::remove_dir_all(&data_root);
+}
