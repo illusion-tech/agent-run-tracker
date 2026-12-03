@@ -24,14 +24,10 @@ pub struct AppendBatchStats {
     pub skipped_duplicates: usize,
 }
 
-#[derive(serde::Deserialize)]
-struct ExistingEventId {
-    ingest_event_id: String,
-}
-
 /// 将单条已脱敏事件幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
 ///
-/// 若目标文件中已存在相同 `ingest_event_id`，则跳过重复写入以保持 JSONL 幂等。
+/// 若目标文件中已存在相同 `ingest_event_id` 且内容一致，则跳过重复写入；
+/// 若同键但内容不一致，则直接报冲突错误（fail-closed）。
 pub fn append_event_to_run_file(
     data_repo_root: &Path,
     repo_name: &str,
@@ -50,8 +46,9 @@ pub fn append_event_to_run_file(
 
 /// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
 ///
-/// 落盘前先全量校验 Run ID 与脱敏红线；已存在于目标 JSONL（或同批次前序）中的
-/// `ingest_event_id` 会被跳过，避免重复导入导致重复行与 `art validate` 报错。
+/// 落盘前先全量校验 Run ID、脱敏红线与幂等冲突：
+/// - 同 `ingest_event_id` 且事件内容完全一致：跳过重复写入；
+/// - 同 `ingest_event_id` 但事件内容不一致：拒绝写入并返回冲突错误（避免静默丢数）。
 pub fn append_events_to_run_file(
     data_repo_root: &Path,
     repo_name: &str,
@@ -82,7 +79,7 @@ pub fn append_events_to_run_file(
     fs::create_dir_all(&dir).map_err(|err| format!("创建目录失败: {err}"))?;
     let path = dir.join(format!("{run_id}.jsonl"));
 
-    let mut seen_ids = HashSet::new();
+    let mut seen_events: HashMap<String, EventEnvelope> = HashMap::new();
     if path.exists() {
         let existing = fs::read_to_string(&path)
             .map_err(|err| format!("读取已有 JSONL {} 失败: {err}", path.display()))?;
@@ -90,24 +87,32 @@ pub fn append_events_to_run_file(
             if line.trim().is_empty() {
                 continue;
             }
-            let parsed: ExistingEventId = serde_json::from_str(line).map_err(|err| {
+            let parsed: EventEnvelope = serde_json::from_str(line).map_err(|err| {
                 format!(
                     "解析已有 JSONL {} 第 {} 行失败: {err}",
                     path.display(),
                     idx + 1
                 )
             })?;
-            seen_ids.insert(parsed.ingest_event_id);
+            seen_events.insert(parsed.ingest_event_id.clone(), parsed);
         }
     }
 
     let mut to_write = Vec::new();
     let mut skipped_duplicates = 0usize;
     for event in events {
-        if seen_ids.insert(event.ingest_event_id.clone()) {
-            to_write.push(event);
+        if let Some(existing) = seen_events.get(&event.ingest_event_id) {
+            if existing == event {
+                skipped_duplicates += 1;
+            } else {
+                return Err(format!(
+                    "ingest_event_id 冲突: `{}` 已存在但内容不一致（请检查是否误复用了 --producer-id 或覆写了原日志文件）",
+                    event.ingest_event_id
+                ));
+            }
         } else {
-            skipped_duplicates += 1;
+            seen_events.insert(event.ingest_event_id.clone(), event.clone());
+            to_write.push(event);
         }
     }
 

@@ -4,6 +4,7 @@
 //! 活动运行指针保存在 `.git/` 内部，天然不被 Git 跟踪，且多个 Git worktree 并行运行
 //! 多个 Agent 时彼此隔离、互不串号。
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::run_id::generate_run_id;
 use crate::schema::RunRole;
 
 /// 用户级默认配置。
@@ -176,4 +178,84 @@ pub fn resolve_repo_name(cli_arg: Option<&str>, cfg: &UserConfig) -> String {
     cfg.default_repo
         .clone()
         .unwrap_or_else(|| "laneflow".to_string())
+}
+
+/// 本地采集源 → `producer_instance_id` 持久化注册表路径（与用户配置同目录，绝不进入公开数据仓）。
+pub fn producer_registry_path() -> Result<PathBuf, String> {
+    let cfg_path = user_config_path()?;
+    let dir = cfg_path
+        .parent()
+        .ok_or("无法确定用户配置目录")?
+        .to_path_buf();
+    Ok(dir.join("producers.json"))
+}
+
+fn producer_registry_key(
+    run_id: &str,
+    adapter: &str,
+    source_file: &Path,
+) -> Result<String, String> {
+    let canonical = fs::canonicalize(source_file).or_else(|_| {
+        if source_file.is_absolute() {
+            Ok(source_file.to_path_buf())
+        } else {
+            env::current_dir()
+                .map(|cwd| cwd.join(source_file))
+                .map_err(|err| format!("无法解析源文件路径 {}: {err}", source_file.display()))
+        }
+    })?;
+    Ok(format!(
+        "{run_id}|{adapter}|{}",
+        canonical.to_string_lossy()
+    ))
+}
+
+fn load_producer_registry(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|err| format!("读取生产者注册表 {} 失败: {err}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|err| format!("解析生产者注册表 {} 失败: {err}", path.display()))
+}
+
+/// 为 `(run_id, adapter, source_file)` 解析已持久化的 `producer_instance_id`；
+/// 若首次采集该源文件，则生成新的不透明 ID（`prod_<26-char-ulid>`）供本次采集使用，
+/// 调用方在落盘成功后应调用 `persist_producer_id` 固化。
+pub fn resolve_or_prepare_producer_id(
+    run_id: &str,
+    adapter: &str,
+    source_file: &Path,
+) -> Result<(String, bool), String> {
+    let reg_path = producer_registry_path()?;
+    let key = producer_registry_key(run_id, adapter, source_file)?;
+    let reg = load_producer_registry(&reg_path)?;
+    if let Some(existing) = reg.get(&key) {
+        return Ok((existing.clone(), false));
+    }
+    let ulid_part = generate_run_id()?;
+    let suffix = ulid_part.strip_prefix("run_").unwrap_or(&ulid_part);
+    Ok((format!("prod_{suffix}"), true))
+}
+
+/// 将新分配的 `producer_instance_id` 持久化到本地 `producers.json`，供后续重导沿用。
+pub fn persist_producer_id(
+    run_id: &str,
+    adapter: &str,
+    source_file: &Path,
+    producer_id: &str,
+) -> Result<(), String> {
+    let reg_path = producer_registry_path()?;
+    let key = producer_registry_key(run_id, adapter, source_file)?;
+    let mut reg = load_producer_registry(&reg_path)?;
+    reg.insert(key, producer_id.to_string());
+    if let Some(parent) = reg_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("创建注册表目录 {} 失败: {err}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&reg)
+        .map_err(|err| format!("序列化生产者注册表失败: {err}"))?;
+    fs::write(&reg_path, format!("{text}\n"))
+        .map_err(|err| format!("写入生产者注册表 {} 失败: {err}", reg_path.display()))
 }

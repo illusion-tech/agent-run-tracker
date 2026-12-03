@@ -17,7 +17,8 @@ use serde_json::json;
 use agent_run_tracker::adapters::{claude_code, codex};
 use agent_run_tracker::config::{
     ActiveRun, UserConfig, clear_active_run, current_head_oid, load_active_run, load_user_config,
-    resolve_data_repo, resolve_repo_name, save_active_run, save_user_config,
+    persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name,
+    save_active_run, save_user_config,
 };
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::redaction::check_public_redaction;
@@ -300,7 +301,7 @@ enum IngestCommand {
         run: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        /// 生产者实例标识（缺省按 `<run_id>:codex` 生成，确保不同 Run 互不冲突且同 Run 重导幂等）。
+        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long, default_value = "0")]
@@ -317,7 +318,7 @@ enum IngestCommand {
         run: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        /// 生产者实例标识（缺省按 `<run_id>:claude-code` 生成，确保不同 Run 互不冲突且同 Run 重导幂等）。
+        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -896,7 +897,10 @@ fn handle_ingest(
             let sess = session
                 .or_else(|| active.map(|a| a.session_id))
                 .unwrap_or_else(|| format!("sess_{run_id}"));
-            let effective_producer_id = producer_id.unwrap_or_else(|| format!("{run_id}:codex"));
+            let (effective_producer_id, should_persist_producer) = match producer_id {
+                Some(explicit) => (explicit, false),
+                None => resolve_or_prepare_producer_id(&run_id, "codex", &file)?,
+            };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events = codex::parse_codex_jsonl(
@@ -908,6 +912,9 @@ fn handle_ingest(
             )?;
             let stats = append_events_to_run_file(&data_repo, &repo, &ym, &run_id, &events)
                 .map_err(CliError::Validation)?;
+            if should_persist_producer {
+                persist_producer_id(&run_id, "codex", &file, &effective_producer_id)?;
+            }
             if cli.json {
                 println!(
                     "{}",
@@ -945,14 +952,19 @@ fn handle_ingest(
             let sess = session
                 .or_else(|| active.map(|a| a.session_id))
                 .unwrap_or_else(|| format!("sess_{run_id}"));
-            let effective_producer_id =
-                producer_id.unwrap_or_else(|| format!("{run_id}:claude-code"));
+            let (effective_producer_id, should_persist_producer) = match producer_id {
+                Some(explicit) => (explicit, false),
+                None => resolve_or_prepare_producer_id(&run_id, "claude-code", &file)?,
+            };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events =
                 claude_code::parse_claude_code_jsonl(&run_id, &sess, &effective_producer_id, &raw)?;
             let stats = append_events_to_run_file(&data_repo, &repo, &ym, &run_id, &events)
                 .map_err(CliError::Validation)?;
+            if should_persist_producer {
+                persist_producer_id(&run_id, "claude-code", &file, &effective_producer_id)?;
+            }
             if cli.json {
                 println!(
                     "{}",

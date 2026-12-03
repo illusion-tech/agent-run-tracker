@@ -754,3 +754,234 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     // 120 (run 1) + 165 (run 2 default) + 165 (run 2 explicit-proc-2) = 450
     assert_eq!(task_json["input_tokens"], 450);
 }
+
+#[test]
+fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails() {
+    let tmp = temp_dir("same-run-multi-ingest");
+    let git_repo = tmp.join("work-repo");
+    let data_repo = tmp.join("data-repo");
+    let config_path = tmp.join("art-config.json");
+    let db_path = tmp.join("cache.sqlite");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::create_dir_all(&data_repo).unwrap();
+
+    run_git(&git_repo, &["init", "-b", "main"]);
+    run_git(&git_repo, &["config", "user.name", "Test Agent"]);
+    run_git(&git_repo, &["config", "user.email", "test@example.com"]);
+    fs::write(git_repo.join("README.md"), "hello\n").unwrap();
+    run_git(&git_repo, &["add", "."]);
+    run_git(&git_repo, &["commit", "-m", "chore: initial"]);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "init",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    // Two distinct Codex logs whose turn.completed events both start at byte offset 0.
+    let log_120 = tmp.join("codex-a-120.jsonl");
+    fs::write(
+        &log_120,
+        concat!(
+            r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let log_165 = tmp.join("codex-b-165.jsonl");
+    fs::write(
+        &log_165,
+        concat!(
+            r#"{"timestamp_ms":1712000020000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":165,"cached_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    // Start a single Run.
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "run",
+            "start",
+            "--task",
+            "issue#1683-multi",
+            "--role",
+            "implementation",
+            "--harness",
+            "openai/codex/cli",
+            "--harness-version",
+            "0.1.0",
+            "--year-month",
+            "2026-04",
+        ],
+    );
+    assert!(out.status.success());
+    let run_id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Default ingest of log_120 and log_165 into the SAME run.
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--file",
+            log_120.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let ing_a: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let prod_a = ing_a["producer_id"].as_str().unwrap().to_string();
+    assert!(prod_a.starts_with("prod_"));
+    assert_eq!(ing_a["events_written"], 1);
+    assert_eq!(ing_a["events_skipped_duplicate"], 0);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let ing_b: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let prod_b = ing_b["producer_id"].as_str().unwrap().to_string();
+    assert!(prod_b.starts_with("prod_"));
+    assert_ne!(prod_a, prod_b);
+    assert_eq!(ing_b["events_written"], 1);
+    assert_eq!(ing_b["events_skipped_duplicate"], 0);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "run", "end", "--status", "succeeded"],
+    );
+    assert!(out.status.success());
+
+    let run_file = data_repo
+        .join("data/v1/repos/demo/runs/2026-04")
+        .join(format!("{run_id}.jsonl"));
+    let bytes_after_two = fs::read(&run_file).unwrap();
+
+    // 2. Re-importing either log with default flags reuses persisted producer_id and is a byte-exact no-op.
+    for (log_path, expected_prod) in [(&log_120, &prod_a), (&log_165, &prod_b)] {
+        let out = run_art(
+            &git_repo,
+            &config_path,
+            &[
+                "--json",
+                "ingest",
+                "codex",
+                "--run",
+                &run_id,
+                "--year-month",
+                "2026-04",
+                "--file",
+                log_path.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success());
+        let reing: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reing["producer_id"], *expected_prod);
+        assert_eq!(reing["events_written"], 0);
+        assert_eq!(reing["events_skipped_duplicate"], 1);
+        assert_eq!(fs::read(&run_file).unwrap(), bytes_after_two);
+    }
+
+    // 3. Validate & rebuild: both 120 and 165 are preserved (total 285).
+    let out = run_art(&git_repo, &config_path, &["--json", "validate"]);
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = run_art(&git_repo, &config_path, &["--json", "sync", "rebuild"]);
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["--json", "report", "task", "issue#1683-multi"],
+    );
+    assert!(out.status.success());
+    let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(task_json["total_runs"], 1);
+    assert_eq!(task_json["input_tokens"], 285);
+
+    // 4. Conflict detection: reusing prod_a with DIFFERENT content (log_165) must fail with exit code 2!
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--run",
+            &run_id,
+            "--year-month",
+            "2026-04",
+            "--producer-id",
+            &prod_a,
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit code 2 on ingest_event_id content conflict, got {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&run_file).unwrap(), bytes_after_two);
+
+    // 5. Overwriting log_120 in place with different content and re-importing must also fail with exit code 2!
+    fs::write(
+        &log_120,
+        concat!(
+            r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":999,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "codex",
+            "--run",
+            &run_id,
+            "--year-month",
+            "2026-04",
+            "--file",
+            log_120.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit code 2 when overwritten log collides with persisted producer_id"
+    );
+    assert_eq!(fs::read(&run_file).unwrap(), bytes_after_two);
+}
