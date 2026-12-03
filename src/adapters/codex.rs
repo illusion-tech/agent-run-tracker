@@ -71,7 +71,7 @@ fn is_real_tool_item(item: &CodexItem) -> bool {
     match item.item_type.as_deref() {
         Some(
             "agent_message" | "reasoning" | "message" | "assistant_message" | "user_message"
-            | "thought" | "plan",
+            | "thought" | "plan" | "error",
         ) => false,
         Some(
             "command_execution" | "mcp_tool_call" | "file_change" | "web_search" | "tool_call"
@@ -101,7 +101,7 @@ pub fn parse_codex_jsonl(
     for raw_line in jsonl_content.split_inclusive('\n') {
         let current_offset = byte_offset;
         byte_offset += raw_line.len();
-        let trimmed = raw_line.trim();
+        let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
         }

@@ -767,3 +767,82 @@ fn gate4_git_rebase_positive_and_negative_patch_id_attribution() {
             .contains("ambiguous_patch_id")
     );
 }
+
+/// 门槛 3C：真实 CLI 输出形态（含 UTF-8 BOM、Codex error 项、Claude Code stream-json
+/// 共享 message.id 与 result.modelUsage、以及绝对路径零泄露）的合成脱敏回归。
+#[test]
+fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
+    // 1. Codex CLI 原生 JSONL（带 UTF-8 BOM、error/agent_message 非工具项、无时间戳）
+    let codex_run = encode_run_id(1_712_000_050_000, [8u8; 10]).unwrap();
+    let codex_bom = concat!(
+        "\u{feff}",
+        r#"{"type":"thread.started","thread_id":"th_synth_1"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"synthetic warning"}}"#,
+        "\n",
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"OK"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":100,"cache_write_input_tokens":50,"output_tokens":20,"reasoning_output_tokens":12}}"#,
+        "\n"
+    );
+    let codex_evs = parse_codex_jsonl(&codex_run, "sess_c", "prod_c", "0", codex_bom).unwrap();
+    assert_eq!(
+        codex_evs.len(),
+        1,
+        "仅保留 turn.completed，跳过 error 与 agent_message"
+    );
+    assert_eq!(codex_evs[0].recorded_at_ms, None);
+    let codex_val = serde_json::to_value(&codex_evs[0]).unwrap();
+    agent_run_tracker::redaction::check_raw_public_event_json(&codex_val).unwrap();
+
+    // 2. Claude Code stream-json（带 UTF-8 BOM、system/init 含本地路径、共享 message.id 的 thinking+text+tool_use、user tool_result、result.modelUsage）
+    let cc_run = encode_run_id(1_712_000_060_000, [9u8; 10]).unwrap();
+    let cc_stream = concat!(
+        "\u{feff}",
+        r#"{"type":"system","subtype":"init","cwd":"C:\\Users\\alice\\secret","original_cwd":"C:\\Users\\alice\\secret","model":"claude-opus-5-5","written_at":"2026-12-03T12:00:00.000Z"}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"u1","timestamp":"2026-12-03T12:00:01.000Z","parent_tool_use_id":null,"message":{"id":"msg_shared_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"thinking","thinking":"secret"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":80,"cache_read_input_tokens":120,"output_tokens":6}}}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"u2","timestamp":"2026-12-03T12:00:02.000Z","parent_tool_use_id":null,"message":{"id":"msg_shared_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"C:\\Users\\alice\\secret\\a.rs"}},{"type":"text","text":"OK"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":80,"cache_read_input_tokens":120,"output_tokens":6}}}"#,
+        "\n",
+        r#"{"type":"user","uuid":"u3","timestamp":"2026-12-03T12:00:02.500Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"secret file body"}]}}"#,
+        "\n",
+        r#"{"type":"rate_limit_event","uuid":"u4","written_at":"2026-12-03T12:00:03.000Z"}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","uuid":"u5","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":3200,"num_turns":1,"is_error":false,"total_cost_usd":0.05,"modelUsage":{"claude-opus-5-5":{"inputTokens":2,"outputTokens":68,"cacheReadInputTokens":120,"cacheCreationInputTokens":80,"thinkingTokens":64,"costUSD":0.05}}}"#,
+        "\n"
+    );
+    let cc_evs = parse_claude_code_jsonl(&cc_run, "sess_cc", "prod_cc", cc_stream).unwrap();
+    // 1 条真实 tool_use/tool_result + 1 条权威 result.modelUsage（不与流式 assistant 重复计数）
+    assert_eq!(cc_evs.len(), 2);
+    for ev in &cc_evs {
+        let raw = serde_json::to_string(ev).unwrap();
+        assert!(!raw.contains("alice"), "本地路径绝不能泄露");
+        assert!(!raw.contains("secret"), "正文/思考内容绝不能泄露");
+        let raw_val = serde_json::to_value(ev).unwrap();
+        agent_run_tracker::redaction::check_raw_public_event_json(&raw_val).unwrap();
+    }
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[make_run_started(
+        &cc_run,
+        None,
+        "task#cc-stream",
+        "anthropic/claude-code/cli",
+    )])
+    .unwrap();
+    db.ingest_events(&cc_evs).unwrap();
+    db.ingest_events(&[make_run_ended(&cc_run, Completeness::Complete)])
+        .unwrap();
+    let summary = db.task_summary("task#cc-stream").unwrap();
+    assert_eq!(summary.input_tokens, Some(202));
+    assert_eq!(summary.cache_read_input_tokens, Some(120));
+    assert_eq!(summary.cache_write_input_tokens, Some(80));
+    assert_eq!(summary.output_tokens, Some(68));
+    assert_eq!(summary.reasoning_output_tokens, Some(64));
+    assert_eq!(summary.tool_logical_calls, 1);
+    assert_eq!(summary.single_model_requests, 1);
+    assert_eq!(summary.complete_runs, 1);
+}
