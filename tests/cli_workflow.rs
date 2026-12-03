@@ -985,3 +985,216 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     );
     assert_eq!(fs::read(&run_file).unwrap(), bytes_after_two);
 }
+
+#[test]
+fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_count() {
+    let tmp = temp_dir("unwritable-config-retry");
+    let git_repo = tmp.join("work-repo");
+    let data_repo = tmp.join("data-repo");
+    let config_dir = tmp.join("cfg-dir");
+    let config_path = config_dir.join("art-config.json");
+    let db_path = tmp.join("cache.sqlite");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::create_dir_all(&data_repo).unwrap();
+
+    run_git(&git_repo, &["init", "-b", "main"]);
+    run_git(&git_repo, &["config", "user.name", "Test Agent"]);
+    run_git(&git_repo, &["config", "user.email", "test@example.com"]);
+    fs::write(git_repo.join("README.md"), "hello\n").unwrap();
+    run_git(&git_repo, &["add", "."]);
+    run_git(&git_repo, &["commit", "-m", "chore: initial"]);
+
+    // Start a run with a normal writable config first.
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "run",
+            "start",
+            "--task",
+            "issue#1683-retry",
+            "--role",
+            "implementation",
+            "--harness",
+            "openai/codex/cli",
+            "--harness-version",
+            "0.1.0",
+            "--year-month",
+            "2026-04",
+        ],
+    );
+    assert!(out.status.success());
+    let run_id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let run_file = data_repo
+        .join("data/v1/repos/demo/runs/2026-04")
+        .join(format!("{run_id}.jsonl"));
+    let bytes_before_ingest = fs::read(&run_file).unwrap();
+
+    let log_165 = tmp.join("codex-165.jsonl");
+    fs::write(
+        &log_165,
+        concat!(
+            r#"{"timestamp_ms":1712000020000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":165,"cached_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    // Make config_dir unwritable cross-platform by placing a regular file where the directory should be.
+    let _ = fs::remove_dir_all(&config_dir);
+    fs::write(&config_dir, "blocker-not-a-dir").unwrap();
+
+    // Attempt 1: ingest must fail (exit 1) BEFORE mutating JSONL!
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "ingest",
+            "codex",
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit code 1 when config dir is unwritable, got {:?}",
+        out.status.code()
+    );
+    assert_eq!(
+        fs::read(&run_file).unwrap(),
+        bytes_before_ingest,
+        "JSONL must not be modified when persisting producers.json fails"
+    );
+
+    // Restore writability of config_dir and retry the exact same command.
+    fs::remove_file(&config_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "ingest",
+            "codex",
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "retry ingest failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ing_retry: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ing_retry["events_written"], 1);
+    assert_eq!(ing_retry["events_skipped_duplicate"], 0);
+
+    // Re-importing once more is a no-op.
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "ingest",
+            "codex",
+            "--file",
+            log_165.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let ing_third: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ing_third["events_written"], 0);
+    assert_eq!(ing_third["events_skipped_duplicate"], 1);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+        ],
+    );
+    assert!(out.status.success());
+
+    // Validate & rebuild: exactly 165 tokens (never double-counted to 330).
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "validate",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "sync",
+            "rebuild",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "report",
+            "task",
+            "issue#1683-retry",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(task_json["total_runs"], 1);
+    assert_eq!(task_json["input_tokens"], 165);
+}

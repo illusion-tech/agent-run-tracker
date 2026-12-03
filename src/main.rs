@@ -29,7 +29,8 @@ use agent_run_tracker::schema::{
 };
 use agent_run_tracker::store::{
     DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, append_event_to_run_file,
-    append_events_to_run_file, write_pr_sync_file, write_task_closure_file,
+    commit_prepared_run_append, prepare_events_for_run_file, write_pr_sync_file,
+    write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -910,11 +911,12 @@ fn handle_ingest(
                 &counter_start,
                 &raw,
             )?;
-            let stats = append_events_to_run_file(&data_repo, &repo, &ym, &run_id, &events)
+            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
                 .map_err(CliError::Validation)?;
             if should_persist_producer {
                 persist_producer_id(&run_id, "codex", &file, &effective_producer_id)?;
             }
+            let stats = commit_prepared_run_append(&prepared)?;
             if cli.json {
                 println!(
                     "{}",
@@ -960,11 +962,12 @@ fn handle_ingest(
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events =
                 claude_code::parse_claude_code_jsonl(&run_id, &sess, &effective_producer_id, &raw)?;
-            let stats = append_events_to_run_file(&data_repo, &repo, &ym, &run_id, &events)
+            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
                 .map_err(CliError::Validation)?;
             if should_persist_producer {
                 persist_producer_id(&run_id, "claude-code", &file, &effective_producer_id)?;
             }
+            let stats = commit_prepared_run_append(&prepared)?;
             if cli.json {
                 println!(
                     "{}",

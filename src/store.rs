@@ -16,6 +16,14 @@ use crate::schema::{
     NormalizedUsage, PrSyncRecord, RunStatus, TaskClosureRecord,
 };
 
+/// 已通过脱敏与幂等冲突预检、待落盘的 Run 追加批次。
+#[derive(Clone, Debug)]
+pub struct PreparedRunAppend {
+    pub path: PathBuf,
+    pub to_write: Vec<EventEnvelope>,
+    pub skipped_duplicates: usize,
+}
+
 /// 批量幂等追加写入的统计结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendBatchStats {
@@ -44,18 +52,18 @@ pub fn append_event_to_run_file(
     Ok(stats.path)
 }
 
-/// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
+/// 在不写入磁盘的前提下完成 Run ID、脱敏红线与 `ingest_event_id` 幂等/冲突预检。
 ///
-/// 落盘前先全量校验 Run ID、脱敏红线与幂等冲突：
-/// - 同 `ingest_event_id` 且事件内容完全一致：跳过重复写入；
-/// - 同 `ingest_event_id` 但事件内容不一致：拒绝写入并返回冲突错误（避免静默丢数）。
-pub fn append_events_to_run_file(
+/// 与 `commit_prepared_run_append` 配合使用时，调用方可先预检、再写前持久化
+/// `producers.json`，最后落盘 JSONL，避免配置目录不可写导致“JSONL 已写但注册表失败、
+/// 重试双计”的半提交状态。
+pub fn prepare_events_for_run_file(
     data_repo_root: &Path,
     repo_name: &str,
     year_month: &str,
     run_id: &str,
     events: &[EventEnvelope],
-) -> Result<AppendBatchStats, String> {
+) -> Result<PreparedRunAppend, String> {
     validate_run_id(run_id)?;
     for event in events {
         if event.run_id != run_id {
@@ -69,15 +77,14 @@ pub fn append_events_to_run_file(
         }
     }
 
-    let dir = data_repo_root
+    let path = data_repo_root
         .join("data")
         .join("v1")
         .join("repos")
         .join(repo_name)
         .join("runs")
-        .join(year_month);
-    fs::create_dir_all(&dir).map_err(|err| format!("创建目录失败: {err}"))?;
-    let path = dir.join(format!("{run_id}.jsonl"));
+        .join(year_month)
+        .join(format!("{run_id}.jsonl"));
 
     let mut seen_events: HashMap<String, EventEnvelope> = HashMap::new();
     if path.exists() {
@@ -112,17 +119,31 @@ pub fn append_events_to_run_file(
             }
         } else {
             seen_events.insert(event.ingest_event_id.clone(), event.clone());
-            to_write.push(event);
+            to_write.push(event.clone());
         }
     }
 
-    if !to_write.is_empty() {
+    Ok(PreparedRunAppend {
+        path,
+        to_write,
+        skipped_duplicates,
+    })
+}
+
+/// 将 `prepare_events_for_run_file` 校验通过的事件实际追加落盘。
+pub fn commit_prepared_run_append(
+    prepared: &PreparedRunAppend,
+) -> Result<AppendBatchStats, String> {
+    if !prepared.to_write.is_empty() {
+        if let Some(parent) = prepared.path.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("创建目录失败: {err}"))?;
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)
+            .open(&prepared.path)
             .map_err(|err| format!("打开 JSONL 失败: {err}"))?;
-        for event in &to_write {
+        for event in &prepared.to_write {
             let line =
                 serde_json::to_string(event).map_err(|err| format!("序列化事件失败: {err}"))?;
             writeln!(file, "{line}").map_err(|err| format!("写入 JSONL 失败: {err}"))?;
@@ -130,10 +151,23 @@ pub fn append_events_to_run_file(
     }
 
     Ok(AppendBatchStats {
-        path,
-        written: to_write.len(),
-        skipped_duplicates,
+        path: prepared.path.clone(),
+        written: prepared.to_write.len(),
+        skipped_duplicates: prepared.skipped_duplicates,
     })
+}
+
+/// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
+pub fn append_events_to_run_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+    events: &[EventEnvelope],
+) -> Result<AppendBatchStats, String> {
+    let prepared =
+        prepare_events_for_run_file(data_repo_root, repo_name, year_month, run_id, events)?;
+    commit_prepared_run_append(&prepared)
 }
 
 /// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
