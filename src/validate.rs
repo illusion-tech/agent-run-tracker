@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::Value;
@@ -28,9 +29,17 @@ pub struct ValidationReport {
 /// 校验数据仓目录下所有 `.jsonl`、PR `.json` 与 Task `.json` 文件的原始白名单、脱敏红线、Schema 与幂等键唯一性。
 pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     let mut report = ValidationReport::default();
-    let data_dir = root.join("data").join("v1");
-    if !data_dir.exists() {
-        return Ok(report);
+    let mut data_dir = root.to_path_buf();
+    // 只有可读取的目录下缺少 data 或 v1 才算空仓。失效链接和权限错误不能算校验通过。
+    for name in ["data", "v1"] {
+        fs::read_dir(&data_dir)
+            .map_err(|err| format!("无法读取数据仓目录 {}: {err}", data_dir.display()))?;
+        data_dir.push(name);
+        match fs::symlink_metadata(&data_dir) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(report),
+            Err(err) => return Err(format!("无法访问 {}: {err}", data_dir.display())),
+        }
     }
 
     let mut jsonl_files = Vec::new();

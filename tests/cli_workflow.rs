@@ -13,6 +13,8 @@ use serde_json::Value;
 
 #[path = "cli_workflow/active_run.rs"]
 mod active_run;
+#[path = "cli_workflow/validate.rs"]
+mod validate;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

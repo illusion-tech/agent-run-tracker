@@ -35,7 +35,8 @@ Skip sync if the task is still open or has no applicable PR or issue.
 art --json validate "$data"
 ```
 
-Always pass the root. In 0.2.1 bare `validate` ignores `ART_DATA_REPO`.
+Always pass the verified root. Bare `validate` ignores `ART_DATA_REPO` in
+the `v0.2.1` release. Later builds may use it ahead of the user default.
 Check `ok`, `files_checked` and `events_checked` against the expected records.
 Validation covers the whole root. Verify this run under
 `data/v1/repos/<repo>/runs/<year_month>/<run_id>.jsonl` as well. Zero checked

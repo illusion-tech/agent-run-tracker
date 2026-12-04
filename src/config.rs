@@ -223,17 +223,22 @@ pub fn clear_active_run(cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 解析有效的数据仓路径：CLI 参数 → `ART_DATA_REPO` 环境变量 → 用户默认配置。
-pub fn resolve_data_repo(cli_arg: Option<&Path>, cfg: &UserConfig) -> Result<PathBuf, String> {
+/// 按 CLI 参数、非空 `ART_DATA_REPO`、用户默认配置的顺序选择路径，不检查或创建目录。
+pub fn configured_data_repo(cli_arg: Option<&Path>, cfg: &UserConfig) -> Option<PathBuf> {
     if let Some(p) = cli_arg {
-        return Ok(p.to_path_buf());
+        return Some(p.to_path_buf());
     }
-    if let Ok(env_val) = env::var("ART_DATA_REPO")
-        && !env_val.trim().is_empty()
+    if let Some(path) = env::var_os("ART_DATA_REPO")
+        && !path.to_string_lossy().trim().is_empty()
     {
-        return Ok(PathBuf::from(env_val));
+        return Some(PathBuf::from(path));
     }
-    cfg.default_data_repo.clone().ok_or_else(|| {
+    cfg.default_data_repo.clone()
+}
+
+/// 解析必须指定数据仓的命令所用的路径。
+pub fn resolve_data_repo(cli_arg: Option<&Path>, cfg: &UserConfig) -> Result<PathBuf, String> {
+    configured_data_repo(cli_arg, cfg).ok_or_else(|| {
         "未指定数据仓路径：请传入 --data-repo，或先运行 `art init --data-repo <PATH>`".to_string()
     })
 }
