@@ -11,14 +11,14 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::layout::{Section, is_pr_source, read_repo_key, repos_dir, run_source_repo};
+use crate::layout::{ReadLayout, Section, is_pr_source, repo_sources, repos_dir, run_source_repo};
 use crate::redaction::{
     check_public_redaction, check_raw_public_event_json, check_raw_public_pr_json,
     check_raw_public_task_json,
 };
 use crate::run_id::validate_run_id;
 use crate::schema::{EventEnvelope, EventPayload, SCHEMA_VERSION, TaskClosureRecord};
-use crate::store::{collect_files_with_ext, parse_pr_source};
+use crate::store::parse_pr_source;
 
 #[derive(Debug, Default)]
 pub struct ValidationReport {
@@ -43,16 +43,14 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         }
     }
 
-    let mut jsonl_files = Vec::new();
-    collect_files_with_ext(&data_dir, "jsonl", &mut jsonl_files)?;
-    jsonl_files.sort();
-
     let repos_dir = repos_dir(root);
+    let mut layout = ReadLayout::new(&repos_dir);
+    let sources = repo_sources(&mut layout, None)?;
     let mut seen_ingest_ids: HashSet<String> = HashSet::new();
 
-    for file in jsonl_files {
+    for file in sources.runs {
         report.files_checked += 1;
-        if let Err(err) = run_source_repo(&repos_dir, &file) {
+        if let Err(err) = run_source_repo(&mut layout, &file) {
             report.errors.push(err);
         }
         let expected_run_id = file
@@ -155,10 +153,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     }
 
     // 校验 data/v1 下的 prs/**/*.json 与 tasks/**/*.json
-    let mut json_files = Vec::new();
-    collect_files_with_ext(&data_dir, "json", &mut json_files)?;
-    json_files.sort();
-    for file in json_files {
+    for file in sources.records {
         report.files_checked += 1;
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -180,7 +175,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     ));
                 }
             }
-            if let Err(err) = parse_pr_source(&repos_dir, &file, &content) {
+            if let Err(err) = parse_pr_source(&mut layout, &file, &content) {
                 report.errors.push(err);
             }
         } else {
@@ -200,10 +195,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         rec.schema_version
                     ));
                 }
-                Ok(rec) => match read_repo_key(&repos_dir, &rec.repo)
-                    .and_then(|key| Section::Tasks.dir(&repos_dir.join(key)))
-                {
-                    Ok(tasks_dir) => {
+                Ok(rec) => match layout.section(&rec.repo, Section::Tasks) {
+                    Ok(source) => {
+                        let tasks_dir = &source.path;
                         if file.ancestors().nth(2) != Some(tasks_dir.as_path()) {
                             report.errors.push(format!(
                                 "{}: Task 记录应在 {} 下的编号区间目录内",

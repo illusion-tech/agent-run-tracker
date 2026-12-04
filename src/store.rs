@@ -10,8 +10,8 @@ use serde::Serialize;
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{SingleWriterLock, append_bytes_atomic, check_original, write_bytes_atomic};
 use crate::layout::{
-    Section, is_case_alias, is_pr_source, read_repo_key, repo_key, repo_location, repo_sources,
-    repos_dir, validate_year_month,
+    ReadLayout, Section, check_record_links, is_case_alias, is_pr_source, repo_key, repo_location,
+    repo_sources, repos_dir, validate_year_month,
 };
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
@@ -230,10 +230,12 @@ pub fn resolve_run_file(
     validate_year_month(year_month)?;
     let repos = repos_dir(data_repo_root);
     let repo = repos.join(repo_key(&repos, repo_name)?);
-    Ok(Section::Runs
-        .dir(&repo)?
+    let file = Section::Runs
+        .dir(data_repo_root, &repo)?
         .join(year_month)
-        .join(format!("{run_id}.jsonl")))
+        .join(format!("{run_id}.jsonl"));
+    check_record_links(data_repo_root, &file)?;
+    Ok(file)
 }
 
 fn lock_for_run(path: &Path, run_id: &str) -> PathBuf {
@@ -318,11 +320,9 @@ pub fn append_events_to_run_file(
     commit_prepared_run_append(&prepared)
 }
 
-fn pr_file_path(repo: &Path, number: u64) -> Result<PathBuf, String> {
-    Ok(Section::Prs
-        .dir(repo)?
-        .join(thousand_bucket(number))
-        .join(format!("pr-{number}.json")))
+fn pr_file_path(prs: &Path, number: u64) -> PathBuf {
+    prs.join(thousand_bucket(number))
+        .join(format!("pr-{number}.json"))
 }
 
 fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String> {
@@ -339,7 +339,7 @@ fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String>
 
 /// 一个 (repo, pr_number) 只有一个合法来源。报错列出实际来源和该身份对应的路径。
 pub(crate) fn parse_pr_source(
-    repos_dir: &Path,
+    layout: &mut ReadLayout<'_>,
     file: &Path,
     content: &str,
 ) -> Result<PrSyncRecord, String> {
@@ -352,10 +352,11 @@ pub(crate) fn parse_pr_source(
             record.schema_version
         ));
     }
-    record.repo = read_repo_key(repos_dir, &record.repo)
+    let source = layout
+        .section(&record.repo, Section::Prs)
         .map_err(|err| format!("{}: {err}", file.display()))?;
-    let expected = pr_file_path(&repos_dir.join(&record.repo), record.pr_number)
-        .map_err(|err| format!("{}: {err}", file.display()))?;
+    record.repo.clone_from(&source.key);
+    let expected = pr_file_path(&source.path, record.pr_number);
     if file != expected {
         return Err(format!(
             "PR {}#{} 的源文件路径冲突: {}，应为 {}",
@@ -375,7 +376,9 @@ pub fn write_pr_sync_file(
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
     let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let path = pr_file_path(&dir, record.pr_number)?;
+    let prs = Section::Prs.dir(data_repo_root, &dir)?;
+    let path = pr_file_path(&prs, record.pr_number);
+    check_record_links(data_repo_root, &path)?;
     let text =
         serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
     write_bytes_atomic(&path, format!("{text}\n").as_bytes())?;
@@ -391,9 +394,10 @@ pub fn write_task_closure_file(
 ) -> Result<PathBuf, String> {
     let bucket = thousand_bucket(issue_number);
     let repo = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let dir = Section::Tasks.dir(&repo)?.join(bucket);
-    fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
+    let dir = Section::Tasks.dir(data_repo_root, &repo)?.join(bucket);
     let path = dir.join(format!("task-{issue_number}.json"));
+    check_record_links(data_repo_root, &path)?;
+    fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
     let text = serde_json::to_string_pretty(record)
         .map_err(|err| format!("序列化 Task 记录失败: {err}"))?;
     fs::write(&path, format!("{text}\n")).map_err(|err| format!("写入 Task 记录失败: {err}"))?;
@@ -1053,7 +1057,8 @@ impl TelemetryDb {
             return Ok(0);
         }
         let mut total = 0usize;
-        let sources = repo_sources(repos, &repo_data_dir)?;
+        let mut layout = ReadLayout::new(repos);
+        let sources = repo_sources(&mut layout, Some(&repo_data_dir))?;
         for file in sources.runs {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -1084,7 +1089,7 @@ impl TelemetryDb {
                 if !is_pr_source(&file, &raw) {
                     continue;
                 }
-                match parse_pr_source(repos, &file, &text) {
+                match parse_pr_source(&mut layout, &file, &text) {
                     Ok(rec) if rec.repo == key => Self::index_pr(&tx, &rec)?,
                     // 仓库根目录也可能是上层仓库的编号区间。
                     Ok(_) => {}

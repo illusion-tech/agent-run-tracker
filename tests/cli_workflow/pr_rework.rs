@@ -379,6 +379,127 @@ fn a_repository_named_runs_keeps_its_events_out_of_the_parent_index() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn section_links_to_a_data_repo_archive_survive_reads_and_backfill() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("archive-sections");
+    init_git(&root);
+    let repo = root.join("data/v1/repos/demo");
+    fs::create_dir_all(&repo).unwrap();
+    for (entry, target) in [("prs", "prs"), ("RUNS", "history"), ("tasks", "tasks")] {
+        fs::create_dir_all(root.join("archive").join(target)).unwrap();
+        symlink(format!("../../../../archive/{target}"), repo.join(entry)).unwrap();
+    }
+    if !repo.join("runs").exists() {
+        symlink("RUNS", repo.join("runs")).unwrap();
+    }
+    let mut sync = SYNC_PR.to_vec();
+    sync.extend(["13", "--task", "P"]);
+    let result = json_in(&root, "demo", &sync);
+    let file = root.join(result["path"].as_str().unwrap());
+    assert_eq!(file, repo.join("prs/0000-0999/pr-13.json"));
+    assert_eq!(
+        fs::canonicalize(&file).unwrap(),
+        fs::canonicalize(root.join("archive/prs/0000-0999/pr-13.json")).unwrap()
+    );
+    art(&root, &["sync", "task", "--task", "P", "--issue", "13"]);
+    art(
+        &root,
+        &["run", "start", "--harness", "demo/test/cli", "--task", "P"],
+    );
+    art(&root, &["run", "end", "--status", "succeeded"]);
+    let validation = json_in(&root, "demo", &["--json", "validate"]);
+    assert_eq!(validation["files_checked"], 3);
+    assert_eq!(validation["events_checked"], 2);
+    assert_eq!(
+        json_in(&root, "demo", &["--json", "sync", "rebuild"])["events_ingested"],
+        2
+    );
+    let summary = json_in(&root, "demo", &["--json", "report", "summary"]);
+    assert_eq!(summary["total_runs"], 1);
+    assert_eq!(summary["pr_rework"]["unknown_prs"], 1);
+    sync.extend(["--rework-rounds", "3"]);
+    art(&root, &sync);
+    let task = json_in(&root, "demo", &["--json", "report", "task", "P"]);
+    assert_eq!(task["pr_rework"]["observed_rounds"], 3);
+    assert!(repo.join("prs").is_symlink());
+    assert!(repo.join("RUNS").is_symlink());
+    assert!(repo.join("tasks").is_symlink());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_or_competing_section_links_are_refused_before_writes() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("archive-conflict");
+    init_git(&root);
+    let repo = root.join("data/v1/repos/demo");
+    fs::create_dir_all(&repo).unwrap();
+    let link = repo.join("prs");
+    let mut sync = SYNC_PR.to_vec();
+    sync.push("13");
+    let outside = temp_dir("outside-data-repo");
+    for target in [
+        outside.as_path(),
+        Path::new("missing"),
+        Path::new("."),
+        Path::new("../../../../.git/HEAD"),
+    ] {
+        symlink(target, &link).unwrap();
+        for args in [sync.as_slice(), &["validate"], &["report", "summary"]] {
+            let out = command(&root, args);
+            assert!(!out.status.success(), "{target:?} {args:?}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("prs"));
+        }
+        fs::remove_file(&link).unwrap();
+    }
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!repo.join("0000-0999").exists());
+
+    let archive = root.join("archive");
+    fs::create_dir(&archive).unwrap();
+    symlink(&archive, &link).unwrap();
+    let bucket = archive.join("0000-0999");
+    symlink(&outside, &bucket).unwrap();
+    assert!(!command(&root, &sync).status.success());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::remove_file(&bucket).unwrap();
+    fs::remove_dir(outside).unwrap();
+    art(&root, &sync);
+    let file = archive.join("0000-0999/pr-13.json");
+    let original = fs::read(&file).unwrap();
+    let other_repo = root.join("data/v1/repos/other");
+    fs::create_dir(&other_repo).unwrap();
+    symlink(&archive, other_repo.join("prs")).unwrap();
+    let out = command_in(&root, "other", &sync);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("demo/prs") && err.contains("other/prs"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert!(!command(&root, &["validate"]).status.success());
+    fs::remove_file(other_repo.join("prs")).unwrap();
+    art(&root, &["validate"]);
+    if !repo.join("PRS").exists() {
+        let other = repo.join("PRS/0000-0999/pr-13.json");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, &original).unwrap();
+        sync.extend(["--rework-rounds", "2"]);
+        let out = command(&root, &sync);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("/prs/") && err.contains("/PRS/"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read(&other).unwrap(), original);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn section_aliases_preserve_the_parent_and_child_records() {
     let root = temp_dir("section-alias");
