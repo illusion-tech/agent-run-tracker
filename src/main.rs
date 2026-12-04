@@ -32,7 +32,7 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::{
     DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, acquire_run_write_lock,
     append_event_to_run_file, commit_prepared_run_append, prepare_events_for_run_file,
-    write_pr_sync_file, write_task_closure_file,
+    run_file_path, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -729,7 +729,11 @@ fn handle_run(
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
             worktree.require_idle()?;
-            let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
+            let requested = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
+            fs::create_dir_all(&requested)
+                .map_err(|err| format!("创建数据仓目录 {} 失败: {err}", requested.display()))?;
+            // 首条记录和指针使用同一规范路径，不保留启动目录或符号链接的别名。
+            let data_repo = canonical_root(&requested)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
@@ -927,20 +931,74 @@ fn resolve_run_target(
                 .to_string(),
         )
     })?;
-    let data_repo = run_data_root(cwd, cli.data_repo.as_deref().unwrap_or(&active.data_repo))?;
-    let repo = cli.repo.clone().unwrap_or(active.repo);
-    let ym = explicit_ym.unwrap_or(active.year_month);
-    Ok((active.run_id, ym, data_repo, repo))
+    let root = active_data_root(
+        cwd,
+        cli,
+        &active,
+        explicit_ym.as_deref(),
+        ActiveWrite::Append,
+    )?;
+    let path = run_file_path(&root, &active.repo, &active.year_month, &active.run_id);
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("原始记录 {} 不可用，拒绝另建文件", path.display()).into());
+    }
+    Ok((active.run_id, active.year_month, root, active.repo))
 }
 
 /// Windows 的 C:records 即使与绝对 cwd 拼接也仍依赖当前目录。
-/// 启动时固定普通相对路径，拒绝无法固定的路径（含旧指针）。
 fn run_data_root(cwd: &Path, path: &Path) -> Result<PathBuf, CliError> {
     let root = cwd.join(path);
     if !root.is_absolute() {
         return Err(CliError::Runtime(
             "数据仓不能使用盘符相对路径。请指定绝对路径或不带盘符的相对路径".into(),
         ));
+    }
+    Ok(root)
+}
+
+fn canonical_root(path: &Path) -> Result<PathBuf, CliError> {
+    fs::canonicalize(path)
+        .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()).into())
+}
+
+enum ActiveWrite {
+    Append,
+    Finish,
+}
+
+/// 隐式写入始终使用指针的目标。显式参数只能确认目标，不能重定向。
+fn active_data_root(
+    cwd: &Path,
+    cli: &GlobalOpts,
+    active: &ActiveRun,
+    month: Option<&str>,
+    operation: ActiveWrite,
+) -> Result<PathBuf, CliError> {
+    let id = &active.run_id;
+    if month.is_some_and(|m| m != active.year_month) {
+        return Err(format!("--year-month 与 {id} 的活动指针不匹配").into());
+    }
+    if cli.repo.as_ref().is_some_and(|r| *r != active.repo) {
+        return Err(format!("--repo 与 {id} 的活动指针不匹配").into());
+    }
+    let saved = cwd.join(&active.data_repo);
+    // v0.2.1 可能留下 C:records。仅在结束或清理时允许按当前目录解析，
+    // 不使用另一个盘符的隐式当前目录。随后仍需核对绝对路径和完整的运行归属。
+    if !saved.is_absolute()
+        && (matches!(operation, ActiveWrite::Append)
+            || saved.components().next() != cwd.components().next()
+            || !cli.data_repo.as_deref().is_some_and(Path::is_absolute))
+    {
+        return Err(format!(
+            "{id} 的旧指针含盘符相对路径。请回到同一盘符的原启动目录，核对记录后用绝对 --data-repo 执行 run end 或 run clear-ended"
+        ).into());
+    }
+    let root = canonical_root(&saved)?;
+    if let Some(selected) = &cli.data_repo {
+        let selected = run_data_root(cwd, selected)?;
+        if selected != root && canonical_root(&selected)? != root {
+            return Err(format!("--data-repo 与 {id} 的活动指针不匹配").into());
+        }
     }
     Ok(root)
 }

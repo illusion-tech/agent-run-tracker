@@ -146,6 +146,12 @@ complete. If the pointer differs, leave it alone. For a matching pointer,
 confirm ownership and check that `art run --help` lists `clear-ended`.
 The `v0.2.1` release lacks this command. Stop if it is unavailable.
 
+For an older Windows pointer such as `C:records`, return to the original
+directory on that drive. Verify that the saved path resolves to the
+approved absolute `$data`. Include `--data-repo "$data"` in the cleanup
+command below, or in implicit end for an open run. Stop if the build
+rejects the old pointer, if the root is uncertain or if records were split.
+
 ```sh
 art --json run clear-ended "$run"
 art --json run status

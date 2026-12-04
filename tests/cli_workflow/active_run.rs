@@ -29,12 +29,18 @@ impl Workspace {
         Self { root, tree, data }
     }
 
-    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(art_bin())
-            .current_dir(cwd)
+    fn command(&self, cwd: &Path) -> Command {
+        let mut cmd = Command::new(art_bin());
+        cmd.current_dir(cwd)
             .env("ART_CONFIG", self.root.join("config.json"))
             .env("GIT_CEILING_DIRECTORIES", self.root.parent().unwrap())
-            .args(["--json", "--repo", "demo", "--data-repo"])
+            .arg("--json");
+        cmd
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.command(cwd)
+            .args(["--repo", "demo", "--data-repo"])
             .arg(&self.data)
             .arg("run")
             .args(args)
@@ -485,6 +491,9 @@ fn invalid_or_ambiguous_records_never_release_the_pointer() {
         assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
     }
     fs::remove_file(file).unwrap();
+    let link = w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]);
+    assert_eq!(link.status.code(), Some(1));
+    assert!(!Path::new(file).exists());
     assert_eq!(
         w.run(
             &w.tree,
@@ -604,18 +613,23 @@ fn clock_rollback_refuses_end_without_writes_and_allows_retry() {
 }
 
 #[cfg(windows)]
-#[test]
-fn drive_relative_data_root_is_rejected_before_activation() {
+fn drive_relative_records(cwd: &Path) -> String {
     use std::path::{Component, Prefix};
 
-    let mut w = Workspace::new("drive");
-    let Some(Component::Prefix(prefix)) = w.tree.components().next() else {
+    let Some(Component::Prefix(prefix)) = cwd.components().next() else {
         panic!("expected a drive letter in the fixture path");
     };
     let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
         panic!("expected a local temp directory");
     };
-    w.data = format!("{}:records", char::from(drive)).into();
+    format!("{}:records", char::from(drive))
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_relative_data_root_is_rejected_before_activation() {
+    let mut w = Workspace::new("drive");
+    w.data = drive_relative_records(&w.tree).into();
     let out = w.start(&w.tree, "one");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty());
@@ -633,10 +647,8 @@ fn equivalent_data_roots_work_for_implicit_end_and_clear_ended() {
     let sub = w.tree.join("sub");
     fs::create_dir(&sub).unwrap();
     let link = success(
-        Command::new(art_bin())
-            .current_dir(&sub)
-            .env("ART_CONFIG", w.root.join("config.json"))
-            .args(["--json", "run", "link-commit", "--oid", &"a".repeat(40)])
+        w.command(&sub)
+            .args(["run", "link-commit", "--oid", &"a".repeat(40)])
             .output()
             .unwrap(),
     );
@@ -675,4 +687,175 @@ fn equivalent_data_roots_work_for_implicit_end_and_clear_ended() {
     );
     assert_eq!(fs::read(file).unwrap(), closed);
     assert!(!w.pointer().exists());
+}
+
+#[test]
+fn bound_data_root_survives_removal_of_the_start_directory() {
+    let mut w = Workspace::new("removed-dir");
+    let build = w.tree.join("build");
+    fs::create_dir(&build).unwrap();
+    w.data = "../records".into();
+    let run = success(w.start(&build, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    w.data = w.tree.join("records");
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let closed = fs::read(&file).unwrap();
+    fs::remove_dir(&build).unwrap();
+    let active = load_active_run(&w.tree).unwrap().unwrap();
+    assert_eq!(active.data_repo, fs::canonicalize(&w.data).unwrap());
+    assert_eq!(
+        success(w.run(&w.tree, &["clear-ended", id]))["already_ended"],
+        true
+    );
+    assert_eq!(
+        fs::read(run["jsonl_path"].as_str().unwrap()).unwrap(),
+        closed
+    );
+    assert!(!w.pointer().exists() && !build.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeting_a_symlink_cannot_redirect_implicit_writes() {
+    use std::os::unix::fs::symlink;
+
+    let mut w = Workspace::new("retarget");
+    let a = w.root.join("a");
+    let b = w.root.join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let alias = w.root.join("alias");
+    symlink(&a, &alias).unwrap();
+    w.data = alias.join("new");
+    let run = success(w.start(&w.tree, "one"));
+    fs::remove_file(&alias).unwrap();
+    symlink(&b, &alias).unwrap();
+    fs::create_dir(b.join("new")).unwrap();
+    let oid = "a".repeat(40);
+    let link = ["link-commit", "--oid", &oid];
+    let implicit = success(w.command(&w.tree).arg("run").args(link).output().unwrap());
+    assert_eq!(implicit["path"], run["jsonl_path"]);
+    // 即使调用方再次传入原别名，也不能重定向活动 Run。
+    assert_eq!(w.run(&w.tree, &link).status.code(), Some(1));
+    w.data = a.join("new");
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let file = w
+        .runs()
+        .join(format!("{}.jsonl", run["run_id"].as_str().unwrap()));
+    let events: Vec<Value> = fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1]["event_type"], "commit_linked");
+    assert_eq!(fs::read_dir(b.join("new")).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn legacy_drive_pointer_requires_the_original_directory_and_absolute_confirmation() {
+    let mut w = Workspace::new("legacy-drive");
+    w.data = w.tree.join("records");
+    let run = success(w.start(&w.tree, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = run["jsonl_path"].as_str().unwrap();
+    let mut active = load_active_run(&w.tree).unwrap().unwrap();
+    active.data_repo = drive_relative_records(&w.tree).into();
+    let original = serde_json::to_vec(&active).unwrap();
+    fs::write(w.pointer(), &original).unwrap();
+    let clear = ["clear-ended", id];
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "failed",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let closed = fs::read(file).unwrap();
+    let sub = w.tree.join("sub");
+    fs::create_dir(&sub).unwrap();
+    assert_eq!(w.run(&sub, &clear).status.code(), Some(1));
+    assert_eq!(
+        w.command(&w.tree)
+            .arg("run")
+            .args(clear)
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    w.data = "records".into();
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    w.data = w.root.join("copy");
+    fs::create_dir_all(w.runs()).unwrap();
+    fs::write(w.runs().join(format!("{id}.jsonl")), &closed).unwrap();
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    assert_eq!(fs::read(w.pointer()).unwrap(), original);
+    w.data = w.tree.join("records");
+    assert_eq!(success(w.run(&w.tree, &clear))["already_ended"], true);
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert!(!w.pointer().exists());
+    assert_ne!(success(w.start(&w.tree, "two"))["run_id"], id);
+}
+
+#[test]
+fn explicit_end_accepts_a_public_event_key_but_pointer_cleanup_requires_cli_keys() {
+    use agent_run_tracker::schema::EventEnvelope;
+    use agent_run_tracker::store::append_event_to_run_file;
+    use agent_run_tracker::validate::validate_data_repo;
+
+    let w = Workspace::new("public-start");
+    let run = success(w.start(&w.tree, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = run["jsonl_path"].as_str().unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let mut start: EventEnvelope = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    start.ingest_event_id = "persist:start".into();
+    fs::remove_file(file).unwrap();
+    append_event_to_run_file(&w.data, "demo", MONTH, &start).unwrap();
+    let validation = validate_data_repo(&w.data).unwrap();
+    assert_eq!(validation.events_checked, 1);
+    assert!(validation.errors.is_empty());
+    let before = fs::read(file).unwrap();
+    let end = success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+            "--status",
+            "succeeded",
+        ],
+    ));
+    assert_eq!(
+        end["wall_time_ms"],
+        end["ended_at_ms"].as_i64().unwrap() - start.recorded_at_ms.unwrap()
+    );
+    let closed = fs::read(file).unwrap();
+    assert!(closed.starts_with(&before));
+    assert_eq!(w.run(&w.tree, &["clear-ended", id]).status.code(), Some(2));
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
 }

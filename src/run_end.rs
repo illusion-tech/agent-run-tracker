@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use agent_run_tracker::config::{ActiveRun, ActiveRunLock, UserConfig, load_active_run};
 use agent_run_tracker::run_id::validate_run_id;
@@ -15,7 +15,9 @@ use agent_run_tracker::store::{
 };
 use serde_json::json;
 
-use super::{CliError, GlobalOpts, format_ms, now_ms, resolve_run_target, run_data_root};
+use super::{
+    ActiveWrite, CliError, GlobalOpts, active_data_root, format_ms, now_ms, resolve_run_target,
+};
 
 pub(super) struct Outcome {
     pub status: RunStatus,
@@ -135,11 +137,6 @@ pub(super) fn explicit(
     )
 }
 
-fn canonical_root(path: &Path) -> Result<PathBuf, CliError> {
-    fs::canonicalize(path)
-        .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()).into())
-}
-
 pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(), CliError> {
     // 与 start 同序加锁，直到核验、可能的追加和指针清理都完成。
     let tree = ActiveRunLock::acquire(cwd)?;
@@ -148,30 +145,16 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
         .ok_or_else(|| "当前工作树没有活动 Run，请用 art run status 核对".to_string())?;
     let id = &active.run_id;
     validate_run_id(id).map_err(CliError::Validation)?;
-    let outcome = match action {
+    let (outcome, month) = match action {
         Action::ClearEnded(expected) => {
             if expected != *id {
                 return Err(format!("当前指针不属于 {expected}，请用 art run status 核对").into());
             }
-            None
+            (None, None)
         }
-        Action::Finish(outcome, month) => {
-            if month.is_some_and(|m| m != active.year_month) {
-                return Err(format!("--year-month 与 {id} 的活动指针不匹配").into());
-            }
-            Some(outcome)
-        }
+        Action::Finish(outcome, month) => (Some(outcome), month),
     };
-    if cli.repo.as_ref().is_some_and(|r| *r != active.repo) {
-        return Err(format!("--repo 与 {id} 的活动指针不匹配").into());
-    }
-    let root = run_data_root(cwd, &active.data_repo)?;
-    if let Some(selected) = &cli.data_repo {
-        let selected = run_data_root(cwd, selected)?;
-        if selected != root && canonical_root(&selected)? != canonical_root(&root)? {
-            return Err(format!("--data-repo 与 {id} 的活动指针不匹配").into());
-        }
-    }
+    let root = active_data_root(cwd, cli, &active, month.as_deref(), ActiveWrite::Finish)?;
     finish(
         cli,
         &root,
@@ -198,11 +181,7 @@ fn finish(
         return Err(format!("原始记录 {} 不可用，保留指针", path.display()).into());
     }
     let _run_lock = acquire_run_write_lock(root, repo, month, id)?;
-    let active = match pointer {
-        Pointer::Keep(active) => active,
-        Pointer::Clear(_, active) => Some(active),
-    };
-    let (started_at_ms, saved) = recorded_lifecycle(&path, id, active)?;
+    let (started_at_ms, saved) = recorded_lifecycle(&path, id, &pointer)?;
     let already_ended = saved.is_some();
     let terminal = match saved {
         Some(saved) => {
@@ -241,14 +220,20 @@ fn finish(
 fn recorded_lifecycle(
     path: &Path,
     id: &str,
-    active: Option<&ActiveRun>,
+    pointer: &Pointer<'_>,
 ) -> Result<(i64, Option<Terminal>), CliError> {
+    let active = match *pointer {
+        Pointer::Keep(active) => active,
+        Pointer::Clear(_, active) => Some(active),
+    };
+    // Rust 调用方自行分配事件键。只有工作树指针的清理要求 CLI 创建的边界事件。
+    let clearing = matches!(pointer, Pointer::Clear(..));
     let io_err = |err| format!("读取原始记录 {} 失败: {err}，保留指针", path.display());
     if !fs::symlink_metadata(path).map_err(io_err)?.is_file() {
         return Err(format!("原始记录 {} 不是普通文件，保留指针", path.display()).into());
     }
     let reader = BufReader::new(fs::File::open(path).map_err(io_err)?);
-    let start_key = format!("art_cli:{id}:run_started");
+    let mut start_key = format!("art_cli:{id}:run_started");
     let end_key = format!("art_cli:{id}:run_ended");
     let mut start = None;
     let mut end = None;
@@ -269,6 +254,12 @@ fn recorded_lifecycle(
         if event.run_id != id || event.schema_version != SCHEMA_VERSION {
             return Err(invalid("Run ID 或 schema_version 不符"));
         }
+        let from_cli = |key: &str, timestamp: i64, provenance: &Provenance| {
+            event.ingest_event_id == key
+                && event.recorded_at_ms == Some(timestamp)
+                && provenance.source == "art_cli"
+                && provenance.producer_instance_id == id
+        };
         match event.payload {
             EventPayload::RunStarted {
                 session_id,
@@ -281,10 +272,9 @@ fn recorded_lifecycle(
                 ..
             } => {
                 if start.is_some()
-                    || event.ingest_event_id != start_key
-                    || event.recorded_at_ms != Some(started_at_ms)
-                    || provenance.source != "art_cli"
-                    || provenance.producer_instance_id != id
+                    || event.ingest_event_id.trim().is_empty()
+                    || event.ingest_event_id == end_key
+                    || (clearing && !from_cli(&start_key, started_at_ms, &provenance))
                     || active.is_some_and(|a| {
                         session_id != a.session_id
                             || task_id != a.task_id
@@ -296,6 +286,7 @@ fn recorded_lifecycle(
                 {
                     return Err(invalid("run_started 重复或归属不符"));
                 }
+                start_key = event.ingest_event_id;
                 start = Some(started_at_ms);
             }
             _ if start.is_none() => return Err(invalid("首条事件必须是 run_started")),
@@ -307,11 +298,8 @@ fn recorded_lifecycle(
                 ..
             } => {
                 if end.is_some()
-                    || event.ingest_event_id != end_key
-                    || event.recorded_at_ms != Some(ended_at_ms)
                     || start.is_some_and(|ts| ended_at_ms < ts)
-                    || provenance.source != "art_cli"
-                    || provenance.producer_instance_id != id
+                    || (clearing && !from_cli(&end_key, ended_at_ms, &provenance))
                 {
                     return Err(invalid("run_ended 重复、归属不符或早于起点"));
                 }

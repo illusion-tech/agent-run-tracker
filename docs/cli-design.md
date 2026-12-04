@@ -27,8 +27,7 @@ command, with the highest priority listed first.
 | Command | Destination |
 | --- | --- |
 | `run start`, `run list`, `sync`, `report`, writes with explicit `--run` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. A missing data root is an error. |
-| `run link-commit`, ingestion without `--run` | Global flags → active pointer. Environment and user defaults do not override the pointer. |
-| `run end` without `--run`, `run clear-ended` | Use the active pointer. Conflicting destination or month flags are rejected. |
+| `run link-commit`, ingestion and `run end` without `--run`, plus `run clear-ended` | Use the active pointer. Environment and user defaults do not override it. Conflicting destination or month flags are rejected. |
 | `validate` | Positional root → global `--data-repo` → user default → current directory. Version 0.2.1 skips `ART_DATA_REPO`. |
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
@@ -55,7 +54,8 @@ and writes `<git-dir>/art/active-run.json`. Bare repositories and Git
 metadata directories are rejected before any write.
 
 - Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
-- Start binds relative data roots to the current directory. On Windows, use an absolute path or a relative path without a drive letter. Run writes reject drive-relative paths such as `C:records`. For implicit end and cleanup, a different spelling of `--data-repo` must resolve to the same existing directory as the saved root. The saved root remains the write destination.
+- Start creates the data root if needed, resolves links and `..`, and uses the resulting canonical path for both the JSONL and the pointer. Changing a link or removing the original working directory cannot redirect the active run. An optional `--data-repo` must still resolve to the saved directory.
+- On Windows, start rejects drive-relative paths such as `C:records`. Use an absolute path or a relative path without a drive letter.
 - Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
 - For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
 - Codex and Claude Code imports also need the saved run's original `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback.
@@ -67,6 +67,10 @@ a new terminal event, the CLI checks the system clock against that
 timestamp. If the clock is behind, end exits 1 and leaves the JSONL and
 pointer unchanged. Retry once the clock has caught up. Never edit the
 saved start to work around a clock error.
+
+Explicit end accepts caller-assigned event keys from the Rust API, such
+as `persist:start`. Clearing a worktree pointer requires the CLI's own
+start and end keys, timestamps and producer identity.
 
 The `v0.2.1` release can silently record zero elapsed time on explicit
 end without a matching active pointer. The portable Skill retains its
@@ -116,6 +120,24 @@ Verify `active` is null before starting again.
 An implicit end with the same status also recognizes an existing terminal
 event and preserves all its fields. Use `clear-ended` for recovery because
 it requires the expected ID and can never append a terminal event.
+
+### Recover an older Windows pointer
+
+If the pointer stores a drive-relative root such as `C:records`, return
+to the original working directory on that drive. Verify ownership and
+locate the original JSONL. Set `$data` to its absolute data root and
+`$run` to the saved Run ID. For a run with an existing terminal event, use
+
+```sh
+art --data-repo "$data" --json run clear-ended "$run"
+art --json run status
+```
+
+For an open run ready to finish, supply the same absolute `--data-repo`
+to implicit `run end` with the actual outcome and coverage. Both commands
+require the old path to resolve to the supplied directory and the original
+record to match the pointer. Stop if the directory cannot be established
+or if events were split across files. Never edit the pointer to bypass a check.
 
 ## 4. Command Tree
 
