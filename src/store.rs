@@ -10,7 +10,8 @@ use serde::Serialize;
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{SingleWriterLock, append_bytes_atomic, check_original, write_bytes_atomic};
 use crate::layout::{
-    is_case_alias, is_pr_source, read_repo_key, repo_key, repo_location, repo_sources, repos_dir,
+    Section, is_case_alias, is_pr_source, read_repo_key, repo_key, repo_location, repo_sources,
+    repos_dir, validate_year_month,
 };
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
@@ -52,16 +53,14 @@ pub struct ExistingAppend<'a> {
 impl ExistingRun {
     /// 只打开已有的普通文件。即使整个运行目录已移走，也不重建。
     pub fn open(root: &Path, repo: &str, month: &str, id: &str) -> Result<Self, String> {
-        validate_run_id(id)?;
-        repo_key(&repos_dir(root), repo)?;
-        let path = run_file_path(root, repo, month, id);
+        let path = resolve_run_file(root, repo, month, id)?;
         let unavailable = |err| {
             format!(
                 "原始记录 {} 不可用，请核对数据仓分支后重试: {err}",
                 path.display()
             )
         };
-        let lock = SingleWriterLock::in_existing_dir(&run_write_lock_path(root, repo, month, id))
+        let lock = SingleWriterLock::in_existing_dir(&lock_for_run(&path, id))
             .map_err(|err| format!("{err}，请核对数据仓分支与 Run 锁"))?;
         if !fs::symlink_metadata(&path).map_err(unavailable)?.is_file() {
             return Err(format!("原始记录 {} 不是普通文件", path.display()));
@@ -139,9 +138,7 @@ pub fn prepare_events_for_run_file(
     run_id: &str,
     events: &[EventEnvelope],
 ) -> Result<PreparedRunAppend, String> {
-    validate_run_id(run_id)?;
-    repo_key(&repos_dir(data_repo_root), repo_name)?;
-    let path = run_file_path(data_repo_root, repo_name, year_month, run_id);
+    let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
     let existing = match fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -208,7 +205,7 @@ fn prepare_events(
     })
 }
 
-/// 返回单个 Run 的原始记录路径。
+/// 构造标准布局的 Run 路径，不访问磁盘。读写已有目录请使用 [`resolve_run_file`]。
 pub fn run_file_path(
     data_repo_root: &Path,
     repo_name: &str,
@@ -217,20 +214,43 @@ pub fn run_file_path(
 ) -> PathBuf {
     repos_dir(data_repo_root)
         .join(repo_name)
-        .join("runs")
+        .join(Section::Runs.name())
         .join(year_month)
         .join(format!("{run_id}.jsonl"))
 }
 
-/// 返回目标 Run JSONL 文件对应的单写者锁路径。
+/// 校验输入并按分类目录的实际拼写定位 Run。取锁和写入共用此路径。
+pub fn resolve_run_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> Result<PathBuf, String> {
+    validate_run_id(run_id)?;
+    validate_year_month(year_month)?;
+    let repos = repos_dir(data_repo_root);
+    let repo = repos.join(repo_key(&repos, repo_name)?);
+    Ok(Section::Runs
+        .dir(&repo)?
+        .join(year_month)
+        .join(format!("{run_id}.jsonl")))
+}
+
+fn lock_for_run(path: &Path, run_id: &str) -> PathBuf {
+    path.with_file_name(format!(".{run_id}.jsonl.lock"))
+}
+
+/// 构造标准布局的锁路径，不访问磁盘。实际加锁请使用 [`acquire_run_write_lock`]。
 pub fn run_write_lock_path(
     data_repo_root: &Path,
     repo_name: &str,
     year_month: &str,
     run_id: &str,
 ) -> PathBuf {
-    run_file_path(data_repo_root, repo_name, year_month, run_id)
-        .with_file_name(format!(".{run_id}.jsonl.lock"))
+    lock_for_run(
+        &run_file_path(data_repo_root, repo_name, year_month, run_id),
+        run_id,
+    )
 }
 
 /// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入立即拒绝。
@@ -240,10 +260,8 @@ pub fn acquire_run_write_lock(
     year_month: &str,
     run_id: &str,
 ) -> Result<SingleWriterLock, String> {
-    validate_run_id(run_id)?;
-    repo_key(&repos_dir(data_repo_root), repo_name)?;
-    let lock_path = run_write_lock_path(data_repo_root, repo_name, year_month, run_id);
-    SingleWriterLock::acquire(&lock_path)
+    let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
+    SingleWriterLock::acquire(&lock_for_run(&path, run_id))
 }
 
 /// 将 `prepare_events_for_run_file` 校验通过的事件通过同目录临时文件原子替换落盘。
@@ -300,10 +318,11 @@ pub fn append_events_to_run_file(
     commit_prepared_run_append(&prepared)
 }
 
-fn pr_file_path(dir: &Path, number: u64) -> PathBuf {
-    dir.join("prs")
+fn pr_file_path(repo: &Path, number: u64) -> Result<PathBuf, String> {
+    Ok(Section::Prs
+        .dir(repo)?
         .join(thousand_bucket(number))
-        .join(format!("pr-{number}.json"))
+        .join(format!("pr-{number}.json")))
 }
 
 fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String> {
@@ -335,7 +354,8 @@ pub(crate) fn parse_pr_source(
     }
     record.repo = read_repo_key(repos_dir, &record.repo)
         .map_err(|err| format!("{}: {err}", file.display()))?;
-    let expected = pr_file_path(&repos_dir.join(&record.repo), record.pr_number);
+    let expected = pr_file_path(&repos_dir.join(&record.repo), record.pr_number)
+        .map_err(|err| format!("{}: {err}", file.display()))?;
     if file != expected {
         return Err(format!(
             "PR {}#{} 的源文件路径冲突: {}，应为 {}",
@@ -355,7 +375,7 @@ pub fn write_pr_sync_file(
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
     let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let path = pr_file_path(&dir, record.pr_number);
+    let path = pr_file_path(&dir, record.pr_number)?;
     let text =
         serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
     write_bytes_atomic(&path, format!("{text}\n").as_bytes())?;
@@ -370,9 +390,8 @@ pub fn write_task_closure_file(
     record: &TaskClosureRecord,
 ) -> Result<PathBuf, String> {
     let bucket = thousand_bucket(issue_number);
-    let dir = record_dir(data_repo_root, repo_name, &record.repo)?
-        .join("tasks")
-        .join(bucket);
+    let repo = record_dir(data_repo_root, repo_name, &record.repo)?;
+    let dir = Section::Tasks.dir(&repo)?.join(bucket);
     fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
     let path = dir.join(format!("task-{issue_number}.json"));
     let text = serde_json::to_string_pretty(record)
@@ -1034,7 +1053,7 @@ impl TelemetryDb {
             return Ok(0);
         }
         let mut total = 0usize;
-        let sources = repo_sources(&repo_data_dir)?;
+        let sources = repo_sources(repos, &repo_data_dir)?;
         for file in sources.runs {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;

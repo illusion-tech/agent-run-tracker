@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::layout::{is_pr_source, read_repo_key, repos_dir};
+use crate::layout::{Section, is_pr_source, read_repo_key, repos_dir, run_source_repo};
 use crate::redaction::{
     check_public_redaction, check_raw_public_event_json, check_raw_public_pr_json,
     check_raw_public_task_json,
@@ -47,10 +47,14 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     collect_files_with_ext(&data_dir, "jsonl", &mut jsonl_files)?;
     jsonl_files.sort();
 
+    let repos_dir = repos_dir(root);
     let mut seen_ingest_ids: HashSet<String> = HashSet::new();
 
     for file in jsonl_files {
         report.files_checked += 1;
+        if let Err(err) = run_source_repo(&repos_dir, &file) {
+            report.errors.push(err);
+        }
         let expected_run_id = file
             .file_stem()
             .and_then(|s| s.to_str())
@@ -154,7 +158,6 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     let mut json_files = Vec::new();
     collect_files_with_ext(&data_dir, "json", &mut json_files)?;
     json_files.sort();
-    let repos_dir = repos_dir(root);
     for file in json_files {
         report.files_checked += 1;
         let content = fs::read_to_string(&file)
@@ -197,9 +200,10 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         rec.schema_version
                     ));
                 }
-                Ok(rec) => match read_repo_key(&repos_dir, &rec.repo) {
-                    Ok(key) => {
-                        let tasks_dir = repos_dir.join(key).join("tasks");
+                Ok(rec) => match read_repo_key(&repos_dir, &rec.repo)
+                    .and_then(|key| Section::Tasks.dir(&repos_dir.join(key)))
+                {
+                    Ok(tasks_dir) => {
                         if file.ancestors().nth(2) != Some(tasks_dir.as_path()) {
                             report.errors.push(format!(
                                 "{}: Task 记录应在 {} 下的编号区间目录内",

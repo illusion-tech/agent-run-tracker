@@ -43,6 +43,19 @@ use the directory's actual spelling to avoid creating a separate repository.
 Reports and index rebuilds scan the selected repository's own `runs/`, `prs/`
 and `tasks/` directories. A nested repository such as `org/runs` has its own
 record directories. Its records and errors stay out of reports for `org`.
+Writes, validation and reports use the existing spelling of these directories,
+including an uppercase name such as `PRS` shared with `org/PRS`. If distinct
+case variants both contain records for the parent, ART reports the conflicting
+sources and refuses to write. Records inside a child's own sections belong
+to that child.
+
+Run files belong in `<repo>/runs/YYYY-MM/<run_id>.jsonl`. The year must be
+four ASCII digits from `0001` to `9999` and the month two from `01` to `12`.
+ART checks the month before starting or updating a Run. Validation and
+rebuild report the path of older records in malformed buckets such as
+`runs/2026/12/`. For a finished Run, confirm the month and move the
+intact file to the correct directory without overwriting an existing record.
+Run `art validate` and `art sync rebuild` to check the event counts.
 
 Validation is read-only and covers the whole selected root. An unset,
 empty or whitespace-only `ART_DATA_REPO` is ignored. A missing root,

@@ -380,6 +380,153 @@ fn a_repository_named_runs_keeps_its_events_out_of_the_parent_index() {
 }
 
 #[test]
+fn section_aliases_preserve_the_parent_and_child_records() {
+    let root = temp_dir("section-alias");
+    init_git(&root);
+    let parent = root.join("data/v1/repos/org");
+    let mut args = SYNC_PR.to_vec();
+    args.push("13");
+    for name in ["PRS", "RUNS", "TASKS"] {
+        json_in(&root, &format!("org/{name}"), &args);
+        let lower = parent.join(name.to_ascii_lowercase());
+        #[cfg(unix)]
+        if !lower.exists() {
+            std::os::unix::fs::symlink(name, &lower).unwrap();
+        }
+        assert!(lower.is_dir());
+    }
+
+    args.extend(["--task", "P", "--rework-rounds", "2"]);
+    json_in(&root, "org", &args);
+    json_in(
+        &root,
+        "org",
+        &["--json", "sync", "task", "--issue", "7", "--task", "P"],
+    );
+    json_in(
+        &root,
+        "org",
+        &[
+            "--json",
+            "run",
+            "start",
+            "--harness",
+            "demo/test/cli",
+            "--task",
+            "P",
+        ],
+    );
+    json_in(
+        &root,
+        "org",
+        &["--json", "run", "end", "--status", "succeeded"],
+    );
+
+    let check = || {
+        let summary = json_in(&root, "org", &["--json", "report", "summary"]);
+        assert_eq!(summary["pr_rework"]["reworked_prs"], 1, "{summary}");
+        assert_eq!(summary["pr_rework"]["unknown_prs"], 0);
+        assert_eq!(summary["total_runs"], 1);
+        assert_eq!(summary["total_tasks"], 1);
+        let rebuilt = json_in(&root, "org", &["--json", "sync", "rebuild"]);
+        assert_eq!(rebuilt["events_ingested"], 2);
+        for key in ["org/PRS", "org/RUNS", "org/TASKS"] {
+            let doctor = json_in(&root, key, &["--json", "report", "doctor"]);
+            assert_eq!(
+                doctor["missing_rework_rounds"],
+                json!([
+                    {"repo": key, "pr_number": 13, "task_id": null}
+                ])
+            );
+        }
+        let validation = json_in(&root, "org", &["--json", "validate"]);
+        assert_eq!(validation["files_checked"], 6);
+        assert_eq!(validation["events_checked"], 2);
+    };
+    check();
+
+    // 从不区分大小写的系统检出后可能只剩大写的实际目录。
+    if parent.join("prs").is_symlink() {
+        for section in ["prs", "runs", "tasks"] {
+            fs::remove_file(parent.join(section)).unwrap();
+        }
+        json_in(&root, "org", &args);
+        check();
+        assert!(!parent.join("prs").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn distinct_child_keys_cannot_hide_conflicting_parent_section_files() {
+    let root = temp_dir("section-conflict");
+    init_git(&root);
+    let mut args = SYNC_PR.to_vec();
+    args.push("13");
+    json_in(&root, "org/PRS", &args);
+    let parent = root.join("data/v1/repos/org");
+    if parent.join("prs").exists() {
+        // 该卷将这两种拼写视为同一目录，上一项测试覆盖了这种布局。
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    // 没有小写路径，也没有本仓记录可以确定拼写，拒绝擅自选择或新建目录。
+    fs::create_dir(parent.join("Prs")).unwrap();
+    let out = command_in(&root, "org", &args);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("org/Prs") && err.contains("org/PRS"), "{err}");
+    assert!(!parent.join("prs").exists());
+    fs::remove_dir(parent.join("Prs")).unwrap();
+    json_in(&root, "org/prs", &args);
+    json_in(&root, "org", &args);
+    let doctor = &["--json", "report", "doctor"];
+    for key in ["org", "org/PRS", "org/prs"] {
+        assert_eq!(
+            json_in(&root, key, doctor)["missing_rework_rounds"],
+            json!([
+                {"repo": key, "pr_number": 13, "task_id": null}
+            ])
+        );
+    }
+    assert_eq!(
+        json_in(&root, "org", &["--json", "validate"])["files_checked"],
+        3
+    );
+    let lower = parent.join("prs/0000-0999/pr-13.json");
+    let upper = parent.join("PRS/0000-0999/pr-13.json");
+    let original = fs::read(&lower).unwrap();
+    fs::create_dir_all(upper.parent().unwrap()).unwrap();
+    fs::write(&upper, &original).unwrap();
+    args.extend(["--rework-rounds", "2"]);
+    for cmd in [args.as_slice(), doctor, &["sync", "rebuild"], &["validate"]] {
+        let out = command_in(&root, "org", cmd);
+        assert!(!out.status.success(), "{cmd:?}: {out:?}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            message.contains("org/PRS") && message.contains("org/prs"),
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read(&lower).unwrap(), original);
+    assert_eq!(fs::read(&upper).unwrap(), original);
+    // 消除冲突后沿用唯一有父仓记录的目录，即使小写的子仓仍存在。
+    fs::remove_file(&lower).unwrap();
+    json_in(&root, "org", &args);
+    assert!(!lower.exists());
+    assert_eq!(
+        json_in(&root, "org", &["--json", "validate"])["files_checked"],
+        3
+    );
+    assert_eq!(
+        json_in(&root, "org", doctor)["missing_rework_rounds"],
+        json!([])
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn misplaced_and_malformed_child_prs_only_block_their_own_reports() {
     let root = temp_dir("child-pr-errors");
     init_git(&root);
