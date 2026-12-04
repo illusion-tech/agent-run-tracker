@@ -217,6 +217,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 - `art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>] [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]`
   - Writes `original_oid -> main_oid` mappings to `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<N>.json`. Check `resolved` against `total_commits` even on success.
   - Sync uses local Git history. Supply `--rework-rounds` for the verified number of review rounds that led to revisions. Use `0` for confirmed zero rounds. Set `--first-review-passed true` or `false` from the first independent review. Each omitted value is written as `null`. Repeating the command replaces the PR record, so supply all known values again.
+  - Resync requires a writable regular file. On Unix, atomic replacement preserves its read, write and execute permissions. Validation and index rebuild check the repository directory, thousand-bucket and filename against the recorded PR identity. A conflict reports the actual and expected paths and stops the PR import.
   - In schema v1, `review_rework_rounds` is a required key with a `null` or unsigned 32-bit integer value. Earlier builds, including the `v0.2.1` release, defaulted to `0`. Reports count stored zeros as zero rounds. Only review history can distinguish an old default from a confirmed zero. Update readers and validators that require an integer before sharing records with `null`.
 - `art sync task --issue <N> --task <TASK_ID> [--status closed] [--note <TEXT>]`
   - Records closure metadata for non-PR tasks (e.g., research/review issues) into `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<N>.json`.
@@ -226,7 +227,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 ### Reporting & Diagnostics (`art report`)
 
 - `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution, logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown.
-- `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution.
+- `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution. `total_tasks` counts distinct nonempty task IDs across runs and synced PRs.
 - `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) and PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task).
 
 The task and summary reports include `pr_rework`. Each synced PR counts once,

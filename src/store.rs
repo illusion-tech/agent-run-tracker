@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
@@ -13,7 +13,7 @@ use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
 use crate::schema::{
     Completeness, CounterStreamKey, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    NormalizedUsage, PrSyncRecord, RunStatus, TaskClosureRecord,
+    NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
 
 /// 已通过脱敏与幂等冲突预检、待落盘的 Run 追加批次。
@@ -297,21 +297,60 @@ pub fn append_events_to_run_file(
     commit_prepared_run_append(&prepared)
 }
 
+fn pr_file_path(repos_dir: &Path, record: &PrSyncRecord) -> Result<PathBuf, String> {
+    let repo = record.repo.as_str();
+    if matches!(repo, "" | "." | "..") || repo.contains(['/', '\\', ':']) {
+        return Err("PR 的 repo 必须是单个仓库目录名".to_string());
+    }
+    Ok(repos_dir
+        .join(repo)
+        .join("prs")
+        .join(thousand_bucket(record.pr_number))
+        .join(format!("pr-{}.json", record.pr_number)))
+}
+
+/// 一个 (repo, pr_number) 只有一个合法来源。报错列出实际来源和该身份对应的路径。
+pub(crate) fn parse_pr_source(
+    repos_dir: &Path,
+    file: &Path,
+    content: &str,
+) -> Result<PrSyncRecord, String> {
+    let record: PrSyncRecord = serde_json::from_str(content)
+        .map_err(|err| format!("{}: PR 记录类型校验失败: {err}", file.display()))?;
+    if record.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "{}: 不支持的 schema_version {}",
+            file.display(),
+            record.schema_version
+        ));
+    }
+    let expected =
+        pr_file_path(repos_dir, &record).map_err(|err| format!("{}: {err}", file.display()))?;
+    if file != expected {
+        return Err(format!(
+            "PR {}#{} 的源文件路径冲突: {}，应为 {}",
+            record.repo,
+            record.pr_number,
+            file.display(),
+            expected.display()
+        ));
+    }
+    Ok(record)
+}
+
 /// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
 pub fn write_pr_sync_file(
     data_repo_root: &Path,
     repo_name: &str,
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
-    let bucket = thousand_bucket(record.pr_number);
-    let dir = data_repo_root
-        .join("data")
-        .join("v1")
-        .join("repos")
-        .join(repo_name)
-        .join("prs")
-        .join(bucket);
-    let path = dir.join(format!("pr-{}.json", record.pr_number));
+    if repo_name != record.repo {
+        return Err("PR 的 repo 与目标仓库名不一致".to_string());
+    }
+    let path = pr_file_path(
+        &data_repo_root.join("data").join("v1").join("repos"),
+        record,
+    )?;
     let text =
         serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
     write_bytes_atomic(&path, format!("{text}\n").as_bytes())?;
@@ -343,7 +382,7 @@ pub fn write_task_closure_file(
 
 fn thousand_bucket(number: u64) -> String {
     let low = (number / 1000) * 1000;
-    let high = low + 999;
+    let high = u128::from(low) + 999;
     format!("{low:04}-{high:04}")
 }
 
@@ -931,6 +970,12 @@ impl TelemetryDb {
             .conn
             .unchecked_transaction()
             .map_err(|err| format!("开始 PR 同步事务失败: {err}"))?;
+        Self::index_pr(&tx, record)?;
+        tx.commit()
+            .map_err(|err| format!("提交 PR 同步事务失败: {err}"))
+    }
+
+    fn index_pr(tx: &Transaction<'_>, record: &PrSyncRecord) -> Result<(), String> {
         let pr_number = record.pr_number as i64;
         tx.execute(
             "INSERT INTO pr_reviews (repo, pr_number, task_id, review_rework_rounds)
@@ -960,8 +1005,7 @@ impl TelemetryDb {
             )
             .map_err(|err| format!("回填 commit_links.main_oid 失败: {err}"))?;
         }
-        tx.commit()
-            .map_err(|err| format!("提交 PR 同步事务失败: {err}"))
+        Ok(())
     }
 
     pub fn commit_link_main_oid(
@@ -1005,16 +1049,29 @@ impl TelemetryDb {
 
         let prs_dir = repo_data_dir.join("prs");
         if prs_dir.exists() {
+            let repos_dir = repo_data_dir.parent().ok_or("缺少 PR 仓库目录")?;
             let mut pr_files = Vec::new();
             collect_files_with_ext(&prs_dir, "json", &mut pr_files)?;
             pr_files.sort();
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|err| format!("开始 PR 重建事务失败: {err}"))?;
+            let mut errors = Vec::new();
             for file in pr_files {
                 let text = fs::read_to_string(&file)
                     .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-                let rec: PrSyncRecord = serde_json::from_str(&text)
-                    .map_err(|err| format!("解析 {} 失败: {err}", file.display()))?;
-                self.apply_pr_sync(&rec)?;
+                match parse_pr_source(repos_dir, &file, &text) {
+                    Ok(rec) => Self::index_pr(&tx, &rec)?,
+                    Err(err) => errors.push(err),
+                }
             }
+            if !errors.is_empty() {
+                // 即使两个源文件都位于错误路径，也列出两者，回滚整批 PR。
+                return Err(errors.join("\n"));
+            }
+            tx.commit()
+                .map_err(|err| format!("提交 PR 重建事务失败: {err}"))?;
         }
         Ok(total)
     }
@@ -1081,7 +1138,9 @@ impl TelemetryDb {
         let total_tasks: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(DISTINCT task_id) FROM runs WHERE task_id IS NOT NULL",
+                "SELECT COUNT(*) FROM (
+                     SELECT task_id FROM runs UNION SELECT task_id FROM pr_reviews
+                 ) WHERE task_id IS NOT NULL AND task_id <> ''",
                 [],
                 |r| r.get(0),
             )
