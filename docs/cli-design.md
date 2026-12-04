@@ -49,6 +49,14 @@ case variants both contain records for the parent, ART reports the conflicting
 sources and refuses to write. Records inside a child's own sections belong
 to that child.
 
+A section can be a symbolic link to an existing archive directory within
+the data repository, for example `demo/prs` pointing to `archive/prs`
+under the data root. ART checks the record against the section's logical
+path. Keep the archive outside `data/v1` so validation has only one
+source, and give each section its own target. Dangling links, external
+targets and competing sources are rejected. Reports and validation reuse
+the resolved directories for that scan only. Writes check them again.
+
 Run files belong in `<repo>/runs/YYYY-MM/<run_id>.jsonl`. The year must be
 four ASCII digits from `0001` to `9999` and the month two from `01` to `12`.
 ART checks the month before starting or updating a Run. Validation and
@@ -56,6 +64,8 @@ rebuild report the path of older records in malformed buckets such as
 `runs/2026/12/`. For a finished Run, confirm the month and move the
 intact file to the correct directory without overwriting an existing record.
 Run `art validate` and `art sync rebuild` to check the event counts.
+If a worktree still has an active pointer, follow the
+[month migration steps](#migrate-an-older-run-month) before moving any files.
 
 Validation is read-only and covers the whole selected root. An unset,
 empty or whitespace-only `ART_DATA_REPO` is ignored. A missing root,
@@ -188,6 +198,28 @@ Verify `active` is null before starting again.
 An implicit end with the same status also recognizes an existing terminal
 event and preserves all its fields. Use `clear-ended` for recovery because
 it requires the expected ID and can never append a terminal event.
+
+### Migrate an older Run month
+
+If an older build started a Run with a nonstandard month, finish it before
+upgrading. Work in the original worktree, using the same build and data
+branch that started the Run.
+
+1. Check `art --json run status` and confirm the original Run and JSONL.
+   When the work is complete, use implicit `art run end` with its actual
+   status and coverage. Verify `active` is null and the file has one end event.
+2. With writers stopped, move the complete JSONL into the correct `YYYY-MM`
+   directory. Stop if another copy exists. Upgrade ART, then validate the
+   data and check the rebuilt event count.
+
+If already upgraded and the intact file has moved from `YYYY/MM` to
+`YYYY-MM`, verify that the old path is absent. If the Run is still open,
+finish it explicitly with the original `--data-repo`, `--repo`, `--run`,
+the corrected `--year-month` and the actual outcome. In the original
+worktree use `art run clear-ended <RUN_ID>` and check `art --json run status`.
+Only this cleanup command accepts the old split month in the pointer.
+It still checks the original identity and terminal event and refuses to
+clear while both files exist. It never moves files or rewrites the JSONL.
 
 ### Recover an older Windows pointer
 

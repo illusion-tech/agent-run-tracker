@@ -1,5 +1,6 @@
 //! 数据仓路径与仓库键。键中的层级分隔符统一为 `/`。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
@@ -69,27 +70,24 @@ fn resolve_key(repos: &Path, key: &str, allow_historical: bool) -> Result<String
     Ok(names.join("/"))
 }
 
-/// 查找实际目录，大小写别名链接不重复计数。
-fn matching_dirs(parent: &Path, part: &str) -> Result<Vec<PathBuf>, String> {
-    let mut dirs = Vec::new();
+fn matching_entries(parent: &Path, part: &str) -> Result<Vec<(PathBuf, fs::FileType)>, String> {
+    let mut found = Vec::new();
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound && !parent.is_symlink() => return Ok(dirs),
+        Err(err) if err.kind() == ErrorKind::NotFound && !parent.is_symlink() => return Ok(found),
         Err(err) => return Err(format!("读取目录 {} 失败: {err}", parent.display())),
     };
     for entry in entries {
         let entry =
             entry.map_err(|err| format!("读取目录 {} 的条目失败: {err}", parent.display()))?;
-        if entry.file_name().eq_ignore_ascii_case(part)
-            && entry
+        if entry.file_name().eq_ignore_ascii_case(part) {
+            let kind = entry
                 .file_type()
-                .map_err(|err| format!("无法读取 {} 的元数据: {err}", entry.path().display()))?
-                .is_dir()
-        {
-            dirs.push(entry.path());
+                .map_err(|err| format!("无法读取 {} 的元数据: {err}", entry.path().display()))?;
+            found.push((entry.path(), kind));
         }
     }
-    Ok(dirs)
+    Ok(found)
 }
 
 /// 仅用于不存在的键。按完整键寻找唯一的实际目录。
@@ -98,7 +96,11 @@ fn historical_key(repos: &Path, key: &str) -> Result<String, String> {
     for part in key.split('/') {
         let mut found = Vec::new();
         for parent in candidates {
-            found.extend(matching_dirs(&parent, part)?);
+            for (path, kind) in matching_entries(&parent, part)? {
+                if kind.is_dir() {
+                    found.push(path);
+                }
+            }
         }
         if found.is_empty() {
             return Ok(key.to_owned());
@@ -139,26 +141,108 @@ pub(crate) fn repo_location(dir: &Path) -> Result<(&Path, String), String> {
 
 /// 在区分大小写的平台上，目录链接和实际目录可能同时出现在同一批条目里。
 pub(crate) fn is_case_alias(path: &Path) -> bool {
+    case_alias(path).is_some()
+}
+
+fn case_alias(path: &Path) -> Option<PathBuf> {
     if !path.is_symlink() {
-        return false;
+        return None;
     }
-    let Ok(actual) = fs::canonicalize(path) else {
-        return false;
-    };
-    let (Some(alias), Some(name)) = (path.file_name(), actual.file_name()) else {
-        return false;
-    };
-    alias != name
-        && alias.eq_ignore_ascii_case(name)
-        && path
-            .parent()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .as_deref()
-            == actual.parent()
+    let parent = path.parent()?;
+    let alias = path.file_name()?;
+    let actual = fs::canonicalize(path).ok()?;
+    let dir = fs::canonicalize(parent).ok()?;
+    // 同级别名也可以指向一个归档入口，例如 runs -> RUNS -> archive/history。
+    let direct = dir.join(fs::read_link(path).ok()?);
+    for candidate in [actual, direct] {
+        if let Some(name) = candidate.file_name()
+            && name != alias
+            && name.eq_ignore_ascii_case(alias)
+            && fs::canonicalize(candidate.parent()?).ok()? == dir
+        {
+            return Some(parent.join(name));
+        }
+    }
+    None
+}
+
+fn real_path(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|err| format!("无法解析 {}: {err}", path.display()))
+}
+
+fn checked_link(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let target = real_path(path)?;
+    let parent = real_path(path.parent().ok_or("缺少链接父目录")?)?;
+    if !target.starts_with(real_path(root)?) || parent.starts_with(&target) {
+        return Err(format!(
+            "链接 {} 指向仓外或祖先目录 {}",
+            path.display(),
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// 归档内的编号区间、月份或文件本身也可能是链接。
+pub(crate) fn check_record_links(root: &Path, file: &Path) -> Result<(), String> {
+    for path in file.ancestors().take(2) {
+        if path.is_symlink() {
+            checked_link(root, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// 独立归档不能同时成为 data/v1 下另一个被扫描的来源。
+fn checked_archive(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let target = checked_link(root, path)?;
+    let data = real_path(&root.join("data/v1"))?;
+    if target.starts_with(&data) || data.starts_with(&target) || !target.is_dir() {
+        return Err(format!(
+            "分类链接 {} 指向 {}，须为仓内独立的归档目录",
+            path.display(),
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// 只在使用归档链接时核对其他入口，避免两个仓库改写同一份记录。
+fn check_unique_archive(root: &Path, path: &Path, target: &Path) -> Result<(), String> {
+    let origin = real_path(path.parent().ok_or("缺少仓库目录")?)?
+        .join(path.file_name().ok_or("缺少分类目录名")?);
+    let mut dirs = vec![real_path(&repos_dir(root))?];
+    while let Some(dir) = dirs.pop() {
+        for entry in
+            fs::read_dir(&dir).map_err(|err| format!("无法核对目录 {}: {err}", dir.display()))?
+        {
+            let entry = entry.map_err(|err| format!("无法核对目录 {}: {err}", dir.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|err| format!("无法读取 {} 的元数据: {err}", entry.path().display()))?;
+            let other = entry.path();
+            if kind.is_dir() {
+                dirs.push(other);
+            } else if kind.is_symlink()
+                && Section::at(&other).is_some()
+                && other != origin
+                && !is_case_alias(&other)
+                && fs::canonicalize(&other).is_ok_and(|p| p == target)
+            {
+                return Err(format!(
+                    "分类链接 {} 和 {} 共用同一归档目录 {}",
+                    path.display(),
+                    other.display(),
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 分类目录也可能是子仓的仓库名，例如 org/PRS。只折叠分类名的 ASCII 大小写。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
     Runs,
     Prs,
@@ -182,9 +266,25 @@ impl Section {
     }
 
     /// 使用已有分类目录的拼写。独立的同名子仓可以共存，但本仓的记录只能有一个来源目录。
-    pub(crate) fn dir(self, repo: &Path) -> Result<PathBuf, String> {
-        let default = repo.join(repo_key(repo, self.name())?);
-        let mut dirs = matching_dirs(repo, self.name())?;
+    pub(crate) fn dir(self, root: &Path, repo: &Path) -> Result<PathBuf, String> {
+        let mut default = repo.join(self.name());
+        let mut dirs = Vec::new();
+        for (path, kind) in matching_entries(repo, self.name())? {
+            if kind.is_symlink() {
+                if let Some(sibling) = case_alias(&path) {
+                    if path == default {
+                        default = sibling;
+                    }
+                    continue;
+                }
+                // 用逻辑入口核对记录身份。归档目录本身可以有不同的名称和父目录。
+                let target = checked_archive(root, &path)?;
+                check_unique_archive(root, &path, &target)?;
+            } else if !kind.is_dir() {
+                return Err(format!("分类路径 {} 不是目录", path.display()));
+            }
+            dirs.push(path);
+        }
         match dirs.as_slice() {
             [] => return Ok(default),
             [only] => return Ok(only.clone()),
@@ -195,7 +295,7 @@ impl Section {
         for dir in &dirs {
             // 找到一份本仓记录即可，不解析文件，也不进入子仓的分类目录。
             if let ControlFlow::Break(file) =
-                visit_sources(repo, dir, |p| Ok(ControlFlow::Break(p)))?
+                visit_sources(root, Some(repo), dir, |p| Ok(ControlFlow::Break(p)))?
             {
                 if let Some((_, previous)) = source {
                     return Err(format!(
@@ -223,6 +323,49 @@ impl Section {
     }
 }
 
+pub(crate) struct SourceDir {
+    pub key: String,
+    pub path: PathBuf,
+}
+
+/// 只在一次只读扫描内复用目录解析。写入始终重新核对目录和冲突。
+pub(crate) struct ReadLayout<'a> {
+    root: &'a Path,
+    repos: &'a Path,
+    sections: HashMap<(String, Section), Result<SourceDir, String>>,
+}
+
+impl<'a> ReadLayout<'a> {
+    pub(crate) fn new(repos: &'a Path) -> Self {
+        let root = if repos.ends_with(REPOS) {
+            repos.ancestors().nth(3).unwrap_or(repos)
+        } else {
+            repos
+        };
+        Self {
+            root: if root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                root
+            },
+            repos,
+            sections: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn section(&mut self, key: &str, section: Section) -> Result<&SourceDir, String> {
+        self.sections
+            .entry((key.to_owned(), section))
+            .or_insert_with(|| {
+                let key = read_repo_key(self.repos, key)?;
+                let path = section.dir(self.root, &self.repos.join(&key))?;
+                Ok(SourceDir { key, path })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
 /// Run 的公历年月必须是单个目录名。
 pub fn validate_year_month(month: &str) -> Result<(), String> {
     let valid = month.split_once('-').is_some_and(|(year, month)| {
@@ -241,7 +384,11 @@ pub fn validate_year_month(month: &str) -> Result<(), String> {
 }
 
 /// 从 Run 源文件还原所属仓库。多层月份等旧布局必须报错，不能当作空仓。
-pub(crate) fn run_source_repo<'a>(repos: &Path, file: &'a Path) -> Result<&'a Path, String> {
+pub(crate) fn run_source_repo<'a>(
+    layout: &mut ReadLayout<'_>,
+    file: &'a Path,
+) -> Result<&'a Path, String> {
+    let repos = layout.repos;
     let misplaced = || format!("{} 应在 <repo>/runs/YYYY-MM/ 下", file.display());
     let month = file.parent().ok_or_else(misplaced)?;
     let runs = month.parent().ok_or_else(misplaced)?;
@@ -254,9 +401,11 @@ pub(crate) fn run_source_repo<'a>(repos: &Path, file: &'a Path) -> Result<&'a Pa
         .and_then(|s| s.to_str())
         .ok_or_else(misplaced)?;
     validate_year_month(name).map_err(|err| format!("{}: {err}", file.display()))?;
-    let expected = Section::Runs
-        .dir(repo)
-        .map_err(|err| format!("{}: {err}", file.display()))?;
+    let key = relative_key(repos, repo)?;
+    let expected = &layout
+        .section(&key, Section::Runs)
+        .map_err(|err| format!("{}: {err}", file.display()))?
+        .path;
     if runs != expected {
         return Err(format!(
             "{} 应在 {}/YYYY-MM/ 下",
@@ -273,13 +422,18 @@ pub(crate) struct RepoSources {
     pub records: Vec<PathBuf>,
 }
 
-pub(crate) fn repo_sources(repos: &Path, repo: &Path) -> Result<RepoSources, String> {
+/// 全仓校验从 data/v1 开始。报告只枚举指定仓库的来源。
+pub(crate) fn repo_sources(
+    layout: &mut ReadLayout<'_>,
+    repo: Option<&Path>,
+) -> Result<RepoSources, String> {
     let mut sources = RepoSources::default();
-    let _ = visit_sources(repo, repo, |path| {
+    let data = layout.repos.parent().ok_or("缺少 data/v1 目录")?;
+    let _ = visit_sources(layout.root, repo, repo.unwrap_or(data), |path| {
         if path.extension().is_some_and(|ext| ext == "json") {
             // 保留本仓错放的 PR，包括 tasks 下的记录或多嵌套一层的文件。
             sources.records.push(path);
-        } else if run_source_repo(repos, &path)? == repo {
+        } else if repo.is_none() || Some(run_source_repo(layout, &path)?) == repo {
             sources.runs.push(path);
         }
         Ok(ControlFlow::Continue(()))
@@ -291,29 +445,47 @@ pub(crate) fn repo_sources(repos: &Path, repo: &Path) -> Result<RepoSources, Str
 
 /// 只进入本仓的分类目录。再次遇到分类目录时，已到达子仓库的记录。
 fn visit_sources(
-    repo: &Path,
+    root: &Path,
+    repo: Option<&Path>,
     start: &Path,
     mut visit: impl FnMut(PathBuf) -> Result<ControlFlow<PathBuf>, String>,
 ) -> Result<ControlFlow<PathBuf>, String> {
     let mut dirs = vec![start.to_owned()];
     while let Some(dir) = dirs.pop() {
-        let at_root = dir == repo;
         for entry in
             fs::read_dir(&dir).map_err(|err| format!("读取目录 {} 失败: {err}", dir.display()))?
         {
-            let path = entry
-                .map_err(|err| format!("读取目录 {} 的条目失败: {err}", dir.display()))?
-                .path();
+            let entry =
+                entry.map_err(|err| format!("读取目录 {} 的条目失败: {err}", dir.display()))?;
+            let path = entry.path();
             let section = Section::at(&path).is_some();
-            let descend = if at_root { section } else { !section };
+            let descend = match repo {
+                None => true,
+                Some(repo) if dir == repo => section,
+                Some(_) => !section,
+            };
             let ext = path.extension().and_then(|s| s.to_str());
             if !descend && !matches!(ext, Some("json" | "jsonl")) {
                 continue;
             }
             let meta = fs::metadata(&path)
                 .map_err(|err| format!("无法读取 {} 的元数据: {err}", path.display()))?;
+            if entry
+                .file_type()
+                .map_err(|err| format!("无法读取 {} 的元数据: {err}", path.display()))?
+                .is_symlink()
+            {
+                if meta.is_dir() && is_case_alias(&path) {
+                    continue;
+                }
+                if section {
+                    checked_archive(root, &path)?;
+                } else {
+                    checked_link(root, &path)?;
+                }
+            }
             if meta.is_dir() {
-                if descend && !is_case_alias(&path) {
+                if descend {
                     dirs.push(path);
                 }
             } else if matches!(ext, Some("json" | "jsonl"))

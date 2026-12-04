@@ -219,6 +219,68 @@ fn noncanonical_run_months_are_diagnosed_instead_of_disappearing() {
 }
 
 #[test]
+fn migrated_split_month_pointer_requires_the_unique_closed_original_run() {
+    let w = Workspace::new("migrated-pointer");
+    let run = success(w.start(&w.tree, "original"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let old = w
+        .runs()
+        .parent()
+        .unwrap()
+        .join("2026/12")
+        .join(file.file_name().unwrap());
+    let mut pointer = load_active_run(&w.tree).unwrap().unwrap();
+    pointer.year_month = "2026/12".into();
+    let bytes = serde_json::to_vec(&pointer).unwrap();
+    fs::write(w.pointer(), &bytes).unwrap();
+    let clear = ["clear-ended", id];
+    let refused = || {
+        assert!(!w.run(&w.tree, &clear).status.success());
+        assert_eq!(fs::read(w.pointer()).unwrap(), bytes);
+    };
+    // 即使文件已移动，也不能清理仍未结束的运行或隐式写入新月份。
+    refused();
+    assert!(
+        !w.run(&w.tree, &["end", "--status", "succeeded"])
+            .status
+            .success()
+    );
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+            "--status",
+            "succeeded",
+        ],
+    ));
+    let closed = fs::read(&file).unwrap();
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, &closed).unwrap();
+    refused();
+    assert_eq!(fs::read(&old).unwrap(), closed);
+    fs::remove_file(&old).unwrap();
+    fs::write(
+        &file,
+        String::from_utf8(closed.clone())
+            .unwrap()
+            .replace("original", "different"),
+    )
+    .unwrap();
+    refused();
+    fs::write(&file, &closed).unwrap();
+    let cleared = success(w.run(&w.tree, &clear));
+    assert_eq!(cleared["already_ended"], true);
+    assert_eq!(fs::read(&file).unwrap(), closed);
+    assert!(!w.pointer().exists());
+    success(w.start(&w.tree, "next"));
+}
+
+#[test]
 fn duplicate_start_preserves_both_files_until_normal_end() {
     let w = Workspace::new("duplicate");
     let first = success(w.start(&w.tree, "gh:example/demo#1"));

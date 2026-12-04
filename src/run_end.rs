@@ -1,8 +1,11 @@
 //! 依据目标 JSONL 的起点结束运行。只有原工作树的隐式结束或清理能删除指针。
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use agent_run_tracker::config::{ActiveRun, ActiveRunLock, UserConfig, load_active_run};
+use agent_run_tracker::layout::validate_year_month;
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{
     Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope, Provenance, RunStatus,
@@ -12,8 +15,8 @@ use agent_run_tracker::store::ExistingRun;
 use serde_json::json;
 
 use super::{
-    ActiveWrite, CliError, GlobalOpts, active_data_root, format_ms, now_ms, require_utf8_path,
-    resolve_run_target,
+    ActiveWrite, CliError, GlobalOpts, active_data_root, check_active_month, format_ms, now_ms,
+    require_utf8_path, resolve_run_target,
 };
 
 pub(super) struct Outcome {
@@ -147,16 +150,22 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
             if expected != *id {
                 return Err(format!("当前指针不属于 {expected}，请用 art run status 核对").into());
             }
-            (None, None)
+            // 旧指针可能保留两层年月。仅在显式清理时定位移走的记录。
+            let month = active.year_month.replace(['/', '\\'], "-");
+            validate_year_month(&month).map_err(CliError::Validation)?;
+            (None, month)
         }
-        Action::Finish(outcome, month) => (Some(outcome), month),
+        Action::Finish(outcome, month) => {
+            check_active_month(&active, month.as_deref())?;
+            (Some(outcome), active.year_month.clone())
+        }
     };
-    let root = active_data_root(cwd, cli, &active, month.as_deref(), ActiveWrite::Finish)?;
+    let root = active_data_root(cwd, cli, &active, ActiveWrite::Finish)?;
     finish(
         cli,
         &root,
         &active.repo,
-        &active.year_month,
+        &month,
         id,
         outcome,
         Pointer::Clear(&tree, &active),
@@ -204,6 +213,27 @@ fn finish(
         }
     };
     if let Pointer::Clear(tree, active) = pointer {
+        if active.year_month != month {
+            // 原始年月经验证只可能是 YYYY/MM 或 YYYY\\MM。两处都有文件时无法确认迁移。
+            let runs = run
+                .path()
+                .ancestors()
+                .nth(2)
+                .ok_or_else(|| format!("缺少 Run 月份目录: {}", run.path().display()))?;
+            let old = runs.join(&active.year_month).join(format!("{id}.jsonl"));
+            match fs::symlink_metadata(&old) {
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("无法核对旧记录 {}: {err}", old.display()).into()),
+                Ok(_) => {
+                    return Err(format!(
+                        "{} 与 {} 同时存在，保留活动指针",
+                        old.display(),
+                        run.path().display()
+                    )
+                    .into());
+                }
+            }
+        }
         tree.clear(active).map_err(|err| format!(
             "{id} 已有 run_ended，但{err}。核对 art run status 并修复后，用 art run clear-ended {id} 清理"
         ))?;

@@ -1007,13 +1007,8 @@ fn resolve_run_target(
                 .to_string(),
         )
     })?;
-    let root = active_data_root(
-        cwd,
-        cli,
-        &active,
-        explicit_ym.as_deref(),
-        ActiveWrite::Append,
-    )?;
+    check_active_month(&active, explicit_ym.as_deref())?;
+    let root = active_data_root(cwd, cli, &active, ActiveWrite::Append)?;
     let path = resolve_run_file(&root, &active.repo, &active.year_month, &active.run_id)?;
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
         return Err(format!("原始记录 {} 不可用，拒绝另建文件", path.display()).into());
@@ -1077,19 +1072,22 @@ enum ActiveWrite {
     Finish,
 }
 
+fn check_active_month(active: &ActiveRun, month: Option<&str>) -> Result<(), CliError> {
+    validate_year_month(month.unwrap_or(&active.year_month)).map_err(CliError::Validation)?;
+    if month.is_some_and(|m| m != active.year_month) {
+        return Err(format!("--year-month 与 {} 的活动指针不匹配", active.run_id).into());
+    }
+    Ok(())
+}
+
 /// 隐式写入始终使用指针的目标。显式参数只能确认目标，不能重定向。
 fn active_data_root(
     cwd: &Path,
     cli: &GlobalOpts,
     active: &ActiveRun,
-    month: Option<&str>,
     operation: ActiveWrite,
 ) -> Result<PathBuf, CliError> {
     let id = &active.run_id;
-    validate_year_month(month.unwrap_or(&active.year_month)).map_err(CliError::Validation)?;
-    if month.is_some_and(|m| m != active.year_month) {
-        return Err(format!("--year-month 与 {id} 的活动指针不匹配").into());
-    }
     let saved = cwd.join(&active.data_repo);
     // v0.2.1 可能留下 C:records。仅在结束或清理时允许按当前目录解析，
     // 不使用另一个盘符的隐式当前目录。随后仍需核对绝对路径和完整的运行归属。
