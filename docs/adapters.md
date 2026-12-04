@@ -4,7 +4,7 @@ Versioned adapters translate raw harness logs or telemetry streams into normaliz
 
 ## 1. Existing Adapters
 
-### 1.1 `codex_cli_jsonl` (`src/adapters/codex.rs`, `adapter_version = "codex-jsonl-0.1"`)
+### 1.1 `codex_cli_jsonl` (`src/adapters/codex.rs`, `adapter_version = "codex-jsonl-0.2"`)
 
 Parses Codex CLI JSONL event logs (`turn.started`, `turn.completed`, `item.started`, `item.completed`).
 
@@ -18,16 +18,18 @@ Parses Codex CLI JSONL event logs (`turn.started`, `turn.completed`, `item.start
   - `output_tokens` = `usage.output_tokens`
   - `reasoning_output_tokens` = `usage.reasoning_output_tokens`
 
-### 1.2 `claude_code_otel` (`src/adapters/claude_code.rs`, `adapter_version = "claude-code-0.1"`)
+### 1.2 Claude Code (`src/adapters/claude_code.rs`, `adapter_version = "claude-code-0.2"`)
 
-Parses Claude Code OTel / Agent SDK JSONL records.
+Parses flat OTel / SDK records (`claude_code_otel`) and CLI stream JSONL
+(`claude_code_stream_json`). The latter can include a final `result.modelUsage`
+summary for the run tree. Keep summaries separate from individual requests.
 
 - **Input token normalization**: Claude Code reports `uncached_input_tokens` excluding cache read/creation. The adapter normalizes:
   `input_tokens = uncached_input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
   (preserving `None` if all three are `None`).
 - **Parallel tool-call deduplication**: Preserves `native_message_id` from `message_id` so the storage layer deduplicates token usage across parallel tool calls sharing one assistant message.
 - **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`, allowing `TelemetryDb::task_summary` to enforce mutual exclusion.
-- **Cost basis**: Only records `estimated_cost_usd` with `cost_basis = list_price_estimated` (never `billed_actual`).
+- Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.1"`)
 
@@ -43,7 +45,7 @@ Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-dat
 
 ## 2. Adding a New Harness Adapter
 
-When implementing an adapter for a new harness (e.g., Antigravity, Cursor, Gemini CLI, OpenCode):
+Use the following checklist when implementing another adapter.
 
 1. **Create `src/adapters/<harness>.rs`** with explicit constants:
    - `SOURCE_NAME`: stable snake_case identifier (e.g., `"gemini_cli_jsonl"`).
