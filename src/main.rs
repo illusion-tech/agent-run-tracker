@@ -23,7 +23,7 @@ use agent_run_tracker::config::{
     resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
-use agent_run_tracker::layout::{repo_key, repos_dir};
+use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::run_id::{generate_run_id, validate_run_id};
 use agent_run_tracker::schema::{
@@ -33,7 +33,7 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::{
     AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, PrReworkSummary, RunListRow,
     TaskSummary, TelemetryDb, acquire_run_write_lock, commit_prepared_run_append,
-    prepare_events_for_run_file, run_file_path, write_pr_sync_file, write_task_closure_file,
+    prepare_events_for_run_file, resolve_run_file, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -741,6 +741,9 @@ fn handle_run(
             if let Some(ref p) = parent {
                 validate_run_id(p).map_err(CliError::Validation)?;
             }
+            if let Some(month) = &year_month {
+                validate_year_month(month).map_err(CliError::Validation)?;
+            }
             let worktree = ActiveRunLock::acquire(cwd)?;
             worktree.require_idle()?;
             let requested = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
@@ -983,12 +986,13 @@ fn resolve_run_target(
 ) -> Result<RunTarget, CliError> {
     if let Some(run_id) = explicit_run {
         validate_run_id(&run_id).map_err(CliError::Validation)?;
+        let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
+        validate_year_month(&ym).map_err(CliError::Validation)?;
         let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
         let repo = repo_key(
             &repos_dir(&data_repo),
             &resolve_repo_name(cli.repo.as_deref(), cfg),
         )?;
-        let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
         return Ok(RunTarget {
             id: run_id,
             month: ym,
@@ -1010,7 +1014,7 @@ fn resolve_run_target(
         explicit_ym.as_deref(),
         ActiveWrite::Append,
     )?;
-    let path = run_file_path(&root, &active.repo, &active.year_month, &active.run_id);
+    let path = resolve_run_file(&root, &active.repo, &active.year_month, &active.run_id)?;
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
         return Err(format!("原始记录 {} 不可用，拒绝另建文件", path.display()).into());
     }
@@ -1082,6 +1086,7 @@ fn active_data_root(
     operation: ActiveWrite,
 ) -> Result<PathBuf, CliError> {
     let id = &active.run_id;
+    validate_year_month(month.unwrap_or(&active.year_month)).map_err(CliError::Validation)?;
     if month.is_some_and(|m| m != active.year_month) {
         return Err(format!("--year-month 与 {id} 的活动指针不匹配").into());
     }

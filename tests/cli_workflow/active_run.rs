@@ -99,6 +99,126 @@ fn start_refused(out: Output) -> String {
 }
 
 #[test]
+fn invalid_months_are_rejected_before_creating_or_changing_a_run() {
+    let w = Workspace::new("invalid-month");
+    let rejected = |out: Output| {
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["kind"], "validation");
+        assert!(err["error"].as_str().unwrap().contains("YYYY-MM"));
+    };
+    for month in [
+        "2026/12",
+        "2026\\12",
+        "../2026-12",
+        "2026-1",
+        "2026-00",
+        "2026-13",
+        "0000-01",
+        "26-12",
+        "２０２６-12",
+        "",
+    ] {
+        rejected(w.run(
+            &w.tree,
+            &["start", "--harness", "demo/test/cli", "--year-month", month],
+        ));
+        assert!(!w.pointer().exists() && !w.data.exists());
+    }
+    let run = success(w.start(&w.tree, "task"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = w.runs().join(format!("{id}.jsonl"));
+    assert!(
+        agent_run_tracker::store::acquire_run_write_lock(&w.data, "demo", "2026/12", id).is_err()
+    );
+    let before = fs::read(&file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    for action in [&["link-commit"][..], &["end", "--status", "succeeded"]] {
+        let mut args = action.to_vec();
+        args.extend(["--year-month", "2026/12"]);
+        rejected(w.run(&w.tree, &args));
+        args.extend(["--run", id]);
+        rejected(w.run(&w.tree, &args));
+    }
+    for adapter in ["codex", "claude-code", "antigravity"] {
+        rejected(
+            w.command(&w.tree)
+                .args(["--repo", "demo", "--data-repo"])
+                .arg(&w.data)
+                .args([
+                    "ingest",
+                    adapter,
+                    "--run",
+                    id,
+                    "--year-month",
+                    "2026/12",
+                    "--file",
+                    "unused",
+                ])
+                .output()
+                .unwrap(),
+        );
+    }
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert!(!w.runs().with_file_name("2026").exists());
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+}
+
+#[test]
+fn noncanonical_run_months_are_diagnosed_instead_of_disappearing() {
+    let w = Workspace::new("legacy-month");
+    let run = success(w.start(&w.tree, "task"));
+    let id = run["run_id"].as_str().unwrap();
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let command = |args: &[&str]| {
+        w.command(&w.tree)
+            .args(["--repo", "demo", "--data-repo"])
+            .arg(&w.data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let file = w.runs().join(format!("{id}.jsonl"));
+    for month in ["2026/12", "2026-13", "extra/2026-12", ""] {
+        let misplaced = w
+            .runs()
+            .parent()
+            .unwrap()
+            .join(month)
+            .join(file.file_name().unwrap());
+        fs::create_dir_all(misplaced.parent().unwrap()).unwrap();
+        fs::rename(&file, &misplaced).unwrap();
+        for args in [
+            &["validate"][..],
+            &["sync", "rebuild"],
+            &["report", "summary"],
+            &["report", "doctor"],
+        ] {
+            let out = command(args);
+            let message = if args[0] == "validate" {
+                assert_eq!(out.status.code(), Some(2), "{out:?}");
+                let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(v["events_checked"], 2);
+                v["errors"][0].as_str().unwrap().to_owned()
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+                err["error"].as_str().unwrap().to_owned()
+            };
+            assert!(
+                message.contains(id) && message.contains("YYYY-MM"),
+                "{message}"
+            );
+        }
+        fs::rename(misplaced, &file).unwrap();
+    }
+    assert_eq!(success(command(&["validate"]))["events_checked"], 2);
+    assert_eq!(success(command(&["sync", "rebuild"]))["events_ingested"], 2);
+    assert_eq!(success(command(&["report", "summary"]))["total_runs"], 1);
+}
+
+#[test]
 fn duplicate_start_preserves_both_files_until_normal_end() {
     let w = Workspace::new("duplicate");
     let first = success(w.start(&w.tree, "gh:example/demo#1"));
