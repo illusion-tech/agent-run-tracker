@@ -16,8 +16,8 @@ use crate::redaction::{
     check_raw_public_task_json,
 };
 use crate::run_id::validate_run_id;
-use crate::schema::{EventEnvelope, EventPayload, PrSyncRecord, SCHEMA_VERSION, TaskClosureRecord};
-use crate::store::collect_files_with_ext;
+use crate::schema::{EventEnvelope, EventPayload, SCHEMA_VERSION, TaskClosureRecord};
+use crate::store::{collect_files_with_ext, parse_pr_source};
 
 #[derive(Debug, Default)]
 pub struct ValidationReport {
@@ -153,6 +153,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     let mut json_files = Vec::new();
     collect_files_with_ext(&data_dir, "json", &mut json_files)?;
     json_files.sort();
+    let repos_dir = data_dir.join("repos");
     for file in json_files {
         report.files_checked += 1;
         let content = fs::read_to_string(&file)
@@ -166,8 +167,12 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 continue;
             }
         };
-        let path_str = file.to_string_lossy();
-        if path_str.contains("prs") {
+        let section = file
+            .strip_prefix(&repos_dir)
+            .ok()
+            .and_then(|path| path.iter().nth(1))
+            .and_then(|name| name.to_str());
+        if section == Some("prs") || raw_val.get("pr_number").is_some() {
             if let Err(violations) = check_raw_public_pr_json(&raw_val) {
                 for v in violations {
                     report.errors.push(format!(
@@ -176,20 +181,10 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     ));
                 }
             }
-            match serde_json::from_value::<PrSyncRecord>(raw_val) {
-                Ok(rec) if rec.schema_version != SCHEMA_VERSION => {
-                    report.errors.push(format!(
-                        "{}: 不支持的 schema_version {}",
-                        file.display(),
-                        rec.schema_version
-                    ));
-                }
-                Ok(_) => {}
-                Err(err) => report
-                    .errors
-                    .push(format!("{}: PR 记录类型校验失败: {err}", file.display())),
+            if let Err(err) = parse_pr_source(&repos_dir, &file, &content) {
+                report.errors.push(err);
             }
-        } else if path_str.contains("tasks") {
+        } else if section == Some("tasks") {
             if let Err(violations) = check_raw_public_task_json(&raw_val) {
                 for v in violations {
                     report.errors.push(format!(
@@ -211,6 +206,12 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     .errors
                     .push(format!("{}: Task 记录类型校验失败: {err}", file.display())),
             }
+        } else {
+            // 无法确定记录类型时，也不能跳过该文件的脱敏和类型校验后宣告成功。
+            report.errors.push(format!(
+                "{}: JSON 记录应在 data/v1/repos/<repo> 的 prs 或 tasks 目录内",
+                file.display()
+            ));
         }
     }
 

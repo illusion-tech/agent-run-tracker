@@ -7,6 +7,8 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -122,6 +124,32 @@ pub fn write_bytes_atomic_short_write_fault(
     write_bytes_atomic_inner(target, bytes, None, Some(fail_after_bytes))
 }
 
+/// rename 只要求父目录可写。先以不截断的方式打开现有普通文件，由系统核验写权限。
+fn replacement_permissions(target: &Path) -> Result<Option<fs::Permissions>, String> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "读取目标文件 {} 的权限失败: {err}",
+                target.display()
+            ));
+        }
+    };
+    if !meta.is_file() || meta.permissions().readonly() {
+        return Err(format!("目标 {} 不是可写的普通文件", target.display()));
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .open(target)
+        .map_err(|err| format!("无法写入目标文件 {}: {err}", target.display()))?;
+    let permissions = file
+        .metadata()
+        .map_err(|err| format!("读取目标文件 {} 的权限失败: {err}", target.display()))?
+        .permissions();
+    Ok(Some(permissions))
+}
+
 fn write_bytes_atomic_inner(
     target: &Path,
     bytes: &[u8],
@@ -144,9 +172,15 @@ fn write_bytes_atomic_inner(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".art-tmp-{file_name}-{}-{seq}", std::process::id()));
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let permissions = replacement_permissions(target)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(perms) = &permissions {
+        // 临时文件从创建起就不能比已有文件更宽松。
+        options.mode(perms.mode() & 0o777);
+    }
+    let mut file = options
         .open(&tmp_path)
         .map_err(|err| format!("创建临时文件 {} 失败: {err}", tmp_path.display()))?;
     let write_res = (|| -> Result<(), String> {
@@ -169,11 +203,23 @@ fn write_bytes_atomic_inner(
             .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp_path.display()))?;
         file.flush()
             .map_err(|err| format!("刷新临时文件 {} 失败: {err}", tmp_path.display()))?;
+        #[cfg(unix)]
+        if let Some(perms) = &permissions {
+            // 恢复创建时被 umask 屏蔽的读写执行位。
+            file.set_permissions(fs::Permissions::from_mode(perms.mode() & 0o777))
+                .map_err(|err| format!("保留目标文件 {} 的权限失败: {err}", target.display()))?;
+        }
         file.sync_all()
             .map_err(|err| format!("同步临时文件 {} 失败: {err}", tmp_path.display()))?;
         drop(file);
         if let Some(prefix) = original {
             check_original(target, prefix)?;
+        }
+        if replacement_permissions(target)? != permissions {
+            return Err(format!(
+                "目标文件 {} 的权限已变化，请重试",
+                target.display()
+            ));
         }
         Ok(())
     })();
