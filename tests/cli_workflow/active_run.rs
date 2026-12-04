@@ -1,0 +1,1007 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Barrier;
+use std::thread;
+
+use agent_run_tracker::config::{
+    ActiveRunLock, clear_active_run, load_active_run, save_active_run,
+};
+use serde_json::Value;
+
+use super::{art_bin, run_git, temp_dir};
+
+const MONTH: &str = "2026-12";
+
+struct Workspace {
+    root: PathBuf,
+    tree: PathBuf,
+    data: PathBuf,
+}
+
+impl Workspace {
+    fn new(label: &str) -> Self {
+        let root = temp_dir(label);
+        let tree = root.join("work");
+        fs::create_dir(&tree).unwrap();
+        run_git(&tree, &["init", "--template=", "-b", "main"]);
+        let data = root.join("data");
+        Self { root, tree, data }
+    }
+
+    fn command(&self, cwd: &Path) -> Command {
+        let mut cmd = Command::new(art_bin());
+        cmd.current_dir(cwd)
+            .env("ART_CONFIG", self.root.join("config.json"))
+            .env("GIT_CEILING_DIRECTORIES", self.root.parent().unwrap())
+            .arg("--json");
+        cmd
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.command(cwd)
+            .args(["--repo", "demo", "--data-repo"])
+            .arg(&self.data)
+            .arg("run")
+            .args(args)
+            .output()
+            .expect("spawn art")
+    }
+
+    fn start(&self, cwd: &Path, task: &str) -> Output {
+        self.run(
+            cwd,
+            &[
+                "start",
+                "--harness",
+                "demo/test/cli",
+                "--task",
+                task,
+                "--year-month",
+                MONTH,
+            ],
+        )
+    }
+
+    fn pointer(&self) -> PathBuf {
+        self.tree.join(".git/art/active-run.json")
+    }
+
+    fn runs(&self) -> PathBuf {
+        self.data.join("data/v1/repos/demo/runs").join(MONTH)
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn success(out: Output) -> Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn start_refused(out: Output) -> String {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["kind"], "runtime");
+    let msg = err["error"].as_str().unwrap();
+    assert!(msg.contains("art run status"), "{msg}");
+    msg.to_owned()
+}
+
+#[test]
+fn duplicate_start_preserves_both_files_until_normal_end() {
+    let w = Workspace::new("duplicate");
+    let first = success(w.start(&w.tree, "gh:example/demo#1"));
+    let id = first["run_id"].as_str().unwrap();
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+
+    let subdir = w.tree.join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    let msg = start_refused(w.start(&subdir, "gh:example/demo#2"));
+    assert!(msg.contains(id));
+    let active = load_active_run(&w.tree).unwrap().unwrap();
+    assert!(save_active_run(&w.tree, &active).is_err());
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 1);
+
+    assert_eq!(
+        success(w.run(&w.tree, &["end", "--status", "cancelled"]))["run_id"],
+        id
+    );
+    assert!(success(w.run(&w.tree, &["status"]))["active"].is_null());
+    let next = success(w.start(&w.tree, "gh:example/demo#2"));
+    assert_ne!(next["run_id"], id);
+    assert_eq!(
+        success(w.run(&w.tree, &["status"]))["active"]["run_id"],
+        next["run_id"]
+    );
+}
+
+#[test]
+fn malformed_pointer_is_preserved_and_no_run_is_started() {
+    let w = Workspace::new("malformed");
+    let pointer = w.pointer();
+    fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+    fs::write(&pointer, b"{broken").unwrap();
+    start_refused(w.start(&w.tree, "task"));
+    assert_eq!(
+        w.run(&w.tree, &["end", "--status", "cancelled"])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert!(clear_active_run(&w.tree).is_err());
+    assert_eq!(fs::read(&pointer).unwrap(), b"{broken");
+    assert!(!w.data.exists());
+}
+
+#[test]
+fn start_without_a_git_directory_fails_before_writing_data() {
+    let w = Workspace::new("outside");
+    let out = w.start(&w.root, "one");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["kind"], "runtime");
+    assert!(!w.data.exists());
+}
+
+#[test]
+fn start_requires_a_worktree_not_a_bare_repo_or_git_metadata_directory() {
+    let w = Workspace::new("bare");
+    let bare = w.root.join("bare.git");
+    run_git(&w.root, &["init", "--bare", "--template=", "bare.git"]);
+    for dir in [bare, w.tree.join(".git")] {
+        let out = w.start(&dir, "one");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["kind"], "runtime");
+        assert!(err["error"].as_str().unwrap().contains("工作树"));
+        assert!(!dir.join("art").exists());
+        assert!(!w.data.exists());
+    }
+}
+
+#[test]
+fn unusable_pointer_directory_prevents_start_and_allows_retry_after_repair() {
+    let w = Workspace::new("blocked");
+    let blocker = w.tree.join(".git/art");
+    fs::write(&blocker, b"fixture").unwrap();
+    start_refused(w.start(&w.tree, "task"));
+    assert_eq!(fs::read(&blocker).unwrap(), b"fixture");
+    assert!(!w.data.exists());
+    fs::remove_file(blocker).unwrap();
+    let started = success(w.start(&w.tree, "task"));
+    assert_eq!(
+        success(w.run(&w.tree, &["status"]))["active"]["run_id"],
+        started["run_id"]
+    );
+}
+
+#[test]
+fn late_activation_failure_rolls_back_the_new_record() {
+    let mut w = Workspace::new("publish");
+    // 在初始空闲检查之后，让创建 Run 目录的步骤占用指针路径。
+    // 无需依赖操作系统权限或调度时序即可触发发布失败。
+    w.data = w.pointer();
+    let msg = start_refused(w.start(&w.tree, "one"));
+    assert!(msg.contains("已撤回"), "{msg}");
+    assert!(w.pointer().is_dir());
+    assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 0);
+    assert!(!w.pointer().with_extension("json.lock").exists());
+}
+
+#[test]
+fn rejected_start_releases_the_worktree_without_publishing_a_pointer() {
+    let w = Workspace::new("rejected");
+    let rejected = w.start(&w.tree, "/home/fixture/task");
+    assert_eq!(rejected.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(err["kind"], "validation");
+    assert!(!w.pointer().exists());
+    success(w.start(&w.tree, "safe"));
+    assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 1);
+}
+
+#[test]
+fn held_worktree_lock_refuses_start_and_implicit_end_without_writing() {
+    let w = Workspace::new("held");
+    {
+        let _lock = ActiveRunLock::acquire(&w.tree).unwrap();
+        start_refused(w.start(&w.tree, "one"));
+        assert!(!w.pointer().exists());
+        assert!(!w.data.exists());
+    }
+    let started = success(w.start(&w.tree, "one"));
+    let file = started["jsonl_path"].as_str().unwrap();
+    let record = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let end = ["end", "--status", "cancelled"];
+    {
+        let lock = ActiveRunLock::acquire(&w.tree).unwrap();
+        let mut different = lock.load().unwrap().unwrap();
+        different.session_id.push_str("-different");
+        assert!(lock.clear(&different).is_err());
+        assert_eq!(w.run(&w.tree, &end).status.code(), Some(1));
+        assert!(clear_active_run(&w.tree).is_err());
+        assert_eq!(fs::read(file).unwrap(), record);
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    }
+    success(w.run(&w.tree, &end));
+    assert!(!w.pointer().exists());
+}
+
+#[test]
+fn competing_starts_in_one_worktree_create_only_the_winning_run() {
+    let w = Workspace::new("competing");
+    let tasks = ["one", "two", "three", "four"];
+    let barrier = Barrier::new(tasks.len());
+    let results = thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .iter()
+            .map(|task| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    w.start(&w.tree, task)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut winners = Vec::new();
+    for result in results {
+        if result.status.success() {
+            winners.push(success(result));
+        } else {
+            start_refused(result);
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let winner = &winners[0];
+    let active = success(w.run(&w.tree, &["status"]));
+    assert_eq!(active["active"]["run_id"], winner["run_id"]);
+    assert_eq!(active["active"]["task_id"], winner["task_id"]);
+    assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 1);
+    let event: Value =
+        serde_json::from_slice(&fs::read(winner["jsonl_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(event["event_type"], "run_started");
+    assert_eq!(event["run_id"], winner["run_id"]);
+}
+
+#[test]
+fn linked_worktrees_and_explicit_run_targets_keep_independent_pointers() {
+    let w = Workspace::new("linked");
+    run_git(
+        &w.tree,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+    let other = w.root.join("linked");
+    run_git(
+        &w.tree,
+        &["worktree", "add", "--detach", other.to_str().unwrap()],
+    );
+    let (first, second) = thread::scope(|scope| {
+        let a = scope.spawn(|| success(w.start(&w.tree, "one")));
+        let b = scope.spawn(|| success(w.start(&other, "two")));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(first["run_id"], second["run_id"]);
+    let first_state = success(w.run(&w.tree, &["status"]));
+    assert_eq!(first_state["active"]["run_id"], first["run_id"]);
+    let other_state = success(w.run(&other, &["status"]));
+    assert_eq!(other_state["active"]["run_id"], second["run_id"]);
+    let id = first["run_id"].as_str().unwrap();
+    success(w.run(&other, &["link-commit", "--run", id, "--year-month", MONTH]));
+    let ended = success(w.run(
+        &other,
+        &[
+            "end",
+            "--status",
+            "cancelled",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    assert_eq!(success(w.run(&other, &["status"])), other_state);
+
+    let started_at_ms = first_state["active"]["started_at_ms"].as_i64().unwrap();
+    assert_eq!(
+        ended["wall_time_ms"],
+        ended["ended_at_ms"].as_i64().unwrap() - started_at_ms
+    );
+    let file = first["jsonl_path"].as_str().unwrap();
+    let original = fs::read(file).unwrap();
+    start_refused(w.start(&w.tree, "three"));
+    let cleanup = success(w.run(&w.tree, &["end", "--status", "cancelled"]));
+    assert_eq!(cleanup["already_ended"], true);
+    assert_eq!(cleanup["run_id"], id);
+    assert_eq!(cleanup["wall_time_ms"], ended["wall_time_ms"]);
+    assert!(!w.pointer().exists());
+    assert_ne!(success(w.start(&w.tree, "three"))["run_id"], id);
+    assert_eq!(fs::read(file).unwrap(), original);
+    assert_eq!(success(w.run(&other, &["status"])), other_state);
+}
+
+#[test]
+fn local_explicit_end_can_be_reconciled_without_rewriting_the_terminal_event() {
+    let w = Workspace::new("closed");
+    let first = success(w.start(&w.tree, "one"));
+    let id = first["run_id"].as_str().unwrap();
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+            "--status",
+            "succeeded",
+            "--completeness",
+            "partial",
+            "--gap-reason",
+            "missing_usage",
+        ],
+    ));
+    assert!(w.pointer().exists());
+    let file = first["jsonl_path"].as_str().unwrap();
+    let original = fs::read(file).unwrap();
+    let end: Value =
+        serde_json::from_slice(original.split(|b| *b == b'\n').nth(1).unwrap()).unwrap();
+    let cleanup = success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    assert_eq!(cleanup["already_ended"], true);
+    assert_eq!(cleanup["status"], end["status"]);
+    assert_eq!(cleanup["ended_at_ms"], end["ended_at_ms"]);
+    assert_eq!(cleanup["wall_time_ms"], end["run_wall_time_ms"]);
+    assert_eq!(fs::read(file).unwrap(), original);
+    assert!(success(w.run(&w.tree, &["status"]))["active"].is_null());
+}
+
+#[test]
+fn interrupted_end_can_clear_only_the_expected_closed_run_under_both_locks() {
+    let w = Workspace::new("interrupted");
+    let first = success(w.start(&w.tree, "one"));
+    let id = first["run_id"].as_str().unwrap();
+    let file = first["jsonl_path"].as_str().unwrap();
+    let clear = ["clear-ended", id];
+    let pointer = fs::read(w.pointer()).unwrap();
+    let open = fs::read(file).unwrap();
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    assert_eq!(fs::read(file).unwrap(), open);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+
+    // 在隔离工作树中还原隐式 end 已落盘、指针尚未删除时的文件状态。
+    let ended = success(w.run(&w.tree, &["end", "--status", "failed"]));
+    let closed = fs::read(file).unwrap();
+    fs::write(w.pointer(), &pointer).unwrap();
+    {
+        let _held = ActiveRunLock::acquire(&w.tree).unwrap();
+        assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    }
+    {
+        let _held =
+            agent_run_tracker::store::acquire_run_write_lock(&w.data, "demo", MONTH, id).unwrap();
+        assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    }
+    assert_eq!(
+        w.run(&w.tree, &["end", "--status", "succeeded"])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    let cleanup = success(w.run(&w.tree, &clear));
+    assert_eq!(cleanup["already_ended"], true);
+    assert_eq!(cleanup["status"], "failed");
+    assert_eq!(cleanup["ended_at_ms"], ended["ended_at_ms"]);
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert!(!w.pointer().exists());
+
+    let next = success(w.start(&w.tree, "two"));
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    assert_eq!(
+        success(w.run(&w.tree, &["status"]))["active"]["run_id"],
+        next["run_id"]
+    );
+}
+
+#[test]
+fn invalid_or_ambiguous_records_never_release_the_pointer() {
+    let w = Workspace::new("invalid-end");
+    let first = success(w.start(&w.tree, "one"));
+    let id = first["run_id"].as_str().unwrap();
+    let file = first["jsonl_path"].as_str().unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+            "--status",
+            "succeeded",
+        ],
+    ));
+    let original = fs::read_to_string(file).unwrap();
+    let (start, end) = original.trim_end().split_once('\n').unwrap();
+    let alter = |line: &str, field: &str, value: Value| {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        event[field] = value;
+        event.to_string()
+    };
+    let mut invalid = vec![
+        end.to_owned(),
+        format!("{start}\n{original}"),
+        format!("{original}{end}\n"),
+        format!("{original}{{broken"),
+        format!("{start}\n{}", alter(end, "run_id", "other".into())),
+        format!("{start}\n{}", alter(end, "ingest_event_id", "other".into())),
+    ];
+    let early = alter(end, "ended_at_ms", 0.into());
+    invalid.push(format!(
+        "{start}\n{}",
+        alter(&early, "recorded_at_ms", 0.into())
+    ));
+    for (field, value) in [
+        ("session_id", "different".into()),
+        ("task_id", Value::Null),
+        ("role", "review".into()),
+        ("harness_id", "different".into()),
+        ("harness_version", "different".into()),
+        ("started_at_ms", 0.into()),
+        ("schema_version", 2.into()),
+    ] {
+        invalid.push(format!("{}\n{end}", alter(start, field, value)));
+    }
+    for record in invalid {
+        fs::write(file, &record).unwrap();
+        let retry = w.run(&w.tree, &["end", "--status", "succeeded"]);
+        assert_eq!(retry.status.code(), Some(2), "{retry:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), record);
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    }
+    fs::remove_file(file).unwrap();
+    let link = w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]);
+    assert_eq!(link.status.code(), Some(1));
+    assert!(!Path::new(file).exists());
+    assert_eq!(
+        w.run(
+            &w.tree,
+            &[
+                "end",
+                "--status",
+                "succeeded",
+                "--run",
+                id,
+                "--year-month",
+                MONTH
+            ]
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(
+        !w.run(&w.tree, &["end", "--status", "succeeded"])
+            .status
+            .success()
+    );
+    assert!(!Path::new(file).exists());
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+}
+
+#[test]
+fn implicit_end_cannot_redirect_the_pointer_even_to_a_copy_of_the_same_run() {
+    let mut w = Workspace::new("destination");
+    w.data = PathBuf::from("records");
+    let first = success(w.start(&w.tree, "one"));
+    let id = first["run_id"].as_str().unwrap();
+    let file = first["jsonl_path"].as_str().unwrap();
+    let original = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    assert!(Path::new(file).is_absolute());
+    let finish = ["end", "--status", "succeeded"];
+    assert_eq!(
+        w.run(
+            &w.tree,
+            &["end", "--status", "succeeded", "--year-month", "2000-01"]
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    w.data = w.root.join("copy");
+    fs::create_dir_all(w.runs()).unwrap();
+    let copy = w.runs().join(format!("{id}.jsonl"));
+    fs::write(&copy, &original).unwrap();
+    assert_eq!(w.run(&w.tree, &finish).status.code(), Some(1));
+    assert_eq!(fs::read(copy).unwrap(), original);
+    assert_eq!(fs::read(file).unwrap(), original);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    let sub = w.tree.join("sub");
+    fs::create_dir(&sub).unwrap();
+    w.data = w.tree.join("records");
+    assert_eq!(success(w.run(&sub, &finish))["run_id"], id);
+    assert!(!w.pointer().exists());
+}
+
+#[test]
+fn clock_rollback_refuses_end_without_writes_and_allows_retry() {
+    let w = Workspace::new("clock");
+    let run = success(w.start(&w.tree, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = Path::new(run["jsonl_path"].as_str().unwrap());
+    let start = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    // 只移动夹具的起点，不改变系统时钟，也不依赖 sleep。
+    let mut event: Value = serde_json::from_slice(&start).unwrap();
+    let mut active: Value = serde_json::from_slice(&pointer).unwrap();
+    let future = active["started_at_ms"].as_i64().unwrap() + 600_000;
+    active["started_at_ms"] = future.into();
+    event["started_at_ms"] = future.into();
+    event["recorded_at_ms"] = future.into();
+    let later_start = format!("{event}\n");
+    let later_pointer = active.to_string();
+    fs::write(file, &later_start).unwrap();
+    fs::write(w.pointer(), &later_pointer).unwrap();
+
+    let explicit = [
+        "end",
+        "--status",
+        "succeeded",
+        "--run",
+        id,
+        "--year-month",
+        MONTH,
+    ];
+    let implicit = ["end", "--status", "succeeded"];
+    // 显式操作即使找不到当前指针，也必须核验目标文件的起点。
+    for (dir, args) in [
+        (&w.tree, &explicit[..]),
+        (&w.tree, &implicit[..]),
+        (&w.root, &explicit[..]),
+    ] {
+        let out = w.run(dir, args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["kind"], "runtime");
+        assert!(err["error"].as_str().unwrap().contains("时钟"));
+        assert_eq!(fs::read(file).unwrap(), later_start.as_bytes());
+        assert_eq!(fs::read(w.pointer()).unwrap(), later_pointer.as_bytes());
+    }
+    fs::write(file, &start).unwrap();
+    fs::write(w.pointer(), &pointer).unwrap();
+    success(w.run(&w.tree, &explicit));
+    let closed = fs::read(file).unwrap();
+    assert_eq!(
+        success(w.run(&w.tree, &["clear-ended", id]))["already_ended"],
+        true
+    );
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert_ne!(success(w.start(&w.tree, "two"))["run_id"], id);
+}
+
+#[cfg(windows)]
+fn drive_relative_records(cwd: &Path) -> String {
+    use std::path::{Component, Prefix};
+
+    let Some(Component::Prefix(prefix)) = cwd.components().next() else {
+        panic!("expected a drive letter in the fixture path");
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        panic!("expected a local temp directory");
+    };
+    format!("{}:records", char::from(drive))
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_relative_data_root_is_rejected_before_activation() {
+    let mut w = Workspace::new("drive");
+    w.data = drive_relative_records(&w.tree).into();
+    let out = w.start(&w.tree, "one");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("盘符"));
+    assert!(!w.pointer().exists());
+    assert!(!w.tree.join("records").exists());
+}
+
+#[test]
+fn equivalent_data_roots_work_for_implicit_end_and_clear_ended() {
+    let mut w = Workspace::new("equivalent");
+    w.data = "../realdata".into();
+    let first = success(w.start(&w.tree, "one"));
+    let sub = w.tree.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let link = success(
+        w.command(&sub)
+            .args(["run", "link-commit", "--oid", &"a".repeat(40)])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(link["path"], first["jsonl_path"]);
+    assert!(!w.tree.join("realdata").exists());
+    w.data = w.root.join("realdata");
+    let ended = success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    assert_eq!(ended["run_id"], first["run_id"]);
+    assert!(!w.pointer().exists());
+
+    let next = success(w.start(&w.tree, "two"));
+    let id = next["run_id"].as_str().unwrap();
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let file = next["jsonl_path"].as_str().unwrap();
+    let closed = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    w.data = w.root.join("missing");
+    assert_eq!(w.run(&w.tree, &["clear-ended", id]).status.code(), Some(1));
+    assert!(!w.data.exists());
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    w.data = "../realdata".into();
+    assert_eq!(
+        success(w.run(&w.tree, &["clear-ended", id]))["already_ended"],
+        true
+    );
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert!(!w.pointer().exists());
+}
+
+#[test]
+fn bound_data_root_survives_removal_of_the_start_directory() {
+    let mut w = Workspace::new("removed-dir");
+    let build = w.tree.join("build");
+    fs::create_dir(&build).unwrap();
+    w.data = "../records".into();
+    let run = success(w.start(&build, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    w.data = w.tree.join("records");
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let closed = fs::read(&file).unwrap();
+    fs::remove_dir(&build).unwrap();
+    let active = load_active_run(&w.tree).unwrap().unwrap();
+    assert_eq!(active.data_repo, fs::canonicalize(&w.data).unwrap());
+    assert_eq!(
+        success(w.run(&w.tree, &["clear-ended", id]))["already_ended"],
+        true
+    );
+    assert_eq!(
+        fs::read(run["jsonl_path"].as_str().unwrap()).unwrap(),
+        closed
+    );
+    assert!(!w.pointer().exists() && !build.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeting_a_symlink_cannot_redirect_implicit_writes() {
+    use std::os::unix::fs::symlink;
+
+    let mut w = Workspace::new("retarget");
+    let a = w.root.join("a");
+    let b = w.root.join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let alias = w.root.join("alias");
+    symlink(&a, &alias).unwrap();
+    w.data = alias.join("new");
+    let run = success(w.start(&w.tree, "one"));
+    fs::remove_file(&alias).unwrap();
+    symlink(&b, &alias).unwrap();
+    fs::create_dir(b.join("new")).unwrap();
+    let oid = "a".repeat(40);
+    let link = ["link-commit", "--oid", &oid];
+    let implicit = success(w.command(&w.tree).arg("run").args(link).output().unwrap());
+    assert_eq!(implicit["path"], run["jsonl_path"]);
+    // 即使调用方再次传入原别名，也不能重定向活动 Run。
+    assert_eq!(w.run(&w.tree, &link).status.code(), Some(1));
+    w.data = a.join("new");
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let file = w
+        .runs()
+        .join(format!("{}.jsonl", run["run_id"].as_str().unwrap()));
+    let events: Vec<Value> = fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1]["event_type"], "commit_linked");
+    assert_eq!(fs::read_dir(b.join("new")).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn legacy_drive_pointer_requires_the_original_directory_and_absolute_confirmation() {
+    let mut w = Workspace::new("legacy-drive");
+    w.data = w.tree.join("records");
+    let run = success(w.start(&w.tree, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = run["jsonl_path"].as_str().unwrap();
+    let mut active = load_active_run(&w.tree).unwrap().unwrap();
+    active.data_repo = drive_relative_records(&w.tree).into();
+    let original = serde_json::to_vec(&active).unwrap();
+    fs::write(w.pointer(), &original).unwrap();
+    let clear = ["clear-ended", id];
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "failed",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let closed = fs::read(file).unwrap();
+    let sub = w.tree.join("sub");
+    fs::create_dir(&sub).unwrap();
+    assert_eq!(w.run(&sub, &clear).status.code(), Some(1));
+    assert_eq!(
+        w.command(&w.tree)
+            .arg("run")
+            .args(clear)
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    w.data = "records".into();
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    w.data = w.root.join("copy");
+    fs::create_dir_all(w.runs()).unwrap();
+    fs::write(w.runs().join(format!("{id}.jsonl")), &closed).unwrap();
+    assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
+    assert_eq!(fs::read(w.pointer()).unwrap(), original);
+    w.data = w.tree.join("records");
+    assert_eq!(success(w.run(&w.tree, &clear))["already_ended"], true);
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert!(!w.pointer().exists());
+    assert_ne!(success(w.start(&w.tree, "two"))["run_id"], id);
+}
+
+#[test]
+fn explicit_end_accepts_a_public_event_key_but_pointer_cleanup_requires_cli_keys() {
+    use agent_run_tracker::schema::EventEnvelope;
+    use agent_run_tracker::store::append_event_to_run_file;
+    use agent_run_tracker::validate::validate_data_repo;
+
+    let w = Workspace::new("public-start");
+    let run = success(w.start(&w.tree, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = run["jsonl_path"].as_str().unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let mut start: EventEnvelope = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    start.ingest_event_id = "persist:start".into();
+    fs::remove_file(file).unwrap();
+    append_event_to_run_file(&w.data, "demo", MONTH, &start).unwrap();
+    let validation = validate_data_repo(&w.data).unwrap();
+    assert_eq!(validation.events_checked, 1);
+    assert!(validation.errors.is_empty());
+    let before = fs::read(file).unwrap();
+    let end = success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+            "--status",
+            "succeeded",
+        ],
+    ));
+    assert_eq!(
+        end["wall_time_ms"],
+        end["ended_at_ms"].as_i64().unwrap() - start.recorded_at_ms.unwrap()
+    );
+    let closed = fs::read(file).unwrap();
+    assert!(closed.starts_with(&before));
+    assert_eq!(w.run(&w.tree, &["clear-ended", id]).status.code(), Some(2));
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+}
+
+#[test]
+fn a_prepared_append_requires_the_unchanged_original_even_for_duplicates() {
+    use agent_run_tracker::schema::{CommitLinkRole, EventEnvelope, EventPayload};
+    use agent_run_tracker::store::ExistingRun;
+
+    let w = Workspace::new("changed-record");
+    let first = success(w.start(&w.tree, "one"));
+    let id = first["run_id"].as_str().unwrap();
+    let file = Path::new(first["jsonl_path"].as_str().unwrap());
+    let original = fs::read_to_string(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let start: EventEnvelope = serde_json::from_str(&original).unwrap();
+    let link = EventEnvelope {
+        ingest_event_id: "test:link".into(),
+        payload: EventPayload::CommitLinked {
+            original_oid: "a".repeat(40),
+            main_oid: None,
+            pr_number: None,
+            link_role: CommitLinkRole::PrimaryAuthor,
+            unresolved_reason: None,
+        },
+        ..start.clone()
+    };
+    let other = original.replace("demo/test/cli", "demo/test/new");
+    assert_ne!(original, other);
+    assert_eq!(original.len(), other.len());
+    for replacement in [None, Some(&other)] {
+        let run = ExistingRun::open(&w.data, "demo", MONTH, id).unwrap();
+        let pending = run.prepare(std::slice::from_ref(&link)).unwrap();
+        let duplicate = run.prepare(std::slice::from_ref(&start)).unwrap();
+        fs::remove_file(file).unwrap();
+        if let Some(text) = replacement {
+            fs::write(file, text).unwrap();
+        }
+        assert!(pending.commit().is_err());
+        assert!(duplicate.commit().is_err());
+        drop(run);
+        if let Some(text) = replacement {
+            assert_eq!(fs::read_to_string(file).unwrap(), *text);
+        } else {
+            assert!(!file.exists());
+        }
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+        fs::write(file, &original).unwrap();
+        assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn implicit_links_reject_empty_records_and_mismatched_starts() {
+    let w = Workspace::new("wrong-start");
+    let run = success(w.start(&w.tree, "one"));
+    let file = run["jsonl_path"].as_str().unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let original = fs::read_to_string(file).unwrap();
+    let mut other: Value = serde_json::from_str(&original).unwrap();
+    other["session_id"] = "different".into();
+    for text in [String::new(), other.to_string()] {
+        fs::write(file, &text).unwrap();
+        let output = w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), text);
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    }
+    fs::write(file, &original).unwrap();
+    success(w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]));
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_data_branches_mid_ingest_cannot_recreate_a_missing_run() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let w = Workspace::new("branch-switch");
+    fs::create_dir(&w.data).unwrap();
+    run_git(&w.data, &["init", "--template=", "-b", "empty"]);
+    run_git(&w.data, &["config", "user.name", "Fixture"]);
+    run_git(&w.data, &["config", "user.email", "test@example.invalid"]);
+    run_git(
+        &w.data,
+        &["commit", "--no-gpg-sign", "--allow-empty", "-m", "empty"],
+    );
+    run_git(&w.data, &["switch", "-c", "with-run"]);
+    let run = success(w.start(&w.tree, "one"));
+    let file = Path::new(run["jsonl_path"].as_str().unwrap());
+    let original = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    run_git(&w.data, &["add", "data"]);
+    run_git(&w.data, &["commit", "--no-gpg-sign", "-m", "start"]);
+
+    // FIFO 的写端只有在 CLI 已打开日志后才能打开。切分输入以锁定切分支的时机。
+    let source = w.root.join("codex.jsonl");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let log = br#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"demo/model","usage":{"input_tokens":10,"output_tokens":1}}"#;
+    let mut ingest = w.command(&w.tree);
+    ingest.args(["ingest", "codex", "--file"]).arg(&source);
+    let mut cli = ingest
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let fifo = source.clone();
+    thread::spawn(move || {
+        let _ = tx.send(fs::OpenOptions::new().write(true).open(fifo));
+    });
+    let Ok(writer) = rx.recv_timeout(Duration::from_secs(15)) else {
+        let _ = cli.kill();
+        panic!("CLI did not open its input: {:?}", cli.wait_with_output());
+    };
+    let mut writer = writer.unwrap();
+    writer.write_all(&log[..1]).unwrap();
+    run_git(&w.data, &["switch", "empty"]);
+    assert!(!file.exists());
+    writer.write_all(&log[1..]).unwrap();
+    drop(writer);
+
+    let rejected = cli.wait_with_output().unwrap();
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    assert!(rejected.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(err["kind"], "runtime");
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert!(!file.exists());
+    assert!(!w.root.join("producers.json").exists());
+    assert!(run_git(&w.data, &["status", "--porcelain"]).is_empty());
+
+    run_git(&w.data, &["switch", "with-run"]);
+    assert_eq!(fs::read(file).unwrap(), original);
+    fs::remove_file(&source).unwrap();
+    fs::write(&source, log).unwrap();
+    assert_eq!(success(ingest.output().unwrap())["events_written"], 1);
+    assert_eq!(success(ingest.output().unwrap())["events_written"], 0);
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    assert!(!w.pointer().exists());
+}

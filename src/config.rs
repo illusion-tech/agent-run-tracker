@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -25,7 +26,7 @@ pub struct UserConfig {
 }
 
 /// 当前 worktree 的活动运行指针。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveRun {
     pub run_id: String,
     pub session_id: String,
@@ -87,7 +88,7 @@ pub fn save_user_config(config: &UserConfig) -> Result<PathBuf, String> {
 pub fn current_git_dir(cwd: &Path) -> Result<PathBuf, String> {
     let out = Command::new("git")
         .current_dir(cwd)
-        .args(["rev-parse", "--git-dir"])
+        .args(["rev-parse", "--is-inside-work-tree", "--git-dir"])
         .output()
         .map_err(|err| format!("无法执行 git rev-parse --git-dir: {err}"))?;
     if !out.status.success() {
@@ -95,8 +96,18 @@ pub fn current_git_dir(cwd: &Path) -> Result<PathBuf, String> {
     }
     let raw =
         String::from_utf8(out.stdout).map_err(|err| format!("git-dir 输出不是 UTF-8: {err}"))?;
-    let trimmed = raw.trim();
-    let path = PathBuf::from(trimmed);
+    let mut lines = raw.lines();
+    if lines.next() != Some("true") {
+        return Err("请在 Git 工作树内操作活动运行，裸仓或 Git 元数据目录不可用".into());
+    }
+    let dir = lines
+        .next()
+        .filter(|dir| !dir.is_empty())
+        .ok_or("缺少 Git 目录")?;
+    if lines.next().is_some() {
+        return Err("无法确定 Git 工作树目录".into());
+    }
+    let path = PathBuf::from(dir);
     if path.is_absolute() {
         Ok(path)
     } else {
@@ -123,35 +134,91 @@ pub fn active_run_path(cwd: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn load_active_run(cwd: &Path) -> Result<Option<ActiveRun>, String> {
-    let path = active_run_path(cwd)?;
-    if !path.exists() {
-        return Ok(None);
+    read_active_run(&active_run_path(cwd)?)
+}
+
+fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {
+    // 只有路径确实不存在才是空闲。不可读文件、目录和悬空链接均不得覆盖。
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("检查活动运行指针 {} 失败: {err}", path.display())),
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("活动运行指针 {} 不是普通文件", path.display()));
+        }
+        Ok(_) => {}
     }
-    let text = fs::read_to_string(&path)
+    let text = fs::read_to_string(path)
         .map_err(|err| format!("读取活动运行指针 {} 失败: {err}", path.display()))?;
     let active: ActiveRun = serde_json::from_str(&text)
         .map_err(|err| format!("解析活动运行指针 {} 失败: {err}", path.display()))?;
     Ok(Some(active))
 }
 
-pub fn save_active_run(cwd: &Path, active: &ActiveRun) -> Result<PathBuf, String> {
-    let path = active_run_path(cwd)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("创建活动运行目录 {} 失败: {err}", parent.display()))?;
-    }
-    let text =
-        serde_json::to_string_pretty(active).map_err(|err| format!("序列化活动运行失败: {err}"))?;
-    fs::write(&path, format!("{text}\n"))
-        .map_err(|err| format!("写入活动运行 {} 失败: {err}", path.display()))?;
-    Ok(path)
+/// 串行化同一工作树的活动指针变更。先取本锁，再取 Run 文件锁。
+#[derive(Debug)]
+pub struct ActiveRunLock {
+    path: PathBuf,
+    _lock: SingleWriterLock,
 }
 
+impl ActiveRunLock {
+    /// 锁按 Git 工作树隔离，与任务、目标数据仓及 Run ID 无关。
+    pub fn acquire(cwd: &Path) -> Result<Self, String> {
+        let path = active_run_path(cwd)?;
+        let lock = SingleWriterLock::acquire(&path.with_extension("json.lock")).map_err(|err| {
+            format!("{err}。检查工作树写权限和并发进程，再用 `art run status` 核对归属")
+        })?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    /// 读取加锁时定位的指针，避免再次解析 Git 目录。
+    pub fn load(&self) -> Result<Option<ActiveRun>, String> {
+        read_active_run(&self.path)
+    }
+
+    /// 在生成任何新运行记录之前确认无人占用当前工作树。
+    pub fn require_idle(&self) -> Result<(), String> {
+        let active = self.load().map_err(|err| {
+            format!("{err}。保留原指针，用 `art run status` 和原始运行记录核对归属")
+        })?;
+        if let Some(active) = active {
+            return Err(format!(
+                "当前工作树已有活动运行 {id}。先用 `art run status` 核对归属。若记录中已有终态，用 `art run clear-ended {id}` 核验并清理指针。并行运行请用独立工作树",
+                id = active.run_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// 只在空闲工作树发布完整指针，让并发读取者看不到半份 JSON。
+    pub fn activate(&self, active: &ActiveRun) -> Result<PathBuf, String> {
+        self.require_idle()?;
+        let text = serde_json::to_string_pretty(active)
+            .map_err(|err| format!("序列化活动运行失败: {err}"))?;
+        write_bytes_atomic(&self.path, format!("{text}\n").as_bytes())?;
+        Ok(self.path.clone())
+    }
+
+    /// 只清理归属仍与预期一致的活动指针。
+    pub fn clear(&self, expected: &ActiveRun) -> Result<(), String> {
+        if self.load()?.as_ref() != Some(expected) {
+            return Err(format!("{} 的活动指针已变更，拒绝清理", expected.run_id));
+        }
+        fs::remove_file(&self.path)
+            .map_err(|err| format!("清理活动运行指针 {} 失败: {err}", self.path.display()))
+    }
+}
+
+/// 在空闲工作树保存指针。需要同步写入 Run 文件时，持有 `ActiveRunLock` 完成两步操作。
+pub fn save_active_run(cwd: &Path, active: &ActiveRun) -> Result<PathBuf, String> {
+    ActiveRunLock::acquire(cwd)?.activate(active)
+}
+
+/// 在工作树锁下清理可读的指针。工作树空闲时无需清理。
 pub fn clear_active_run(cwd: &Path) -> Result<(), String> {
-    let path = active_run_path(cwd)?;
-    if path.exists() {
-        fs::remove_file(&path)
-            .map_err(|err| format!("清理活动运行指针 {} 失败: {err}", path.display()))?;
+    let worktree = ActiveRunLock::acquire(cwd)?;
+    if let Some(active) = worktree.load()? {
+        worktree.clear(&active)?;
     }
     Ok(())
 }

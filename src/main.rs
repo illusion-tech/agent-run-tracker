@@ -5,6 +5,8 @@
 //! - `1`：运行时 / IO / 参数错误
 //! - `2`：契约或公开脱敏校验失败
 
+mod run_end;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,9 +18,9 @@ use serde_json::json;
 
 use agent_run_tracker::adapters::{antigravity, claude_code, codex};
 use agent_run_tracker::config::{
-    ActiveRun, UserConfig, clear_active_run, current_head_oid, load_active_run, load_user_config,
+    ActiveRun, ActiveRunLock, UserConfig, current_head_oid, load_active_run, load_user_config,
     persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name,
-    save_active_run, save_user_config,
+    save_user_config,
 };
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::redaction::check_public_redaction;
@@ -28,9 +30,9 @@ use agent_run_tracker::schema::{
     PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
 use agent_run_tracker::store::{
-    DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, acquire_run_write_lock,
-    append_event_to_run_file, commit_prepared_run_append, prepare_events_for_run_file,
-    write_pr_sync_file, write_task_closure_file,
+    AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, RunListRow, TaskSummary,
+    TelemetryDb, acquire_run_write_lock, commit_prepared_run_append, prepare_events_for_run_file,
+    run_file_path, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -213,7 +215,7 @@ enum CliAdapterKind {
 
 #[derive(Subcommand)]
 enum RunCommand {
-    /// 发号 `run_<ulid>`、写入 `run_started` 并激活当前 worktree 上下文。
+    /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
     Start {
         /// 关联工作项 ID（如 `gh:illusion-tech/laneflow#1684`）。
         #[arg(long)]
@@ -260,7 +262,7 @@ enum RunCommand {
         year_month: Option<String>,
     },
 
-    /// 结束当前（或指定）Run，写入终态并清除活动指针。
+    /// 按原记录的起点结束 Run。隐式结束可复用已有终态并清理指针，显式 --run 保留指针。
     End {
         /// 终态。
         #[arg(long, value_enum)]
@@ -277,9 +279,15 @@ enum RunCommand {
         /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
         #[arg(long)]
         run: Option<String>,
-        /// 显式指定年月分桶（显式传 --run 时必填）。
+        /// 原记录的年月分桶。显式 --run 未传月份时使用当前 UTC 月。
         #[arg(long)]
         year_month: Option<String>,
+    },
+
+    /// 只清理已结束的活动运行指针。核对指定 ID 和原记录，不写入终态。
+    ClearEnded {
+        /// 必须与原工作树中的活动指针匹配。
+        run_id: String,
     },
 
     /// 列出历史 Run（可按 task、status 过滤）。
@@ -654,6 +662,52 @@ fn execute(cli: Cli) -> Result<(), CliError> {
     }
 }
 
+/// 两个目录可能位于不同文件系统。先写新记录，最后发布指针。
+/// 发布失败时仍持有两把锁，只撤回本次新建的 JSONL。
+fn persist_run_start(
+    worktree: &ActiveRunLock,
+    active: &ActiveRun,
+    event: &EventEnvelope,
+) -> Result<(PathBuf, PathBuf), CliError> {
+    let _run_lock = acquire_run_write_lock(
+        &active.data_repo,
+        &active.repo,
+        &active.year_month,
+        &active.run_id,
+    )?;
+    let prepared = prepare_events_for_run_file(
+        &active.data_repo,
+        &active.repo,
+        &active.year_month,
+        &active.run_id,
+        std::slice::from_ref(event),
+    )
+    .map_err(CliError::Validation)?;
+    match fs::symlink_metadata(&prepared.path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("无法检查 Run 文件: {err}").into()),
+        Ok(_) => return Err(format!("Run {} 的文件已存在，拒绝覆盖", active.run_id).into()),
+    }
+    let record = commit_prepared_run_append(&prepared)?;
+    match worktree.activate(active) {
+        Ok(pointer) => Ok((record.path, pointer)),
+        Err(err) => {
+            let recovery = match fs::remove_file(&record.path) {
+                Ok(()) => "已撤回本次新记录。修复指针写入问题并确认工作树空闲后再启动".to_string(),
+                Err(cleanup) => format!(
+                    "无法撤回 {} ({cleanup})。保留该记录并核对原始起点，勿重复启动或强行结束",
+                    record.path.display()
+                ),
+            };
+            Err(format!(
+                "未激活 {}: {err}。请用 `art run status` 核对归属。{recovery}",
+                active.run_id
+            )
+            .into())
+        }
+    }
+}
+
 fn handle_run(
     action: RunCommand,
     cwd: &Path,
@@ -673,7 +727,13 @@ fn handle_run(
             if let Some(ref p) = parent {
                 validate_run_id(p).map_err(CliError::Validation)?;
             }
-            let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+            let worktree = ActiveRunLock::acquire(cwd)?;
+            worktree.require_idle()?;
+            let requested = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
+            fs::create_dir_all(&requested)
+                .map_err(|err| format!("创建数据仓目录 {} 失败: {err}", requested.display()))?;
+            // 首条记录和指针使用同一规范路径，不保留启动目录或符号链接的别名。
+            let data_repo = canonical_root(&requested)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
@@ -710,9 +770,6 @@ fn handle_run(
                 },
             };
 
-            let jsonl_path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
-                .map_err(CliError::Validation)?;
-
             let active = ActiveRun {
                 run_id: run_id.clone(),
                 session_id: session_id.clone(),
@@ -721,11 +778,11 @@ fn handle_run(
                 harness_id: harness.clone(),
                 harness_version,
                 started_at_ms,
-                year_month: ym.clone(),
-                repo: repo.clone(),
-                data_repo: data_repo.clone(),
+                year_month: ym,
+                repo,
+                data_repo,
             };
-            let ctx_path = save_active_run(cwd, &active).ok();
+            let (jsonl_path, ctx_path) = persist_run_start(&worktree, &active, &event)?;
 
             if cli.json {
                 println!(
@@ -749,9 +806,7 @@ fn handle_run(
                 if let Some(ref oid) = base_oid {
                     println!("  base_oid : {oid}");
                 }
-                if let Some(cp) = ctx_path {
-                    println!("  context  : {}", cp.display());
-                }
+                println!("  context  : {}", ctx_path.display());
                 println!("  trailer  : Agent-Run: {run_id}");
             }
             Ok(())
@@ -781,7 +836,8 @@ fn handle_run(
             run,
             year_month,
         } => {
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
             let original_oid = oid
                 .or_else(|| current_head_oid(cwd))
                 .ok_or_else(|| CliError::Runtime("无法确定提交 OID：请传入 --oid".to_string()))?;
@@ -800,8 +856,7 @@ fn handle_run(
                     unresolved_reason: None,
                 },
             };
-            let path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
-                .map_err(CliError::Validation)?;
+            let path = target.append(&[event], || Ok(()))?.path;
             if cli.json {
                 println!(
                     "{}",
@@ -821,61 +876,21 @@ fn handle_run(
             run,
             year_month,
         } => {
-            let active = load_active_run(cwd).ok().flatten();
-            let (run_id, ym, data_repo, repo) =
-                resolve_run_target(cwd, cfg, cli, run.clone(), year_month)?;
-            let ended_at_ms = now_ms();
-            let started_at_ms = active
-                .as_ref()
-                .filter(|a| a.run_id == run_id)
-                .map_or(ended_at_ms, |a| a.started_at_ms);
-            let wall_ms = u64::try_from((ended_at_ms - started_at_ms).max(0)).unwrap_or(0);
-            let run_status: RunStatus = status.into();
-
-            let event = EventEnvelope {
-                schema_version: SCHEMA_VERSION,
-                ingest_event_id: format!("art_cli:{run_id}:run_ended"),
-                native_event_id: None,
-                run_id: run_id.clone(),
-                recorded_at_ms: Some(ended_at_ms),
-                payload: EventPayload::RunEnded {
-                    status: run_status,
-                    ended_at_ms,
-                    run_wall_time_ms: wall_ms,
-                    known_wait_time_ms: known_wait_ms,
-                    usage_summary: None,
-                    raw_usage: None,
-                    cost_usd: None,
-                    cost_basis: None,
-                    provenance: Provenance {
-                        source: "art_cli".to_string(),
-                        producer_instance_id: run_id.clone(),
-                        metric_mode: MetricMode::Delta,
-                        scope: MetricScope::RunSelf,
-                        completeness: completeness.into(),
-                        gap_reason,
-                        adapter_version: env!("CARGO_PKG_VERSION").to_string(),
-                    },
-                },
+            let outcome = run_end::Outcome {
+                status: status.into(),
+                completeness: completeness.into(),
+                gap_reason,
+                known_wait_ms,
             };
-            let path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
-                .map_err(CliError::Validation)?;
-            if run.is_none() {
-                let _ = clear_active_run(cwd);
+            if let Some(id) = run {
+                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)
+            } else {
+                run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
             }
-            if cli.json {
-                println!(
-                    "{}",
-                    json!({ "ok": true, "run_id": run_id, "wall_time_ms": wall_ms, "path": path })
-                );
-            } else if !cli.quiet {
-                println!(
-                    "Ended {run_id} ({:?}, wall={})",
-                    run_status,
-                    format_ms(wall_ms)
-                );
-            }
-            Ok(())
+        }
+
+        RunCommand::ClearEnded { run_id } => {
+            run_end::active(cwd, cli, run_end::Action::ClearEnded(run_id))
         }
 
         RunCommand::List { task, status, db } => {
@@ -896,19 +911,71 @@ fn handle_run(
     }
 }
 
+struct RunTarget {
+    id: String,
+    month: String,
+    root: PathBuf,
+    repo: String,
+    active: Option<ActiveRun>,
+}
+
+impl RunTarget {
+    fn session(&self, cwd: &Path, supplied: Option<String>) -> String {
+        supplied
+            .or_else(|| self.active.as_ref().map(|a| a.session_id.clone()))
+            .or_else(|| load_active_run(cwd).ok().flatten().map(|a| a.session_id))
+            .unwrap_or_else(|| format!("sess_{}", self.id))
+    }
+
+    /// 输入日志可能读取很久。读取后才加锁，并在锁内核验起点、预检和提交。
+    fn append(
+        &self,
+        events: &[EventEnvelope],
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<AppendBatchStats, CliError> {
+        let Self {
+            id,
+            month,
+            root,
+            repo,
+            active,
+        } = self;
+        if let Some(active) = active {
+            let run = ExistingRun::open(root, repo, month, id)?;
+            run_end::check_active_record(&run, active)?;
+            let prepared = run.prepare(events).map_err(CliError::Validation)?;
+            before_commit()?;
+            Ok(prepared.commit()?)
+        } else {
+            // 显式 --run 保留按指定目标建档的行为。
+            let _lock = acquire_run_write_lock(root, repo, month, id)?;
+            let prepared = prepare_events_for_run_file(root, repo, month, id, events)
+                .map_err(CliError::Validation)?;
+            before_commit()?;
+            Ok(commit_prepared_run_append(&prepared)?)
+        }
+    }
+}
+
 fn resolve_run_target(
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
     explicit_run: Option<String>,
     explicit_ym: Option<String>,
-) -> Result<(String, String, PathBuf, String), CliError> {
+) -> Result<RunTarget, CliError> {
     if let Some(run_id) = explicit_run {
         validate_run_id(&run_id).map_err(CliError::Validation)?;
-        let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+        let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
         let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
         let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
-        return Ok((run_id, ym, data_repo, repo));
+        return Ok(RunTarget {
+            id: run_id,
+            month: ym,
+            root: data_repo,
+            repo,
+            active: None,
+        });
     }
     let active = load_active_run(cwd)?.ok_or_else(|| {
         CliError::Runtime(
@@ -916,10 +983,82 @@ fn resolve_run_target(
                 .to_string(),
         )
     })?;
-    let data_repo = cli.data_repo.clone().unwrap_or(active.data_repo);
-    let repo = cli.repo.clone().unwrap_or(active.repo);
-    let ym = explicit_ym.unwrap_or(active.year_month);
-    Ok((active.run_id, ym, data_repo, repo))
+    let root = active_data_root(
+        cwd,
+        cli,
+        &active,
+        explicit_ym.as_deref(),
+        ActiveWrite::Append,
+    )?;
+    let path = run_file_path(&root, &active.repo, &active.year_month, &active.run_id);
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("原始记录 {} 不可用，拒绝另建文件", path.display()).into());
+    }
+    Ok(RunTarget {
+        id: active.run_id.clone(),
+        month: active.year_month.clone(),
+        root,
+        repo: active.repo.clone(),
+        active: Some(active),
+    })
+}
+
+/// Windows 的 C:records 即使与绝对 cwd 拼接也仍依赖当前目录。
+fn run_data_root(cwd: &Path, path: &Path) -> Result<PathBuf, CliError> {
+    let root = cwd.join(path);
+    if !root.is_absolute() {
+        return Err(CliError::Runtime(
+            "数据仓不能使用盘符相对路径。请指定绝对路径或不带盘符的相对路径".into(),
+        ));
+    }
+    Ok(root)
+}
+
+fn canonical_root(path: &Path) -> Result<PathBuf, CliError> {
+    fs::canonicalize(path)
+        .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()).into())
+}
+
+enum ActiveWrite {
+    Append,
+    Finish,
+}
+
+/// 隐式写入始终使用指针的目标。显式参数只能确认目标，不能重定向。
+fn active_data_root(
+    cwd: &Path,
+    cli: &GlobalOpts,
+    active: &ActiveRun,
+    month: Option<&str>,
+    operation: ActiveWrite,
+) -> Result<PathBuf, CliError> {
+    let id = &active.run_id;
+    if month.is_some_and(|m| m != active.year_month) {
+        return Err(format!("--year-month 与 {id} 的活动指针不匹配").into());
+    }
+    if cli.repo.as_ref().is_some_and(|r| *r != active.repo) {
+        return Err(format!("--repo 与 {id} 的活动指针不匹配").into());
+    }
+    let saved = cwd.join(&active.data_repo);
+    // v0.2.1 可能留下 C:records。仅在结束或清理时允许按当前目录解析，
+    // 不使用另一个盘符的隐式当前目录。随后仍需核对绝对路径和完整的运行归属。
+    if !saved.is_absolute()
+        && (matches!(operation, ActiveWrite::Append)
+            || saved.components().next() != cwd.components().next()
+            || !cli.data_repo.as_deref().is_some_and(Path::is_absolute))
+    {
+        return Err(format!(
+            "{id} 的旧指针含盘符相对路径。请回到同一盘符的原启动目录，核对记录后用绝对 --data-repo 执行 run end 或 run clear-ended"
+        ).into());
+    }
+    let root = canonical_root(&saved)?;
+    if let Some(selected) = &cli.data_repo {
+        let selected = run_data_root(cwd, selected)?;
+        if selected != root && canonical_root(&selected)? != root {
+            return Err(format!("--data-repo 与 {id} 的活动指针不匹配").into());
+        }
+    }
+    Ok(root)
 }
 
 fn handle_ingest(
@@ -937,31 +1076,28 @@ fn handle_ingest(
             counter_start,
             year_month,
         } => {
-            let active = load_active_run(cwd).ok().flatten();
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
-            let sess = session
-                .or_else(|| active.map(|a| a.session_id))
-                .unwrap_or_else(|| format!("sess_{run_id}"));
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
+            let sess = target.session(cwd, session);
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(&run_id, "codex", &file)?,
+                None => resolve_or_prepare_producer_id(run_id, "codex", &file)?,
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events = codex::parse_codex_jsonl(
-                &run_id,
+                run_id,
                 &sess,
                 &effective_producer_id,
                 &counter_start,
                 &raw,
             )?;
-            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
-            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
-                .map_err(CliError::Validation)?;
-            if should_persist_producer {
-                persist_producer_id(&run_id, "codex", &file, &effective_producer_id)?;
-            }
-            let stats = commit_prepared_run_append(&prepared)?;
+            let stats = target.append(&events, || {
+                if should_persist_producer {
+                    persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
+                }
+                Ok(())
+            })?;
             if cli.json {
                 println!(
                     "{}",
@@ -994,26 +1130,23 @@ fn handle_ingest(
             producer_id,
             year_month,
         } => {
-            let active = load_active_run(cwd).ok().flatten();
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
-            let sess = session
-                .or_else(|| active.map(|a| a.session_id))
-                .unwrap_or_else(|| format!("sess_{run_id}"));
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
+            let sess = target.session(cwd, session);
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(&run_id, "claude-code", &file)?,
+                None => resolve_or_prepare_producer_id(run_id, "claude-code", &file)?,
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events =
-                claude_code::parse_claude_code_jsonl(&run_id, &sess, &effective_producer_id, &raw)?;
-            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
-            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
-                .map_err(CliError::Validation)?;
-            if should_persist_producer {
-                persist_producer_id(&run_id, "claude-code", &file, &effective_producer_id)?;
-            }
-            let stats = commit_prepared_run_append(&prepared)?;
+                claude_code::parse_claude_code_jsonl(run_id, &sess, &effective_producer_id, &raw)?;
+            let stats = target.append(&events, || {
+                if should_persist_producer {
+                    persist_producer_id(run_id, "claude-code", &file, &effective_producer_id)?;
+                }
+                Ok(())
+            })?;
             if cli.json {
                 println!(
                     "{}",
@@ -1053,10 +1186,11 @@ fn handle_ingest(
             finalize,
             year_month,
         } => {
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(&run_id, "antigravity", &file)?,
+                None => resolve_or_prepare_producer_id(run_id, "antigravity", &file)?,
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -1068,18 +1202,17 @@ fn handle_ingest(
                 finalize,
             };
             let events = antigravity::parse_antigravity_jsonl_with_filter(
-                &run_id,
+                run_id,
                 &effective_producer_id,
                 &raw,
                 &filter,
             )?;
-            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
-            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
-                .map_err(CliError::Validation)?;
-            if should_persist_producer {
-                persist_producer_id(&run_id, "antigravity", &file, &effective_producer_id)?;
-            }
-            let stats = commit_prepared_run_append(&prepared)?;
+            let stats = target.append(&events, || {
+                if should_persist_producer {
+                    persist_producer_id(run_id, "antigravity", &file, &effective_producer_id)?;
+                }
+                Ok(())
+            })?;
             if cli.json {
                 println!(
                     "{}",

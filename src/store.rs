@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
-use crate::fs_atomic::{SingleWriterLock, write_bytes_atomic};
+use crate::fs_atomic::{SingleWriterLock, append_bytes_atomic, check_original, write_bytes_atomic};
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
 use crate::schema::{
@@ -30,6 +30,77 @@ pub struct AppendBatchStats {
     pub path: PathBuf,
     pub written: usize,
     pub skipped_duplicates: usize,
+}
+
+/// 持有 Run 锁和锁内读到的原文。核验归属和追加事件都使用同一份记录。
+pub struct ExistingRun {
+    path: PathBuf,
+    id: String,
+    contents: String,
+    _lock: SingleWriterLock,
+}
+
+/// 绑定原文和锁的追加批次，不能交给允许建档的提交入口。
+pub struct ExistingAppend<'a> {
+    run: &'a ExistingRun,
+    batch: PreparedRunAppend,
+}
+
+impl ExistingRun {
+    /// 只打开已有的普通文件。即使整个运行目录已移走，也不重建。
+    pub fn open(root: &Path, repo: &str, month: &str, id: &str) -> Result<Self, String> {
+        validate_run_id(id)?;
+        let path = run_file_path(root, repo, month, id);
+        let unavailable = |err| {
+            format!(
+                "原始记录 {} 不可用，请核对数据仓分支后重试: {err}",
+                path.display()
+            )
+        };
+        let lock = SingleWriterLock::in_existing_dir(&run_write_lock_path(root, repo, month, id))
+            .map_err(|err| format!("{err}，请核对数据仓分支与 Run 锁"))?;
+        if !fs::symlink_metadata(&path).map_err(unavailable)?.is_file() {
+            return Err(format!("原始记录 {} 不是普通文件", path.display()));
+        }
+        let contents = fs::read_to_string(&path).map_err(unavailable)?;
+        Ok(Self {
+            path,
+            id: id.to_owned(),
+            contents,
+            _lock: lock,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn contents(&self) -> &str {
+        &self.contents
+    }
+
+    /// 只清理指针时也需确认已核验的记录仍在原处。
+    pub fn ensure_unchanged(&self) -> Result<(), String> {
+        check_original(&self.path, self.contents.as_bytes())
+    }
+
+    /// 根据锁内读取的原文预检，提交时会再次核对。
+    pub fn prepare(&self, events: &[EventEnvelope]) -> Result<ExistingAppend<'_>, String> {
+        let batch = prepare_events(self.path.clone(), &self.id, events, &self.contents)?;
+        Ok(ExistingAppend { run: self, batch })
+    }
+}
+
+impl ExistingAppend<'_> {
+    /// 即使没有新事件，也不将原记录已移走的情况报告为成功。
+    pub fn commit(self) -> Result<AppendBatchStats, String> {
+        let original = self.run.contents.as_bytes();
+        let mut tail = Vec::new();
+        self.batch
+            .serialize_into(&mut tail, original.last().copied())?;
+        append_bytes_atomic(&self.run.path, original, &tail)?;
+        Ok(self.batch.stats())
+    }
 }
 
 /// 将单条已脱敏事件幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
@@ -65,6 +136,21 @@ pub fn prepare_events_for_run_file(
     events: &[EventEnvelope],
 ) -> Result<PreparedRunAppend, String> {
     validate_run_id(run_id)?;
+    let path = run_file_path(data_repo_root, repo_name, year_month, run_id);
+    let existing = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("读取已有 JSONL {} 失败: {err}", path.display())),
+    };
+    prepare_events(path, run_id, events, &existing)
+}
+
+fn prepare_events(
+    path: PathBuf,
+    run_id: &str,
+    events: &[EventEnvelope],
+    existing: &str,
+) -> Result<PreparedRunAppend, String> {
     for event in events {
         if event.run_id != run_id {
             return Err(format!(
@@ -77,32 +163,19 @@ pub fn prepare_events_for_run_file(
         }
     }
 
-    let path = data_repo_root
-        .join("data")
-        .join("v1")
-        .join("repos")
-        .join(repo_name)
-        .join("runs")
-        .join(year_month)
-        .join(format!("{run_id}.jsonl"));
-
     let mut seen_events: HashMap<String, EventEnvelope> = HashMap::new();
-    if path.exists() {
-        let existing = fs::read_to_string(&path)
-            .map_err(|err| format!("读取已有 JSONL {} 失败: {err}", path.display()))?;
-        for (idx, line) in existing.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let parsed: EventEnvelope = serde_json::from_str(line).map_err(|err| {
-                format!(
-                    "解析已有 JSONL {} 第 {} 行失败: {err}",
-                    path.display(),
-                    idx + 1
-                )
-            })?;
-            seen_events.insert(parsed.ingest_event_id.clone(), parsed);
+    for (idx, line) in existing.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
         }
+        let parsed: EventEnvelope = serde_json::from_str(line).map_err(|err| {
+            format!(
+                "解析已有 JSONL {} 第 {} 行失败: {err}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        seen_events.insert(parsed.ingest_event_id.clone(), parsed);
     }
 
     let mut to_write = Vec::new();
@@ -130,8 +203,8 @@ pub fn prepare_events_for_run_file(
     })
 }
 
-/// 返回目标 Run JSONL 文件对应的单写者锁路径。
-pub fn run_write_lock_path(
+/// 返回单个 Run 的原始记录路径。
+pub fn run_file_path(
     data_repo_root: &Path,
     repo_name: &str,
     year_month: &str,
@@ -144,7 +217,18 @@ pub fn run_write_lock_path(
         .join(repo_name)
         .join("runs")
         .join(year_month)
-        .join(format!(".{run_id}.jsonl.lock"))
+        .join(format!("{run_id}.jsonl"))
+}
+
+/// 返回目标 Run JSONL 文件对应的单写者锁路径。
+pub fn run_write_lock_path(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> PathBuf {
+    run_file_path(data_repo_root, repo_name, year_month, run_id)
+        .with_file_name(format!(".{run_id}.jsonl.lock"))
 }
 
 /// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入立即拒绝。
@@ -170,23 +254,33 @@ pub fn commit_prepared_run_append(
         } else {
             Vec::new()
         };
-        if !buf.is_empty() && !buf.ends_with(b"\n") {
-            buf.push(b'\n');
-        }
-        for event in &prepared.to_write {
-            let line =
-                serde_json::to_string(event).map_err(|err| format!("序列化事件失败: {err}"))?;
-            buf.extend_from_slice(line.as_bytes());
-            buf.push(b'\n');
-        }
+        let previous = buf.last().copied();
+        prepared.serialize_into(&mut buf, previous)?;
         write_bytes_atomic(&prepared.path, &buf)?;
     }
+    Ok(prepared.stats())
+}
 
-    Ok(AppendBatchStats {
-        path: prepared.path.clone(),
-        written: prepared.to_write.len(),
-        skipped_duplicates: prepared.skipped_duplicates,
-    })
+impl PreparedRunAppend {
+    fn serialize_into(&self, buf: &mut Vec<u8>, previous: Option<u8>) -> Result<(), String> {
+        if !self.to_write.is_empty() && previous.is_some_and(|c| c != b'\n') {
+            buf.push(b'\n');
+        }
+        for event in &self.to_write {
+            serde_json::to_writer(&mut *buf, event)
+                .map_err(|err| format!("序列化事件失败: {err}"))?;
+            buf.push(b'\n');
+        }
+        Ok(())
+    }
+
+    fn stats(&self) -> AppendBatchStats {
+        AppendBatchStats {
+            path: self.path.clone(),
+            written: self.to_write.len(),
+            skipped_duplicates: self.skipped_duplicates,
+        }
+    }
 }
 
 /// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`（带单写者锁与原子替换）。

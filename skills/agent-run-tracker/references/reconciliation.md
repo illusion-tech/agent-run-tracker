@@ -121,7 +121,8 @@ other active pointer stayed unchanged.
 
 ### End the run
 
-If `run_ended` already exists, do not end again. Otherwise check
+If `run_ended` already exists, [check for a remaining pointer](#clear-a-pointer-after-end).
+Otherwise check
 `art --json run status` in the original worktree. Require the original
 repository, data root, month, run ID, session and `started_at_ms` to match
 before [ending the active run](ingestion.md#finish-once) without `--run`.
@@ -129,5 +130,35 @@ before [ending the active run](ingestion.md#finish-once) without `--run`.
 **If the pointer is missing, unreadable or mismatched, stop.** Preserve
 the record and report the run as unclosed until its original start can be
 recovered. Never recreate the pointer or use `run end --run` as a fallback.
-Without a matching active ID, 0.2.1 can write `run_wall_time_ms = 0` and
-still pass validation. Explicit ending also leaves the pointer untouched.
+Without a matching active ID, the `v0.2.1` release can write
+`run_wall_time_ms = 0` and still pass validation. Explicit ending also
+leaves the pointer untouched.
+
+If the local clock is earlier than the saved start, wait for it to catch
+up. Before retrying, verify the pointer still matches and no terminal
+event was written. Never change the saved timestamps to force an end.
+
+### Clear a pointer after end
+
+Return to the original working directory. Verify one matching start and
+one end in the authorized JSONL. If the worktree is idle, cleanup is
+complete. If the pointer differs, leave it alone. For a matching pointer,
+confirm ownership and check that `art run --help` lists `clear-ended`.
+The `v0.2.1` release lacks this command. Stop if it is unavailable.
+
+For an older Windows pointer such as `C:records`, return to the original
+directory on that drive. Verify that the saved path resolves to the
+approved absolute `$data`. Include `--data-repo "$data"` in the cleanup
+command below, or in implicit end for an open run. Stop if the build
+rejects the old pointer, if the root is uncertain or if records were split.
+
+```sh
+art --json run clear-ended "$run"
+art --json run status
+```
+
+Expect `already_ended: true` with the original status and times, then
+`active: null`. The command never appends an end or corrects saved metrics.
+If a lock is held or a check fails, keep the record and pointer. Ask the
+worktree owner to verify no writer is running before removing a stale
+lock. Never delete the pointer by hand.

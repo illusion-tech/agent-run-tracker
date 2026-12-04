@@ -1,6 +1,8 @@
 # `art` CLI Design
 
-This reference describes `art 0.2.1`. For a portable workflow, see the
+This reference describes the CLI in this checkout. The worktree lock and
+`run clear-ended` were added after the `v0.2.1` tag. Builds reporting the same version
+may differ, so check the installed revision. For a portable workflow, see the
 [Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
 
 > **Contract Boundary**: The normative telemetry data contract (`schema_version = 1`, Run ID format, token normalization, deduplication semantics, and public redaction redlines) is currently maintained upstream in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). This document covers the `art` CLI product design and avoids duplicating the upstream contract.
@@ -25,7 +27,7 @@ command, with the highest priority listed first.
 | Command | Destination |
 | --- | --- |
 | `run start`, `run list`, `sync`, `report`, writes with explicit `--run` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. A missing data root is an error. |
-| `run link-commit`, `run end`, ingestion without `--run` | Global flags → active pointer. Environment and user defaults do not override the pointer. |
+| `run link-commit`, ingestion and `run end` without `--run`, plus `run clear-ended` | Use the active pointer. Environment and user defaults do not override it. Conflicting destination or month flags are rejected. |
 | `validate` | Positional root → global `--data-repo` → user default → current directory. Version 0.2.1 skips `ART_DATA_REPO`. |
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
@@ -47,13 +49,113 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 
 ## 3. Worktree Active Run Pointer
 
-`art run start` writes `<git-dir>/art/active-run.json` resolved via `git rev-parse --git-dir`:
+`art run start` checks `git rev-parse --is-inside-work-tree --git-dir`
+and writes `<git-dir>/art/active-run.json`. Bare repositories and Git
+metadata directories are rejected before any write.
 
 - Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
-- Check `art --json run status` before and after starting. A second start replaces the existing pointer, and the CLI can report success even if saving the pointer fails. Use one writer per worktree.
+- Start creates the data root if needed, resolves links and `..`, and uses the resulting canonical path for both the JSONL and the pointer. Changing a link or removing the original working directory cannot redirect the active run. An optional `--data-repo` must still resolve to the saved directory.
+- On Windows, start rejects drive-relative paths such as `C:records`. Use an absolute path or a relative path without a drive letter.
+- Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
 - For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
 - Codex and Claude Code imports also need the saved run's original `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback.
-- End only from the original worktree with a verified matching pointer and start time. Omit `--run` and verify the pointer clears. Explicit ending leaves the pointer untouched and can silently record zero wall time if the active ID is absent or different. See [saved-run recovery](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run).
+- For normal completion, end from the original worktree without `--run` and verify the pointer clears. With `--run`, specify the original destination and month. Explicit end leaves the pointer untouched.
+
+Both forms of end require a unique matching `run_started` in the target
+JSONL and use its timestamp to calculate elapsed time. Before writing
+a new terminal event, the CLI checks the system clock against that
+timestamp. If the clock is behind, end exits 1 and leaves the JSONL and
+pointer unchanged. Retry once the clock has caught up. Never edit the
+saved start to work around a clock error.
+
+Explicit end accepts caller-assigned event keys from the Rust API, such
+as `persist:start`. Clearing a worktree pointer requires the CLI's own
+start and end keys, timestamps and producer identity.
+
+The `v0.2.1` release can silently record zero elapsed time on explicit
+end without a matching active pointer. The portable Skill retains its
+[saved-run safeguards](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run)
+for older builds.
+
+### If the data branch changes during an import
+
+Implicit imports and commit links require the original JSONL. After
+parsing the input, ART takes the Run lock and checks the recorded start
+against the pointer. It checks the original bytes again before replacing
+the file or reporting that all events were duplicates. End and pointer
+cleanup also require the original record.
+
+If the file disappears or changes, keep the pointer. Restore the data
+branch containing the original JSONL. Verify it against `art --json run status`
+and retry the same command. Do not create an empty JSONL or
+add `--run` to bypass the check. An explicit import or commit link can
+create a file. A producer ID registered before a failed commit can be
+reused on retry.
+
+Avoid switching data branches while ART is writing. Git does not honor
+the Run lock and can change a path between the final check and rename.
+
+### Startup and failure recovery
+
+Start, implicit end and `clear-ended` take an exclusive
+`<git-dir>/art/active-run.json.lock` before reading the pointer, then take
+the Run file lock. Each linked worktree has its own pointer lock. Start
+returns exit 1 without writing a new run if the Git directory cannot be
+resolved, the lock is held, or a pointer exists or cannot be read.
+
+Start writes the new `run_started` record and atomically publishes the
+pointer. If publication fails, it attempts to remove only that new record
+while still holding both locks. Check the diagnostic and `art run status`.
+Retry only after fixing the cause and confirming rollback and an idle
+worktree. If rollback failed, preserve the reported record for recovery.
+
+An interrupted process can leave a lock or a record without a pointer.
+Have the worktree owner check running processes, the pointer and the JSONL
+before clearing a stale lock. Never bypass a live lock or discard a damaged
+pointer. The released `v0.2.1` binary does not honor the worktree lock and can
+silently replace a pointer. Avoid mixing binaries in a worktree.
+
+### Release a pointer after the run ended
+
+Explicit end leaves the pointer in place. An interrupted implicit end can
+also leave a pointer after writing `run_ended`. In the original worktree,
+check `art --json run status` and the JSONL at the saved destination.
+Confirm ownership and set `$run` to the original ID. For an older pointer
+with a relative data root, return to the directory used at start.
+
+```sh
+art --json run clear-ended "$run"
+art --json run status
+```
+
+Cleanup requires one matching `run_started` and one subsequent `run_ended`
+in the saved Run file. It verifies the ID, session, task, role, harness,
+version and start time. An open run, different pointer or ambiguous record
+stops cleanup. Success returns `already_ended: true` with the saved
+`status`, `ended_at_ms` and `wall_time_ms`. The JSONL is unchanged.
+Verify `active` is null before starting again.
+
+An implicit end with the same status also recognizes an existing terminal
+event and preserves all its fields. Use `clear-ended` for recovery because
+it requires the expected ID and can never append a terminal event.
+
+### Recover an older Windows pointer
+
+If the pointer stores a drive-relative root such as `C:records`, return
+to the original working directory on that drive. Verify ownership and
+locate the original JSONL. Set `$data` to its absolute data root and
+`$run` to the saved Run ID. For a run with an existing terminal event, use
+
+```sh
+art --data-repo "$data" --json run clear-ended "$run"
+art --json run status
+```
+
+For an open run ready to finish, supply the same absolute `--data-repo`
+to implicit `run end` with the actual outcome and coverage. Both commands
+require the old path to resolve to the supplied directory and the original
+record to match the pointer. Stop if the directory cannot be established
+or if events were split across files. Never edit the pointer to bypass a check.
 
 ## 4. Command Tree
 
@@ -67,13 +169,14 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 
 - `art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>] [--task <TASK_ID>] [--parent <RUN_ID>] [--session <ID>] [--year-month <YYYY-MM>]`
   - Roles: `implementation`, `review`, `research`, `verification`, `triage`.
-  - Records `run_started` (including current `HEAD` as `base_oid` if inside a Git repo) and sets the worktree active run.
+  - Requires an idle Git worktree. Records `run_started` with the current `HEAD` as `base_oid` when available.
 - `art run status` — displays the current worktree active run (or `{"active": null}` with `--json`).
 - `art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Defaults `--oid` to current `HEAD` and `--role` to `primary-author`.
 - `art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Status can be `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
   - Completeness can be `complete` (the default even without an import), `partial` or `unknown`. Supply a non-sensitive gap reason for missing data.
+- `art run clear-ended <RUN_ID>` — clear the matching pointer of a verified ended run in this worktree.
 - `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index.
 
 ### Log Ingestion (`art ingest`)

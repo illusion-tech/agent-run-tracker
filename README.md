@@ -26,7 +26,8 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     start                  Start a run, write run_started JSONL, set worktree active run
     status                 Show the active run bound to the current Git worktree
     link-commit            Link a Git commit OID (default: HEAD) to the active/specified run
-    end                    Record run_ended JSONL and clear the worktree active run
+    end                    End a run from its saved start (explicit --run keeps the pointer)
+    clear-ended <RUN_ID>   Verify the saved end and release the matching worktree pointer
     list                   List runs (filterable by --task / --status)
   ingest
     codex                  Import Codex CLI JSONL log into the active/specified run
@@ -53,7 +54,11 @@ Use Git to check out an approved commit, then run
 [Cargo's SHA-256 Git limitation](https://github.com/rust-lang/cargo/issues/14942).
 The project you track needs no Cargo dependency.
 
-In that project's Git worktree, check `art --json run status`. Follow the
+In that project's Git worktree, check `art --json run status`. The CLI in
+this checkout [refuses conflicting starts](docs/cli-design.md#startup-and-failure-recovery).
+The `v0.2.1` release lacks this protection and the cleanup command. See
+[Windows pointer recovery](docs/cli-design.md#recover-an-older-windows-pointer)
+if an older CLI saved a drive-relative data root. Follow the
 [run workflow](skills/agent-run-tracker/SKILL.md) to bind the project and data
 root, start only when idle, import a bounded export and verify the outcome.
 The workflow also covers tasks without a commit or supported export.
