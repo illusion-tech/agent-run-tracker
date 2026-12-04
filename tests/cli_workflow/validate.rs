@@ -31,6 +31,7 @@ fn command(cwd: &Path) -> Command {
     cmd.current_dir(cwd)
         .env("ART_CONFIG", cwd.join("config.json"))
         .env_remove("ART_DATA_REPO")
+        .env_remove("ART_REPO")
         .arg("--json");
     cmd
 }
@@ -45,12 +46,13 @@ fn report(out: Output, exit: i32, count: u64) -> Value {
     report
 }
 
-fn assert_unavailable(out: Output) {
+fn assert_runtime_error(out: Output) -> String {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty());
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(error["ok"], false);
     assert_eq!(error["kind"], "runtime");
+    error["error"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -128,7 +130,7 @@ fn unavailable_targets_fail_without_fallback_or_creation() {
         ("empty", &["--data-repo", "missing", "validate"]),
         ("empty", &["--data-repo", "empty", "validate", "missing"]),
     ] {
-        assert_unavailable(
+        assert_runtime_error(
             command(&cwd)
                 .env("ART_DATA_REPO", env)
                 .args(args)
@@ -137,7 +139,7 @@ fn unavailable_targets_fail_without_fallback_or_creation() {
         );
     }
     fs::write(&config, r#"{"default_data_repo":"missing"}"#).unwrap();
-    assert_unavailable(command(&cwd).arg("validate").output().unwrap());
+    assert_runtime_error(command(&cwd).arg("validate").output().unwrap());
     report(
         command(&cwd).args(["validate", "empty"]).output().unwrap(),
         0,
@@ -154,10 +156,10 @@ fn dangling_data_directories_are_not_empty_repositories() {
     use std::os::unix::fs::symlink;
 
     let cwd = temp_dir("validate-links");
-    for path in ["data", "data/v1"] {
+    for path in ["data", "data/v1", "data/v1/repos", "data/v1/repos/demo"] {
         let link = cwd.join(path);
         symlink("missing", &link).unwrap();
-        assert_unavailable(command(&cwd).arg("validate").output().unwrap());
+        assert_runtime_error(command(&cwd).arg("validate").output().unwrap());
         assert!(link.is_symlink());
         fs::remove_file(&link).unwrap();
         fs::create_dir(&link).unwrap();
@@ -165,14 +167,56 @@ fn dangling_data_directories_are_not_empty_repositories() {
     fs::remove_dir_all(cwd).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_project_without_search_permission_cannot_pass_a_partial_scan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = temp_dir("validate-partial-scan");
+    record(&cwd, GOOD, SCHEMA_VERSION);
+    let project = cwd.join("data/v1/repos/demo");
+    fs::rename(&project, project.with_file_name("other")).unwrap();
+    let bad = record(&cwd, BAD, SCHEMA_VERSION + 1);
+    let original = fs::read(&bad).unwrap();
+    let validate = || command(&cwd).arg("validate").output().unwrap();
+    let chmod = |mode| fs::set_permissions(&project, fs::Permissions::from_mode(mode)).unwrap();
+    chmod(0o700);
+    let full = report(validate(), 2, 2);
+    assert!(full["errors"][0].as_str().unwrap().contains(BAD));
+
+    chmod(0o400);
+    let searchable = fs::metadata(project.join("runs")).is_ok();
+    let restricted = validate();
+    chmod(0o700);
+    if searchable {
+        // 特权用户仍可访问子目录时，必须检出全部记录。
+        assert_eq!(report(restricted, 2, 2), full);
+    } else {
+        let message = assert_runtime_error(restricted);
+        assert!(message.contains("repos/demo"), "{message}");
+    }
+    assert_eq!(report(validate(), 2, 2), full);
+    assert_eq!(fs::read(bad).unwrap(), original);
+    fs::remove_dir_all(cwd).unwrap();
+}
+
 #[cfg(target_os = "linux")]
+fn non_utf8_name() -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(b"data-\xff".to_vec())
+}
+
+#[cfg(windows)]
+fn non_utf8_name() -> std::ffi::OsString {
+    use std::os::windows::ffi::OsStringExt;
+    std::ffi::OsString::from_wide(&[0xd800])
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_non_utf8_environment_path_is_not_skipped() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
     let cwd = temp_dir("validate-os-path");
-    let root = cwd.join(OsStr::from_bytes(b"data-\xff"));
+    let root = cwd.join(non_utf8_name());
     record(&root, BAD, SCHEMA_VERSION + 1);
     let out = command(&cwd)
         .env("ART_DATA_REPO", root)
@@ -180,5 +224,106 @@ fn a_non_utf8_environment_path_is_not_skipped() {
         .output()
         .unwrap();
     report(out, 2, 1);
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn writes_reject_non_utf8_targets_before_creating_records() {
+    let cwd = temp_dir("write-os-path");
+    let root = cwd.join(non_utf8_name());
+    fs::write(
+        cwd.join("config.json"),
+        r#"{"default_data_repo":"default"}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        command(&cwd)
+            .env("ART_DATA_REPO", &root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let oid = "a".repeat(40);
+    let link = ["run", "link-commit", "--run", GOOD, "--oid", &oid];
+    let task = ["sync", "task", "--issue", "5", "--task", "demo"];
+    for args in [&link, &task] {
+        for _ in 0..2 {
+            assert!(assert_runtime_error(run(args)).contains("UTF-8"));
+            assert!(!root.exists());
+            assert!(!cwd.join("default").exists());
+        }
+        // 没有被选中的环境路径不能阻止写入显式目标。
+        let out = command(&cwd)
+            .env("ART_DATA_REPO", &root)
+            .args(["--data-repo", "selected"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let path = cwd.join(result["path"].as_str().unwrap());
+        assert!(path.starts_with(cwd.join("selected")) && path.is_file());
+    }
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn rebuild_checks_the_output_path_before_removing_a_cache() {
+    let cwd = temp_dir("cache-os-path");
+    let cache = cwd.join(non_utf8_name());
+    fs::write(&cache, b"keep").unwrap();
+    let out = command(&cwd)
+        .args(["--data-repo", ".", "sync", "rebuild", "--db"])
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(assert_runtime_error(out).contains("UTF-8"));
+    assert_eq!(fs::read(cache).unwrap(), b"keep");
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_writes_check_paths_after_resolving_the_working_directory_and_links() {
+    use std::os::unix::fs::symlink;
+
+    let cwd = temp_dir("resolved-os-path");
+    let native = cwd.join(non_utf8_name());
+    fs::create_dir(&native).unwrap();
+    let link = command(&cwd)
+        .current_dir(&native)
+        .args([
+            "--data-repo",
+            "child",
+            "run",
+            "link-commit",
+            "--run",
+            GOOD,
+            "--oid",
+            &"a".repeat(40),
+        ])
+        .output()
+        .unwrap();
+    assert!(assert_runtime_error(link).contains("UTF-8"));
+    assert!(!native.join("child").exists());
+
+    super::run_git(&cwd, &["init", "--template=", "-b", "main"]);
+    symlink(&native, cwd.join("records")).unwrap();
+    let start = command(&cwd)
+        .args([
+            "--data-repo",
+            "records",
+            "run",
+            "start",
+            "--harness",
+            "demo/test/cli",
+        ])
+        .output()
+        .unwrap();
+    assert!(assert_runtime_error(start).contains("UTF-8"));
+    assert!(!cwd.join(".git/art/active-run.json").exists());
+    assert_eq!(fs::read_dir(native).unwrap().count(), 0);
     fs::remove_dir_all(cwd).unwrap();
 }

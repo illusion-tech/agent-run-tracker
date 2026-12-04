@@ -531,6 +531,14 @@ fn format_ms(ms: u64) -> String {
     }
 }
 
+/// 记录、活动指针和命令结果中的路径必须能无损写入 JSON。写入前检查最终路径。
+fn check_output_path(path: &Path, name: &str) -> Result<(), CliError> {
+    if path.to_str().is_none() {
+        return Err(format!("{name}路径无法表示为 UTF-8，请指定可写入 JSON 的路径").into());
+    }
+    Ok(())
+}
+
 fn load_db_for_query(
     data_repo: &Path,
     repo: &str,
@@ -543,6 +551,7 @@ fn load_db_for_query(
         .or_else(|| cfg.default_db_path.clone());
     let mut store = match effective_db {
         Some(path) => {
+            check_output_path(&path, "SQLite 缓存")?;
             if path.exists() {
                 fs::remove_file(&path)
                     .map_err(|err| CliError::Runtime(format!("清理旧缓存失败: {err}")))?;
@@ -1010,12 +1019,15 @@ fn run_data_root(cwd: &Path, path: &Path) -> Result<PathBuf, CliError> {
             "数据仓不能使用盘符相对路径。请指定绝对路径或不带盘符的相对路径".into(),
         ));
     }
+    check_output_path(&root, "数据仓")?;
     Ok(root)
 }
 
 fn canonical_root(path: &Path) -> Result<PathBuf, CliError> {
-    fs::canonicalize(path)
-        .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()).into())
+    let root = fs::canonicalize(path)
+        .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()))?;
+    check_output_path(&root, "数据仓")?;
+    Ok(root)
 }
 
 enum ActiveWrite {
@@ -1333,6 +1345,7 @@ fn handle_sync(
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+    check_output_path(&data_repo, "数据仓")?;
     let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
 
     match action {
