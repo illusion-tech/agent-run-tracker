@@ -127,12 +127,13 @@ pub fn write_bytes_atomic_short_write_fault(
 #[cfg(target_os = "linux")]
 const ACCESS_ACL: &str = "system.posix_acl_access";
 
-/// 只有 ENODATA 表示没有扩展 ACL。读取失败时不能根据 mode 推断所属组的权限。
+/// 仅在属性不存在或文件系统明确不支持时按普通权限位处理。
 #[cfg(target_os = "linux")]
 fn access_acl(file: &fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    use rustix::io::Errno;
     let size = match rustix::fs::fgetxattr_query(file, ACCESS_ACL) {
         Ok(len) => len,
-        Err(rustix::io::Errno::NODATA) => return Ok(None),
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     let mut acl = vec![0; size];

@@ -9,7 +9,9 @@ use serde::Serialize;
 
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{SingleWriterLock, append_bytes_atomic, check_original, write_bytes_atomic};
-use crate::layout::{is_case_alias, is_pr_source, repo_key, repo_location, repos_dir};
+use crate::layout::{
+    is_case_alias, is_pr_source, read_repo_key, repo_key, repo_location, repo_sources, repos_dir,
+};
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
 use crate::schema::{
@@ -331,8 +333,8 @@ pub(crate) fn parse_pr_source(
             record.schema_version
         ));
     }
-    record.repo =
-        repo_key(repos_dir, &record.repo).map_err(|err| format!("{}: {err}", file.display()))?;
+    record.repo = read_repo_key(repos_dir, &record.repo)
+        .map_err(|err| format!("{}: {err}", file.display()))?;
     let expected = pr_file_path(&repos_dir.join(&record.repo), record.pr_number);
     if file != expected {
         return Err(format!(
@@ -1032,38 +1034,30 @@ impl TelemetryDb {
             return Ok(0);
         }
         let mut total = 0usize;
-        let runs_dir = repo_data_dir.join("runs");
-        if runs_dir.exists() {
-            let mut jsonl_files = Vec::new();
-            collect_files_with_ext(&runs_dir, "jsonl", &mut jsonl_files)?;
-            jsonl_files.sort();
-            for file in jsonl_files {
-                let text = fs::read_to_string(&file)
-                    .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-                let mut batch = Vec::new();
-                for (idx, line) in text.lines().enumerate() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let ev: EventEnvelope = serde_json::from_str(line).map_err(|err| {
-                        format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
-                    })?;
-                    batch.push(ev);
+        let sources = repo_sources(&repo_data_dir)?;
+        for file in sources.runs {
+            let text = fs::read_to_string(&file)
+                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let mut batch = Vec::new();
+            for (idx, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
                 }
-                total += self.ingest_events(&batch)?;
+                let ev: EventEnvelope = serde_json::from_str(line).map_err(|err| {
+                    format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
+                })?;
+                batch.push(ev);
             }
+            total += self.ingest_events(&batch)?;
         }
 
-        let mut files = Vec::new();
-        collect_files_with_ext(&repo_data_dir, "json", &mut files)?;
-        if !files.is_empty() {
-            files.sort();
+        if !sources.records.is_empty() {
             let tx = self
                 .conn
                 .transaction()
                 .map_err(|err| format!("开始 PR 重建事务失败: {err}"))?;
             let mut errors = Vec::new();
-            for file in files {
+            for file in sources.records {
                 let text = fs::read_to_string(&file)
                     .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
                 let raw: serde_json::Value = serde_json::from_str(&text)
@@ -1073,7 +1067,7 @@ impl TelemetryDb {
                 }
                 match parse_pr_source(repos, &file, &text) {
                     Ok(rec) if rec.repo == key => Self::index_pr(&tx, &rec)?,
-                    // 当前目录也可能是其他仓库的所有者目录。
+                    // 仓库根目录也可能是上层仓库的编号区间。
                     Ok(_) => {}
                     Err(err) => errors.push(err),
                 }

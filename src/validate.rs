@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::layout::{is_pr_source, repo_key, repos_dir};
+use crate::layout::{is_pr_source, read_repo_key, repos_dir};
 use crate::redaction::{
     check_public_redaction, check_raw_public_event_json, check_raw_public_pr_json,
     check_raw_public_task_json,
@@ -197,7 +197,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         rec.schema_version
                     ));
                 }
-                Ok(rec) => match repo_key(&repos_dir, &rec.repo) {
+                Ok(rec) => match read_repo_key(&repos_dir, &rec.repo) {
                     Ok(key) => {
                         let tasks_dir = repos_dir.join(key).join("tasks");
                         if file.ancestors().nth(2) != Some(tasks_dir.as_path()) {
