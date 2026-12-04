@@ -1,6 +1,7 @@
 # `art` CLI Design
 
-This document specifies the command surface, configuration precedence, worktree-scoped active run state, output contracts, and exit codes for the `art` binary (`agent-run-tracker` v0.2).
+This reference describes `art 0.2.1`. For a portable workflow, see the
+[Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
 
 > **Contract Boundary**: The normative telemetry data contract (`schema_version = 1`, Run ID format, token normalization, deduplication semantics, and public redaction redlines) is currently maintained upstream in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). This document covers the `art` CLI product design and avoids duplicating the upstream contract.
 
@@ -17,21 +18,30 @@ This document specifies the command surface, configuration precedence, worktree-
 art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
 ```
 
-Configuration resolution order (highest priority first):
+The repository key selects a subdirectory within the data root. Neither the
+Git remote nor the task ID sets these values. Resolution depends on the
+command, with the highest priority listed first.
 
-1. Explicit CLI flag (`--data-repo`, `--repo`, `--db`)
-2. Environment variables (`ART_DATA_REPO`, `ART_REPO`)
-3. Active run context (for run-scoped commands like `run link-commit`, `run end`, `ingest`)
-4. User configuration file (`ART_CONFIG` env var if set, otherwise `~/.config/art/config.json`)
-5. Built-in fallback (`--repo` defaults to `"laneflow"` if unspecified; `validate` defaults to `.`)
+| Command | Destination |
+| --- | --- |
+| `run start`, `run list`, `sync`, `report`, writes with explicit `--run` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. A missing data root is an error. |
+| `run link-commit`, `run end`, ingestion without `--run` | Global flags → active pointer. Environment and user defaults do not override the pointer. |
+| `validate` | Positional root → global `--data-repo` → user default → current directory. Version 0.2.1 skips `ART_DATA_REPO`. |
+| `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
-`~/.config/art/config.json` schema:
+Use both global flags when starting, syncing or querying a project. Pass
+the positional root to `validate`. Use the subcommand's `--db` only for a
+disposable cache. `report` and `run list` delete and rebuild the selected
+file (`--db` or `default_db_path`), or use memory if neither is set.
+
+A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
+`~/.config/art/config.json`. Example fields are shown below.
 
 ```json
 {
-  "default_data_repo": "/path/to/laneflow-agent-runs",
-  "default_repo": "laneflow",
-  "default_db_path": "/path/to/telemetry.db"
+  "default_data_repo": "<local-data-root>",
+  "default_repo": "demo",
+  "default_db_path": null
 }
 ```
 
@@ -40,29 +50,31 @@ Configuration resolution order (highest priority first):
 `art run start` writes `<git-dir>/art/active-run.json` resolved via `git rev-parse --git-dir`:
 
 - Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
-- Subsequent commands (`art run status`, `art ingest codex`, `art ingest claude-code`, `art run link-commit`, `art run end`) automatically bind to this active run unless `--run <RUN_ID>` is explicitly passed.
-- `art run end` clears the active pointer when ending the active run (ending another run via `--run` leaves the current worktree pointer untouched).
+- Check `art --json run status` before and after starting. A second start replaces the existing pointer, and the CLI can report success even if saving the pointer fails. Use one writer per worktree.
+- For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
+- Codex and Claude Code imports also need the saved run's original `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback.
+- End only from the original worktree with a verified matching pointer and start time. Omit `--run` and verify the pointer clears. Explicit ending leaves the pointer untouched and can silently record zero wall time if the active ID is absent or different. See [saved-run recovery](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run).
 
 ## 4. Command Tree
 
 ### Top-Level Setup & Validation
 
-- `art init --data-repo <PATH> [--repo <NAME>] [--db <PATH>]` — writes user defaults to `~/.config/art/config.json` (or `$ART_CONFIG`).
+- `art init --data-repo <PATH> [--repo <NAME>] [--db <PATH>]` — replaces the selected user config. Omitted `--repo` defaults to `laneflow`. Explicit flags on other commands allow use without `init`.
 - `art new-id` — generates a contract-compliant `run_<26-char lowercase Crockford Base32 ULID>`.
 - `art validate [DATA_REPO]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, and global `ingest_event_id` uniqueness.
 
 ### Run Lifecycle (`art run`)
 
-- `art run start --role <ROLE> --harness <ID> --harness-version <VER> [--task <TASK_ID>] [--parent <RUN_ID>] [--session <ID>] [--year-month <YYYY-MM>]`
+- `art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>] [--task <TASK_ID>] [--parent <RUN_ID>] [--session <ID>] [--year-month <YYYY-MM>]`
   - Roles: `implementation`, `review`, `research`, `verification`, `triage`.
   - Records `run_started` (including current `HEAD` as `base_oid` if inside a Git repo) and sets the worktree active run.
 - `art run status` — displays the current worktree active run (or `{"active": null}` with `--json`).
-- `art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>] [--run <RUN_ID>]`
+- `art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Defaults `--oid` to current `HEAD` and `--role` to `primary-author`.
-- `art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>] [--run <RUN_ID>]`
-  - Statuses: `succeeded`, `failed`, `cancelled`, `partial`.
-  - Completeness: `complete`, `partial`, `estimated`, `missing`.
-- `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from the derived SQLite index (rebuilt on demand if `--db` is not specified).
+- `art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
+  - Status can be `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
+  - Completeness can be `complete` (the default even without an import), `partial` or `unknown`. Supply a non-sensitive gap reason for missing data.
+- `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index.
 
 ### Log Ingestion (`art ingest`)
 
@@ -71,12 +83,12 @@ Configuration resolution order (highest priority first):
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
   - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). Multiple distinct log files imported into the same run receive distinct producer IDs, while re-importing the same file automatically reuses its persisted producer ID.
   - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk.
-- `art ingest inspect <codex|claude-code|antigravity> --file <PATH>` — dry-run parser and redaction pre-check; prints event/request/tool counts and any redaction violations without writing to disk.
+- `art ingest inspect <codex|claude-code|antigravity> --file <PATH>` — checks parsed events for redaction violations without appending them. Only Antigravity applies step/time bounds and `--finalize`. Pass the same options to its preview and import.
 
 ### Synchronization (`art sync`)
 
 - `art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>] [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]`
-  - Computes two-step `original_oid -> main_oid` mapping and writes `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<N>.json`.
+  - Writes `original_oid -> main_oid` mappings to `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<N>.json`. Check `resolved` against `total_commits` even on success.
 - `art sync task --issue <N> --task <TASK_ID> [--status closed] [--note <TEXT>]`
   - Records closure metadata for non-PR tasks (e.g., research/review issues) into `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<N>.json`.
 - `art sync rebuild [--db <PATH>]`
@@ -92,9 +104,13 @@ Configuration resolution order (highest priority first):
 
 | Exit Code | Meaning | Typical Causes |
 | --- | --- | --- |
-| `0` | Success | Command completed cleanly; `validate` found 0 violations |
-| `1` | Runtime / I/O / Usage error | Missing config or active run, unreadable file, Git command failure, SQLite I/O error |
-| `2` | Contract / Redaction validation failure | `art validate` found violations, invalid `run_id`, forbidden redaction fields/patterns detected |
+| `0` | Command completed | Check coverage, mapping and validation counts separately. A root without `data/v1` can pass with zero files. |
+| `1` | Runtime error | Missing data root or active run, unreadable input, Git or SQLite error |
+| `2` | Validation failure or argument parsing error | Invalid ID, conflicting events, redaction violation or invalid option value |
+
+With `--json`, application errors have a `kind` of `runtime` or `validation`
+on stderr. Argument parsing can fail before JSON handling. Check the diagnostic
+locally and stop publication on any error.
 
 ## 6. Deferred to v0.3
 

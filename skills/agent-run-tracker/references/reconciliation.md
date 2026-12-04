@@ -1,0 +1,133 @@
+# Reconcile and verify
+
+Keep the original `$repo`, `$data` and `$task` after the active pointer clears.
+Use only verified, non-sensitive identifiers. Sync writes local records and
+can replace an existing PR or task file. Review an existing record first.
+Omit free-text notes and never infer a merge or closure from a successful run.
+
+## Record an observed outcome
+
+After a rebase merge, work in the business repository. Use the final PR
+base and head OIDs and the mainline OIDs immediately before and after the
+merge. Preserve access to both histories. Set `$prRange` and `$mainRange`
+to the corresponding `before..after` ranges.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json sync pr --pr "$pr" --pr-range "$prRange" --main-range "$mainRange" --task "$task"
+```
+
+Require `total_commits` to match the expected nonzero count and `resolved`
+to equal it. A successful command can write unresolved mappings. Check
+`unresolved_reason` and the final ranges. Leave ambiguous or squashed
+commits unresolved. Do not fabricate `main_oid` or review outcomes.
+
+For a confirmed issue closure without a PR, use the actual issue number.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json sync task --issue "$issue" --task "$task" --status closed
+```
+
+Skip sync if the task is still open or has no applicable PR or issue.
+
+## Check the data and reports
+
+```sh
+art --json validate "$data"
+```
+
+Always pass the root. In 0.2.1 bare `validate` ignores `ART_DATA_REPO`.
+Check `ok`, `files_checked` and `events_checked` against the expected records.
+Validation covers the whole root. Verify this run under
+`data/v1/repos/<repo>/runs/<year_month>/<run_id>.jsonl` as well. Zero checked
+files after a write or a missing run is cause to stop.
+
+**Check the cache path before any report, `run list` or `sync rebuild`.**
+These commands can delete and recreate an existing SQLite file. When no
+`default_db_path` is set, reports and lists use memory. Otherwise pass
+`--db "$cache"` to each query with a verified disposable, private path
+dedicated to this project. Never point it at source data or a shared database.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json report task "$task"
+art --repo "$repo" --data-repo "$data" --json report summary
+art --repo "$repo" --data-repo "$data" --json report doctor
+```
+
+Omit the task report for an unassigned run. Verify the run count and coverage.
+Inspect `completeness_gaps` and `unresolved_commits` even on exit 0.
+Only if a persistent index is needed, rebuild at an approved disposable path.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json sync rebuild --db "$cache"
+```
+
+JSONL and PR/task JSON are authoritative. Keep the SQLite cache private.
+Before any authorized publication, review the exact data diff and validate
+again. Local validation does not grant permission to share.
+
+## Handle errors locally
+
+| Exit | Action |
+| --- | --- |
+| `0` | Check the operation-specific fields above. Success alone proves neither coverage nor a complete PR mapping. |
+| `1` | Check configuration, Git context, file access and locks. Inspect current state before retrying a write. |
+| `2` | Stop the write or publication. Check stderr for a CLI usage error or `kind: "validation"`. Correct syntax using `--help`. For data violations or conflicting events, fix the source or binding and inspect and validate again. |
+
+Parameter errors can produce plain stderr even with `--json`. Keep diagnostic
+text local. Never bypass a failed check by changing an ID.
+
+## Recover a saved run
+
+Locate the original JSONL file under the approved data root. Verify
+`$repo`, `$month` and `$run` against its path. Find the single matching
+`run_started` event and check the task and harness. Read its `session_id`
+and `started_at_ms`. Stop if the record is missing or ambiguous.
+Explicit `--run` bypasses the active destination and defaults to the current
+UTC month if `--year-month` is omitted.
+
+### Link a commit
+
+Check for an existing link first. Supply the original commit OID explicitly.
+Use `--role contributing` for a supporting run.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json run link-commit --oid "$oid" --run "$run" --year-month "$month"
+```
+
+### Import or replay a log
+
+For `codex` or `claude-code`, set `$session` to the verified `session_id`
+from `run_started`. In 0.2.1, omitting `--session` can borrow a different
+active run's session or generate a fallback, even with `--run`. For a
+replay, compare `$session` with prior `counter_stream.owner_id` values for
+this source where present. Stop if the session or producer differs or
+cannot be verified. Preserve the [source boundaries and producer identity](ingestion.md),
+including any original `--producer-id` and Codex `--counter-start` overrides.
+
+```sh
+art --json ingest inspect "$adapter" --file "$log" --run "$run" --session "$session"
+```
+
+Only import after the preview passes the checks in the ingestion guide.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json ingest "$adapter" --file "$log" --run "$run" --year-month "$month" --session "$session"
+```
+
+Antigravity imports have no `--session` option. Reuse the original range
+for preview and import, with the same explicit destination, run and month
+on import. For an identical replay, expect zero new events. Verify any
+other active pointer stayed unchanged.
+
+### End the run
+
+If `run_ended` already exists, do not end again. Otherwise check
+`art --json run status` in the original worktree. Require the original
+repository, data root, month, run ID, session and `started_at_ms` to match
+before [ending the active run](ingestion.md#finish-once) without `--run`.
+
+**If the pointer is missing, unreadable or mismatched, stop.** Preserve
+the record and report the run as unclosed until its original start can be
+recovered. Never recreate the pointer or use `run end --run` as a fallback.
+Without a matching active ID, 0.2.1 can write `run_wall_time_ms = 0` and
+still pass validation. Explicit ending also leaves the pointer untouched.

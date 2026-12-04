@@ -14,7 +14,8 @@ src/
 ├── dedup.rs           # CounterStreamDiffer (cumulative snapshot diffing) & tool active-union intervals
 ├── adapters/
 │   ├── codex.rs       # Codex CLI JSONL adapter (`codex_cli_jsonl`)
-│   └── claude_code.rs # Claude Code OTel/SDK adapter (`claude_code_otel`)
+│   ├── claude_code.rs # Claude Code OTel/SDK and stream JSONL
+│   └── antigravity.rs # Antigravity transcript JSONL
 ├── git_sync.rs        # Deterministic two-step PR -> main SHA backfill (supports SHA-1 & SHA-256)
 ├── store.rs           # Append-only JSONL writer + derived SQLite cache & query engine
 └── validate.rs        # Full data-repository validator (schema, Run ID, redaction, idempotency)
@@ -64,7 +65,11 @@ Tool executions report two distinct durations:
 
 ## 4. Redaction Gate (`redaction.rs`)
 
-`check_public_redaction` is enforced both **before writing** (`append_event_to_run_file`) and **during CI validation** (`art validate`). It rejects:
+Run events go through `check_public_redaction` before append. In 0.2.1,
+`sync pr` and `sync task` write JSON directly. Supply only metadata safe
+to share, omit free-text notes and review the resulting diff locally.
+`art validate <DATA_REPO>` checks raw run, PR and task records across
+the selected root. Checks include the following restrictions.
 
 1. `cost_basis == billed_actual` (private billing figures must never enter a public dataset).
 2. Forbidden JSON keys (case-insensitive): `prompt`, `messages`, `content`, `stdout`, `stderr`, `command_line`, `shell_args`, `args`, `email`, `api_key`, `token_secret`.

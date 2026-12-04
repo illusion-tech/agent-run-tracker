@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Run Tracker"
+  short_description: "Track and verify authorized art runs in Git worktrees"
+  default_prompt: "Use $agent-run-tracker to check the active run and the data destination for this worktree."
