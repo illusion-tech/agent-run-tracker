@@ -41,8 +41,9 @@ Do not replace an existing executable without permission.
 1. In the business worktree, check `git rev-parse --show-toplevel` and
    `git rev-parse --git-dir`. Inspect `ART_REPO`, `ART_DATA_REPO` and the
    defaults in `ART_CONFIG` or `~/.config/art/config.json` locally.
-2. Set `$repo` to the approved single directory name for this project.
-   Reject empty names, path separators, `.` and `..`. Set `$data` to the
+2. Set `$repo` to the approved repository key, such as `demo` or `org/demo`.
+   Use `/` between names and the existing directory spelling. Reject empty
+   components, `.`, `..`, backslashes and drive prefixes. Set `$data` to the
    resolved local data root outside the business tree. Once the destination
    and visibility are approved, create a missing directory or clone the
    designated data repository. The task ID does not select the destination.

@@ -31,6 +31,12 @@ command, with the highest priority listed first.
 | `validate` | Positional `DATA_REPO` → global `--data-repo` → nonempty `ART_DATA_REPO` → `default_data_repo` → current directory. |
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
+Repository keys are relative to `data/v1/repos`. Both `demo` and `org/demo`
+are supported. Separate components with `/`. Empty components, `.`, `..`,
+backslashes and drive prefixes are invalid. For case variants that resolve to
+the same directory, ART uses its existing spelling. Distinct directories on
+a case-sensitive filesystem retain their own identities.
+
 Validation is read-only and covers the whole selected root. An unset,
 empty or whitespace-only `ART_DATA_REPO` is ignored. A missing root,
 an unreadable directory or file, or a failed metadata lookup anywhere
@@ -217,7 +223,8 @@ or if events were split across files. Never edit the pointer to bypass a check.
 - `art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>] [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]`
   - Writes `original_oid -> main_oid` mappings to `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<N>.json`. Check `resolved` against `total_commits` even on success.
   - Sync uses local Git history. Supply `--rework-rounds` for the verified number of review rounds that led to revisions. Use `0` for confirmed zero rounds. Set `--first-review-passed true` or `false` from the first independent review. Each omitted value is written as `null`. Repeating the command replaces the PR record, so supply all known values again.
-  - Resync requires a writable regular file. On Unix, atomic replacement preserves its read, write and execute permissions. Validation and index rebuild check the repository directory, thousand-bucket and filename against the recorded PR identity. A conflict reports the actual and expected paths and stops the PR import.
+  - Resync requires a writable regular file. Unix replacements preserve the owner, group and read, write and execute permissions. On Linux, ART also restores and verifies the POSIX access ACL before writing content. If it cannot reproduce that access, the original file stays in place.
+  - Validation and index rebuild check the repository key, record directory, thousand-bucket and filename against the recorded PR identity. They also recognize PRs misplaced under `tasks/`. A conflict reports the actual and expected paths and stops the PR import.
   - In schema v1, `review_rework_rounds` is a required key with a `null` or unsigned 32-bit integer value. Earlier builds, including the `v0.2.1` release, defaulted to `0`. Reports count stored zeros as zero rounds. Only review history can distinguish an old default from a confirmed zero. Update readers and validators that require an integer before sharing records with `null`.
 - `art sync task --issue <N> --task <TASK_ID> [--status closed] [--note <TEXT>]`
   - Records closure metadata for non-PR tasks (e.g., research/review issues) into `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<N>.json`.

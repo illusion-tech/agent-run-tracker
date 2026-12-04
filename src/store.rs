@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{SingleWriterLock, append_bytes_atomic, check_original, write_bytes_atomic};
+use crate::layout::{is_case_alias, is_pr_source, repo_key, repo_location, repos_dir};
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
 use crate::schema::{
@@ -50,6 +51,7 @@ impl ExistingRun {
     /// 只打开已有的普通文件。即使整个运行目录已移走，也不重建。
     pub fn open(root: &Path, repo: &str, month: &str, id: &str) -> Result<Self, String> {
         validate_run_id(id)?;
+        repo_key(&repos_dir(root), repo)?;
         let path = run_file_path(root, repo, month, id);
         let unavailable = |err| {
             format!(
@@ -136,6 +138,7 @@ pub fn prepare_events_for_run_file(
     events: &[EventEnvelope],
 ) -> Result<PreparedRunAppend, String> {
     validate_run_id(run_id)?;
+    repo_key(&repos_dir(data_repo_root), repo_name)?;
     let path = run_file_path(data_repo_root, repo_name, year_month, run_id);
     let existing = match fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -210,10 +213,7 @@ pub fn run_file_path(
     year_month: &str,
     run_id: &str,
 ) -> PathBuf {
-    data_repo_root
-        .join("data")
-        .join("v1")
-        .join("repos")
+    repos_dir(data_repo_root)
         .join(repo_name)
         .join("runs")
         .join(year_month)
@@ -239,6 +239,7 @@ pub fn acquire_run_write_lock(
     run_id: &str,
 ) -> Result<SingleWriterLock, String> {
     validate_run_id(run_id)?;
+    repo_key(&repos_dir(data_repo_root), repo_name)?;
     let lock_path = run_write_lock_path(data_repo_root, repo_name, year_month, run_id);
     SingleWriterLock::acquire(&lock_path)
 }
@@ -297,16 +298,22 @@ pub fn append_events_to_run_file(
     commit_prepared_run_append(&prepared)
 }
 
-fn pr_file_path(repos_dir: &Path, record: &PrSyncRecord) -> Result<PathBuf, String> {
-    let repo = record.repo.as_str();
-    if matches!(repo, "" | "." | "..") || repo.contains(['/', '\\', ':']) {
-        return Err("PR 的 repo 必须是单个仓库目录名".to_string());
+fn pr_file_path(dir: &Path, number: u64) -> PathBuf {
+    dir.join("prs")
+        .join(thousand_bucket(number))
+        .join(format!("pr-{number}.json"))
+}
+
+fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String> {
+    let repos = repos_dir(root);
+    let dir = repos.join(repo_key(&repos, key)?);
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("创建仓库目录 {} 失败: {err}", dir.display()))?;
+    // 并发创建目录时，以实际落盘的拼写为准。
+    if recorded != repo_key(&repos, key)? {
+        return Err(format!("记录的 repo 与仓库目录 {} 不一致", dir.display()));
     }
-    Ok(repos_dir
-        .join(repo)
-        .join("prs")
-        .join(thousand_bucket(record.pr_number))
-        .join(format!("pr-{}.json", record.pr_number)))
+    Ok(dir)
 }
 
 /// 一个 (repo, pr_number) 只有一个合法来源。报错列出实际来源和该身份对应的路径。
@@ -315,7 +322,7 @@ pub(crate) fn parse_pr_source(
     file: &Path,
     content: &str,
 ) -> Result<PrSyncRecord, String> {
-    let record: PrSyncRecord = serde_json::from_str(content)
+    let mut record: PrSyncRecord = serde_json::from_str(content)
         .map_err(|err| format!("{}: PR 记录类型校验失败: {err}", file.display()))?;
     if record.schema_version != SCHEMA_VERSION {
         return Err(format!(
@@ -324,8 +331,9 @@ pub(crate) fn parse_pr_source(
             record.schema_version
         ));
     }
-    let expected =
-        pr_file_path(repos_dir, &record).map_err(|err| format!("{}: {err}", file.display()))?;
+    record.repo =
+        repo_key(repos_dir, &record.repo).map_err(|err| format!("{}: {err}", file.display()))?;
+    let expected = pr_file_path(&repos_dir.join(&record.repo), record.pr_number);
     if file != expected {
         return Err(format!(
             "PR {}#{} 的源文件路径冲突: {}，应为 {}",
@@ -344,13 +352,8 @@ pub fn write_pr_sync_file(
     repo_name: &str,
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
-    if repo_name != record.repo {
-        return Err("PR 的 repo 与目标仓库名不一致".to_string());
-    }
-    let path = pr_file_path(
-        &data_repo_root.join("data").join("v1").join("repos"),
-        record,
-    )?;
+    let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
+    let path = pr_file_path(&dir, record.pr_number);
     let text =
         serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
     write_bytes_atomic(&path, format!("{text}\n").as_bytes())?;
@@ -365,11 +368,7 @@ pub fn write_task_closure_file(
     record: &TaskClosureRecord,
 ) -> Result<PathBuf, String> {
     let bucket = thousand_bucket(issue_number);
-    let dir = data_repo_root
-        .join("data")
-        .join("v1")
-        .join("repos")
-        .join(repo_name)
+    let dir = record_dir(data_repo_root, repo_name, &record.repo)?
         .join("tasks")
         .join(bucket);
     fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
@@ -1024,6 +1023,14 @@ impl TelemetryDb {
 
     /// 从数据仓目录（`data/v1/repos/<repo>`）全量幂等重建本地 SQLite。
     pub fn load_repo_dir(&mut self, repo_data_dir: &Path) -> Result<usize, String> {
+        let (repos, key) = repo_location(repo_data_dir)?;
+        let repo_data_dir = repos.join(&key);
+        if !repo_data_dir
+            .try_exists()
+            .map_err(|err| format!("访问 {} 失败: {err}", repo_data_dir.display()))?
+        {
+            return Ok(0);
+        }
         let mut total = 0usize;
         let runs_dir = repo_data_dir.join("runs");
         if runs_dir.exists() {
@@ -1047,22 +1054,27 @@ impl TelemetryDb {
             }
         }
 
-        let prs_dir = repo_data_dir.join("prs");
-        if prs_dir.exists() {
-            let repos_dir = repo_data_dir.parent().ok_or("缺少 PR 仓库目录")?;
-            let mut pr_files = Vec::new();
-            collect_files_with_ext(&prs_dir, "json", &mut pr_files)?;
-            pr_files.sort();
+        let mut files = Vec::new();
+        collect_files_with_ext(&repo_data_dir, "json", &mut files)?;
+        if !files.is_empty() {
+            files.sort();
             let tx = self
                 .conn
                 .transaction()
                 .map_err(|err| format!("开始 PR 重建事务失败: {err}"))?;
             let mut errors = Vec::new();
-            for file in pr_files {
+            for file in files {
                 let text = fs::read_to_string(&file)
                     .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-                match parse_pr_source(repos_dir, &file, &text) {
-                    Ok(rec) => Self::index_pr(&tx, &rec)?,
+                let raw: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|err| format!("{}: JSON 语法错误: {err}", file.display()))?;
+                if !is_pr_source(&file, &raw) {
+                    continue;
+                }
+                match parse_pr_source(repos, &file, &text) {
+                    Ok(rec) if rec.repo == key => Self::index_pr(&tx, &rec)?,
+                    // 当前目录也可能是其他仓库的所有者目录。
+                    Ok(_) => {}
                     Err(err) => errors.push(err),
                 }
             }
@@ -1842,6 +1854,9 @@ pub fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> 
         // 跟随有效链接。即使条目名没有扩展名，也不能跳过可能包含记录的不可访问目录。
         let metadata = fs::metadata(&path)
             .map_err(|err| format!("无法读取 {} 的元数据: {err}", path.display()))?;
+        if metadata.is_dir() && is_case_alias(&path) {
+            continue;
+        }
         if metadata.is_dir() {
             collect_files_with_ext(&path, ext, out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {

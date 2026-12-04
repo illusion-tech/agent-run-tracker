@@ -7,9 +7,19 @@ use serde_json::{Value, json};
 use super::{run_art, run_git, temp_dir};
 
 fn command(root: &Path, args: &[&str]) -> Output {
-    let mut opts = vec!["--data-repo", ".", "--repo", "demo"];
+    command_in(root, "demo", args)
+}
+
+fn command_in(root: &Path, repo: &str, args: &[&str]) -> Output {
+    let mut opts = vec!["--data-repo", ".", "--repo", repo];
     opts.extend_from_slice(args);
     run_art(root, &root.join("config.json"), &opts)
+}
+
+fn json_in(root: &Path, repo: &str, args: &[&str]) -> Value {
+    let out = command_in(root, repo, args);
+    assert!(out.status.success(), "{repo} {args:?}: {out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
 }
 
 fn art(root: &Path, args: &[&str]) -> String {
@@ -156,6 +166,62 @@ fn resync_preserves_private_permissions_and_refuses_readonly_records() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn resync_preserves_the_access_acl_even_with_a_different_directory_default() {
+    use rustix::fs::{XattrFlags, getxattr, setxattr};
+    use rustix::io::Errno;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("pr-acl");
+    init_git(&root);
+    let mut args = SYNC_PR.to_vec();
+    args.push("13");
+    art(&root, &args);
+    let path = root.join("data/v1/repos/demo/prs/0000-0999/pr-13.json");
+    // Linux POSIX ACL xattr v2。mask 允许读，所属组没有权限。
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1u16, 6u16, u32::MAX), // user::
+        (2, 4, 12345),          // user:12345
+        (4, 0, u32::MAX),       // group::
+        (16, 4, u32::MAX),      // mask::
+        (32, 0, u32::MAX),      // other::
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    const ACCESS: &str = "system.posix_acl_access";
+    setxattr(&path, ACCESS, &acl, XattrFlags::empty()).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    args.extend(["--rework-rounds", "2"]);
+    art(&root, &args);
+    let mut actual = vec![0; acl.len()];
+    assert_eq!(getxattr(&path, ACCESS, &mut actual[..]), Ok(acl.len()));
+    assert_eq!(actual, acl);
+
+    // 没有扩展 ACL 的记录也不能继承目录后来新增的命名用户。
+    rustix::fs::removexattr(&path, ACCESS).unwrap();
+    setxattr(
+        path.parent().unwrap(),
+        "system.posix_acl_default",
+        &acl,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    art(&root, &args);
+    assert_eq!(getxattr(&path, ACCESS, &mut actual[..]), Err(Errno::NODATA));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn conflicting_pr_sources_cannot_hide_a_rework_gap() {
     let root = temp_dir("pr-conflict");
@@ -226,6 +292,137 @@ fn pr_sources_must_match_the_repository_and_thousand_bucket() {
     let out = command(&root, &["validate"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("pr-2.json"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn namespaced_keys_read_legacy_prs_and_round_trip_tasks_and_runs() {
+    let root = temp_dir("pr-namespaced");
+    init_git(&root);
+    let dir = root.join("data/v1/repos/org/demo/prs/0000-0999");
+    fs::create_dir_all(&dir).unwrap();
+    let record = json!({
+        "schema_version": 1, "repo": "org/demo", "pr_number": 13, "task_id": "issue#7",
+        "merged": true, "review_rework_rounds": 3, "commit_mappings": []
+    });
+    fs::write(dir.join("pr-13.json"), record.to_string()).unwrap();
+    let run = |args: &[&str]| json_in(&root, "org/demo", args);
+    assert_eq!(
+        run(&["--json", "report", "summary"])["pr_rework"]["observed_rounds"],
+        3
+    );
+    let mut args = SYNC_PR.to_vec();
+    args.push("13");
+    run(&args);
+    run(&[
+        "--json", "sync", "task", "--issue", "7", "--task", "issue#7",
+    ]);
+    run(&["--json", "run", "start", "--harness", "demo/test/cli"]);
+    run(&["--json", "run", "end", "--status", "succeeded"]);
+    assert_eq!(run(&["--json", "validate"])["files_checked"], 3);
+    run(&["--json", "sync", "rebuild"]);
+    let doctor = run(&["--json", "report", "doctor"]);
+    assert_eq!(doctor["missing_rework_rounds"][0]["repo"], "org/demo");
+    let other = json_in(&root, "org", &["--json", "report", "summary"]);
+    assert_eq!(other["pr_rework"]["unknown_prs"], 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn case_aliases_of_the_same_directory_use_its_actual_name() {
+    let root = temp_dir("pr-case");
+    init_git(&root);
+    let mut args = SYNC_PR.to_vec();
+    args.push("13");
+    json_in(&root, "LaneFlow", &args);
+    let repos = root.join("data/v1/repos");
+    #[cfg(unix)]
+    if !repos.join("laneflow").exists() {
+        std::os::unix::fs::symlink("LaneFlow", repos.join("laneflow")).unwrap();
+    }
+    assert!(repos.join("laneflow").is_dir());
+    *args.last_mut().unwrap() = "14";
+    let result = json_in(&root, "laneflow", &args);
+    let path = root.join(result["path"].as_str().unwrap());
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["repo"], "LaneFlow");
+    // 历史文件可能保留调用方的大小写。
+    record["repo"] = json!("laneflow");
+    fs::write(&path, record.to_string()).unwrap();
+    for key in ["LaneFlow", "laneflow"] {
+        let report = json_in(&root, key, &["--json", "report", "doctor"]);
+        assert_eq!(report["missing_rework_rounds"].as_array().unwrap().len(), 2);
+        assert_eq!(report["missing_rework_rounds"][1]["repo"], "LaneFlow");
+    }
+    let result = json_in(&root, "LaneFlow", &["--json", "validate"]);
+    assert_eq!(result["files_checked"], 2);
+    #[cfg(unix)]
+    if repos.join("laneflow").is_symlink() {
+        // 独立目录不能仅因拼写大小写不同就合并。
+        record["repo"] = json!("LaneFlow");
+        fs::write(&path, record.to_string()).unwrap();
+        fs::remove_file(repos.join("laneflow")).unwrap();
+        json_in(&root, "laneflow", &args);
+        for (name, count) in [("LaneFlow", 2), ("laneflow", 1)] {
+            assert_eq!(
+                json_in(&root, name, &["--json", "report", "summary"])["pr_rework"]["unknown_prs"],
+                count
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn invalid_repo_components_are_rejected_before_writes() {
+    let root = temp_dir("invalid-repo");
+    init_git(&root);
+    let mut pr = SYNC_PR.to_vec();
+    pr.push("13");
+    for key in [
+        "org//demo",
+        "org/../demo",
+        "org/./demo",
+        "org\\demo",
+        "C:demo",
+    ] {
+        for args in [
+            pr.as_slice(),
+            &["sync", "task", "--issue", "1", "--task", "issue#1"],
+            &["run", "start", "--harness", "demo/test/cli"],
+        ] {
+            let out = command_in(&root, key, args);
+            assert!(!out.status.success(), "{key} {args:?}: {out:?}");
+        }
+    }
+    assert!(!root.join("data").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn misplaced_prs_stop_validation_rebuild_and_doctor() {
+    let root = temp_dir("pr-misplaced");
+    init_git(&root);
+    let mut args = SYNC_PR.to_vec();
+    args.push("13");
+    let result = json_in(&root, "demo", &args);
+    let pr_path = root.join(result["path"].as_str().unwrap());
+    let task_dir = root.join("data/v1/repos/demo/tasks/0000-0999");
+    fs::create_dir_all(&task_dir).unwrap();
+    fs::rename(&pr_path, task_dir.join("task-9.json")).unwrap();
+    for args in [
+        &["validate"][..],
+        &["sync", "rebuild"],
+        &["report", "doctor"],
+    ] {
+        let out = command(&root, args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            message.contains("pr-13.json") && message.contains("task-9.json"),
+            "{message}"
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
