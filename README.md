@@ -53,7 +53,9 @@ Use Git to check out an approved commit, then run
 [Cargo's SHA-256 Git limitation](https://github.com/rust-lang/cargo/issues/14942).
 The project you track needs no Cargo dependency.
 
-In that project's Git worktree, check `art --json run status`. Follow the
+In that project's Git worktree, check `art --json run status`. The CLI in
+this checkout [refuses conflicting starts](docs/cli-design.md#startup-and-failure-recovery).
+The `v0.2.1` release lacks this protection. Follow the
 [run workflow](skills/agent-run-tracker/SKILL.md) to bind the project and data
 root, start only when idle, import a bounded export and verify the outcome.
 The workflow also covers tasks without a commit or supported export.

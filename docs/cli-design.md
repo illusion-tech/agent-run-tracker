@@ -1,6 +1,8 @@
 # `art` CLI Design
 
-This reference describes `art 0.2.1`. For a portable workflow, see the
+This reference describes the CLI in this checkout. The worktree lock in
+section 3 was added after the `v0.2.1` tag. Builds reporting the same version
+may differ, so check the installed revision. For a portable workflow, see the
 [Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
 
 > **Contract Boundary**: The normative telemetry data contract (`schema_version = 1`, Run ID format, token normalization, deduplication semantics, and public redaction redlines) is currently maintained upstream in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). This document covers the `art` CLI product design and avoids duplicating the upstream contract.
@@ -50,10 +52,30 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 `art run start` writes `<git-dir>/art/active-run.json` resolved via `git rev-parse --git-dir`:
 
 - Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
-- Check `art --json run status` before and after starting. A second start replaces the existing pointer, and the CLI can report success even if saving the pointer fails. Use one writer per worktree.
+- Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
 - For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
 - Codex and Claude Code imports also need the saved run's original `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback.
 - End only from the original worktree with a verified matching pointer and start time. Omit `--run` and verify the pointer clears. Explicit ending leaves the pointer untouched and can silently record zero wall time if the active ID is absent or different. See [saved-run recovery](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run).
+
+### Startup and failure recovery
+
+Start and implicit end take an exclusive `<git-dir>/art/active-run.json.lock`
+before reading the pointer. Each linked worktree has its own lock. Start
+returns exit 1 without writing a new run if the Git directory cannot be
+resolved, the lock is held, or a pointer exists or cannot be read.
+
+Start writes the new `run_started` record and atomically publishes the
+pointer. If publication fails, it attempts to remove only that new record
+while still holding both locks. Check the diagnostic and `art run status`.
+Retry only after fixing the cause and confirming rollback and an idle
+worktree. If rollback failed, preserve the reported record for recovery.
+If end wrote `run_ended` but could not clear the pointer, do not repeat end.
+
+An interrupted process can leave a lock or a record without a pointer.
+Have the worktree owner check running processes, the pointer and the JSONL
+before clearing a stale lock. Never bypass a live lock or discard a damaged
+pointer. The released `v0.2.1` binary does not honor this lock and can
+silently replace a pointer. Avoid mixing binaries in a worktree.
 
 ## 4. Command Tree
 
@@ -67,7 +89,7 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 
 - `art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>] [--task <TASK_ID>] [--parent <RUN_ID>] [--session <ID>] [--year-month <YYYY-MM>]`
   - Roles: `implementation`, `review`, `research`, `verification`, `triage`.
-  - Records `run_started` (including current `HEAD` as `base_oid` if inside a Git repo) and sets the worktree active run.
+  - Requires an idle Git worktree. Records `run_started` with the current `HEAD` as `base_oid` when available.
 - `art run status` — displays the current worktree active run (or `{"active": null}` with `--json`).
 - `art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Defaults `--oid` to current `HEAD` and `--role` to `primary-author`.

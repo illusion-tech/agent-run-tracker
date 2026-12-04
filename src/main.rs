@@ -16,9 +16,9 @@ use serde_json::json;
 
 use agent_run_tracker::adapters::{antigravity, claude_code, codex};
 use agent_run_tracker::config::{
-    ActiveRun, UserConfig, clear_active_run, current_head_oid, load_active_run, load_user_config,
+    ActiveRun, ActiveRunLock, UserConfig, current_head_oid, load_active_run, load_user_config,
     persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name,
-    save_active_run, save_user_config,
+    save_user_config,
 };
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::redaction::check_public_redaction;
@@ -213,7 +213,7 @@ enum CliAdapterKind {
 
 #[derive(Subcommand)]
 enum RunCommand {
-    /// 发号 `run_<ulid>`、写入 `run_started` 并激活当前 worktree 上下文。
+    /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
     Start {
         /// 关联工作项 ID（如 `gh:illusion-tech/laneflow#1684`）。
         #[arg(long)]
@@ -654,6 +654,52 @@ fn execute(cli: Cli) -> Result<(), CliError> {
     }
 }
 
+/// 两个目录可能位于不同文件系统。先写新记录，最后发布指针。
+/// 发布失败时仍持有两把锁，只撤回本次新建的 JSONL。
+fn persist_run_start(
+    worktree: &ActiveRunLock,
+    active: &ActiveRun,
+    event: &EventEnvelope,
+) -> Result<(PathBuf, PathBuf), CliError> {
+    let _run_lock = acquire_run_write_lock(
+        &active.data_repo,
+        &active.repo,
+        &active.year_month,
+        &active.run_id,
+    )?;
+    let prepared = prepare_events_for_run_file(
+        &active.data_repo,
+        &active.repo,
+        &active.year_month,
+        &active.run_id,
+        std::slice::from_ref(event),
+    )
+    .map_err(CliError::Validation)?;
+    match fs::symlink_metadata(&prepared.path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("无法检查 Run 文件: {err}").into()),
+        Ok(_) => return Err(format!("Run {} 的文件已存在，拒绝覆盖", active.run_id).into()),
+    }
+    let record = commit_prepared_run_append(&prepared)?;
+    match worktree.activate(active) {
+        Ok(pointer) => Ok((record.path, pointer)),
+        Err(err) => {
+            let recovery = match fs::remove_file(&record.path) {
+                Ok(()) => "已撤回本次新记录。修复指针写入问题并确认工作树空闲后再启动".to_string(),
+                Err(cleanup) => format!(
+                    "无法撤回 {} ({cleanup})。保留该记录并核对原始起点，勿重复启动或强行结束",
+                    record.path.display()
+                ),
+            };
+            Err(format!(
+                "未激活 {}: {err}。请用 `art run status` 核对归属。{recovery}",
+                active.run_id
+            )
+            .into())
+        }
+    }
+}
+
 fn handle_run(
     action: RunCommand,
     cwd: &Path,
@@ -673,6 +719,8 @@ fn handle_run(
             if let Some(ref p) = parent {
                 validate_run_id(p).map_err(CliError::Validation)?;
             }
+            let worktree = ActiveRunLock::acquire(cwd)?;
+            worktree.require_idle()?;
             let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let run_id = generate_run_id()?;
@@ -710,9 +758,6 @@ fn handle_run(
                 },
             };
 
-            let jsonl_path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
-                .map_err(CliError::Validation)?;
-
             let active = ActiveRun {
                 run_id: run_id.clone(),
                 session_id: session_id.clone(),
@@ -721,11 +766,11 @@ fn handle_run(
                 harness_id: harness.clone(),
                 harness_version,
                 started_at_ms,
-                year_month: ym.clone(),
-                repo: repo.clone(),
-                data_repo: data_repo.clone(),
+                year_month: ym,
+                repo,
+                data_repo,
             };
-            let ctx_path = save_active_run(cwd, &active).ok();
+            let (jsonl_path, ctx_path) = persist_run_start(&worktree, &active, &event)?;
 
             if cli.json {
                 println!(
@@ -749,9 +794,7 @@ fn handle_run(
                 if let Some(ref oid) = base_oid {
                     println!("  base_oid : {oid}");
                 }
-                if let Some(cp) = ctx_path {
-                    println!("  context  : {}", cp.display());
-                }
+                println!("  context  : {}", ctx_path.display());
                 println!("  trailer  : Agent-Run: {run_id}");
             }
             Ok(())
@@ -821,14 +864,28 @@ fn handle_run(
             run,
             year_month,
         } => {
-            let active = load_active_run(cwd).ok().flatten();
-            let (run_id, ym, data_repo, repo) =
-                resolve_run_target(cwd, cfg, cli, run.clone(), year_month)?;
+            // 先锁再读，避免较早的隐式 end 清掉后续 start 发布的新指针。
+            let worktree = if run.is_none() {
+                Some(ActiveRunLock::acquire(cwd)?)
+            } else {
+                None
+            };
+            let (target, start) = if let Some(lock) = &worktree {
+                // 隐式结束的目标和起点必须来自同一份可读指针。
+                let active = lock.load()?;
+                let start = active.as_ref().map(|a| a.started_at_ms);
+                (resolve_active_target(active, cli, year_month)?, start)
+            } else {
+                let start = load_active_run(cwd)
+                    .ok()
+                    .flatten()
+                    .filter(|a| Some(&a.run_id) == run.as_ref())
+                    .map(|a| a.started_at_ms);
+                (resolve_run_target(cwd, cfg, cli, run, year_month)?, start)
+            };
+            let (run_id, ym, data_repo, repo) = target;
             let ended_at_ms = now_ms();
-            let started_at_ms = active
-                .as_ref()
-                .filter(|a| a.run_id == run_id)
-                .map_or(ended_at_ms, |a| a.started_at_ms);
+            let started_at_ms = start.unwrap_or(ended_at_ms);
             let wall_ms = u64::try_from((ended_at_ms - started_at_ms).max(0)).unwrap_or(0);
             let run_status: RunStatus = status.into();
 
@@ -860,8 +917,12 @@ fn handle_run(
             };
             let path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
                 .map_err(CliError::Validation)?;
-            if run.is_none() {
-                let _ = clear_active_run(cwd);
+            if let Some(worktree) = worktree {
+                worktree.clear(&run_id).map_err(|err| {
+                    format!(
+                        "{run_id} 已写入 run_ended，但{err}。请用 `art run status` 核对，勿重复结束"
+                    )
+                })?;
             }
             if cli.json {
                 println!(
@@ -910,7 +971,15 @@ fn resolve_run_target(
         let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
         return Ok((run_id, ym, data_repo, repo));
     }
-    let active = load_active_run(cwd)?.ok_or_else(|| {
+    resolve_active_target(load_active_run(cwd)?, cli, explicit_ym)
+}
+
+fn resolve_active_target(
+    active: Option<ActiveRun>,
+    cli: &GlobalOpts,
+    explicit_ym: Option<String>,
+) -> Result<(String, String, PathBuf, String), CliError> {
+    let active = active.ok_or_else(|| {
         CliError::Runtime(
             "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>"
                 .to_string(),

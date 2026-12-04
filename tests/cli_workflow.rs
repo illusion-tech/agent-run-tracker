@@ -11,6 +11,9 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::{TelemetryDb, append_event_to_run_file};
 use serde_json::Value;
 
+#[path = "cli_workflow/active_run.rs"]
+mod active_run;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(label: &str) -> PathBuf {
