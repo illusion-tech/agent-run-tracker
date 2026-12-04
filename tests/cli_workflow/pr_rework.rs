@@ -46,6 +46,9 @@ const SYNC_PR: &[&str] = &[
     "--pr",
 ];
 
+#[path = "pr_ownership.rs"]
+mod ownership;
+
 #[test]
 fn sync_and_reports_distinguish_unknown_zero_and_positive_rework() {
     let root = temp_dir("pr-rework");
@@ -962,6 +965,12 @@ fn cloned_records_can_use_a_unique_historical_spelling() {
             json_in(&clone, "laneflow", doctor)["missing_rework_rounds"],
             json!([])
         );
+        // 第二个实际目录存在时，不能通过回填强行认领另一仓的记录。
+        let path = repos.join("LaneFlow/prs/0000-0999/pr-14.json");
+        let original = fs::read(&path).unwrap();
+        assert_eq!(command_in(&clone, "LaneFlow", &args).status.code(), Some(1));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir(repos.join("laneflow")).unwrap();
     }
     args.extend(["--rework-rounds", "3"]);
     json_in(&clone, "LaneFlow", &args);

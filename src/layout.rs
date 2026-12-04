@@ -183,26 +183,44 @@ fn checked_link(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// 归档内的编号区间、月份或文件本身也可能是链接。
-pub(crate) fn check_record_links(root: &Path, file: &Path) -> Result<(), String> {
-    for path in file.ancestors().take(2) {
-        if path.is_symlink() {
-            checked_link(root, path)?;
-        }
-    }
-    Ok(())
+/// 从逻辑入口识别 PR 分桶。归档本身不需要保留分类目录或编号区间的名称。
+fn is_pr_bucket(path: &Path) -> bool {
+    path.parent().and_then(Section::at) == Some(Section::Prs)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.split_once('-').is_some_and(|(lo, hi)| {
+                    !lo.is_empty()
+                        && !hi.is_empty()
+                        && lo.bytes().chain(hi.bytes()).all(|b| b.is_ascii_digit())
+                })
+            })
 }
 
 /// 独立归档不能同时成为 data/v1 下另一个被扫描的来源。
-fn checked_archive(root: &Path, path: &Path) -> Result<PathBuf, String> {
+fn checked_archive(root: &Path, path: &Path) -> Result<PathBuf, SourceError> {
     let target = checked_link(root, path)?;
-    let data = real_path(&root.join("data/v1"))?;
-    if target.starts_with(&data) || data.starts_with(&target) || !target.is_dir() {
-        return Err(format!(
-            "分类链接 {} 指向 {}，须为仓内独立的归档目录",
+    // repos 自身可能是链接，实际仓库树未必在 data/v1 的实际目录下。
+    let repos = repos_dir(root);
+    let linked_repos = repos.is_symlink().then_some(repos);
+    for tree in std::iter::once(root.join("data/v1")).chain(linked_repos) {
+        let actual = real_path(&tree)?;
+        if target.starts_with(&actual) || actual.starts_with(&target) {
+            return Err(SourceError::Conflict(format!(
+                "{} 指向 {}，与 {} 的记录归属冲突",
+                path.display(),
+                target.display(),
+                tree.display()
+            )));
+        }
+    }
+    if !target.is_dir() {
+        return Err(SourceError::Read(format!(
+            "{} 指向的 {} 不是目录",
             path.display(),
             target.display()
-        ));
+        )));
     }
     Ok(target)
 }
@@ -216,7 +234,7 @@ fn archive_conflict(
 ) -> Option<String> {
     (target.starts_with(other_target) || other_target.starts_with(target)).then(|| {
         format!(
-            "{} -> {} 和 {} -> {} 的归档目录重叠",
+            "{} -> {} 和 {} -> {} 的目录重叠，记录归属冲突",
             path.display(),
             target.display(),
             other.display(),
@@ -225,12 +243,46 @@ fn archive_conflict(
     })
 }
 
-/// 写入归档时，必须核对数据仓其他分类入口。选仓读取不调用此函数。
-fn check_unique_archive(root: &Path, path: &Path, target: &Path) -> Result<(), String> {
-    let origin = real_path(path.parent().ok_or("缺少仓库目录")?)?
-        .join(path.file_name().ok_or("缺少分类目录名")?);
-    let mut dirs = vec![real_path(&repos_dir(root))?];
-    while let Some(dir) = dirs.pop() {
+/// 写入前核对分类归档和 PR 分桶。真实分桶也可能被其他仓库的链接引用。
+pub(crate) fn check_record_destination(root: &Path, file: &Path) -> Result<(), String> {
+    let bucket = file.parent().ok_or("缺少记录分桶")?;
+    let section = bucket.parent().ok_or("缺少分类目录")?;
+    if file.is_symlink() {
+        checked_link(root, file)?;
+    }
+    let mut targets = Vec::new();
+    if section.is_symlink() {
+        targets.push((
+            section,
+            checked_archive(root, section).map_err(SourceError::into_message)?,
+        ));
+    }
+    if is_pr_bucket(bucket) {
+        if bucket.is_symlink() {
+            targets.push((
+                bucket,
+                checked_archive(root, bucket).map_err(SourceError::into_message)?,
+            ));
+        } else if targets.is_empty() {
+            // 普通目录还可能未创建。分类名和仓库键已经按磁盘上的拼写解析。
+            let repo = section.parent().ok_or("缺少仓库目录")?;
+            let relative = bucket.strip_prefix(repo).map_err(|err| err.to_string())?;
+            targets.push((bucket, real_path(repo)?.join(relative)));
+        }
+        // 分类本身是归档时，它的实际路径已覆盖其下的普通分桶。
+    } else if bucket.is_symlink() {
+        checked_link(root, bucket)?;
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    check_unique_targets(root, &targets)
+}
+
+/// 仅检查目录入口。归档的 prs 也可能含有分桶链接，只需查看这一层。
+fn check_unique_targets(root: &Path, targets: &[(&Path, PathBuf)]) -> Result<(), String> {
+    let mut dirs = vec![(repos_dir(root), false)];
+    while let Some((dir, archived_prs)) = dirs.pop() {
         for entry in
             fs::read_dir(&dir).map_err(|err| format!("无法核对目录 {}: {err}", dir.display()))?
         {
@@ -239,15 +291,27 @@ fn check_unique_archive(root: &Path, path: &Path, target: &Path) -> Result<(), S
                 .file_type()
                 .map_err(|err| format!("无法读取 {} 的元数据: {err}", entry.path().display()))?;
             let other = entry.path();
-            if kind.is_dir() {
-                dirs.push(other);
-            } else if kind.is_symlink()
-                && Section::at(&other).is_some()
-                && other != origin
-                && !is_case_alias(&other)
-                && let Some(err) = archive_conflict(path, target, &other, &real_path(&other)?)
-            {
-                return Err(err);
+            if !kind.is_symlink() {
+                if kind.is_dir() && !archived_prs {
+                    dirs.push((other, false));
+                }
+                continue;
+            }
+            let section = Section::at(&other);
+            if (section.is_none() && !is_pr_bucket(&other)) || is_case_alias(&other) {
+                continue;
+            }
+            let actual = real_path(&other)?;
+            for (path, target) in targets {
+                if *path != other
+                    && let Some(err) = archive_conflict(path, target, &other, &actual)
+                {
+                    return Err(err);
+                }
+            }
+            if section == Some(Section::Prs) && !archived_prs {
+                checked_archive(root, &other).map_err(SourceError::into_message)?;
+                dirs.push((other, true));
             }
         }
     }
@@ -260,11 +324,6 @@ pub(crate) enum Section {
     Runs,
     Prs,
     Tasks,
-}
-
-enum Access {
-    Read,
-    Write,
 }
 
 impl Section {
@@ -283,13 +342,8 @@ impl Section {
             .find(|section| name.eq_ignore_ascii_case(section.name()))
     }
 
-    /// 写入前重新解析分类入口，核对归档在全仓的归属。
-    pub(crate) fn write_dir(self, root: &Path, repo: &Path) -> Result<PathBuf, String> {
-        self.dir(root, repo, Access::Write)
-    }
-
     /// 使用已有分类目录的拼写。独立的同名子仓可以共存，但本仓的记录只能有一个来源目录。
-    fn dir(self, root: &Path, repo: &Path, access: Access) -> Result<PathBuf, String> {
+    pub(crate) fn dir(self, root: &Path, repo: &Path) -> Result<PathBuf, String> {
         let mut default = repo.join(self.name());
         let mut dirs = Vec::new();
         for (path, kind) in matching_entries(repo, self.name())? {
@@ -301,10 +355,7 @@ impl Section {
                     continue;
                 }
                 // 用逻辑入口核对记录身份。归档目录本身可以有不同的名称和父目录。
-                let target = checked_archive(root, &path)?;
-                if matches!(access, Access::Write) {
-                    check_unique_archive(root, &path, &target)?;
-                }
+                checked_archive(root, &path).map_err(SourceError::into_message)?;
             } else if !kind.is_dir() {
                 return Err(format!("分类路径 {} 不是目录", path.display()));
             }
@@ -384,7 +435,7 @@ impl<'a> ReadLayout<'a> {
             .entry((key.to_owned(), section))
             .or_insert_with(|| {
                 let key = read_repo_key(self.repos, key)?;
-                let path = section.dir(self.root, &self.repos.join(&key), Access::Read)?;
+                let path = section.dir(self.root, &self.repos.join(&key))?;
                 Ok(SourceDir { key, path })
             })
             .as_ref()
@@ -529,7 +580,7 @@ fn visit_sources(
                 if meta.is_dir() && is_case_alias(&path) {
                     continue;
                 }
-                if section {
+                if section || is_pr_bucket(&path) {
                     let target = checked_archive(root, &path)?;
                     // 已登记的目标互不重叠。按路径分量排序，若存在祖先或子目录，
                     // 必有一个与新目标相邻。无需为每个入口遍历所有仓库。

@@ -66,7 +66,24 @@ impl Drop for SingleWriterLock {
 
 /// 将完整字节内容写入同目录临时文件并原子替换目标路径。
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_bytes_atomic_inner(target, bytes, None, None)
+    write_bytes_atomic_inner(target, bytes, Original::Any, None)
+}
+
+enum Original<'a> {
+    Any,
+    Absent,
+    Replace(&'a [u8]),
+    Append(&'a [u8]),
+}
+
+/// 完整替换已核验的记录。新建时也必须确认目标没有在预检后出现。
+pub(crate) fn replace_verified(
+    target: &Path,
+    bytes: &[u8],
+    original: Option<&[u8]>,
+) -> Result<(), String> {
+    let expected = original.map_or(Original::Absent, Original::Replace);
+    write_bytes_atomic_inner(target, bytes, expected, None)
 }
 
 /// 用预检过的原始字节和增量生成临时文件，发布前核对原文件。
@@ -78,10 +95,10 @@ pub(crate) fn append_bytes_atomic(
     if tail.is_empty() {
         return check_original(target, original);
     }
-    write_bytes_atomic_inner(target, tail, Some(original), None)
+    write_bytes_atomic_inner(target, tail, Original::Append(original), None)
 }
 
-/// Git 等其他写入者不遵守 Run 锁。分块核对内容，避免再分配整个 JSONL 的副本。
+/// 分块复核 Run 或 PR 的原文，检测 Git 等其他写入者对已核验记录的改动。
 pub(crate) fn check_original(target: &Path, expected: &[u8]) -> Result<(), String> {
     let changed = || {
         format!(
@@ -121,7 +138,7 @@ pub fn write_bytes_atomic_short_write_fault(
     bytes: &[u8],
     fail_after_bytes: usize,
 ) -> Result<(), String> {
-    write_bytes_atomic_inner(target, bytes, None, Some(fail_after_bytes))
+    write_bytes_atomic_inner(target, bytes, Original::Any, Some(fail_after_bytes))
 }
 
 #[cfg(target_os = "linux")]
@@ -215,14 +232,14 @@ fn replacement_permissions(target: &Path) -> Result<Option<FileAccess>, String> 
 fn write_bytes_atomic_inner(
     target: &Path,
     bytes: &[u8],
-    original: Option<&[u8]>,
+    original: Original<'_>,
     fail_after_bytes: Option<usize>,
 ) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if original.is_none() {
+    if matches!(original, Original::Any | Original::Absent) {
         fs::create_dir_all(parent)
             .map_err(|err| format!("创建目录 {} 失败: {err}", parent.display()))?;
     }
@@ -235,6 +252,18 @@ fn write_bytes_atomic_inner(
     let tmp_path = parent.join(format!(".art-tmp-{file_name}-{}-{seq}", std::process::id()));
 
     let permissions = replacement_permissions(target)?;
+    if matches!(original, Original::Absent) && permissions.is_some() {
+        return Err(format!(
+            "目标 {} 已被其他写入者创建，拒绝替换",
+            target.display()
+        ));
+    }
+    if matches!(original, Original::Replace(_) | Original::Append(_)) && permissions.is_none() {
+        return Err(format!(
+            "原始记录 {} 已移走，拒绝另建文件",
+            target.display()
+        ));
+    }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -252,7 +281,7 @@ fn write_bytes_atomic_inner(
                 .apply(&file)
                 .map_err(|err| format!("保留目标文件 {} 的权限失败: {err}", target.display()))?;
         }
-        if let Some(prefix) = original {
+        if let Original::Append(prefix) = original {
             file.write_all(prefix)
                 .map_err(|err| format!("写入原始记录失败: {err}"))?;
         }
@@ -274,8 +303,8 @@ fn write_bytes_atomic_inner(
         file.sync_all()
             .map_err(|err| format!("同步临时文件 {} 失败: {err}", tmp_path.display()))?;
         drop(file);
-        if let Some(prefix) = original {
-            check_original(target, prefix)?;
+        if let Original::Replace(expected) | Original::Append(expected) = original {
+            check_original(target, expected)?;
         }
         if replacement_permissions(target)? != permissions {
             return Err(format!(
@@ -297,4 +326,27 @@ fn write_bytes_atomic_inner(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_verified;
+    use std::fs;
+
+    #[test]
+    fn verified_replacement_rejects_stale_content_or_existence() {
+        let dir = std::env::temp_dir().join(crate::run_id::generate_run_id().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("pr-13.json");
+        let original = br#"{"repo":"core"}"#;
+        let other = br#"{"repo":"demo"}"#;
+        assert!(replace_verified(&file, b"update", Some(original)).is_err());
+        assert!(!file.exists());
+        replace_verified(&file, other, None).unwrap();
+        assert!(replace_verified(&file, b"update", None).is_err());
+        assert!(replace_verified(&file, b"update", Some(original)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), other);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
