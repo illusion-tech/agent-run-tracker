@@ -12,7 +12,8 @@ use agent_run_tracker::store::ExistingRun;
 use serde_json::json;
 
 use super::{
-    ActiveWrite, CliError, GlobalOpts, active_data_root, format_ms, now_ms, resolve_run_target,
+    ActiveWrite, CliError, GlobalOpts, active_data_root, format_ms, now_ms, require_utf8_path,
+    resolve_run_target,
 };
 
 pub(super) struct Outcome {
@@ -172,6 +173,9 @@ fn finish(
     pointer: Pointer<'_>,
 ) -> Result<(), CliError> {
     let run = ExistingRun::open(root, repo, month, id)?;
+    if cli.json {
+        require_utf8_path(run.path(), "Run 记录")?;
+    }
     let (started_at_ms, saved) = recorded_lifecycle(&run, id, &pointer)?;
     let already_ended = saved.is_some();
     let terminal = match saved {
