@@ -64,6 +64,7 @@ unassigned. Choose `implementation`, `review`, `research`, `verification` or
    `active` is `null`. Resume an existing run only when its ID, task, harness,
    role, repository and data root match the intended work. On conflict, stop.
    Never end someone else's run or edit `<git-dir>/art/active-run.json`.
+   If your run already ended, [check the remaining pointer](references/reconciliation.md#clear-a-pointer-after-end).
 2. Use separate worktrees for concurrent runs. The `v0.2.1` release can
    replace a pointer on a second start. Builds with the worktree lock refuse
    conflicting starts. On refusal, inspect status and ownership. Never bypass

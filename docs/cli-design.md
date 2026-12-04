@@ -1,7 +1,7 @@
 # `art` CLI Design
 
-This reference describes the CLI in this checkout. The worktree lock in
-section 3 was added after the `v0.2.1` tag. Builds reporting the same version
+This reference describes the CLI in this checkout. The worktree lock and
+`run clear-ended` were added after the `v0.2.1` tag. Builds reporting the same version
 may differ, so check the installed revision. For a portable workflow, see the
 [Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
 
@@ -27,7 +27,8 @@ command, with the highest priority listed first.
 | Command | Destination |
 | --- | --- |
 | `run start`, `run list`, `sync`, `report`, writes with explicit `--run` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. A missing data root is an error. |
-| `run link-commit`, `run end`, ingestion without `--run` | Global flags → active pointer. Environment and user defaults do not override the pointer. |
+| `run link-commit`, ingestion without `--run` | Global flags → active pointer. Environment and user defaults do not override the pointer. |
+| `run end` without `--run`, `run clear-ended` | Use the active pointer. Conflicting destination or month flags are rejected. |
 | `validate` | Positional root → global `--data-repo` → user default → current directory. Version 0.2.1 skips `ART_DATA_REPO`. |
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
@@ -49,9 +50,11 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 
 ## 3. Worktree Active Run Pointer
 
-`art run start` writes `<git-dir>/art/active-run.json` resolved via `git rev-parse --git-dir`:
+`art run start` checks `git rev-parse --is-inside-work-tree --git-dir`
+and writes `<git-dir>/art/active-run.json`. Bare repositories and Git
+metadata directories are rejected before any write.
 
-- Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
+- Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`. Relative data roots are made absolute at start.
 - Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
 - For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
 - Codex and Claude Code imports also need the saved run's original `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback.
@@ -59,8 +62,9 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 
 ### Startup and failure recovery
 
-Start and implicit end take an exclusive `<git-dir>/art/active-run.json.lock`
-before reading the pointer. Each linked worktree has its own lock. Start
+Start, implicit end and `clear-ended` take an exclusive
+`<git-dir>/art/active-run.json.lock` before reading the pointer, then take
+the Run file lock. Each linked worktree has its own pointer lock. Start
 returns exit 1 without writing a new run if the Git directory cannot be
 resolved, the lock is held, or a pointer exists or cannot be read.
 
@@ -69,13 +73,36 @@ pointer. If publication fails, it attempts to remove only that new record
 while still holding both locks. Check the diagnostic and `art run status`.
 Retry only after fixing the cause and confirming rollback and an idle
 worktree. If rollback failed, preserve the reported record for recovery.
-If end wrote `run_ended` but could not clear the pointer, do not repeat end.
 
 An interrupted process can leave a lock or a record without a pointer.
 Have the worktree owner check running processes, the pointer and the JSONL
 before clearing a stale lock. Never bypass a live lock or discard a damaged
-pointer. The released `v0.2.1` binary does not honor this lock and can
+pointer. The released `v0.2.1` binary does not honor the worktree lock and can
 silently replace a pointer. Avoid mixing binaries in a worktree.
+
+### Release a pointer after the run ended
+
+Explicit end leaves the pointer in place. An interrupted implicit end can
+also leave a pointer after writing `run_ended`. In the original worktree,
+check `art --json run status` and the JSONL at the saved destination.
+Confirm ownership and set `$run` to the original ID. For an older pointer
+with a relative data root, return to the directory used at start.
+
+```sh
+art --json run clear-ended "$run"
+art --json run status
+```
+
+Cleanup requires one matching `run_started` and one subsequent `run_ended`
+in the saved Run file. It verifies the ID, session, task, role, harness,
+version and start time. An open run, different pointer or ambiguous record
+stops cleanup. Success returns `already_ended: true` with the saved
+`status`, `ended_at_ms` and `wall_time_ms`. The JSONL is unchanged.
+Verify `active` is null before starting again.
+
+An implicit end with the same status also recognizes an existing terminal
+event and preserves all its fields. Use `clear-ended` for recovery because
+it requires the expected ID and can never append a terminal event.
 
 ## 4. Command Tree
 
@@ -96,6 +123,7 @@ silently replace a pointer. Avoid mixing binaries in a worktree.
 - `art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Status can be `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
   - Completeness can be `complete` (the default even without an import), `partial` or `unknown`. Supply a non-sensitive gap reason for missing data.
+- `art run clear-ended <RUN_ID>` — clear the matching pointer of a verified ended run in this worktree.
 - `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index.
 
 ### Log Ingestion (`art ingest`)

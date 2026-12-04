@@ -5,6 +5,8 @@
 //! - `1`：运行时 / IO / 参数错误
 //! - `2`：契约或公开脱敏校验失败
 
+mod run_end;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -260,7 +262,7 @@ enum RunCommand {
         year_month: Option<String>,
     },
 
-    /// 结束当前（或指定）Run，写入终态并清除活动指针。
+    /// 结束当前 Run 并清理指针，已有终态则复用原记录。显式 --run 保留指针。
     End {
         /// 终态。
         #[arg(long, value_enum)]
@@ -280,6 +282,12 @@ enum RunCommand {
         /// 显式指定年月分桶（显式传 --run 时必填）。
         #[arg(long)]
         year_month: Option<String>,
+    },
+
+    /// 只清理已结束的活动运行指针。核对指定 ID 和原记录，不写入终态。
+    ClearEnded {
+        /// 必须与原工作树中的活动指针匹配。
+        run_id: String,
     },
 
     /// 列出历史 Run（可按 task、status 过滤）。
@@ -721,7 +729,8 @@ fn handle_run(
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
             worktree.require_idle()?;
-            let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+            // 相对数据根只在启动时解析，后续在同一工作树的子目录操作仍指向原记录。
+            let data_repo = cwd.join(resolve_data_repo(cli.data_repo.as_deref(), cfg)?);
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
@@ -864,79 +873,21 @@ fn handle_run(
             run,
             year_month,
         } => {
-            // 先锁再读，避免较早的隐式 end 清掉后续 start 发布的新指针。
-            let worktree = if run.is_none() {
-                Some(ActiveRunLock::acquire(cwd)?)
-            } else {
-                None
+            let outcome = run_end::Outcome {
+                status: status.into(),
+                completeness: completeness.into(),
+                gap_reason,
+                known_wait_ms,
             };
-            let (target, start) = if let Some(lock) = &worktree {
-                // 隐式结束的目标和起点必须来自同一份可读指针。
-                let active = lock.load()?;
-                let start = active.as_ref().map(|a| a.started_at_ms);
-                (resolve_active_target(active, cli, year_month)?, start)
+            if let Some(id) = run {
+                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)
             } else {
-                let start = load_active_run(cwd)
-                    .ok()
-                    .flatten()
-                    .filter(|a| Some(&a.run_id) == run.as_ref())
-                    .map(|a| a.started_at_ms);
-                (resolve_run_target(cwd, cfg, cli, run, year_month)?, start)
-            };
-            let (run_id, ym, data_repo, repo) = target;
-            let ended_at_ms = now_ms();
-            let started_at_ms = start.unwrap_or(ended_at_ms);
-            let wall_ms = u64::try_from((ended_at_ms - started_at_ms).max(0)).unwrap_or(0);
-            let run_status: RunStatus = status.into();
+                run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
+            }
+        }
 
-            let event = EventEnvelope {
-                schema_version: SCHEMA_VERSION,
-                ingest_event_id: format!("art_cli:{run_id}:run_ended"),
-                native_event_id: None,
-                run_id: run_id.clone(),
-                recorded_at_ms: Some(ended_at_ms),
-                payload: EventPayload::RunEnded {
-                    status: run_status,
-                    ended_at_ms,
-                    run_wall_time_ms: wall_ms,
-                    known_wait_time_ms: known_wait_ms,
-                    usage_summary: None,
-                    raw_usage: None,
-                    cost_usd: None,
-                    cost_basis: None,
-                    provenance: Provenance {
-                        source: "art_cli".to_string(),
-                        producer_instance_id: run_id.clone(),
-                        metric_mode: MetricMode::Delta,
-                        scope: MetricScope::RunSelf,
-                        completeness: completeness.into(),
-                        gap_reason,
-                        adapter_version: env!("CARGO_PKG_VERSION").to_string(),
-                    },
-                },
-            };
-            let path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
-                .map_err(CliError::Validation)?;
-            if let Some(worktree) = worktree {
-                worktree.clear(&run_id).map_err(|err| {
-                    format!(
-                        "{run_id} 已写入 run_ended，但{err}。请用 `art run status` 核对，勿重复结束"
-                    )
-                })?;
-            }
-            if cli.json {
-                println!(
-                    "{}",
-                    json!({ "ok": true, "run_id": run_id, "wall_time_ms": wall_ms, "path": path })
-                );
-            } else if !cli.quiet {
-                println!(
-                    "Ended {run_id} ({:?}, wall={})",
-                    run_status,
-                    format_ms(wall_ms)
-                );
-            }
-            Ok(())
+        RunCommand::ClearEnded { run_id } => {
+            run_end::active(cwd, cli, run_end::Action::ClearEnded(run_id))
         }
 
         RunCommand::List { task, status, db } => {
@@ -971,15 +922,7 @@ fn resolve_run_target(
         let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
         return Ok((run_id, ym, data_repo, repo));
     }
-    resolve_active_target(load_active_run(cwd)?, cli, explicit_ym)
-}
-
-fn resolve_active_target(
-    active: Option<ActiveRun>,
-    cli: &GlobalOpts,
-    explicit_ym: Option<String>,
-) -> Result<(String, String, PathBuf, String), CliError> {
-    let active = active.ok_or_else(|| {
+    let active = load_active_run(cwd)?.ok_or_else(|| {
         CliError::Runtime(
             "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>"
                 .to_string(),

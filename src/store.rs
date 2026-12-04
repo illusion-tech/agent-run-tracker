@@ -77,14 +77,7 @@ pub fn prepare_events_for_run_file(
         }
     }
 
-    let path = data_repo_root
-        .join("data")
-        .join("v1")
-        .join("repos")
-        .join(repo_name)
-        .join("runs")
-        .join(year_month)
-        .join(format!("{run_id}.jsonl"));
+    let path = run_file_path(data_repo_root, repo_name, year_month, run_id);
 
     let mut seen_events: HashMap<String, EventEnvelope> = HashMap::new();
     if path.exists() {
@@ -130,8 +123,8 @@ pub fn prepare_events_for_run_file(
     })
 }
 
-/// 返回目标 Run JSONL 文件对应的单写者锁路径。
-pub fn run_write_lock_path(
+/// 返回单个 Run 的原始记录路径。
+pub fn run_file_path(
     data_repo_root: &Path,
     repo_name: &str,
     year_month: &str,
@@ -144,7 +137,18 @@ pub fn run_write_lock_path(
         .join(repo_name)
         .join("runs")
         .join(year_month)
-        .join(format!(".{run_id}.jsonl.lock"))
+        .join(format!("{run_id}.jsonl"))
+}
+
+/// 返回目标 Run JSONL 文件对应的单写者锁路径。
+pub fn run_write_lock_path(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> PathBuf {
+    run_file_path(data_repo_root, repo_name, year_month, run_id)
+        .with_file_name(format!(".{run_id}.jsonl.lock"))
 }
 
 /// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入立即拒绝。

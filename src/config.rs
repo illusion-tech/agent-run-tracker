@@ -26,7 +26,7 @@ pub struct UserConfig {
 }
 
 /// 当前 worktree 的活动运行指针。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveRun {
     pub run_id: String,
     pub session_id: String,
@@ -88,7 +88,7 @@ pub fn save_user_config(config: &UserConfig) -> Result<PathBuf, String> {
 pub fn current_git_dir(cwd: &Path) -> Result<PathBuf, String> {
     let out = Command::new("git")
         .current_dir(cwd)
-        .args(["rev-parse", "--git-dir"])
+        .args(["rev-parse", "--is-inside-work-tree", "--git-dir"])
         .output()
         .map_err(|err| format!("无法执行 git rev-parse --git-dir: {err}"))?;
     if !out.status.success() {
@@ -96,8 +96,18 @@ pub fn current_git_dir(cwd: &Path) -> Result<PathBuf, String> {
     }
     let raw =
         String::from_utf8(out.stdout).map_err(|err| format!("git-dir 输出不是 UTF-8: {err}"))?;
-    let trimmed = raw.trim();
-    let path = PathBuf::from(trimmed);
+    let mut lines = raw.lines();
+    if lines.next() != Some("true") {
+        return Err("请在 Git 工作树内操作活动运行，裸仓或 Git 元数据目录不可用".into());
+    }
+    let dir = lines
+        .next()
+        .filter(|dir| !dir.is_empty())
+        .ok_or("缺少 Git 目录")?;
+    if lines.next().is_some() {
+        return Err("无法确定 Git 工作树目录".into());
+    }
+    let path = PathBuf::from(dir);
     if path.is_absolute() {
         Ok(path)
     } else {
@@ -173,8 +183,8 @@ impl ActiveRunLock {
         })?;
         if let Some(active) = active {
             return Err(format!(
-                "当前工作树已有活动运行 {}。请先用 `art run status` 核对归属，或使用独立工作树",
-                active.run_id
+                "当前工作树已有活动运行 {id}。先用 `art run status` 核对归属。若记录中已有终态，用 `art run clear-ended {id}` 核验并清理指针。并行运行请用独立工作树",
+                id = active.run_id
             ));
         }
         Ok(())
@@ -190,9 +200,9 @@ impl ActiveRunLock {
     }
 
     /// 只清理归属仍与预期一致的活动指针。
-    pub fn clear(&self, run_id: &str) -> Result<(), String> {
-        if self.load()?.is_none_or(|active| active.run_id != run_id) {
-            return Err(format!("当前指针已不属于 {run_id}，拒绝清理"));
+    pub fn clear(&self, expected: &ActiveRun) -> Result<(), String> {
+        if self.load()?.as_ref() != Some(expected) {
+            return Err(format!("{} 的活动指针已变更，拒绝清理", expected.run_id));
         }
         fs::remove_file(&self.path)
             .map_err(|err| format!("清理活动运行指针 {} 失败: {err}", self.path.display()))
@@ -208,7 +218,7 @@ pub fn save_active_run(cwd: &Path, active: &ActiveRun) -> Result<PathBuf, String
 pub fn clear_active_run(cwd: &Path) -> Result<(), String> {
     let worktree = ActiveRunLock::acquire(cwd)?;
     if let Some(active) = worktree.load()? {
-        worktree.clear(&active.run_id)?;
+        worktree.clear(&active)?;
     }
     Ok(())
 }
