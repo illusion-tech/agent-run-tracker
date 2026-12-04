@@ -1,6 +1,6 @@
 //! 数据仓路径与仓库键。键中的层级分隔符统一为 `/`。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
@@ -207,7 +207,25 @@ fn checked_archive(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// 只在使用归档链接时核对其他入口，避免两个仓库改写同一份记录。
+/// 按实际路径的完整分量比较，目录相同或互为祖先都会重复枚举记录。
+fn archive_conflict(
+    path: &Path,
+    target: &Path,
+    other: &Path,
+    other_target: &Path,
+) -> Option<String> {
+    (target.starts_with(other_target) || other_target.starts_with(target)).then(|| {
+        format!(
+            "{} -> {} 和 {} -> {} 的归档目录重叠",
+            path.display(),
+            target.display(),
+            other.display(),
+            other_target.display()
+        )
+    })
+}
+
+/// 写入归档时，必须核对数据仓其他分类入口。选仓读取不调用此函数。
 fn check_unique_archive(root: &Path, path: &Path, target: &Path) -> Result<(), String> {
     let origin = real_path(path.parent().ok_or("缺少仓库目录")?)?
         .join(path.file_name().ok_or("缺少分类目录名")?);
@@ -227,14 +245,9 @@ fn check_unique_archive(root: &Path, path: &Path, target: &Path) -> Result<(), S
                 && Section::at(&other).is_some()
                 && other != origin
                 && !is_case_alias(&other)
-                && fs::canonicalize(&other).is_ok_and(|p| p == target)
+                && let Some(err) = archive_conflict(path, target, &other, &real_path(&other)?)
             {
-                return Err(format!(
-                    "分类链接 {} 和 {} 共用同一归档目录 {}",
-                    path.display(),
-                    other.display(),
-                    target.display()
-                ));
+                return Err(err);
             }
         }
     }
@@ -247,6 +260,11 @@ pub(crate) enum Section {
     Runs,
     Prs,
     Tasks,
+}
+
+enum Access {
+    Read,
+    Write,
 }
 
 impl Section {
@@ -265,8 +283,13 @@ impl Section {
             .find(|section| name.eq_ignore_ascii_case(section.name()))
     }
 
+    /// 写入前重新解析分类入口，核对归档在全仓的归属。
+    pub(crate) fn write_dir(self, root: &Path, repo: &Path) -> Result<PathBuf, String> {
+        self.dir(root, repo, Access::Write)
+    }
+
     /// 使用已有分类目录的拼写。独立的同名子仓可以共存，但本仓的记录只能有一个来源目录。
-    pub(crate) fn dir(self, root: &Path, repo: &Path) -> Result<PathBuf, String> {
+    fn dir(self, root: &Path, repo: &Path, access: Access) -> Result<PathBuf, String> {
         let mut default = repo.join(self.name());
         let mut dirs = Vec::new();
         for (path, kind) in matching_entries(repo, self.name())? {
@@ -279,7 +302,9 @@ impl Section {
                 }
                 // 用逻辑入口核对记录身份。归档目录本身可以有不同的名称和父目录。
                 let target = checked_archive(root, &path)?;
-                check_unique_archive(root, &path, &target)?;
+                if matches!(access, Access::Write) {
+                    check_unique_archive(root, &path, &target)?;
+                }
             } else if !kind.is_dir() {
                 return Err(format!("分类路径 {} 不是目录", path.display()));
             }
@@ -295,7 +320,8 @@ impl Section {
         for dir in &dirs {
             // 找到一份本仓记录即可，不解析文件，也不进入子仓的分类目录。
             if let ControlFlow::Break(file) =
-                visit_sources(root, Some(repo), dir, |p| Ok(ControlFlow::Break(p)))?
+                visit_sources(root, Some(repo), dir, |p| Ok(ControlFlow::Break(p)))
+                    .map_err(SourceError::into_message)?
             {
                 if let Some((_, previous)) = source {
                     return Err(format!(
@@ -358,7 +384,7 @@ impl<'a> ReadLayout<'a> {
             .entry((key.to_owned(), section))
             .or_insert_with(|| {
                 let key = read_repo_key(self.repos, key)?;
-                let path = section.dir(self.root, &self.repos.join(&key))?;
+                let path = section.dir(self.root, &self.repos.join(&key), Access::Read)?;
                 Ok(SourceDir { key, path })
             })
             .as_ref()
@@ -422,13 +448,36 @@ pub(crate) struct RepoSources {
     pub records: Vec<PathBuf>,
 }
 
+/// 目录无法读取时校验不能完成。能确认的归档冲突则属于布局违规。
+pub(crate) enum SourceError {
+    Read(String),
+    Conflict(String),
+}
+
+impl SourceError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Read(err) | Self::Conflict(err) => err,
+        }
+    }
+}
+
+impl From<String> for SourceError {
+    fn from(err: String) -> Self {
+        Self::Read(err)
+    }
+}
+
 /// 全仓校验从 data/v1 开始。报告只枚举指定仓库的来源。
 pub(crate) fn repo_sources(
     layout: &mut ReadLayout<'_>,
     repo: Option<&Path>,
-) -> Result<RepoSources, String> {
+) -> Result<RepoSources, SourceError> {
     let mut sources = RepoSources::default();
-    let data = layout.repos.parent().ok_or("缺少 data/v1 目录")?;
+    let data = layout
+        .repos
+        .parent()
+        .ok_or_else(|| "缺少 data/v1 目录".to_owned())?;
     let _ = visit_sources(layout.root, repo, repo.unwrap_or(data), |path| {
         if path.extension().is_some_and(|ext| ext == "json") {
             // 保留本仓错放的 PR，包括 tasks 下的记录或多嵌套一层的文件。
@@ -449,9 +498,11 @@ fn visit_sources(
     repo: Option<&Path>,
     start: &Path,
     mut visit: impl FnMut(PathBuf) -> Result<ControlFlow<PathBuf>, String>,
-) -> Result<ControlFlow<PathBuf>, String> {
-    let mut dirs = vec![start.to_owned()];
-    while let Some(dir) = dirs.pop() {
+) -> Result<ControlFlow<PathBuf>, SourceError> {
+    // 先遍历当前范围内的实际目录，核对所有归档入口后再进入归档。
+    let mut dirs = VecDeque::from([start.to_owned()]);
+    let mut archives = BTreeMap::<PathBuf, PathBuf>::new();
+    while let Some(dir) = dirs.pop_front() {
         for entry in
             fs::read_dir(&dir).map_err(|err| format!("读取目录 {} 失败: {err}", dir.display()))?
         {
@@ -479,14 +530,25 @@ fn visit_sources(
                     continue;
                 }
                 if section {
-                    checked_archive(root, &path)?;
-                } else {
-                    checked_link(root, &path)?;
+                    let target = checked_archive(root, &path)?;
+                    // 已登记的目标互不重叠。按路径分量排序，若存在祖先或子目录，
+                    // 必有一个与新目标相邻。无需为每个入口遍历所有仓库。
+                    let prev = archives.range::<PathBuf, _>(..&target).next_back();
+                    let next = archives.range::<PathBuf, _>(&target..).next();
+                    for (other_target, other) in [prev, next].into_iter().flatten() {
+                        if let Some(err) = archive_conflict(&path, &target, other, other_target) {
+                            return Err(SourceError::Conflict(err));
+                        }
+                    }
+                    archives.insert(target, path.clone());
+                    dirs.push_back(path);
+                    continue;
                 }
+                checked_link(root, &path)?;
             }
             if meta.is_dir() {
                 if descend {
-                    dirs.push(path);
+                    dirs.push_front(path);
                 }
             } else if matches!(ext, Some("json" | "jsonl"))
                 && let ControlFlow::Break(file) = visit(path)?

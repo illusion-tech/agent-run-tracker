@@ -11,7 +11,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::layout::{ReadLayout, Section, is_pr_source, repo_sources, repos_dir, run_source_repo};
+use crate::layout::{
+    ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
+};
 use crate::redaction::{
     check_public_redaction, check_raw_public_event_json, check_raw_public_pr_json,
     check_raw_public_task_json,
@@ -45,7 +47,14 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
 
     let repos_dir = repos_dir(root);
     let mut layout = ReadLayout::new(&repos_dir);
-    let sources = repo_sources(&mut layout, None)?;
+    let sources = match repo_sources(&mut layout, None) {
+        Ok(sources) => sources,
+        Err(SourceError::Read(err)) => return Err(err),
+        Err(SourceError::Conflict(err)) => {
+            report.errors.push(err);
+            return Ok(report);
+        }
+    };
     let mut seen_ingest_ids: HashSet<String> = HashSet::new();
 
     for file in sources.runs {

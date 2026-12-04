@@ -500,6 +500,183 @@ fn unsafe_or_competing_section_links_are_refused_before_writes() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn overlapping_archives_refuse_backfill_in_both_directions() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("nested-pr-archives");
+    init_git(&root);
+    let repos = root.join("data/v1/repos");
+    let archive = root.join("archive/reviews");
+    // 名称有共同前缀但不是父子目录，两个仓库都能写入同号 PR。
+    let sibling = root.join("archive/reviews-mobile");
+    let mut sync = SYNC_PR.to_vec();
+    sync.push("13");
+    let record = "0000-0999/pr-13.json";
+    for (key, target) in [("core", &archive), ("mobile", &sibling)] {
+        fs::create_dir_all(repos.join(key)).unwrap();
+        fs::create_dir_all(target).unwrap();
+        symlink(target, repos.join(key).join("prs")).unwrap();
+        json_in(&root, key, &sync);
+    }
+    assert_eq!(
+        json_in(&root, "core", &["--json", "validate"])["files_checked"],
+        2
+    );
+    let original = fs::read(archive.join(record)).unwrap();
+    let other = fs::read(sibling.join(record)).unwrap();
+    let child = archive.join("mobile");
+    fs::rename(&sibling, &child).unwrap();
+    // 经另一条符号链接到达子目录，也必须按最终目标比较。
+    symlink("reviews/mobile", &sibling).unwrap();
+    sync.extend(["--rework-rounds", "2"]);
+    for key in ["core", "mobile"] {
+        let out = command_in(&root, key, &sync);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("core/prs") && err.contains("mobile/prs"),
+            "{err}"
+        );
+        assert_eq!(fs::read(archive.join(record)).unwrap(), original);
+        assert_eq!(fs::read(child.join(record)).unwrap(), other);
+    }
+    let out = command(&root, &["--json", "validate"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let err = report["errors"].to_string();
+    assert!(
+        err.contains("core/prs") && err.contains("mobile/prs"),
+        "{err}"
+    );
+    assert_eq!(report["files_checked"], 0);
+    assert_eq!(report["events_checked"], 0);
+
+    fs::remove_file(&sibling).unwrap();
+    fs::rename(&child, &sibling).unwrap();
+    json_in(&root, "mobile", &sync);
+    assert_eq!(fs::read(archive.join(record)).unwrap(), original);
+    assert_eq!(
+        json_in(&root, "core", &["--json", "validate"])["files_checked"],
+        2
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_overlapping_run_and_task_archives_refuse_creation() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("nested-section-archives");
+    init_git(&root);
+    let repo = root.join("data/v1/repos/demo");
+    let parent = root.join("archive/history");
+    let child = parent.join("issues");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&child).unwrap();
+    symlink(&child, repo.join("tasks")).unwrap();
+    symlink(&parent, repo.join("runs")).unwrap();
+    for args in [
+        &["run", "start", "--harness", "demo/test/cli"][..],
+        &["sync", "task", "--task", "P", "--issue", "13"],
+        &["validate"],
+        &["report", "summary"],
+    ] {
+        let out = command(&root, args);
+        assert!(!out.status.success(), "{args:?} {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("demo/runs") && err.contains("demo/tasks"),
+            "{err}"
+        );
+    }
+    assert!(json_in(&root, "demo", &["--json", "run", "status"])["active"].is_null());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&child).unwrap().count(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn selected_archive_reports_do_not_require_access_to_other_repositories() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = temp_dir("scoped-archive");
+    init_git(&root);
+    let repos = root.join("data/v1/repos");
+    let repo = repos.join("core");
+    fs::create_dir_all(&repo).unwrap();
+    for name in ["prs", "runs"] {
+        let target = root.join("archive").join(name);
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, repo.join(name)).unwrap();
+    }
+    let mut sync = SYNC_PR.to_vec();
+    sync.extend(["13", "--task", "P"]);
+    json_in(&root, "core", &sync);
+    json_in(
+        &root,
+        "core",
+        &[
+            "--json",
+            "run",
+            "start",
+            "--harness",
+            "demo/test/cli",
+            "--task",
+            "P",
+        ],
+    );
+    json_in(
+        &root,
+        "core",
+        &["--json", "run", "end", "--status", "succeeded"],
+    );
+    let queries: &[&[&str]] = &[
+        &["--json", "report", "summary"],
+        &["--json", "report", "task", "P"],
+        &["--json", "report", "doctor"],
+        &["--json", "run", "list"],
+        &["--json", "sync", "rebuild"],
+    ];
+    let expected: Vec<_> = queries
+        .iter()
+        .map(|args| json_in(&root, "core", args))
+        .collect();
+    assert_eq!(expected[0]["pr_rework"]["unknown_prs"], 1);
+    assert_eq!(expected[0]["total_runs"], 1);
+    let restricted = repos.join("other/runs/2026-12");
+    fs::create_dir_all(&restricted).unwrap();
+    let permissions = fs::metadata(&restricted).unwrap().permissions();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&restricted).is_err();
+    let results: Vec<_> = queries
+        .iter()
+        .map(|args| command_in(&root, "core", args))
+        .collect();
+    let validation = command(&root, &["--json", "validate"]);
+    let write = command_in(&root, "core", &sync);
+    fs::set_permissions(&restricted, permissions).unwrap();
+    for (out, before) in results.into_iter().zip(expected) {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            before
+        );
+    }
+    if unreadable {
+        for out in [validation, write] {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("other/runs/2026-12"));
+        }
+    } else {
+        assert!(validation.status.success() && write.status.success());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn section_aliases_preserve_the_parent_and_child_records() {
     let root = temp_dir("section-alias");

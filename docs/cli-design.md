@@ -52,10 +52,19 @@ to that child.
 A section can be a symbolic link to an existing archive directory within
 the data repository, for example `demo/prs` pointing to `archive/prs`
 under the data root. ART checks the record against the section's logical
-path. Keep the archive outside `data/v1` so validation has only one
-source, and give each section its own target. Dangling links, external
-targets and competing sources are rejected. Reports and validation reuse
-the resolved directories for that scan only. Writes check them again.
+path. Keep archives outside `data/v1` and give each section a separate
+directory. Two archive targets cannot be the same directory or contain one
+another. ART compares the resolved paths, so `archive/reviews/mobile`
+conflicts with `archive/reviews`, while `archive/reviews-mobile` can coexist
+with it. Dangling links and targets outside the data root are rejected.
+
+Each archive write checks the other section links in the data repository
+before creating or replacing a record. If their ownership cannot be verified,
+the write fails. Whole-root validation reports both links and targets on
+overlap and exits with code 2 before counting records. Move the archives
+apart and update the links before validating again. Reports, `run list` and
+index rebuilds check only the selected repository's sources. Each read reuses
+the resolved directories for that scan only.
 
 Run files belong in `<repo>/runs/YYYY-MM/<run_id>.jsonl`. The year must be
 four ASCII digits from `0001` to `9999` and the month two from `01` to `12`.
