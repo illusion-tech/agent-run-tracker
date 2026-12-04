@@ -859,3 +859,149 @@ fn explicit_end_accepts_a_public_event_key_but_pointer_cleanup_requires_cli_keys
     assert_eq!(fs::read(file).unwrap(), closed);
     assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
 }
+
+#[test]
+fn a_prepared_append_requires_the_unchanged_original_even_for_duplicates() {
+    use agent_run_tracker::schema::{CommitLinkRole, EventEnvelope, EventPayload};
+    use agent_run_tracker::store::ExistingRun;
+
+    let w = Workspace::new("changed-record");
+    let first = success(w.start(&w.tree, "one"));
+    let id = first["run_id"].as_str().unwrap();
+    let file = Path::new(first["jsonl_path"].as_str().unwrap());
+    let original = fs::read_to_string(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let start: EventEnvelope = serde_json::from_str(&original).unwrap();
+    let link = EventEnvelope {
+        ingest_event_id: "test:link".into(),
+        payload: EventPayload::CommitLinked {
+            original_oid: "a".repeat(40),
+            main_oid: None,
+            pr_number: None,
+            link_role: CommitLinkRole::PrimaryAuthor,
+            unresolved_reason: None,
+        },
+        ..start.clone()
+    };
+    let other = original.replace("demo/test/cli", "demo/test/new");
+    assert_ne!(original, other);
+    assert_eq!(original.len(), other.len());
+    for replacement in [None, Some(&other)] {
+        let run = ExistingRun::open(&w.data, "demo", MONTH, id).unwrap();
+        let pending = run.prepare(std::slice::from_ref(&link)).unwrap();
+        let duplicate = run.prepare(std::slice::from_ref(&start)).unwrap();
+        fs::remove_file(file).unwrap();
+        if let Some(text) = replacement {
+            fs::write(file, text).unwrap();
+        }
+        assert!(pending.commit().is_err());
+        assert!(duplicate.commit().is_err());
+        drop(run);
+        if let Some(text) = replacement {
+            assert_eq!(fs::read_to_string(file).unwrap(), *text);
+        } else {
+            assert!(!file.exists());
+        }
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+        fs::write(file, &original).unwrap();
+        assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn implicit_links_reject_empty_records_and_mismatched_starts() {
+    let w = Workspace::new("wrong-start");
+    let run = success(w.start(&w.tree, "one"));
+    let file = run["jsonl_path"].as_str().unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let original = fs::read_to_string(file).unwrap();
+    let mut other: Value = serde_json::from_str(&original).unwrap();
+    other["session_id"] = "different".into();
+    for text in [String::new(), other.to_string()] {
+        fs::write(file, &text).unwrap();
+        let output = w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), text);
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    }
+    fs::write(file, &original).unwrap();
+    success(w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]));
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_data_branches_mid_ingest_cannot_recreate_a_missing_run() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let w = Workspace::new("branch-switch");
+    fs::create_dir(&w.data).unwrap();
+    run_git(&w.data, &["init", "--template=", "-b", "empty"]);
+    run_git(&w.data, &["config", "user.name", "Fixture"]);
+    run_git(&w.data, &["config", "user.email", "test@example.invalid"]);
+    run_git(
+        &w.data,
+        &["commit", "--no-gpg-sign", "--allow-empty", "-m", "empty"],
+    );
+    run_git(&w.data, &["switch", "-c", "with-run"]);
+    let run = success(w.start(&w.tree, "one"));
+    let file = Path::new(run["jsonl_path"].as_str().unwrap());
+    let original = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    run_git(&w.data, &["add", "data"]);
+    run_git(&w.data, &["commit", "--no-gpg-sign", "-m", "start"]);
+
+    // FIFO 的写端只有在 CLI 已打开日志后才能打开。切分输入以锁定切分支的时机。
+    let source = w.root.join("codex.jsonl");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let log = br#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"demo/model","usage":{"input_tokens":10,"output_tokens":1}}"#;
+    let mut ingest = w.command(&w.tree);
+    ingest.args(["ingest", "codex", "--file"]).arg(&source);
+    let mut cli = ingest
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let fifo = source.clone();
+    thread::spawn(move || {
+        let _ = tx.send(fs::OpenOptions::new().write(true).open(fifo));
+    });
+    let Ok(writer) = rx.recv_timeout(Duration::from_secs(15)) else {
+        let _ = cli.kill();
+        panic!("CLI did not open its input: {:?}", cli.wait_with_output());
+    };
+    let mut writer = writer.unwrap();
+    writer.write_all(&log[..1]).unwrap();
+    run_git(&w.data, &["switch", "empty"]);
+    assert!(!file.exists());
+    writer.write_all(&log[1..]).unwrap();
+    drop(writer);
+
+    let rejected = cli.wait_with_output().unwrap();
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    assert!(rejected.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(err["kind"], "runtime");
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert!(!file.exists());
+    assert!(!w.root.join("producers.json").exists());
+    assert!(run_git(&w.data, &["status", "--porcelain"]).is_empty());
+
+    run_git(&w.data, &["switch", "with-run"]);
+    assert_eq!(fs::read(file).unwrap(), original);
+    fs::remove_file(&source).unwrap();
+    fs::write(&source, log).unwrap();
+    assert_eq!(success(ingest.output().unwrap())["events_written"], 1);
+    assert_eq!(success(ingest.output().unwrap())["events_written"], 0);
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    assert!(!w.pointer().exists());
+}

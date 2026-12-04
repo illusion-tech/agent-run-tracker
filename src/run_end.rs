@@ -1,7 +1,5 @@
 //! 依据目标 JSONL 的起点结束运行。只有原工作树的隐式结束或清理能删除指针。
 
-use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use agent_run_tracker::config::{ActiveRun, ActiveRunLock, UserConfig, load_active_run};
@@ -10,9 +8,7 @@ use agent_run_tracker::schema::{
     Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope, Provenance, RunStatus,
     SCHEMA_VERSION,
 };
-use agent_run_tracker::store::{
-    acquire_run_write_lock, commit_prepared_run_append, prepare_events_for_run_file, run_file_path,
-};
+use agent_run_tracker::store::ExistingRun;
 use serde_json::json;
 
 use super::{
@@ -121,17 +117,17 @@ pub(super) fn explicit(
     month: Option<String>,
     outcome: Outcome,
 ) -> Result<(), CliError> {
-    let (id, month, root, repo) = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
+    let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
     let active = load_active_run(cwd)
         .ok()
         .flatten()
-        .filter(|a| a.run_id == id);
+        .filter(|a| a.run_id == target.id);
     finish(
         cli,
-        &root,
-        &repo,
-        &month,
-        &id,
+        &target.root,
+        &target.repo,
+        &target.month,
+        &target.id,
         Some(outcome),
         Pointer::Keep(active.as_ref()),
     )
@@ -175,13 +171,8 @@ fn finish(
     outcome: Option<Outcome>,
     pointer: Pointer<'_>,
 ) -> Result<(), CliError> {
-    let path = run_file_path(root, repo, month, id);
-    // 锁会创建缺失的父目录。原记录不可用时，不要重建数据目录。
-    if !path.is_file() {
-        return Err(format!("原始记录 {} 不可用，保留指针", path.display()).into());
-    }
-    let _run_lock = acquire_run_write_lock(root, repo, month, id)?;
-    let (started_at_ms, saved) = recorded_lifecycle(&path, id, &pointer)?;
+    let run = ExistingRun::open(root, repo, month, id)?;
+    let (started_at_ms, saved) = recorded_lifecycle(&run, id, &pointer)?;
     let already_ended = saved.is_some();
     let terminal = match saved {
         Some(saved) => {
@@ -196,14 +187,15 @@ fn finish(
                     saved.status
                 ).into());
             }
+            run.ensure_unchanged()?;
             saved
         }
         None => {
             let outcome = outcome.ok_or_else(|| format!("{id} 尚无 run_ended，保留活动指针"))?;
             let (terminal, event) = outcome.event(id, started_at_ms)?;
-            let prepared = prepare_events_for_run_file(root, repo, month, id, &[event])
-                .map_err(CliError::Validation)?;
-            commit_prepared_run_append(&prepared)?;
+            run.prepare(&[event])
+                .map_err(CliError::Validation)?
+                .commit()?;
             terminal
         }
     };
@@ -212,13 +204,19 @@ fn finish(
             "{id} 已有 run_ended，但{err}。核对 art run status 并修复后，用 art run clear-ended {id} 清理"
         ))?;
     }
-    terminal.report(cli, id, &path, already_ended);
+    terminal.report(cli, id, run.path(), already_ended);
+    Ok(())
+}
+
+/// 读日志期间目标可能已被换成同名文件。隐式追加前核对起点和活动指针。
+pub(super) fn check_active_record(run: &ExistingRun, active: &ActiveRun) -> Result<(), CliError> {
+    recorded_lifecycle(run, &active.run_id, &Pointer::Keep(Some(active)))?;
     Ok(())
 }
 
 /// 核对整份原始记录。归属不明、起点缺失或有多个终态时，保留指针和 JSONL。
 fn recorded_lifecycle(
-    path: &Path,
+    run: &ExistingRun,
     id: &str,
     pointer: &Pointer<'_>,
 ) -> Result<(i64, Option<Terminal>), CliError> {
@@ -228,28 +226,22 @@ fn recorded_lifecycle(
     };
     // Rust 调用方自行分配事件键。只有工作树指针的清理要求 CLI 创建的边界事件。
     let clearing = matches!(pointer, Pointer::Clear(..));
-    let io_err = |err| format!("读取原始记录 {} 失败: {err}，保留指针", path.display());
-    if !fs::symlink_metadata(path).map_err(io_err)?.is_file() {
-        return Err(format!("原始记录 {} 不是普通文件，保留指针", path.display()).into());
-    }
-    let reader = BufReader::new(fs::File::open(path).map_err(io_err)?);
     let mut start_key = format!("art_cli:{id}:run_started");
     let end_key = format!("art_cli:{id}:run_ended");
     let mut start = None;
     let mut end = None;
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line.map_err(io_err)?;
+    for (idx, line) in run.contents().lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let invalid = |why: &str| {
             CliError::Validation(format!(
                 "{}:{}: {why}，保留指针和原始记录",
-                path.display(),
+                run.path().display(),
                 idx + 1
             ))
         };
-        let event: EventEnvelope = serde_json::from_str(&line)
+        let event: EventEnvelope = serde_json::from_str(line)
             .map_err(|err| invalid(&format!("无法解析运行记录: {err}")))?;
         if event.run_id != id || event.schema_version != SCHEMA_VERSION {
             return Err(invalid("Run ID 或 schema_version 不符"));

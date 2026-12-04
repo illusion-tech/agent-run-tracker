@@ -30,8 +30,8 @@ use agent_run_tracker::schema::{
     PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
 use agent_run_tracker::store::{
-    DoctorReport, GlobalSummary, RunListRow, TaskSummary, TelemetryDb, acquire_run_write_lock,
-    append_event_to_run_file, commit_prepared_run_append, prepare_events_for_run_file,
+    AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, RunListRow, TaskSummary,
+    TelemetryDb, acquire_run_write_lock, commit_prepared_run_append, prepare_events_for_run_file,
     run_file_path, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
@@ -836,7 +836,8 @@ fn handle_run(
             run,
             year_month,
         } => {
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
             let original_oid = oid
                 .or_else(|| current_head_oid(cwd))
                 .ok_or_else(|| CliError::Runtime("无法确定提交 OID：请传入 --oid".to_string()))?;
@@ -855,8 +856,7 @@ fn handle_run(
                     unresolved_reason: None,
                 },
             };
-            let path = append_event_to_run_file(&data_repo, &repo, &ym, &event)
-                .map_err(CliError::Validation)?;
+            let path = target.append(&[event], || Ok(()))?.path;
             if cli.json {
                 println!(
                     "{}",
@@ -911,19 +911,71 @@ fn handle_run(
     }
 }
 
+struct RunTarget {
+    id: String,
+    month: String,
+    root: PathBuf,
+    repo: String,
+    active: Option<ActiveRun>,
+}
+
+impl RunTarget {
+    fn session(&self, cwd: &Path, supplied: Option<String>) -> String {
+        supplied
+            .or_else(|| self.active.as_ref().map(|a| a.session_id.clone()))
+            .or_else(|| load_active_run(cwd).ok().flatten().map(|a| a.session_id))
+            .unwrap_or_else(|| format!("sess_{}", self.id))
+    }
+
+    /// 输入日志可能读取很久。读取后才加锁，并在锁内核验起点、预检和提交。
+    fn append(
+        &self,
+        events: &[EventEnvelope],
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<AppendBatchStats, CliError> {
+        let Self {
+            id,
+            month,
+            root,
+            repo,
+            active,
+        } = self;
+        if let Some(active) = active {
+            let run = ExistingRun::open(root, repo, month, id)?;
+            run_end::check_active_record(&run, active)?;
+            let prepared = run.prepare(events).map_err(CliError::Validation)?;
+            before_commit()?;
+            Ok(prepared.commit()?)
+        } else {
+            // 显式 --run 保留按指定目标建档的行为。
+            let _lock = acquire_run_write_lock(root, repo, month, id)?;
+            let prepared = prepare_events_for_run_file(root, repo, month, id, events)
+                .map_err(CliError::Validation)?;
+            before_commit()?;
+            Ok(commit_prepared_run_append(&prepared)?)
+        }
+    }
+}
+
 fn resolve_run_target(
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
     explicit_run: Option<String>,
     explicit_ym: Option<String>,
-) -> Result<(String, String, PathBuf, String), CliError> {
+) -> Result<RunTarget, CliError> {
     if let Some(run_id) = explicit_run {
         validate_run_id(&run_id).map_err(CliError::Validation)?;
         let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
         let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
         let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
-        return Ok((run_id, ym, data_repo, repo));
+        return Ok(RunTarget {
+            id: run_id,
+            month: ym,
+            root: data_repo,
+            repo,
+            active: None,
+        });
     }
     let active = load_active_run(cwd)?.ok_or_else(|| {
         CliError::Runtime(
@@ -942,7 +994,13 @@ fn resolve_run_target(
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
         return Err(format!("原始记录 {} 不可用，拒绝另建文件", path.display()).into());
     }
-    Ok((active.run_id, active.year_month, root, active.repo))
+    Ok(RunTarget {
+        id: active.run_id.clone(),
+        month: active.year_month.clone(),
+        root,
+        repo: active.repo.clone(),
+        active: Some(active),
+    })
 }
 
 /// Windows 的 C:records 即使与绝对 cwd 拼接也仍依赖当前目录。
@@ -1018,31 +1076,28 @@ fn handle_ingest(
             counter_start,
             year_month,
         } => {
-            let active = load_active_run(cwd).ok().flatten();
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
-            let sess = session
-                .or_else(|| active.map(|a| a.session_id))
-                .unwrap_or_else(|| format!("sess_{run_id}"));
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
+            let sess = target.session(cwd, session);
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(&run_id, "codex", &file)?,
+                None => resolve_or_prepare_producer_id(run_id, "codex", &file)?,
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events = codex::parse_codex_jsonl(
-                &run_id,
+                run_id,
                 &sess,
                 &effective_producer_id,
                 &counter_start,
                 &raw,
             )?;
-            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
-            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
-                .map_err(CliError::Validation)?;
-            if should_persist_producer {
-                persist_producer_id(&run_id, "codex", &file, &effective_producer_id)?;
-            }
-            let stats = commit_prepared_run_append(&prepared)?;
+            let stats = target.append(&events, || {
+                if should_persist_producer {
+                    persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
+                }
+                Ok(())
+            })?;
             if cli.json {
                 println!(
                     "{}",
@@ -1075,26 +1130,23 @@ fn handle_ingest(
             producer_id,
             year_month,
         } => {
-            let active = load_active_run(cwd).ok().flatten();
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
-            let sess = session
-                .or_else(|| active.map(|a| a.session_id))
-                .unwrap_or_else(|| format!("sess_{run_id}"));
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
+            let sess = target.session(cwd, session);
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(&run_id, "claude-code", &file)?,
+                None => resolve_or_prepare_producer_id(run_id, "claude-code", &file)?,
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let events =
-                claude_code::parse_claude_code_jsonl(&run_id, &sess, &effective_producer_id, &raw)?;
-            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
-            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
-                .map_err(CliError::Validation)?;
-            if should_persist_producer {
-                persist_producer_id(&run_id, "claude-code", &file, &effective_producer_id)?;
-            }
-            let stats = commit_prepared_run_append(&prepared)?;
+                claude_code::parse_claude_code_jsonl(run_id, &sess, &effective_producer_id, &raw)?;
+            let stats = target.append(&events, || {
+                if should_persist_producer {
+                    persist_producer_id(run_id, "claude-code", &file, &effective_producer_id)?;
+                }
+                Ok(())
+            })?;
             if cli.json {
                 println!(
                     "{}",
@@ -1134,10 +1186,11 @@ fn handle_ingest(
             finalize,
             year_month,
         } => {
-            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let run_id = &target.id;
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(&run_id, "antigravity", &file)?,
+                None => resolve_or_prepare_producer_id(run_id, "antigravity", &file)?,
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -1149,18 +1202,17 @@ fn handle_ingest(
                 finalize,
             };
             let events = antigravity::parse_antigravity_jsonl_with_filter(
-                &run_id,
+                run_id,
                 &effective_producer_id,
                 &raw,
                 &filter,
             )?;
-            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
-            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
-                .map_err(CliError::Validation)?;
-            if should_persist_producer {
-                persist_producer_id(&run_id, "antigravity", &file, &effective_producer_id)?;
-            }
-            let stats = commit_prepared_run_append(&prepared)?;
+            let stats = target.append(&events, || {
+                if should_persist_producer {
+                    persist_producer_id(run_id, "antigravity", &file, &effective_producer_id)?;
+                }
+                Ok(())
+            })?;
             if cli.json {
                 println!(
                     "{}",

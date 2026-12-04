@@ -77,6 +77,24 @@ end without a matching active pointer. The portable Skill retains its
 [saved-run safeguards](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run)
 for older builds.
 
+### If the data branch changes during an import
+
+Implicit imports and commit links require the original JSONL. After
+parsing the input, ART takes the Run lock and checks the recorded start
+against the pointer. It checks the original bytes again before replacing
+the file or reporting that all events were duplicates. End and pointer
+cleanup also require the original record.
+
+If the file disappears or changes, keep the pointer. Restore the data
+branch containing the original JSONL. Verify it against `art --json run status`
+and retry the same command. Do not create an empty JSONL or
+add `--run` to bypass the check. An explicit import or commit link can
+create a file. A producer ID registered before a failed commit can be
+reused on retry.
+
+Avoid switching data branches while ART is writing. Git does not honor
+the Run lock and can change a path between the final check and rename.
+
 ### Startup and failure recovery
 
 Start, implicit end and `clear-ended` take an exclusive

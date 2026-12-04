@@ -6,7 +6,7 @@
 //!   完整写入并 `sync_all` 后再原子替换目标文件，防止中途短写破坏已有记录。
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,6 +27,11 @@ impl SingleWriterLock {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("创建锁目录 {} 失败: {err}", parent.display()))?;
         }
+        Self::in_existing_dir(lock_path)
+    }
+
+    /// 追加已有记录时，不能为了取锁而重建已移走的数据目录。
+    pub(crate) fn in_existing_dir(lock_path: &Path) -> Result<Self, String> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -59,7 +64,52 @@ impl Drop for SingleWriterLock {
 
 /// 将完整字节内容写入同目录临时文件并原子替换目标路径。
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_bytes_atomic_inner(target, bytes, None)
+    write_bytes_atomic_inner(target, bytes, None, None)
+}
+
+/// 用预检过的原始字节和增量生成临时文件，发布前核对原文件。
+pub(crate) fn append_bytes_atomic(
+    target: &Path,
+    original: &[u8],
+    tail: &[u8],
+) -> Result<(), String> {
+    if tail.is_empty() {
+        return check_original(target, original);
+    }
+    write_bytes_atomic_inner(target, tail, Some(original), None)
+}
+
+/// Git 等其他写入者不遵守 Run 锁。分块核对内容，避免再分配整个 JSONL 的副本。
+pub(crate) fn check_original(target: &Path, expected: &[u8]) -> Result<(), String> {
+    let changed = || {
+        format!(
+            "原始记录 {} 已移走或内容已变化，请核对数据仓分支后重试",
+            target.display()
+        )
+    };
+    let io_err = |err| format!("{}: {err}", changed());
+    let meta = fs::symlink_metadata(target).map_err(io_err)?;
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Err(changed());
+    }
+    let mut file = fs::File::open(target).map_err(io_err)?;
+    let mut buf = [0; 8192];
+    for chunk in expected.chunks(buf.len()) {
+        let dst = &mut buf[..chunk.len()];
+        file.read_exact(dst).map_err(io_err)?;
+        if dst != chunk {
+            return Err(changed());
+        }
+    }
+    // 读完后再看路径，避免仅核对已被移走的文件句柄。
+    let current = fs::symlink_metadata(target).map_err(io_err)?;
+    if !current.is_file()
+        || current.len() != meta.len()
+        || current.modified().ok() != meta.modified().ok()
+    {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 /// 测试用短写故障注入入口：写入 `fail_after_bytes` 字节后模拟中途短写失败并清理临时文件，
@@ -69,20 +119,23 @@ pub fn write_bytes_atomic_short_write_fault(
     bytes: &[u8],
     fail_after_bytes: usize,
 ) -> Result<(), String> {
-    write_bytes_atomic_inner(target, bytes, Some(fail_after_bytes))
+    write_bytes_atomic_inner(target, bytes, None, Some(fail_after_bytes))
 }
 
 fn write_bytes_atomic_inner(
     target: &Path,
     bytes: &[u8],
+    original: Option<&[u8]>,
     fail_after_bytes: Option<usize>,
 ) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|err| format!("创建目录 {} 失败: {err}", parent.display()))?;
+    if original.is_none() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("创建目录 {} 失败: {err}", parent.display()))?;
+    }
 
     let file_name = target
         .file_name()
@@ -91,13 +144,16 @@ fn write_bytes_atomic_inner(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".art-tmp-{file_name}-{}-{seq}", std::process::id()));
 
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| format!("创建临时文件 {} 失败: {err}", tmp_path.display()))?;
     let write_res = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|err| format!("创建临时文件 {} 失败: {err}", tmp_path.display()))?;
-
+        if let Some(prefix) = original {
+            file.write_all(prefix)
+                .map_err(|err| format!("写入原始记录失败: {err}"))?;
+        }
         if let Some(limit) = fail_after_bytes {
             let cut = limit.min(bytes.len());
             file.write_all(&bytes[..cut])
@@ -115,6 +171,10 @@ fn write_bytes_atomic_inner(
             .map_err(|err| format!("刷新临时文件 {} 失败: {err}", tmp_path.display()))?;
         file.sync_all()
             .map_err(|err| format!("同步临时文件 {} 失败: {err}", tmp_path.display()))?;
+        drop(file);
+        if let Some(prefix) = original {
+            check_original(target, prefix)?;
+        }
         Ok(())
     })();
 
