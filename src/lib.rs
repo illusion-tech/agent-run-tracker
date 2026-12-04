@@ -5,6 +5,7 @@ pub mod config;
 pub mod dedup;
 pub mod fs_atomic;
 pub mod git_sync;
+pub mod layout;
 pub mod redaction;
 pub mod run_id;
 pub mod schema;

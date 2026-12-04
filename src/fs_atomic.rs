@@ -8,7 +8,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -124,8 +124,71 @@ pub fn write_bytes_atomic_short_write_fault(
     write_bytes_atomic_inner(target, bytes, None, Some(fail_after_bytes))
 }
 
+#[cfg(target_os = "linux")]
+const ACCESS_ACL: &str = "system.posix_acl_access";
+
+/// 只有 ENODATA 表示没有扩展 ACL。读取失败时不能根据 mode 推断所属组的权限。
+#[cfg(target_os = "linux")]
+fn access_acl(file: &fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    let size = match rustix::fs::fgetxattr_query(file, ACCESS_ACL) {
+        Ok(len) => len,
+        Err(rustix::io::Errno::NODATA) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut acl = vec![0; size];
+    if size == 0 || rustix::fs::fgetxattr(file, ACCESS_ACL, &mut acl[..])? != size {
+        return Err(std::io::Error::other("读取期间访问 ACL 已变化"));
+    }
+    Ok(Some(acl))
+}
+
+#[derive(PartialEq, Eq)]
+struct FileAccess {
+    permissions: fs::Permissions,
+    #[cfg(unix)]
+    owner: (u32, u32),
+    #[cfg(target_os = "linux")]
+    acl: Option<Vec<u8>>,
+}
+
+impl FileAccess {
+    fn read(file: &fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            #[cfg(not(unix))]
+            permissions: meta.permissions(),
+            #[cfg(unix)]
+            permissions: fs::Permissions::from_mode(meta.mode() & 0o777),
+            #[cfg(unix)]
+            owner: (meta.uid(), meta.gid()),
+            #[cfg(target_os = "linux")]
+            acl: access_acl(file)?,
+        })
+    }
+
+    #[cfg(unix)]
+    fn apply(&self, file: &fs::File) -> std::io::Result<()> {
+        let meta = file.metadata()?;
+        if self.owner != (meta.uid(), meta.gid()) {
+            std::os::unix::fs::fchown(file, Some(self.owner.0), Some(self.owner.1))?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(acl) = &self.acl {
+            rustix::fs::fsetxattr(file, ACCESS_ACL, acl, rustix::fs::XattrFlags::empty())?;
+        } else if access_acl(file)?.is_some() {
+            // 目录默认 ACL 可能引入原文件未授权的命名用户或组。
+            rustix::fs::fremovexattr(file, ACCESS_ACL)?;
+        }
+        file.set_permissions(self.permissions.clone())?;
+        if Self::read(file)? != *self {
+            return Err(std::io::Error::other("临时文件的访问权限与原文件不一致"));
+        }
+        Ok(())
+    }
+}
+
 /// rename 只要求父目录可写。先以不截断的方式打开现有普通文件，由系统核验写权限。
-fn replacement_permissions(target: &Path) -> Result<Option<fs::Permissions>, String> {
+fn replacement_permissions(target: &Path) -> Result<Option<FileAccess>, String> {
     let meta = match fs::symlink_metadata(target) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -143,11 +206,9 @@ fn replacement_permissions(target: &Path) -> Result<Option<fs::Permissions>, Str
         .write(true)
         .open(target)
         .map_err(|err| format!("无法写入目标文件 {}: {err}", target.display()))?;
-    let permissions = file
-        .metadata()
-        .map_err(|err| format!("读取目标文件 {} 的权限失败: {err}", target.display()))?
-        .permissions();
-    Ok(Some(permissions))
+    FileAccess::read(&file)
+        .map(Some)
+        .map_err(|err| format!("读取目标文件 {} 的权限失败: {err}", target.display()))
 }
 
 fn write_bytes_atomic_inner(
@@ -176,14 +237,20 @@ fn write_bytes_atomic_inner(
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if let Some(perms) = &permissions {
-        // 临时文件从创建起就不能比已有文件更宽松。
-        options.mode(perms.mode() & 0o777);
+    if permissions.is_some() {
+        // mode 的组权限可能代表 ACL 掩码。还原访问规则前，禁止通过路径打开临时文件。
+        options.mode(0o000);
     }
     let mut file = options
         .open(&tmp_path)
         .map_err(|err| format!("创建临时文件 {} 失败: {err}", tmp_path.display()))?;
     let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        if let Some(access) = &permissions {
+            access
+                .apply(&file)
+                .map_err(|err| format!("保留目标文件 {} 的权限失败: {err}", target.display()))?;
+        }
         if let Some(prefix) = original {
             file.write_all(prefix)
                 .map_err(|err| format!("写入原始记录失败: {err}"))?;
@@ -203,12 +270,6 @@ fn write_bytes_atomic_inner(
             .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp_path.display()))?;
         file.flush()
             .map_err(|err| format!("刷新临时文件 {} 失败: {err}", tmp_path.display()))?;
-        #[cfg(unix)]
-        if let Some(perms) = &permissions {
-            // 恢复创建时被 umask 屏蔽的读写执行位。
-            file.set_permissions(fs::Permissions::from_mode(perms.mode() & 0o777))
-                .map_err(|err| format!("保留目标文件 {} 的权限失败: {err}", target.display()))?;
-        }
         file.sync_all()
             .map_err(|err| format!("同步临时文件 {} 失败: {err}", tmp_path.display()))?;
         drop(file);

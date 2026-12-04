@@ -23,6 +23,7 @@ use agent_run_tracker::config::{
     resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::layout::{repo_key, repos_dir};
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::run_id::{generate_run_id, validate_run_id};
 use agent_run_tracker::schema::{
@@ -546,7 +547,8 @@ fn load_db_for_query(
     db_opt: Option<&Path>,
     cfg: &UserConfig,
 ) -> Result<(TelemetryDb, usize), CliError> {
-    let repo_dir = data_repo.join("data").join("v1").join("repos").join(repo);
+    let repos = repos_dir(data_repo);
+    let repo_dir = repos.join(repo_key(&repos, repo)?);
     let effective_db = db_opt
         .map(Path::to_path_buf)
         .or_else(|| cfg.default_db_path.clone());
@@ -583,6 +585,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             repo,
             db,
         } => {
+            let repo = repo_key(&repos_dir(&data_repo), &repo)?;
             let new_cfg = UserConfig {
                 default_data_repo: Some(data_repo.clone()),
                 default_repo: Some(repo.clone()),
@@ -741,8 +744,11 @@ fn handle_run(
             let worktree = ActiveRunLock::acquire(cwd)?;
             worktree.require_idle()?;
             let requested = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
+            let repo = repo_key(
+                &repos_dir(&requested),
+                &resolve_repo_name(cli.repo.as_deref(), cfg),
+            )?;
             let data_repo = prepare_start_root(&requested)?;
-            let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
             let ym = year_month.unwrap_or_else(|| utc_year_month(started_at_ms));
@@ -978,7 +984,10 @@ fn resolve_run_target(
     if let Some(run_id) = explicit_run {
         validate_run_id(&run_id).map_err(CliError::Validation)?;
         let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
-        let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
+        let repo = repo_key(
+            &repos_dir(&data_repo),
+            &resolve_repo_name(cli.repo.as_deref(), cfg),
+        )?;
         let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
         return Ok(RunTarget {
             id: run_id,
@@ -1076,9 +1085,6 @@ fn active_data_root(
     if month.is_some_and(|m| m != active.year_month) {
         return Err(format!("--year-month 与 {id} 的活动指针不匹配").into());
     }
-    if cli.repo.as_ref().is_some_and(|r| *r != active.repo) {
-        return Err(format!("--repo 与 {id} 的活动指针不匹配").into());
-    }
     let saved = cwd.join(&active.data_repo);
     // v0.2.1 可能留下 C:records。仅在结束或清理时允许按当前目录解析，
     // 不使用另一个盘符的隐式当前目录。随后仍需核对绝对路径和完整的运行归属。
@@ -1092,6 +1098,13 @@ fn active_data_root(
         ).into());
     }
     let root = canonical_root(&saved)?;
+    let repos = repos_dir(&root);
+    let active_key = repo_key(&repos, &active.repo)?;
+    if let Some(selected) = &cli.repo
+        && repo_key(&repos, selected)? != active_key
+    {
+        return Err(format!("--repo 与 {id} 的活动指针不匹配").into());
+    }
     if let Some(selected) = &cli.data_repo {
         let selected = run_data_root(cwd, selected)?;
         if selected != root && canonical_root(&selected)? != root {
@@ -1374,7 +1387,10 @@ fn handle_sync(
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
-    let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
+    let repo = repo_key(
+        &repos_dir(&data_repo),
+        &resolve_repo_name(cli.repo.as_deref(), cfg),
+    )?;
 
     match action {
         SyncCommand::Pr {
