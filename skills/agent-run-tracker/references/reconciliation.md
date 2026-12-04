@@ -76,9 +76,58 @@ again. Local validation does not grant permission to share.
 Parameter errors can produce plain stderr even with `--json`. Keep diagnostic
 text local. Never bypass a failed check by changing an ID.
 
-For a deliberate operation on a saved run, verify the original record first.
-Pass both global destination flags and `--run "$run" --year-month "$month"`
-to the run-scoped command. Explicit `--run` bypasses the active destination
-and otherwise defaults to the current UTC month. In 0.2.1 explicit
-`run end --run` leaves the worktree pointer untouched. To finish the verified
-active run, use the ordinary end command without `--run`.
+## Recover a saved run
+
+Locate the original JSONL file under the approved data root. Verify
+`$repo`, `$month` and `$run` against its path. Find the single matching
+`run_started` event and check the task and harness. Read its `session_id`
+and `started_at_ms`. Stop if the record is missing or ambiguous.
+Explicit `--run` bypasses the active destination and defaults to the current
+UTC month if `--year-month` is omitted.
+
+### Link a commit
+
+Check for an existing link first. Supply the original commit OID explicitly.
+Use `--role contributing` for a supporting run.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json run link-commit --oid "$oid" --run "$run" --year-month "$month"
+```
+
+### Import or replay a log
+
+For `codex` or `claude-code`, set `$session` to the verified `session_id`
+from `run_started`. In 0.2.1, omitting `--session` can borrow a different
+active run's session or generate a fallback, even with `--run`. For a
+replay, compare `$session` with prior `counter_stream.owner_id` values for
+this source where present. Stop if the session or producer differs or
+cannot be verified. Preserve the [source boundaries and producer identity](ingestion.md),
+including any original `--producer-id` and Codex `--counter-start` overrides.
+
+```sh
+art --json ingest inspect "$adapter" --file "$log" --run "$run" --session "$session"
+```
+
+Only import after the preview passes the checks in the ingestion guide.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json ingest "$adapter" --file "$log" --run "$run" --year-month "$month" --session "$session"
+```
+
+Antigravity imports have no `--session` option. Reuse the original range
+for preview and import, with the same explicit destination, run and month
+on import. For an identical replay, expect zero new events. Verify any
+other active pointer stayed unchanged.
+
+### End the run
+
+If `run_ended` already exists, do not end again. Otherwise check
+`art --json run status` in the original worktree. Require the original
+repository, data root, month, run ID, session and `started_at_ms` to match
+before [ending the active run](ingestion.md#finish-once) without `--run`.
+
+**If the pointer is missing, unreadable or mismatched, stop.** Preserve
+the record and report the run as unclosed until its original start can be
+recovered. Never recreate the pointer or use `run end --run` as a fallback.
+Without a matching active ID, 0.2.1 can write `run_wall_time_ms = 0` and
+still pass validation. Explicit ending also leaves the pointer untouched.

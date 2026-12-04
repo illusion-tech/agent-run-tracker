@@ -12,22 +12,42 @@ publish. Leave consent, commit conventions and external issue creation to the
 project. If tracking is declined, skip it. If authorization or destination is
 unclear, pause tracking and continue the underlying task.
 
+## Check or install the CLI
+
+Check `art --version` and the relevant subcommand's `--help`. If the CLI is
+missing and installation is authorized, use Git with SHA-256 support and
+Cargo. Set `$rev` to the approved full commit ID and `$src` to a new absolute
+checkout path outside the business and data repositories. Stop on any error.
+
+```sh
+git clone --no-checkout https://github.com/illusion-tech/agent-run-tracker.git "$src"
+git -C "$src" switch --detach "$rev"
+git -C "$src" rev-parse HEAD
+```
+
+Only build if the printed ID equals `$rev`. Git handles the SHA-256 checkout.
+Cargo installs from that local directory.
+
+```sh
+cargo install --locked --path "$src"
+art --version
+```
+
+Check that the installed binary is on PATH and reports the expected version.
+Do not replace an existing executable without permission.
+
 ## Bind the worktree and destination
 
-1. Check `art --version` and the relevant subcommand's `--help`. If missing
-   and installation is authorized, install from an approved commit with
-   `cargo install --locked --git https://github.com/illusion-tech/agent-run-tracker --rev "$rev"`
-   and recheck. Do not replace an existing executable without permission.
-2. In the business worktree, check `git rev-parse --show-toplevel` and
+1. In the business worktree, check `git rev-parse --show-toplevel` and
    `git rev-parse --git-dir`. Inspect `ART_REPO`, `ART_DATA_REPO` and the
    defaults in `ART_CONFIG` or `~/.config/art/config.json` locally.
-3. Set `$repo` to the approved single directory name for this project.
+2. Set `$repo` to the approved single directory name for this project.
    Reject empty names, path separators, `.` and `..`. Set `$data` to the
    resolved local data root outside the business tree. Once the destination
    and visibility are approved, create a missing directory or clone the
    designated data repository. The task ID does not select the destination.
    Pass both flags at start, sync and report even when user defaults exist.
-4. Explicit flags work without initialization. Only to save new, authorized
+3. Explicit flags work without initialization. Only to save new, authorized
    defaults, run `art init --data-repo "$data" --repo "$repo"`. This replaces
    the selected config. Preserve existing defaults when switching projects.
    Keep the config and its sibling `producers.json` private and outside both
@@ -54,7 +74,8 @@ art --repo "$repo" --data-repo "$data" --json run start --task "$task" --role "$
 art --json run status
 ```
 
-Keep the verified `run_id` and `year_month` for recovery. IDs are `run_` plus
+Keep `run_id`, `year_month`, `session_id` and `started_at_ms` locally for
+[recovery](references/reconciliation.md#recover-a-saved-run). IDs are `run_` plus
 26 lowercase Crockford Base32 digits, with the first in `0`–`7` and no
 `i`, `l`, `o` or `u`. If the pointer is missing or differs after start,
 stop and reconcile the returned record before retrying.
@@ -66,8 +87,9 @@ stop and reconcile the returned record before retrying.
   Add `--role contributing` for a supporting run. Use the returned
   `Agent-Run:` trailer only where project policy permits it.
 - [Inspect, import and end the run](references/ingestion.md), including
-  failed or cancelled attempts. Keep unknown metrics `null`. A successful
-  task can have partial telemetry.
+  failed or cancelled attempts. Never end a run without its matching
+  active pointer. Keep unknown metrics `null`. A successful task can have
+  partial telemetry.
 - [Validate, sync and report](references/reconciliation.md) for PRs,
   tasks without PRs, cache rebuilds, errors and recovery.
 

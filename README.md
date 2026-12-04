@@ -46,9 +46,12 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
 
 ## Quick start
 
-Run `art --version` to check for an existing CLI. To install it from a
-reviewed checkout, run `cargo install --locked --path .` there. No Cargo
-dependency is needed in the project you want to track.
+Check `art --version`. If the CLI is missing, follow the
+[installation steps](skills/agent-run-tracker/SKILL.md#check-or-install-the-cli).
+Use Git to check out an approved commit, then run
+`cargo install --locked --path "$src"` against that directory. This avoids
+[Cargo's SHA-256 Git limitation](https://github.com/rust-lang/cargo/issues/14942).
+The project you track needs no Cargo dependency.
 
 In that project's Git worktree, check `art --json run status`. Follow the
 [run workflow](skills/agent-run-tracker/SKILL.md) to bind the project and data
@@ -59,13 +62,17 @@ You can read it directly without installing a Skill.
 ## Install the Agent Skill
 
 The Skill targets `art 0.2.1`. The `v0.2.1` tag predates the Skill.
-Choose a reviewed release or full commit ID **containing the Skill** for
-`$rev` and a new checkout directory for `$src`. Stop if either command fails.
+Set `$rev` to a reviewed full commit ID **containing the Skill** and `$src`
+to a new absolute checkout path. For a release, use the commit its tag
+points to. Reuse the verified checkout if you just installed the CLI.
 
 ```sh
 git clone --no-checkout https://github.com/illusion-tech/agent-run-tracker.git "$src"
 git -C "$src" switch --detach "$rev"
+git -C "$src" rev-parse HEAD
 ```
+
+Stop if any command fails or the printed ID differs from `$rev`.
 
 ### Direct installation in any Git project
 

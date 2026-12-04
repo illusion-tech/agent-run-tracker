@@ -1,7 +1,9 @@
 # Import only this run
 
-Use the verified active run in the business worktree. Keep `$log` in
-private storage. Match the export format as well as the harness name.
+These commands use the verified active run in the business worktree.
+For a different or missing pointer, follow
+[saved-run recovery](reconciliation.md#recover-a-saved-run).
+Keep `$log` private. Match the export format as well as the harness name.
 
 | Adapter | Usable source | Boundary check |
 | --- | --- | --- |
@@ -55,9 +57,11 @@ the log or changing producer IDs can cause double counting. Stop on conflicts.
 
 ## Finish once
 
+Recheck `art --json run status` in the original worktree. Require the saved
+destination, month, run ID, session ID and start time to match. If the
+pointer is missing, unreadable or different, **do not end the run**.
 Set `$status` to the actual outcome, one of `succeeded`, `failed`,
-`cancelled`, `aborted` or `incomplete`. After verifying the active ID, choose
-**one** end command.
+`cancelled`, `aborted` or `incomplete`. Choose **one** end command.
 
 For confirmed coverage, use `art --json run end --status "$status" --completeness complete`.
 The CLI defaults to `complete` even when no usage was imported.
