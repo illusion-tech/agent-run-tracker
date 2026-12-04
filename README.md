@@ -39,9 +39,9 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     task                   Record no-PR task closure state into tasks/<bucket>/task-<n>.json
     rebuild                Rebuild local SQLite derived cache from JSONL source of truth
   report
-    task <TASK_ID>         Task-level token, effort, tool-time, coverage & run breakdown
-    summary                Global cross-task summary and model/effort distribution
-    doctor                 Diagnose completeness gaps and unresolved main commits
+    task <TASK_ID>         Task-level PR rework, token, effort, tool-time & run coverage
+    summary                Cross-task counts, PR rework and model/effort distribution
+    doctor                 Find run gaps, unresolved commits and unknown PR rework counts
   validate [DATA_REPO]     Validate JSONL schema, redaction rules, and ingest_event_id uniqueness
 ```
 

@@ -280,7 +280,9 @@ pub struct PrSyncRecord {
     pub pr_number: u64,
     pub task_id: Option<String>,
     pub merged: bool,
-    pub review_rework_rounds: u32,
+    /// 评审返工轮次。字段必须存在，未采集写入 `null`。
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub review_rework_rounds: Option<u32>,
     pub first_review_passed: Option<bool>,
     pub commit_mappings: Vec<CommitOidMapping>,
 }

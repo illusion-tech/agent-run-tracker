@@ -311,11 +311,10 @@ pub fn write_pr_sync_file(
         .join(repo_name)
         .join("prs")
         .join(bucket);
-    fs::create_dir_all(&dir).map_err(|err| format!("创建 prs 目录失败: {err}"))?;
     let path = dir.join(format!("pr-{}.json", record.pr_number));
     let text =
         serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
-    fs::write(&path, format!("{text}\n")).map_err(|err| format!("写入 PR 记录失败: {err}"))?;
+    write_bytes_atomic(&path, format!("{text}\n").as_bytes())?;
     Ok(path)
 }
 
@@ -360,6 +359,16 @@ pub struct RunListRow {
     pub wall_time_ms: Option<u64>,
 }
 
+/// 按 PR 计数，避免同一 PR 的多个提交或 Run 重复计入返工。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PrReworkSummary {
+    pub zero_round_prs: usize,
+    pub reworked_prs: usize,
+    pub unknown_prs: usize,
+    /// 已采集轮次之和。没有已知样本时为 `None`。
+    pub observed_rounds: Option<u64>,
+}
+
 /// 按 Task 汇总的可信统计视图。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskSummary {
@@ -368,6 +377,7 @@ pub struct TaskSummary {
     pub complete_runs: usize,
     pub failed_or_cancelled_runs: usize,
     pub no_commit_runs: usize,
+    pub pr_rework: PrReworkSummary,
     /// 完整总量（若任意纳入汇总的 Run 缺失初始基线或用量未知，则为 `None`）。
     pub input_tokens: Option<u64>,
     /// 已观测净增量（即便缺失初始基线、完整总量未知时，仍保留已确认的观测增量）。
@@ -407,6 +417,7 @@ pub struct TaskSummary {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GlobalSummary {
     pub total_tasks: usize,
+    pub pr_rework: PrReworkSummary,
     pub total_runs: usize,
     pub complete_runs: usize,
     pub failed_or_cancelled_runs: usize,
@@ -420,6 +431,15 @@ pub struct GlobalSummary {
 pub struct DoctorReport {
     pub completeness_gaps: Vec<CompletenessGap>,
     pub unresolved_commits: Vec<UnresolvedCommit>,
+    pub missing_rework_rounds: Vec<PrReworkGap>,
+}
+
+/// 未采集评审返工轮次的 PR。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PrReworkGap {
+    pub repo: String,
+    pub pr_number: u64,
+    pub task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -541,6 +561,13 @@ impl TelemetryDb {
                     ended_at_ms INTEGER,
                     completeness TEXT NOT NULL,
                     gap_reason TEXT
+                );
+                CREATE TABLE IF NOT EXISTS pr_reviews (
+                    repo TEXT NOT NULL,
+                    pr_number INTEGER NOT NULL,
+                    task_id TEXT,
+                    review_rework_rounds INTEGER,
+                    PRIMARY KEY (repo, pr_number)
                 );
                 CREATE TABLE IF NOT EXISTS commit_links (
                     run_id TEXT NOT NULL,
@@ -898,23 +925,43 @@ impl TelemetryDb {
         Ok(())
     }
 
+    /// 一次同步同时更新 PR 评审记录和该 PR 的全部提交映射。
     pub fn apply_pr_sync(&self, record: &PrSyncRecord) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("开始 PR 同步事务失败: {err}"))?;
+        let pr_number = record.pr_number as i64;
+        tx.execute(
+            "INSERT INTO pr_reviews (repo, pr_number, task_id, review_rework_rounds)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repo, pr_number) DO UPDATE SET
+                 task_id = excluded.task_id,
+                 review_rework_rounds = excluded.review_rework_rounds",
+            params![
+                record.repo,
+                pr_number,
+                record.task_id,
+                record.review_rework_rounds
+            ],
+        )
+        .map_err(|err| format!("写入 PR 评审记录失败: {err}"))?;
         for mapping in &record.commit_mappings {
-            self.conn
-                .execute(
-                    "UPDATE commit_links
-                     SET main_oid = ?2, pr_number = ?3, unresolved_reason = ?4
-                     WHERE original_oid = ?1",
-                    params![
-                        mapping.original_oid,
-                        mapping.main_oid,
-                        record.pr_number as i64,
-                        mapping.unresolved_reason,
-                    ],
-                )
-                .map_err(|err| format!("回填 commit_links.main_oid 失败: {err}"))?;
+            tx.execute(
+                "UPDATE commit_links
+                 SET main_oid = ?2, pr_number = ?3, unresolved_reason = ?4
+                 WHERE original_oid = ?1",
+                params![
+                    mapping.original_oid,
+                    mapping.main_oid,
+                    pr_number,
+                    mapping.unresolved_reason,
+                ],
+            )
+            .map_err(|err| format!("回填 commit_links.main_oid 失败: {err}"))?;
         }
-        Ok(())
+        tx.commit()
+            .map_err(|err| format!("提交 PR 同步事务失败: {err}"))
     }
 
     pub fn commit_link_main_oid(
@@ -1008,6 +1055,27 @@ impl TelemetryDb {
             .map_err(|err| format!("读取 list_runs 失败: {err}"))
     }
 
+    fn pr_rework_summary(&self, task_id: Option<&str>) -> Result<PrReworkSummary, String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FILTER (WHERE review_rework_rounds = 0),
+                        COUNT(*) FILTER (WHERE review_rework_rounds > 0),
+                        COUNT(*) FILTER (WHERE review_rework_rounds IS NULL),
+                        SUM(review_rework_rounds)
+                 FROM pr_reviews WHERE ?1 IS NULL OR task_id = ?1",
+                [task_id],
+                |row| {
+                    Ok(PrReworkSummary {
+                        zero_round_prs: row.get(0)?,
+                        reworked_prs: row.get(1)?,
+                        unknown_prs: row.get(2)?,
+                        observed_rounds: row.get(3)?,
+                    })
+                },
+            )
+            .map_err(|err| format!("汇总 PR 评审返工轮次失败: {err}"))
+    }
+
     /// 全局汇总（`art report summary`）。
     pub fn global_summary(&self) -> Result<GlobalSummary, String> {
         let total_tasks: i64 = self
@@ -1075,6 +1143,7 @@ impl TelemetryDb {
 
         Ok(GlobalSummary {
             total_tasks: total_tasks as usize,
+            pr_rework: self.pr_rework_summary(None)?,
             total_runs: total_runs as usize,
             complete_runs: complete_runs as usize,
             failed_or_cancelled_runs: failed_or_cancelled_runs as usize,
@@ -1130,9 +1199,29 @@ impl TelemetryDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("解析未解析提交失败: {err}"))?;
 
+        let mut pr_stmt = self
+            .conn
+            .prepare(
+                "SELECT repo, pr_number, task_id FROM pr_reviews
+                 WHERE review_rework_rounds IS NULL ORDER BY repo, pr_number",
+            )
+            .map_err(|err| format!("查询 PR 评审返工缺口失败: {err}"))?;
+        let missing_rework_rounds = pr_stmt
+            .query_map([], |row| {
+                Ok(PrReworkGap {
+                    repo: row.get(0)?,
+                    pr_number: row.get::<_, i64>(1)? as u64,
+                    task_id: row.get(2)?,
+                })
+            })
+            .map_err(|err| format!("读取 PR 评审返工缺口失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("解析 PR 评审返工缺口失败: {err}"))?;
+
         Ok(DoctorReport {
             completeness_gaps,
             unresolved_commits,
+            missing_rework_rounds,
         })
     }
 
@@ -1628,6 +1717,7 @@ impl TelemetryDb {
 
         Ok(TaskSummary {
             task_id: task_id.to_string(),
+            pr_rework: self.pr_rework_summary(Some(task_id))?,
             total_runs: runs.len(),
             complete_runs,
             failed_or_cancelled_runs,

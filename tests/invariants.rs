@@ -445,17 +445,26 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
     ])
     .unwrap();
 
-    db.apply_pr_sync(&PrSyncRecord {
+    let mut record = PrSyncRecord {
         schema_version: SCHEMA_VERSION,
         repo: "laneflow".to_string(),
         pr_number: 99,
         task_id: Some("gh:illusion-tech/laneflow#1683".to_string()),
         merged: true,
-        review_rework_rounds: 0,
+        review_rework_rounds: None,
         first_review_passed: Some(true),
         commit_mappings: mappings,
-    })
-    .unwrap();
+    };
+    db.apply_pr_sync(&record).unwrap();
+    let rework = db.global_summary().unwrap().pr_rework;
+    assert_eq!(rework.unknown_prs, 1);
+    assert_eq!(rework.observed_rounds, None);
+    record.review_rework_rounds = Some(0);
+    db.apply_pr_sync(&record).unwrap();
+    let rework = db.global_summary().unwrap().pr_rework;
+    assert_eq!(rework.zero_round_prs, 1);
+    assert_eq!(rework.unknown_prs, 0);
+    assert_eq!(rework.observed_rounds, Some(0));
 
     assert_eq!(
         db.commit_link_main_oid(&run_primary, &oid_a)
