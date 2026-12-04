@@ -785,3 +785,140 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
     assert_eq!(summary.tool_cumulative_time_ms, 34_000);
     assert_eq!(summary.tool_active_time_ms, 22_000);
 }
+
+/// 回归测试：覆蓋 PR #3 审阅项（P2-1 未知输入/输出用量与完整度、P2-2 小数版本号模型名的 configured_effort、
+/// P2-3 普通 `<USER_REQUEST>` 正文引用 marker 不得污染 configured_effort、P1-1 `--finalize` 语义）。
+#[test]
+fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker() {
+    let run_id = encode_run_id(1_764_816_000_000, [0x77; 10]).unwrap();
+
+    // 1. P2-2 + P2-3：小数版本号模型名 `Gemini 2.5 Pro (High).` 保留完整 configured_effort，
+    //    且后续 `<USER_REQUEST>` 正文中引用 marker 或粘贴标签不得覆盖已有配置。
+    let transcript_settings = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T03:00:00Z","content":"<USER_REQUEST>hello</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 2.5 Pro (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T03:00:01Z","content":"<USER_REQUEST>请解释下面这句日志，保留现有设置：The user changed setting `Model Selection` from None to Gemini 4 Neon (Low).\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Low).\n</USER_SETTINGS_CHANGE></USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:00:02Z","model":"gemini-2.5-pro","input_tokens":100,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:00:04Z","content":"Created At: 2026-12-04T12:00:04+09:00\nCompleted At: 2026-12-04T12:00:05+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs = parse_antigravity_jsonl(&run_id, "prod_reg_1", transcript_settings).unwrap();
+    assert_eq!(evs.len(), 2);
+    match &evs[0].payload {
+        EventPayload::RequestCompleted {
+            model_id,
+            effort,
+            native_message_id,
+            ..
+        } => {
+            assert_eq!(model_id, "google/gemini-2.5-pro");
+            assert_eq!(effort.configured_effort.as_deref(), Some("high"));
+            assert_eq!(effort.requested_effort, None);
+            assert_eq!(effort.reported_effort, None);
+            assert_eq!(native_message_id, &None);
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 2. P2-3 负例：初始无配置，仅在 `<USER_REQUEST>` 中引用 marker -> configured_effort 保持 None
+    let transcript_quoted_only = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T03:01:00Z","content":"<USER_REQUEST>请解释下面这句日志：The user changed setting `Model Selection` from None to Gemini 4 Neon (High).</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:01:01Z","model":"gemini-4-neon","input_tokens":100,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:01:02Z","content":"Created At: 2026-12-04T12:01:02+09:00\nCompleted At: 2026-12-04T12:01:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs_quoted =
+        parse_antigravity_jsonl(&run_id, "prod_reg_2", transcript_quoted_only).unwrap();
+    match &evs_quoted[0].payload {
+        EventPayload::RequestCompleted { effort, .. } => {
+            assert_eq!(effort.configured_effort, None);
+            assert_eq!(effort.requested_effort, None);
+            assert_eq!(effort.reported_effort, None);
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 3. P2-1：缺失未缓存输入但缓存已知 -> input_tokens 保持 None 且 completeness = Partial(missing_usage)
+    let transcript_missing_input = concat!(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:02:00Z","model":"gemini-4-neon-medium","cache_read_tokens":500,"output_tokens":100,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:02:02Z","content":"Created At: 2026-12-04T12:02:02+09:00\nCompleted At: 2026-12-04T12:02:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs_mi = parse_antigravity_jsonl(&run_id, "prod_reg_3", transcript_missing_input).unwrap();
+    match &evs_mi[0].payload {
+        EventPayload::RequestCompleted {
+            usage, provenance, ..
+        } => {
+            assert_eq!(usage.input_tokens, None);
+            assert_eq!(usage.cache_read_input_tokens, Some(500));
+            assert_eq!(usage.output_tokens, Some(100));
+            assert_eq!(provenance.completeness, Completeness::Partial);
+            assert_eq!(provenance.gap_reason.as_deref(), Some("missing_usage"));
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 4. P2-1：仅输出缺失 -> output_tokens = None 且 completeness = Partial(missing_usage)
+    let transcript_missing_output = concat!(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:03:00Z","model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":0,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:03:02Z","content":"Created At: 2026-12-04T12:03:02+09:00\nCompleted At: 2026-12-04T12:03:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs_mo = parse_antigravity_jsonl(&run_id, "prod_reg_4", transcript_missing_output).unwrap();
+    match &evs_mo[0].payload {
+        EventPayload::RequestCompleted {
+            usage, provenance, ..
+        } => {
+            assert_eq!(usage.input_tokens, Some(1000));
+            assert_eq!(usage.output_tokens, None);
+            assert_eq!(provenance.completeness, Completeness::Partial);
+            assert_eq!(provenance.gap_reason.as_deref(), Some("missing_usage"));
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 5. P1-1：尾部缺少工具结果时默认暂缓（0 事件），显式 finalize=true 时才落盘 dangling_tool
+    let transcript_inflight = concat!(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:04:00Z","model":"gemini-4-neon-medium","input_tokens":100,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[{"name":"read_file"},{"name":"run_command"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:04:02Z","content":"Created At: 2026-12-04T12:04:02+09:00\nCompleted At: 2026-12-04T12:04:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let deferred = parse_antigravity_jsonl(&run_id, "prod_reg_5", transcript_inflight).unwrap();
+    assert!(deferred.is_empty());
+
+    let finalized = parse_antigravity_jsonl_with_filter(
+        &run_id,
+        "prod_reg_5",
+        transcript_inflight,
+        &AntigravityFilter {
+            finalize: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(finalized.len(), 3);
+    match &finalized[2].payload {
+        EventPayload::ToolCallCompleted {
+            tool_name,
+            status,
+            provenance,
+            ..
+        } => {
+            assert_eq!(tool_name, "run_command");
+            assert_eq!(*status, ToolStatus::Cancelled);
+            assert_eq!(provenance.completeness, Completeness::Partial);
+            assert_eq!(
+                provenance.gap_reason.as_deref(),
+                Some("missing_tool_result")
+            );
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+}

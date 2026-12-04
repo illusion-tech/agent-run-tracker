@@ -336,18 +336,21 @@ enum IngestCommand {
         /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 可选：仅导入 `step_index >= from_step` 的步骤（长会话切分）。
+        /// 可选：按 `PLANNER_RESPONSE` 步号筛选，仅导入 `step_index >= from_step` 的请求及其关联工具组。
         #[arg(long)]
         from_step: Option<u64>,
-        /// 可选：仅导入 `step_index <= to_step` 的步骤（长会话切分）。
+        /// 可选：按 `PLANNER_RESPONSE` 步号筛选，仅导入 `step_index <= to_step` 的请求及其关联工具组（关联工具步号可越过上界）。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：仅导入 `created_at_ms >= since_ms` 的步骤（Unix 毫秒）。
+        /// 可选：按 `PLANNER_RESPONSE.created_at_ms` 筛选，仅导入 `>= since_ms` 的请求及其关联工具组（Unix 毫秒）。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：仅导入 `created_at_ms <= until_ms` 的步骤（Unix 毫秒）。
+        /// 可选：按 `PLANNER_RESPONSE.created_at_ms` 筛选，仅导入 `<= until_ms` 的请求及其关联工具组（关联工具时间可越过上界）。
         #[arg(long)]
         until_ms: Option<i64>,
+        /// 将文件末尾仍缺少工具结果的 `PLANNER_RESPONSE` 视为已终结并落盘（仅用于确认不再增长的中断日志）。
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
@@ -366,18 +369,21 @@ enum IngestCommand {
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
-        /// 可选：Antigravity 适配器仅预检 `step_index >= from_step` 的步骤。
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `>= from_step` 的请求组。
         #[arg(long)]
         from_step: Option<u64>,
-        /// 可选：Antigravity 适配器仅预检 `step_index <= to_step` 的步骤。
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：Antigravity 适配器仅预检 `created_at_ms >= since_ms` 的步骤。
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `>= since_ms` 的请求组。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：Antigravity 适配器仅预检 `created_at_ms <= until_ms` 的步骤。
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `<= until_ms` 的请求组。
         #[arg(long)]
         until_ms: Option<i64>,
+        /// 可选：Antigravity 适配器将文件末尾未齐备工具结果的请求视为已终结。
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
     },
 }
 
@@ -1044,6 +1050,7 @@ fn handle_ingest(
             to_step,
             since_ms,
             until_ms,
+            finalize,
             year_month,
         } => {
             let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
@@ -1058,6 +1065,7 @@ fn handle_ingest(
                 to_step,
                 since_ms,
                 until_ms,
+                finalize,
             };
             let events = antigravity::parse_antigravity_jsonl_with_filter(
                 &run_id,
@@ -1111,6 +1119,7 @@ fn handle_ingest(
             to_step,
             since_ms,
             until_ms,
+            finalize,
         } => {
             validate_run_id(&run).map_err(CliError::Validation)?;
             let raw = fs::read_to_string(&file)
@@ -1128,6 +1137,7 @@ fn handle_ingest(
                         to_step,
                         since_ms,
                         until_ms,
+                        finalize,
                     };
                     antigravity::parse_antigravity_jsonl_with_filter(
                         &run,

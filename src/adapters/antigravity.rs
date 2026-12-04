@@ -38,17 +38,25 @@ pub const ADAPTER_VERSION: &str = "antigravity-transcript-0.1";
 
 const KNOWN_EFFORT_SUFFIXES: &[&str] = &["minimal", "medium", "xhigh", "high", "low"];
 
-/// 长会话按步号或时间戳切分导入范围的可选过滤条件。
+/// 长会话按 `PLANNER_RESPONSE` 请求步骤切分导入范围与尾部最终化策略的可选配置。
+///
+/// 过滤条件以 `PLANNER_RESPONSE` 的 `step_index` / `created_at_ms` 为选择单位：
+/// 命中范围的请求会连同其配对的关联工具调用（`GENERIC`）作为整组一起导入（即使某关联工具
+/// 的 `step_index` 或时间戳跨过上界），保证请求与工具归属完整。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AntigravityFilter {
-    /// 仅包含 `step_index >= from_step` 的步骤（含边界）。
+    /// 仅包含 `PLANNER_RESPONSE.step_index >= from_step` 的请求组（含边界）。
     pub from_step: Option<u64>,
-    /// 仅包含 `step_index <= to_step` 的步骤（含边界）。
+    /// 仅包含 `PLANNER_RESPONSE.step_index <= to_step` 的请求组（含边界）。
     pub to_step: Option<u64>,
-    /// 仅包含 `created_at_ms >= since_ms` 的步骤（含边界）。
+    /// 仅包含 `PLANNER_RESPONSE.created_at_ms >= since_ms` 的请求组（含边界）。
     pub since_ms: Option<i64>,
-    /// 仅包含 `created_at_ms <= until_ms` 的步骤（含边界）。
+    /// 仅包含 `PLANNER_RESPONSE.created_at_ms <= until_ms` 的请求组（含边界）。
     pub until_ms: Option<i64>,
+    /// 是否将文件末尾仍缺少部分/全部工具结果的 `PLANNER_RESPONSE` 视为已终结并落盘
+    /// （默认 `false`：对仍在增长的尾部暂缓提交，避免追加重导时发生内容冲突或工具双计；
+    /// 仅在确认会话已中止、不再有日志追加时设为 `true`）。
+    pub finalize: bool,
 }
 
 impl AntigravityFilter {
@@ -275,6 +283,16 @@ pub fn parse_antigravity_jsonl_with_filter(
                     }
                 }
 
+                // 若该请求位于文件末尾且仍缺少部分/全部工具结果（且未显式 --finalize），
+                // 说明日志可能仍在增长：暂缓固化，待工具结果补齐或后续步骤到达后再落盘，
+                // 避免重导时触发 ingest_event_id 内容冲突或 dangling_tool 双计。
+                let is_inflight_tail =
+                    paired_generics.len() < tool_names.len() && lookahead == steps.len();
+                if is_inflight_tail && !filter.finalize {
+                    idx = lookahead;
+                    continue;
+                }
+
                 if !filter.matches(planner_step, planner_started_at_ms) {
                     idx = lookahead;
                     continue;
@@ -286,11 +304,10 @@ pub fn parse_antigravity_jsonl_with_filter(
                     .unwrap_or_else(|| "unknown".to_string());
                 let (model_id, requested_effort) = normalize_model_and_effort(&raw_model_id);
 
-                let normalized_input =
-                    match (*input_tokens, *cache_read_tokens, *cache_write_tokens) {
-                        (None, None, None) => None,
-                        (u, r, w) => Some(u.unwrap_or(0) + r.unwrap_or(0) + w.unwrap_or(0)),
-                    };
+                // 仅当基本未缓存输入分量 `input_tokens` 已知时，才可构造完整输入总量；
+                // 若 `input_tokens` 缺失，绝不将 `cache_read_tokens` 子集充当完整总量。
+                let normalized_input = input_tokens
+                    .map(|u| u + cache_read_tokens.unwrap_or(0) + cache_write_tokens.unwrap_or(0));
                 let usage = NormalizedUsage {
                     input_tokens: normalized_input,
                     cache_read_input_tokens: *cache_read_tokens,
@@ -341,7 +358,7 @@ pub fn parse_antigravity_jsonl_with_filter(
                 if planner_ended_at_ms.is_none() {
                     gap_reasons.push("missing_response_end_timestamp");
                 }
-                if usage.input_tokens.is_none() && usage.output_tokens.is_none() {
+                if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
                     gap_reasons.push("missing_usage");
                 }
                 let (req_completeness, req_gap_reason) = if gap_reasons.is_empty() {
@@ -362,7 +379,9 @@ pub fn parse_antigravity_jsonl_with_filter(
                     recorded_at_ms: planner_ended_at_ms.or(planner_started_at_ms),
                     payload: EventPayload::RequestCompleted {
                         request_id: request_id.clone(),
-                        native_message_id: Some(format!("step:{planner_step}")),
+                        // Antigravity 转录无跨文件全局原生消息 ID，保持 None 以依赖
+                        // (run_id, request_id) / ingest_event_id 独立身份，避免多来源同 step_index 碰撞。
+                        native_message_id: None,
                         model_id,
                         raw_model_id,
                         effort: EffortTriple {
@@ -551,37 +570,64 @@ pub fn normalize_model_and_effort(raw_model: &str) -> (String, Option<String>) {
     (canonical, effort)
 }
 
-/// 从 `USER_INPUT.content` 的 `<USER_SETTINGS_CHANGE>` 块中提取 `Model Selection` 的显式 effort 档位。
+/// 仅从 `USER_INPUT.content` 明确的系统 `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>`
+/// 块中提取 `Model Selection` 的显式 effort 档位（跳过 `<USER_REQUEST>...</USER_REQUEST>` 正文）。
 ///
 /// 返回：
-/// - `None`：本条输入不包含 `Model Selection` 设置变更；
-/// - `Some(Some(effort))`：切换到带已知 effort 档位的模型（如 `Gemini 4 Neon (Medium)`）；
+/// - `None`：本条输入不包含系统设置变更块或不含 `Model Selection` 变更；
+/// - `Some(Some(effort))`：切换到带已知 effort 档位的模型（如 `Gemini 2.5 Pro (High)`）；
 /// - `Some(None)`：切换到无显式 effort 档位的模型。
 fn extract_configured_effort_change(content: &str) -> Option<Option<String>> {
+    const OPEN_TAG: &str = "<USER_SETTINGS_CHANGE>";
+    const CLOSE_TAG: &str = "</USER_SETTINGS_CHANGE>";
+    const USER_REQ_CLOSE: &str = "</USER_REQUEST>";
     const MARKER: &str = "The user changed setting `Model Selection` from ";
-    let mut last_change: Option<Option<String>> = None;
 
-    for line in content.lines() {
-        let Some(pos) = line.find(MARKER) else {
-            continue;
+    // 系统附加的 `<USER_SETTINGS_CHANGE>` 始终位于 `</USER_REQUEST>` 之后；
+    // 若存在 `</USER_REQUEST>`，只扫描其后区域，防止用户正文中引用日志或粘贴标签误触发。
+    let search_scope = match content.rfind(USER_REQ_CLOSE) {
+        Some(pos) => &content[pos + USER_REQ_CLOSE.len()..],
+        None => content,
+    };
+
+    let mut last_change: Option<Option<String>> = None;
+    let mut cursor = search_scope;
+
+    while let Some(open_pos) = cursor.find(OPEN_TAG) {
+        let after_open = &cursor[open_pos + OPEN_TAG.len()..];
+        let Some(close_pos) = after_open.find(CLOSE_TAG) else {
+            break;
         };
-        let rest = &line[pos + MARKER.len()..];
-        let Some(to_pos) = rest.find(" to ") else {
-            continue;
-        };
-        let target = &rest[to_pos + 4..];
-        let target = target.split('.').next().unwrap_or(target).trim();
-        let parsed_effort = target.rfind('(').and_then(|open| {
-            let after = &target[open + 1..];
-            let close = after.find(')')?;
-            let candidate = after[..close].trim().to_ascii_lowercase();
-            if KNOWN_EFFORT_SUFFIXES.contains(&candidate.as_str()) {
-                Some(candidate)
-            } else {
-                None
-            }
-        });
-        last_change = Some(parsed_effort);
+        let block = &after_open[..close_pos];
+        cursor = &after_open[close_pos + CLOSE_TAG.len()..];
+
+        for line in block.lines() {
+            let Some(pos) = line.find(MARKER) else {
+                continue;
+            };
+            let rest = &line[pos + MARKER.len()..];
+            let Some(to_pos) = rest.find(" to ") else {
+                continue;
+            };
+            let after_to = &rest[to_pos + 4..];
+            // 仅在句末标点（`. ` 或行尾 `.`）处截断，保留模型名中的版本小数点（如 `Gemini 2.5 Pro`）。
+            let sentence = after_to
+                .find(". ")
+                .map(|i| &after_to[..i])
+                .unwrap_or(after_to);
+            let target = sentence.trim().trim_end_matches('.').trim();
+            let parsed_effort = target.rfind('(').and_then(|open| {
+                let after = &target[open + 1..];
+                let close = after.find(')')?;
+                let candidate = after[..close].trim().to_ascii_lowercase();
+                if KNOWN_EFFORT_SUFFIXES.contains(&candidate.as_str()) {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            });
+            last_change = Some(parsed_effort);
+        }
     }
 
     last_change
