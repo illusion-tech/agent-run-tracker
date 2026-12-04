@@ -262,7 +262,7 @@ enum RunCommand {
         year_month: Option<String>,
     },
 
-    /// 结束当前 Run 并清理指针，已有终态则复用原记录。显式 --run 保留指针。
+    /// 按原记录的起点结束 Run。隐式结束可复用已有终态并清理指针，显式 --run 保留指针。
     End {
         /// 终态。
         #[arg(long, value_enum)]
@@ -279,7 +279,7 @@ enum RunCommand {
         /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
         #[arg(long)]
         run: Option<String>,
-        /// 显式指定年月分桶（显式传 --run 时必填）。
+        /// 原记录的年月分桶。显式 --run 未传月份时使用当前 UTC 月。
         #[arg(long)]
         year_month: Option<String>,
     },
@@ -729,8 +729,7 @@ fn handle_run(
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
             worktree.require_idle()?;
-            // 相对数据根只在启动时解析，后续在同一工作树的子目录操作仍指向原记录。
-            let data_repo = cwd.join(resolve_data_repo(cli.data_repo.as_deref(), cfg)?);
+            let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
@@ -917,7 +916,7 @@ fn resolve_run_target(
 ) -> Result<(String, String, PathBuf, String), CliError> {
     if let Some(run_id) = explicit_run {
         validate_run_id(&run_id).map_err(CliError::Validation)?;
-        let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
+        let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
         let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
         let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
         return Ok((run_id, ym, data_repo, repo));
@@ -928,10 +927,22 @@ fn resolve_run_target(
                 .to_string(),
         )
     })?;
-    let data_repo = cli.data_repo.clone().unwrap_or(active.data_repo);
+    let data_repo = run_data_root(cwd, cli.data_repo.as_deref().unwrap_or(&active.data_repo))?;
     let repo = cli.repo.clone().unwrap_or(active.repo);
     let ym = explicit_ym.unwrap_or(active.year_month);
     Ok((active.run_id, ym, data_repo, repo))
+}
+
+/// Windows 的 C:records 即使与绝对 cwd 拼接也仍依赖当前目录。
+/// 启动时固定普通相对路径，拒绝无法固定的路径（含旧指针）。
+fn run_data_root(cwd: &Path, path: &Path) -> Result<PathBuf, CliError> {
+    let root = cwd.join(path);
+    if !root.is_absolute() {
+        return Err(CliError::Runtime(
+            "数据仓不能使用盘符相对路径。请指定绝对路径或不带盘符的相对路径".into(),
+        ));
+    }
+    Ok(root)
 }
 
 fn handle_ingest(

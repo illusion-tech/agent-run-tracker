@@ -306,10 +306,8 @@ fn linked_worktrees_and_explicit_run_targets_keep_independent_pointers() {
         (a.join().unwrap(), b.join().unwrap())
     });
     assert_ne!(first["run_id"], second["run_id"]);
-    assert_eq!(
-        success(w.run(&w.tree, &["status"]))["active"]["run_id"],
-        first["run_id"]
-    );
+    let first_state = success(w.run(&w.tree, &["status"]));
+    assert_eq!(first_state["active"]["run_id"], first["run_id"]);
     let other_state = success(w.run(&other, &["status"]));
     assert_eq!(other_state["active"]["run_id"], second["run_id"]);
     let id = first["run_id"].as_str().unwrap();
@@ -328,6 +326,11 @@ fn linked_worktrees_and_explicit_run_targets_keep_independent_pointers() {
     ));
     assert_eq!(success(w.run(&other, &["status"])), other_state);
 
+    let started_at_ms = first_state["active"]["started_at_ms"].as_i64().unwrap();
+    assert_eq!(
+        ended["wall_time_ms"],
+        ended["ended_at_ms"].as_i64().unwrap() - started_at_ms
+    );
     let file = first["jsonl_path"].as_str().unwrap();
     let original = fs::read(file).unwrap();
     start_refused(w.start(&w.tree, "three"));
@@ -482,6 +485,23 @@ fn invalid_or_ambiguous_records_never_release_the_pointer() {
         assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
     }
     fs::remove_file(file).unwrap();
+    assert_eq!(
+        w.run(
+            &w.tree,
+            &[
+                "end",
+                "--status",
+                "succeeded",
+                "--run",
+                id,
+                "--year-month",
+                MONTH
+            ]
+        )
+        .status
+        .code(),
+        Some(1)
+    );
     assert!(
         !w.run(&w.tree, &["end", "--status", "succeeded"])
             .status
@@ -523,5 +543,136 @@ fn implicit_end_cannot_redirect_the_pointer_even_to_a_copy_of_the_same_run() {
     fs::create_dir(&sub).unwrap();
     w.data = w.tree.join("records");
     assert_eq!(success(w.run(&sub, &finish))["run_id"], id);
+    assert!(!w.pointer().exists());
+}
+
+#[test]
+fn clock_rollback_refuses_end_without_writes_and_allows_retry() {
+    let w = Workspace::new("clock");
+    let run = success(w.start(&w.tree, "one"));
+    let id = run["run_id"].as_str().unwrap();
+    let file = Path::new(run["jsonl_path"].as_str().unwrap());
+    let start = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    // 只移动夹具的起点，不改变系统时钟，也不依赖 sleep。
+    let mut event: Value = serde_json::from_slice(&start).unwrap();
+    let mut active: Value = serde_json::from_slice(&pointer).unwrap();
+    let future = active["started_at_ms"].as_i64().unwrap() + 600_000;
+    active["started_at_ms"] = future.into();
+    event["started_at_ms"] = future.into();
+    event["recorded_at_ms"] = future.into();
+    let later_start = format!("{event}\n");
+    let later_pointer = active.to_string();
+    fs::write(file, &later_start).unwrap();
+    fs::write(w.pointer(), &later_pointer).unwrap();
+
+    let explicit = [
+        "end",
+        "--status",
+        "succeeded",
+        "--run",
+        id,
+        "--year-month",
+        MONTH,
+    ];
+    let implicit = ["end", "--status", "succeeded"];
+    // 显式操作即使找不到当前指针，也必须核验目标文件的起点。
+    for (dir, args) in [
+        (&w.tree, &explicit[..]),
+        (&w.tree, &implicit[..]),
+        (&w.root, &explicit[..]),
+    ] {
+        let out = w.run(dir, args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["kind"], "runtime");
+        assert!(err["error"].as_str().unwrap().contains("时钟"));
+        assert_eq!(fs::read(file).unwrap(), later_start.as_bytes());
+        assert_eq!(fs::read(w.pointer()).unwrap(), later_pointer.as_bytes());
+    }
+    fs::write(file, &start).unwrap();
+    fs::write(w.pointer(), &pointer).unwrap();
+    success(w.run(&w.tree, &explicit));
+    let closed = fs::read(file).unwrap();
+    assert_eq!(
+        success(w.run(&w.tree, &["clear-ended", id]))["already_ended"],
+        true
+    );
+    assert_eq!(fs::read(file).unwrap(), closed);
+    assert_ne!(success(w.start(&w.tree, "two"))["run_id"], id);
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_relative_data_root_is_rejected_before_activation() {
+    use std::path::{Component, Prefix};
+
+    let mut w = Workspace::new("drive");
+    let Some(Component::Prefix(prefix)) = w.tree.components().next() else {
+        panic!("expected a drive letter in the fixture path");
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        panic!("expected a local temp directory");
+    };
+    w.data = format!("{}:records", char::from(drive)).into();
+    let out = w.start(&w.tree, "one");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("盘符"));
+    assert!(!w.pointer().exists());
+    assert!(!w.tree.join("records").exists());
+}
+
+#[test]
+fn equivalent_data_roots_work_for_implicit_end_and_clear_ended() {
+    let mut w = Workspace::new("equivalent");
+    w.data = "../realdata".into();
+    let first = success(w.start(&w.tree, "one"));
+    let sub = w.tree.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let link = success(
+        Command::new(art_bin())
+            .current_dir(&sub)
+            .env("ART_CONFIG", w.root.join("config.json"))
+            .args(["--json", "run", "link-commit", "--oid", &"a".repeat(40)])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(link["path"], first["jsonl_path"]);
+    assert!(!w.tree.join("realdata").exists());
+    w.data = w.root.join("realdata");
+    let ended = success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    assert_eq!(ended["run_id"], first["run_id"]);
+    assert!(!w.pointer().exists());
+
+    let next = success(w.start(&w.tree, "two"));
+    let id = next["run_id"].as_str().unwrap();
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let file = next["jsonl_path"].as_str().unwrap();
+    let closed = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    w.data = w.root.join("missing");
+    assert_eq!(w.run(&w.tree, &["clear-ended", id]).status.code(), Some(1));
+    assert!(!w.data.exists());
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    w.data = "../realdata".into();
+    assert_eq!(
+        success(w.run(&w.tree, &["clear-ended", id]))["already_ended"],
+        true
+    );
+    assert_eq!(fs::read(file).unwrap(), closed);
     assert!(!w.pointer().exists());
 }

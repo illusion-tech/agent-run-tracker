@@ -130,8 +130,13 @@ before [ending the active run](ingestion.md#finish-once) without `--run`.
 **If the pointer is missing, unreadable or mismatched, stop.** Preserve
 the record and report the run as unclosed until its original start can be
 recovered. Never recreate the pointer or use `run end --run` as a fallback.
-Without a matching active ID, 0.2.1 can write `run_wall_time_ms = 0` and
-still pass validation. Explicit ending also leaves the pointer untouched.
+Without a matching active ID, the `v0.2.1` release can write
+`run_wall_time_ms = 0` and still pass validation. Explicit ending also
+leaves the pointer untouched.
+
+If the local clock is earlier than the saved start, wait for it to catch
+up. Before retrying, verify the pointer still matches and no terminal
+event was written. Never change the saved timestamps to force an end.
 
 ### Clear a pointer after end
 

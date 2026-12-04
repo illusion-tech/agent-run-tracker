@@ -54,11 +54,24 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 and writes `<git-dir>/art/active-run.json`. Bare repositories and Git
 metadata directories are rejected before any write.
 
-- Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`. Relative data roots are made absolute at start.
+- Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
+- Start binds relative data roots to the current directory. On Windows, use an absolute path or a relative path without a drive letter. Run writes reject drive-relative paths such as `C:records`. For implicit end and cleanup, a different spelling of `--data-repo` must resolve to the same existing directory as the saved root. The saved root remains the write destination.
 - Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
 - For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
 - Codex and Claude Code imports also need the saved run's original `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback.
-- End only from the original worktree with a verified matching pointer and start time. Omit `--run` and verify the pointer clears. Explicit ending leaves the pointer untouched and can silently record zero wall time if the active ID is absent or different. See [saved-run recovery](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run).
+- For normal completion, end from the original worktree without `--run` and verify the pointer clears. With `--run`, specify the original destination and month. Explicit end leaves the pointer untouched.
+
+Both forms of end require a unique matching `run_started` in the target
+JSONL and use its timestamp to calculate elapsed time. Before writing
+a new terminal event, the CLI checks the system clock against that
+timestamp. If the clock is behind, end exits 1 and leaves the JSONL and
+pointer unchanged. Retry once the clock has caught up. Never edit the
+saved start to work around a clock error.
+
+The `v0.2.1` release can silently record zero elapsed time on explicit
+end without a matching active pointer. The portable Skill retains its
+[saved-run safeguards](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run)
+for older builds.
 
 ### Startup and failure recovery
 
