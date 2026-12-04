@@ -10,8 +10,8 @@ use serde::Serialize;
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{SingleWriterLock, append_bytes_atomic, check_original, write_bytes_atomic};
 use crate::layout::{
-    ReadLayout, Section, check_record_links, is_case_alias, is_pr_source, repo_key, repo_location,
-    repo_sources, repos_dir, validate_year_month,
+    ReadLayout, Section, SourceError, check_record_links, is_case_alias, is_pr_source, repo_key,
+    repo_location, repo_sources, repos_dir, validate_year_month,
 };
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
@@ -231,7 +231,7 @@ pub fn resolve_run_file(
     let repos = repos_dir(data_repo_root);
     let repo = repos.join(repo_key(&repos, repo_name)?);
     let file = Section::Runs
-        .dir(data_repo_root, &repo)?
+        .write_dir(data_repo_root, &repo)?
         .join(year_month)
         .join(format!("{run_id}.jsonl"));
     check_record_links(data_repo_root, &file)?;
@@ -376,7 +376,7 @@ pub fn write_pr_sync_file(
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
     let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let prs = Section::Prs.dir(data_repo_root, &dir)?;
+    let prs = Section::Prs.write_dir(data_repo_root, &dir)?;
     let path = pr_file_path(&prs, record.pr_number);
     check_record_links(data_repo_root, &path)?;
     let text =
@@ -394,7 +394,9 @@ pub fn write_task_closure_file(
 ) -> Result<PathBuf, String> {
     let bucket = thousand_bucket(issue_number);
     let repo = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let dir = Section::Tasks.dir(data_repo_root, &repo)?.join(bucket);
+    let dir = Section::Tasks
+        .write_dir(data_repo_root, &repo)?
+        .join(bucket);
     let path = dir.join(format!("task-{issue_number}.json"));
     check_record_links(data_repo_root, &path)?;
     fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
@@ -1058,7 +1060,8 @@ impl TelemetryDb {
         }
         let mut total = 0usize;
         let mut layout = ReadLayout::new(repos);
-        let sources = repo_sources(&mut layout, Some(&repo_data_dir))?;
+        let sources =
+            repo_sources(&mut layout, Some(&repo_data_dir)).map_err(SourceError::into_message)?;
         for file in sources.runs {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
