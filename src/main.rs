@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-use agent_run_tracker::adapters::{claude_code, codex};
+use agent_run_tracker::adapters::{antigravity, claude_code, codex};
 use agent_run_tracker::config::{
     ActiveRun, UserConfig, clear_active_run, current_head_oid, load_active_run, load_user_config,
     persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name,
@@ -208,6 +208,7 @@ impl From<CliLinkRole> for CommitLinkRole {
 enum CliAdapterKind {
     Codex,
     ClaudeCode,
+    Antigravity,
 }
 
 #[derive(Subcommand)]
@@ -326,6 +327,34 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
+    Antigravity {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
+        #[arg(long)]
+        producer_id: Option<String>,
+        /// 可选：按 `PLANNER_RESPONSE` 步号筛选，仅导入 `step_index >= from_step` 的请求及其关联工具组。
+        #[arg(long)]
+        from_step: Option<u64>,
+        /// 可选：按 `PLANNER_RESPONSE` 步号筛选，仅导入 `step_index <= to_step` 的请求及其关联工具组（关联工具步号可越过上界）。
+        #[arg(long)]
+        to_step: Option<u64>,
+        /// 可选：按 `PLANNER_RESPONSE.created_at_ms` 筛选，仅导入 `>= since_ms` 的请求及其关联工具组（Unix 毫秒）。
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// 可选：按 `PLANNER_RESPONSE.created_at_ms` 筛选，仅导入 `<= until_ms` 的请求及其关联工具组（关联工具时间可越过上界）。
+        #[arg(long)]
+        until_ms: Option<i64>,
+        /// 将文件末尾仍缺少工具结果的 `PLANNER_RESPONSE` 视为已终结并落盘（仅用于确认不再增长的中断日志）。
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
     /// 只解析与脱敏预检，不落盘（dry-run）。
     Inspect {
         #[arg(value_enum)]
@@ -340,6 +369,21 @@ enum IngestCommand {
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `>= from_step` 的请求组。
+        #[arg(long)]
+        from_step: Option<u64>,
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
+        #[arg(long)]
+        to_step: Option<u64>,
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `>= since_ms` 的请求组。
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `<= until_ms` 的请求组。
+        #[arg(long)]
+        until_ms: Option<i64>,
+        /// 可选：Antigravity 适配器将文件末尾未齐备工具结果的请求视为已终结。
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
     },
 }
 
@@ -998,6 +1042,72 @@ fn handle_ingest(
             Ok(())
         }
 
+        IngestCommand::Antigravity {
+            file,
+            run,
+            producer_id,
+            from_step,
+            to_step,
+            since_ms,
+            until_ms,
+            finalize,
+            year_month,
+        } => {
+            let (run_id, ym, data_repo, repo) = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let (effective_producer_id, should_persist_producer) = match producer_id {
+                Some(explicit) => (explicit, false),
+                None => resolve_or_prepare_producer_id(&run_id, "antigravity", &file)?,
+            };
+            let raw = fs::read_to_string(&file)
+                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let filter = antigravity::AntigravityFilter {
+                from_step,
+                to_step,
+                since_ms,
+                until_ms,
+                finalize,
+            };
+            let events = antigravity::parse_antigravity_jsonl_with_filter(
+                &run_id,
+                &effective_producer_id,
+                &raw,
+                &filter,
+            )?;
+            let _run_lock = acquire_run_write_lock(&data_repo, &repo, &ym, &run_id)?;
+            let prepared = prepare_events_for_run_file(&data_repo, &repo, &ym, &run_id, &events)
+                .map_err(CliError::Validation)?;
+            if should_persist_producer {
+                persist_producer_id(&run_id, "antigravity", &file, &effective_producer_id)?;
+            }
+            let stats = commit_prepared_run_append(&prepared)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "adapter": "antigravity",
+                        "run_id": run_id,
+                        "producer_id": effective_producer_id,
+                        "events_written": stats.written,
+                        "events_skipped_duplicate": stats.skipped_duplicates,
+                    })
+                );
+            } else if !cli.quiet {
+                if stats.skipped_duplicates > 0 {
+                    println!(
+                        "Ingested {} antigravity events into {run_id} (skipped {} duplicates)",
+                        stats.written, stats.skipped_duplicates
+                    );
+                } else {
+                    println!(
+                        "Ingested {} antigravity events into {run_id}",
+                        stats.written
+                    );
+                }
+            }
+            Ok(())
+        }
+
         IngestCommand::Inspect {
             adapter,
             file,
@@ -1005,6 +1115,11 @@ fn handle_ingest(
             session,
             producer_id,
             counter_start,
+            from_step,
+            to_step,
+            since_ms,
+            until_ms,
+            finalize,
         } => {
             validate_run_id(&run).map_err(CliError::Validation)?;
             let raw = fs::read_to_string(&file)
@@ -1015,6 +1130,21 @@ fn handle_ingest(
                 }
                 CliAdapterKind::ClaudeCode => {
                     claude_code::parse_claude_code_jsonl(&run, &session, &producer_id, &raw)?
+                }
+                CliAdapterKind::Antigravity => {
+                    let filter = antigravity::AntigravityFilter {
+                        from_step,
+                        to_step,
+                        since_ms,
+                        until_ms,
+                        finalize,
+                    };
+                    antigravity::parse_antigravity_jsonl_with_filter(
+                        &run,
+                        &producer_id,
+                        &raw,
+                        &filter,
+                    )?
                 }
             };
             let mut violations = Vec::new();

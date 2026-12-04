@@ -1199,3 +1199,628 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
     assert_eq!(task_json["total_runs"], 1);
     assert_eq!(task_json["input_tokens"], 165);
 }
+
+#[test]
+fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
+    let root = temp_dir("antigravity-cli");
+    let git_repo = root.join("work-repo");
+    fs::create_dir_all(&git_repo).unwrap();
+    run_git(&git_repo, &["init"]);
+    let data_repo = root.join("data-repo");
+    fs::create_dir_all(&data_repo).unwrap();
+    let config_path = root.join("art-config.json");
+    let db_path = root.join("telemetry.db");
+
+    let transcript_path = root.join("transcript_full.jsonl");
+    let transcript = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T02:39:30Z","content":"<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Medium).\n</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":500,"output_tokens":200,"tool_calls":[{"name":"update_focus","args":{"focus":"Checking"}},{"name":"read_file","args":{"Path":"C:\\Users\\secret\\a.rs"}}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:35Z","content":"Created At: 2026-12-04T11:39:35+09:00\nCompleted At: 2026-12-04T11:39:35+09:00\nOK"}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:35Z","content":"Created At: 2026-12-04T11:39:35+09:00\nCompleted At: 2026-12-04T11:39:40+09:00\nShowing lines 1-1 of 1"}"#,
+        "\n",
+    );
+    fs::write(&transcript_path, transcript).unwrap();
+
+    // 1. Inspect dry-run
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "inspect",
+            "antigravity",
+            "--file",
+            transcript_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let inspect_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(inspect_json["ok"], true);
+    assert_eq!(inspect_json["requests"], 1);
+    assert_eq!(inspect_json["tools"], 2);
+
+    // 2. Start run with google/antigravity/desktop
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "start",
+            "--task",
+            "gh:illusion-tech/agent-run-tracker#2",
+            "--role",
+            "implementation",
+            "--harness",
+            "google/antigravity/desktop",
+            "--harness-version",
+            "2.0.0",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. First ingest
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            transcript_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ingest1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ingest1["adapter"], "antigravity");
+    assert_eq!(ingest1["events_written"], 3);
+    assert_eq!(ingest1["events_skipped_duplicate"], 0);
+
+    // 4. Idempotent re-ingest
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            transcript_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ingest2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ingest2["events_written"], 0);
+    assert_eq!(ingest2["events_skipped_duplicate"], 3);
+
+    // 5. End run, validate, rebuild, and report
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "validate",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "report",
+            "task",
+            "gh:illusion-tech/agent-run-tracker#2",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(task_json["total_runs"], 1);
+    assert_eq!(task_json["input_tokens"], 1500);
+    assert_eq!(task_json["cache_read_input_tokens"], 500);
+    assert_eq!(task_json["output_tokens"], 200);
+    assert_eq!(task_json["tool_logical_calls"], 2);
+    assert_eq!(task_json["tool_active_time_ms"], 5000);
+}
+
+/// P1-1 端到端回归：转录持续增长（0→1 单工具、1→2 双工具）分批追加导入与完整文件一次导入
+/// 在 JSONL 重建和 report 统计上完全等价（无内容冲突、无 dangling_tool 双计）。
+#[test]
+fn antigravity_growing_transcript_incremental_ingest_matches_full_ingest() {
+    let root = temp_dir("antigravity-growing");
+    let git_repo = root.join("work-repo");
+    fs::create_dir_all(&git_repo).unwrap();
+    run_git(&git_repo, &["init"]);
+    let data_repo = root.join("data-repo");
+    fs::create_dir_all(&data_repo).unwrap();
+    let config_path = root.join("art-config.json");
+    let db_path = root.join("telemetry.db");
+
+    let step1_req = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100,"tool_calls":[{"name":"read_file"}]}"#;
+    let step2_gen = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:35Z","content":"Created At: 2026-12-04T11:39:35+09:00\nCompleted At: 2026-12-04T11:39:37+09:00\nOK"}"#;
+    let step3_req = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:37Z","model":"gemini-4-neon-medium","input_tokens":500,"cache_read_tokens":1000,"output_tokens":200,"tool_calls":[{"name":"update_focus"},{"name":"run_command"}]}"#;
+    let step4_gen = r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:40Z","content":"Created At: 2026-12-04T11:39:40+09:00\nCompleted At: 2026-12-04T11:39:40+09:00\nOK"}"#;
+    let step5_gen = r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:40Z","content":"Created At: 2026-12-04T11:39:40+09:00\nCompleted At: 2026-12-04T11:39:45+09:00\nCommand exited with code 0."}"#;
+
+    let growing_path = root.join("growing.jsonl");
+
+    // Start Run A (incremental growing)
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "start",
+            "--task",
+            "gh:illusion-tech/agent-run-tracker#3-growing",
+            "--role",
+            "implementation",
+            "--harness",
+            "google/antigravity/desktop",
+            "--harness-version",
+            "2.0.0",
+        ],
+    );
+    assert!(out.status.success());
+
+    // 阶段 1 (0/1 工具结果)：应暂缓，写入 0 事件
+    fs::write(&growing_path, format!("{step1_req}\n")).unwrap();
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            growing_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["events_written"], 0);
+
+    // 阶段 2 (1/1 工具结果到齐)：应干净落盘 2 事件（1 req + 1 tool），绝不发生内容冲突
+    fs::write(&growing_path, format!("{step1_req}\n{step2_gen}\n")).unwrap();
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            growing_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["events_written"], 2);
+    assert_eq!(j["events_skipped_duplicate"], 0);
+
+    // 阶段 3 (双工具请求仅 1/2 结果)：前轮 2 事件幂等跳过，尾部未齐请求暂缓（写入 0）
+    fs::write(
+        &growing_path,
+        format!("{step1_req}\n{step2_gen}\n{step3_req}\n{step4_gen}\n"),
+    )
+    .unwrap();
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            growing_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["events_written"], 0);
+    assert_eq!(j["events_skipped_duplicate"], 2);
+
+    // 阶段 4 (双工具请求 2/2 结果到齐)：前轮 2 事件跳过，第 2 轮 3 事件落盘
+    fs::write(
+        &growing_path,
+        format!("{step1_req}\n{step2_gen}\n{step3_req}\n{step4_gen}\n{step5_gen}\n"),
+    )
+    .unwrap();
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            growing_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["events_written"], 3);
+    assert_eq!(j["events_skipped_duplicate"], 2);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+        ],
+    );
+    assert!(out.status.success());
+
+    // Rebuild & report
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "sync",
+            "rebuild",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "report",
+            "task",
+            "gh:illusion-tech/agent-run-tracker#3-growing",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(task_json["total_runs"], 1);
+    assert_eq!(task_json["complete_runs"], 1);
+    assert_eq!(task_json["uncertain_coverage"], false);
+    assert_eq!(task_json["input_tokens"], 2500);
+    assert_eq!(task_json["cache_read_input_tokens"], 1000);
+    assert_eq!(task_json["output_tokens"], 300);
+    // 严格 3 次工具调用（1 + 2），绝无 dangling 双计
+    assert_eq!(task_json["tool_logical_calls"], 3);
+    assert_eq!(task_json["tool_total_attempts"], 3);
+    assert_eq!(task_json["tool_active_time_ms"], 7000);
+}
+
+/// P1-2 + P2-1 端到端回归：
+/// 1. 同一 Run 导入两个不同文件（均从 step_index=1 起）绝不因 native_message_id 碰撞静默丢请求；
+/// 2. 缺失未缓存输入或仅缺失输出的 Run 在最终 report 中必须标记 uncertain_coverage=true 且 complete_runs=0。
+#[test]
+fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
+    let root = temp_dir("antigravity-multi-src");
+    let git_repo = root.join("work-repo");
+    fs::create_dir_all(&git_repo).unwrap();
+    run_git(&git_repo, &["init"]);
+    let data_repo = root.join("data-repo");
+    fs::create_dir_all(&data_repo).unwrap();
+    let config_path = root.join("art-config.json");
+    let db_path = root.join("telemetry.db");
+
+    let file_a = root.join("part_a.jsonl");
+    let file_b = root.join("part_b.jsonl");
+    fs::write(
+        &file_a,
+        concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100,"tool_calls":[{"name":"read_file"}]}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:35Z","content":"Created At: 2026-12-04T11:39:35+09:00\nCompleted At: 2026-12-04T11:39:36+09:00\nOK"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &file_b,
+        concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:40:30Z","model":"gemini-4-neon-high","input_tokens":2000,"cache_read_tokens":0,"output_tokens":200,"tool_calls":[{"name":"run_command"}]}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:40:35Z","content":"Created At: 2026-12-04T11:40:35+09:00\nCompleted At: 2026-12-04T11:40:37+09:00\nCommand exited with code 0."}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    // Run 1：同 Run 导入两个同 step_index=1 的文件
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "start",
+            "--task",
+            "gh:illusion-tech/agent-run-tracker#3-multi",
+            "--role",
+            "implementation",
+            "--harness",
+            "google/antigravity/desktop",
+            "--harness-version",
+            "2.0.0",
+        ],
+    );
+    assert!(out.status.success());
+
+    for f in [&file_a, &file_b] {
+        let out = run_art(
+            &git_repo,
+            &config_path,
+            &[
+                "--json",
+                "--data-repo",
+                data_repo.to_str().unwrap(),
+                "--repo",
+                "laneflow",
+                "ingest",
+                "antigravity",
+                "--file",
+                f.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success());
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["events_written"], 2);
+    }
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+        ],
+    );
+    assert!(out.status.success());
+
+    // Run 2：缺失 input_tokens 但有 cache_read_tokens=500 -> 必须降级为 partial / uncertain_coverage
+    let file_missing = root.join("missing_input.jsonl");
+    fs::write(
+        &file_missing,
+        concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:45:00Z","model":"gemini-4-neon-medium","cache_read_tokens":500,"output_tokens":100,"tool_calls":[{"name":"read_file"}]}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:45:02Z","content":"Created At: 2026-12-04T11:45:02+09:00\nCompleted At: 2026-12-04T11:45:03+09:00\nOK"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "start",
+            "--task",
+            "gh:illusion-tech/agent-run-tracker#3-missing-usage",
+            "--role",
+            "implementation",
+            "--harness",
+            "google/antigravity/desktop",
+            "--harness-version",
+            "2.0.0",
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            file_missing.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+        ],
+    );
+    assert!(out.status.success());
+
+    // Rebuild and verify both tasks
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "sync",
+            "rebuild",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "report",
+            "task",
+            "gh:illusion-tech/agent-run-tracker#3-multi",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let multi_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(multi_json["input_tokens"], 3000);
+    assert_eq!(multi_json["output_tokens"], 300);
+    assert_eq!(multi_json["tool_logical_calls"], 2);
+    assert_eq!(multi_json["single_model_requests"], 2);
+    let dist = multi_json["effort_distribution"].as_object().unwrap();
+    let total_reqs: u64 = dist.values().map(|v| v.as_u64().unwrap()).sum();
+    assert_eq!(total_reqs, 2);
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "report",
+            "task",
+            "gh:illusion-tech/agent-run-tracker#3-missing-usage",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let missing_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(missing_json["input_tokens"].is_null());
+    assert_eq!(missing_json["cache_read_input_tokens"], 500);
+    assert_eq!(missing_json["output_tokens"], 100);
+    assert_eq!(missing_json["complete_runs"], 0);
+    assert_eq!(missing_json["uncertain_coverage"], true);
+}

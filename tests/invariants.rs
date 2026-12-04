@@ -6,6 +6,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agent_run_tracker::adapters::antigravity::{
+    AntigravityFilter, normalize_model_and_effort, parse_antigravity_jsonl,
+    parse_antigravity_jsonl_with_filter,
+};
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::dedup::{CounterStreamDiffer, tool_time_stats};
@@ -585,4 +589,336 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
     assert_eq!(s2.tool_cumulative_time_ms, 1500);
 
     let _ = fs::remove_dir_all(&data_root);
+}
+
+/// 验收 8：Antigravity 转录适配器归一化未缓存输入、规范化模型与三层 effort、
+/// 估算秒级请求延迟、保留 `ui_status` 工具、统计并发工具并集耗时并严格脱敏。
+#[test]
+fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_tools() {
+    assert_eq!(
+        normalize_model_and_effort("gemini-4-neon-medium"),
+        (
+            "google/gemini-4-neon".to_string(),
+            Some("medium".to_string())
+        )
+    );
+    assert_eq!(
+        normalize_model_and_effort("google/gemini-4-neon-high"),
+        ("google/gemini-4-neon".to_string(), Some("high".to_string()))
+    );
+    assert_eq!(
+        normalize_model_and_effort("claude-sonnet-4-5-xhigh"),
+        (
+            "anthropic/claude-sonnet-4-5".to_string(),
+            Some("xhigh".to_string())
+        )
+    );
+
+    let transcript = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T02:39:30Z","content":"<USER_REQUEST>secret sk-123456 C:\\Users\\dev\\proj</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Medium).\n</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":22848,"cache_read_tokens":0,"output_tokens":615,"thinking":"private thought C:\\Users\\dev","tool_calls":[{"name":"update_focus","args":{"focus":"Inspecting"}},{"name":"run_command","args":{"CommandLine":"gh issue view 2"}},{"name":"read_file","args":{"Path":"C:\\Users\\dev\\file.rs"}}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:43Z","content":"Created At: 2026-12-04T11:39:43+09:00\nCompleted At: 2026-12-04T11:39:43+09:00\nOK"}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:43Z","content":"Created At: 2026-12-04T11:39:43+09:00\nCompleted At: 2026-12-04T11:39:55+09:00\nCommand exited with code 1.\nAccess denied"}"#,
+        "\n",
+        r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:43Z","content":"Created At: 2026-12-04T11:39:43+09:00\nCompleted At: 2026-12-04T11:40:05+09:00\nShowing lines 1-2 of 2\nCommand exited with code 1."}"#,
+        "\n",
+        r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:40:05Z","model":"gemini-4-neon-medium","input_tokens":2876,"cache_read_tokens":22849,"output_tokens":419,"thinking":"final answer"}"#,
+        "\n",
+    );
+
+    let run_id = encode_run_id(1_764_815_970_000, [0x42; 10]).unwrap();
+    let events = parse_antigravity_jsonl(&run_id, "prod_ag_1", transcript).unwrap();
+    // 2 requests + 3 tools = 5 events
+    assert_eq!(events.len(), 5);
+
+    // 全部事件必须通过公开数据仓脱敏红线
+    for ev in &events {
+        assert!(
+            check_public_redaction(ev).is_ok(),
+            "event failed redaction: {ev:?}"
+        );
+    }
+
+    // 第 1 轮请求：带工具调用，秒级近似延迟 = 13_000ms，Complete
+    match &events[0].payload {
+        EventPayload::RequestCompleted {
+            model_id,
+            raw_model_id,
+            effort,
+            request_latency_ms,
+            usage,
+            provenance,
+            ..
+        } => {
+            assert_eq!(model_id, "google/gemini-4-neon");
+            assert_eq!(raw_model_id, "gemini-4-neon-medium");
+            assert_eq!(effort.configured_effort.as_deref(), Some("medium"));
+            assert_eq!(effort.requested_effort.as_deref(), Some("medium"));
+            assert_eq!(effort.reported_effort, None);
+            assert_eq!(*request_latency_ms, Some(13_000));
+            assert_eq!(usage.input_tokens, Some(22_848));
+            assert_eq!(usage.cache_read_input_tokens, Some(0));
+            assert_eq!(usage.cache_write_input_tokens, None);
+            assert_eq!(usage.output_tokens, Some(615));
+            assert_eq!(usage.reasoning_output_tokens, None);
+            assert_eq!(provenance.metric_mode, MetricMode::Delta);
+            assert_eq!(provenance.scope, MetricScope::RunSelf);
+            assert_eq!(provenance.completeness, Completeness::Complete);
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 3 条并行工具：update_focus (ui_status, 0ms), run_command (shell_exec, Failed, 12s), read_file (file_read, Succeeded, 22s)
+    match &events[1].payload {
+        EventPayload::ToolCallCompleted {
+            tool_name,
+            tool_category,
+            status,
+            attempt_count,
+            ..
+        } => {
+            assert_eq!(tool_name, "update_focus");
+            assert_eq!(tool_category, "ui_status");
+            assert_eq!(*status, ToolStatus::Succeeded);
+            assert_eq!(*attempt_count, 1);
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+    match &events[2].payload {
+        EventPayload::ToolCallCompleted {
+            tool_name,
+            tool_category,
+            status,
+            ..
+        } => {
+            assert_eq!(tool_name, "run_command");
+            assert_eq!(tool_category, "shell_exec");
+            assert_eq!(*status, ToolStatus::Failed);
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+    match &events[3].payload {
+        EventPayload::ToolCallCompleted {
+            tool_name,
+            tool_category,
+            status,
+            ..
+        } => {
+            assert_eq!(tool_name, "read_file");
+            assert_eq!(tool_category, "file_read");
+            // read_file 正文包含 "Command exited with code 1." 绝不能误判为失败
+            assert_eq!(*status, ToolStatus::Succeeded);
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+
+    // 第 2 轮请求（末轮无工具）：uncached(2876) + cache_read(22849) = 25725；无结束时间戳 -> Partial
+    match &events[4].payload {
+        EventPayload::RequestCompleted {
+            usage,
+            request_latency_ms,
+            ended_at_ms,
+            provenance,
+            ..
+        } => {
+            assert_eq!(usage.input_tokens, Some(25_725));
+            assert_eq!(usage.cache_read_input_tokens, Some(22_849));
+            assert_eq!(usage.output_tokens, Some(419));
+            assert_eq!(*ended_at_ms, None);
+            assert_eq!(*request_latency_ms, None);
+            assert_eq!(provenance.completeness, Completeness::Partial);
+            assert_eq!(
+                provenance.gap_reason.as_deref(),
+                Some("missing_response_end_timestamp")
+            );
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 长会话范围过滤：只导 step >= 5，仍应继承 step 0 的 configured_effort = "medium"
+    let filtered = parse_antigravity_jsonl_with_filter(
+        &run_id,
+        "prod_ag_1",
+        transcript,
+        &AntigravityFilter {
+            from_step: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(filtered.len(), 1);
+    match &filtered[0].payload {
+        EventPayload::RequestCompleted { effort, .. } => {
+            assert_eq!(effort.configured_effort.as_deref(), Some("medium"));
+            assert_eq!(effort.requested_effort.as_deref(), Some("medium"));
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 写入 SQLite 验证累计与并行并集耗时、总 token 以及重复导入幂等
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let task_id = "gh:illusion-tech/agent-run-tracker#2";
+    db.ingest_events(&[run_started(
+        &run_id,
+        None,
+        "sess-ag",
+        task_id,
+        RunRole::Research,
+    )])
+    .unwrap();
+    assert_eq!(db.ingest_events(&events).unwrap(), events.len());
+    // 幂等重导
+    assert_eq!(db.ingest_events(&events).unwrap(), 0);
+
+    let summary = db.task_summary(task_id).unwrap();
+    assert_eq!(summary.input_tokens, Some(22_848 + 25_725));
+    assert_eq!(summary.cache_read_input_tokens, Some(22_849));
+    assert_eq!(summary.cache_write_input_tokens, None);
+    assert_eq!(summary.output_tokens, Some(615 + 419));
+    assert_eq!(summary.reasoning_output_tokens, None);
+    assert_eq!(summary.tool_logical_calls, 3);
+    assert_eq!(summary.tool_total_attempts, 3);
+    // 0s + 12s + 22s = 34s cumulative; 并行区间 [43,43), [43,55), [43,65) -> 并集 22s
+    assert_eq!(summary.tool_cumulative_time_ms, 34_000);
+    assert_eq!(summary.tool_active_time_ms, 22_000);
+}
+
+/// 回归测试：覆蓋 PR #3 审阅项（P2-1 未知输入/输出用量与完整度、P2-2 小数版本号模型名的 configured_effort、
+/// P2-3 普通 `<USER_REQUEST>` 正文引用 marker 不得污染 configured_effort、P1-1 `--finalize` 语义）。
+#[test]
+fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker() {
+    let run_id = encode_run_id(1_764_816_000_000, [0x77; 10]).unwrap();
+
+    // 1. P2-2 + P2-3：小数版本号模型名 `Gemini 2.5 Pro (High).` 保留完整 configured_effort，
+    //    且后续 `<USER_REQUEST>` 正文中引用 marker 或粘贴标签不得覆盖已有配置。
+    let transcript_settings = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T03:00:00Z","content":"<USER_REQUEST>hello</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 2.5 Pro (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T03:00:01Z","content":"<USER_REQUEST>请解释下面这句日志，保留现有设置：The user changed setting `Model Selection` from None to Gemini 4 Neon (Low).\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Low).\n</USER_SETTINGS_CHANGE></USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:00:02Z","model":"gemini-2.5-pro","input_tokens":100,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:00:04Z","content":"Created At: 2026-12-04T12:00:04+09:00\nCompleted At: 2026-12-04T12:00:05+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs = parse_antigravity_jsonl(&run_id, "prod_reg_1", transcript_settings).unwrap();
+    assert_eq!(evs.len(), 2);
+    match &evs[0].payload {
+        EventPayload::RequestCompleted {
+            model_id,
+            effort,
+            native_message_id,
+            ..
+        } => {
+            assert_eq!(model_id, "google/gemini-2.5-pro");
+            assert_eq!(effort.configured_effort.as_deref(), Some("high"));
+            assert_eq!(effort.requested_effort, None);
+            assert_eq!(effort.reported_effort, None);
+            assert_eq!(native_message_id, &None);
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 2. P2-3 负例：初始无配置，仅在 `<USER_REQUEST>` 中引用 marker -> configured_effort 保持 None
+    let transcript_quoted_only = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T03:01:00Z","content":"<USER_REQUEST>请解释下面这句日志：The user changed setting `Model Selection` from None to Gemini 4 Neon (High).</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:01:01Z","model":"gemini-4-neon","input_tokens":100,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:01:02Z","content":"Created At: 2026-12-04T12:01:02+09:00\nCompleted At: 2026-12-04T12:01:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs_quoted =
+        parse_antigravity_jsonl(&run_id, "prod_reg_2", transcript_quoted_only).unwrap();
+    match &evs_quoted[0].payload {
+        EventPayload::RequestCompleted { effort, .. } => {
+            assert_eq!(effort.configured_effort, None);
+            assert_eq!(effort.requested_effort, None);
+            assert_eq!(effort.reported_effort, None);
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 3. P2-1：缺失未缓存输入但缓存已知 -> input_tokens 保持 None 且 completeness = Partial(missing_usage)
+    let transcript_missing_input = concat!(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:02:00Z","model":"gemini-4-neon-medium","cache_read_tokens":500,"output_tokens":100,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:02:02Z","content":"Created At: 2026-12-04T12:02:02+09:00\nCompleted At: 2026-12-04T12:02:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs_mi = parse_antigravity_jsonl(&run_id, "prod_reg_3", transcript_missing_input).unwrap();
+    match &evs_mi[0].payload {
+        EventPayload::RequestCompleted {
+            usage, provenance, ..
+        } => {
+            assert_eq!(usage.input_tokens, None);
+            assert_eq!(usage.cache_read_input_tokens, Some(500));
+            assert_eq!(usage.output_tokens, Some(100));
+            assert_eq!(provenance.completeness, Completeness::Partial);
+            assert_eq!(provenance.gap_reason.as_deref(), Some("missing_usage"));
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 4. P2-1：仅输出缺失 -> output_tokens = None 且 completeness = Partial(missing_usage)
+    let transcript_missing_output = concat!(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:03:00Z","model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":0,"tool_calls":[{"name":"read_file"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:03:02Z","content":"Created At: 2026-12-04T12:03:02+09:00\nCompleted At: 2026-12-04T12:03:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let evs_mo = parse_antigravity_jsonl(&run_id, "prod_reg_4", transcript_missing_output).unwrap();
+    match &evs_mo[0].payload {
+        EventPayload::RequestCompleted {
+            usage, provenance, ..
+        } => {
+            assert_eq!(usage.input_tokens, Some(1000));
+            assert_eq!(usage.output_tokens, None);
+            assert_eq!(provenance.completeness, Completeness::Partial);
+            assert_eq!(provenance.gap_reason.as_deref(), Some("missing_usage"));
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 5. P1-1：尾部缺少工具结果时默认暂缓（0 事件），显式 finalize=true 时才落盘 dangling_tool
+    let transcript_inflight = concat!(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T03:04:00Z","model":"gemini-4-neon-medium","input_tokens":100,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[{"name":"read_file"},{"name":"run_command"}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:04:02Z","content":"Created At: 2026-12-04T12:04:02+09:00\nCompleted At: 2026-12-04T12:04:03+09:00\nOK"}"#,
+        "\n",
+    );
+    let deferred = parse_antigravity_jsonl(&run_id, "prod_reg_5", transcript_inflight).unwrap();
+    assert!(deferred.is_empty());
+
+    let finalized = parse_antigravity_jsonl_with_filter(
+        &run_id,
+        "prod_reg_5",
+        transcript_inflight,
+        &AntigravityFilter {
+            finalize: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(finalized.len(), 3);
+    match &finalized[2].payload {
+        EventPayload::ToolCallCompleted {
+            tool_name,
+            status,
+            provenance,
+            ..
+        } => {
+            assert_eq!(tool_name, "run_command");
+            assert_eq!(*status, ToolStatus::Cancelled);
+            assert_eq!(provenance.completeness, Completeness::Partial);
+            assert_eq!(
+                provenance.gap_reason.as_deref(),
+                Some("missing_tool_result")
+            );
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
 }
