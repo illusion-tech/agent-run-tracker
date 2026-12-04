@@ -44,10 +44,16 @@ The `v0.2.1` release skips `ART_DATA_REPO` during validation. To select
 the same root across versions, run `art --json validate <DATA_REPO>`.
 
 Validation accepts native filesystem paths that cannot be represented
-as UTF-8. Run writes and `sync` require data paths that can be stored
-or returned in JSON. An unrepresentable path causes exit 1 before
-writing records. Cache paths are checked before removing an existing
-SQLite file. These checks apply with or without `--json`.
+as UTF-8. `run start` checks the canonical root stored in the pointer,
+so a non-UTF-8 symlink name can resolve to a valid root. Commands that
+return a record path in JSON check it before writing or clearing a pointer.
+An unrepresentable JSON path causes exit 1.
+
+`sync rebuild` checks the output database path before deleting the old
+cache. To read from a non-UTF-8 data root, select a UTF-8 cache path with
+`--db` or `default_db_path`. Reports and `run list` omit the cache path
+from their results and accept native cache paths on Unix. On Windows the
+SQLite driver requires UTF-8, so ART checks the path before deleting a cache.
 
 Use both global flags when starting, syncing or querying a project.
 Use the subcommand's `--db` only for a disposable cache. `report` and

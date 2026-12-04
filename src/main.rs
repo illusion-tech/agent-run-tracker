@@ -531,10 +531,9 @@ fn format_ms(ms: u64) -> String {
     }
 }
 
-/// 记录、活动指针和命令结果中的路径必须能无损写入 JSON。写入前检查最终路径。
-fn check_output_path(path: &Path, name: &str) -> Result<(), CliError> {
+fn require_utf8_path(path: &Path, name: &str) -> Result<(), CliError> {
     if path.to_str().is_none() {
-        return Err(format!("{name}路径无法表示为 UTF-8，请指定可写入 JSON 的路径").into());
+        return Err(format!("{name}路径无法表示为 UTF-8，请更换路径").into());
     }
     Ok(())
 }
@@ -551,7 +550,9 @@ fn load_db_for_query(
         .or_else(|| cfg.default_db_path.clone());
     let mut store = match effective_db {
         Some(path) => {
-            check_output_path(&path, "SQLite 缓存")?;
+            // rusqlite 在 Unix 上接受原生路径，其他平台要求 UTF-8。先检查再删除旧缓存。
+            #[cfg(not(unix))]
+            require_utf8_path(&path, "SQLite 缓存")?;
             if path.exists() {
                 fs::remove_file(&path)
                     .map_err(|err| CliError::Runtime(format!("清理旧缓存失败: {err}")))?;
@@ -738,10 +739,7 @@ fn handle_run(
             let worktree = ActiveRunLock::acquire(cwd)?;
             worktree.require_idle()?;
             let requested = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
-            fs::create_dir_all(&requested)
-                .map_err(|err| format!("创建数据仓目录 {} 失败: {err}", requested.display()))?;
-            // 首条记录和指针使用同一规范路径，不保留启动目录或符号链接的别名。
-            let data_repo = canonical_root(&requested)?;
+            let data_repo = prepare_start_root(&requested)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
@@ -845,6 +843,9 @@ fn handle_run(
             year_month,
         } => {
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            if cli.json {
+                require_utf8_path(&target.root, "数据仓")?;
+            }
             let run_id = &target.id;
             let original_oid = oid
                 .or_else(|| current_head_oid(cwd))
@@ -1019,14 +1020,40 @@ fn run_data_root(cwd: &Path, path: &Path) -> Result<PathBuf, CliError> {
             "数据仓不能使用盘符相对路径。请指定绝对路径或不带盘符的相对路径".into(),
         ));
     }
-    check_output_path(&root, "数据仓")?;
     Ok(root)
 }
 
 fn canonical_root(path: &Path) -> Result<PathBuf, CliError> {
-    let root = fs::canonicalize(path)
-        .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()))?;
-    check_output_path(&root, "数据仓")?;
+    fs::canonicalize(path)
+        .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()).into())
+}
+
+/// 起点和活动指针使用规范路径。已有目录的别名本身无需写入 JSON。
+fn prepare_start_root(path: &Path) -> Result<PathBuf, CliError> {
+    // 新目录尚不能 canonicalize。先核对已有祖先解析后的路径和待创建的后缀。
+    let mut ancestor = path;
+    while !ancestor
+        .try_exists()
+        .map_err(|err| format!("无法访问 {}: {err}", ancestor.display()))?
+    {
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| format!("找不到数据仓所在目录 {}", path.display()))?;
+    }
+    if ancestor != path {
+        let suffix = path.strip_prefix(ancestor).map_err(|err| err.to_string())?;
+        // .. 可能返回已有目录并经过另一个符号链接，只能在解析完毕后判断。
+        if !suffix
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            require_utf8_path(&canonical_root(ancestor)?.join(suffix), "数据仓")?;
+        }
+    }
+    fs::create_dir_all(path)
+        .map_err(|err| format!("创建数据仓目录 {} 失败: {err}", path.display()))?;
+    let root = canonical_root(path)?;
+    require_utf8_path(&root, "数据仓")?;
     Ok(root)
 }
 
@@ -1345,7 +1372,6 @@ fn handle_sync(
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
-    check_output_path(&data_repo, "数据仓")?;
     let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
 
     match action {
@@ -1358,6 +1384,9 @@ fn handle_sync(
             rework_rounds,
             first_review_passed,
         } => {
+            if cli.json {
+                require_utf8_path(&data_repo, "数据仓")?;
+            }
             let repo_dir = git_repo.unwrap_or_else(|| cwd.to_path_buf());
             let pr_commits = read_git_commits(&repo_dir, &pr_range)?;
             let main_commits = read_git_commits(&repo_dir, &main_range)?;
@@ -1401,6 +1430,9 @@ fn handle_sync(
             status,
             note,
         } => {
+            if cli.json {
+                require_utf8_path(&data_repo, "数据仓")?;
+            }
             let record = TaskClosureRecord {
                 schema_version: SCHEMA_VERSION,
                 repo: repo.clone(),
@@ -1425,6 +1457,8 @@ fn handle_sync(
             let db_path = db
                 .or_else(|| cfg.default_db_path.clone())
                 .unwrap_or_else(|| data_repo.join(".cache").join("telemetry.db"));
+            // rebuild 返回最终缓存路径。必须在删除旧文件前核验，数据仓只是输入。
+            require_utf8_path(&db_path, "SQLite 缓存")?;
             let (_, ingested) = load_db_for_query(&data_repo, &repo, Some(&db_path), cfg)?;
             if cli.json {
                 println!(

@@ -284,6 +284,22 @@ fn rebuild_checks_the_output_path_before_removing_a_cache() {
     fs::remove_dir_all(cwd).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn queries_preserve_a_cache_that_the_sqlite_driver_cannot_open() {
+    let cwd = temp_dir("query-cache-os-path");
+    let cache = cwd.join(non_utf8_name());
+    fs::write(&cache, b"keep").unwrap();
+    let out = command(&cwd)
+        .args(["--data-repo", ".", "report", "summary", "--db"])
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(assert_runtime_error(out).contains("UTF-8"));
+    assert_eq!(fs::read(cache).unwrap(), b"keep");
+    fs::remove_dir_all(cwd).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn run_writes_check_paths_after_resolving_the_working_directory_and_links() {
@@ -311,6 +327,54 @@ fn run_writes_check_paths_after_resolving_the_working_directory_and_links() {
 
     super::run_git(&cwd, &["init", "--template=", "-b", "main"]);
     symlink(&native, cwd.join("records")).unwrap();
+    for requested in ["records", "records/new/child"] {
+        let start = command(&cwd)
+            .args([
+                "--data-repo",
+                requested,
+                "run",
+                "start",
+                "--harness",
+                "demo/test/cli",
+            ])
+            .output()
+            .unwrap();
+        assert!(assert_runtime_error(start).contains("UTF-8"));
+        assert!(!cwd.join(".git/art/active-run.json").exists());
+        assert_eq!(fs::read_dir(&native).unwrap().count(), 0);
+    }
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn rebuild_accepts_a_native_source_with_a_separate_output() {
+    let cwd = temp_dir("rebuild-native-source");
+    let root = cwd.join(non_utf8_name());
+    let source = record(&root, GOOD, SCHEMA_VERSION);
+    let bytes = fs::read(&source).unwrap();
+    let mut rebuild = command(&cwd);
+    rebuild
+        .env("ART_DATA_REPO", &root)
+        .args(["--repo", "demo", "sync", "rebuild"]);
+    // 默认输出在源仓内，无法返回其 JSON 路径。显式选择另一份缓存后应成功。
+    assert!(assert_runtime_error(rebuild.output().unwrap()).contains("UTF-8"));
+    assert!(!root.join(".cache").exists());
+    let out = rebuild.args(["--db", "cache.db"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["db"], "cache.db");
+    assert_eq!(result["events_ingested"], 1);
+    assert!(cwd.join("cache.db").is_file());
+    assert_eq!(fs::read(source).unwrap(), bytes);
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn summary_accepts_a_native_cache_path_that_it_does_not_return() {
+    let cwd = temp_dir("summary-native-cache");
+    super::run_git(&cwd, &["init", "--template=", "-b", "main"]);
     let start = command(&cwd)
         .args([
             "--data-repo",
@@ -322,8 +386,57 @@ fn run_writes_check_paths_after_resolving_the_working_directory_and_links() {
         ])
         .output()
         .unwrap();
-    assert!(assert_runtime_error(start).contains("UTF-8"));
-    assert!(!cwd.join(".git/art/active-run.json").exists());
-    assert_eq!(fs::read_dir(native).unwrap().count(), 0);
+    assert!(start.status.success(), "{start:?}");
+    let cache = cwd.join(non_utf8_name());
+    let out = command(&cwd)
+        .args(["--data-repo", "records", "report", "summary", "--db"])
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["total_runs"], 1);
+    assert!(result.get("db").is_none());
+    assert!(cache.is_file());
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn start_saves_the_utf8_destination_of_a_native_alias() {
+    use std::os::unix::fs::symlink;
+
+    let cwd = temp_dir("native-start-alias");
+    super::run_git(&cwd, &["init", "--template=", "-b", "main"]);
+    let root = cwd.join("records");
+    fs::create_dir(&root).unwrap();
+    let alias = cwd.join(non_utf8_name());
+    symlink(&root, &alias).unwrap();
+
+    for suffix in ["", "new/child"] {
+        let requested = alias.join(suffix);
+        let out = command(&cwd)
+            .env("ART_DATA_REPO", &requested)
+            .args(["run", "start", "--harness", "demo/test/cli"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let start: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let file = Path::new(start["jsonl_path"].as_str().unwrap());
+        let canonical = root.join(suffix).canonicalize().unwrap();
+        assert!(file.starts_with(&canonical) && file.is_file());
+        let pointer = cwd.join(".git/art/active-run.json");
+        let active: Value = serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+        assert_eq!(active["data_repo"], canonical.to_str().unwrap());
+        assert_eq!(active["run_id"], start["run_id"]);
+        let end = command(&cwd)
+            .arg("--data-repo")
+            .arg(&requested)
+            .args(["run", "end", "--status", "succeeded"])
+            .output()
+            .unwrap();
+        assert!(end.status.success(), "{end:?}");
+        assert!(!pointer.exists());
+    }
     fs::remove_dir_all(cwd).unwrap();
 }
