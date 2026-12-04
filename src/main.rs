@@ -30,9 +30,9 @@ use agent_run_tracker::schema::{
     PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
 use agent_run_tracker::store::{
-    AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, RunListRow, TaskSummary,
-    TelemetryDb, acquire_run_write_lock, commit_prepared_run_append, prepare_events_for_run_file,
-    run_file_path, write_pr_sync_file, write_task_closure_file,
+    AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, PrReworkSummary, RunListRow,
+    TaskSummary, TelemetryDb, acquire_run_write_lock, commit_prepared_run_append,
+    prepare_events_for_run_file, run_file_path, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -413,8 +413,10 @@ enum SyncCommand {
         main_range: String,
         #[arg(long)]
         task: Option<String>,
-        #[arg(long, default_value_t = 0)]
-        rework_rounds: u32,
+        /// 已核实的评审返工轮次。省略写入 null，确认无返工时填 0。
+        #[arg(long)]
+        rework_rounds: Option<u32>,
+        /// 首次独立评审是否通过。省略写入 null，需与返工轮次分别核实。
         #[arg(long)]
         first_review_passed: Option<bool>,
     },
@@ -453,7 +455,7 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
 
-    /// 诊断数据缺口（非 complete 运行与未解析 main_oid 的提交）。
+    /// 诊断采集不完整的运行、未解析 main_oid 的提交及缺少评审返工轮次的 PR。
     Doctor {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -1409,6 +1411,7 @@ fn handle_sync(
                     json!({
                         "ok": true,
                         "pr": pr,
+                        "review_rework_rounds": rework_rounds,
                         "total_commits": record.commit_mappings.len(),
                         "resolved": resolved,
                         "path": path,
@@ -1416,8 +1419,9 @@ fn handle_sync(
                 );
             } else if !cli.quiet {
                 println!(
-                    "Synced PR #{pr}: {resolved}/{} commits mapped -> {}",
+                    "Synced PR #{pr}: {resolved}/{} commits mapped, review_rework_rounds={} -> {}",
                     record.commit_mappings.len(),
+                    format_opt_u64(rework_rounds.map(u64::from)),
                     path.display()
                 );
             }
@@ -1551,6 +1555,7 @@ fn render_task_summary(s: &TaskSummary) {
         "Quality  : runs={} failed_or_cancelled={} no_commit={}",
         s.total_runs, s.failed_or_cancelled_runs, s.no_commit_runs
     );
+    render_pr_rework(&s.pr_rework);
     println!(
         "Requests : observed_per_request={} run_level_summaries={} cumulative_turn_snapshots={} (count_known={} latency_known={})",
         s.single_model_requests,
@@ -1632,6 +1637,16 @@ fn render_run_table(rows: &[RunListRow]) {
     }
 }
 
+fn render_pr_rework(s: &PrReworkSummary) {
+    println!(
+        "PR rework: zero_round_prs={} reworked_prs={} unknown_prs={} observed_rounds={}",
+        s.zero_round_prs,
+        s.reworked_prs,
+        s.unknown_prs,
+        format_opt_u64(s.observed_rounds)
+    );
+}
+
 fn render_global_summary(s: &GlobalSummary) {
     let pct = if s.total_runs == 0 {
         0.0
@@ -1641,6 +1656,7 @@ fn render_global_summary(s: &GlobalSummary) {
     println!("Global Summary");
     println!("--------------------------------------------------------------------");
     println!("Tasks    : {}", s.total_tasks);
+    render_pr_rework(&s.pr_rework);
     println!(
         "Runs     : {} (complete={}/{} [{pct:.1}%], failed_or_cancelled={})",
         s.total_runs, s.complete_runs, s.total_runs, s.failed_or_cancelled_runs
@@ -1658,12 +1674,21 @@ fn render_global_summary(s: &GlobalSummary) {
 }
 
 fn render_doctor_report(d: &DoctorReport) {
-    let total = d.completeness_gaps.len() + d.unresolved_commits.len();
+    let total =
+        d.completeness_gaps.len() + d.unresolved_commits.len() + d.missing_rework_rounds.len();
     if total == 0 {
         println!("Doctor ok: 0 data gaps, 0 unresolved commits.");
         return;
     }
     println!("Data gaps ({total} items)");
+    for pr in &d.missing_rework_rounds {
+        println!(
+            "  [gap]        {}#{}  review_rework_rounds=unknown  task={}",
+            pr.repo,
+            pr.pr_number,
+            pr.task_id.as_deref().unwrap_or("unassigned")
+        );
+    }
     for g in &d.completeness_gaps {
         println!(
             "  [gap]        {}  completeness={}  reason={}",

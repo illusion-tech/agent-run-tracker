@@ -12,6 +12,16 @@ base and head OIDs and the mainline OIDs immediately before and after the
 merge. Preserve access to both histories. Set `$prRange` and `$mainRange`
 to the corresponding `before..after` ranges.
 
+Check `art sync pr --help` and the review history. Add `--rework-rounds N`
+for the number of feedback rounds that led to revisions, including `0`
+when confirmed. Add `--first-review-passed true` or `false` if the first
+independent review outcome is known. Supply each known value again on
+resync. The offline command below records both as `null` when omitted.
+If help shows `[default: 0]` for rounds and the count is unknown, use
+a build that supports `null` before syncing. The `v0.2.1` release has
+the zero default. Check that the data repository's validator accepts
+`null` before publishing.
+
 ```sh
 art --repo "$repo" --data-repo "$data" --json sync pr --pr "$pr" --pr-range "$prRange" --main-range "$mainRange" --task "$task"
 ```
@@ -55,7 +65,9 @@ art --repo "$repo" --data-repo "$data" --json report doctor
 ```
 
 Omit the task report for an unassigned run. Verify the run count and coverage.
-Inspect `completeness_gaps` and `unresolved_commits` even on exit 0.
+Inspect `completeness_gaps`, `unresolved_commits` and `missing_rework_rounds`
+even on exit 0. Check older zero counts against review history before
+using them in rework statistics.
 Only if a persistent index is needed, rebuild at an approved disposable path.
 
 ```sh
