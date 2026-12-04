@@ -18,9 +18,9 @@ use serde_json::json;
 
 use agent_run_tracker::adapters::{antigravity, claude_code, codex};
 use agent_run_tracker::config::{
-    ActiveRun, ActiveRunLock, UserConfig, current_head_oid, load_active_run, load_user_config,
-    persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name,
-    save_user_config,
+    ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
+    load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
+    resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::redaction::check_public_redaction;
@@ -127,8 +127,9 @@ enum Commands {
 
     /// 校验公开 JSONL 数据仓的 Schema、文件名一致性、脱敏红线与幂等键唯一性。
     Validate {
-        /// 数据仓根目录（缺省时取 --data-repo 或当前目录）。
-        data_repo: Option<PathBuf>,
+        /// 数据仓根目录。省略时依次取 --data-repo、非空 ART_DATA_REPO、用户默认值和当前目录。
+        #[arg(value_name = "DATA_REPO")]
+        root: Option<PathBuf>,
     },
 }
 
@@ -613,11 +614,9 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
         Commands::Report { action } => handle_report(action, &cfg, &opts),
 
-        Commands::Validate { data_repo } => {
-            let target = match data_repo.or(opts.data_repo).or(cfg.default_data_repo) {
-                Some(p) => p,
-                None => PathBuf::from("."),
-            };
+        Commands::Validate { root } => {
+            let explicit = root.as_deref().or(opts.data_repo.as_deref());
+            let target = configured_data_repo(explicit, &cfg).unwrap_or_else(|| PathBuf::from("."));
             let report = validate_data_repo(&target)?;
             if report.errors.is_empty() {
                 if opts.json {

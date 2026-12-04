@@ -28,13 +28,23 @@ command, with the highest priority listed first.
 | --- | --- |
 | `run start`, `run list`, `sync`, `report`, writes with explicit `--run` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. A missing data root is an error. |
 | `run link-commit`, ingestion and `run end` without `--run`, plus `run clear-ended` | Use the active pointer. Environment and user defaults do not override it. Conflicting destination or month flags are rejected. |
-| `validate` | Positional root → global `--data-repo` → user default → current directory. Version 0.2.1 skips `ART_DATA_REPO`. |
+| `validate` | Positional `DATA_REPO` → global `--data-repo` → nonempty `ART_DATA_REPO` → `default_data_repo` → current directory. |
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
-Use both global flags when starting, syncing or querying a project. Pass
-the positional root to `validate`. Use the subcommand's `--db` only for a
-disposable cache. `report` and `run list` delete and rebuild the selected
-file (`--db` or `default_db_path`), or use memory if neither is set.
+Validation is read-only and covers the whole selected root. An unset,
+empty or whitespace-only `ART_DATA_REPO` is ignored. If the selected
+directory is missing or unreadable, validation exits 1 without trying
+another root. Invalid records return exit 2. A readable directory without
+`data/v1` can pass with zero files, so check `files_checked` and
+`events_checked` against the expected records.
+
+The `v0.2.1` release skips `ART_DATA_REPO` during validation. To select
+the same root across versions, run `art --json validate <DATA_REPO>`.
+
+Use both global flags when starting, syncing or querying a project.
+Use the subcommand's `--db` only for a disposable cache. `report` and
+`run list` delete and rebuild the selected file (`--db` or
+`default_db_path`), or use memory if neither is set.
 
 A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 `~/.config/art/config.json`. Example fields are shown below.
