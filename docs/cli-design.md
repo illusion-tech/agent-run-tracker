@@ -32,14 +32,22 @@ command, with the highest priority listed first.
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
 Validation is read-only and covers the whole selected root. An unset,
-empty or whitespace-only `ART_DATA_REPO` is ignored. If the selected
-directory is missing or unreadable, validation exits 1 without trying
-another root. Invalid records return exit 2. A readable directory without
+empty or whitespace-only `ART_DATA_REPO` is ignored. A missing root,
+an unreadable directory or file, or a failed metadata lookup anywhere
+under `data/v1` stops validation with exit 1. ART reports the failing path
+without trying another root or reporting success for a partial scan.
+Invalid records return exit 2. A readable directory without
 `data/v1` can pass with zero files, so check `files_checked` and
 `events_checked` against the expected records.
 
 The `v0.2.1` release skips `ART_DATA_REPO` during validation. To select
 the same root across versions, run `art --json validate <DATA_REPO>`.
+
+Validation accepts native filesystem paths that cannot be represented
+as UTF-8. Run writes and `sync` require data paths that can be stored
+or returned in JSON. An unrepresentable path causes exit 1 before
+writing records. Cache paths are checked before removing an existing
+SQLite file. These checks apply with or without `--json`.
 
 Use both global flags when starting, syncing or querying a project.
 Use the subcommand's `--db` only for a disposable cache. `report` and

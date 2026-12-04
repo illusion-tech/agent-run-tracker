@@ -1688,9 +1688,12 @@ pub fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> 
     for entry in
         fs::read_dir(dir).map_err(|err| format!("读取目录 {} 失败: {err}", dir.display()))?
     {
-        let entry = entry.map_err(|err| format!("读取目录项失败: {err}"))?;
+        let entry = entry.map_err(|err| format!("读取目录 {} 的条目失败: {err}", dir.display()))?;
         let path = entry.path();
-        if path.is_dir() {
+        // 跟随有效链接。即使条目名没有扩展名，也不能跳过可能包含记录的不可访问目录。
+        let metadata = fs::metadata(&path)
+            .map_err(|err| format!("无法读取 {} 的元数据: {err}", path.display()))?;
+        if metadata.is_dir() {
             collect_files_with_ext(&path, ext, out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
