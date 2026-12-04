@@ -68,9 +68,10 @@ Configuration resolution order (highest priority first):
 
 - `art ingest codex --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--counter-start <STR>] [--year-month <YYYY-MM>]`
 - `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--year-month <YYYY-MM>]`
+- `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--year-month <YYYY-MM>]`
   - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). Multiple distinct log files imported into the same run receive distinct producer IDs, while re-importing the same file automatically reuses its persisted producer ID.
   - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk.
-- `art ingest inspect <codex|claude-code> --file <PATH>` — dry-run parser and redaction pre-check; prints event/request/tool counts and any redaction violations without writing to disk.
+- `art ingest inspect <codex|claude-code|antigravity> --file <PATH>` — dry-run parser and redaction pre-check; prints event/request/tool counts and any redaction violations without writing to disk.
 
 ### Synchronization (`art sync`)
 

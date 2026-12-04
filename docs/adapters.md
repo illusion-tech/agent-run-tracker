@@ -29,6 +29,19 @@ Parses Claude Code OTel / Agent SDK JSONL records.
 - **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`, allowing `TelemetryDb::task_summary` to enforce mutual exclusion.
 - **Cost basis**: Only records `estimated_cost_usd` with `cost_basis = list_price_estimated` (never `billed_actual`).
 
+### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.1"`)
+
+Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` or `transcript.jsonl`).
+
+- **Input token normalization**: `PLANNER_RESPONSE.input_tokens` represents uncached fresh input tokens (excluding `cache_read_tokens`). The adapter normalizes:
+  `input_tokens = uncached_input + cache_read_tokens + cache_write_tokens`
+  (preserving `None` for unsplit fields like `cache_write_input_tokens` and `reasoning_output_tokens`).
+- **Model & effort normalization**: Splits known effort suffixes (e.g., `gemini-4-neon-medium` -> `model_id = "google/gemini-4-neon"`, `requested_effort = "medium"`) and tracks `<USER_SETTINGS_CHANGE>` in `USER_INPUT` for `configured_effort`; `reported_effort` remains `None`.
+- **Second-level approximate request latency**: For `PLANNER_RESPONSE` turns with `tool_calls`, derives `ended_at_ms` and `request_latency_ms` from the earliest paired `GENERIC` step start timestamp. Final text-only turns without `tool_calls` leave `ended_at_ms` / `request_latency_ms` as `None` and mark `completeness = partial` (`gap_reason = "missing_response_end_timestamp"`).
+- **Tool calls & `ui_status`**: Pairs `PLANNER_RESPONSE.tool_calls` positionally with following `GENERIC` steps, extracts `Created At` / `Completed At` timestamps and exit status while discarding all content/args, and retains UI status tools (`update_focus`, `update_steps`) under `tool_category = "ui_status"`.
+- **Scope & long-session slicing**: Each transcript covers a single conversation (`metric_mode = delta`, `scope = run_self`; subagents write separate transcripts). Supports `--from-step`, `--to-step`, `--since-ms`, and `--until-ms` to slice multi-task sessions cleanly while preserving earlier `configured_effort` state.
+- **Stable event identity**: Anchors `ingest_event_id` to `(SOURCE_NAME, producer_instance_id, step_index)` so re-imports are idempotent and decoupled from file byte offsets.
+
 ## 2. Adding a New Harness Adapter
 
 When implementing an adapter for a new harness (e.g., Antigravity, Cursor, Gemini CLI, OpenCode):

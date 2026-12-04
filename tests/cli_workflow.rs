@@ -1199,3 +1199,185 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
     assert_eq!(task_json["total_runs"], 1);
     assert_eq!(task_json["input_tokens"], 165);
 }
+
+#[test]
+fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
+    let root = temp_dir("antigravity-cli");
+    let git_repo = root.join("work-repo");
+    fs::create_dir_all(&git_repo).unwrap();
+    run_git(&git_repo, &["init"]);
+    let data_repo = root.join("data-repo");
+    fs::create_dir_all(&data_repo).unwrap();
+    let config_path = root.join("art-config.json");
+    let db_path = root.join("telemetry.db");
+
+    let transcript_path = root.join("transcript_full.jsonl");
+    let transcript = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T02:39:30Z","content":"<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Medium).\n</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":500,"output_tokens":200,"tool_calls":[{"name":"update_focus","args":{"focus":"Checking"}},{"name":"read_file","args":{"Path":"C:\\Users\\secret\\a.rs"}}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:35Z","content":"Created At: 2026-12-04T11:39:35+09:00\nCompleted At: 2026-12-04T11:39:35+09:00\nOK"}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:35Z","content":"Created At: 2026-12-04T11:39:35+09:00\nCompleted At: 2026-12-04T11:39:40+09:00\nShowing lines 1-1 of 1"}"#,
+        "\n",
+    );
+    fs::write(&transcript_path, transcript).unwrap();
+
+    // 1. Inspect dry-run
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "ingest",
+            "inspect",
+            "antigravity",
+            "--file",
+            transcript_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let inspect_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(inspect_json["ok"], true);
+    assert_eq!(inspect_json["requests"], 1);
+    assert_eq!(inspect_json["tools"], 2);
+
+    // 2. Start run with google/antigravity/desktop
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "start",
+            "--task",
+            "gh:illusion-tech/agent-run-tracker#2",
+            "--role",
+            "implementation",
+            "--harness",
+            "google/antigravity/desktop",
+            "--harness-version",
+            "2.0.0",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. First ingest
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            transcript_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ingest1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ingest1["adapter"], "antigravity");
+    assert_eq!(ingest1["events_written"], 3);
+    assert_eq!(ingest1["events_skipped_duplicate"], 0);
+
+    // 4. Idempotent re-ingest
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "ingest",
+            "antigravity",
+            "--file",
+            transcript_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ingest2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ingest2["events_written"], 0);
+    assert_eq!(ingest2["events_skipped_duplicate"], 3);
+
+    // 5. End run, validate, rebuild, and report
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "validate",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "laneflow",
+            "report",
+            "task",
+            "gh:illusion-tech/agent-run-tracker#2",
+            "--db",
+            db_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(task_json["total_runs"], 1);
+    assert_eq!(task_json["input_tokens"], 1500);
+    assert_eq!(task_json["cache_read_input_tokens"], 500);
+    assert_eq!(task_json["output_tokens"], 200);
+    assert_eq!(task_json["tool_logical_calls"], 2);
+    assert_eq!(task_json["tool_active_time_ms"], 5000);
+}

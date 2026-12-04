@@ -9,8 +9,9 @@ Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design
 - **Short, ergonomic CLI (`art`)**: worktree-scoped active run state in `<git-dir>/art/active-run.json`, user defaults in `~/.config/art/config.json` (overridable via `ART_CONFIG`, `ART_DATA_REPO`, `ART_REPO`, or global `--data-repo` / `--repo`), structured `--json` output, `--quiet` mode, and semantic exit codes (`0` ok, `1` runtime error, `2` contract/redaction validation failure).
 - **Stable Run ID (`run_<26-char lowercase Crockford Base32 ULID>`)**: strictly enforces the 128-bit upper bound (`0`–`7` leading character) and 48-bit millisecond timestamp + 80-bit CSPRNG layout.
 - **Versioned Harness Adapters**:
-  - `codex_cli_jsonl` (`codex-jsonl-0.1`): handles cumulative `turn.completed` snapshots via full `CounterStreamKey` baseline diffing (persisted across restarts in SQLite `counter_stream_baselines`) and separates entity `item_0` lifecycles from persisted `ingest_event_id`.
-  - `claude_code_otel` (`claude-code-0.1`): normalizes `input_tokens = uncached + cache_read + cache_creation`, deduplicates parallel tool calls sharing `native_message_id`, and keeps `run_self` and `run_tree` mutually exclusive.
+  - `codex_cli_jsonl` (`codex-jsonl-0.2`): handles cumulative `turn.completed` snapshots via full `CounterStreamKey` baseline diffing (persisted across restarts in SQLite `counter_stream_baselines`) and separates entity `item_0` lifecycles from persisted `ingest_event_id`.
+  - `claude_code_otel` / `claude_code_stream_json` (`claude-code-0.2`): normalizes `input_tokens = uncached + cache_read + cache_creation`, deduplicates parallel tool calls sharing `native_message_id`, and keeps `run_self` and `run_tree` mutually exclusive.
+  - `antigravity_transcript` (`antigravity-transcript-0.1`): parses Antigravity local `transcript_full.jsonl` / `transcript.jsonl`, normalizes `input_tokens = uncached + cache_read`, splits canonical `model_id` & `effort`, approximates second-level request latency from paired tool starts, preserves `ui_status` tools, and supports step/time range slicing.
 - **Deterministic Rebase SHA Backfill**: two-step `original_oid -> main_oid` mapping from the final queued PR head commit sequence; updates both `primary_author` and `contributing` links and fails closed on ambiguity/squash.
 - **Public Dataset Redaction & Validation**: rejects prompts, shell args, absolute paths, secrets, and `billed_actual` costs before writing to a public JSONL repository; SQLite (`telemetry.db`) is strictly a local derived cache rebuildable idempotently from JSONL.
 
@@ -30,6 +31,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
   ingest
     codex                  Import Codex CLI JSONL log into the active/specified run
     claude-code            Import Claude Code JSONL log into the active/specified run
+    antigravity            Import Antigravity transcript JSONL into the active/specified run
     inspect                Dry-run parse & redaction check without writing to disk
   sync
     pr                     Backfill PR -> main SHA mapping into prs/<bucket>/pr-<n>.json
