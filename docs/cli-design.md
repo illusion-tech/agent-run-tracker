@@ -58,13 +58,22 @@ another. ART compares the resolved paths, so `archive/reviews/mobile`
 conflicts with `archive/reviews`, while `archive/reviews-mobile` can coexist
 with it. Dangling links and targets outside the data root are rejected.
 
-Each archive write checks the other section links in the data repository
-before creating or replacing a record. If their ownership cannot be verified,
-the write fails. Whole-root validation reports both links and targets on
-overlap and exits with code 2 before counting records. Move the archives
-apart and update the links before validating again. Reports, `run list` and
-index rebuilds check only the selected repository's sources. Each read reuses
-the resolved directories for that scan only.
+The same rule applies to a linked PR number range such as `prs/0000-0999`.
+Even if two repositories have separate `prs` directories, they cannot share
+the directory for a number range. If `data/v1/repos` is itself a link,
+keep independent archives outside its resolved directory as well. Before
+any PR write, ART checks for other links to the destination, including
+links inside archived `prs` directories.
+This requires directory access across the data repository even when writing
+through an ordinary directory. Archive writes also check section ownership.
+If ownership cannot be verified, the write fails.
+
+Whole-root validation reports the conflicting paths and exits with code 2
+before counting records. To repair a shared PR directory, check the `repo`
+and `pr_number` in each original JSON file. Separate the targets, restore
+each record to its own repository and validate again. Reports, `run list`
+and index rebuilds check only the selected repository's sources. Each read
+reuses the resolved directories for that scan only.
 
 Run files belong in `<repo>/runs/YYYY-MM/<run_id>.jsonl`. The year must be
 four ASCII digits from `0001` to `9999` and the month two from `01` to `12`.
@@ -284,7 +293,8 @@ or if events were split across files. Never edit the pointer to bypass a check.
 - `art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>] [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]`
   - Writes `original_oid -> main_oid` mappings to `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<N>.json`. Check `resolved` against `total_commits` even on success.
   - Sync uses local Git history. Supply `--rework-rounds` for the verified number of review rounds that led to revisions. Use `0` for confirmed zero rounds. Set `--first-review-passed true` or `false` from the first independent review. Each omitted value is written as `null`. Repeating the command replaces the PR record, so supply all known values again.
-  - Resync requires a writable regular file. Unix replacements preserve the owner, group and read, write and execute permissions. On Linux, ART also restores and verifies the POSIX access ACL before writing content. If the initial lookup reports no ACL (`ENODATA`) or no support for it (`EOPNOTSUPP`), ART still verifies ownership and permissions. All other ACL errors stop the replacement.
+  - Resync requires a readable, writable regular file. ART parses the existing record, checks that its repository and PR number match the destination, and rechecks the original bytes before replacing it. Resolve any identity conflict or unreadable record before retrying. The same rules for historical repository spelling apply as for reports.
+  - Unix replacements preserve the owner, group and read, write and execute permissions. On Linux, ART also restores and verifies the POSIX access ACL before writing content. If the initial lookup reports no ACL (`ENODATA`) or no support for it (`EOPNOTSUPP`), ART still verifies ownership and permissions. All other ACL errors stop the replacement.
   - Validation and index rebuild check the repository key, record directory, thousand-bucket and filename against the recorded PR identity. They also recognize PRs misplaced under `tasks/`. A conflict reports the actual and expected paths and stops the PR import.
   - In schema v1, `review_rework_rounds` is a required key with a `null` or unsigned 32-bit integer value. Earlier builds, including the `v0.2.1` release, defaulted to `0`. Reports count stored zeros as zero rounds. Only review history can distinguish an old default from a confirmed zero. Update readers and validators that require an integer before sharing records with `null`.
 - `art sync task --issue <N> --task <TASK_ID> [--status closed] [--note <TEXT>]`

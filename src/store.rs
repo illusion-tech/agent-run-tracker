@@ -8,10 +8,12 @@ use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
-use crate::fs_atomic::{SingleWriterLock, append_bytes_atomic, check_original, write_bytes_atomic};
+use crate::fs_atomic::{
+    SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
+};
 use crate::layout::{
-    ReadLayout, Section, SourceError, check_record_links, is_case_alias, is_pr_source, repo_key,
-    repo_location, repo_sources, repos_dir, validate_year_month,
+    ReadLayout, Section, SourceError, check_record_destination, is_case_alias, is_pr_source,
+    repo_key, repo_location, repo_sources, repos_dir, validate_year_month,
 };
 use crate::redaction::check_public_redaction;
 use crate::run_id::validate_run_id;
@@ -231,10 +233,10 @@ pub fn resolve_run_file(
     let repos = repos_dir(data_repo_root);
     let repo = repos.join(repo_key(&repos, repo_name)?);
     let file = Section::Runs
-        .write_dir(data_repo_root, &repo)?
+        .dir(data_repo_root, &repo)?
         .join(year_month)
         .join(format!("{run_id}.jsonl"));
-    check_record_links(data_repo_root, &file)?;
+    check_record_destination(data_repo_root, &file)?;
     Ok(file)
 }
 
@@ -369,6 +371,22 @@ pub(crate) fn parse_pr_source(
     Ok(record)
 }
 
+/// 回填沿用读取时的仓库键与编号校验，并保留核验过的原文供原子替换前复核。
+fn previous_pr(root: &Path, path: &Path) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("无法核对 {}，{err}", path.display())),
+        Ok(meta) if !meta.is_file() => return Err(format!("{} 不是普通 PR 文件", path.display())),
+        Ok(_) => {}
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("无法读取原 PR 记录 {}，{err}", path.display()))?;
+    let repos = repos_dir(root);
+    parse_pr_source(&mut ReadLayout::new(&repos), path, &content)
+        .map_err(|err| format!("无法确认原记录的 repo 和 pr_number，拒绝替换。{err}"))?;
+    Ok(Some(content))
+}
+
 /// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
 pub fn write_pr_sync_file(
     data_repo_root: &Path,
@@ -376,12 +394,17 @@ pub fn write_pr_sync_file(
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
     let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let prs = Section::Prs.write_dir(data_repo_root, &dir)?;
+    let prs = Section::Prs.dir(data_repo_root, &dir)?;
     let path = pr_file_path(&prs, record.pr_number);
-    check_record_links(data_repo_root, &path)?;
+    check_record_destination(data_repo_root, &path)?;
+    let original = previous_pr(data_repo_root, &path)?;
     let text =
         serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
-    write_bytes_atomic(&path, format!("{text}\n").as_bytes())?;
+    replace_verified(
+        &path,
+        format!("{text}\n").as_bytes(),
+        original.as_deref().map(str::as_bytes),
+    )?;
     Ok(path)
 }
 
@@ -394,11 +417,9 @@ pub fn write_task_closure_file(
 ) -> Result<PathBuf, String> {
     let bucket = thousand_bucket(issue_number);
     let repo = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let dir = Section::Tasks
-        .write_dir(data_repo_root, &repo)?
-        .join(bucket);
+    let dir = Section::Tasks.dir(data_repo_root, &repo)?.join(bucket);
     let path = dir.join(format!("task-{issue_number}.json"));
-    check_record_links(data_repo_root, &path)?;
+    check_record_destination(data_repo_root, &path)?;
     fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
     let text = serde_json::to_string_pretty(record)
         .map_err(|err| format!("序列化 Task 记录失败: {err}"))?;
