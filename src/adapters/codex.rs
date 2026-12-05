@@ -100,7 +100,7 @@ pub fn parse_codex_jsonl(
     let mut byte_offset: usize = 0;
     for raw_line in jsonl_content.split_inclusive('\n') {
         let current_offset = byte_offset;
-        byte_offset += raw_line.len();
+        byte_offset += super::line_span(raw_line);
         let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;

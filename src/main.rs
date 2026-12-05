@@ -1722,7 +1722,8 @@ fn render_doctor_report(d: &DoctorReport) {
         + d.unresolved_commits.len()
         + d.missing_rework_rounds.len()
         + d.duplicate_native_events.len()
-        + d.native_event_conflicts.len();
+        + d.native_event_conflicts.len()
+        + d.entity_id_collisions.len();
     if total == 0 {
         println!("Doctor ok: 0 data gaps, 0 unresolved commits.");
         return;
@@ -1747,6 +1748,7 @@ fn render_doctor_report(d: &DoctorReport) {
     for (label, issues) in [
         ("[duplicate] ", &d.duplicate_native_events),
         ("[conflict]  ", &d.native_event_conflicts),
+        ("[id-clash]  ", &d.entity_id_collisions),
     ] {
         for issue in issues {
             println!(

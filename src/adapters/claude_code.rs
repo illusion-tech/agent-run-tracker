@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::line_span;
 use crate::schema::{
     Completeness, CostBasis, CounterStreamKey, EffortTriple, EventEnvelope, EventPayload,
     MetricMode, MetricScope, NormalizedUsage, Provenance, RunStatus, SCHEMA_VERSION, ToolStatus,
@@ -28,6 +29,21 @@ use crate::schema::{
 pub const SOURCE_NAME: &str = "claude_code_otel";
 pub const STREAM_JSON_SOURCE_NAME: &str = "claude_code_stream_json";
 pub const ADAPTER_VERSION: &str = "claude-code-0.2";
+
+/// 请求实体 ID。来源提供原生事件 ID 时由它派生，使截头续传或重放时同一请求的 ID
+/// 保持不变、不同请求不会因流内序号重合而共用 ID；否则退回流内序号。
+fn request_id(
+    run_id: &str,
+    producer_instance_id: &str,
+    kind: &str,
+    native: Option<String>,
+    seq: u64,
+) -> String {
+    match native {
+        Some(native) => format!("{run_id}:{producer_instance_id}:{kind}:id:{native}"),
+        None => format!("{run_id}:{producer_instance_id}:{kind}:{seq}"),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ClaudeCodeRecord {
@@ -100,7 +116,7 @@ pub fn parse_claude_code_jsonl(
 
     for raw_line in jsonl_content.split_inclusive('\n') {
         let current_offset = byte_offset;
-        byte_offset += raw_line.len();
+        byte_offset += line_span(raw_line);
         let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
@@ -386,8 +402,12 @@ fn parse_stream_json_events(
                             run_id: run_id.to_string(),
                             recorded_at_ms: ended_at_ms,
                             payload: EventPayload::RequestCompleted {
-                                request_id: format!(
-                                    "{run_id}:{producer_instance_id}:result:{req_seq}"
+                                request_id: request_id(
+                                    run_id,
+                                    producer_instance_id,
+                                    "result",
+                                    event_uuid.as_deref().map(|id| format!("{id}:{model_name}")),
+                                    req_seq,
                                 ),
                                 native_message_id: None,
                                 model_id: model_name.clone(),
@@ -460,11 +480,17 @@ fn parse_stream_json_events(
                     events.push(EventEnvelope {
                         schema_version: SCHEMA_VERSION,
                         ingest_event_id,
-                        native_event_id: event_uuid,
+                        native_event_id: event_uuid.clone(),
                         run_id: run_id.to_string(),
                         recorded_at_ms: ended_at_ms,
                         payload: EventPayload::RequestCompleted {
-                            request_id: format!("{run_id}:{producer_instance_id}:result:{req_seq}"),
+                            request_id: request_id(
+                                run_id,
+                                producer_instance_id,
+                                "result",
+                                event_uuid.clone(),
+                                req_seq,
+                            ),
                             native_message_id: None,
                             model_id: "unknown".to_string(),
                             raw_model_id: "unknown".to_string(),
@@ -516,11 +542,17 @@ fn parse_stream_json_events(
             events.push(EventEnvelope {
                 schema_version: SCHEMA_VERSION,
                 ingest_event_id,
-                native_event_id: msg.event_uuid,
+                native_event_id: msg.event_uuid.clone(),
                 run_id: run_id.to_string(),
                 recorded_at_ms: msg.timestamp_ms,
                 payload: EventPayload::RequestCompleted {
-                    request_id: format!("{run_id}:{producer_instance_id}:assistant:{req_seq}"),
+                    request_id: request_id(
+                        run_id,
+                        producer_instance_id,
+                        "assistant",
+                        msg.event_uuid.clone(),
+                        req_seq,
+                    ),
                     native_message_id: Some(msg.message_id),
                     model_id: msg.model.clone(),
                     raw_model_id: msg.model,
@@ -695,11 +727,17 @@ fn parse_flat_otel_records(
         events.push(EventEnvelope {
             schema_version: SCHEMA_VERSION,
             ingest_event_id,
-            native_event_id: rec.event_id,
+            native_event_id: rec.event_id.clone(),
             run_id: run_id.to_string(),
             recorded_at_ms: rec.ended_at_ms,
             payload: EventPayload::RequestCompleted {
-                request_id: format!("{run_id}:{producer_instance_id}:req:{seq}"),
+                request_id: request_id(
+                    run_id,
+                    producer_instance_id,
+                    "req",
+                    rec.event_id.clone(),
+                    seq,
+                ),
                 native_message_id: rec.message_id,
                 model_id: rec.model.clone(),
                 raw_model_id: rec.model,

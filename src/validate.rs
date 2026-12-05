@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::dedup::{native_identity, same_native_event};
+use crate::dedup::{equivalent_events, native_identity};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -140,7 +140,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 ));
             } else if let Some(identity) = native_identity(&event) {
                 match native_events.get(&identity) {
-                    Some((first, previous)) if same_native_event(previous, &event) => {
+                    Some((first, previous)) if equivalent_events(previous, &event) => {
                         report.warnings.push(format!(
                             "{}:{line_no}: 与第 {first} 行是同一原生事件，但 ingest_event_id 不同（汇总只计一次）",
                             file.display()
