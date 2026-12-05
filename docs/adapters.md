@@ -44,7 +44,7 @@ fails before writes.
 | --- | --- |
 | `turn_context` | Configured effort and the fallback model for the matching turn. Requested and reported effort and request latency remain `null`. |
 | `token_usage_record` | One request delta per distinct response. Prefer its explicit model. A bare `gpt-*` model gains the `openai/` prefix in `model_id`. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
-| `event_msg` with `type = token_count` | A cumulative reading of `info.total_token_usage`. An attributable remainder after combining response evidence becomes a Run usage summary. It contributes no request or effort count. |
+| `event_msg` with `type = token_count` | A cumulative reading of `info.total_token_usage`. The part attributable to the admitted intervals contributes to the Run usage projection. |
 | `response_item` | `function_call` and `custom_tool_call` pair with their corresponding outputs by `call_id`, even out of order. The call position selects the tool. Its result may arrive beyond the upper bound. |
 | `response_item` with `type = web_search_call` | A search is associated with its native item ID when present. A record without an ID is counted by position. The search action stays private. Its start time is unknown. |
 | `event_msg` with `type = mcp_tool_call_end` | Structured completion evidence for the matching function call. `Err` and `Ok` with `isError = true` indicate failure. Details of the result stay private. |
@@ -60,12 +60,13 @@ The session counter spans model changes.
 In a fresh session, a field disclosed later can still use the session's zero
 at the start of the log. When a cumulative increase may belong on either side
 of a cut, both slices withhold the affected total and keep their independently
-observed responses and confirmed cumulative increments. A summary with an
-`incomplete_*_tokens` gap reports its value for that field as an observed
-lower bound. A resumed source flags `missing_initial_baseline` where
-applicable. When the first reading may overlap earlier responses, the adapter
-subtracts possible overlap from the selected cumulative growth to compute
-the additional observed lower bound.
+observed responses and confirmed cumulative increments. An exact cache or
+reasoning increment can raise an incomplete parent field's observed lower
+bound. A summary with an `incomplete_*_tokens` gap reports its value for that
+field as an observed lower bound. A resumed source flags
+`missing_initial_baseline` where applicable. The adapter applies the shared
+response-overlap budget once to the cumulative growth covered by the admitted
+range union.
 
 On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
 bounds that contain the affected usage interval. Malformed input and invalid
@@ -77,10 +78,15 @@ explicit producer IDs. If later evidence invalidates a published summary or
 the import would count the same usage again, ART rejects the append before
 changing any Run record. Preview checks the source evidence. Import also
 checks the published records under the repository's Desktop import lock.
-If later responses fully account for a snapshot interval, replay can append a
-coverage confirmation for the gap from that snapshot in the same Run and
-producer. SQLite rebuilds omit the confirmed gap from reports even when the
-snapshot has zero residual usage. The confirmation adds no usage or request.
+For a given Run and producer, each import joins its selected range with the
+ranges previously admitted to that Run. The append-only `desktop_usage`
+record saves the resulting ranges, the confirmed source intervals by snapshot
+position and token field, and the projected snapshot usage. Each revision
+replaces the previous projection in reports. This includes a projection with
+no residual usage after later responses close a gap. SQLite rebuilds select
+the highest revision independently of event order. A repeat of the same
+source evidence and selection reuses the same revision. Preview uses the
+supplied slice, while import can also use the target Run's earlier admissions.
 
 Keep the same lower bound, source and producer on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.
@@ -95,8 +101,9 @@ updates at the same native identity count once. A structured outcome
 survives a result with no outcome. Conflicting terminal evidence aborts both
 preview and import, including results after the bound.
 Unknown outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
-dataset validators before sharing these records.** Earlier v1 readers reject
-this enum value. Existing v1 records remain readable.
+dataset validators before sharing these records.** The current reader also
+supports `desktop_usage` revisions. Earlier v1 readers reject this event type
+and the unknown tool status. Existing v1 records remain readable.
 
 Native IDs are used locally for correlation. Public event identity uses the
 source, ART producer and ordinal. Keep ART's generated Session and producer

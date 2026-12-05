@@ -26,6 +26,7 @@ pub const SOURCE_NAME: &str = "codex_cli_jsonl";
 pub const ADAPTER_VERSION: &str = "codex-jsonl-0.2";
 
 mod desktop;
+mod projection;
 mod totals;
 pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
 pub(crate) use totals::complete_summary_usage;
@@ -63,15 +64,10 @@ pub struct Diagnostics {
     #[serde(skip)]
     snapshot_audit: Option<totals::SnapshotAudit>,
     #[serde(skip)]
-    coverage_confirmations: Vec<EventEnvelope>,
+    desktop_totals: Option<totals::Totals>,
 }
 
 impl Diagnostics {
-    /// Facts eligible for append when the same Run has a matching gap.
-    pub fn take_coverage_confirmations(&mut self) -> Vec<EventEnvelope> {
-        std::mem::take(&mut self.coverage_confirmations)
-    }
-
     /// Check usage already published for the same private source before appending.
     /// Only the current Run and producer can replay an already published event.
     ///
@@ -87,17 +83,21 @@ impl Diagnostics {
         let Some(audit) = &self.snapshot_audit else {
             return Ok(());
         };
-        for line in existing.lines().filter(|line| !line.trim().is_empty()) {
-            let event: EventEnvelope = serde_json::from_str(line)
-                .map_err(|_| "已有 Run 记录无法解析，不能核验累计用量")?;
+        let events = projection::read_run(existing)?;
+        let revisions = projection::latest_revisions(&events);
+        for event in &events {
             let EventPayload::RequestCompleted {
                 usage, provenance, ..
-            } = event.payload
+            } = &event.payload
             else {
                 continue;
             };
             let producer = &provenance.producer_instance_id;
-            if provenance.source != DESKTOP_SOURCE || !source_producers.contains(producer) {
+            if provenance.source != DESKTOP_SOURCE
+                || !source_producers.contains(producer)
+                || provenance.scope == MetricScope::RunSelf
+                    && revisions.contains_key(producer.as_str())
+            {
                 continue;
             }
             let prefix = format!("{DESKTOP_SOURCE}:{producer}:ord:");
@@ -107,7 +107,7 @@ impl Diagnostics {
                 .and_then(|n| n.parse::<u64>().ok())
                 && audit.conflicts(
                     ordinal,
-                    &usage,
+                    usage,
                     provenance.scope,
                     replay_producer == Some(producer.as_str()),
                 )
@@ -118,11 +118,6 @@ impl Diagnostics {
             }
         }
         Ok(())
-    }
-
-    /// Whether this batch needs to inspect other Runs that use the same file.
-    pub fn needs_usage_check(&self) -> bool {
-        self.snapshot_audit.is_some()
     }
 }
 
@@ -227,8 +222,52 @@ pub fn read_codex_jsonl(
     session_id: &str,
     producer_instance_id: &str,
     counter_start_time: &str,
+    reader: impl BufRead,
+    filter: &DesktopFilter,
+) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
+    read_jsonl(
+        run_id,
+        session_id,
+        producer_instance_id,
+        counter_start_time,
+        reader,
+        filter,
+        false,
+    )
+}
+
+/// Read native records for import. Snapshot usage is projected after the Run
+/// lock is held and the previously admitted ranges are known.
+///
+/// # Errors
+/// Rejects malformed, mixed or unsupported source records.
+pub fn read_codex_for_import(
+    run_id: &str,
+    session_id: &str,
+    producer_instance_id: &str,
+    counter_start_time: &str,
+    reader: impl BufRead,
+    filter: &DesktopFilter,
+) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
+    read_jsonl(
+        run_id,
+        session_id,
+        producer_instance_id,
+        counter_start_time,
+        reader,
+        filter,
+        true,
+    )
+}
+
+fn read_jsonl(
+    run_id: &str,
+    session_id: &str,
+    producer_instance_id: &str,
+    counter_start_time: &str,
     mut reader: impl BufRead,
     filter: &DesktopFilter,
+    defer_usage: bool,
 ) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
     if matches!((filter.from_ordinal, filter.to_ordinal), (Some(from), Some(to)) if from > to) {
         return Err("--from-ordinal 不能大于 --to-ordinal".into());
@@ -486,7 +525,7 @@ pub fn read_codex_jsonl(
         );
     }
     if diagnostics.source == Some(DESKTOP_SOURCE) {
-        desktop.finish(&mut events, &mut diagnostics)?;
+        desktop.finish(&mut events, &mut diagnostics, defer_usage)?;
     }
     Ok((events, diagnostics))
 }

@@ -90,11 +90,11 @@ fn desktop_response_and_its_snapshot_count_once_on_import_and_rebuild() {
     assert_eq!(dry["tools"], 1);
     assert_eq!(test.events().len(), 1);
     let ingest = options(IMPORT, &["--finalize"]);
-    assert_eq!(test.json(&ingest)["events_written"], 2);
+    assert_eq!(test.json(&ingest)["events_written"], 3);
     let before = fs::read(&test.run).unwrap();
     let replay = test.json(&ingest);
     assert_eq!(replay["events_written"], 0);
-    assert_eq!(replay["events_skipped_duplicate"], 2);
+    assert_eq!(replay["events_skipped_duplicate"], 3);
     assert_eq!(fs::read(&test.run).unwrap(), before);
     let events = test.events();
     let request = events
@@ -116,7 +116,7 @@ fn desktop_response_and_its_snapshot_count_once_on_import_and_rebuild() {
     test.json(&["validate"]);
     assert_eq!(
         test.json(&["sync", "rebuild", "--db", "cache.sqlite"])["events_ingested"],
-        4
+        5
     );
     let report = test.json(TASK);
     assert_eq!(report["single_model_requests"], 1);
@@ -161,7 +161,7 @@ fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_ar
     assert_eq!(initial["incomplete_tail"], true);
     assert_eq!(initial["last_ordinal"], 18);
     let written = test.json(&import);
-    assert_eq!(written["events_written"], 2);
+    assert_eq!(written["events_written"], 3);
     assert_eq!(written["pending_tools"], 2);
 
     let tail = r#"{"ordinal":19,"timestamp":"2026-12-01T00:00:00.030Z","type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-b","success":false,"output":"SECRET-result"}}
@@ -176,7 +176,7 @@ fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_ar
     let next = test.json(&import);
     assert_eq!(next["producer_id"], written["producer_id"]);
     assert_eq!(next["events_written"], 1);
-    assert_eq!(next["events_skipped_duplicate"], 2);
+    assert_eq!(next["events_skipped_duplicate"], 3);
     assert_eq!(test.json(&import)["events_written"], 0);
     let finalized = options(&import, &["--finalize"]);
     assert_eq!(test.json(&finalized)["events_written"], 1);
@@ -239,7 +239,7 @@ fn snapshot_only_slices_use_high_water_marks_and_distinguish_a_missing_baseline(
         assert_eq!(dry["requests"], 0);
         assert_eq!(dry["usage_summaries"], if known { 2 } else { 3 });
         let import = options(IMPORT, &flags);
-        assert_eq!(test.json(&import)["events_written"], dry["events"]);
+        assert_eq!(test.json(&import)["events_written"], 1);
         assert_eq!(test.json(&import)["events_written"], 0);
         let report = test.json(TASK);
         assert_eq!(report["single_model_requests"], 0);
@@ -349,7 +349,7 @@ fn partial_usage_keeps_observed_totals_and_late_responses_use_their_own_context(
 {"ordinal":2,"type":"token_usage_record","payload":{"turn_id":"SECRET-1","response_id":"a","usage":{"input_tokens":12,"output_tokens":3}}}
 {"ordinal":3,"type":"token_usage_record","payload":{"response_id":"b","usage":{"output_tokens":2}}}
 {"ordinal":4,"type":"token_usage_record","payload":{"turn_id":"SECRET-unknown","response_id":"c","usage":{"input_tokens":0,"output_tokens":0}}}"#);
-    assert_eq!(test.json(IMPORT)["events_written"], 3);
+    assert_eq!(test.json(IMPORT)["events_written"], 4);
     let report = test.json(TASK);
     assert_eq!(report["effort_distribution"]["first[low]"], 1);
     assert_eq!(report["effort_distribution"]["second[unspecified]"], 1);
@@ -384,7 +384,7 @@ fn an_earlier_snapshot_and_a_later_response_need_evidence_of_disjoint_usage() {
     assert_eq!(before, fs::read(&test.run).unwrap());
     let proof = r#"{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24,"output_tokens":6}}}}"#;
     test.write(&format!("{snapshot}\n{response}\n{proof}"));
-    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    assert_eq!(test.json(IMPORT)["events_written"], 2);
     let task = test.json(TASK);
     assert_eq!(task["total_tokens"], 30);
     assert_eq!(task["single_model_requests"], 1);
@@ -415,10 +415,13 @@ fn adjacent_slices_reject_usage_overlap_without_mutating_existing_events() {
 
     let proof = r#"{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24,"output_tokens":6}}}}"#;
     test.write(&format!("{prefix}\n{proof}"));
-    // The full total is now known, but the snapshot-only 12/3 could fall
-    // on either side of the lower bound. Keep the entire evidence interval.
-    reject_usage(&test, &["--from-ordinal", "1", "--to-ordinal", "2"]);
-    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    let next = &["--from-ordinal", "1", "--to-ordinal", "2"];
+    // Preview checks this slice by itself. Import joins it with the range
+    // already admitted to this Run, making the full interval attributable.
+    let preview = test.command(&options(INSPECT, next));
+    assert_eq!(preview.status.code(), Some(2), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("ambiguous_usage_overlap"));
+    assert_eq!(test.json(&options(IMPORT, next))["events_written"], 2);
     let total = test.json(TASK);
     assert_eq!(total["total_tokens"], 30);
     assert_eq!(total["single_model_requests"], 1);
@@ -475,7 +478,7 @@ fn native_search_is_counted_and_unmapped_native_tools_leave_a_coverage_gap() {
             .to_string()
             .contains("missing_timestamp")
     );
-    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    assert_eq!(test.json(IMPORT)["events_written"], 2);
     assert_eq!(test.events()[1]["tool_name"], "web_search");
     assert_eq!(test.events()[1]["status"], "succeeded");
     assert!(test.events()[1]["started_at_ms"].is_null());
@@ -488,7 +491,7 @@ fn native_search_is_counted_and_unmapped_native_tools_leave_a_coverage_gap() {
 {"ordinal":4,"type":"response_item","payload":{"type":"tool_search_call","arguments":{"query":"SECRET-tool-search"}}}
 {"ordinal":5,"type":"response_item","payload":{"type":"tool_search_output","tools":[{"name":"SECRET-tool"}]}}"#;
     test.write(&format!("{search}\n{unsupported}"));
-    assert_eq!(test.json(IMPORT)["events_written"], 3);
+    assert_eq!(test.json(IMPORT)["events_written"], 4);
     assert_eq!(test.json(IMPORT)["events_written"], 0);
     test.json(&["run", "end", "--status", "succeeded"]);
     test.json(&["validate"]);
@@ -512,11 +515,11 @@ fn repeated_tool_results_must_agree_even_after_the_selected_range() {
     test.write(&source);
     let range = &["--to-ordinal", "0"];
     let import = options(IMPORT, range);
-    assert_eq!(test.json(&import)["events_written"], 1);
+    assert_eq!(test.json(&import)["events_written"], 2);
     let original = fs::read(&test.run).unwrap();
     let duplicate = r#"{"ordinal":2,"type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","success":true,"output":"SECRET-duplicate"}}"#;
     test.write(&format!("{source}\n{duplicate}"));
-    assert_eq!(test.json(&import)["events_skipped_duplicate"], 1);
+    assert_eq!(test.json(&import)["events_skipped_duplicate"], 2);
     assert_eq!(test.json(&options(INSPECT, range))["tools"], 1);
     for conflict in [
         duplicate.replace("true", "false"),
@@ -553,7 +556,7 @@ fn only_fully_observed_token_subsets_are_totals() {
     let first = r#"{"ordinal":0,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":10,"cached_input_tokens":3,"cache_write_input_tokens":2,"output_tokens":6,"reasoning_output_tokens":4}}}"#;
     let second = r#"{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":20,"output_tokens":8}}}"#;
     test.write(&format!("{first}\n{second}"));
-    assert_eq!(test.json(IMPORT)["events_written"], 2);
+    assert_eq!(test.json(IMPORT)["events_written"], 3);
     let report = test.json(TASK);
     assert_eq!(report["input_tokens"], 30);
     assert_eq!(report["output_tokens"], 14);
@@ -621,10 +624,11 @@ fn final_cumulative_evidence_cannot_be_added_to_the_responses_it_covers() {
         assert_eq!(report["output_tokens"], 6, "{mode}");
         assert_eq!(report["single_model_requests"], 2, "{mode}");
         assert_eq!(test.json(IMPORT)["events_written"], 0, "{mode}");
-        assert_eq!(test.json(&["validate"])["events_checked"], 3);
+        let records = if mode == "slices" { 5 } else { 4 };
+        assert_eq!(test.json(&["validate"])["events_checked"], records);
         assert_eq!(
             test.json(&["sync", "rebuild", "--db", "test.sqlite"])["events_ingested"],
-            3
+            records
         );
     }
 
@@ -646,7 +650,7 @@ fn a_fully_covered_checkpoint_keeps_later_independent_growth_sliceable() {
     test.write(source);
     assert_eq!(
         test.json(&options(IMPORT, &["--to-ordinal", "2"]))["events_written"],
-        1
+        2
     );
     assert_eq!(test.json(TASK)["total_tokens"], 15);
     assert_eq!(
@@ -741,10 +745,10 @@ fn growing_source_checks_usage_published_to_an_earlier_run() {
 
         let mut complete = Desktop::new();
         complete.write(OVERLAP);
-        assert_eq!(complete.json(&left)["events_written"], 1);
+        assert_eq!(complete.json(&left)["events_written"], 2);
         complete.json(&["run", "end", "--status", "succeeded"]);
         complete.start_run();
-        assert_eq!(complete.json(&right)["events_written"], 1);
+        assert_eq!(complete.json(&right)["events_written"], 2);
         assert_eq!(complete.json(&right)["events_written"], 0);
         let task = complete.json(TASK);
         assert_eq!(task["total_tokens"], 30);
@@ -761,6 +765,11 @@ fn different_summary_ordinals_still_cannot_credit_the_same_snapshot_interval() {
     let mut test = Desktop::new();
     test.write(source);
     test.json(IMPORT);
+    let published = fs::read(&test.run).unwrap();
+    let duplicate = test.command(&options(IMPORT, &["--producer-id", "different-producer"]));
+    assert_eq!(duplicate.status.code(), Some(2), "{duplicate:?}");
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("ambiguous_usage_overlap"));
+    assert_eq!(fs::read(&test.run).unwrap(), published);
     for open_new_run in [false, true] {
         if open_new_run {
             test.json(&["run", "end", "--status", "succeeded"]);
@@ -768,8 +777,16 @@ fn different_summary_ordinals_still_cannot_credit_the_same_snapshot_interval() {
         }
         let before = fs::read(&test.run).unwrap();
         let out = test.command(&right);
-        assert_eq!(out.status.code(), Some(2), "{out:?}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+        if open_new_run {
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["events_written"],
+                0
+            );
+        }
         assert_eq!(fs::read(&test.run).unwrap(), before);
         assert_eq!(test.json(TASK)["total_tokens"], 25);
     }
@@ -921,9 +938,16 @@ fn a_late_response_can_resolve_an_existing_gap_without_a_positive_summary() {
     assert_eq!(replay.json(&left)["events_written"], 1);
     assert_eq!(replay.json(&left)["events_written"], 0);
     assert!(fs::read(&replay.run).unwrap().starts_with(&published));
+    let confirmed = fs::read(&replay.run).unwrap();
+    replay.write(prefix);
+    let stale = replay.command(&left);
+    assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("ambiguous_usage_overlap"));
+    assert_eq!(fs::read(&replay.run).unwrap(), confirmed);
+    replay.write(&complete);
     let fresh = Desktop::new();
     fresh.write(&complete);
-    assert_eq!(fresh.json(&left)["events_written"], 1);
+    assert_eq!(fresh.json(&left)["events_written"], 2);
     for (test, input, output, requests) in [(&replay, 3, 1, 1), (&fresh, 3, 1, 1)] {
         let report = test.json(TASK);
         assert_eq!(report["input_tokens"], input);
@@ -932,7 +956,7 @@ fn a_late_response_can_resolve_an_existing_gap_without_a_positive_summary() {
         assert_eq!(report["request_count_known"], true);
     }
 
-    assert_eq!(replay.json(IMPORT)["events_written"], 1);
+    assert_eq!(replay.json(IMPORT)["events_written"], 2);
     assert_eq!(replay.json(IMPORT)["events_written"], 0);
     fresh.json(IMPORT);
     assert_eq!(fresh.json(TASK)["total_tokens"], 15);
@@ -1009,6 +1033,278 @@ fn a_resumed_snapshot_adds_only_growth_that_cannot_overlap_a_response() {
     assert!(growth["total_tokens"].is_null());
 }
 
+fn usage_result(report: &Value) -> Vec<Value> {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_write_input_tokens",
+        "reasoning_output_tokens",
+        "observed_input_tokens",
+        "observed_output_tokens",
+        "total_tokens",
+        "single_model_requests",
+        "request_count_known",
+    ]
+    .into_iter()
+    .map(|field| report[field].clone())
+    .collect()
+}
+
+fn import_ordinals(test: &Desktop, first: usize, last: usize) -> Output {
+    test.command(&options(
+        IMPORT,
+        &[
+            "--from-ordinal",
+            &first.to_string(),
+            "--to-ordinal",
+            &last.to_string(),
+        ],
+    ))
+}
+
+fn assert_import_equivalence(source: &str, first: usize, last: usize) -> Value {
+    use agent_run_tracker::store::TelemetryDb;
+
+    let lines: Vec<_> = source.lines().collect();
+    let full = Desktop::new();
+    full.write(source);
+    let once = import_ordinals(&full, first, last);
+    assert!(once.status.success(), "{once:?}");
+    let baseline = full.json(TASK);
+    let expected = usage_result(&baseline);
+    for cut in first..last {
+        for mode in ["split", "reverse-split", "grow", "grow-and-split"] {
+            let test = Desktop::new();
+            let before = fs::read(&test.run).unwrap();
+            let initial = if matches!(mode, "split" | "reverse-split") {
+                test.write(source);
+                if mode == "split" {
+                    import_ordinals(&test, first, cut)
+                } else {
+                    import_ordinals(&test, cut + 1, last)
+                }
+            } else {
+                test.write(&lines[..=cut].join("\n"));
+                import_ordinals(&test, first, if mode == "grow" { last } else { cut })
+            };
+            if !initial.status.success() {
+                assert!(matches!(mode, "grow" | "grow-and-split"), "{initial:?}");
+                assert_eq!(initial.status.code(), Some(2), "{initial:?}");
+                assert!(
+                    String::from_utf8_lossy(&initial.stderr).contains("ambiguous_usage_overlap")
+                );
+                assert_eq!(fs::read(&test.run).unwrap(), before);
+            }
+            let old = fs::read(&test.run).unwrap();
+            test.write(source);
+            if mode == "grow-and-split" && !initial.status.success() {
+                let retry = import_ordinals(&test, first, cut);
+                assert!(retry.status.success(), "{retry:?}");
+            }
+            let end = match mode {
+                "grow" => import_ordinals(&test, first, last),
+                "reverse-split" => import_ordinals(&test, first, cut),
+                _ => import_ordinals(&test, cut + 1, last),
+            };
+            assert!(
+                end.status.success(),
+                "{first}..={last} at {cut} {mode}: {end:?}"
+            );
+            assert!(fs::read(&test.run).unwrap().starts_with(&old));
+            let retry = import_ordinals(&test, first, last);
+            assert!(retry.status.success(), "{retry:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&retry.stdout).unwrap()["events_written"],
+                0
+            );
+            assert_eq!(
+                usage_result(&test.json(TASK)),
+                expected,
+                "{first}..={last} at {cut} {mode}"
+            );
+            let last_revision = test
+                .events()
+                .into_iter()
+                .rfind(|event| event["event_type"] == "desktop_usage")
+                .unwrap();
+            assert_eq!(
+                last_revision["ranges"],
+                serde_json::json!([{"first": first, "last": last}])
+            );
+            test.json(&["validate"]);
+            test.json(&["sync", "rebuild", "--db", "equivalence.sqlite"]);
+            let db = TelemetryDb::open(&test.root.join("equivalence.sqlite")).unwrap();
+            let rebuilt = serde_json::to_value(db.task_summary("demo").unwrap()).unwrap();
+            assert_eq!(
+                usage_result(&rebuilt),
+                expected,
+                "rebuild {first}..={last} at {cut} {mode}"
+            );
+            let reversed: Vec<_> = fs::read_to_string(&test.run)
+                .unwrap()
+                .lines()
+                .rev()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let mut db = TelemetryDb::open_in_memory().unwrap();
+            db.ingest_events(&reversed).unwrap();
+            let rebuilt = serde_json::to_value(db.task_summary("demo").unwrap()).unwrap();
+            assert_eq!(
+                usage_result(&rebuilt),
+                expected,
+                "reverse rebuild {first}..={last} at {cut} {mode}"
+            );
+        }
+    }
+    baseline
+}
+
+#[test]
+fn resumed_snapshot_usage_is_equivalent_across_all_cuts_and_growth() {
+    let source = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private","missing_initial_baseline":true}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":10,"output_tokens":2}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":6,"output_tokens":1}}}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":11,"output_tokens":2}}}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":106,"output_tokens":21}}}}"#;
+    let result = assert_import_equivalence(source, 0, 4);
+    assert_eq!(result["observed_input_tokens"], 100);
+    assert_eq!(result["observed_output_tokens"], 20);
+    assert!(result["total_tokens"].is_null());
+
+    let (prefix, last) = source.rsplit_once('\n').unwrap();
+    let zero_growth = r#"{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":11,"output_tokens":2}}}}"#;
+    let disjoint = Desktop::new();
+    disjoint.write(&format!(
+        "{prefix}\n{zero_growth}\n{}",
+        last.replacen("\"ordinal\":4", "\"ordinal\":5", 1)
+    ));
+    assert!(import_ordinals(&disjoint, 0, 3).status.success());
+    assert!(import_ordinals(&disjoint, 5, 5).status.success());
+    assert_eq!(usage_result(&disjoint.json(TASK)), usage_result(&result));
+}
+
+#[test]
+fn exact_subsets_bound_partial_parents_across_all_cuts_and_growth() {
+    for (native, subset, parent, observed, other) in [
+        (
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "input_tokens",
+            "observed_input_tokens",
+            "output_tokens",
+        ),
+        (
+            "cache_write_input_tokens",
+            "cache_write_input_tokens",
+            "input_tokens",
+            "observed_input_tokens",
+            "output_tokens",
+        ),
+        (
+            "reasoning_output_tokens",
+            "reasoning_output_tokens",
+            "output_tokens",
+            "observed_output_tokens",
+            "input_tokens",
+        ),
+    ] {
+        let native_parent = if parent == "input_tokens" {
+            "input_tokens"
+        } else {
+            "output_tokens"
+        };
+        let snapshot = |ordinal, usage: Value| {
+            serde_json::json!({
+                "ordinal": ordinal,
+                "type": "event_msg",
+                "payload": {"type":"token_count", "info":{"total_token_usage":usage}}
+            })
+            .to_string()
+        };
+        let source = [
+            snapshot(
+                0,
+                serde_json::json!({(native_parent):0,(other):0,(native):0}),
+            ),
+            snapshot(1, serde_json::json!({(native_parent):5})),
+            snapshot(2, serde_json::json!({(other):1,(native):8})),
+            snapshot(
+                3,
+                serde_json::json!({(native_parent):20,(other):2,(native):10}),
+            ),
+        ]
+        .join("\n");
+        let result = assert_import_equivalence(&source, 0, 2);
+        assert_eq!(result[subset], 8, "{subset}");
+        assert_eq!(result[observed], 8, "{observed}");
+        assert!(result[parent].is_null(), "{parent}");
+    }
+}
+
+#[test]
+fn late_responses_retire_gaps_on_both_sides_of_the_cut() {
+    let source = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":3,"output_tokens":1}}}
+{"ordinal":2,"type":"turn_context","payload":{"model":"demo"}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}
+{"ordinal":4,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":7,"output_tokens":4}}}
+{"ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}"#;
+    for (first, last, expected_input, expected_output) in [(0, 2, 3, 1), (2, 5, 7, 4)] {
+        let result = assert_import_equivalence(source, first, last);
+        assert_eq!(result["input_tokens"], expected_input);
+        assert_eq!(result["output_tokens"], expected_output);
+        assert_eq!(result["single_model_requests"], 1);
+        assert_eq!(result["request_count_known"], true);
+
+        // Rebuild a Run containing the older per-snapshot gap shape, then
+        // append a revision using the original producer and slice.
+        let legacy = Desktop::new();
+        let run_id = legacy.run.file_stem().unwrap().to_str().unwrap();
+        let prefix = source.lines().take(4).collect::<Vec<_>>().join("\n");
+        let producer = "previous-desktop-producer";
+        let (events, _) = agent_run_tracker::adapters::codex::read_codex_jsonl(
+            run_id,
+            "demo",
+            producer,
+            "",
+            prefix.as_bytes(),
+            &agent_run_tracker::adapters::codex::DesktopFilter {
+                from_ordinal: Some(first as u64),
+                to_ordinal: Some(last as u64),
+                finalize: false,
+            },
+        )
+        .unwrap();
+        let mut record = fs::read_to_string(&legacy.run).unwrap();
+        for event in events {
+            record.push_str(&serde_json::to_string(&event).unwrap());
+            record.push('\n');
+        }
+        fs::write(&legacy.run, &record).unwrap();
+        assert!(legacy.json(TASK)["total_tokens"].is_null());
+        legacy.write(source);
+        legacy.json(&options(
+            IMPORT,
+            &[
+                "--from-ordinal",
+                &first.to_string(),
+                "--to-ordinal",
+                &last.to_string(),
+                "--producer-id",
+                producer,
+            ],
+        ));
+        assert!(
+            fs::read(&legacy.run)
+                .unwrap()
+                .starts_with(record.as_bytes())
+        );
+        assert_eq!(usage_result(&legacy.json(TASK)), usage_result(&result));
+        legacy.json(&["validate"]);
+    }
+}
+
 #[test]
 fn ambiguous_usage_in_the_prefix_does_not_block_a_tool_only_range() {
     let test = Desktop::new();
@@ -1022,7 +1318,7 @@ fn ambiguous_usage_in_the_prefix_does_not_block_a_tool_only_range() {
     assert_eq!(inspect["events"], 1);
     assert_eq!(inspect["tools"], 1);
     assert_eq!(inspect["requests"], 0);
-    assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 1);
+    assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 2);
     assert_eq!(test.events()[1]["status"], "succeeded");
     assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 0);
 }
@@ -1065,8 +1361,8 @@ fn web_search_updates_are_reconciled_by_private_item_id() {
     assert_eq!(test.json(&options(INSPECT, range))["pending_tools"], 1);
     test.write(&format!("{start}\n{completed}\n{duplicate}\n{other}"));
     assert_eq!(test.json(INSPECT)["tools"], 2);
-    assert_eq!(test.json(&options(IMPORT, range))["events_written"], 1);
-    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    assert_eq!(test.json(&options(IMPORT, range))["events_written"], 2);
+    assert_eq!(test.json(IMPORT)["events_written"], 2);
     assert_eq!(test.json(TASK)["tool_logical_calls"], 2);
     let prior = fs::read_to_string(&test.run).unwrap();
     assert!(!prior.contains("SECRET"));
@@ -1092,7 +1388,7 @@ fn web_search_updates_are_reconciled_by_private_item_id() {
         without_id(4),
         without_id(5)
     ));
-    assert_eq!(test.json(IMPORT)["events_written"], 2);
+    assert_eq!(test.json(IMPORT)["events_written"], 3);
     assert_eq!(test.json(TASK)["tool_logical_calls"], 4);
 }
 
@@ -1121,7 +1417,7 @@ fn legacy_mcp_completion_supplies_terminal_evidence_for_the_same_call() {
         let output = r#"{"ordinal":2,"type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","output":"SECRET-output"}}"#;
         test.write(&format!("{call}\n{end}\n{output}"));
         let flags = &["--to-ordinal", "0"];
-        assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 1);
+        assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 2);
         assert_eq!(test.events()[1]["status"], expected);
         assert_eq!(test.json(TASK)["tool_logical_calls"], 1);
         let before = fs::read_to_string(&test.run).unwrap();
@@ -1166,9 +1462,12 @@ fn growing_tool_logs_replay_unknown_outcomes_until_terminal_evidence_arrives() {
         let ingest = options(IMPORT, range);
         test.write(prefix);
         assert_eq!(test.json(&preview)["pending_tools"], 1, "{status}");
-        let original = fs::read(&test.run).unwrap();
-        assert_eq!(test.json(&ingest)["events_written"], 0, "{status}");
-        assert_eq!(fs::read(&test.run).unwrap(), original);
+        assert_eq!(test.json(&ingest)["events_written"], 1, "{status}");
+        assert!(
+            test.events()
+                .iter()
+                .all(|event| event["event_type"] != "tool_call_completed")
+        );
 
         let complete = format!("{prefix}\n{terminal}");
         test.write(&complete);
@@ -1210,7 +1509,8 @@ fn waiting_finalization_and_cli_compatibility() {
     ] {
         test.write(waiting);
         assert_eq!(test.json(INSPECT)["events"], 0);
-        assert_eq!(test.json(IMPORT)["events_written"], 0);
+        let admitted = u64::from(waiting.contains("session_meta"));
+        assert_eq!(test.json(IMPORT)["events_written"], admitted);
     }
     test.write(r#"{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":1}}"#);
     assert_eq!(test.json(INSPECT)["source"], "codex_cli_jsonl");
