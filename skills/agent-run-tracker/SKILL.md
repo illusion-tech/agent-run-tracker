@@ -51,8 +51,8 @@ Do not replace an existing executable without permission.
 3. Explicit flags work without initialization. Only to save new, authorized
    defaults, run `art init --data-repo "$data" --repo "$repo"`. This replaces
    the selected config. Preserve existing defaults when switching projects.
-   Keep the config and its sibling `producers.json` private and outside both
-   repositories.
+   Keep the config and its siblings `producers.json` and
+   `producer-contents/` private and outside both repositories.
 
 ## Start or resume
 

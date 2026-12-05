@@ -4,13 +4,14 @@
 //! 1. 先解析原始 `serde_json::Value`，执行禁止键名扫描与显式字段白名单校验（防止未知或禁止字段在强类型反序列化时被忽略）；
 //! 2. 再反序列化为强类型结构体，校验 `schema_version`、文件名一致性、Token 子集不变量与全局 `ingest_event_id` 唯一性。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::Value;
 
+use crate::dedup::{equivalent_events, message_identity, native_identity, result_summary_group};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -21,12 +22,15 @@ use crate::redaction::{
 use crate::run_id::validate_run_id;
 use crate::schema::{EventEnvelope, EventPayload, SCHEMA_VERSION, TaskClosureRecord};
 use crate::store::parse_pr_source;
+use crate::store::result_summary_issues;
 
 #[derive(Debug, Default)]
 pub struct ValidationReport {
     pub files_checked: usize,
     pub events_checked: usize,
     pub errors: Vec<String>,
+    /// 不影响校验结果的告警，如旧版本以不同 `ingest_event_id` 重复写入的同一原生事件。
+    pub warnings: Vec<String>,
 }
 
 /// 校验数据仓目录下所有 `.jsonl`、PR `.json` 与 Task `.json` 文件的原始白名单、脱敏红线、Schema 与幂等键唯一性。
@@ -75,6 +79,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
 
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+        let mut native_events: HashMap<String, (usize, EventEnvelope)> = HashMap::new();
+        let mut messages: HashMap<String, (usize, String)> = HashMap::new();
+        let mut result_rows: Vec<(usize, EventEnvelope)> = Vec::new();
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -134,6 +141,42 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     file.display(),
                     event.ingest_event_id
                 ));
+            } else if let Some(identity) = native_identity(&event) {
+                match native_events.get(&identity) {
+                    Some((first, previous)) if equivalent_events(previous, &event) => {
+                        report.warnings.push(format!(
+                            "{}:{line_no}: 与第 {first} 行是同一原生事件，但 ingest_event_id 不同（汇总只计一次）",
+                            file.display()
+                        ));
+                    }
+                    Some((first, _)) => report.errors.push(format!(
+                        "{}:{line_no}: 与第 {first} 行是同一原生事件，但内容不一致",
+                        file.display()
+                    )),
+                    None => {
+                        native_events.insert(identity, (line_no, event.clone()));
+                    }
+                }
+            }
+            if let (Some(message), EventPayload::RequestCompleted { provenance, .. }) =
+                (message_identity(&event), &event.payload)
+            {
+                match messages.get(&message) {
+                    Some((first, producer)) if *producer != provenance.producer_instance_id => {
+                        report.warnings.push(format!(
+                            "{}:{line_no}: 与第 {first} 行是同一消息的请求，但来自不同 producer（日志可能被重复导入，汇总只计一次）",
+                            file.display()
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        messages
+                            .insert(message, (line_no, provenance.producer_instance_id.clone()));
+                    }
+                }
+            }
+            if result_summary_group(&event).is_some() {
+                result_rows.push((line_no, event.clone()));
             }
             if let EventPayload::RequestCompleted { usage, .. } = &event.payload
                 && let Err(err) = usage.validate_subset_invariants()
@@ -157,6 +200,22 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         report.errors.push(msg);
                     }
                 }
+            }
+        }
+        let events: Vec<EventEnvelope> =
+            result_rows.iter().map(|(_, event)| event.clone()).collect();
+        let issues = result_summary_issues(&events);
+        for (line_no, event) in &result_rows {
+            match issues.get(event.ingest_event_id.as_str()) {
+                Some(&"duplicate") => report.warnings.push(format!(
+                    "{}:{line_no}: 同一 result 已有模型组成不同、用量合计一致的另一版本（汇总只计一个版本）",
+                    file.display()
+                )),
+                Some(_) => report.errors.push(format!(
+                    "{}:{line_no}: 同一 result 存在模型组成与用量合计都不一致的多个版本",
+                    file.display()
+                )),
+                None => {}
             }
         }
     }

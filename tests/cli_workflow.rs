@@ -13,6 +13,8 @@ use serde_json::Value;
 
 #[path = "cli_workflow/active_run.rs"]
 mod active_run;
+#[path = "cli_workflow/native_dedup.rs"]
+mod native_dedup;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
 #[path = "cli_workflow/validate.rs"]
