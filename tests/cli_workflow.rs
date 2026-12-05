@@ -15,6 +15,8 @@ use serde_json::Value;
 mod active_run;
 #[path = "cli_workflow/codex_desktop.rs"]
 mod codex_desktop;
+#[path = "cli_workflow/native_dedup.rs"]
+mod native_dedup;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
 #[path = "cli_workflow/validate.rs"]

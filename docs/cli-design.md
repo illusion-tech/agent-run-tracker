@@ -263,7 +263,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 - `art init --data-repo <PATH> [--repo <NAME>] [--db <PATH>]` — replaces the selected user config. Omitted `--repo` defaults to `laneflow`. Explicit flags on other commands allow use without `init`.
 - `art new-id` — generates a contract-compliant `run_<26-char lowercase Crockford Base32 ULID>`.
-- `art validate [DATA_REPO]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, and global `ingest_event_id` uniqueness.
+- `art validate [DATA_REPO]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, and global `ingest_event_id` uniqueness. It also returns `warnings` for native events written twice to one run with different `ingest_event_id` values, as earlier builds could do after a log was moved. Warnings do not fail validation; reports count each such event once.
 
 ### Run Lifecycle (`art run`)
 
@@ -284,8 +284,10 @@ or if events were split across files. Never edit the pointer to bypass a check.
 - `art ingest codex --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--counter-start <STR>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
 - `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--year-month <YYYY-MM>]`
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). Multiple distinct log files imported into the same run receive distinct producer IDs, while re-importing the same file automatically reuses its persisted producer ID.
+  - `--producer-id` defaults to an opaque `prod_<26-char-ulid>` persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). It is registered under two keys: `(run_id, adapter, canonical_source_file)` and `(run_id, adapter, fingerprint of the first complete non-empty line)`. The fingerprint is checked first, so a copy of the same log, or a copy truncated at the tail, reuses the original producer even at another path. The path key keeps older registries working and makes a log overwritten in place still hit the conflict check. Distinct log files imported into the same run receive distinct producer IDs.
   - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk.
+  - Events that carry a native event ID (`native_event_id`, currently Claude Code) are also checked by native identity within the run: source, event kind, native ID and, for requests, model. An event whose native identity is already present is skipped when its content matches apart from producer-derived IDs, even if its `ingest_event_id` differs. This covers an explicit different `--producer-id` and a log cut at the head. `events_skipped_native_duplicate` reports these skips, which are included in `events_skipped_duplicate`. A native identity match with different content fails closed with exit code `2`.
+  - Codex and Antigravity logs have no native event IDs. Import the whole log or a copy truncated at the tail; use `--from-step` / `--to-step` on the original file instead of cutting the head.
 - `art ingest inspect <codex|claude-code|antigravity> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
 
 Both Codex commands identify the `source`. A nonempty unrecognized or mixed
@@ -314,7 +316,7 @@ baseline and pending-tool rules.
 
 - `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution, logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown.
 - `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution. `total_tasks` counts distinct nonempty task IDs across runs and synced PRs.
-- `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) and PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task).
+- `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task) and runs containing native events written more than once (`duplicate_native_events`, with the number of extra copies that reports ignore).
 
 A partial request or logical tool call makes the Run's effective coverage
 partial in all three reports and `run list`, even after `run end` declares
