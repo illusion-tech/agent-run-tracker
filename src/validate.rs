@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::dedup::{equivalent_events, native_identity};
+use crate::dedup::{equivalent_events, message_identity, native_identity, result_summary_group};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -22,6 +22,7 @@ use crate::redaction::{
 use crate::run_id::validate_run_id;
 use crate::schema::{EventEnvelope, EventPayload, SCHEMA_VERSION, TaskClosureRecord};
 use crate::store::parse_pr_source;
+use crate::store::result_summary_issues;
 
 #[derive(Debug, Default)]
 pub struct ValidationReport {
@@ -79,6 +80,8 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
         let mut native_events: HashMap<String, (usize, EventEnvelope)> = HashMap::new();
+        let mut messages: HashMap<String, (usize, String)> = HashMap::new();
+        let mut result_rows: Vec<(usize, EventEnvelope)> = Vec::new();
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -155,6 +158,26 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     }
                 }
             }
+            if let (Some(message), EventPayload::RequestCompleted { provenance, .. }) =
+                (message_identity(&event), &event.payload)
+            {
+                match messages.get(&message) {
+                    Some((first, producer)) if *producer != provenance.producer_instance_id => {
+                        report.warnings.push(format!(
+                            "{}:{line_no}: 与第 {first} 行是同一消息的请求，但来自不同 producer（日志可能被重复导入，汇总只计一次）",
+                            file.display()
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        messages
+                            .insert(message, (line_no, provenance.producer_instance_id.clone()));
+                    }
+                }
+            }
+            if result_summary_group(&event).is_some() {
+                result_rows.push((line_no, event.clone()));
+            }
             if let EventPayload::RequestCompleted { usage, .. } = &event.payload
                 && let Err(err) = usage.validate_subset_invariants()
             {
@@ -177,6 +200,22 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         report.errors.push(msg);
                     }
                 }
+            }
+        }
+        let events: Vec<EventEnvelope> =
+            result_rows.iter().map(|(_, event)| event.clone()).collect();
+        let issues = result_summary_issues(&events);
+        for (line_no, event) in &result_rows {
+            match issues.get(event.ingest_event_id.as_str()) {
+                Some(&"duplicate") => report.warnings.push(format!(
+                    "{}:{line_no}: 同一 result 已有模型组成不同、用量合计一致的另一版本（汇总只计一个版本）",
+                    file.display()
+                )),
+                Some(_) => report.errors.push(format!(
+                    "{}:{line_no}: 同一 result 存在模型组成与用量合计都不一致的多个版本",
+                    file.display()
+                )),
+                None => {}
             }
         }
     }

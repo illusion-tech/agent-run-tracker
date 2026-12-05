@@ -49,6 +49,91 @@ pub fn native_identity(event: &EventEnvelope) -> Option<String> {
     serde_json::to_string(&parts).ok()
 }
 
+/// `stream-json` `result` 汇总所属的结果（来源与结果 UUID）。
+///
+/// 同一结果可以只带总用量（模型为 `unknown`），也可以按模型拆成多条明细，因此
+/// 总量与明细需要按结果整体核对，不能逐条按模型比较。
+pub fn result_summary_group(event: &EventEnvelope) -> Option<String> {
+    let native = event.native_event_id.as_deref()?;
+    match &event.payload {
+        EventPayload::RequestCompleted {
+            native_message_id: None,
+            provenance,
+            ..
+        } if provenance.source == STREAM_JSON_SOURCE_NAME => {
+            serde_json::to_string(&[provenance.source.as_str(), native]).ok()
+        }
+        _ => None,
+    }
+}
+
+/// 一组请求事件的用量合计，用于核对同一结果的总量与分模型明细。
+pub fn usage_totals<'a>(events: impl IntoIterator<Item = &'a EventEnvelope>) -> [u64; 5] {
+    let mut totals = [0u64; 5];
+    for event in events {
+        if let EventPayload::RequestCompleted { usage, .. } = &event.payload {
+            for (total, value) in totals.iter_mut().zip([
+                usage.input_tokens,
+                usage.cache_read_input_tokens,
+                usage.cache_write_input_tokens,
+                usage.output_tokens,
+                usage.reasoning_output_tokens,
+            ]) {
+                *total += value.unwrap_or(0);
+            }
+        }
+    }
+    totals
+}
+
+/// 只有 `native_message_id`、没有原生事件 ID 的请求按消息归属的身份（来源与消息 ID）。
+pub fn message_identity(event: &EventEnvelope) -> Option<String> {
+    if event.native_event_id.is_some() {
+        return None;
+    }
+    match &event.payload {
+        EventPayload::RequestCompleted {
+            native_message_id: Some(message),
+            provenance,
+            ..
+        } => serde_json::to_string(&[provenance.source.as_str(), message.as_str()]).ok(),
+        _ => None,
+    }
+}
+
+/// 已证实与 Run 中某个 producer 来自同一日志时，改用该 producer 记录事件来源。
+///
+/// `ingest_event_id` 与实体 ID 保持不变；provenance 与计数流键中的 producer 改为
+/// 已有 producer，使后续只与本批次重叠的片段也能找到同一日志的计数流。
+pub fn adopt_producer(event: &mut EventEnvelope, producer: &str) {
+    match &mut event.payload {
+        EventPayload::RequestCompleted {
+            counter_stream,
+            provenance,
+            ..
+        } => {
+            if let Some(key) = counter_stream
+                && key.producer_instance_id == provenance.producer_instance_id
+            {
+                key.producer_instance_id = producer.to_string();
+            }
+            provenance.producer_instance_id = producer.to_string();
+        }
+        EventPayload::ToolCallCompleted { provenance, .. } => {
+            provenance.producer_instance_id = producer.to_string();
+        }
+        _ => {}
+    }
+}
+
+/// 计数流键去掉 producer 后的形状：形状相同的计数流可能是同一计数器。
+pub fn stream_shape(key: &CounterStreamKey) -> CounterStreamKey {
+    CounterStreamKey {
+        producer_instance_id: String::new(),
+        ..key.clone()
+    }
+}
+
 /// 判断两条原生身份相同的事件是否记录同一事实。
 ///
 /// 比较前清除采集期派生的标识：`ingest_event_id`、请求与工具实体 ID，以及
@@ -128,6 +213,9 @@ pub fn set_counter_stream_key(event: &mut EventEnvelope, key: CounterStreamKey) 
 
 /// 累计快照的计数流基线无法核实时，标记 `missing_initial_baseline`，使本帧只建立基线。
 pub fn mark_missing_initial_baseline(event: &mut EventEnvelope) {
+    if has_missing_baseline_mark(event) {
+        return;
+    }
     if let EventPayload::RequestCompleted { provenance, .. } = &mut event.payload {
         provenance.completeness = Completeness::Partial;
         provenance.gap_reason = Some(match provenance.gap_reason.take() {
@@ -137,7 +225,7 @@ pub fn mark_missing_initial_baseline(event: &mut EventEnvelope) {
     }
 }
 
-fn has_missing_baseline_mark(event: &EventEnvelope) -> bool {
+pub fn has_missing_baseline_mark(event: &EventEnvelope) -> bool {
     matches!(
         &event.payload,
         EventPayload::RequestCompleted { provenance, .. }

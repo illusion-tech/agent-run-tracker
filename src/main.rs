@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-use agent_run_tracker::adapters::{antigravity, claude_code, codex};
+use agent_run_tracker::adapters::{self, antigravity, claude_code, codex};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
@@ -33,7 +33,8 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::{
     AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, PrReworkSummary, RunListRow,
     TaskSummary, TelemetryDb, acquire_run_write_lock, commit_prepared_run_append,
-    prepare_events_for_run_file, resolve_run_file, write_pr_sync_file, write_task_closure_file,
+    prepare_events_for_run_file, prepare_events_for_run_file_with_legacy, resolve_run_file,
+    write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -963,6 +964,16 @@ impl RunTarget {
         events: &[EventEnvelope],
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<AppendBatchStats, CliError> {
+        self.append_with_legacy(events, &[], before_commit)
+    }
+
+    /// 同 [`Self::append`]，`legacy` 为按旧版本行位置解析的同一批事件（可为空）。
+    fn append_with_legacy(
+        &self,
+        events: &[EventEnvelope],
+        legacy: &[EventEnvelope],
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<AppendBatchStats, CliError> {
         let Self {
             id,
             month,
@@ -973,17 +984,32 @@ impl RunTarget {
         if let Some(active) = active {
             let run = ExistingRun::open(root, repo, month, id)?;
             run_end::check_active_record(&run, active)?;
-            let prepared = run.prepare(events).map_err(CliError::Validation)?;
+            let prepared = run
+                .prepare_with_legacy(events, legacy)
+                .map_err(CliError::Validation)?;
             before_commit()?;
             Ok(prepared.commit()?)
         } else {
             // 显式 --run 保留按指定目标建档的行为。
             let _lock = acquire_run_write_lock(root, repo, month, id)?;
-            let prepared = prepare_events_for_run_file(root, repo, month, id, events)
-                .map_err(CliError::Validation)?;
+            let prepared =
+                prepare_events_for_run_file_with_legacy(root, repo, month, id, events, legacy)
+                    .map_err(CliError::Validation)?;
             before_commit()?;
             Ok(commit_prepared_run_append(&prepared)?)
         }
+    }
+}
+
+/// 含 CRLF 的日志另按旧版本的行位置解析一遍，用于识别升级前已写入的事件。
+fn legacy_crlf_events(
+    raw: &str,
+    parse: impl FnOnce() -> Result<Vec<EventEnvelope>, String>,
+) -> Result<Vec<EventEnvelope>, String> {
+    if raw.contains("\r\n") {
+        adapters::with_legacy_crlf_offsets(parse)
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -1151,14 +1177,18 @@ fn handle_ingest(
                 Some(explicit) => (explicit, false),
                 None => resolve_or_prepare_producer_id(run_id, "codex", &file, &raw)?,
             };
-            let events = codex::parse_codex_jsonl(
-                run_id,
-                &sess,
-                &effective_producer_id,
-                &counter_start,
-                &raw,
-            )?;
-            let stats = target.append(&events, || {
+            let parse = || {
+                codex::parse_codex_jsonl(
+                    run_id,
+                    &sess,
+                    &effective_producer_id,
+                    &counter_start,
+                    &raw,
+                )
+            };
+            let events = parse()?;
+            let legacy = legacy_crlf_events(&raw, parse)?;
+            let stats = target.append_with_legacy(&events, &legacy, || {
                 if should_persist_producer {
                     persist_producer_id(run_id, "codex", &file, &raw, &effective_producer_id)?;
                 }
@@ -1206,9 +1236,12 @@ fn handle_ingest(
                 Some(explicit) => (explicit, false),
                 None => resolve_or_prepare_producer_id(run_id, "claude-code", &file, &raw)?,
             };
-            let events =
-                claude_code::parse_claude_code_jsonl(run_id, &sess, &effective_producer_id, &raw)?;
-            let stats = target.append(&events, || {
+            let parse = || {
+                claude_code::parse_claude_code_jsonl(run_id, &sess, &effective_producer_id, &raw)
+            };
+            let events = parse()?;
+            let legacy = legacy_crlf_events(&raw, parse)?;
+            let stats = target.append_with_legacy(&events, &legacy, || {
                 if should_persist_producer {
                     persist_producer_id(
                         run_id,

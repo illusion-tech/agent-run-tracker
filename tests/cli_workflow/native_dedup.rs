@@ -701,3 +701,338 @@ fn legacy_native_conflicts_fail_validation_and_are_excluded_in_any_order() {
     }
     assert_eq!(reports[0], reports[1]);
 }
+
+fn otel_message(message: &str, tokens: u64) -> String {
+    format!(
+        r#"{{"message_id":"{message}","model":"{OPUS}","started_at_ms":1000,"ended_at_ms":2000,"uncached_input_tokens":{tokens},"output_tokens":{tokens},"includes_subagents":false,"is_cumulative":false}}"#
+    )
+}
+
+/// 旧版本按各自 producer 原样写入的事件，追加到 Run 文件末尾。
+fn append_legacy(ws: &Workspace, run_id: &str, producer: &str, log: &str, mark_first: bool) {
+    let mut events = parse_claude_code_jsonl(run_id, "sess", producer, log).unwrap();
+    if mark_first {
+        agent_run_tracker::dedup::mark_missing_initial_baseline(&mut events[0]);
+    }
+    let mut file = fs::read_to_string(ws.run_file(run_id)).unwrap();
+    for event in events {
+        file.push_str(&serde_json::to_string(&event).unwrap());
+        file.push('\n');
+    }
+    fs::write(ws.run_file(run_id), file).unwrap();
+}
+
+#[test]
+fn overlap_through_a_segment_without_snapshots_still_continues_the_stream() {
+    let log = [
+        otel("s1", OPUS, 10, true),
+        otel("s2", OPUS, 1, false),
+        otel("s3", OPUS, 2, false),
+        otel("s4", OPUS, 20, true),
+    ];
+    let whole = Workspace::new("native-dedup-chain-whole");
+    whole.start_run("issue#10-chain", "anthropic/claude-code/cli");
+    whole.ingest(
+        "claude-code",
+        &whole.log("log.jsonl", &joined(&log, 0..4)),
+        &[],
+    );
+    let expected = report_facts(&whole.task_report("issue#10-chain"));
+    assert_eq!(expected["input_tokens"], 23, "{expected}");
+
+    let ws = Workspace::new("native-dedup-chain-parts");
+    ws.start_run("issue#10-chain", "anthropic/claude-code/cli");
+    for (index, range) in [0..2, 1..3, 2..4].into_iter().enumerate() {
+        let path = ws.log(&format!("part-{index}.jsonl"), &joined(&log, range));
+        let expected = if index == 0 { (2, 0, 0) } else { (1, 1, 1) };
+        let out = ws.ingest("claude-code", &path, &[]);
+        assert_counts(&out, expected.0, expected.1, expected.2);
+    }
+    assert_eq!(report_facts(&ws.task_report("issue#10-chain")), expected);
+}
+
+#[test]
+fn non_overlapping_segments_of_one_counter_keep_the_total_unknown() {
+    let ws = Workspace::new("native-dedup-gap");
+    let task = "issue#10-gap";
+    ws.start_run(task, "anthropic/claude-code/cli");
+    let first = lines(&[&otel("g1", OPUS, 5, true), &otel("g2", OPUS, 10, true)]);
+    let second = lines(&[&otel("g3", OPUS, 15, true), &otel("g4", OPUS, 20, true)]);
+    ws.ingest("claude-code", &ws.log("a.jsonl", &first), &[]);
+    let path = ws.log("b.jsonl", &second);
+    assert_counts(&ws.ingest("claude-code", &path, &[]), 2, 0, 0);
+    // 首个快照已带基线标记，从原路径重放不得报冲突（标记只差在写入时补充，按原生重复计）。
+    assert_counts(&ws.ingest("claude-code", &path, &[]), 0, 2, 1);
+    let report = ws.task_report(task);
+    assert_eq!(report["input_tokens"], Value::Null, "{report}");
+    assert_eq!(report["observed_input_tokens"], 15, "{report}");
+    assert!(
+        report["coverage_warnings"]
+            .to_string()
+            .contains("missing_initial_baseline"),
+        "{report}"
+    );
+}
+
+#[test]
+fn legacy_rebuild_with_a_marked_baseline_is_independent_of_row_order() {
+    let a = lines(&[&otel("m1", OPUS, 50, true), &otel("m2", OPUS, 100, true)]);
+    let b = lines(&[&otel("m2", OPUS, 100, true), &otel("m3", OPUS, 120, true)]);
+    for reversed in [false, true] {
+        let ws = Workspace::new(if reversed {
+            "legacy-mark-ba"
+        } else {
+            "legacy-mark-ab"
+        });
+        let task = "issue#10-legacy-mark";
+        let run_id = ws.start_run(task, "anthropic/claude-code/cli");
+        let parts = [("prod_legacy_a", &a, true), ("prod_legacy_b", &b, false)];
+        let order: Vec<usize> = if reversed { vec![1, 0] } else { vec![0, 1] };
+        for index in order {
+            let (producer, log, mark) = parts[index];
+            append_legacy(&ws, &run_id, producer, log, mark);
+        }
+        let report = ws.task_report(task);
+        assert_eq!(report["observed_input_tokens"], 70, "{report}");
+        assert_eq!(report["input_tokens"], Value::Null, "{report}");
+    }
+}
+
+#[test]
+fn sqlite_batches_across_restarts_match_a_single_rebuild() {
+    use agent_run_tracker::schema::EventEnvelope;
+    use agent_run_tracker::store::TelemetryDb;
+
+    let ws = Workspace::new("native-dedup-sqlite-batches");
+    let task = "issue#10-sqlite";
+    let run_id = ws.start_run(task, "anthropic/claude-code/cli");
+    append_legacy(
+        &ws,
+        &run_id,
+        "prod_legacy_a",
+        &lines(&[&otel("q1", OPUS, 50, true), &otel("q2", OPUS, 100, true)]),
+        false,
+    );
+    append_legacy(
+        &ws,
+        &run_id,
+        "prod_legacy_b",
+        &lines(&[&otel("q2", OPUS, 100, true), &otel("q3", OPUS, 150, true)]),
+        false,
+    );
+    let events: Vec<EventEnvelope> = fs::read_to_string(ws.run_file(&run_id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    let mut single = TelemetryDb::open_in_memory().unwrap();
+    single.ingest_events(&events).unwrap();
+    let expected = single.task_summary(task).unwrap();
+    assert_eq!(expected.input_tokens, Some(150));
+
+    let path = ws.tmp.join("batches.sqlite");
+    for batch in [&events[..3], &events[3..4], &events[4..]] {
+        let mut db = TelemetryDb::open(&path).unwrap();
+        db.ingest_events(batch).unwrap();
+    }
+    let batched = TelemetryDb::open(&path)
+        .unwrap()
+        .task_summary(task)
+        .unwrap();
+    assert_eq!(batched, expected);
+}
+
+#[test]
+fn legacy_crlf_codex_log_continues_after_upgrade() {
+    use agent_run_tracker::adapters::{codex::parse_codex_jsonl, with_legacy_crlf_offsets};
+    use agent_run_tracker::schema::{EventEnvelope, EventPayload};
+
+    let ws = Workspace::new("native-dedup-legacy-crlf");
+    let task = "issue#10-legacy-crlf";
+    let run_id = ws.start_run(task, "openai/codex/cli");
+    let header = r#"{"type":"thread.started","thread_id":"thread_1"}"#;
+    let turn = r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","usage":{"input_tokens":12,"cached_input_tokens":0,"output_tokens":3,"reasoning_output_tokens":0}}"#;
+    let tool = r#"{"timestamp_ms":1712000020000,"type":"item.completed","item":{"id":"item_1","type":"command_execution"}}"#;
+    let crlf = |parts: &[&str]| parts.iter().map(|p| format!("{p}\r\n")).collect::<String>();
+    let path = ws.log("crlf.jsonl", &crlf(&[header, turn]));
+    let first = ws.ingest("codex", &path, &[]);
+    let producer = first["producer_id"].as_str().unwrap().to_string();
+
+    // 模拟旧版本：同一事件按 CRLF 计 2 个字节的位置写入。
+    let content = fs::read_to_string(ws.run_file(&run_id)).unwrap();
+    let mut kept = Vec::new();
+    let mut session = String::new();
+    for line in content.lines() {
+        let event: EventEnvelope = serde_json::from_str(line).unwrap();
+        match &event.payload {
+            EventPayload::RequestCompleted {
+                counter_stream: Some(key),
+                ..
+            } => session = key.owner_id.clone(),
+            _ => kept.push(format!("{line}\n")),
+        }
+    }
+    let raw = fs::read_to_string(&path).unwrap();
+    let legacy =
+        with_legacy_crlf_offsets(|| parse_codex_jsonl(&run_id, &session, &producer, "0", &raw))
+            .unwrap();
+    let current = parse_codex_jsonl(&run_id, &session, &producer, "0", &raw).unwrap();
+    assert_ne!(legacy[0].ingest_event_id, current[0].ingest_event_id);
+    for event in &legacy {
+        kept.push(format!("{}\n", serde_json::to_string(event).unwrap()));
+    }
+    fs::write(ws.run_file(&run_id), kept.concat()).unwrap();
+
+    assert_counts(&ws.ingest("codex", &path, &[]), 0, 1, 1);
+    fs::write(&path, crlf(&[header, turn, tool])).unwrap();
+    assert_counts(&ws.ingest("codex", &path, &[]), 1, 1, 1);
+    let report = ws.task_report(task);
+    assert_eq!(report["input_tokens"], 12, "{report}");
+    assert_eq!(report["tool_logical_calls"], 1, "{report}");
+}
+
+#[test]
+fn excluded_events_in_a_run_without_usage_still_make_the_task_uncertain() {
+    let ws = Workspace::new("native-dedup-multi-run");
+    let task = "issue#10-multi-run";
+    let run_a = ws.start_run(task, "anthropic/claude-code/cli");
+    ws.ingest(
+        "claude-code",
+        &ws.log("a.jsonl", &lines(&[&otel("x1", OPUS, 10, false)])),
+        &[],
+    );
+    append_legacy(
+        &ws,
+        &run_a,
+        "prod_legacy",
+        &lines(&[&otel("x1", OPUS, 90, false)]),
+        false,
+    );
+    ws.ok(&["run", "end", "--status", "succeeded"]);
+    ws.start_run(task, "anthropic/claude-code/cli");
+    ws.ingest(
+        "claude-code",
+        &ws.log("b.jsonl", &lines(&[&otel("y1", OPUS, 7, false)])),
+        &[],
+    );
+    let report = ws.task_report(task);
+    assert_eq!(report["observed_input_tokens"], 7, "{report}");
+    assert_eq!(report["input_tokens"], Value::Null, "{report}");
+    assert_eq!(report["request_count_known"], false, "{report}");
+    assert_eq!(report["uncertain_coverage"], true, "{report}");
+}
+
+#[test]
+fn tail_cut_in_place_does_not_erase_the_fingerprint() {
+    let ws = Workspace::new("native-dedup-tail-cut-in-place");
+    let task = "issue#10-tail-cut-in-place";
+    ws.start_run(task, "openai/codex/cli");
+    let thread = r#"{"type":"thread.started","thread_id":"thread_1"}"#;
+    let search = |query: &str| {
+        format!(
+            r#"{{"timestamp_ms":1712000010000,"type":"item.completed","item":{{"id":"item_1","type":"web_search","name":"search","query":"{query}"}}}}"#
+        )
+    };
+    let a = ws.log("a.jsonl", &lines(&[thread, &search("a")]));
+    let first = ws.ingest("codex", &a, &[]);
+    fs::write(&a, lines(&[thread])).unwrap();
+    assert_eq!(
+        ws.ingest("codex", &a, &[])["producer_id"],
+        first["producer_id"]
+    );
+    let b = ws.log("b.jsonl", &lines(&[thread, &search("b")]));
+    let other = ws.ingest("codex", &b, &[]);
+    assert_ne!(other["producer_id"], first["producer_id"]);
+    assert_counts(&other, 1, 0, 0);
+    assert_eq!(ws.task_report(task)["tool_logical_calls"], 2);
+}
+
+#[test]
+fn result_total_and_model_breakdown_of_one_result_count_once() {
+    let ws = Workspace::new("native-dedup-result-breakdown");
+    let task = "issue#10-result-breakdown";
+    let run_id = ws.start_run(task, "anthropic/claude-code/cli");
+    let head = r#""type":"result","subtype":"success","uuid":"r1","written_at":"2026-04-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":3200,"num_turns":1,"is_error":false"#;
+    let total = format!(r#"{{{head},"usage":{{"input_tokens":10,"output_tokens":4}}}}"#);
+    let breakdown = format!(
+        r#"{{{head},"modelUsage":{{"claude-opus-5-5":{{"inputTokens":10,"outputTokens":4}}}}}}"#
+    );
+    assert_counts(
+        &ws.ingest("claude-code", &ws.log("a.jsonl", &lines(&[&total])), &[]),
+        1,
+        0,
+        0,
+    );
+    let copied = ws.ingest(
+        "claude-code",
+        &ws.log("b.jsonl", &lines(&[&breakdown])),
+        &[],
+    );
+    assert_counts(&copied, 0, 1, 1);
+    let report = ws.task_report(task);
+    assert_eq!(report["input_tokens"], 10, "{report}");
+    assert_eq!(report["output_tokens"], 4, "{report}");
+
+    // 用量不同的另一版本是冲突。
+    let changed = format!(
+        r#"{{{head},"modelUsage":{{"claude-opus-5-5":{{"inputTokens":11,"outputTokens":4}}}}}}"#
+    );
+    let path = ws.log("c.jsonl", &lines(&[&changed]));
+    let out = ws.art(&["ingest", "claude-code", "--file", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+
+    // 旧版本写入的两个等价版本：validate 只警告，重建只计一个版本。
+    append_legacy(&ws, &run_id, "prod_legacy", &lines(&[&breakdown]), false);
+    let validated = ws.ok(&["validate"]);
+    assert_eq!(
+        validated["warnings"].as_array().unwrap().len(),
+        1,
+        "{validated}"
+    );
+    assert_eq!(ws.task_report(task)["input_tokens"], 10);
+}
+
+#[test]
+fn copied_message_only_requests_are_skipped_and_reported() {
+    let ws = Workspace::new("native-dedup-message-only");
+    let task = "issue#10-message-only";
+    let run_id = ws.start_run(task, "anthropic/claude-code/cli");
+    let log = lines(&[&otel_message("msg_1", 5), &otel_message("msg_2", 6)]);
+    ws.ingest("claude-code", &ws.log("a.jsonl", &log), &[]);
+    let cut = lines(&[&otel_message("msg_2", 6)]);
+    let copied = ws.ingest("claude-code", &ws.log("b.jsonl", &cut), &[]);
+    assert_counts(&copied, 0, 1, 1);
+
+    // 旧版本写入的副本：validate 警告，doctor 列出，汇总只计一次。
+    append_legacy(&ws, &run_id, "prod_legacy", &cut, false);
+    let validated = ws.ok(&["validate"]);
+    assert_eq!(
+        validated["warnings"].as_array().unwrap().len(),
+        1,
+        "{validated}"
+    );
+    let report = ws.task_report(task);
+    assert_eq!(report["input_tokens"], 11, "{report}");
+    let doctor = ws.ok(&["report", "doctor"]);
+    assert_eq!(
+        doctor["duplicate_native_events"].as_array().unwrap().len(),
+        1,
+        "{doctor}"
+    );
+}
+
+#[test]
+fn marking_a_missing_baseline_is_idempotent() {
+    let mut events = parse_claude_code_jsonl(
+        "run_01",
+        "sess",
+        "prod_a",
+        &lines(&[&otel("i1", OPUS, 5, true)]),
+    )
+    .unwrap();
+    agent_run_tracker::dedup::mark_missing_initial_baseline(&mut events[0]);
+    let once = events[0].clone();
+    agent_run_tracker::dedup::mark_missing_initial_baseline(&mut events[0]);
+    assert_eq!(events[0], once);
+}
