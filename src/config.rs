@@ -4,7 +4,7 @@
 //! 活动运行指针保存在 `.git/` 内部，天然不被 Git 跟踪，且多个 Git worktree 并行运行
 //! 多个 Agent 时彼此隔离、互不串号。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
@@ -273,7 +273,15 @@ fn producer_registry_key(
     adapter: &str,
     source_file: &Path,
 ) -> Result<String, String> {
-    let canonical = fs::canonicalize(source_file).or_else(|_| {
+    let canonical = canonical_source_file(source_file)?;
+    Ok(format!(
+        "{run_id}|{adapter}|{}",
+        canonical.to_string_lossy()
+    ))
+}
+
+fn canonical_source_file(source_file: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(source_file).or_else(|_| {
         if source_file.is_absolute() {
             Ok(source_file.to_path_buf())
         } else {
@@ -281,11 +289,7 @@ fn producer_registry_key(
                 .map(|cwd| cwd.join(source_file))
                 .map_err(|err| format!("无法解析源文件路径 {}: {err}", source_file.display()))
         }
-    })?;
-    Ok(format!(
-        "{run_id}|{adapter}|{}",
-        canonical.to_string_lossy()
-    ))
+    })
 }
 
 fn load_producer_registry(path: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -317,6 +321,26 @@ pub fn resolve_or_prepare_producer_id(
     Ok((format!("prod_{suffix}"), true))
 }
 
+/// Find private Desktop source associations across Runs, including those
+/// created by versions that only recorded the default Codex producer.
+///
+/// # Errors
+/// Returns an error if the source path or private registry cannot be read.
+pub fn codex_source_producers(source_file: &Path) -> Result<BTreeSet<String>, String> {
+    let source_path = canonical_source_file(source_file)?;
+    let source_path = source_path.to_string_lossy();
+    let registry = load_producer_registry(&producer_registry_path()?)?;
+    Ok(registry
+        .into_iter()
+        .filter_map(|(key, producer)| {
+            let mut parts = key.splitn(3, '|');
+            let (_, adapter, path) = (parts.next()?, parts.next()?, parts.next()?);
+            (path == source_path && (adapter == "codex" || adapter.starts_with("codex-desktop:")))
+                .then_some(producer)
+        })
+        .collect())
+}
+
 /// 将新分配的 `producer_instance_id` 持久化到本地 `producers.json`（单写者锁 + 同目录原子替换），供后续重导沿用。
 pub fn persist_producer_id(
     run_id: &str,
@@ -328,6 +352,9 @@ pub fn persist_producer_id(
     let key = producer_registry_key(run_id, adapter, source_file)?;
     let _lock = SingleWriterLock::acquire(&config_lock_path()?)?;
     let mut reg = load_producer_registry(&reg_path)?;
+    if reg.get(&key).is_some_and(|saved| saved == producer_id) {
+        return Ok(());
+    }
     reg.insert(key, producer_id.to_string());
     let text = serde_json::to_string_pretty(&reg)
         .map_err(|err| format!("序列化生产者注册表失败: {err}"))?;

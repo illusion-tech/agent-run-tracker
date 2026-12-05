@@ -28,6 +28,7 @@ pub const ADAPTER_VERSION: &str = "codex-jsonl-0.2";
 mod desktop;
 mod totals;
 pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
+pub(crate) const DESKTOP_COVERAGE_SUFFIX: &str = ":coverage:";
 
 /// Inclusive Desktop positions. A tool belongs to the position of its call.
 #[derive(Debug, Default)]
@@ -62,16 +63,21 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
-    /// Check previously published cumulative deltas before appending new evidence.
+    /// Check usage already published for the same private source before appending.
+    /// Only the current Run and producer can replay an already published event.
     ///
     /// # Errors
-    /// A prior delta that would have to be removed or rewritten cannot be
-    /// reconciled by appending to the Run.
-    pub fn check_existing_usage(&self, producer: &str, existing: &str) -> Result<(), String> {
+    /// A conflict that requires retracting published usage cannot be fixed by
+    /// appending another usage event.
+    pub fn check_existing_usage(
+        &self,
+        source_producers: &BTreeSet<String>,
+        replay_producer: Option<&str>,
+        existing: &str,
+    ) -> Result<(), String> {
         let Some(audit) = &self.snapshot_audit else {
             return Ok(());
         };
-        let prefix = format!("{DESKTOP_SOURCE}:{producer}:ord:");
         for line in existing.lines().filter(|line| !line.trim().is_empty()) {
             let event: EventEnvelope = serde_json::from_str(line)
                 .map_err(|_| "已有 Run 记录无法解析，不能核验累计用量")?;
@@ -81,26 +87,33 @@ impl Diagnostics {
             else {
                 continue;
             };
-            if provenance.source != DESKTOP_SOURCE
-                || provenance.producer_instance_id != producer
-                || provenance.scope != MetricScope::RunSelf
-            {
+            let producer = &provenance.producer_instance_id;
+            if provenance.source != DESKTOP_SOURCE || !source_producers.contains(producer) {
                 continue;
             }
+            let prefix = format!("{DESKTOP_SOURCE}:{producer}:ord:");
             if let Some(ordinal) = event
                 .ingest_event_id
                 .strip_prefix(&prefix)
                 .and_then(|n| n.parse::<u64>().ok())
-                && audit.ordinals.contains(&ordinal)
-                && audit.canonical.get(&ordinal) != Some(&usage)
-                && audit.selected.get(&ordinal) != Some(&usage)
+                && audit.conflicts(
+                    ordinal,
+                    &usage,
+                    provenance.scope,
+                    replay_producer == Some(producer.as_str()),
+                )
             {
                 return Err(format!(
-                    "Codex Desktop 序号 {ordinal} 的已保存累计用量与当前证据冲突 (ambiguous_usage_overlap)，追加会重复计数"
+                    "Codex Desktop 序号 {ordinal} 的已保存用量与当前导入重叠 (ambiguous_usage_overlap)"
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Whether this batch needs to inspect other Runs that use the same file.
+    pub fn needs_usage_check(&self) -> bool {
+        self.snapshot_audit.is_some()
     }
 }
 

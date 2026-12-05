@@ -14,7 +14,7 @@ use crate::schema::{
 };
 
 use super::totals::Totals;
-use super::{CodexUsage, DesktopFilter, Diagnostics};
+use super::{CodexUsage, DESKTOP_COVERAGE_SUFFIX, DesktopFilter, Diagnostics};
 
 pub const SOURCE_NAME: &str = "codex_desktop_jsonl";
 const ADAPTER_VERSION: &str = "codex-desktop-0.1";
@@ -143,6 +143,14 @@ struct Call {
 }
 
 impl Call {
+    fn has_publishable_result(&self, key: &ToolKey) -> bool {
+        self.outcome.is_some_and(|outcome| {
+            outcome.status != ToolStatus::Unknown
+                || self.unsupported
+                || matches!(key, ToolKey::Position(_))
+        })
+    }
+
     fn settle(&mut self, at: Position, status: ToolStatus) -> Result<(), String> {
         match self.outcome {
             Some(previous) if status == ToolStatus::Unknown || status == previous.status => {}
@@ -568,10 +576,16 @@ impl<'a> Rollout<'a> {
         if at.ms.is_none() {
             gaps.push("missing_timestamp");
         }
-        Ok(self.envelope(
+        let mut ingest_event_id = self.id(at);
+        if scope == MetricScope::RunSelf && !self.filter.includes(at.ordinal) {
+            // A later snapshot can prove a coverage gap inside this Run.
+            ingest_event_id.push_str(DESKTOP_COVERAGE_SUFFIX);
+            ingest_event_id.push_str(self.run);
+        }
+        let mut event = self.envelope(
             at,
             EventPayload::RequestCompleted {
-                request_id: format!("{}:{}", self.run, self.id(at)),
+                request_id: format!("{}:{ingest_event_id}", self.run),
                 native_message_id: None,
                 model_id: if raw.starts_with("gpt-") {
                     format!("openai/{raw}")
@@ -595,7 +609,9 @@ impl<'a> Rollout<'a> {
                 counter_stream: None,
                 provenance: self.provenance(scope, &gaps),
             },
-        ))
+        );
+        event.ingest_event_id = ingest_event_id;
+        Ok(event)
     }
 
     fn tool_event(&self, call: &Call) -> EventEnvelope {
@@ -641,7 +657,7 @@ impl<'a> Rollout<'a> {
         events: &mut Vec<EventEnvelope>,
         diag: &mut Diagnostics,
     ) -> Result<(), String> {
-        let projection = self.totals.project(self.filter)?;
+        let projection = self.totals.project(self.first.unwrap_or(0), self.filter)?;
         diag.snapshot_audit = projection.audit;
         for summary in projection.summaries {
             let (at, context) = self
@@ -666,9 +682,9 @@ impl<'a> Rollout<'a> {
         }
         diag.first_ordinal = self.first;
         diag.last_ordinal = self.last;
-        for call in self.calls.values() {
+        for (key, call) in &self.calls {
             if self.filter.includes(call.at.ordinal) {
-                if self.filter.finalize || call.outcome.is_some() {
+                if self.filter.finalize || call.has_publishable_result(key) {
                     events.push(self.tool_event(call));
                 } else {
                     diag.pending_tools += 1;
