@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::schema::NormalizedUsage;
+use crate::schema::{MetricScope, NormalizedUsage};
 
 use super::DesktopFilter;
 
@@ -11,7 +11,7 @@ const OVERLAP: &str = "ambiguous_usage_overlap";
 
 type Fields = [Option<u64>; FIELD_COUNT];
 
-fn fields(usage: NormalizedUsage) -> Fields {
+fn fields(usage: &NormalizedUsage) -> Fields {
     [
         usage.input_tokens,
         usage.output_tokens,
@@ -69,20 +69,78 @@ enum Gap {
     Unattributed,
 }
 
+#[derive(Debug)]
 pub(super) struct Summary {
     pub ordinal: u64,
     pub usage: NormalizedUsage,
     pub missing_baseline: bool,
     pub unattributed: bool,
+    credits: Vec<(usize, u64)>,
 }
 
 /// The record at a snapshot ordinal can be superseded by later evidence.
 /// Check the existing append-only Run before accepting new usage.
 #[derive(Debug)]
 pub(super) struct SnapshotAudit {
-    pub ordinals: BTreeSet<u64>,
-    pub canonical: BTreeMap<u64, NormalizedUsage>,
-    pub selected: BTreeMap<u64, NormalizedUsage>,
+    canonical: BTreeMap<u64, Summary>,
+    by_snapshot: BTreeMap<u64, Fields>,
+    selected: BTreeMap<u64, Fields>,
+    selected_credits: BTreeSet<(usize, u64)>,
+    responses: BTreeSet<u64>,
+}
+
+impl SnapshotAudit {
+    pub(super) fn conflicts(
+        &self,
+        ordinal: u64,
+        existing: &NormalizedUsage,
+        scope: MetricScope,
+        replay: bool,
+    ) -> bool {
+        if scope == MetricScope::Request {
+            return !replay && self.responses.contains(&ordinal);
+        }
+        if scope != MetricScope::RunSelf {
+            return false;
+        }
+        // A slice may have omitted some fields that the whole session can
+        // attribute. Only amounts actually credited need to be reproduced.
+        for (field, old) in fields(existing)
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, old)| is_positive(old))
+        {
+            if replay && self.selected.get(&ordinal).is_some_and(|f| f[field] == old) {
+                continue;
+            }
+            let direct = self
+                .by_snapshot
+                .get(&ordinal)
+                .is_some_and(|f| f[field] == old);
+            let full = self
+                .canonical
+                .get(&ordinal)
+                .filter(|s| fields(&s.usage)[field] == old);
+            if !direct && full.is_none() {
+                return true;
+            }
+            if direct && self.selected_credits.contains(&(field, ordinal))
+                || full.is_some_and(|summary| {
+                    summary
+                        .credits
+                        .iter()
+                        .any(|credit| credit.0 == field && self.selected_credits.contains(credit))
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_positive(count: Option<u64>) -> bool {
+    count.is_some_and(|count| count > 0)
 }
 
 pub(super) struct Projection {
@@ -118,7 +176,7 @@ impl Totals {
         source: Source,
     ) -> Result<(), String> {
         usage.validate_subset_invariants()?;
-        let fields = fields(usage);
+        let fields = fields(&usage);
         if fields
             .into_iter()
             .flatten()
@@ -134,39 +192,57 @@ impl Totals {
         Ok(())
     }
 
-    pub(super) fn project(&self, filter: &DesktopFilter) -> Result<Projection, String> {
+    pub(super) fn project(
+        &self,
+        first_ordinal: u64,
+        filter: &DesktopFilter,
+    ) -> Result<Projection, String> {
         let mut spans = Vec::new();
-        if let Some(first) = self.evidence.first().filter(|_| self.zero_origin.is_some()) {
+        if self.zero_origin.is_some() {
             for field in 0..FIELD_COUNT {
-                self.reconcile_field(field, first.ordinal, filter, &mut spans)?;
+                self.reconcile_field(field, first_ordinal, filter, &mut spans)?;
             }
         }
 
         let summaries = summarize(&spans, filter)?;
-        let audit = if self.evidence.iter().any(|ev| filter.includes(ev.ordinal)) {
-            let ordinals: BTreeSet<_> = self
-                .evidence
+        let responses: BTreeSet<_> = self
+            .evidence
+            .iter()
+            .filter(|ev| ev.source == Source::Response && filter.includes(ev.ordinal))
+            .map(|ev| ev.ordinal)
+            .collect();
+        let audit = if !responses.is_empty()
+            || summaries
                 .iter()
-                .filter(|ev| ev.source == Source::Snapshot && ev.fields.iter().any(Option::is_some))
-                .map(|ev| ev.ordinal)
+                .any(|summary| fields(&summary.usage).into_iter().any(is_positive))
+        {
+            let canonical = summarize(&spans, &DesktopFilter::default())?
+                .into_iter()
+                .map(|summary| (summary.ordinal, summary))
                 .collect();
-            if ordinals.is_empty() {
-                None
-            } else {
-                let canonical = summarize(&spans, &DesktopFilter::default())?
-                    .into_iter()
-                    .map(|s| (s.ordinal, s.usage))
-                    .collect();
-                let selected = summaries
-                    .iter()
-                    .map(|s| (s.ordinal, s.usage.clone()))
-                    .collect();
-                Some(SnapshotAudit {
-                    ordinals,
-                    canonical,
-                    selected,
-                })
+            // A selected interval can end before a later field disclosure
+            // groups otherwise independent readings in the full projection.
+            let mut by_snapshot = BTreeMap::new();
+            for span in &spans {
+                if let Some(count) = span.count.filter(|&count| count > 0) {
+                    by_snapshot
+                        .entry(span.anchor)
+                        .or_insert([None; FIELD_COUNT])[span.field] = Some(count);
+                }
             }
+            Some(SnapshotAudit {
+                canonical,
+                by_snapshot,
+                selected: summaries
+                    .iter()
+                    .map(|s| (s.ordinal, fields(&s.usage)))
+                    .collect(),
+                selected_credits: summaries
+                    .iter()
+                    .flat_map(|s| s.credits.iter().copied())
+                    .collect(),
+                responses,
+            })
         } else {
             None
         };
@@ -184,6 +260,7 @@ impl Totals {
         let mut last_reading = None;
         let mut detailed = 0;
         let mut omitted_detail = false;
+        let mut unresolved_at_baseline = false;
         let mut uncovered = 0;
         let mut first_residual: Option<Span> = None;
         let mut last_late_response = None;
@@ -206,10 +283,16 @@ impl Totals {
             let ordinal = ev.ordinal;
             let Some(baseline) = origin else {
                 // A resumed source has no zero to subtract for this field.
-                // Earlier responses remain usable as independent evidence.
-                if total > detailed || omitted_detail {
+                // The first reading may still be catching up to responses
+                // we've already counted, even if their full usage is known.
+                unresolved_at_baseline = detailed > 0 || omitted_detail;
+                if total > detailed || unresolved_at_baseline {
                     spans.push(Span {
-                        first: ordinal,
+                        first: if unresolved_at_baseline {
+                            first_ordinal
+                        } else {
+                            ordinal
+                        },
                         last: ordinal,
                         anchor: ordinal,
                         field,
@@ -256,7 +339,8 @@ impl Totals {
             let remaining = growth_from_origin.saturating_sub(detailed);
             let growth = remaining.saturating_sub(uncovered);
             let first = last_reading.map_or(first_ordinal, |(pos, _)| pos + 1);
-            let gap = (growth > 0 && omitted_detail).then_some(Gap::Unattributed);
+            let gap = (growth > 0 && (omitted_detail || unresolved_at_baseline))
+                .then_some(Gap::Unattributed);
             let span = Span {
                 first,
                 last: ordinal,
@@ -265,7 +349,7 @@ impl Totals {
                 count: gap.is_none().then_some(growth),
                 gap,
             };
-            if growth > 0 {
+            if growth > 0 && !unresolved_at_baseline {
                 first_residual.get_or_insert(span);
             }
             spans.push(span);
@@ -333,24 +417,29 @@ fn add(left: u64, right: u64) -> Result<u64, String> {
 /// usage. A late disclosure can cover earlier snapshots. Splitting that
 /// interval does not turn its unavailable per-Run amount into zero.
 fn summarize(spans: &[Span], filter: &DesktopFilter) -> Result<Vec<Summary>, String> {
+    let start = filter.from_ordinal.unwrap_or(0);
+    let end = filter.to_ordinal.unwrap_or(u64::MAX);
     let mut selected: Vec<_> = spans
         .iter()
         .copied()
-        .filter(|span| filter.includes(span.last))
-        .collect();
-    let start = filter.from_ordinal.unwrap_or(0);
-    for span in &mut selected {
-        if span.first < start {
-            span.first = start;
-            if span.count != Some(0) {
-                span.count = None;
-                span.gap = Some(Gap::Unattributed);
+        .filter_map(|mut span| {
+            let first = span.first.max(start);
+            let last = span.last.min(end);
+            if first > last {
+                return None;
             }
-        }
-        if !filter.includes(span.anchor) {
-            span.anchor = span.last;
-        }
-    }
+            if (first != span.first || last != span.last) && span.count != Some(0) {
+                span.count = None;
+                span.gap.get_or_insert(Gap::Unattributed);
+            }
+            if span.anchor < start {
+                span.anchor = span.last;
+            }
+            span.first = first;
+            span.last = last;
+            Some(span)
+        })
+        .collect();
     selected.sort_unstable_by_key(|span| (span.first, span.last, span.field));
     let mut summaries = Vec::new();
     let mut pending = selected.as_slice();
@@ -379,9 +468,10 @@ fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summa
     }
     let mut sums = [Some(0); FIELD_COUNT];
     let mut frontier = [None; FIELD_COUNT];
-    let mut anchor = last;
+    let mut anchor = group[0].anchor;
     let mut missing_baseline = false;
     let mut unattributed = false;
+    let mut credits = Vec::new();
     for span in group {
         let field = span.field;
         let next = frontier[field].map_or(first, |end: u64| end.saturating_add(1));
@@ -392,6 +482,9 @@ fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summa
                 _ => None,
             };
             frontier[field] = Some(span.last);
+            if is_positive(span.count) {
+                credits.push((field, span.anchor));
+            }
         }
         anchor = anchor.min(span.anchor);
         missing_baseline |= span.gap == Some(Gap::MissingBaseline);
@@ -412,10 +505,12 @@ fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summa
             unattributed = true;
         }
     }
+    credits.retain(|&(field, _)| is_positive(sums[field]));
     Ok(Some(Summary {
         ordinal: anchor,
         usage: usage(sums),
         missing_baseline,
         unattributed,
+        credits,
     }))
 }

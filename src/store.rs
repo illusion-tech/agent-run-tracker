@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
-use crate::adapters::codex::DESKTOP_SOURCE;
+use crate::adapters::codex::{DESKTOP_COVERAGE_SUFFIX, DESKTOP_SOURCE};
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{
     SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
@@ -291,6 +291,29 @@ pub fn acquire_run_write_lock(
 ) -> Result<SingleWriterLock, String> {
     let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
     SingleWriterLock::acquire(&lock_for_run(&path, run_id))
+}
+
+/// Visit other Run records under the same repository key, including archives.
+///
+/// # Errors
+/// Returns any layout, read or validation error. Hold the writer lock for the
+/// operation that relies on these records until the new batch is committed.
+pub fn check_other_run_records(
+    data_root: &Path,
+    repo: &str,
+    target: &Path,
+    mut check: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let repos = repos_dir(data_root);
+    let repo = repos.join(repo_key(&repos, repo)?);
+    let mut layout = ReadLayout::new(&repos);
+    let sources = repo_sources(&mut layout, Some(&repo)).map_err(SourceError::into_message)?;
+    for file in sources.runs.into_iter().filter(|file| file != target) {
+        let contents = fs::read_to_string(&file)
+            .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+        check(&contents)?;
+    }
+    Ok(())
 }
 
 /// 将 `prepare_events_for_run_file` 校验通过的事件通过同目录临时文件原子替换落盘。
@@ -909,6 +932,28 @@ impl TelemetryDb {
                 provenance,
                 ..
             } => {
+                if provenance.source == DESKTOP_SOURCE && provenance.scope == MetricScope::RunSelf {
+                    let suffix = format!("{DESKTOP_COVERAGE_SUFFIX}{}", event.run_id);
+                    if let Some(summary_id) = request_id.strip_suffix(&suffix) {
+                        let covered = self.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM requests WHERE request_id = ?1 AND run_id = ?2)",
+                            params![summary_id, event.run_id],
+                            |row| row.get::<_, bool>(0),
+                        ).map_err(|err| format!("查询 Codex Desktop 用量覆盖失败: {err}"))?;
+                        if covered {
+                            return Ok(());
+                        }
+                    } else {
+                        // The snapshot now belongs to the Run and replaces
+                        // its coverage marker in the derived index.
+                        self.conn
+                            .execute(
+                                "DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2",
+                                params![format!("{request_id}{suffix}"), event.run_id],
+                            )
+                            .map_err(|err| format!("更新 Codex Desktop 用量覆盖失败: {err}"))?;
+                    }
+                }
                 if let Some(msg_id) = native_message_id {
                     let exists: i64 = self
                         .conn

@@ -7,6 +7,7 @@
 
 mod run_end;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,10 +19,11 @@ use serde_json::json;
 
 use agent_run_tracker::adapters::{antigravity, claude_code, codex};
 use agent_run_tracker::config::{
-    ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
-    load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
-    resolve_repo_name, save_user_config,
+    ActiveRun, ActiveRunLock, UserConfig, codex_source_producers, configured_data_repo,
+    current_head_oid, load_active_run, load_user_config, persist_producer_id, resolve_data_repo,
+    resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
 };
+use agent_run_tracker::fs_atomic::SingleWriterLock;
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
 use agent_run_tracker::redaction::check_public_redaction;
@@ -32,9 +34,9 @@ use agent_run_tracker::schema::{
 };
 use agent_run_tracker::store::{
     AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, PrReworkSummary, RunListRow,
-    TaskSummary, TelemetryDb, acquire_run_write_lock, commit_prepared_run_append,
-    prepare_events_for_run_file, prepare_events_for_run_file_checked, resolve_run_file,
-    write_pr_sync_file, write_task_closure_file,
+    TaskSummary, TelemetryDb, acquire_run_write_lock, check_other_run_records,
+    commit_prepared_run_append, prepare_events_for_run_file, prepare_events_for_run_file_checked,
+    resolve_run_file, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -1150,7 +1152,7 @@ fn read_codex(
     session: &str,
     producer: &str,
     counter_start: &str,
-    filter: codex::DesktopFilter,
+    filter: &codex::DesktopFilter,
 ) -> Result<(Vec<EventEnvelope>, codex::Diagnostics), CliError> {
     let file =
         fs::File::open(file).map_err(|err| format!("无法打开 Codex 日志 ({})", err.kind()))?;
@@ -1160,7 +1162,7 @@ fn read_codex(
         producer,
         counter_start,
         std::io::BufReader::new(file),
-        &filter,
+        filter,
     )
     .map_err(CliError::Validation)
 }
@@ -1210,28 +1212,62 @@ fn handle_ingest(
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
             let run_id = &target.id;
             let sess = target.session(cwd, session);
-            let (effective_producer_id, should_persist_producer) = match producer_id {
+            let uses_default_producer = producer_id.is_none();
+            let (mut effective_producer_id, mut should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
                 None => resolve_or_prepare_producer_id(run_id, "codex", &file)?,
             };
-            let (events, diagnostics) = read_codex(
-                &file,
-                run_id,
-                &sess,
-                &effective_producer_id,
-                &counter_start,
-                codex::DesktopFilter {
-                    from_ordinal,
-                    to_ordinal,
-                    finalize,
-                },
-            )?;
+            let filter = codex::DesktopFilter {
+                from_ordinal,
+                to_ordinal,
+                finalize,
+            };
+            let parse = |producer: &str| {
+                read_codex(&file, run_id, &sess, producer, &counter_start, &filter)
+            };
+            let (mut events, mut diagnostics) = parse(&effective_producer_id)?;
+            let desktop_lock = (diagnostics.source == Some(codex::DESKTOP_SOURCE))
+                .then(|| {
+                    let repo_dir = repos_dir(&target.root).join(&target.repo);
+                    SingleWriterLock::acquire(&repo_dir.join(".codex-desktop-ingest.lock"))
+                })
+                .transpose()?;
+            if desktop_lock.is_some() && should_persist_producer {
+                // A different importer may have registered this source while
+                // we were parsing. Replay with its identity under the lock.
+                let (producer, fresh) = resolve_or_prepare_producer_id(run_id, "codex", &file)?;
+                if !fresh {
+                    (events, diagnostics) = parse(&producer)?;
+                    effective_producer_id = producer;
+                    should_persist_producer = false;
+                }
+            }
+            let mut source_producers = BTreeSet::new();
+            if diagnostics.needs_usage_check() {
+                source_producers = codex_source_producers(&file)?;
+                source_producers.insert(effective_producer_id.clone());
+                let path = resolve_run_file(&target.root, &target.repo, &target.month, run_id)?;
+                check_other_run_records(&target.root, &target.repo, &path, |existing| {
+                    diagnostics.check_existing_usage(&source_producers, None, existing)
+                })
+                .map_err(CliError::Validation)?;
+            }
             let stats = target.append_checked(
                 &events,
-                |existing| diagnostics.check_existing_usage(&effective_producer_id, existing),
+                |existing| {
+                    diagnostics.check_existing_usage(
+                        &source_producers,
+                        Some(&effective_producer_id),
+                        existing,
+                    )
+                },
                 || {
                     if should_persist_producer {
                         persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
+                    } else if !uses_default_producer && desktop_lock.is_some() && !events.is_empty()
+                    {
+                        let association = format!("codex-desktop:{effective_producer_id}");
+                        persist_producer_id(run_id, &association, &file, &effective_producer_id)?;
                     }
                     Ok(())
                 },
@@ -1428,7 +1464,7 @@ fn handle_ingest(
                         &session,
                         &producer_id,
                         &counter_start,
-                        codex::DesktopFilter {
+                        &codex::DesktopFilter {
                             from_ordinal,
                             to_ordinal,
                             finalize,

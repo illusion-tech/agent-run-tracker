@@ -57,24 +57,31 @@ overlapping responses, the adapter can attribute only the remaining growth.
 An exact cumulative reading can establish a boundary for later increments.
 The session counter spans model changes.
 
-In a fresh session, a field disclosed later can still use the zero origin.
-A field with growth spanning a cut without a boundary reading remains unknown
-in the individual Run. A resumed source without a baseline keeps observed
-increments and flags `missing_initial_baseline` where applicable.
+In a fresh session, a field disclosed later can still use the session's zero
+at the start of the log. When a cumulative increase may belong on either side
+of a cut, both slices withhold the affected total and keep their independently
+observed responses. A resumed source preserves observed responses and flags
+`missing_initial_baseline` where applicable. If its first reading may still
+be catching up to those responses, later readings leave the overlapping
+increase unattributed.
 
 On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
 bounds that contain the affected usage interval. Malformed input and invalid
 usage still fail validation. A usable tool-only range can be imported even
 when earlier usage has ambiguous coverage. Before appending, the import also
-checks prior summaries for the same producer. If later evidence invalidates
-one, ART rejects the append and preserves the Run file. Preview checks the
-source evidence. Import additionally checks the actual destination.
+checks usage from the same private source across Runs of the target repository.
+The local producer registry associates the source with its default and
+explicit producer IDs. If later evidence invalidates a published summary or
+the import would count the same usage again, ART rejects the append before
+changing any Run record. Preview checks the source evidence. Import also
+checks the published records under the repository's Desktop import lock.
 
 Keep the same lower bound, source and producer on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.
-Use `--finalize` on both commands only after the log stops growing. Missing
-tool results then produce partial records. A truncated JSON line still fails
-validation when finalized.
+A tool with a join key stays pending if its output has no structured outcome.
+Use `--finalize` on both commands after the log stops growing. Missing
+outcomes then produce partial records. A truncated JSON line fails finalized
+imports.
 
 Only structured result outcomes can establish tool status. The text of a
 result and the call's generation status cannot establish success. Tool
