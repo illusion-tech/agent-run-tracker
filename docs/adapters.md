@@ -18,6 +18,62 @@ Parses Codex CLI JSONL event logs (`turn.started`, `turn.completed`, `item.start
   - `output_tokens` = `usage.output_tokens`
   - `reasoning_output_tokens` = `usage.reasoning_output_tokens`
 
+### Codex Desktop
+
+`art ingest codex` also recognizes the native JSONL for `openai/codex/desktop`.
+The source is `codex_desktop_jsonl`, version `codex-desktop-0.1`. Check
+`ingest codex --help` for ordinal options. The `v0.2.1` release predates this
+adapter and can silently accept a Desktop log with zero events.
+
+```sh
+art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+```
+
+Use one private session file, including its earlier records. Both bounds are
+inclusive. Without bounds the entire session is eligible. Save disjoint
+ranges for separate Runs. Positions come from strictly increasing `ordinal`
+values. If the entire file lacks ordinals, positions start at zero and count
+nonblank records. Never truncate or renumber that file. Preview and import
+show the first and last positions in the log, `gap_reasons`, `pending_tools`
+and `incomplete_tail`. A blank input or an unfinished turn can yield zero
+events. An unrecognized nonempty log or a mixture of CLI and Desktop records
+fails before writes.
+
+| Native evidence | Stored data |
+| --- | --- |
+| `turn_context` | The model and `configured_effort` for the matching turn. A bare `gpt-*` model gains the `openai/` prefix in `model_id`. The raw model is preserved. Requested and reported effort and request latency remain `null`. |
+| `token_usage_record.usage` | One request delta per distinct response. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
+| `event_msg` with `type = token_count` | Uncovered growth of `info.total_token_usage` is a Run usage summary. It contributes no request or effort count. `last_token_usage`, `turn_token_usage` and `thread_token_usage` are never added. |
+| `response_item` | `function_call` and `custom_tool_call` pair with their corresponding outputs by `call_id`, even out of order. The call position selects the tool. Its result may arrive beyond the upper bound. |
+
+Earlier context, responses and cumulative high-water marks are read without
+charging the prefix. The session counter spans model changes. Detailed
+responses advance the covered amount so repeated, lagging or matching
+snapshots add nothing. When a resumed slice has no preceding baseline, an
+unexplained first cumulative total establishes the baseline. The report
+preserves observed increments and flags `missing_initial_baseline`. A selected
+snapshot followed by potentially overlapping response evidence needs a later
+total covering both increments. On `ambiguous_usage_overlap`, wait for that
+evidence and verify the Run boundary before retrying.
+
+Keep the same lower bound, source and producer on retries. An unfinished last
+JSON line or pending tool can be completed by replaying the growing log.
+Use `--finalize` on both commands only after the log stops growing. Missing
+tool results then produce partial records. A truncated JSON line still fails
+validation when finalized.
+
+Only structured result outcomes can establish tool status. The text of a
+result and the call's generation status cannot establish success. Unknown
+outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
+dataset validators before sharing these records.** Earlier v1 readers reject
+this enum value. Existing v1 records remain readable.
+
+Native IDs are used locally for correlation. Public event identity uses the
+source, ART producer and ordinal. Keep ART's generated Session and producer
+IDs. Session metadata, account details, messages, call arguments and result
+bodies are excluded. Source parse errors omit the raw input and filename.
+
 ### 1.2 Claude Code (`src/adapters/claude_code.rs`, `adapter_version = "claude-code-0.2"`)
 
 Parses flat OTel / SDK records (`claude_code_otel`) and CLI stream JSONL

@@ -1,4 +1,4 @@
-//! Codex CLI JSONL 事件流适配器（`adapter_version = "codex-jsonl-0.2"`）。
+//! Codex JSONL 格式识别与 CLI 适配。Desktop 会话由单独的适配器处理。
 //!
 //! 关键边界处理：
 //! - Codex JSONL 事件无原生全局唯一事件 ID，`item.id`（如 `item_0`）在同一进程内被
@@ -11,9 +11,10 @@
 //!   计为工具调用，跳过 `agent_message`、`reasoning` 等非工具项。
 //! - 缺失时间戳绝不填 `0`，且必须降级 `completeness = Partial`（`gap_reason = "missing_timestamp"`）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::BufRead;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::schema::{
@@ -23,6 +24,30 @@ use crate::schema::{
 
 pub const SOURCE_NAME: &str = "codex_cli_jsonl";
 pub const ADAPTER_VERSION: &str = "codex-jsonl-0.2";
+
+mod desktop;
+mod totals;
+pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
+
+/// Inclusive Desktop positions. A tool belongs to the position of its call.
+#[derive(Debug, Default)]
+pub struct DesktopFilter {
+    pub from_ordinal: Option<u64>,
+    pub to_ordinal: Option<u64>,
+    pub finalize: bool,
+}
+
+/// Non-sensitive diagnostics shared by preview and import.
+#[derive(Debug, Default, Serialize)]
+pub struct Diagnostics {
+    pub source: Option<&'static str>,
+    pub first_ordinal: Option<u64>,
+    pub last_ordinal: Option<u64>,
+    pub pending_tools: usize,
+    pub incomplete_tail: bool,
+    pub usage_summaries: usize,
+    pub gap_reasons: BTreeSet<String>,
+}
 
 #[derive(Debug, Deserialize)]
 struct CodexLine {
@@ -42,7 +67,7 @@ struct CodexLine {
     missing_initial_baseline: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct CodexUsage {
     input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
@@ -50,6 +75,18 @@ struct CodexUsage {
     cache_write_input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     reasoning_output_tokens: Option<u64>,
+}
+
+impl From<CodexUsage> for NormalizedUsage {
+    fn from(u: CodexUsage) -> Self {
+        Self {
+            input_tokens: u.input_tokens,
+            cache_read_input_tokens: u.cached_input_tokens,
+            cache_write_input_tokens: u.cache_write_input_tokens,
+            output_tokens: u.output_tokens,
+            reasoning_output_tokens: u.reasoning_output_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,7 +118,7 @@ fn is_real_tool_item(item: &CodexItem) -> bool {
     }
 }
 
-/// 解析 Codex CLI JSONL 文本，产出脱敏后的契约 v1 事件列表。
+/// 识别并解析一份完整的 Codex CLI 或 Desktop JSONL 文本。
 ///
 /// `producer_instance_id` 在采集落盘时固化（同一份日志重复导入时保持一致，
 /// 恢复会话的新进程生成新值），避免重启后 `item_0` 冲突。
@@ -92,21 +129,107 @@ pub fn parse_codex_jsonl(
     counter_start_time: &str,
     jsonl_content: &str,
 ) -> Result<Vec<EventEnvelope>, String> {
+    read_codex_jsonl(
+        run_id,
+        session_id,
+        producer_instance_id,
+        counter_start_time,
+        jsonl_content.as_bytes(),
+        &DesktopFilter::default(),
+    )
+    .map(|(events, _)| events)
+}
+
+/// Read one producer's log. Keep the prefix available for context and baselines.
+///
+/// # Errors
+/// Rejects unknown/mixed formats, invalid positions, malformed records and
+/// inconsistent usage. Diagnostics never quote source data.
+pub fn read_codex_jsonl(
+    run_id: &str,
+    session_id: &str,
+    producer_instance_id: &str,
+    counter_start_time: &str,
+    mut reader: impl BufRead,
+    filter: &DesktopFilter,
+) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
+    if matches!((filter.from_ordinal, filter.to_ordinal), (Some(from), Some(to)) if from > to) {
+        return Err("--from-ordinal 不能大于 --to-ordinal".into());
+    }
+    let mut diagnostics = Diagnostics::default();
+    let mut desktop = desktop::Rollout::new(run_id, producer_instance_id, filter);
     let mut events = Vec::new();
     let mut turn_started_ms: Option<i64> = None;
     let mut item_started_ms: HashMap<String, i64> = HashMap::new();
     let mut turn_seq: u64 = 0;
 
-    let mut byte_offset: usize = 0;
-    for raw_line in jsonl_content.split_inclusive('\n') {
+    let mut byte_offset: u64 = 0;
+    let mut lines = 0;
+    let mut raw_line = String::new();
+    loop {
+        raw_line.clear();
+        if reader
+            .read_line(&mut raw_line)
+            .map_err(|_| "无法读取 Codex JSONL")?
+            == 0
+        {
+            break;
+        }
         let current_offset = byte_offset;
-        byte_offset += raw_line.len();
+        byte_offset += raw_line.len() as u64;
         let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
         }
+        lines += 1;
+        // A growing log can end partway through the next record. Never ignore
+        // a malformed newline-terminated record or echo serde's input values.
+        let line: desktop::Line = match serde_json::from_str(trimmed) {
+            Ok(line) => line,
+            Err(e)
+                if e.is_eof()
+                    && !raw_line.ends_with('\n')
+                    && !filter.finalize
+                    && diagnostics.source.is_some() =>
+            {
+                diagnostics.incomplete_tail = true;
+                break;
+            }
+            Err(_) => return Err(format!("Codex JSONL 偏移 {current_offset} 格式无效")),
+        };
+        let source = match line.kind.as_deref() {
+            Some(
+                "thread.started" | "turn.started" | "turn.completed" | "turn.failed"
+                | "item.started" | "item.updated" | "item.completed" | "error",
+            ) => SOURCE_NAME,
+            Some(
+                "session_meta" | "turn_context" | "token_usage_record" | "event_msg"
+                | "response_item" | "compacted" | "world_state",
+            ) => DESKTOP_SOURCE,
+            _ => {
+                desktop.note_position(&line, lines - 1)?;
+                continue;
+            }
+        };
+        if diagnostics
+            .source
+            .is_some_and(|previous| previous != source)
+        {
+            return Err("同一日志混用了 Codex CLI 和 Desktop 格式".into());
+        }
+        diagnostics.source = Some(source);
+        if source == DESKTOP_SOURCE {
+            desktop.read(line, lines - 1, &mut events)?;
+            continue;
+        }
+        if filter.from_ordinal.is_some() || filter.to_ordinal.is_some() || filter.finalize {
+            return Err("Codex 序号筛选与 --finalize 仅适用于 Desktop 日志".into());
+        }
         let parsed: CodexLine = serde_json::from_str(trimmed)
-            .map_err(|err| format!("Codex JSONL 偏移 {current_offset} 解析失败: {err}"))?;
+            .map_err(|_| format!("Codex CLI 偏移 {current_offset} 字段无效"))?;
+        if parsed.kind.starts_with("item.") && parsed.item.is_none() {
+            return Err(format!("Codex CLI 偏移 {current_offset} 缺少 item"));
+        }
         let ts = parsed.timestamp_ms;
 
         match parsed.kind.as_str() {
@@ -131,16 +254,7 @@ pub fn parse_codex_jsonl(
                         "reasoning_output_tokens": u.reasoning_output_tokens,
                     })
                 });
-                let usage = match parsed.usage {
-                    Some(u) => NormalizedUsage {
-                        input_tokens: u.input_tokens,
-                        cache_read_input_tokens: u.cached_input_tokens,
-                        cache_write_input_tokens: u.cache_write_input_tokens,
-                        output_tokens: u.output_tokens,
-                        reasoning_output_tokens: u.reasoning_output_tokens,
-                    },
-                    None => NormalizedUsage::default(),
-                };
+                let usage: NormalizedUsage = parsed.usage.unwrap_or_default().into();
                 usage.validate_subset_invariants()?;
 
                 let mut dims = BTreeMap::new();
@@ -286,5 +400,16 @@ pub fn parse_codex_jsonl(
         }
     }
 
-    Ok(events)
+    if lines > 0
+        && (diagnostics.source.is_none()
+            || (diagnostics.source == Some(DESKTOP_SOURCE) && !desktop.recognized()))
+    {
+        return Err(
+            "不支持的 Codex 日志格式 (unsupported_codex_format)，需要 CLI 或 Desktop JSONL".into(),
+        );
+    }
+    if diagnostics.source == Some(DESKTOP_SOURCE) {
+        desktop.finish(&mut events, &mut diagnostics)?;
+    }
+    Ok((events, diagnostics))
 }

@@ -395,7 +395,7 @@ fn looks_like_absolute_path(text: &str) -> bool {
     windows_drive || unix_abs
 }
 
-fn looks_like_secret_token(text: &str) -> bool {
+pub(crate) fn looks_like_secret_token(text: &str) -> bool {
     text.contains("sk-")
         || text.contains("ghp_")
         || text.contains("gho_")
