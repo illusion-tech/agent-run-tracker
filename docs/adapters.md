@@ -160,7 +160,7 @@ summary for the run tree. Keep summaries separate from individual requests.
 - **Parallel tool-call deduplication**: Preserves `native_message_id` from `message_id` so the storage layer deduplicates token usage across parallel tool calls sharing one assistant message.
 - **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`, allowing `TelemetryDb::task_summary` to enforce mutual exclusion.
 - Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
-- **Native identity**: Events keep the native event UUID or `toolu_…` ID in `native_event_id`. The storage layer deduplicates them within a run by `(source, event kind, native_event_id[, model_id])`, so importing the same log from another path, with another producer or after cutting its head adds nothing.
+- **Native identity**: Events keep the native event UUID or `toolu_…` ID in `native_event_id`. The storage layer deduplicates them within a run by `(source, event kind, native_event_id)`, adding `model_id` only for per-model `result` summaries, so importing the same log from another path, with another producer or after cutting its head adds nothing. OTel cumulative snapshots in a head-cut log continue the existing counter stream from the overlapping snapshot.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.1"`)
 

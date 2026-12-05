@@ -15,7 +15,7 @@ use crate::adapters::codex::{
     DESKTOP_SOURCE, desktop_request_identity, desktop_request_with_metadata,
     validate_desktop_usage_history,
 };
-use crate::dedup::native_identity;
+use crate::dedup::{native_identity, same_native_event};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -87,7 +87,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
         let mut desktop_revisions = Vec::new();
         let mut desktop_requests = HashMap::new();
-        let mut native_lines: HashMap<String, usize> = HashMap::new();
+        let mut native_events: HashMap<String, (usize, EventEnvelope)> = HashMap::new();
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -148,13 +148,20 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     event.ingest_event_id
                 ));
             } else if let Some(identity) = native_identity(&event) {
-                if let Some(first) = native_lines.get(&identity) {
-                    report.warnings.push(format!(
-                        "{}:{line_no}: 与第 {first} 行是同一原生事件，但 ingest_event_id 不同（汇总只计首条）",
+                match native_events.get(&identity) {
+                    Some((first, previous)) if same_native_event(previous, &event) => {
+                        report.warnings.push(format!(
+                            "{}:{line_no}: 与第 {first} 行是同一原生事件，但 ingest_event_id 不同（汇总只计一次）",
+                            file.display()
+                        ));
+                    }
+                    Some((first, _)) => report.errors.push(format!(
+                        "{}:{line_no}: 与第 {first} 行是同一原生事件，但内容不一致",
                         file.display()
-                    ));
-                } else {
-                    native_lines.insert(identity, line_no);
+                    )),
+                    None => {
+                        native_events.insert(identity, (line_no, event.clone()));
+                    }
                 }
             }
             if let EventPayload::RequestCompleted { usage, .. } = &event.payload
