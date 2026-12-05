@@ -57,6 +57,51 @@ pub struct Diagnostics {
     pub incomplete_tail: bool,
     pub usage_summaries: usize,
     pub gap_reasons: BTreeSet<String>,
+    #[serde(skip)]
+    snapshot_audit: Option<totals::SnapshotAudit>,
+}
+
+impl Diagnostics {
+    /// Check previously published cumulative deltas before appending new evidence.
+    ///
+    /// # Errors
+    /// A prior delta that would have to be removed or rewritten cannot be
+    /// reconciled by appending to the Run.
+    pub fn check_existing_usage(&self, producer: &str, existing: &str) -> Result<(), String> {
+        let Some(audit) = &self.snapshot_audit else {
+            return Ok(());
+        };
+        let prefix = format!("{DESKTOP_SOURCE}:{producer}:ord:");
+        for line in existing.lines().filter(|line| !line.trim().is_empty()) {
+            let event: EventEnvelope = serde_json::from_str(line)
+                .map_err(|_| "已有 Run 记录无法解析，不能核验累计用量")?;
+            let EventPayload::RequestCompleted {
+                usage, provenance, ..
+            } = event.payload
+            else {
+                continue;
+            };
+            if provenance.source != DESKTOP_SOURCE
+                || provenance.producer_instance_id != producer
+                || provenance.scope != MetricScope::RunSelf
+            {
+                continue;
+            }
+            if let Some(ordinal) = event
+                .ingest_event_id
+                .strip_prefix(&prefix)
+                .and_then(|n| n.parse::<u64>().ok())
+                && audit.ordinals.contains(&ordinal)
+                && audit.canonical.get(&ordinal) != Some(&usage)
+                && audit.selected.get(&ordinal) != Some(&usage)
+            {
+                return Err(format!(
+                    "Codex Desktop 序号 {ordinal} 的已保存累计用量与当前证据冲突 (ambiguous_usage_overlap)，追加会重复计数"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]

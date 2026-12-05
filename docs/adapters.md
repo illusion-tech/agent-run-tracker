@@ -42,24 +42,33 @@ fails before writes.
 
 | Native evidence | Stored data |
 | --- | --- |
-| `turn_context` | The model and `configured_effort` for the matching turn. A bare `gpt-*` model gains the `openai/` prefix in `model_id`. The raw model is preserved. Requested and reported effort and request latency remain `null`. |
-| `token_usage_record.usage` | One request delta per distinct response. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
-| `event_msg` with `type = token_count` | Uncovered growth of `info.total_token_usage` is a Run usage summary. It contributes no request or effort count. `last_token_usage`, `turn_token_usage` and `thread_token_usage` are never added. |
+| `turn_context` | Configured effort and the fallback model for the matching turn. Requested and reported effort and request latency remain `null`. |
+| `token_usage_record` | One request delta per distinct response. Prefer its explicit model. A bare `gpt-*` model gains the `openai/` prefix in `model_id`. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
+| `event_msg` with `type = token_count` | A cumulative reading of `info.total_token_usage`. An attributable remainder after combining response evidence becomes a Run usage summary. It contributes no request or effort count. |
 | `response_item` | `function_call` and `custom_tool_call` pair with their corresponding outputs by `call_id`, even out of order. The call position selects the tool. Its result may arrive beyond the upper bound. |
-| `response_item` with `type = web_search_call` | One observed search with a structured status when available. The search action stays private. Its start time is unknown. |
+| `response_item` with `type = web_search_call` | A search is associated with its native item ID when present. A record without an ID is counted by position. The search action stays private. Its start time is unknown. |
+| `event_msg` with `type = mcp_tool_call_end` | Structured completion evidence for the matching function call. `Err` and `Ok` with `isError = true` indicate failure. Details of the result stay private. |
 | Other known native tool calls | Local shell, tool search and image generation are counted with the `unsupported_tool_type` gap. Their outcome stays unknown. |
 
-Earlier context, responses and cumulative high-water marks are read without
-charging the prefix. The overlap check includes the prefix. The session
-counter spans model changes. Detailed responses advance the covered amount
-so repeated, lagging or matching snapshots add nothing. In a fresh session
-the first snapshot can supply growth beyond the responses already counted.
-When a resumed slice has no preceding baseline, an
-unexplained first cumulative total establishes the baseline. The report
-preserves observed increments and flags `missing_initial_baseline`. A selected
-snapshot followed by potentially overlapping response evidence needs a later
-total covering both increments. On `ambiguous_usage_overlap`, wait for that
-evidence and include the confirming snapshot within the upper bound when retrying.
+The adapter reads the prefix and later evidence before projecting the
+selected interval. Cumulative readings and distinct responses are tracked
+separately for all five token fields. When a later reading accounts for
+overlapping responses, the adapter can attribute only the remaining growth.
+An exact cumulative reading can establish a boundary for later increments.
+The session counter spans model changes.
+
+In a fresh session, a field disclosed later can still use the zero origin.
+A field with growth spanning a cut without a boundary reading remains unknown
+in the individual Run. A resumed source without a baseline keeps observed
+increments and flags `missing_initial_baseline` where applicable.
+
+On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
+bounds that contain the affected usage interval. Malformed input and invalid
+usage still fail validation. A usable tool-only range can be imported even
+when earlier usage has ambiguous coverage. Before appending, the import also
+checks prior summaries for the same producer. If later evidence invalidates
+one, ART rejects the append and preserves the Run file. Preview checks the
+source evidence. Import additionally checks the actual destination.
 
 Keep the same lower bound, source and producer on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.
@@ -68,9 +77,10 @@ tool results then produce partial records. A truncated JSON line still fails
 validation when finalized.
 
 Only structured result outcomes can establish tool status. The text of a
-result and the call's generation status cannot establish success. A repeated
-paired result with the same type and outcome counts once. A type or outcome
-conflict aborts both preview and import, including results after the bound.
+result and the call's generation status cannot establish success. Tool
+updates at the same native identity count once. A structured outcome
+survives a result with no outcome. Conflicting terminal evidence aborts both
+preview and import, including results after the bound.
 Unknown outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
 dataset validators before sharing these records.** Earlier v1 readers reject
 this enum value. Existing v1 records remain readable.

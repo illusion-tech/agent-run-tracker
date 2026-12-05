@@ -141,12 +141,36 @@ pub fn prepare_events_for_run_file(
     run_id: &str,
     events: &[EventEnvelope],
 ) -> Result<PreparedRunAppend, String> {
+    prepare_events_for_run_file_checked(
+        data_repo_root,
+        repo_name,
+        year_month,
+        run_id,
+        events,
+        |_| Ok(()),
+    )
+}
+
+/// Validate source-specific replay constraints against the input used for
+/// append preflight. Hold the Run's write lock through preflight and commit.
+///
+/// # Errors
+/// Returns a read error, a caller-supplied validation error or a batch conflict.
+pub fn prepare_events_for_run_file_checked(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+    events: &[EventEnvelope],
+    check_existing: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<PreparedRunAppend, String> {
     let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
     let existing = match fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("读取已有 JSONL {} 失败: {err}", path.display())),
     };
+    check_existing(&existing)?;
     prepare_events(path, run_id, events, &existing)
 }
 
