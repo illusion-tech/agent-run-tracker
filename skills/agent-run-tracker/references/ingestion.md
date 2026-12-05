@@ -76,12 +76,15 @@ after the source session has ended.
 Verify the returned `run_id`, `events_written` and
 `events_skipped_duplicate`. An identical replay should add no events. Keep the
 same options and private producer registries for retries. A copy of the whole
-log, or one truncated at the tail, reuses the original producer. Claude Code
+log, or one truncated at the tail, reuses the original producer; a CRLF copy
+of an LF log counts as the same log. Head-cut parts must overlap the imported
+data by at least one event to keep exact cumulative totals. Claude Code
 events are also recognized by native ID (`events_skipped_native_duplicate`).
 Codex and Antigravity logs have no native IDs: do not cut their head or pass a
 different producer ID. A log imported before ART recorded content
 fingerprints is known only by its path: re-import it from that path once, or
-pass its original `--producer-id`, before importing a copy. Stop on conflicts.
+pass its original `--producer-id`, before importing a copy. Stop on conflicts
+and entity ID collisions.
 
 ## Finish once
 

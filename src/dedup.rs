@@ -76,6 +76,11 @@ pub fn matches_existing(existing: &EventEnvelope, incoming: &EventEnvelope) -> b
         && same_native_event(existing, &adjusted)
 }
 
+/// 两条原生身份相同的事件是否记录同一事实（任一方向满足 [`matches_existing`] 即可）。
+pub fn equivalent_events(a: &EventEnvelope, b: &EventEnvelope) -> bool {
+    matches_existing(a, b) || matches_existing(b, a)
+}
+
 fn adjust_baseline_like(existing: &EventEnvelope, incoming: &EventEnvelope) -> EventEnvelope {
     let mut adjusted = incoming.clone();
     if let (Some(old), Some(new)) = (counter_stream_key(existing), counter_stream_key(incoming))

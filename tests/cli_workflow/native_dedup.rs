@@ -255,53 +255,276 @@ fn otel(id: &str, model: &str, tokens: u64, cumulative: bool) -> String {
     )
 }
 
+const OPUS: &str = "anthropic/claude-opus-5-5";
+const SONNET: &str = "anthropic/claude-sonnet-5-5";
+const HAIKU: &str = "anthropic/claude-haiku-5-5";
+
+/// 报告中与计数相关的字段，用于比较不同导入方式的结果。
+fn report_facts(report: &Value) -> Value {
+    serde_json::json!({
+        "input_tokens": report["input_tokens"],
+        "observed_input_tokens": report["observed_input_tokens"],
+        "output_tokens": report["output_tokens"],
+        "single_model_requests": report["single_model_requests"],
+        "cumulative_turn_snapshots": report["cumulative_turn_snapshots"],
+        "tool_logical_calls": report["tool_logical_calls"],
+        "request_count_known": report["request_count_known"],
+        "uncertain_coverage": report["uncertain_coverage"],
+    })
+}
+
+/// 公开 JSONL 中不同原生请求事件的数量。
+fn jsonl_native_requests(ws: &Workspace, run_id: &str) -> usize {
+    let content = fs::read_to_string(ws.run_file(run_id)).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for line in content.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        if event["event_type"] == "request_completed" {
+            ids.insert(event["native_event_id"].to_string());
+        }
+    }
+    ids.len()
+}
+
+/// 混合模型、累计快照与逐请求记录的同一份 OTel 日志。
+fn mixed_log() -> Vec<String> {
+    vec![
+        otel("a1", OPUS, 10, true),
+        otel("b1", SONNET, 20, true),
+        otel("d1", OPUS, 7, false),
+        otel("a2", OPUS, 15, true),
+        otel("b2", SONNET, 30, true),
+        otel("d2", SONNET, 4, false),
+        otel("c1", HAIKU, 5, true),
+        otel("a3", OPUS, 22, true),
+        otel("c2", HAIKU, 9, true),
+    ]
+}
+
+fn joined(log: &[String], range: std::ops::Range<usize>) -> String {
+    let refs: Vec<&str> = log[range].iter().map(String::as_str).collect();
+    lines(&refs)
+}
+
+#[test]
+fn one_import_appends_and_head_cut_continuations_report_the_same_counts() {
+    let log = mixed_log();
+    let n = log.len();
+    let scenario = |label: &str, imports: &dyn Fn(&Workspace)| {
+        let ws = Workspace::new(label);
+        let task = format!("issue#10-{label}");
+        let run_id = ws.start_run(&task, "anthropic/claude-code/cli");
+        imports(&ws);
+        let report = ws.task_report(&task);
+        let requests = report["single_model_requests"].as_u64().unwrap()
+            + report["cumulative_turn_snapshots"].as_u64().unwrap();
+        assert_eq!(
+            requests as usize,
+            jsonl_native_requests(&ws, &run_id),
+            "{report}"
+        );
+        let validated = ws.ok(&["validate"]);
+        assert_eq!(validated["warnings"], serde_json::json!([]), "{validated}");
+        report_facts(&report)
+    };
+
+    let once = scenario("consistency-once", &|ws| {
+        ws.ingest(
+            "claude-code",
+            &ws.log("log.jsonl", &joined(&log, 0..n)),
+            &[],
+        );
+    });
+    // 4 个累计流增量 22 + 30 + 9，加 2 条逐请求记录 7 + 4。
+    assert_eq!(once["input_tokens"], 72, "{once}");
+    assert_eq!(once["uncertain_coverage"], false, "{once}");
+
+    let appended = scenario("consistency-append", &|ws| {
+        for end in 1..=n {
+            let path = ws.log("log.jsonl", &joined(&log, 0..end));
+            ws.ingest("claude-code", &path, &[]);
+        }
+    });
+    assert_eq!(appended, once);
+
+    // 每段与上一段重叠一行，第三段首次出现 c 流。
+    let continued = scenario("consistency-head-cut", &|ws| {
+        for (index, range) in [0..3, 2..6, 5..n].into_iter().enumerate() {
+            let path = ws.log(&format!("part-{index}.jsonl"), &joined(&log, range));
+            ws.ingest("claude-code", &path, &[]);
+        }
+    });
+    assert_eq!(continued, once);
+
+    // 沿用同一 producer 截头续写，同样得到一致结果。
+    let same_producer = scenario("consistency-same-producer", &|ws| {
+        let first = ws.ingest("claude-code", &ws.log("a.jsonl", &joined(&log, 0..4)), &[]);
+        let producer = first["producer_id"].as_str().unwrap().to_string();
+        let rest = ws.log("b.jsonl", &joined(&log, 3..n));
+        ws.ingest("claude-code", &rest, &["--producer-id", &producer]);
+    });
+    assert_eq!(same_producer, once);
+}
+
+#[test]
+fn legacy_head_cut_segments_rebuild_to_the_single_import_counts_in_any_order() {
+    let model = OPUS;
+    let segments = [
+        lines(&[&otel("h1", model, 50, true), &otel("h2", model, 100, true)]),
+        lines(&[&otel("h2", model, 100, true), &otel("h3", model, 120, true)]),
+    ];
+    for reversed in [false, true] {
+        let ws = Workspace::new(if reversed {
+            "legacy-rebuild-ba"
+        } else {
+            "legacy-rebuild-ab"
+        });
+        let task = "issue#10-legacy-rebuild";
+        let run_id = ws.start_run(task, "anthropic/claude-code/cli");
+        // 模拟旧版本：两段各用独立 producer 原样写入，重叠的 h2 写了两次。
+        let mut file = fs::read_to_string(ws.run_file(&run_id)).unwrap();
+        let order: Vec<usize> = if reversed { vec![1, 0] } else { vec![0, 1] };
+        for index in order {
+            let producer = format!("prod_legacy_{index}");
+            for event in
+                parse_claude_code_jsonl(&run_id, "sess", &producer, &segments[index]).unwrap()
+            {
+                file.push_str(&serde_json::to_string(&event).unwrap());
+                file.push('\n');
+            }
+        }
+        fs::write(ws.run_file(&run_id), file).unwrap();
+
+        let validated = ws.ok(&["validate"]);
+        assert_eq!(
+            validated["warnings"].as_array().unwrap().len(),
+            1,
+            "{validated}"
+        );
+        let report = ws.task_report(task);
+        assert_eq!(report["input_tokens"], 120, "{report}");
+        assert_eq!(report["uncertain_coverage"], false, "{report}");
+    }
+}
+
 #[test]
 fn head_cut_cumulative_log_continues_the_existing_baseline() {
     let ws = Workspace::new("native-dedup-baseline");
     let task = "issue#10-baseline";
     ws.start_run(task, "anthropic/claude-code/cli");
-    let model = "anthropic/claude-opus-5-5";
 
     let early = ws.log(
         "early.jsonl",
-        &lines(&[&otel("e1", model, 5, true), &otel("e2", model, 10, true)]),
+        &lines(&[&otel("e1", OPUS, 5, true), &otel("e2", OPUS, 10, true)]),
     );
-    assert_counts(&ws.ingest("claude-code", &early, &[]), 2, 0, 0);
+    let first = ws.ingest("claude-code", &early, &[]);
+    assert_counts(&first, 2, 0, 0);
     assert_eq!(ws.task_report(task)["input_tokens"], 10);
 
     // 截头续传：重叠的 e2 被跳过，e3 从已有基线 10 继续求差。
     let later = ws.log(
         "later.jsonl",
-        &lines(&[&otel("e2", model, 10, true), &otel("e3", model, 15, true)]),
+        &lines(&[&otel("e2", OPUS, 10, true), &otel("e3", OPUS, 15, true)]),
     );
     let continued = ws.ingest("claude-code", &later, &[]);
-    assert_ne!(
-        continued["producer_id"],
-        ws.ingest("claude-code", &early, &[])["producer_id"]
-    );
+    assert_ne!(continued["producer_id"], first["producer_id"]);
     assert_counts(&continued, 1, 1, 1);
     assert_counts(&ws.ingest("claude-code", &later, &[]), 0, 2, 1);
-    let report = ws.task_report(task);
-    assert_eq!(report["input_tokens"], 15, "{report}");
+    assert_eq!(ws.task_report(task)["input_tokens"], 15);
 
-    // 有重叠却找不到对应计数流的新流：首个快照只建立基线，并标记基线未知。
+    // 与已有记录连续衔接时，新出现的计数流此前没有用量，从零起算。
     let other_model = ws.log(
         "other.jsonl",
-        &lines(&[
-            &otel("e3", model, 15, true),
-            &otel("f1", "anthropic/claude-sonnet-5-5", 7, true),
-        ]),
+        &lines(&[&otel("e3", OPUS, 15, true), &otel("f1", SONNET, 7, true)]),
     );
     assert_counts(&ws.ingest("claude-code", &other_model, &[]), 1, 1, 1);
-    assert_counts(&ws.ingest("claude-code", &other_model, &[]), 0, 2, 2);
+    assert_counts(&ws.ingest("claude-code", &other_model, &[]), 0, 2, 1);
     let report = ws.task_report(task);
-    assert_eq!(report["observed_input_tokens"], 15, "{report}");
-    assert_eq!(report["uncertain_coverage"], true, "{report}");
+    assert_eq!(report["input_tokens"], 22, "{report}");
+    assert_eq!(report["uncertain_coverage"], false, "{report}");
+
+    // 从已有记录之前开始的截头日志：新计数流起点未知，首个快照只建立基线。
+    let earlier = ws.log(
+        "earlier.jsonl",
+        &lines(&[
+            &otel("e0", OPUS, 3, true),
+            &otel("e1", OPUS, 5, true),
+            &otel("g1", HAIKU, 4, true),
+        ]),
+    );
+    assert_counts(&ws.ingest("claude-code", &earlier, &[]), 2, 1, 1);
+    assert_counts(&ws.ingest("claude-code", &earlier, &[]), 0, 3, 2);
+    let report = ws.task_report(task);
+    assert_eq!(report["input_tokens"], Value::Null, "{report}");
+    assert_eq!(report["observed_input_tokens"], 22, "{report}");
     assert!(
         report["coverage_warnings"]
             .to_string()
             .contains("missing_initial_baseline"),
         "{report}"
+    );
+
+    // 第三段重放已补过基线标记的快照，仍能承接该计数流：只增加 9 − 4 = 5。
+    let resumed = ws.log(
+        "resumed.jsonl",
+        &lines(&[&otel("g1", HAIKU, 4, true), &otel("g2", HAIKU, 9, true)]),
+    );
+    assert_counts(&ws.ingest("claude-code", &resumed, &[]), 1, 1, 1);
+    let report = ws.task_report(task);
+    assert_eq!(report["observed_input_tokens"], 27, "{report}");
+}
+
+#[test]
+fn growing_file_counts_a_new_stream_from_zero() {
+    let ws = Workspace::new("native-dedup-growing");
+    let task = "issue#10-growing";
+    ws.start_run(task, "anthropic/claude-code/cli");
+    let path = ws.log("log.jsonl", &lines(&[&otel("a1", OPUS, 10, true)]));
+    ws.ingest("claude-code", &path, &[]);
+    fs::write(
+        &path,
+        lines(&[&otel("a1", OPUS, 10, true), &otel("b1", SONNET, 20, true)]),
+    )
+    .unwrap();
+    assert_counts(&ws.ingest("claude-code", &path, &[]), 1, 1, 0);
+    let report = ws.task_report(task);
+    assert_eq!(report["input_tokens"], 30, "{report}");
+    assert_eq!(report["uncertain_coverage"], false, "{report}");
+}
+
+#[test]
+fn fixed_producer_head_cut_keeps_every_request() {
+    let ws = Workspace::new("native-dedup-fixed-producer");
+    let task = "issue#10-fixed-producer";
+    let run_id = ws.start_run(task, "anthropic/claude-code/cli");
+    let first = ws.ingest(
+        "claude-code",
+        &ws.log(
+            "a.jsonl",
+            &lines(&[&otel("r1", OPUS, 5, false), &otel("r2", OPUS, 10, false)]),
+        ),
+        &[],
+    );
+    let producer = first["producer_id"].as_str().unwrap().to_string();
+    let rest = ws.log(
+        "b.jsonl",
+        &lines(&[&otel("r2", OPUS, 10, false), &otel("r3", OPUS, 15, false)]),
+    );
+    assert_counts(
+        &ws.ingest("claude-code", &rest, &["--producer-id", &producer]),
+        1,
+        1,
+        0,
+    );
+    let report = ws.task_report(task);
+    assert_eq!(report["single_model_requests"], 3, "{report}");
+    assert_eq!(report["input_tokens"], 30, "{report}");
+    assert_eq!(jsonl_native_requests(&ws, &run_id), 3);
+    let doctor = ws.ok(&["report", "doctor"]);
+    assert_eq!(
+        doctor["entity_id_collisions"],
+        serde_json::json!([]),
+        "{doctor}"
     );
 }
 
@@ -337,7 +560,16 @@ fn diverged_logs_with_the_same_first_line_keep_separate_producers() {
     let grown = ws.ingest("codex", &grown, &[]);
     assert_eq!(grown["producer_id"], a["producer_id"]);
     assert_counts(&grown, 1, 1, 0);
-    assert_eq!(ws.task_report(task)["tool_logical_calls"], 4);
+
+    // 只有线程头时先导入的另一份日志，之后分叉：不再沿用 a 的 producer。
+    let late = ws.log("late.jsonl", &lines(&[thread]));
+    let header_only = ws.ingest("codex", &late, &[]);
+    assert_counts(&header_only, 0, 0, 0);
+    fs::write(&late, lines(&[thread, &search("e", "search")])).unwrap();
+    let diverged = ws.ingest("codex", &late, &[]);
+    assert_ne!(diverged["producer_id"], a["producer_id"]);
+    assert_counts(&diverged, 1, 0, 0);
+    assert_eq!(ws.task_report(task)["tool_logical_calls"], 5);
 }
 
 #[test]
@@ -359,34 +591,48 @@ fn copied_single_record_without_trailing_newline_is_skipped() {
 }
 
 #[test]
+fn crlf_copy_of_a_codex_log_is_skipped() {
+    let ws = Workspace::new("native-dedup-crlf");
+    let task = "issue#10-crlf";
+    ws.start_run(task, "openai/codex/cli");
+    let records = [
+        r#"{"timestamp_ms":1712000010000,"type":"item.completed","item":{"id":"item_1","type":"command_execution"}}"#,
+        r#"{"timestamp_ms":1712000020000,"type":"item.completed","item":{"id":"item_2","type":"command_execution"}}"#,
+    ];
+    let lf = ws.log("lf.jsonl", &lines(&records));
+    let crlf = ws.log("crlf.jsonl", &records.map(|r| format!("{r}\r\n")).concat());
+    let first = ws.ingest("codex", &lf, &[]);
+    assert_counts(&first, 2, 0, 0);
+    let copied = ws.ingest("codex", &crlf, &[]);
+    assert_eq!(copied["producer_id"], first["producer_id"]);
+    assert_counts(&copied, 0, 2, 0);
+    assert_eq!(ws.task_report(task)["tool_logical_calls"], 2);
+}
+
+#[test]
 fn replaying_a_head_cut_copy_with_the_same_producer_is_not_a_conflict() {
     let ws = Workspace::new("native-dedup-same-producer");
     let run_id = ws.start_run("issue#10-same-producer", "anthropic/claude-code/cli");
-    let model = "anthropic/claude-opus-5-5";
     let full = ws.log(
         "full.jsonl",
-        &lines(&[&otel("e1", model, 10, false), &otel("e2", model, 20, false)]),
+        &lines(&[&otel("e1", OPUS, 10, false), &otel("e2", OPUS, 20, false)]),
     );
     let first = ws.ingest("claude-code", &full, &[]);
     assert_counts(&first, 2, 0, 0);
     let bytes = fs::read(ws.run_file(&run_id)).unwrap();
 
-    // e2 的派生请求序号从 2 变为 1，原生内容不变。
-    let cut = ws.log("cut.jsonl", &lines(&[&otel("e2", model, 20, false)]));
+    let cut = ws.log("cut.jsonl", &lines(&[&otel("e2", OPUS, 20, false)]));
     let producer = first["producer_id"].as_str().unwrap();
     assert_counts(
         &ws.ingest("claude-code", &cut, &["--producer-id", producer]),
         0,
         1,
-        1,
+        0,
     );
     assert_eq!(fs::read(ws.run_file(&run_id)).unwrap(), bytes);
 
     // 普通 OTel 请求只改模型：同一原生事件内容冲突。
-    let other_model = ws.log(
-        "model.jsonl",
-        &lines(&[&otel("e1", "anthropic/claude-sonnet-5-5", 10, false)]),
-    );
+    let other_model = ws.log("model.jsonl", &lines(&[&otel("e1", SONNET, 10, false)]));
     let out = ws.art(&[
         "ingest",
         "claude-code",
@@ -403,18 +649,14 @@ fn legacy_native_conflicts_fail_validation_and_are_excluded_in_any_order() {
     let ws = Workspace::new("native-dedup-legacy-conflict");
     let task = "issue#10-legacy-conflict";
     let run_id = ws.start_run(task, "anthropic/claude-code/cli");
-    let model = "anthropic/claude-opus-5-5";
     let log = ws.log(
         "a.jsonl",
-        &lines(&[
-            &otel("keep", model, 1, false),
-            &otel("e1", model, 10, false),
-        ]),
+        &lines(&[&otel("keep", OPUS, 7, false), &otel("e1", OPUS, 10, false)]),
     );
     ws.ingest("claude-code", &log, &[]);
 
     // 模拟旧版本写入的同一原生事件、不同用量的两条记录。
-    let changed = lines(&[&otel("e1", model, 30, false)]);
+    let changed = lines(&[&otel("e1", OPUS, 90, false)]);
     let conflicting = parse_claude_code_jsonl(&run_id, "sess", "prod_legacy", &changed).unwrap();
     let original = fs::read_to_string(ws.run_file(&run_id)).unwrap();
     let conflict_line = format!("{}\n", serde_json::to_string(&conflicting[0]).unwrap());
@@ -443,16 +685,19 @@ fn legacy_native_conflicts_fail_validation_and_are_excluded_in_any_order() {
         assert_eq!(conflicts.len(), 1, "{doctor}");
         assert_eq!(conflicts[0]["events"], 2);
 
+        // 已确认的 7 计入观测值；完整总量、请求数与覆盖状态体现被排除的请求。
         let report = ws.task_report(task);
+        assert_eq!(report["observed_input_tokens"], 7, "{report}");
+        assert_eq!(report["input_tokens"], Value::Null, "{report}");
+        assert_eq!(report["request_count_known"], false, "{report}");
+        assert_eq!(report["complete_runs"], 0, "{report}");
         assert_eq!(report["uncertain_coverage"], true, "{report}");
         assert!(
             report["coverage_warnings"]
                 .to_string()
-                .contains("原生事件内容冲突")
+                .contains("excluded_conflicting_events")
         );
-        reports.push(usage_facts(&report));
+        reports.push(report_facts(&report));
     }
     assert_eq!(reports[0], reports[1]);
-    // 冲突的两条都不计，只剩无关的 1 个 token。
-    assert_eq!(reports[0][0], 1);
 }

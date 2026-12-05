@@ -10,7 +10,7 @@ Parses Codex CLI JSONL event logs (`turn.started`, `turn.completed`, `item.start
 
 - **Cumulative token snapshots**: `turn.completed` emits session-cumulative usage, so the adapter marks `metric_mode = cumulative_snapshot`, `scope = session_total`, and attaches a full `CounterStreamKey` scoped by `(source, producer_instance_id, session_id, model, counter_start_time)`.
 - **Entity ID reuse across restarts**: Codex reuses `item.id` (e.g., `item_0`) across `item.started`/`item.completed` and resets numbering on process restart.
-  - `ingest_event_id` is anchored to `(source, producer_instance_id, byte_offset)`—strictly decoupled from `native_item_id`.
+  - `ingest_event_id` is anchored to `(source, producer_instance_id, byte_offset)`—strictly decoupled from `native_item_id`. A CRLF line ending counts as one byte, so an LF log and its CRLF copy get the same offsets.
   - `request_id` and `tool_call_id` are prefixed with `{run_id}:` to prevent primary key collisions across runs sharing a `producer_instance_id`.
 - **Token mapping**:
   - `input_tokens` = `usage.input_tokens` (already includes cached tokens in Codex)
@@ -160,7 +160,7 @@ summary for the run tree. Keep summaries separate from individual requests.
 - **Parallel tool-call deduplication**: Preserves `native_message_id` from `message_id` so the storage layer deduplicates token usage across parallel tool calls sharing one assistant message.
 - **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`, allowing `TelemetryDb::task_summary` to enforce mutual exclusion.
 - Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
-- **Native identity**: Events keep the native event UUID or `toolu_…` ID in `native_event_id`. The storage layer deduplicates them within a run by `(source, event kind, native_event_id)`, adding `model_id` only for per-model `result` summaries, so importing the same log from another path, with another producer or after cutting its head adds nothing. OTel cumulative snapshots in a head-cut log continue the existing counter stream from the overlapping snapshot.
+- **Native identity**: Events keep the native event UUID or `toolu_…` ID in `native_event_id`. The storage layer deduplicates them within a run by `(source, event kind, native_event_id)`, adding `model_id` only for per-model `result` summaries, so importing the same log from another path, with another producer or after cutting its head adds nothing. OTel cumulative snapshots in a head-cut log continue the existing counter stream from the overlapping snapshot. `request_id` uses the native event ID when present (per model for `result` summaries) instead of the stream position.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.1"`)
 

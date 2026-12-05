@@ -382,7 +382,7 @@ fn read_jsonl(
             break;
         }
         let current_offset = byte_offset;
-        byte_offset += raw_line.len() as u64;
+        byte_offset += super::line_span(&raw_line) as u64;
         let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;

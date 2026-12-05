@@ -302,26 +302,39 @@ fn load_producer_registry(path: &Path) -> Result<BTreeMap<String, String>, Strin
         .map_err(|err| format!("解析生产者注册表 {} 失败: {err}", path.display()))
 }
 
-/// 按日志内容登记的 producer 候选（`producer_contents.json`，与 `producers.json` 同目录，
-/// 绝不进入公开数据仓）。键为 Run、适配器与首行指纹，值为该首行下各 producer
-/// 已导入内容的逐行累计指纹。
+/// 按日志内容登记的 producer 来源（`producer-contents/<分组指纹>.json`，与
+/// `producers.json` 同目录，绝不进入公开数据仓）。
+///
+/// 每个文件只保存首行相同的一组日志：每条记录对应一个源文件路径，记下它的 producer
+/// 和最近一次导入内容的逐行累计指纹。导入其他首行的日志时不读取这些文件，
+/// 因此一份长日志不会拖慢其他来源的导入。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ContentEntry {
     producer: String,
+    path: String,
     /// 每行末尾处的累计 64 位 FNV-1a 值，按 16 位十六进制依次拼接。
     lines: String,
 }
 
-type ContentRegistry = BTreeMap<String, Vec<ContentEntry>>;
-
-fn producer_contents_path() -> Result<PathBuf, String> {
+fn producer_contents_path(
+    run_id: &str,
+    adapter: &str,
+    content: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(group) = producer_content_group(run_id, adapter, content) else {
+        return Ok(None);
+    };
     let reg_path = producer_registry_path()?;
-    Ok(reg_path.with_file_name("producer_contents.json"))
+    Ok(Some(
+        reg_path
+            .with_file_name("producer-contents")
+            .join(format!("{group}.json")),
+    ))
 }
 
-fn load_content_registry(path: &Path) -> Result<ContentRegistry, String> {
+fn load_content_entries(path: &Path) -> Result<Vec<ContentEntry>, String> {
     if !path.exists() {
-        return Ok(ContentRegistry::new());
+        return Ok(Vec::new());
     }
     let text = fs::read_to_string(path)
         .map_err(|err| format!("读取内容注册表 {} 失败: {err}", path.display()))?;
@@ -329,20 +342,18 @@ fn load_content_registry(path: &Path) -> Result<ContentRegistry, String> {
         .map_err(|err| format!("解析内容注册表 {} 失败: {err}", path.display()))
 }
 
-/// 按日志首个非空行分组的候选键。与解析器一致，文件末尾没有换行的完整记录也算一行。
+/// 按 Run、适配器与日志首个非空行分组的指纹。与解析器一致，文件末尾没有换行的
+/// 完整记录也算一行。首行相同不代表日志相同：复用 producer 前必须核对前缀关系。
 ///
-/// 首行相同不代表日志相同：复用 producer 前必须用 [`line_chain`] 核对前缀关系。
-/// 指纹只用作本机私有注册表的查找键，不写入公开数据仓，也不承担完整性校验，
+/// 指纹只用作本机私有注册表的文件名，不写入公开数据仓，也不承担完整性校验，
 /// 因此使用稳定的 FNV-1a，并带算法与版本前缀。
-fn producer_content_key(run_id: &str, adapter: &str, content: &str) -> Option<String> {
+fn producer_content_group(run_id: &str, adapter: &str, content: &str) -> Option<String> {
     let first_line = content
         .split_inclusive('\n')
         .map(|line| line.trim_start_matches('\u{feff}').trim())
         .find(|line| !line.is_empty())?;
-    Some(format!(
-        "{run_id}|{adapter}|first-line-fnv1a128-v1:{:032x}",
-        fnv1a_128(first_line.as_bytes())
-    ))
+    let key = format!("{run_id}|{adapter}|{first_line}");
+    Some(format!("fnv1a128-v1-{:032x}", fnv1a_128(key.as_bytes())))
 }
 
 fn fnv1a_128(bytes: &[u8]) -> u128 {
@@ -355,8 +366,8 @@ fn fnv1a_128(bytes: &[u8]) -> u128 {
 
 /// 计算每行末尾处覆盖此前全部内容的累计指纹。
 ///
-/// 行尾 `\n` / `\r\n` 和文件末尾缺少换行都按同一行尾处理，因此末行补上换行后，
-/// 两份日志仍判定为同一前缀。
+/// 行尾 `\n` / `\r\n` 和文件末尾缺少换行都按同一行尾处理，与适配器按行计算位置的
+/// 口径一致，因此转换换行符或补上末行换行后，两份日志仍判定为同一内容。
 fn line_chain(content: &str) -> Vec<u64> {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -394,13 +405,27 @@ fn shares_prefix(a: &[u64], b: &[u64]) -> bool {
     common > 0 && a[common - 1] == b[common - 1]
 }
 
+/// 新内容与某 producer 下所有已登记路径的内容都存在前缀关系，才能沿用该 producer。
+///
+/// 只比较单个候选不够：较短的日志一旦被判为某份长日志的前缀而共用 producer，
+/// 之后它若分叉，仍会与长日志按相同位置得到相同事件 ID。
+fn fits_lineage(entries: &[ContentEntry], producer: &str, skip_path: &str, chain: &[u64]) -> bool {
+    entries
+        .iter()
+        .filter(|entry| entry.producer == producer && entry.path != skip_path)
+        .all(|entry| shares_prefix(&decode_chain(&entry.lines), chain))
+}
+
 /// 为 `(run_id, adapter, 源日志)` 解析已持久化的 `producer_instance_id`。
 ///
-/// 先按首行指纹找候选，只有新日志与候选已导入的内容完全相同或互为按行前缀时才复用，
-/// 使复制或只截掉尾部的同一份日志沿用原 producer；首行相同但内容已分叉的日志保留
-/// 独立身份。再按源文件规范路径查找，兼容只有路径键的旧注册表，并让原地覆写的
-/// 日志仍触发冲突检查。都未命中时生成新的不透明 ID（`prod_<26-char-ulid>`）。
-/// 返回的布尔值为 `true` 时，调用方应在落盘前调用 `persist_producer_id` 补齐登记。
+/// - 同一路径此前导入过：新内容是原内容的延续（或相同）时沿用原 producer，但若与
+///   共用该 producer 的其他路径已分叉，改用其他相符的 producer 或新 producer；新内容与
+///   原内容无前缀关系（原地覆写）时仍沿用原 producer，使冲突检查生效。
+/// - 只有旧版注册表的路径键：沿用该 producer。
+/// - 新路径：若与某 producer 下所有已登记内容都存在前缀关系（复制、只截掉尾部或继续
+///   增长的同一日志），沿用该 producer；否则生成新的不透明 ID（`prod_<26-char-ulid>`）。
+///
+/// 返回的布尔值为 `true` 时，调用方应在落盘前调用 `persist_producer_id` 更新登记。
 pub fn resolve_or_prepare_producer_id(
     run_id: &str,
     adapter: &str,
@@ -408,28 +433,45 @@ pub fn resolve_or_prepare_producer_id(
     content: &str,
 ) -> Result<(String, bool), String> {
     let reg = load_producer_registry(&producer_registry_path()?)?;
-    let contents = load_content_registry(&producer_contents_path()?)?;
     let path_key = producer_registry_key(run_id, adapter, source_file)?;
     let by_path = reg.get(&path_key);
-    let Some(bucket) = producer_content_key(run_id, adapter, content) else {
-        if let Some(existing) = by_path {
-            return Ok((existing.clone(), false));
-        }
-        return Ok((new_producer_id()?, true));
+    let Some(contents_path) = producer_contents_path(run_id, adapter, content)? else {
+        return match by_path {
+            Some(existing) => Ok((existing.clone(), false)),
+            None => Ok((new_producer_id()?, true)),
+        };
     };
+    let entries = load_content_entries(&contents_path)?;
     let chain = line_chain(content);
-    let candidate = contents.get(&bucket).and_then(|entries| {
-        entries
-            .iter()
-            .map(|entry| (entry, decode_chain(&entry.lines)))
-            .find(|(_, stored)| shares_prefix(stored, &chain))
-    });
-    if let Some((entry, stored)) = candidate {
-        let needs_persist = by_path != Some(&entry.producer) || chain.len() > stored.len();
-        return Ok((entry.producer.clone(), needs_persist));
-    }
-    if let Some(existing) = by_path {
+    let own = entries.iter().find(|entry| entry.path == path_key);
+
+    if let Some(own) = own {
+        let stored = decode_chain(&own.lines);
+        if !shares_prefix(&stored, &chain) {
+            return Ok((own.producer.clone(), true));
+        }
+        if fits_lineage(&entries, &own.producer, &path_key, &chain) {
+            let unchanged = stored == chain && by_path == Some(&own.producer);
+            return Ok((own.producer.clone(), !unchanged));
+        }
+    } else if let Some(existing) = by_path {
         return Ok((existing.clone(), true));
+    }
+
+    let mut producers: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry.path != path_key)
+        .map(|entry| entry.producer.as_str())
+        .collect();
+    producers.sort_unstable();
+    producers.dedup();
+    let previous = own.map(|entry| entry.producer.as_str());
+    if let Some(producer) = producers
+        .into_iter()
+        .filter(|producer| Some(*producer) != previous)
+        .find(|producer| fits_lineage(&entries, producer, &path_key, &chain))
+    {
+        return Ok((producer.to_string(), true));
     }
     Ok((new_producer_id()?, true))
 }
@@ -461,7 +503,7 @@ pub fn codex_source_producers(source_file: &Path) -> Result<BTreeSet<String>, St
 }
 
 /// 将 `producer_instance_id` 按源文件路径登记到 `producers.json`，并把本次内容的逐行
-/// 指纹登记到 `producer_contents.json`（单写者锁 + 同目录原子替换），供后续重导沿用。
+/// 指纹登记到所属分组文件（单写者锁 + 同目录原子替换），供后续重导沿用。
 pub fn persist_producer_id(
     run_id: &str,
     adapter: &str,
@@ -470,28 +512,22 @@ pub fn persist_producer_id(
     producer_id: &str,
 ) -> Result<(), String> {
     let reg_path = producer_registry_path()?;
-    let contents_path = producer_contents_path()?;
     let path_key = producer_registry_key(run_id, adapter, source_file)?;
     let _lock = SingleWriterLock::acquire(&config_lock_path()?)?;
 
-    if let Some(bucket) = producer_content_key(run_id, adapter, content) {
-        let chain = line_chain(content);
-        let mut contents = load_content_registry(&contents_path)?;
-        let entries = contents.entry(bucket).or_default();
-        match entries.iter_mut().find(|entry| {
-            entry.producer == producer_id && shares_prefix(&decode_chain(&entry.lines), &chain)
-        }) {
-            Some(entry) => {
-                if chain.len() > decode_chain(&entry.lines).len() {
-                    entry.lines = encode_chain(&chain);
-                }
-            }
-            None => entries.push(ContentEntry {
-                producer: producer_id.to_string(),
-                lines: encode_chain(&chain),
-            }),
+    if let Some(contents_path) = producer_contents_path(run_id, adapter, content)? {
+        let mut entries = load_content_entries(&contents_path)?;
+        entries.retain(|entry| entry.path != path_key);
+        entries.push(ContentEntry {
+            producer: producer_id.to_string(),
+            path: path_key.clone(),
+            lines: encode_chain(&line_chain(content)),
+        });
+        if let Some(dir) = contents_path.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("创建内容注册表目录 {} 失败: {err}", dir.display()))?;
         }
-        let text = serde_json::to_string(&contents)
+        let text = serde_json::to_string(&entries)
             .map_err(|err| format!("序列化内容注册表失败: {err}"))?;
         write_bytes_atomic(&contents_path, format!("{text}\n").as_bytes())?;
     }

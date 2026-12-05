@@ -52,7 +52,7 @@ Do not replace an existing executable without permission.
    defaults, run `art init --data-repo "$data" --repo "$repo"`. This replaces
    the selected config. Preserve existing defaults when switching projects.
    Keep the config and its siblings `producers.json` and
-   `producer_contents.json` private and outside both repositories.
+   `producer-contents/` private and outside both repositories.
 
 ## Start or resume
 
