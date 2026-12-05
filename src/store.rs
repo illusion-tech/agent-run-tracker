@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
-use crate::dedup::{CounterStreamDiffer, native_identity, same_native_event, tool_time_stats};
+use crate::dedup::{
+    CounterStreamDiffer, counter_stream_key, mark_missing_initial_baseline, matches_existing,
+    native_identity, same_native_event, set_counter_stream_key, tool_time_stats,
+};
 use crate::fs_atomic::{
     SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
 };
@@ -173,6 +176,7 @@ fn prepare_events(
 
     let mut seen_events: HashMap<String, EventEnvelope> = HashMap::new();
     let mut seen_native: HashMap<String, EventEnvelope> = HashMap::new();
+    let mut existing_streams: HashSet<CounterStreamKey> = HashSet::new();
     for (idx, line) in existing.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -184,47 +188,59 @@ fn prepare_events(
                 idx + 1
             )
         })?;
-        // 旧版本可能已写入原生身份重复的事件，这里只保留首条用于比较，由 validate 告警。
+        // 旧版本可能已写入原生身份重复的事件，这里只保留首条用于比较，由 validate 报告。
         if let Some(identity) = native_identity(&parsed) {
             seen_native
                 .entry(identity)
                 .or_insert_with(|| parsed.clone());
         }
+        if let Some(key) = counter_stream_key(&parsed) {
+            existing_streams.insert(key.clone());
+        }
         seen_events.insert(parsed.ingest_event_id.clone(), parsed);
     }
+
+    let events = continue_counter_streams(events, &seen_native, &existing_streams);
 
     let mut to_write = Vec::new();
     let mut skipped_duplicates = 0usize;
     let mut skipped_native_duplicates = 0usize;
     for event in events {
-        if let Some(existing) = seen_events.get(&event.ingest_event_id) {
-            if existing == event {
-                skipped_duplicates += 1;
-            } else {
-                return Err(format!(
-                    "ingest_event_id 冲突: `{}` 已存在但内容不一致（请检查是否误复用了 --producer-id 或覆写了原日志文件）",
-                    event.ingest_event_id
-                ));
+        let identity = native_identity(&event);
+        let counterpart = seen_events
+            .get(&event.ingest_event_id)
+            .map(|existing| (existing, true))
+            .or_else(|| {
+                identity
+                    .as_ref()
+                    .and_then(|id| seen_native.get(id))
+                    .map(|existing| (existing, false))
+            });
+        if let Some((existing, same_ingest_id)) = counterpart {
+            if !matches_existing(existing, &event) {
+                return Err(if same_ingest_id {
+                    format!(
+                        "ingest_event_id 冲突: `{}` 已存在但内容不一致（请检查是否误复用了 --producer-id 或覆写了原日志文件）",
+                        event.ingest_event_id
+                    )
+                } else {
+                    format!(
+                        "原生事件冲突: `{}` 与已有的 `{}` 是同一原生事件，但内容不一致（请核对是否导入了改动过的日志或未完成的日志）",
+                        event.ingest_event_id, existing.ingest_event_id
+                    )
+                });
+            }
+            skipped_duplicates += 1;
+            if !same_ingest_id || existing != &event {
+                skipped_native_duplicates += 1;
             }
             continue;
-        }
-        let identity = native_identity(event);
-        if let Some(existing) = identity.as_ref().and_then(|id| seen_native.get(id)) {
-            if same_native_event(existing, event) {
-                skipped_duplicates += 1;
-                skipped_native_duplicates += 1;
-                continue;
-            }
-            return Err(format!(
-                "原生事件冲突: `{}` 与已有的 `{}` 是同一原生事件，但内容不一致（请核对是否导入了改动过的日志或未完成的日志）",
-                event.ingest_event_id, existing.ingest_event_id
-            ));
         }
         if let Some(identity) = identity {
             seen_native.insert(identity, event.clone());
         }
         seen_events.insert(event.ingest_event_id.clone(), event.clone());
-        to_write.push(event.clone());
+        to_write.push(event);
     }
 
     Ok(PreparedRunAppend {
@@ -233,6 +249,68 @@ fn prepare_events(
         skipped_duplicates,
         skipped_native_duplicates,
     })
+}
+
+/// 让截头或换 producer 后重导的累计快照承接已有计数流的基线。
+///
+/// 某条新计数流中有快照与 Run 中已有的同一原生事件内容一致时，说明两段日志属于
+/// 同一计数流：将这条流的事件改挂到已有计数流上，派生库会从重叠快照继续求差。
+/// 本批次与已有记录有重叠、但某条新计数流找不到重叠快照或对应多条已有流时，
+/// 无法确认它从零开始，将其首个快照标记为 `missing_initial_baseline`，只建立基线。
+fn continue_counter_streams(
+    events: &[EventEnvelope],
+    seen_native: &HashMap<String, EventEnvelope>,
+    existing_streams: &HashSet<CounterStreamKey>,
+) -> Vec<EventEnvelope> {
+    let mut overlaps = false;
+    let mut continued: HashMap<CounterStreamKey, Option<CounterStreamKey>> = HashMap::new();
+    for event in events {
+        let Some(existing) = native_identity(event)
+            .and_then(|id| seen_native.get(&id))
+            .filter(|existing| same_native_event(existing, event))
+        else {
+            continue;
+        };
+        overlaps = true;
+        if let (Some(new), Some(old)) = (counter_stream_key(event), counter_stream_key(existing))
+            && new != old
+        {
+            continued
+                .entry(new.clone())
+                .and_modify(|target| {
+                    if target.as_ref() != Some(old) {
+                        *target = None;
+                    }
+                })
+                .or_insert_with(|| Some(old.clone()));
+        }
+    }
+
+    let mut baseline_marked: HashSet<CounterStreamKey> = HashSet::new();
+    events
+        .iter()
+        .map(|event| {
+            let mut event = event.clone();
+            let Some(key) = counter_stream_key(&event).cloned() else {
+                return event;
+            };
+            let unverified = match continued.get(&key) {
+                Some(Some(old)) => {
+                    set_counter_stream_key(&mut event, old.clone());
+                    false
+                }
+                Some(None) => true,
+                None => overlaps && !existing_streams.contains(&key),
+            };
+            let already_known = native_identity(&event)
+                .and_then(|id| seen_native.get(&id))
+                .is_some();
+            if unverified && !already_known && baseline_marked.insert(key) {
+                mark_missing_initial_baseline(&mut event);
+            }
+            event
+        })
+        .collect()
 }
 
 /// 构造标准布局的 Run 路径，不访问磁盘。读写已有目录请使用 [`resolve_run_file`]。
@@ -547,16 +625,19 @@ pub struct DoctorReport {
     pub completeness_gaps: Vec<CompletenessGap>,
     pub unresolved_commits: Vec<UnresolvedCommit>,
     pub missing_rework_rounds: Vec<PrReworkGap>,
-    /// 同一 Run 内以不同 `ingest_event_id` 重复写入的原生事件（汇总时只计首条）。
-    pub duplicate_native_events: Vec<DuplicateNativeEvents>,
+    /// 同一 Run 内以不同 `ingest_event_id` 重复写入、内容一致的原生事件（汇总时只计一次）。
+    pub duplicate_native_events: Vec<NativeEventIssue>,
+    /// 同一 Run 内原生身份相同、内容不一致的事件（汇总时全部不计）。
+    pub native_event_conflicts: Vec<NativeEventIssue>,
 }
 
-/// 某个 Run 中按原生身份识别出的重复事件数。
+/// 某个 Run 中按原生身份识别出的问题事件数。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct DuplicateNativeEvents {
+pub struct NativeEventIssue {
     pub run_id: String,
     pub task_id: Option<String>,
-    pub duplicates: u64,
+    /// 重复时为未计入的副本数；冲突时为未计入的全部事件数。
+    pub events: u64,
 }
 
 /// 未采集评审返工轮次的 PR。
@@ -581,6 +662,28 @@ pub struct UnresolvedCommit {
     pub original_oid: String,
     pub pr_number: Option<u64>,
     pub unresolved_reason: Option<String>,
+}
+
+/// 返回本批次中原生身份相同、但内容不一致的 `(run_id, 原生身份)`。
+fn conflicting_native_events(events: &[EventEnvelope]) -> HashSet<(&str, String)> {
+    let mut first: HashMap<(&str, String), &EventEnvelope> = HashMap::new();
+    let mut conflicted = HashSet::new();
+    for event in events {
+        let Some(identity) = native_identity(event) else {
+            continue;
+        };
+        let key = (event.run_id.as_str(), identity);
+        match first.get(&key) {
+            Some(previous) if !same_native_event(previous, event) => {
+                conflicted.insert(key);
+            }
+            Some(_) => {}
+            None => {
+                first.insert(key, event);
+            }
+        }
+    }
+    conflicted
 }
 
 /// 本地派生的 SQLite 索引库（不入 Git，随时可由 JSONL 重建；同时持久化累计计数流基线）。
@@ -627,13 +730,13 @@ impl TelemetryDb {
                 CREATE TABLE IF NOT EXISTS native_events (
                     run_id TEXT NOT NULL,
                     native_identity TEXT NOT NULL,
-                    ingest_event_id TEXT NOT NULL,
+                    event_json TEXT NOT NULL,
                     PRIMARY KEY (run_id, native_identity)
                 );
-                CREATE TABLE IF NOT EXISTS duplicate_native_events (
+                CREATE TABLE IF NOT EXISTS native_event_issues (
                     ingest_event_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
-                    native_identity TEXT NOT NULL
+                    kind TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS counter_stream_baselines (
                     stream_key_json TEXT PRIMARY KEY,
@@ -795,6 +898,7 @@ impl TelemetryDb {
 
     /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差并持久化基线。
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
+        let conflicted = conflicting_native_events(events);
         let mut inserted = 0usize;
         for event in events {
             let changed = self
@@ -807,24 +911,22 @@ impl TelemetryDb {
             if changed == 0 {
                 continue;
             }
-            // 旧版本可能把同一原生事件以不同 ingest_event_id 写入同一 Run，汇总只计首条。
+            // 旧版本可能把同一原生事件以不同 ingest_event_id 写入同一 Run：
+            // 内容一致的副本只计一次；内容不一致时全部不计，由 doctor 和任务报告指出。
             if let Some(identity) = native_identity(event) {
-                let first = self
-                    .conn
-                    .execute(
-                        "INSERT OR IGNORE INTO native_events (run_id, native_identity, ingest_event_id)
-                         VALUES (?1, ?2, ?3)",
-                        params![event.run_id, identity, event.ingest_event_id],
-                    )
-                    .map_err(|err| format!("写入原生身份失败: {err}"))?;
-                if first == 0 {
+                let issue = if conflicted.contains(&(event.run_id.as_str(), identity.clone())) {
+                    Some("conflict")
+                } else {
+                    self.first_native_event(event, &identity)?
+                };
+                if let Some(kind) = issue {
                     self.conn
                         .execute(
-                            "INSERT OR IGNORE INTO duplicate_native_events (ingest_event_id, run_id, native_identity)
+                            "INSERT OR IGNORE INTO native_event_issues (ingest_event_id, run_id, kind)
                              VALUES (?1, ?2, ?3)",
-                            params![event.ingest_event_id, event.run_id, identity],
+                            params![event.ingest_event_id, event.run_id, kind],
                         )
-                        .map_err(|err| format!("记录重复原生事件失败: {err}"))?;
+                        .map_err(|err| format!("记录原生事件问题失败: {err}"))?;
                     continue;
                 }
             }
@@ -832,6 +934,44 @@ impl TelemetryDb {
             self.apply_event(event)?;
         }
         Ok(inserted)
+    }
+
+    /// 登记 Run 内首次出现的原生事件；已登记时返回 `duplicate` 或 `conflict`。
+    fn first_native_event(
+        &self,
+        event: &EventEnvelope,
+        identity: &str,
+    ) -> Result<Option<&'static str>, String> {
+        let previous: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT event_json FROM native_events WHERE run_id = ?1 AND native_identity = ?2",
+                params![event.run_id, identity],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                err => Err(format!("查询原生身份失败: {err}")),
+            })?;
+        let Some(previous) = previous else {
+            let json =
+                serde_json::to_string(event).map_err(|err| format!("序列化事件失败: {err}"))?;
+            self.conn
+                .execute(
+                    "INSERT INTO native_events (run_id, native_identity, event_json) VALUES (?1, ?2, ?3)",
+                    params![event.run_id, identity, json],
+                )
+                .map_err(|err| format!("写入原生身份失败: {err}"))?;
+            return Ok(None);
+        };
+        let previous: EventEnvelope = serde_json::from_str(&previous)
+            .map_err(|err| format!("解析已登记的原生事件失败: {err}"))?;
+        Ok(Some(if same_native_event(&previous, event) {
+            "duplicate"
+        } else {
+            "conflict"
+        }))
     }
 
     fn apply_event(&mut self, event: &EventEnvelope) -> Result<(), String> {
@@ -1402,32 +1542,38 @@ impl TelemetryDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("解析 PR 评审返工缺口失败: {err}"))?;
 
-        let mut dup_stmt = self
-            .conn
-            .prepare(
-                "SELECT d.run_id, r.task_id, COUNT(1)
-                 FROM duplicate_native_events d LEFT JOIN runs r ON r.run_id = d.run_id
-                 GROUP BY d.run_id ORDER BY d.run_id ASC",
-            )
-            .map_err(|err| format!("查询重复原生事件失败: {err}"))?;
-        let duplicate_native_events = dup_stmt
-            .query_map([], |row| {
-                Ok(DuplicateNativeEvents {
-                    run_id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    duplicates: row.get::<_, i64>(2)? as u64,
-                })
-            })
-            .map_err(|err| format!("读取重复原生事件失败: {err}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("解析重复原生事件失败: {err}"))?;
+        let duplicate_native_events = self.native_event_issues("duplicate")?;
+        let native_event_conflicts = self.native_event_issues("conflict")?;
 
         Ok(DoctorReport {
             completeness_gaps,
             unresolved_commits,
             missing_rework_rounds,
             duplicate_native_events,
+            native_event_conflicts,
         })
+    }
+
+    fn native_event_issues(&self, kind: &str) -> Result<Vec<NativeEventIssue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT i.run_id, r.task_id, COUNT(1)
+                 FROM native_event_issues i LEFT JOIN runs r ON r.run_id = i.run_id
+                 WHERE i.kind = ?1
+                 GROUP BY i.run_id ORDER BY i.run_id ASC",
+            )
+            .map_err(|err| format!("查询原生事件问题失败: {err}"))?;
+        stmt.query_map(params![kind], |row| {
+            Ok(NativeEventIssue {
+                run_id: row.get(0)?,
+                task_id: row.get(1)?,
+                events: row.get::<_, i64>(2)? as u64,
+            })
+        })
+        .map_err(|err| format!("读取原生事件问题失败: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("解析原生事件问题失败: {err}"))
     }
 
     /// 按 Task 汇总质量/投入/耗时与覆盖率（严格执行父子作用域互斥与 null 语义保留）。
@@ -1883,6 +2029,22 @@ impl TelemetryDb {
                 if let Some(reason) = &effective_gap_reason {
                     coverage_warnings.push(format!("run `{}`: {reason}", r.run_id));
                 }
+            }
+
+            let native_conflicts: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(1) FROM native_event_issues WHERE run_id = ?1 AND kind = 'conflict'",
+                    params![r.run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("查询原生事件冲突失败: {err}"))?;
+            if native_conflicts > 0 {
+                uncertain_coverage = true;
+                coverage_warnings.push(format!(
+                    "run `{}`: {native_conflicts} 条原生事件内容冲突，未计入汇总",
+                    r.run_id
+                ));
             }
 
             run_list.push(RunListRow {

@@ -1721,7 +1721,8 @@ fn render_doctor_report(d: &DoctorReport) {
     let total = d.completeness_gaps.len()
         + d.unresolved_commits.len()
         + d.missing_rework_rounds.len()
-        + d.duplicate_native_events.len();
+        + d.duplicate_native_events.len()
+        + d.native_event_conflicts.len();
     if total == 0 {
         println!("Doctor ok: 0 data gaps, 0 unresolved commits.");
         return;
@@ -1743,13 +1744,18 @@ fn render_doctor_report(d: &DoctorReport) {
             g.gap_reason.as_deref().unwrap_or("unspecified")
         );
     }
-    for dup in &d.duplicate_native_events {
-        println!(
-            "  [duplicate]  {}  native_events={}  task={}",
-            dup.run_id,
-            dup.duplicates,
-            dup.task_id.as_deref().unwrap_or("unassigned")
-        );
+    for (label, issues) in [
+        ("[duplicate] ", &d.duplicate_native_events),
+        ("[conflict]  ", &d.native_event_conflicts),
+    ] {
+        for issue in issues {
+            println!(
+                "  {label} {}  native_events={}  task={}",
+                issue.run_id,
+                issue.events,
+                issue.task_id.as_deref().unwrap_or("unassigned")
+            );
+        }
     }
     for u in &d.unresolved_commits {
         let pr = u

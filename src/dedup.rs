@@ -8,27 +8,39 @@
 
 use std::collections::BTreeMap;
 
-use crate::schema::{CounterStreamKey, EventEnvelope, EventPayload, NormalizedUsage};
+use crate::adapters::claude_code::STREAM_JSON_SOURCE_NAME;
+use crate::schema::{
+    Completeness, CounterStreamKey, EventEnvelope, EventPayload, MetricMode, NormalizedUsage,
+};
 
 /// 返回事件在同一 Run 内的原生身份。
 ///
 /// 只有来源提供原生事件 ID（`native_event_id`）的请求与工具事件才有原生身份。
-/// 同一个 `result` 事件会按模型拆成多条请求，因此请求身份包含 `model_id`。
-/// 只有 `native_message_id` 的请求不在此识别：同一消息可对应多条并行工具记录，
-/// 由派生库按消息 ID 去重。
+/// `stream-json` 的 `result` 汇总会按模型拆成多条请求，只有这类请求的身份包含
+/// `model_id`；其他请求的模型不同属于内容冲突。只有 `native_message_id` 的请求
+/// 不在此识别：同一消息可对应多条并行工具记录，由派生库按消息 ID 去重。
 pub fn native_identity(event: &EventEnvelope) -> Option<String> {
     let native = event.native_event_id.as_deref()?;
     let parts = match &event.payload {
         EventPayload::RequestCompleted {
             model_id,
+            native_message_id,
             provenance,
             ..
-        } => [
-            provenance.source.as_str(),
-            "request",
-            native,
-            model_id.as_str(),
-        ],
+        } => {
+            let per_model_summary =
+                provenance.source == STREAM_JSON_SOURCE_NAME && native_message_id.is_none();
+            [
+                provenance.source.as_str(),
+                "request",
+                native,
+                if per_model_summary {
+                    model_id.as_str()
+                } else {
+                    ""
+                },
+            ]
+        }
         EventPayload::ToolCallCompleted { provenance, .. } => {
             [provenance.source.as_str(), "tool", native, ""]
         }
@@ -44,6 +56,91 @@ pub fn native_identity(event: &EventEnvelope) -> Option<String> {
 /// 这些标识会随 producer 或流内序号变化，但事件内容不变。
 pub fn same_native_event(a: &EventEnvelope, b: &EventEnvelope) -> bool {
     without_ingest_identity(a) == without_ingest_identity(b)
+}
+
+/// 判断待写入事件是否与 Run 中已有的同一事件（`ingest_event_id` 或原生身份相同）一致。
+///
+/// 除完全相同外，还接受两种只来自采集期处理的差异：
+/// - 带原生身份的事件只有派生标识不同（如截头重放后请求序号变化）；
+/// - 写入时为承接累计基线调整过计数流键，或标记过 `missing_initial_baseline`。
+pub fn matches_existing(existing: &EventEnvelope, incoming: &EventEnvelope) -> bool {
+    if existing == incoming {
+        return true;
+    }
+    let adjusted = adjust_baseline_like(existing, incoming);
+    if &adjusted == existing {
+        return true;
+    }
+    native_identity(existing).is_some()
+        && native_identity(&adjusted) == native_identity(existing)
+        && same_native_event(existing, &adjusted)
+}
+
+fn adjust_baseline_like(existing: &EventEnvelope, incoming: &EventEnvelope) -> EventEnvelope {
+    let mut adjusted = incoming.clone();
+    if let (Some(old), Some(new)) = (counter_stream_key(existing), counter_stream_key(incoming))
+        && same_stream_except_producer(old, new)
+    {
+        let old = old.clone();
+        set_counter_stream_key(&mut adjusted, old);
+    }
+    if has_missing_baseline_mark(existing) && !has_missing_baseline_mark(&adjusted) {
+        mark_missing_initial_baseline(&mut adjusted);
+    }
+    adjusted
+}
+
+fn same_stream_except_producer(a: &CounterStreamKey, b: &CounterStreamKey) -> bool {
+    let mut a = a.clone();
+    let mut b = b.clone();
+    a.producer_instance_id.clear();
+    b.producer_instance_id.clear();
+    a == b
+}
+
+/// 返回累计快照事件的计数流键。
+pub fn counter_stream_key(event: &EventEnvelope) -> Option<&CounterStreamKey> {
+    match &event.payload {
+        EventPayload::RequestCompleted {
+            counter_stream: Some(key),
+            provenance,
+            ..
+        } if provenance.metric_mode == MetricMode::CumulativeSnapshot => Some(key.as_ref()),
+        _ => None,
+    }
+}
+
+/// 将累计快照事件改挂到另一条已核实的计数流上，使其承接该流的基线。
+pub fn set_counter_stream_key(event: &mut EventEnvelope, key: CounterStreamKey) {
+    if let EventPayload::RequestCompleted {
+        counter_stream: Some(current),
+        ..
+    } = &mut event.payload
+    {
+        **current = key;
+    }
+}
+
+/// 累计快照的计数流基线无法核实时，标记 `missing_initial_baseline`，使本帧只建立基线。
+pub fn mark_missing_initial_baseline(event: &mut EventEnvelope) {
+    if let EventPayload::RequestCompleted { provenance, .. } = &mut event.payload {
+        provenance.completeness = Completeness::Partial;
+        provenance.gap_reason = Some(match provenance.gap_reason.take() {
+            Some(reason) if !reason.is_empty() => format!("{reason},missing_initial_baseline"),
+            _ => "missing_initial_baseline".to_string(),
+        });
+    }
+}
+
+fn has_missing_baseline_mark(event: &EventEnvelope) -> bool {
+    matches!(
+        &event.payload,
+        EventPayload::RequestCompleted { provenance, .. }
+            if provenance
+                .gap_reason
+                .as_deref()
+                .is_some_and(|reason| reason.split(',').any(|r| r == "missing_initial_baseline"))
+    )
 }
 
 fn without_ingest_identity(event: &EventEnvelope) -> EventEnvelope {
