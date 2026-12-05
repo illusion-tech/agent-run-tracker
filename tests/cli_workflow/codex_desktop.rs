@@ -389,10 +389,12 @@ fn adjacent_slices_reject_usage_overlap_without_mutating_existing_events() {
     let test = Desktop::new();
     let prefix = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}
 {"ordinal":1,"type":"token_usage_record","payload":{"response_id":"private","usage":{"input_tokens":12,"output_tokens":3}}}"#;
-    test.write(prefix);
     let start = &["--to-ordinal", "0"];
+    // Import while only the first observation is available.
+    test.write(prefix.lines().next().unwrap());
     assert_eq!(test.json(&options(IMPORT, start))["events_written"], 1);
     let before = fs::read(&test.run).unwrap();
+    test.write(prefix);
     for cmd in [INSPECT, IMPORT] {
         for bounds in [&[][..], &["--from-ordinal", "1", "--to-ordinal", "1"]] {
             let out = test.command(&options(cmd, bounds));
@@ -405,12 +407,13 @@ fn adjacent_slices_reject_usage_overlap_without_mutating_existing_events() {
 
     let proof = r#"{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24,"output_tokens":6}}}}"#;
     test.write(&format!("{prefix}\n{proof}"));
-    let rest = &["--from-ordinal", "1", "--to-ordinal", "2"];
-    assert_eq!(test.json(&options(IMPORT, rest))["events_written"], 1);
+    // The full total is now known, but the snapshot-only 12/3 could fall
+    // on either side of the lower bound. Keep the entire evidence interval.
+    reject_usage(&test, &["--from-ordinal", "1", "--to-ordinal", "2"]);
+    assert_eq!(test.json(IMPORT)["events_written"], 1);
     let total = test.json(TASK);
     assert_eq!(total["total_tokens"], 30);
     assert_eq!(total["single_model_requests"], 1);
-    // The full parse yields the same immutable events as the two slices.
     let replay = test.json(IMPORT);
     assert_eq!(replay["events_written"], 0);
     assert_eq!(replay["events_skipped_duplicate"], 2);
@@ -434,10 +437,12 @@ fn a_fresh_session_counts_the_uncovered_part_of_its_first_snapshot() {
             .to_string()
             .contains("missing_initial_baseline")
     );
-    assert_eq!(
-        test.json(&options(IMPORT, &["--from-ordinal", "2"]))["events_written"],
-        1
+    assert!(
+        summary["gap_reasons"]
+            .to_string()
+            .contains("unattributed_snapshot_usage")
     );
+    assert_eq!(test.json(IMPORT)["events_written"], 1);
     let report = test.json(TASK);
     assert_eq!(report["total_tokens"], 25);
     assert_eq!(report["single_model_requests"], 1);
@@ -549,6 +554,315 @@ fn only_fully_observed_token_subsets_are_totals() {
     assert_eq!(report["cache_read_input_tokens"], 3);
     assert_eq!(report["reasoning_output_tokens"], 4);
     assert!(report["cache_write_input_tokens"].is_null());
+}
+
+const OVERLAP: &str = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"SECRET-A","usage":{"input_tokens":12,"output_tokens":3}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24,"output_tokens":6}}}}
+{"ordinal":3,"type":"token_usage_record","payload":{"response_id":"SECRET-B","usage":{"input_tokens":12,"output_tokens":3}}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24,"output_tokens":6}}}}"#;
+
+fn reject_usage(test: &Desktop, flags: &[&str]) {
+    let before = fs::read(&test.run).unwrap();
+    for cmd in [INSPECT, IMPORT] {
+        let out = test.command(&options(cmd, flags));
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+    }
+    assert_eq!(fs::read(&test.run).unwrap(), before);
+}
+
+#[test]
+fn final_cumulative_evidence_cannot_be_added_to_the_responses_it_covers() {
+    for mode in ["full", "slices", "finalized"] {
+        let test = Desktop::new();
+        test.write(OVERLAP);
+        match mode {
+            "slices" => {
+                test.json(&options(IMPORT, &["--to-ordinal", "2"]));
+                test.json(&options(
+                    IMPORT,
+                    &["--from-ordinal", "3", "--to-ordinal", "4"],
+                ));
+            }
+            "finalized" => {
+                test.write(&format!(
+                    "{OVERLAP}\n{}",
+                    r#"{"ordinal":5,"type":"event_msg","payload":{"type":"task_complete"}}"#
+                ));
+                test.json(&options(IMPORT, &["--finalize"]));
+            }
+            _ => {
+                test.json(IMPORT);
+            }
+        }
+        let report = test.json(TASK);
+        assert_eq!(report["input_tokens"], 24, "{mode}");
+        assert_eq!(report["output_tokens"], 6, "{mode}");
+        assert_eq!(report["single_model_requests"], 2, "{mode}");
+        assert_eq!(test.json(IMPORT)["events_written"], 0, "{mode}");
+        assert_eq!(test.json(&["validate"])["events_checked"], 3);
+        assert_eq!(
+            test.json(&["sync", "rebuild", "--db", "test.sqlite"])["events_ingested"],
+            3
+        );
+    }
+
+    let test = Desktop::new();
+    let before_final = OVERLAP.rsplit_once('\n').unwrap().0;
+    test.write(before_final);
+    reject_usage(&test, &["--to-ordinal", "2"]);
+    reject_usage(&test, &["--to-ordinal", "2", "--finalize"]);
+}
+
+#[test]
+fn a_fully_covered_checkpoint_keeps_later_independent_growth_sliceable() {
+    let source = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"A","usage":{"input_tokens":12,"output_tokens":3}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}
+{"ordinal":3,"type":"token_usage_record","payload":{"response_id":"B","usage":{"input_tokens":12,"output_tokens":3}}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25,"output_tokens":7}}}}"#;
+    let test = Desktop::new();
+    test.write(source);
+    assert_eq!(
+        test.json(&options(IMPORT, &["--to-ordinal", "2"]))["events_written"],
+        1
+    );
+    assert_eq!(test.json(TASK)["total_tokens"], 15);
+    assert_eq!(
+        test.json(&options(IMPORT, &["--from-ordinal", "3"]))["events_written"],
+        2
+    );
+    assert_eq!(test.json(TASK)["total_tokens"], 32);
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+}
+
+#[test]
+fn existing_aggregate_is_checked_when_later_detail_would_change_it() {
+    let test = Desktop::new();
+    test.write(
+        OVERLAP
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .as_str(),
+    );
+    assert_eq!(test.json(IMPORT)["events_written"], 2);
+    assert_eq!(test.json(TASK)["total_tokens"], 30);
+    let before = fs::read(&test.run).unwrap();
+    test.write(OVERLAP);
+    assert_eq!(test.json(INSPECT)["requests"], 2);
+    let events = test.events();
+    let run_id = events[0]["run_id"].as_str().unwrap();
+    let month = test
+        .run
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    for args in [
+        IMPORT.to_vec(),
+        options(IMPORT, &["--from-ordinal", "3"]),
+        options(
+            IMPORT,
+            &[
+                "--from-ordinal",
+                "3",
+                "--run",
+                run_id,
+                "--year-month",
+                month,
+            ],
+        ),
+    ] {
+        let out = test.command(&args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+        assert_eq!(fs::read(&test.run).unwrap(), before);
+    }
+}
+
+#[test]
+fn residuals_are_reconciled_for_all_five_token_fields() {
+    let test = Desktop::new();
+    test.write(r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":3,"reasoning_output_tokens":1}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":10,"output_tokens":2,"cached_input_tokens":4,"cache_write_input_tokens":3,"reasoning_output_tokens":1}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"output_tokens":4,"cached_input_tokens":4,"cache_write_input_tokens":3,"reasoning_output_tokens":1}}}}"#);
+    test.json(IMPORT);
+    let task = test.json(TASK);
+    for (field, expected) in [
+        ("input_tokens", 20),
+        ("output_tokens", 4),
+        ("cache_read_input_tokens", 4),
+        ("cache_write_input_tokens", 3),
+        ("reasoning_output_tokens", 1),
+        ("single_model_requests", 1),
+    ] {
+        assert_eq!(task[field], expected, "{field}");
+    }
+}
+
+#[test]
+fn late_disclosure_uses_zero_origin_but_cannot_allocate_across_a_missing_boundary() {
+    let source = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
+{"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12}}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"output_tokens":5}}}}"#;
+    for (flags, input, output) in [
+        (&[][..], 20, Some(5)),
+        (&["--from-ordinal", "0", "--to-ordinal", "1"][..], 12, None),
+        (&["--from-ordinal", "2"][..], 8, None),
+    ] {
+        let test = Desktop::new();
+        test.write(source);
+        let import = options(IMPORT, flags);
+        test.json(&import);
+        let task = test.json(TASK);
+        assert_eq!(task["input_tokens"], input, "{flags:?}");
+        assert_eq!(task["output_tokens"].as_u64(), output, "{flags:?}");
+        assert_eq!(task["observed_output_tokens"].as_u64(), output, "{flags:?}");
+        assert_eq!(test.json(&import)["events_written"], 0);
+    }
+}
+
+#[test]
+fn ambiguous_usage_in_the_prefix_does_not_block_a_tool_only_range() {
+    let test = Desktop::new();
+    test.write(r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"private","usage":{"input_tokens":12,"output_tokens":3}}}
+{"ordinal":2,"type":"response_item","payload":{"type":"function_call","call_id":"x","name":"lookup"}}
+{"ordinal":3,"type":"response_item","payload":{"type":"function_call_output","call_id":"x","success":true}}"#);
+    reject_usage(&test, &["--from-ordinal", "1", "--to-ordinal", "1"]);
+    let flags = &["--from-ordinal", "2", "--to-ordinal", "3"];
+    let inspect = test.json(&options(INSPECT, flags));
+    assert_eq!(inspect["events"], 1);
+    assert_eq!(inspect["tools"], 1);
+    assert_eq!(inspect["requests"], 0);
+    assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 1);
+    assert_eq!(test.events()[1]["status"], "succeeded");
+    assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 0);
+}
+
+#[test]
+fn a_responses_model_takes_precedence_and_effort_belongs_to_its_turn() {
+    let test = Desktop::new();
+    test.write(r#"{"ordinal":0,"type":"turn_context","payload":{"turn_id":"old","model":"gpt-selected","effort":"high"}}
+{"ordinal":1,"type":"turn_context","payload":{"turn_id":"new","model":"gpt-new","effort":"low"}}
+{"ordinal":2,"type":"token_usage_record","payload":{"turn_id":"old","response_id":"r1","model":"gpt-actual","usage":{"input_tokens":3,"output_tokens":1}}}
+{"ordinal":3,"type":"token_usage_record","payload":{"turn_id":"old","response_id":"r2","usage":{"input_tokens":3,"output_tokens":1}}}
+{"ordinal":4,"type":"token_usage_record","payload":{"turn_id":"unknown","response_id":"r3","model":"gpt-other","usage":{"input_tokens":3,"output_tokens":1}}}"#);
+    test.json(IMPORT);
+    let counts = &test.json(TASK)["effort_distribution"];
+    for model in [
+        "openai/gpt-actual[high]",
+        "openai/gpt-selected[high]",
+        "openai/gpt-other[unspecified]",
+    ] {
+        assert_eq!(counts[model], 1, "{model}");
+    }
+}
+
+#[test]
+fn web_search_updates_are_reconciled_by_private_item_id() {
+    let test = Desktop::new();
+    let search = |ordinal, id, status| {
+        serde_json::json!({
+        "ordinal":ordinal,
+        "type":"response_item",
+        "payload":{"type":"web_search_call","id":id,"status":status,"action":{"query":"SECRET-query"}}
+    }).to_string()
+    };
+    let start = search(0, "SECRET-a", "in_progress");
+    let completed = search(1, "SECRET-a", "completed");
+    let duplicate = search(2, "SECRET-a", "completed");
+    let other = search(3, "SECRET-b", "completed");
+    test.write(&start);
+    let range = &["--to-ordinal", "0"];
+    assert_eq!(test.json(&options(INSPECT, range))["pending_tools"], 1);
+    test.write(&format!("{start}\n{completed}\n{duplicate}\n{other}"));
+    assert_eq!(test.json(INSPECT)["tools"], 2);
+    assert_eq!(test.json(&options(IMPORT, range))["events_written"], 1);
+    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    assert_eq!(test.json(TASK)["tool_logical_calls"], 2);
+    let prior = fs::read_to_string(&test.run).unwrap();
+    assert!(!prior.contains("SECRET"));
+    let failed = search(4, "SECRET-a", "failed");
+    test.write(&format!(
+        "{start}\n{completed}\n{duplicate}\n{other}\n{failed}"
+    ));
+    for cmd in [INSPECT, IMPORT] {
+        let out = test.command(&options(cmd, range));
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("工具结果状态冲突"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET"));
+    }
+    assert_eq!(fs::read_to_string(&test.run).unwrap(), prior);
+    let without_id = |ordinal| {
+        serde_json::json!({
+            "ordinal":ordinal,"type":"response_item",
+            "payload":{"type":"web_search_call","status":"completed"}
+        })
+    };
+    test.write(&format!(
+        "{start}\n{completed}\n{duplicate}\n{other}\n{}\n{}",
+        without_id(4),
+        without_id(5)
+    ));
+    assert_eq!(test.json(IMPORT)["events_written"], 2);
+    assert_eq!(test.json(TASK)["tool_logical_calls"], 4);
+}
+
+#[test]
+fn legacy_mcp_completion_supplies_terminal_evidence_for_the_same_call() {
+    for (result, expected, opposite) in [
+        (r#"{"Err":"SECRET-error"}"#, "failed", "true"),
+        (
+            r#"{"Ok":{"isError":true,"content":[{"type":"text","text":"SECRET-failure"}]}}"#,
+            "failed",
+            "true",
+        ),
+        (r#"{"Ok":{"is_error":true,"content":[]}}"#, "failed", "true"),
+        (
+            r#"{"Ok":{"isError":false,"content":[{"type":"text","text":"SECRET-success"}]}}"#,
+            "succeeded",
+            "false",
+        ),
+        (r#"{"Ok":{"content":[]}}"#, "succeeded", "false"),
+    ] {
+        let test = Desktop::new();
+        let call = r#"{"ordinal":0,"type":"response_item","payload":{"type":"function_call","call_id":"SECRET-call","name":"lookup","arguments":"SECRET-args"}}"#;
+        let end = format!(
+            r#"{{"ordinal":1,"type":"event_msg","payload":{{"type":"mcp_tool_call_end","call_id":"SECRET-call","invocation":{{"arguments":"SECRET-argument"}},"result":{result}}}}}"#
+        );
+        let output = r#"{"ordinal":2,"type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","output":"SECRET-output"}}"#;
+        test.write(&format!("{call}\n{end}\n{output}"));
+        let flags = &["--to-ordinal", "0"];
+        assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 1);
+        assert_eq!(test.events()[1]["status"], expected);
+        assert_eq!(test.json(TASK)["tool_logical_calls"], 1);
+        let before = fs::read_to_string(&test.run).unwrap();
+        assert!(!before.contains("SECRET"));
+        // A legacy end event can appear after the unstructured output.
+        let earlier_output = output.replace(r#""ordinal":2"#, r#""ordinal":1"#);
+        let later_end = end.replace(r#""ordinal":1"#, r#""ordinal":2"#);
+        test.write(&format!("{call}\n{earlier_output}\n{later_end}"));
+        assert_eq!(test.json(&options(INSPECT, flags))["tools"], 1);
+        assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 0);
+        let conflicting = output.replace(
+            r#""output":"SECRET-output""#,
+            &format!(r#""success":{opposite}"#),
+        );
+        test.write(&format!("{call}\n{end}\n{conflicting}"));
+        for cmd in [INSPECT, IMPORT] {
+            let out = test.command(&options(cmd, flags));
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("工具结果状态冲突"));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET"));
+        }
+        assert_eq!(fs::read_to_string(&test.run).unwrap(), before);
+    }
 }
 
 #[test]

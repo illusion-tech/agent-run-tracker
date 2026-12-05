@@ -33,7 +33,8 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::{
     AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, PrReworkSummary, RunListRow,
     TaskSummary, TelemetryDb, acquire_run_write_lock, commit_prepared_run_append,
-    prepare_events_for_run_file, resolve_run_file, write_pr_sync_file, write_task_closure_file,
+    prepare_events_for_run_file, prepare_events_for_run_file_checked, resolve_run_file,
+    write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
 
@@ -968,6 +969,15 @@ impl RunTarget {
         events: &[EventEnvelope],
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<AppendBatchStats, CliError> {
+        self.append_checked(events, |_| Ok(()), before_commit)
+    }
+
+    fn append_checked(
+        &self,
+        events: &[EventEnvelope],
+        check_existing: impl FnOnce(&str) -> Result<(), String>,
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<AppendBatchStats, CliError> {
         let Self {
             id,
             month,
@@ -978,14 +988,16 @@ impl RunTarget {
         if let Some(active) = active {
             let run = ExistingRun::open(root, repo, month, id)?;
             run_end::check_active_record(&run, active)?;
+            check_existing(run.contents()).map_err(CliError::Validation)?;
             let prepared = run.prepare(events).map_err(CliError::Validation)?;
             before_commit()?;
             Ok(prepared.commit()?)
         } else {
             // 显式 --run 保留按指定目标建档的行为。
             let _lock = acquire_run_write_lock(root, repo, month, id)?;
-            let prepared = prepare_events_for_run_file(root, repo, month, id, events)
-                .map_err(CliError::Validation)?;
+            let prepared =
+                prepare_events_for_run_file_checked(root, repo, month, id, events, check_existing)
+                    .map_err(CliError::Validation)?;
             before_commit()?;
             Ok(commit_prepared_run_append(&prepared)?)
         }
@@ -1214,12 +1226,16 @@ fn handle_ingest(
                     finalize,
                 },
             )?;
-            let stats = target.append(&events, || {
-                if should_persist_producer {
-                    persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
-                }
-                Ok(())
-            })?;
+            let stats = target.append_checked(
+                &events,
+                |existing| diagnostics.check_existing_usage(&effective_producer_id, existing),
+                || {
+                    if should_persist_producer {
+                        persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
+                    }
+                    Ok(())
+                },
+            )?;
             if cli.json {
                 println!(
                     "{}",
