@@ -867,33 +867,146 @@ fn snapshot_residual_crossing_either_edge_leaves_slice_usage_unknown() {
 }
 
 #[test]
-fn a_resumed_snapshot_catching_up_to_a_response_does_not_add_usage() {
+fn moving_either_slice_edge_preserves_confirmed_snapshot_growth() {
+    let before_cut = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}
+{"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5}}}}
+{"ordinal":2,"type":"turn_context","payload":{"model":"demo"}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":15,"output_tokens":4}}}}"#;
+    let after_cut = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}
+{"ordinal":1,"type":"turn_context","payload":{"model":"demo"}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5}}}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":15,"output_tokens":4}}}}"#;
+    for (source, edge, narrow, wide, observed) in [
+        (before_cut, "--to-ordinal", "1", "2", 5),
+        (after_cut, "--from-ordinal", "3", "2", 10),
+    ] {
+        for (bound, complete) in [(narrow, true), (wide, false)] {
+            let test = Desktop::new();
+            test.write(source);
+            let import = options(IMPORT, &[edge, bound]);
+            test.json(&import);
+            assert_eq!(test.json(&import)["events_written"], 0);
+            let report = test.json(TASK);
+            assert_eq!(report["observed_input_tokens"], observed, "{edge} {bound}");
+            assert_eq!(
+                report["input_tokens"].as_u64(),
+                complete.then_some(observed)
+            );
+            assert!(report["output_tokens"].is_null());
+            test.json(&["validate"]);
+        }
+    }
+}
+
+#[test]
+fn a_late_response_can_resolve_an_existing_gap_without_a_positive_summary() {
+    let prefix = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":3,"output_tokens":1}}}
+{"ordinal":2,"type":"turn_context","payload":{"model":"demo"}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}"#;
+    let tail = r#"{"ordinal":4,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":7,"output_tokens":4}}}
+{"ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}"#;
+    let complete = format!("{prefix}\n{tail}");
+    let left = options(IMPORT, &["--to-ordinal", "2"]);
+    let replay = Desktop::new();
+    replay.write(prefix);
+    assert_eq!(replay.json(&left)["events_written"], 2);
+    let partial = replay.json(TASK);
+    assert_eq!(partial["observed_input_tokens"], 3);
+    assert!(partial["total_tokens"].is_null());
+    assert_eq!(partial["request_count_known"], false);
+    let published = fs::read(&replay.run).unwrap();
+
+    replay.write(&complete);
+    assert_eq!(replay.json(&left)["events_written"], 1);
+    assert_eq!(replay.json(&left)["events_written"], 0);
+    assert!(fs::read(&replay.run).unwrap().starts_with(&published));
+    let fresh = Desktop::new();
+    fresh.write(&complete);
+    assert_eq!(fresh.json(&left)["events_written"], 1);
+    for (test, input, output, requests) in [(&replay, 3, 1, 1), (&fresh, 3, 1, 1)] {
+        let report = test.json(TASK);
+        assert_eq!(report["input_tokens"], input);
+        assert_eq!(report["output_tokens"], output);
+        assert_eq!(report["single_model_requests"], requests);
+        assert_eq!(report["request_count_known"], true);
+    }
+
+    assert_eq!(replay.json(IMPORT)["events_written"], 1);
+    assert_eq!(replay.json(IMPORT)["events_written"], 0);
+    fresh.json(IMPORT);
+    assert_eq!(fresh.json(TASK)["total_tokens"], 15);
+    replay.json(&["validate"]);
+    replay.json(&["sync", "rebuild", "--db", "resolved.sqlite"]);
+    let events = fs::read_to_string(&replay.run).unwrap();
+    let records: Vec<agent_run_tracker::schema::EventEnvelope> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for mut order in [records.clone(), records.into_iter().rev().collect()] {
+        let mut db = agent_run_tracker::store::TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&order).unwrap();
+        order.reverse();
+        assert_eq!(db.ingest_events(&order).unwrap(), 0);
+        let report = db.task_summary("demo").unwrap();
+        assert_eq!(report.total_tokens, Some(15));
+        assert_eq!(report.single_model_requests, 2);
+        assert!(report.request_count_known);
+    }
+}
+
+#[test]
+fn a_resumed_snapshot_adds_only_growth_that_cannot_overlap_a_response() {
     let source = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private","missing_initial_baseline":true}}
 {"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":10,"output_tokens":2}}}
 {"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":6,"output_tokens":1}}}}
 {"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2}}}}"#;
-    for mode in ["full", "slices", "finalized"] {
-        let test = Desktop::new();
-        test.write(source);
-        match mode {
-            "slices" => {
-                test.json(&options(IMPORT, &["--to-ordinal", "2"]));
-                test.json(&options(IMPORT, &["--from-ordinal", "3"]));
+    let growth = source.replace(
+        "\"total_token_usage\":{\"input_tokens\":10,\"output_tokens\":2}",
+        "\"total_token_usage\":{\"input_tokens\":106,\"output_tokens\":21}",
+    );
+    let (prefix, end) = growth.rsplit_once('\n').unwrap();
+    let intermediate = r#"{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":11,"output_tokens":2}}}}"#;
+    let multi_reading = format!(
+        "{prefix}\n{intermediate}\n{}",
+        end.replacen("\"ordinal\":3", "\"ordinal\":4", 1)
+    );
+    for (source, input, output) in [
+        (source, 10, 2),
+        (growth.as_str(), 100, 20),
+        (multi_reading.as_str(), 100, 20),
+    ] {
+        for mode in ["full", "slices", "finalized"] {
+            let test = Desktop::new();
+            test.write(source);
+            match mode {
+                "slices" => {
+                    test.json(&options(IMPORT, &["--to-ordinal", "2"]));
+                    test.json(&options(IMPORT, &["--from-ordinal", "3"]));
+                }
+                "finalized" => {
+                    test.json(&options(IMPORT, &["--finalize"]));
+                }
+                _ => {
+                    test.json(IMPORT);
+                }
             }
-            "finalized" => {
-                test.json(&options(IMPORT, &["--finalize"]));
-            }
-            _ => {
-                test.json(IMPORT);
-            }
+            let task = test.json(TASK);
+            assert!(task["total_tokens"].is_null(), "{mode}: {task}");
+            assert_eq!(task["observed_input_tokens"], input, "{mode}: {task}");
+            assert_eq!(task["observed_output_tokens"], output, "{mode}: {task}");
+            assert_eq!(task["single_model_requests"], 1, "{mode}: {task}");
+            test.json(&["validate"]);
         }
-        let task = test.json(TASK);
-        assert!(task["total_tokens"].is_null(), "{mode}: {task}");
-        assert_eq!(task["observed_input_tokens"], 10, "{mode}: {task}");
-        assert_eq!(task["observed_output_tokens"], 2, "{mode}: {task}");
-        assert_eq!(task["single_model_requests"], 1, "{mode}: {task}");
-        test.json(&["validate"]);
     }
+
+    let growth_only = Desktop::new();
+    growth_only.write(&growth);
+    growth_only.json(&options(IMPORT, &["--from-ordinal", "3"]));
+    let growth = growth_only.json(TASK);
+    assert_eq!(growth["observed_input_tokens"], 90);
+    assert_eq!(growth["observed_output_tokens"], 18);
+    assert!(growth["total_tokens"].is_null());
 }
 
 #[test]

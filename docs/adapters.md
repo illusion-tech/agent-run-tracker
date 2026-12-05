@@ -60,10 +60,12 @@ The session counter spans model changes.
 In a fresh session, a field disclosed later can still use the session's zero
 at the start of the log. When a cumulative increase may belong on either side
 of a cut, both slices withhold the affected total and keep their independently
-observed responses. A resumed source preserves observed responses and flags
-`missing_initial_baseline` where applicable. If its first reading may still
-be catching up to those responses, later readings leave the overlapping
-increase unattributed.
+observed responses and confirmed cumulative increments. A summary with an
+`incomplete_*_tokens` gap reports its value for that field as an observed
+lower bound. A resumed source flags `missing_initial_baseline` where
+applicable. When the first reading may overlap earlier responses, the adapter
+subtracts possible overlap from the selected cumulative growth to compute
+the additional observed lower bound.
 
 On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
 bounds that contain the affected usage interval. Malformed input and invalid
@@ -75,6 +77,10 @@ explicit producer IDs. If later evidence invalidates a published summary or
 the import would count the same usage again, ART rejects the append before
 changing any Run record. Preview checks the source evidence. Import also
 checks the published records under the repository's Desktop import lock.
+If later responses fully account for a snapshot interval, replay can append a
+coverage confirmation for the gap from that snapshot in the same Run and
+producer. SQLite rebuilds omit the confirmed gap from reports even when the
+snapshot has zero residual usage. The confirmation adds no usage or request.
 
 Keep the same lower bound, source and producer on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.

@@ -28,7 +28,9 @@ pub const ADAPTER_VERSION: &str = "codex-jsonl-0.2";
 mod desktop;
 mod totals;
 pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
+pub(crate) use totals::complete_summary_usage;
 pub(crate) const DESKTOP_COVERAGE_SUFFIX: &str = ":coverage:";
+pub(crate) const DESKTOP_COVERAGE_CONFIRMATION_SUFFIX: &str = ":coverage-confirmed:";
 
 /// Inclusive Desktop positions. A tool belongs to the position of its call.
 #[derive(Debug, Default)]
@@ -60,9 +62,16 @@ pub struct Diagnostics {
     pub gap_reasons: BTreeSet<String>,
     #[serde(skip)]
     snapshot_audit: Option<totals::SnapshotAudit>,
+    #[serde(skip)]
+    coverage_confirmations: Vec<EventEnvelope>,
 }
 
 impl Diagnostics {
+    /// Facts eligible for append when the same Run has a matching gap.
+    pub fn take_coverage_confirmations(&mut self) -> Vec<EventEnvelope> {
+        std::mem::take(&mut self.coverage_confirmations)
+    }
+
     /// Check usage already published for the same private source before appending.
     /// Only the current Run and producer can replay an already published event.
     ///
