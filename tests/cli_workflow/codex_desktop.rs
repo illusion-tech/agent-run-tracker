@@ -337,13 +337,15 @@ fn unsupported_mixed_or_malformed_input_fails_closed_without_echoing_private_fie
 fn partial_usage_keeps_observed_totals_and_late_responses_use_their_own_context() {
     let test = Desktop::new();
     test.write(r#"{"ordinal":0,"type":"turn_context","payload":{"turn_id":"SECRET-1","model":"first","effort":"low"}}
-{"ordinal":1,"type":"turn_context","payload":{"turn_id":"SECRET-2","model":"second"}}
+{"ordinal":1,"type":"turn_context","payload":{"model":"second"}}
 {"ordinal":2,"type":"token_usage_record","payload":{"turn_id":"SECRET-1","response_id":"a","usage":{"input_tokens":12,"output_tokens":3}}}
-{"ordinal":3,"type":"token_usage_record","payload":{"turn_id":"SECRET-2","response_id":"b","usage":{"output_tokens":2}}}"#);
-    assert_eq!(test.json(IMPORT)["events_written"], 2);
+{"ordinal":3,"type":"token_usage_record","payload":{"response_id":"b","usage":{"output_tokens":2}}}
+{"ordinal":4,"type":"token_usage_record","payload":{"turn_id":"SECRET-unknown","response_id":"c","usage":{"input_tokens":0,"output_tokens":0}}}"#);
+    assert_eq!(test.json(IMPORT)["events_written"], 3);
     let report = test.json(TASK);
     assert_eq!(report["effort_distribution"]["first[low]"], 1);
     assert_eq!(report["effort_distribution"]["second[unspecified]"], 1);
+    assert_eq!(report["effort_distribution"]["unknown[unspecified]"], 1);
     assert_eq!(report["observed_input_tokens"], 12);
     assert!(report["input_tokens"].is_null());
     assert_eq!(report["output_tokens"], 5);
@@ -380,6 +382,173 @@ fn an_earlier_snapshot_and_a_later_response_need_evidence_of_disjoint_usage() {
     assert_eq!(task["single_model_requests"], 1);
     assert_eq!(task["request_count_known"], false);
     assert_eq!(test.json(&["report", "summary"])["total_requests"], 1);
+}
+
+#[test]
+fn adjacent_slices_reject_usage_overlap_without_mutating_existing_events() {
+    let test = Desktop::new();
+    let prefix = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"private","usage":{"input_tokens":12,"output_tokens":3}}}"#;
+    test.write(prefix);
+    let start = &["--to-ordinal", "0"];
+    assert_eq!(test.json(&options(IMPORT, start))["events_written"], 1);
+    let before = fs::read(&test.run).unwrap();
+    for cmd in [INSPECT, IMPORT] {
+        for bounds in [&[][..], &["--from-ordinal", "1", "--to-ordinal", "1"]] {
+            let out = test.command(&options(cmd, bounds));
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+        }
+    }
+    assert_eq!(fs::read(&test.run).unwrap(), before);
+    assert_eq!(test.json(TASK)["total_tokens"], 15);
+
+    let proof = r#"{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":24,"output_tokens":6}}}}"#;
+    test.write(&format!("{prefix}\n{proof}"));
+    let rest = &["--from-ordinal", "1", "--to-ordinal", "2"];
+    assert_eq!(test.json(&options(IMPORT, rest))["events_written"], 1);
+    let total = test.json(TASK);
+    assert_eq!(total["total_tokens"], 30);
+    assert_eq!(total["single_model_requests"], 1);
+    // The full parse yields the same immutable events as the two slices.
+    let replay = test.json(IMPORT);
+    assert_eq!(replay["events_written"], 0);
+    assert_eq!(replay["events_skipped_duplicate"], 2);
+}
+
+#[test]
+fn a_fresh_session_counts_the_uncovered_part_of_its_first_snapshot() {
+    let source = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":12,"output_tokens":3}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"output_tokens":5}}}}"#;
+    let test = Desktop::new();
+    test.write(source);
+    assert_eq!(
+        test.json(&options(IMPORT, &["--to-ordinal", "1"]))["events_written"],
+        1
+    );
+    let summary = test.json(&options(INSPECT, &["--from-ordinal", "2"]));
+    assert_eq!(summary["usage_summaries"], 1);
+    assert!(
+        !summary["gap_reasons"]
+            .to_string()
+            .contains("missing_initial_baseline")
+    );
+    assert_eq!(
+        test.json(&options(IMPORT, &["--from-ordinal", "2"]))["events_written"],
+        1
+    );
+    let report = test.json(TASK);
+    assert_eq!(report["total_tokens"], 25);
+    assert_eq!(report["single_model_requests"], 1);
+    let replay = test.json(IMPORT);
+    assert_eq!(replay["events_written"], 0);
+    assert_eq!(replay["events_skipped_duplicate"], 2);
+}
+
+#[test]
+fn native_search_is_counted_and_unmapped_native_tools_leave_a_coverage_gap() {
+    let test = Desktop::new();
+    let search = r#"{"ordinal":0,"timestamp":"2026-12-01T00:00:00Z","type":"response_item","payload":{"type":"web_search_call","id":"SECRET-native","status":"completed","action":{"type":"search","query":"SECRET-query"},"output":"SECRET-result"}}"#;
+    test.write(search);
+    let preview = test.json(INSPECT);
+    assert_eq!(preview["tools"], 1);
+    assert!(
+        preview["gap_reasons"]
+            .to_string()
+            .contains("missing_timestamp")
+    );
+    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    assert_eq!(test.events()[1]["tool_name"], "web_search");
+    assert_eq!(test.events()[1]["status"], "succeeded");
+    assert!(test.events()[1]["started_at_ms"].is_null());
+    assert!(test.events()[1]["native_item_id"].is_null());
+    assert_eq!(test.json(TASK)["tool_logical_calls"], 1);
+
+    let unsupported = r#"{"ordinal":1,"type":"response_item","payload":{"type":"image_generation_call","id":"SECRET-image","status":"completed","revised_prompt":"SECRET-prompt","result":"SECRET-result"}}
+{"ordinal":2,"type":"response_item","payload":{"type":"local_shell_call","id":"SECRET-shell","action":{"command":["SECRET-command"]}}}
+{"ordinal":3,"type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-shell","output":"SECRET-shell-output"}}
+{"ordinal":4,"type":"response_item","payload":{"type":"tool_search_call","arguments":{"query":"SECRET-tool-search"}}}
+{"ordinal":5,"type":"response_item","payload":{"type":"tool_search_output","tools":[{"name":"SECRET-tool"}]}}"#;
+    test.write(&format!("{search}\n{unsupported}"));
+    assert_eq!(test.json(IMPORT)["events_written"], 3);
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+    test.json(&["run", "end", "--status", "succeeded"]);
+    test.json(&["validate"]);
+    let task = test.json(TASK);
+    assert_eq!(task["tool_logical_calls"], 4);
+    assert_eq!(task["complete_runs"], 0);
+    assert!(
+        test.json(&["report", "doctor"])
+            .to_string()
+            .contains("unsupported_tool_type")
+    );
+    assert!(!fs::read_to_string(&test.run).unwrap().contains("SECRET"));
+}
+
+#[test]
+fn repeated_tool_results_must_agree_even_after_the_selected_range() {
+    let test = Desktop::new();
+    let call = r#"{"ordinal":0,"type":"response_item","payload":{"type":"function_call","call_id":"SECRET-call","name":"lookup","arguments":"SECRET-args"}}"#;
+    let result = r#"{"ordinal":1,"type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","success":true,"output":"SECRET-first"}}"#;
+    let source = format!("{call}\n{result}");
+    test.write(&source);
+    let range = &["--to-ordinal", "0"];
+    let import = options(IMPORT, range);
+    assert_eq!(test.json(&import)["events_written"], 1);
+    let original = fs::read(&test.run).unwrap();
+    let duplicate = r#"{"ordinal":2,"type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","success":true,"output":"SECRET-duplicate"}}"#;
+    test.write(&format!("{source}\n{duplicate}"));
+    assert_eq!(test.json(&import)["events_skipped_duplicate"], 1);
+    assert_eq!(test.json(&options(INSPECT, range))["tools"], 1);
+    for conflict in [
+        duplicate.replace("true", "false"),
+        duplicate.replace("function_call_output", "custom_tool_call_output"),
+    ] {
+        test.write(&format!("{source}\n{conflict}"));
+        for cmd in [INSPECT, IMPORT] {
+            for bounds in [&[][..], &range[..]] {
+                let out = test.command(&options(cmd, bounds));
+                assert_eq!(out.status.code(), Some(2), "{out:?}");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("工具结果") && stderr.contains("冲突"),
+                    "{out:?}"
+                );
+                assert!(!stderr.contains("SECRET"), "{out:?}");
+            }
+        }
+        assert_eq!(fs::read(&test.run).unwrap(), original);
+    }
+}
+
+#[test]
+fn only_fully_observed_token_subsets_are_totals() {
+    let test = Desktop::new();
+    let first = r#"{"ordinal":0,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":10,"cached_input_tokens":3,"cache_write_input_tokens":2,"output_tokens":6,"reasoning_output_tokens":4}}}"#;
+    let second = r#"{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":20,"output_tokens":8}}}"#;
+    test.write(&format!("{first}\n{second}"));
+    assert_eq!(test.json(IMPORT)["events_written"], 2);
+    let report = test.json(TASK);
+    assert_eq!(report["input_tokens"], 30);
+    assert_eq!(report["output_tokens"], 14);
+    assert_eq!(report["total_tokens"], 44);
+    assert_eq!(report.get("cache_read_input_tokens"), Some(&Value::Null));
+    assert_eq!(report.get("cache_write_input_tokens"), Some(&Value::Null));
+    assert_eq!(report.get("reasoning_output_tokens"), Some(&Value::Null));
+
+    // A missing field affects its own dimension. An explicit zero is evidence.
+    let known_zero = Desktop::new();
+    let second = second.replace(
+        "\"output_tokens\":8",
+        "\"cached_input_tokens\":0,\"output_tokens\":8,\"reasoning_output_tokens\":0",
+    );
+    known_zero.write(&format!("{first}\n{second}"));
+    known_zero.json(IMPORT);
+    let report = known_zero.json(TASK);
+    assert_eq!(report["cache_read_input_tokens"], 3);
+    assert_eq!(report["reasoning_output_tokens"], 4);
+    assert!(report["cache_write_input_tokens"].is_null());
 }
 
 #[test]

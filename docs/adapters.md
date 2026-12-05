@@ -46,16 +46,20 @@ fails before writes.
 | `token_usage_record.usage` | One request delta per distinct response. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
 | `event_msg` with `type = token_count` | Uncovered growth of `info.total_token_usage` is a Run usage summary. It contributes no request or effort count. `last_token_usage`, `turn_token_usage` and `thread_token_usage` are never added. |
 | `response_item` | `function_call` and `custom_tool_call` pair with their corresponding outputs by `call_id`, even out of order. The call position selects the tool. Its result may arrive beyond the upper bound. |
+| `response_item` with `type = web_search_call` | One observed search with a structured status when available. The search action stays private. Its start time is unknown. |
+| Other known native tool calls | Local shell, tool search and image generation are counted with the `unsupported_tool_type` gap. Their outcome stays unknown. |
 
 Earlier context, responses and cumulative high-water marks are read without
-charging the prefix. The session counter spans model changes. Detailed
-responses advance the covered amount so repeated, lagging or matching
-snapshots add nothing. When a resumed slice has no preceding baseline, an
+charging the prefix. The overlap check includes the prefix. The session
+counter spans model changes. Detailed responses advance the covered amount
+so repeated, lagging or matching snapshots add nothing. In a fresh session
+the first snapshot can supply growth beyond the responses already counted.
+When a resumed slice has no preceding baseline, an
 unexplained first cumulative total establishes the baseline. The report
 preserves observed increments and flags `missing_initial_baseline`. A selected
 snapshot followed by potentially overlapping response evidence needs a later
 total covering both increments. On `ambiguous_usage_overlap`, wait for that
-evidence and verify the Run boundary before retrying.
+evidence and include the confirming snapshot within the upper bound when retrying.
 
 Keep the same lower bound, source and producer on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.
@@ -64,8 +68,10 @@ tool results then produce partial records. A truncated JSON line still fails
 validation when finalized.
 
 Only structured result outcomes can establish tool status. The text of a
-result and the call's generation status cannot establish success. Unknown
-outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
+result and the call's generation status cannot establish success. A repeated
+paired result with the same type and outcome counts once. A type or outcome
+conflict aborts both preview and import, including results after the bound.
+Unknown outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
 dataset validators before sharing these records.** Earlier v1 readers reject
 this enum value. Existing v1 records remain readable.
 

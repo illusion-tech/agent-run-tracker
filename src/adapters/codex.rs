@@ -37,6 +37,16 @@ pub struct DesktopFilter {
     pub finalize: bool,
 }
 
+impl DesktopFilter {
+    fn after_range(&self, ordinal: u64) -> bool {
+        self.to_ordinal.is_some_and(|max| ordinal > max)
+    }
+
+    fn includes(&self, ordinal: u64) -> bool {
+        !self.after_range(ordinal) && ordinal >= self.from_ordinal.unwrap_or(0)
+    }
+}
+
 /// Non-sensitive diagnostics shared by preview and import.
 #[derive(Debug, Default, Serialize)]
 pub struct Diagnostics {

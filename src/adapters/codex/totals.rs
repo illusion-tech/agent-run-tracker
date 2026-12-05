@@ -18,7 +18,6 @@ pub(super) struct Totals {
     coverage: Coverage,
     covered: NormalizedUsage,
     saw_snapshot: bool,
-    saw_response: bool,
 }
 
 impl Totals {
@@ -49,7 +48,6 @@ impl Totals {
             &mut c.reasoning_output_tokens,
             usage.reasoning_output_tokens,
         )?;
-        self.saw_response = true;
         if matches!(self.coverage, Coverage::SnapshotOnlyGrowth) {
             self.coverage = Coverage::AwaitingConfirmation;
         }
@@ -60,7 +58,6 @@ impl Totals {
         &mut self,
         total: NormalizedUsage,
         fresh: bool,
-        selected: bool,
     ) -> Result<Option<(NormalizedUsage, bool)>, String> {
         total.validate_subset_invariants()?;
         if [
@@ -90,20 +87,18 @@ impl Totals {
         }
         // A first observation in a resumed slice can include old consumption.
         // Keep it only as a baseline. Responses remain valid independently.
-        let zero_origin = first && fresh && !self.saw_response;
-        let unknown_origin = first && !zero_origin;
+        let zero_origin = first && fresh;
+        let unknown_origin = first && !fresh;
         let mut missing = false;
         let mut advance = |prev: &mut Option<u64>, next: Option<u64>, primary: bool| {
             let next = next?;
             let before = *prev;
             *prev = Some(before.unwrap_or(0).max(next));
-            if zero_origin {
-                Some(next)
-            } else if unknown_origin || before.is_none() {
+            if unknown_origin || (!zero_origin && before.is_none()) {
                 missing |= primary && next > before.unwrap_or(0);
                 None
             } else {
-                Some(next.saturating_sub(before?))
+                Some(next.saturating_sub(before.unwrap_or(0)))
             }
         };
         let mut delta = NormalizedUsage {
@@ -126,9 +121,11 @@ impl Totals {
             ),
         };
         let grew = delta.input_tokens.unwrap_or(0) > 0 || delta.output_tokens.unwrap_or(0) > 0;
-        if !selected || (!grew && !missing) {
+        if !grew && !missing {
             return Ok(None);
         }
+        // Prefix snapshots take the same path as selected snapshots. Changing
+        // the output range must not change whether a later response overlaps.
         if grew && !matches!(self.coverage, Coverage::AwaitingConfirmation) {
             self.coverage = Coverage::SnapshotOnlyGrowth;
         }
