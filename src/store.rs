@@ -1,5 +1,6 @@
 //! JSONL 事实源写入与本地派生 SQLite（`telemetry.db`）幂等归并查询。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,14 +168,31 @@ pub fn prepare_events_for_run_file_checked(
     events: &[EventEnvelope],
     check_existing: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<PreparedRunAppend, String> {
+    prepare_events_for_run_file_with(data_repo_root, repo_name, year_month, run_id, |existing| {
+        check_existing(existing)?;
+        Ok(Cow::Borrowed(events))
+    })
+}
+
+/// Prepare an append chosen from the destination's locked contents.
+///
+/// # Errors
+/// Returns source read, selection and append-preflight errors.
+pub fn prepare_events_for_run_file_with<'a>(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+    select_events: impl FnOnce(&str) -> Result<Cow<'a, [EventEnvelope]>, String>,
+) -> Result<PreparedRunAppend, String> {
     let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
     let existing = match fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("读取已有 JSONL {} 失败: {err}", path.display())),
     };
-    check_existing(&existing)?;
-    prepare_events(path, run_id, events, &existing)
+    let events = select_events(&existing)?;
+    prepare_events(path, run_id, &events, &existing)
 }
 
 fn prepare_events(
@@ -733,6 +751,20 @@ impl TelemetryDb {
                     completeness TEXT NOT NULL,
                     gap_reason TEXT
                 );
+                CREATE TABLE IF NOT EXISTS desktop_usage (
+                    run_id TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    has_summary INTEGER NOT NULL,
+                    completeness TEXT NOT NULL,
+                    gap_reason TEXT,
+                    input_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_write_input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    reasoning_output_tokens INTEGER,
+                    PRIMARY KEY (run_id, producer)
+                );
                 CREATE TABLE IF NOT EXISTS pr_reviews (
                     repo TEXT NOT NULL,
                     pr_number INTEGER NOT NULL,
@@ -749,10 +781,23 @@ impl TelemetryDb {
                     unresolved_reason TEXT,
                     PRIMARY KEY (run_id, original_oid)
                 );
+                CREATE TEMP VIEW projected_requests AS
+                    SELECT r.* FROM requests r
+                    WHERE NOT (r.source = 'codex_desktop_jsonl' AND r.scope = 'run_self' AND EXISTS (
+                        SELECT 1 FROM desktop_usage d WHERE d.run_id = r.run_id
+                          AND instr(r.request_id, d.run_id || ':codex_desktop_jsonl:' || d.producer || ':ord:') = 1
+                    ))
+                    UNION ALL
+                    SELECT run_id || ':desktop_usage:' || producer, run_id, NULL,
+                           'codex_desktop_jsonl', 'unknown', NULL, 'run_self', 'delta',
+                           completeness, gap_reason, COALESCE(instr(gap_reason, 'missing_initial_baseline') > 0, 0),
+                           NULL, NULL, NULL, input_tokens, cache_read_input_tokens,
+                           cache_write_input_tokens, output_tokens, reasoning_output_tokens
+                    FROM desktop_usage WHERE has_summary;
                 CREATE TEMP VIEW run_coverage AS
                     WITH gaps AS (
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
-                        FROM requests WHERE completeness != 'complete'
+                        FROM projected_requests WHERE completeness != 'complete'
                         UNION
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
@@ -1086,6 +1131,49 @@ impl TelemetryDb {
                         ],
                     )
                     .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
+            }
+            EventPayload::DesktopUsage {
+                revision,
+                usage,
+                provenance,
+                ..
+            } => {
+                let revision =
+                    i64::try_from(*revision).map_err(|_| "Codex Desktop 修订序号溢出")?;
+                let tokens = usage.as_ref().cloned().unwrap_or_default();
+                self.conn
+                    .execute(
+                        "INSERT INTO desktop_usage (
+                        run_id, producer, revision, has_summary, completeness, gap_reason,
+                        input_tokens, cache_read_input_tokens, cache_write_input_tokens,
+                        output_tokens, reasoning_output_tokens
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT(run_id, producer) DO UPDATE SET
+                        revision = excluded.revision,
+                        has_summary = excluded.has_summary,
+                        completeness = excluded.completeness,
+                        gap_reason = excluded.gap_reason,
+                        input_tokens = excluded.input_tokens,
+                        cache_read_input_tokens = excluded.cache_read_input_tokens,
+                        cache_write_input_tokens = excluded.cache_write_input_tokens,
+                        output_tokens = excluded.output_tokens,
+                        reasoning_output_tokens = excluded.reasoning_output_tokens
+                    WHERE desktop_usage.revision < excluded.revision",
+                        params![
+                            event.run_id,
+                            provenance.producer_instance_id,
+                            revision,
+                            usage.is_some(),
+                            completeness_str(provenance.completeness),
+                            provenance.gap_reason,
+                            tokens.input_tokens.map(|v| v as i64),
+                            tokens.cache_read_input_tokens.map(|v| v as i64),
+                            tokens.cache_write_input_tokens.map(|v| v as i64),
+                            tokens.output_tokens.map(|v| v as i64),
+                            tokens.reasoning_output_tokens.map(|v| v as i64)
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Codex Desktop 用量失败: {err}"))?;
             }
             EventPayload::ToolCallCompleted {
                 tool_call_id,
@@ -1561,7 +1649,7 @@ impl TelemetryDb {
                             request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                             output_tokens, reasoning_output_tokens, gap_reason
-                     FROM requests WHERE run_id = ?1",
+                     FROM projected_requests WHERE run_id = ?1",
                 )
                 .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
             let rows = rstmt

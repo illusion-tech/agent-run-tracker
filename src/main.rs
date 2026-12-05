@@ -7,7 +7,7 @@
 
 mod run_end;
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::{
     AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, PrReworkSummary, RunListRow,
     TaskSummary, TelemetryDb, acquire_run_write_lock, check_other_run_records,
-    commit_prepared_run_append, prepare_events_for_run_file, prepare_events_for_run_file_checked,
+    commit_prepared_run_append, prepare_events_for_run_file, prepare_events_for_run_file_with,
     resolve_run_file, write_pr_sync_file, write_task_closure_file,
 };
 use agent_run_tracker::validate::validate_data_repo;
@@ -971,13 +971,12 @@ impl RunTarget {
         events: &[EventEnvelope],
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<AppendBatchStats, CliError> {
-        self.append_checked(events, |_| Ok(()), before_commit)
+        self.append_checked(|_| Ok(Cow::Borrowed(events)), before_commit)
     }
 
-    fn append_checked(
+    fn append_checked<'a>(
         &self,
-        events: &[EventEnvelope],
-        check_existing: impl FnOnce(&str) -> Result<(), String>,
+        select_events: impl FnOnce(&str) -> Result<Cow<'a, [EventEnvelope]>, String>,
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<AppendBatchStats, CliError> {
         let Self {
@@ -990,16 +989,15 @@ impl RunTarget {
         if let Some(active) = active {
             let run = ExistingRun::open(root, repo, month, id)?;
             run_end::check_active_record(&run, active)?;
-            check_existing(run.contents()).map_err(CliError::Validation)?;
-            let prepared = run.prepare(events).map_err(CliError::Validation)?;
+            let events = select_events(run.contents()).map_err(CliError::Validation)?;
+            let prepared = run.prepare(&events).map_err(CliError::Validation)?;
             before_commit()?;
             Ok(prepared.commit()?)
         } else {
             // 显式 --run 保留按指定目标建档的行为。
             let _lock = acquire_run_write_lock(root, repo, month, id)?;
-            let prepared =
-                prepare_events_for_run_file_checked(root, repo, month, id, events, check_existing)
-                    .map_err(CliError::Validation)?;
+            let prepared = prepare_events_for_run_file_with(root, repo, month, id, select_events)
+                .map_err(CliError::Validation)?;
             before_commit()?;
             Ok(commit_prepared_run_append(&prepared)?)
         }
@@ -1153,10 +1151,16 @@ fn read_codex(
     producer: &str,
     counter_start: &str,
     filter: &codex::DesktopFilter,
+    importing: bool,
 ) -> Result<(Vec<EventEnvelope>, codex::Diagnostics), CliError> {
     let file =
         fs::File::open(file).map_err(|err| format!("无法打开 Codex 日志 ({})", err.kind()))?;
-    codex::read_codex_jsonl(
+    let read = if importing {
+        codex::read_codex_for_import
+    } else {
+        codex::read_codex_jsonl
+    };
+    read(
         run,
         session,
         producer,
@@ -1223,7 +1227,15 @@ fn handle_ingest(
                 finalize,
             };
             let parse = |producer: &str| {
-                read_codex(&file, run_id, &sess, producer, &counter_start, &filter)
+                read_codex(
+                    &file,
+                    run_id,
+                    &sess,
+                    producer,
+                    &counter_start,
+                    &filter,
+                    true,
+                )
             };
             let (mut events, mut diagnostics) = parse(&effective_producer_id)?;
             let desktop_lock = (diagnostics.source == Some(codex::DESKTOP_SOURCE))
@@ -1242,31 +1254,35 @@ fn handle_ingest(
                     should_persist_producer = false;
                 }
             }
-            let mut source_producers = BTreeSet::new();
-            if diagnostics.needs_usage_check() {
-                source_producers = codex_source_producers(&file)?;
-                source_producers.insert(effective_producer_id.clone());
-                let path = resolve_run_file(&target.root, &target.repo, &target.month, run_id)?;
-                check_other_run_records(&target.root, &target.repo, &path, |existing| {
-                    diagnostics.check_existing_usage(&source_producers, None, existing)
-                })
-                .map_err(CliError::Validation)?;
-            }
-            events.extend(diagnostics.take_coverage_confirmations());
             let stats = target.append_checked(
-                &events,
                 |existing| {
-                    diagnostics.check_existing_usage(
-                        &source_producers,
-                        Some(&effective_producer_id),
-                        existing,
-                    )
+                    if desktop_lock.is_some() {
+                        if let Some(projection) = diagnostics.prepare_desktop_usage(
+                            &filter,
+                            run_id,
+                            &effective_producer_id,
+                            existing,
+                        )? {
+                            events.push(projection);
+                        }
+                        let mut producers = codex_source_producers(&file)?;
+                        producers.remove(&effective_producer_id);
+                        if !producers.is_empty() {
+                            diagnostics.check_other_desktop_usage(&filter, &producers, existing)?;
+                        }
+                        producers.insert(effective_producer_id.clone());
+                        let path =
+                            resolve_run_file(&target.root, &target.repo, &target.month, run_id)?;
+                        check_other_run_records(&target.root, &target.repo, &path, |record| {
+                            diagnostics.check_other_desktop_usage(&filter, &producers, record)
+                        })?;
+                    }
+                    Ok(Cow::Owned(events))
                 },
                 || {
                     if should_persist_producer {
                         persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
-                    } else if !uses_default_producer && desktop_lock.is_some() && !events.is_empty()
-                    {
+                    } else if !uses_default_producer && desktop_lock.is_some() {
                         let association = format!("codex-desktop:{effective_producer_id}");
                         persist_producer_id(run_id, &association, &file, &effective_producer_id)?;
                     }
@@ -1470,6 +1486,7 @@ fn handle_ingest(
                             to_ordinal,
                             finalize,
                         },
+                        false,
                     )?;
                     diagnostics = Some(diag);
                     events

@@ -14,10 +14,7 @@ use crate::schema::{
 };
 
 use super::totals::{INCOMPLETE_FIELDS, Totals};
-use super::{
-    CodexUsage, DESKTOP_COVERAGE_CONFIRMATION_SUFFIX, DESKTOP_COVERAGE_SUFFIX, DesktopFilter,
-    Diagnostics,
-};
+use super::{CodexUsage, DESKTOP_COVERAGE_SUFFIX, DesktopFilter, Diagnostics};
 
 pub const SOURCE_NAME: &str = "codex_desktop_jsonl";
 const ADAPTER_VERSION: &str = "codex-desktop-0.1";
@@ -140,7 +137,6 @@ struct Position {
 enum UsageKind {
     Response,
     SnapshotSummary,
-    CoverageConfirmation,
 }
 
 struct Call {
@@ -577,20 +573,17 @@ impl<'a> Rollout<'a> {
         if let Some(effort) = &context.effort {
             label(effort)?;
         }
-        if kind != UsageKind::CoverageConfirmation {
-            if raw == "unknown" {
-                gaps.push("missing_model");
-            }
-            if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
-                gaps.push("missing_usage");
-            }
-            if at.ms.is_none() {
-                gaps.push("missing_timestamp");
-            }
+        if raw == "unknown" {
+            gaps.push("missing_model");
+        }
+        if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
+            gaps.push("missing_usage");
+        }
+        if at.ms.is_none() {
+            gaps.push("missing_timestamp");
         }
         let mut ingest_event_id = self.id(at);
         let suffix = match kind {
-            UsageKind::CoverageConfirmation => Some(DESKTOP_COVERAGE_CONFIRMATION_SUFFIX),
             UsageKind::SnapshotSummary if !self.filter.includes(at.ordinal) => {
                 Some(DESKTOP_COVERAGE_SUFFIX)
             }
@@ -602,7 +595,7 @@ impl<'a> Rollout<'a> {
         }
         let scope = match kind {
             UsageKind::Response => MetricScope::Request,
-            UsageKind::SnapshotSummary | UsageKind::CoverageConfirmation => MetricScope::RunSelf,
+            UsageKind::SnapshotSummary => MetricScope::RunSelf,
         };
         let mut event = self.envelope(
             at,
@@ -678,49 +671,38 @@ impl<'a> Rollout<'a> {
         self,
         events: &mut Vec<EventEnvelope>,
         diag: &mut Diagnostics,
+        defer_usage: bool,
     ) -> Result<(), String> {
-        let projection = self.totals.project(self.first.unwrap_or(0), self.filter)?;
-        diag.snapshot_audit = projection.audit;
-        for summary in projection.summaries {
-            let (at, context) = self
-                .snapshots
-                .get(&summary.ordinal)
-                .ok_or("累计用量归并结果缺少来源快照")?;
-            let mut gaps = vec!["missing_response_records"];
-            if summary.missing_baseline {
-                gaps.push("missing_initial_baseline");
+        if !defer_usage {
+            let projection = self.totals.project(self.first.unwrap_or(0), self.filter)?;
+            diag.snapshot_audit = projection.audit;
+            for summary in projection.summaries {
+                let (at, context) = self
+                    .snapshots
+                    .get(&summary.ordinal)
+                    .ok_or("累计用量归并结果缺少来源快照")?;
+                let mut gaps = vec!["missing_response_records"];
+                if summary.missing_baseline {
+                    gaps.push("missing_initial_baseline");
+                }
+                if summary.unattributed {
+                    gaps.push("unattributed_snapshot_usage");
+                }
+                gaps.extend(
+                    INCOMPLETE_FIELDS
+                        .into_iter()
+                        .zip(summary.incomplete)
+                        .filter_map(|(reason, partial)| partial.then_some(reason)),
+                );
+                events.push(self.usage_event(
+                    *at,
+                    summary.usage,
+                    context,
+                    None,
+                    UsageKind::SnapshotSummary,
+                    gaps,
+                )?);
             }
-            if summary.unattributed {
-                gaps.push("unattributed_snapshot_usage");
-            }
-            gaps.extend(
-                INCOMPLETE_FIELDS
-                    .into_iter()
-                    .zip(summary.incomplete)
-                    .filter_map(|(reason, partial)| partial.then_some(reason)),
-            );
-            events.push(self.usage_event(
-                *at,
-                summary.usage,
-                context,
-                None,
-                UsageKind::SnapshotSummary,
-                gaps,
-            )?);
-        }
-        for ordinal in projection.confirmed_coverage {
-            let (at, _) = self
-                .snapshots
-                .get(&ordinal)
-                .ok_or("用量覆盖确认缺少来源快照")?;
-            diag.coverage_confirmations.push(self.usage_event(
-                *at,
-                NormalizedUsage::default(),
-                &Context::default(),
-                None,
-                UsageKind::CoverageConfirmation,
-                Vec::new(),
-            )?);
         }
         diag.first_ordinal = self.first;
         diag.last_ordinal = self.last;
@@ -746,6 +728,9 @@ impl<'a> Rollout<'a> {
                 diag.gap_reasons
                     .extend(reasons.split(',').map(str::to_owned));
             }
+        }
+        if defer_usage {
+            diag.desktop_totals = Some(self.totals);
         }
         Ok(())
     }

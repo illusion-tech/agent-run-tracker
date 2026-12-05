@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::adapters::codex::DESKTOP_SOURCE;
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -19,7 +20,9 @@ use crate::redaction::{
     check_raw_public_task_json,
 };
 use crate::run_id::validate_run_id;
-use crate::schema::{EventEnvelope, EventPayload, SCHEMA_VERSION, TaskClosureRecord};
+use crate::schema::{
+    EventEnvelope, EventPayload, MetricMode, MetricScope, SCHEMA_VERSION, TaskClosureRecord,
+};
 use crate::store::parse_pr_source;
 
 #[derive(Debug, Default)]
@@ -141,6 +144,56 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 report
                     .errors
                     .push(format!("{}:{line_no}: {err}", file.display()));
+            }
+            if let EventPayload::DesktopUsage {
+                revision,
+                source_last_ordinal,
+                ranges,
+                credits,
+                usage,
+                provenance,
+            } = &event.payload
+            {
+                let producer = &provenance.producer_instance_id;
+                let expected = format!(
+                    "{DESKTOP_SOURCE}:{producer}:usage:{}:{revision}",
+                    event.run_id
+                );
+                if *revision == 0
+                    || i64::try_from(*revision).is_err()
+                    || event.ingest_event_id != expected
+                    || provenance.source != DESKTOP_SOURCE
+                    || provenance.scope != MetricScope::RunSelf
+                    || provenance.metric_mode != MetricMode::Delta
+                    || ranges.is_empty()
+                    || ranges
+                        .iter()
+                        .any(|range| range.first > range.last || range.last > *source_last_ordinal)
+                    || ranges
+                        .windows(2)
+                        .any(|pair| pair[1].first <= pair[0].last.saturating_add(1))
+                    || credits.iter().any(|credit| {
+                        credit.tokens == 0
+                            || i64::try_from(credit.tokens).is_err()
+                            || !credit.interval.includes(credit.snapshot)
+                            || !ranges.iter().any(|range| {
+                                range.includes(credit.interval.first)
+                                    && range.includes(credit.interval.last)
+                            })
+                    })
+                {
+                    report.errors.push(format!(
+                        "{}:{line_no}: Codex Desktop 用量修订或选区无效",
+                        file.display()
+                    ));
+                }
+                if let Some(usage) = usage
+                    && let Err(err) = usage.validate_subset_invariants()
+                {
+                    report
+                        .errors
+                        .push(format!("{}:{line_no}: {err}", file.display()));
+                }
             }
             if let EventPayload::ToolCallCompleted { attempt_count, .. } = &event.payload
                 && *attempt_count == 0
