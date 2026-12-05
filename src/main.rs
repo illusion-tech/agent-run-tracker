@@ -1252,6 +1252,7 @@ fn handle_ingest(
                 })
                 .map_err(CliError::Validation)?;
             }
+            events.extend(diagnostics.take_coverage_confirmations());
             let stats = target.append_checked(
                 &events,
                 |existing| {

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
-use crate::adapters::codex::{DESKTOP_COVERAGE_SUFFIX, DESKTOP_SOURCE};
+use crate::adapters::codex::{
+    DESKTOP_COVERAGE_CONFIRMATION_SUFFIX, DESKTOP_COVERAGE_SUFFIX, DESKTOP_SOURCE,
+    complete_summary_usage,
+};
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{
     SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
@@ -210,6 +213,12 @@ fn prepare_events(
     let mut to_write = Vec::new();
     let mut skipped_duplicates = 0usize;
     for event in events {
+        if let Some(anchor) = desktop_coverage_confirmation(event)
+            && !seen_events.contains_key(&format!("{anchor}{DESKTOP_COVERAGE_SUFFIX}{run_id}"))
+        {
+            // A fresh Run built from the full file has no gap to retire.
+            continue;
+        }
         if let Some(existing) = seen_events.get(&event.ingest_event_id) {
             if existing == event {
                 skipped_duplicates += 1;
@@ -230,6 +239,19 @@ fn prepare_events(
         to_write,
         skipped_duplicates,
     })
+}
+
+fn desktop_coverage_confirmation(event: &EventEnvelope) -> Option<&str> {
+    let EventPayload::RequestCompleted { provenance, .. } = &event.payload else {
+        return None;
+    };
+    if provenance.source != DESKTOP_SOURCE || provenance.scope != MetricScope::RunSelf {
+        return None;
+    }
+    event.ingest_event_id.strip_suffix(&format!(
+        "{DESKTOP_COVERAGE_CONFIRMATION_SUFFIX}{}",
+        event.run_id
+    ))
 }
 
 /// 构造标准布局的 Run 路径，不访问磁盘。读写已有目录请使用 [`resolve_run_file`]。
@@ -598,6 +620,21 @@ pub struct TelemetryDb {
     differ: CounterStreamDiffer,
 }
 
+#[derive(Clone)]
+struct UsageObservation {
+    observed: NormalizedUsage,
+    complete: NormalizedUsage,
+}
+
+impl From<NormalizedUsage> for UsageObservation {
+    fn from(usage: NormalizedUsage) -> Self {
+        Self {
+            complete: usage.clone(),
+            observed: usage,
+        }
+    }
+}
+
 impl TelemetryDb {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent()
@@ -934,10 +971,29 @@ impl TelemetryDb {
             } => {
                 if provenance.source == DESKTOP_SOURCE && provenance.scope == MetricScope::RunSelf {
                     let suffix = format!("{DESKTOP_COVERAGE_SUFFIX}{}", event.run_id);
+                    if let Some(anchor) = desktop_coverage_confirmation(event) {
+                        let gap_id = format!("{}:{anchor}{suffix}", event.run_id);
+                        self.conn
+                            .execute(
+                                "DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2",
+                                params![gap_id, event.run_id],
+                            )
+                            .map_err(|err| format!("确认 Codex Desktop 用量覆盖失败: {err}"))?;
+                        return Ok(());
+                    }
                     if let Some(summary_id) = request_id.strip_suffix(&suffix) {
+                        let anchor = event
+                            .ingest_event_id
+                            .strip_suffix(&suffix)
+                            .unwrap_or(&event.ingest_event_id);
+                        let confirmation_id = format!(
+                            "{anchor}{DESKTOP_COVERAGE_CONFIRMATION_SUFFIX}{}",
+                            event.run_id
+                        );
                         let covered = self.conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM requests WHERE request_id = ?1 AND run_id = ?2)",
-                            params![summary_id, event.run_id],
+                            "SELECT EXISTS(SELECT 1 FROM requests WHERE request_id = ?1 AND run_id = ?2)
+                                 OR EXISTS(SELECT 1 FROM ingested_events WHERE ingest_event_id = ?3)",
+                            params![summary_id, event.run_id, confirmation_id],
                             |row| row.get::<_, bool>(0),
                         ).map_err(|err| format!("查询 Codex Desktop 用量覆盖失败: {err}"))?;
                         if covered {
@@ -1484,8 +1540,8 @@ impl TelemetryDb {
             }
         }
 
-        let mut per_run_self_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
-        let mut per_run_tree_requests: BTreeMap<&str, Vec<NormalizedUsage>> = BTreeMap::new();
+        let mut per_run_self_requests: BTreeMap<&str, Vec<UsageObservation>> = BTreeMap::new();
+        let mut per_run_tree_requests: BTreeMap<&str, Vec<UsageObservation>> = BTreeMap::new();
         let mut per_run_tree_costs: BTreeMap<&str, f64> = BTreeMap::new();
         let mut per_run_self_costs: BTreeMap<&str, f64> = BTreeMap::new();
         let mut per_run_api_duration_ms: BTreeMap<&str, u64> = BTreeMap::new();
@@ -1504,7 +1560,7 @@ impl TelemetryDb {
                             model_id, COALESCE(effective_effort, 'unspecified'),
                             request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
-                            output_tokens, reasoning_output_tokens
+                            output_tokens, reasoning_output_tokens, gap_reason
                      FROM requests WHERE run_id = ?1",
                 )
                 .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
@@ -1522,12 +1578,21 @@ impl TelemetryDb {
                     let run_api_duration_ms: Option<u64> =
                         row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
                     let cost_usd: Option<f64> = row.get(9)?;
-                    let usage = NormalizedUsage {
+                    let observed = NormalizedUsage {
                         input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
                         output_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
                         reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                    };
+                    let usage = if source == DESKTOP_SOURCE && scope == "run_self" {
+                        let gap_reason: Option<String> = row.get(15)?;
+                        UsageObservation {
+                            complete: complete_summary_usage(&observed, gap_reason.as_deref()),
+                            observed,
+                        }
+                    } else {
+                        observed.into()
                     };
                     Ok((
                         source,
@@ -1658,7 +1723,7 @@ impl TelemetryDb {
                         || r.summary_usage.output_tokens.is_some()))
         };
 
-        let mut usages_to_sum: Vec<NormalizedUsage> = Vec::new();
+        let mut usages_to_sum: Vec<UsageObservation> = Vec::new();
         let mut suppressed_descendants: HashSet<&str> = HashSet::new();
         let mut included_run_ids: HashSet<&str> = HashSet::new();
         let mut uncertain_coverage = false;
@@ -1690,7 +1755,7 @@ impl TelemetryDb {
                 {
                     usages_to_sum.extend(tree_reqs.iter().cloned());
                 } else {
-                    usages_to_sum.push(r.summary_usage.clone());
+                    usages_to_sum.push(r.summary_usage.clone().into());
                 }
                 included_run_ids.insert(id);
                 if any_desc_has_detail {
@@ -1719,7 +1784,7 @@ impl TelemetryDb {
                 && (r.summary_usage.input_tokens.is_some()
                     || r.summary_usage.output_tokens.is_some())
             {
-                usages_to_sum.push(r.summary_usage.clone());
+                usages_to_sum.push(r.summary_usage.clone().into());
                 included_run_ids.insert(id);
             }
         }
@@ -1727,7 +1792,7 @@ impl TelemetryDb {
         let sum_opt = |extract: fn(&NormalizedUsage) -> Option<u64>| -> Option<u64> {
             let mut acc: Option<u64> = None;
             for u in &usages_to_sum {
-                if let Some(v) = extract(u) {
+                if let Some(v) = extract(&u.observed) {
                     acc = Some(acc.unwrap_or(0) + v);
                 }
             }
@@ -1750,7 +1815,7 @@ impl TelemetryDb {
             if any_included_missing_baseline || usages_to_sum.is_empty() {
                 return None;
             }
-            usages_to_sum.iter().map(field).sum()
+            usages_to_sum.iter().map(|u| field(&u.complete)).sum()
         };
         let input_tokens = full_total(|u| u.input_tokens);
         let output_tokens = full_total(|u| u.output_tokens);

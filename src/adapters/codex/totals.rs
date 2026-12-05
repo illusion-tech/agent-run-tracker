@@ -8,6 +8,13 @@ use super::DesktopFilter;
 
 const FIELD_COUNT: usize = 5;
 const OVERLAP: &str = "ambiguous_usage_overlap";
+pub(super) const INCOMPLETE_FIELDS: [&str; FIELD_COUNT] = [
+    "incomplete_input_tokens",
+    "incomplete_output_tokens",
+    "incomplete_cache_read_input_tokens",
+    "incomplete_cache_write_input_tokens",
+    "incomplete_reasoning_output_tokens",
+];
 
 type Fields = [Option<u64>; FIELD_COUNT];
 
@@ -38,6 +45,21 @@ fn usage(fields: Fields) -> NormalizedUsage {
     }
 }
 
+/// Read the exact fields of a Desktop summary separately from its observed
+/// lower bounds. Older summary records already use null for unknown fields.
+pub(crate) fn complete_summary_usage(
+    observed: &NormalizedUsage,
+    gaps: Option<&str>,
+) -> NormalizedUsage {
+    let mut exact = fields(observed);
+    for gap in gaps.into_iter().flat_map(|gaps| gaps.split(',')) {
+        if let Some(field) = INCOMPLETE_FIELDS.iter().position(|&field| field == gap) {
+            exact[field] = None;
+        }
+    }
+    usage(exact)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Response,
@@ -61,6 +83,7 @@ struct Span {
     field: usize,
     count: Option<u64>,
     gap: Option<Gap>,
+    shares_resume_overlap: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +98,7 @@ pub(super) struct Summary {
     pub usage: NormalizedUsage,
     pub missing_baseline: bool,
     pub unattributed: bool,
+    pub incomplete: [bool; FIELD_COUNT],
     credits: Vec<(usize, u64)>,
 }
 
@@ -146,6 +170,14 @@ fn is_positive(count: Option<u64>) -> bool {
 pub(super) struct Projection {
     pub summaries: Vec<Summary>,
     pub audit: Option<SnapshotAudit>,
+    pub confirmed_coverage: Vec<u64>,
+}
+
+#[derive(Default)]
+struct Reconciled {
+    spans: Vec<Span>,
+    overlap_budget: [u64; FIELD_COUNT],
+    closed_windows: BTreeMap<u64, (u64, u64)>,
 }
 
 #[derive(Default)]
@@ -197,14 +229,14 @@ impl Totals {
         first_ordinal: u64,
         filter: &DesktopFilter,
     ) -> Result<Projection, String> {
-        let mut spans = Vec::new();
+        let mut reconciled = Reconciled::default();
         if self.zero_origin.is_some() {
             for field in 0..FIELD_COUNT {
-                self.reconcile_field(field, first_ordinal, filter, &mut spans)?;
+                self.reconcile_field(field, first_ordinal, filter, &mut reconciled)?;
             }
         }
 
-        let summaries = summarize(&spans, filter)?;
+        let summaries = summarize(reconciled.project_spans(filter)?)?;
         let responses: BTreeSet<_> = self
             .evidence
             .iter()
@@ -216,20 +248,21 @@ impl Totals {
                 .iter()
                 .any(|summary| fields(&summary.usage).into_iter().any(is_positive))
         {
-            let canonical = summarize(&spans, &DesktopFilter::default())?
-                .into_iter()
-                .map(|summary| (summary.ordinal, summary))
-                .collect();
+            let full_spans = reconciled.project_spans(&DesktopFilter::default())?;
             // A selected interval can end before a later field disclosure
             // groups otherwise independent readings in the full projection.
             let mut by_snapshot = BTreeMap::new();
-            for span in &spans {
+            for span in &full_spans {
                 if let Some(count) = span.count.filter(|&count| count > 0) {
                     by_snapshot
                         .entry(span.anchor)
                         .or_insert([None; FIELD_COUNT])[span.field] = Some(count);
                 }
             }
+            let canonical = summarize(full_spans)?
+                .into_iter()
+                .map(|summary| (summary.ordinal, summary))
+                .collect();
             Some(SnapshotAudit {
                 canonical,
                 by_snapshot,
@@ -246,7 +279,23 @@ impl Totals {
         } else {
             None
         };
-        Ok(Projection { summaries, audit })
+        let confirmed_coverage = reconciled
+            .closed_windows
+            .iter()
+            .filter_map(|(&anchor, &(first, last))| {
+                let has_residual = reconciled.spans.iter().any(|span| {
+                    span.first <= last
+                        && span.last >= first
+                        && (is_positive(span.count) || span.gap.is_some())
+                });
+                (!has_residual).then_some(anchor)
+            })
+            .collect();
+        Ok(Projection {
+            summaries,
+            audit,
+            confirmed_coverage,
+        })
     }
 
     fn reconcile_field(
@@ -254,7 +303,7 @@ impl Totals {
         field: usize,
         first_ordinal: u64,
         filter: &DesktopFilter,
-        result: &mut Vec<Span>,
+        result: &mut Reconciled,
     ) -> Result<(), String> {
         let mut origin = (self.zero_origin == Some(true)).then_some(0);
         let mut last_reading = None;
@@ -286,6 +335,16 @@ impl Totals {
                 // The first reading may still be catching up to responses
                 // we've already counted, even if their full usage is known.
                 unresolved_at_baseline = detailed > 0 || omitted_detail;
+                if unresolved_at_baseline {
+                    // Every observable response could overlap the counter
+                    // increase, including responses published after a reading.
+                    result.overlap_budget[field] = self
+                        .evidence
+                        .iter()
+                        .filter(|ev| ev.source == Source::Response)
+                        .filter_map(|ev| ev.fields[field])
+                        .try_fold(0, add)?;
+                }
                 if total > detailed || unresolved_at_baseline {
                     spans.push(Span {
                         first: if unresolved_at_baseline {
@@ -302,6 +361,7 @@ impl Totals {
                         } else {
                             Gap::Unattributed
                         }),
+                        shares_resume_overlap: false,
                     });
                 }
                 origin = Some(total);
@@ -313,6 +373,20 @@ impl Totals {
             if last_reading.is_some_and(|(_, previous)| total < previous) {
                 continue;
             }
+            if unresolved_at_baseline && let Some((previous_ordinal, previous)) = last_reading {
+                let growth = total - previous;
+                spans.push(Span {
+                    first: previous_ordinal + 1,
+                    last: ordinal,
+                    anchor: ordinal,
+                    field,
+                    count: Some(growth),
+                    gap: (growth > 0).then_some(Gap::Unattributed),
+                    shares_resume_overlap: true,
+                });
+                last_reading = Some((ordinal, total));
+                continue;
+            }
 
             let growth_from_origin = total - baseline;
             // An exact reading exhausts this field's prior anonymous
@@ -321,6 +395,19 @@ impl Totals {
                 && growth_from_origin == detailed
                 && !omitted_detail
             {
+                for span in spans
+                    .iter()
+                    .filter(|span| span.last >= first.anchor && is_positive(span.count))
+                {
+                    result
+                        .closed_windows
+                        .entry(span.anchor)
+                        .and_modify(|window| {
+                            window.0 = window.0.min(span.first);
+                            window.1 = window.1.max(span.last);
+                        })
+                        .or_insert((span.first, span.last));
+                }
                 spans.retain(|span: &Span| span.last < first.anchor);
                 spans.push(Span {
                     last: ordinal,
@@ -339,8 +426,7 @@ impl Totals {
             let remaining = growth_from_origin.saturating_sub(detailed);
             let growth = remaining.saturating_sub(uncovered);
             let first = last_reading.map_or(first_ordinal, |(pos, _)| pos + 1);
-            let gap = (growth > 0 && (omitted_detail || unresolved_at_baseline))
-                .then_some(Gap::Unattributed);
+            let gap = (growth > 0 && omitted_detail).then_some(Gap::Unattributed);
             let span = Span {
                 first,
                 last: ordinal,
@@ -348,8 +434,9 @@ impl Totals {
                 field,
                 count: gap.is_none().then_some(growth),
                 gap,
+                shares_resume_overlap: false,
             };
-            if growth > 0 && !unresolved_at_baseline {
+            if growth > 0 {
                 first_residual.get_or_insert(span);
             }
             spans.push(span);
@@ -394,11 +481,12 @@ impl Totals {
                     field,
                     count: gap.is_none().then_some(count),
                     gap,
+                    shares_resume_overlap: false,
                 });
             }
         }
 
-        result.extend(spans);
+        result.spans.extend(spans);
         Ok(())
     }
 }
@@ -413,22 +501,32 @@ fn add(left: u64, right: u64) -> Result<u64, String> {
         .ok_or_else(|| "Codex Desktop token 计数溢出".into())
 }
 
-/// Merge overlapping per-field intervals before building platform-neutral
-/// usage. A late disclosure can cover earlier snapshots. Splitting that
-/// interval does not turn its unavailable per-Run amount into zero.
-fn summarize(spans: &[Span], filter: &DesktopFilter) -> Result<Vec<Summary>, String> {
-    let start = filter.from_ordinal.unwrap_or(0);
-    let end = filter.to_ordinal.unwrap_or(u64::MAX);
-    let mut selected: Vec<_> = spans
-        .iter()
-        .copied()
-        .filter_map(|mut span| {
+impl Reconciled {
+    fn project_spans(&self, filter: &DesktopFilter) -> Result<Vec<Span>, String> {
+        let start = filter.from_ordinal.unwrap_or(0);
+        let end = filter.to_ordinal.unwrap_or(u64::MAX);
+        let mut selected = Vec::new();
+        let mut resumed: [Option<Span>; FIELD_COUNT] = [None; FIELD_COUNT];
+        for mut span in self.spans.iter().copied() {
             let first = span.first.max(start);
             let last = span.last.min(end);
             if first > last {
-                return None;
+                continue;
             }
-            if (first != span.first || last != span.last) && span.count != Some(0) {
+            let clipped = first != span.first || last != span.last;
+            if span.shares_resume_overlap && !clipped {
+                let field = span.field;
+                if let Some(combined) = &mut resumed[field] {
+                    combined.last = span.last;
+                    combined.count =
+                        Some(add(combined.count.unwrap_or(0), span.count.unwrap_or(0))?);
+                    combined.gap = combined.gap.or(span.gap);
+                } else {
+                    resumed[field] = Some(span);
+                }
+                continue;
+            }
+            if clipped && span.count != Some(0) {
                 span.count = None;
                 span.gap.get_or_insert(Gap::Unattributed);
             }
@@ -437,9 +535,23 @@ fn summarize(spans: &[Span], filter: &DesktopFilter) -> Result<Vec<Summary>, Str
             }
             span.first = first;
             span.last = last;
-            Some(span)
-        })
-        .collect();
+            selected.push(span);
+        }
+        for mut span in resumed.into_iter().flatten() {
+            // Subtract the shared budget once from the selected counter
+            // growth. No particular part of that budget belongs to a reading.
+            let growth = span.count.unwrap_or(0);
+            let independent = growth.saturating_sub(self.overlap_budget[span.field]);
+            span.count = (growth == 0 || independent > 0).then_some(independent);
+            selected.push(span);
+        }
+        Ok(selected)
+    }
+}
+
+/// Merge overlapping intervals across the fields of the public summary.
+/// Track coverage separately, so adjoining gaps cannot erase known usage.
+fn summarize(mut selected: Vec<Span>) -> Result<Vec<Summary>, String> {
     selected.sort_unstable_by_key(|span| (span.first, span.last, span.field));
     let mut summaries = Vec::new();
     let mut pending = selected.as_slice();
@@ -466,7 +578,8 @@ fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summa
     {
         return Ok(None);
     }
-    let mut sums = [Some(0); FIELD_COUNT];
+    let mut sums = [None; FIELD_COUNT];
+    let mut incomplete = [false; FIELD_COUNT];
     let mut frontier = [None; FIELD_COUNT];
     let mut anchor = group[0].anchor;
     let mut missing_baseline = false;
@@ -475,14 +588,11 @@ fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summa
     for span in group {
         let field = span.field;
         let next = frontier[field].map_or(first, |end: u64| end.saturating_add(1));
-        if span.first <= next {
-            let sum = sums[field];
-            sums[field] = match (sum, span.count) {
-                (Some(sum), Some(count)) => Some(add(sum, count)?),
-                _ => None,
-            };
-            frontier[field] = Some(span.last);
-            if is_positive(span.count) {
+        incomplete[field] |= span.first != next || span.count.is_none() || span.gap.is_some();
+        frontier[field] = Some(span.last);
+        if let Some(count) = span.count {
+            sums[field] = Some(add(sums[field].unwrap_or(0), count)?);
+            if count > 0 {
                 credits.push((field, span.anchor));
             }
         }
@@ -490,9 +600,10 @@ fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summa
         missing_baseline |= span.gap == Some(Gap::MissingBaseline);
         unattributed |= span.gap == Some(Gap::Unattributed);
     }
-    for (sum, covered) in sums.iter_mut().zip(frontier) {
-        if covered != Some(last) {
-            *sum = None;
+    for field in 0..FIELD_COUNT {
+        incomplete[field] |= frontier[field] != Some(last);
+        if incomplete[field] && sums[field] == Some(0) {
+            sums[field] = None;
         }
     }
     // Provider fields do not always have identical counter coverage.
@@ -502,15 +613,20 @@ fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summa
             && subset_count > parent_count
         {
             sums[subset] = None;
+            incomplete[subset] = true;
             unattributed = true;
         }
     }
     credits.retain(|&(field, _)| is_positive(sums[field]));
+    for (partial, observed) in incomplete.iter_mut().zip(sums) {
+        *partial &= observed.is_some();
+    }
     Ok(Some(Summary {
         ordinal: anchor,
         usage: usage(sums),
         missing_baseline,
         unattributed,
+        incomplete,
         credits,
     }))
 }
