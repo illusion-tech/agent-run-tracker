@@ -201,7 +201,7 @@ fn claude_code_normalizes_input_dedups_parallel_messages_and_parent_child_scopes
 
     // 子 Run：自身明细（input = 1000 + 1000 + 0 = 2000, output = 400）
     let child_log = "\
-{\"event_id\":\"c1\",\"message_id\":\"msg_child\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"medium\",\"started_at_ms\":2200,\"ended_at_ms\":4000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":1000,\"output_tokens\":400,\"includes_subagents\":false}\n";
+{\"event_id\":\"c1\",\"message_id\":\"msg_child\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"medium\",\"started_at_ms\":2200,\"ended_at_ms\":4000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":0,\"output_tokens\":400,\"includes_subagents\":false}\n";
 
     let parent_events =
         parse_claude_code_jsonl(&parent_run, "sess-cc", "cc-1", parent_log).unwrap();

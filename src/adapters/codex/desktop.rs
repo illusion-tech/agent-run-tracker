@@ -1,7 +1,7 @@
 //! Projection of a single Desktop rollout. Native IDs are transient join keys.
 //! No free-form message, call input or result body enters an ART event.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -60,6 +60,7 @@ struct Item {
     #[serde(rename = "type")]
     kind: String,
     name: Option<String>,
+    id: Option<String>,
     call_id: Option<String>,
     status: Option<String>,
     success: Option<bool>,
@@ -117,6 +118,31 @@ struct Call {
     at: Position,
     name: String,
     kind: String,
+    result: Option<ToolStatus>,
+}
+
+impl Call {
+    fn observation(&self, status: ToolStatus, ended_at_ms: Option<i64>) -> ToolObservation {
+        ToolObservation {
+            at: self.at,
+            name: self.name.clone(),
+            category: self.kind.clone(),
+            started_at_ms: self.at.ms,
+            ended_at_ms,
+            status,
+            gap: self.result.is_none().then_some("missing_tool_result"),
+        }
+    }
+}
+
+struct ToolObservation {
+    at: Position,
+    name: String,
+    category: String,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    status: ToolStatus,
+    gap: Option<&'static str>,
 }
 
 pub(super) struct Rollout<'a> {
@@ -134,7 +160,6 @@ pub(super) struct Rollout<'a> {
     contexts: HashMap<String, Context>,
     responses: HashMap<String, NormalizedUsage>,
     calls: BTreeMap<String, Call>,
-    call_ids: HashSet<String>,
     totals: Totals,
 }
 
@@ -155,7 +180,6 @@ impl<'a> Rollout<'a> {
             contexts: HashMap::new(),
             responses: HashMap::new(),
             calls: BTreeMap::new(),
-            call_ids: HashSet::new(),
             totals: Totals::default(),
         }
     }
@@ -185,8 +209,8 @@ impl<'a> Rollout<'a> {
     ) -> Result<(), String> {
         let ordinal = self.note_position(&line, index)?;
         let kind = line.kind.as_deref().unwrap_or_default();
-        let past_end = self.filter.to_ordinal.is_some_and(|max| ordinal > max);
-        let selected = !past_end && ordinal >= self.filter.from_ordinal.unwrap_or(0);
+        let past_end = self.filter.after_range(ordinal);
+        let selected = self.filter.includes(ordinal);
         self.resumed |= line.missing_initial_baseline;
         if !self.recognized {
             label(self.producer)?;
@@ -199,7 +223,8 @@ impl<'a> Rollout<'a> {
                     | "world_state"
             );
         }
-        // A result can arrive after the upper bound. It belongs to its call.
+        // Keep reading results for these calls after the upper bound, even
+        // after the first result, so conflicts cannot depend on the slice.
         if past_end && self.recognized && (kind != "response_item" || self.calls.is_empty()) {
             return Ok(());
         }
@@ -230,7 +255,7 @@ impl<'a> Rollout<'a> {
                 events.extend(self.response(at, decode(payload, ordinal)?, selected)?)
             }
             "event_msg" => events.extend(self.message(at, decode(payload, ordinal)?, selected)?),
-            "response_item" => events.extend(self.item(at, decode(payload, ordinal)?, selected)?),
+            "response_item" => events.extend(self.item(at, decode(payload, ordinal)?)?),
             _ => {}
         }
         Ok(())
@@ -263,10 +288,8 @@ impl<'a> Rollout<'a> {
             gaps.push("missing_request_latency");
             let unknown = Context::default();
             let context = match &response.turn_id {
-                Some(id) if self.context.turn_id.is_some() => {
-                    self.contexts.get(id).unwrap_or(&unknown)
-                }
-                _ => &self.context,
+                Some(id) => self.contexts.get(id).unwrap_or(&unknown),
+                None => &self.context,
             };
             return self
                 .usage_event(at, usage, context, MetricScope::Request, gaps)
@@ -297,10 +320,10 @@ impl<'a> Rollout<'a> {
             && let Some(total) = decode::<Counts>(info, ordinal)?.total_token_usage
         {
             let fresh = self.first == Some(0)
-                && self.filter.from_ordinal.unwrap_or(0) == 0
                 && (self.numbered == Some(true) || self.session.is_some())
                 && !self.resumed;
-            if let Some((delta, missing)) = self.totals.snapshot(total.into(), fresh, selected)? {
+            let delta = self.totals.snapshot(total.into(), fresh)?;
+            if let Some((delta, missing)) = delta.filter(|_| selected) {
                 let mut gaps = vec!["missing_response_records"];
                 if missing {
                     gaps.push("missing_initial_baseline");
@@ -313,13 +336,10 @@ impl<'a> Rollout<'a> {
         Ok(None)
     }
 
-    fn item(
-        &mut self,
-        at: Position,
-        item: Item,
-        selected: bool,
-    ) -> Result<Option<EventEnvelope>, String> {
+    fn item(&mut self, at: Position, item: Item) -> Result<Option<EventEnvelope>, String> {
         let ordinal = at.ordinal;
+        let selected = self.filter.includes(ordinal);
+        let past_end = self.filter.after_range(ordinal);
         match item.kind.as_str() {
             "message" | "reasoning" => self.recognized = true,
             "function_call" | "custom_tool_call" => {
@@ -328,38 +348,106 @@ impl<'a> Rollout<'a> {
                     .call_id
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| format!("Codex Desktop 序号 {ordinal} 缺少 call_id"))?;
-                if !self.call_ids.insert(id.clone()) {
+                if self.calls.contains_key(&id) {
                     return Err(format!("Codex Desktop 序号 {ordinal} 调用标识冲突"));
                 }
-                if !selected {
+                if past_end {
                     return Ok(None);
                 }
                 let name = item.name.unwrap_or_else(|| item.kind.clone());
-                label(&name)?;
+                if selected {
+                    label(&name)?;
+                }
                 let call = Call {
                     at,
                     name,
                     kind: item.kind,
+                    result: None,
                 };
                 self.calls.insert(id, call);
             }
             "function_call_output" | "custom_tool_call_output" => {
                 self.recognized = true;
-                if selected
-                    && item
-                        .call_id
-                        .as_ref()
-                        .is_none_or(|id| !self.call_ids.contains(id))
-                {
-                    return Err(format!(
-                        "Codex Desktop 序号 {ordinal} 工具结果缺少对应调用，请保留日志前缀"
-                    ));
+                let Some(call_id) = item.call_id.as_ref() else {
+                    return missing_tool_call(ordinal, selected);
+                };
+                let Some(call) = self.calls.get_mut(call_id) else {
+                    return missing_tool_call(ordinal, selected);
+                };
+                if call.kind == "local_shell_call" && item.kind == "function_call_output" {
+                    // Coverage for this unmapped native call was recorded at
+                    // its own position. Its output is not another tool.
+                    return Ok(None);
                 }
-                if let Some(call) = item.call_id.as_ref().and_then(|id| self.calls.remove(id)) {
-                    if item.kind.strip_suffix("_output") != Some(call.kind.as_str()) {
-                        return Err(format!("Codex Desktop 序号 {ordinal} 工具结果类型冲突"));
+                if item.kind.strip_suffix("_output") != Some(call.kind.as_str()) {
+                    return Err(format!("Codex Desktop 序号 {ordinal} 工具结果类型冲突"));
+                }
+                let status = tool_status(item.status.as_deref(), item.success, ordinal)?;
+                if let Some(previous) = call.result {
+                    if previous != status {
+                        return Err(format!("Codex Desktop 序号 {ordinal} 工具结果状态冲突"));
                     }
-                    return Ok(Some(self.tool_event(call, Some((at, item)))));
+                    return Ok(None);
+                }
+
+                call.result = Some(status);
+                let tool = self
+                    .filter
+                    .includes(call.at.ordinal)
+                    .then(|| call.observation(status, at.ms));
+                return Ok(tool.map(|tool| self.tool_event(tool)));
+            }
+            "web_search_call" => {
+                self.recognized = true;
+                if selected {
+                    // The native web-search item carries its own outcome.
+                    let reported = item.status.as_deref();
+                    let status = tool_status(
+                        if reported == Some("completed") {
+                            Some("succeeded")
+                        } else {
+                            reported
+                        },
+                        item.success,
+                        ordinal,
+                    )?;
+                    return Ok(Some(self.tool_event(ToolObservation {
+                        at,
+                        name: "web_search".into(),
+                        category: "web_search_call".into(),
+                        started_at_ms: None,
+                        ended_at_ms: at.ms.filter(|_| status != ToolStatus::Unknown),
+                        status,
+                        gap: None,
+                    })));
+                }
+            }
+            "local_shell_call" | "tool_search_call" | "image_generation_call" => {
+                self.recognized = true;
+                if !past_end
+                    && item.kind == "local_shell_call"
+                    && let Some(id) = item.call_id.or(item.id).filter(|id| !id.is_empty())
+                {
+                    let shell = Call {
+                        at,
+                        name: item.kind.clone(),
+                        kind: item.kind.clone(),
+                        result: Some(ToolStatus::Unknown),
+                    };
+                    if self.calls.insert(id, shell).is_some() {
+                        return Err(format!("Codex Desktop 序号 {ordinal} 调用标识冲突"));
+                    }
+                }
+                if selected {
+                    return Ok(Some(self.tool_event(ToolObservation {
+                        at,
+                        name: item.kind.clone(),
+                        category: item.kind,
+                        started_at_ms: None,
+                        ended_at_ms: None,
+                        status: ToolStatus::Unknown,
+                        gap: Some("unsupported_tool_type"),
+                    })));
                 }
             }
             _ => {}
@@ -450,63 +538,61 @@ impl<'a> Rollout<'a> {
         ))
     }
 
-    fn tool_event(&self, call: Call, result: Option<(Position, Item)>) -> EventEnvelope {
+    fn tool_event(&self, tool: ToolObservation) -> EventEnvelope {
+        let ToolObservation {
+            at,
+            name,
+            category,
+            started_at_ms,
+            ended_at_ms,
+            status,
+            gap,
+        } = tool;
         let mut gaps = Vec::new();
-        // "completed" on a response item describes model generation. Only an
-        // explicit outcome on the result is evidence of tool success/failure.
-        let (end, status) = if let Some((at, item)) = result {
-            let status = match (item.status.as_deref(), item.success) {
-                (Some("timeout" | "timed_out"), _) => ToolStatus::TimedOut,
-                (Some("cancelled" | "canceled"), _) => ToolStatus::Cancelled,
-                (Some("failed" | "error"), _) | (_, Some(false)) => ToolStatus::Failed,
-                (Some("succeeded" | "success"), _) | (_, Some(true)) => ToolStatus::Succeeded,
-                _ => ToolStatus::Unknown,
-            };
-            (at.ms, status)
-        } else {
-            gaps.push("missing_tool_result");
-            (None, ToolStatus::Unknown)
-        };
+        gaps.extend(gap);
         if status == ToolStatus::Unknown {
             gaps.push("unknown_tool_status");
         }
-        if call.at.ms.is_none() || end.is_none() {
+        if started_at_ms.is_none() || ended_at_ms.is_none() {
             gaps.push("missing_timestamp");
-        } else if end < call.at.ms {
+        } else if ended_at_ms < started_at_ms {
             gaps.push("invalid_tool_interval");
         }
         self.envelope(
-            call.at,
+            at,
             EventPayload::ToolCallCompleted {
-                tool_call_id: format!("{}:{}", self.run, self.id(call.at)),
+                tool_call_id: format!("{}:{}", self.run, self.id(at)),
                 native_item_id: None,
                 request_id: None,
                 parent_tool_call_id: None,
-                tool_name: call.name,
-                tool_category: call.kind,
+                tool_name: name,
+                tool_category: category,
                 status,
                 attempt_count: 1,
-                started_at_ms: call.at.ms,
-                ended_at_ms: end,
+                started_at_ms,
+                ended_at_ms,
                 provenance: self.provenance(MetricScope::RunSelf, &gaps),
             },
         )
     }
 
     pub(super) fn finish(
-        mut self,
+        self,
         events: &mut Vec<EventEnvelope>,
         diag: &mut Diagnostics,
     ) -> Result<(), String> {
         self.totals.finish()?;
         diag.first_ordinal = self.first;
         diag.last_ordinal = self.last;
-        if self.filter.finalize {
-            for (_, call) in std::mem::take(&mut self.calls) {
-                events.push(self.tool_event(call, None));
+        for call in self.calls.values() {
+            if call.result.is_none() && self.filter.includes(call.at.ordinal) {
+                if self.filter.finalize {
+                    events.push(self.tool_event(call.observation(ToolStatus::Unknown, None)));
+                } else {
+                    diag.pending_tools += 1;
+                }
             }
         }
-        diag.pending_tools = self.calls.len();
         for ev in events {
             let provenance = match &ev.payload {
                 EventPayload::RequestCompleted { provenance, .. } => {
@@ -522,6 +608,37 @@ impl<'a> Rollout<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn missing_tool_call(ordinal: u64, selected: bool) -> Result<Option<EventEnvelope>, String> {
+    if selected {
+        return Err(format!(
+            "Codex Desktop 序号 {ordinal} 工具结果缺少对应调用，请保留日志前缀"
+        ));
+    }
+    Ok(None)
+}
+
+fn tool_status(
+    status: Option<&str>,
+    success: Option<bool>,
+    ordinal: u64,
+) -> Result<ToolStatus, String> {
+    let explicit = match status {
+        Some("timeout" | "timed_out") => ToolStatus::TimedOut,
+        Some("cancelled" | "canceled") => ToolStatus::Cancelled,
+        Some("failed" | "error") => ToolStatus::Failed,
+        Some("succeeded" | "success") => ToolStatus::Succeeded,
+        _ => ToolStatus::Unknown,
+    };
+    match (explicit, success) {
+        (ToolStatus::Unknown, Some(true)) => Ok(ToolStatus::Succeeded),
+        (ToolStatus::Unknown, Some(false)) => Ok(ToolStatus::Failed),
+        (known, Some(ok)) if ok != (known == ToolStatus::Succeeded) => {
+            Err(format!("Codex Desktop 序号 {ordinal} 工具结果状态冲突"))
+        }
+        (status, _) => Ok(status),
     }
 }
 

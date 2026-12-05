@@ -1677,28 +1677,17 @@ impl TelemetryDb {
                 "missing_initial_baseline: 存在缺失初始基线的累计流，完整总量保持未知（仅输出已观测增量）".to_string(),
             );
         }
-        let input_tokens = observed_input_tokens.filter(|_| {
-            !any_included_missing_baseline && usages_to_sum.iter().all(|u| u.input_tokens.is_some())
-        });
-        let cache_read_input_tokens = if any_included_missing_baseline {
-            None
-        } else {
-            sum_opt(|u| u.cache_read_input_tokens)
+        let full_total = |field: fn(&NormalizedUsage) -> Option<u64>| -> Option<u64> {
+            if any_included_missing_baseline || usages_to_sum.is_empty() {
+                return None;
+            }
+            usages_to_sum.iter().map(field).sum()
         };
-        let cache_write_input_tokens = if any_included_missing_baseline {
-            None
-        } else {
-            sum_opt(|u| u.cache_write_input_tokens)
-        };
-        let output_tokens = observed_output_tokens.filter(|_| {
-            !any_included_missing_baseline
-                && usages_to_sum.iter().all(|u| u.output_tokens.is_some())
-        });
-        let reasoning_output_tokens = if any_included_missing_baseline {
-            None
-        } else {
-            sum_opt(|u| u.reasoning_output_tokens)
-        };
+        let input_tokens = full_total(|u| u.input_tokens);
+        let output_tokens = full_total(|u| u.output_tokens);
+        let cache_read_input_tokens = full_total(|u| u.cache_read_input_tokens);
+        let cache_write_input_tokens = full_total(|u| u.cache_write_input_tokens);
+        let reasoning_output_tokens = full_total(|u| u.reasoning_output_tokens);
         let total_tokens = match (input_tokens, output_tokens) {
             (Some(i), Some(o)) => Some(i + o),
             _ => None,

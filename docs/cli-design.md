@@ -319,8 +319,10 @@ baseline and pending-tool rules.
 A partial request or logical tool call makes the Run's effective coverage
 partial in all three reports and `run list`, even after `run end` declares
 complete coverage. This also applies to existing records. Missing input or
-output leaves that full token total unknown. The `observed_*` fields retain
-the known portions. A missing latency or tool status does not erase measured
+output leaves that full token total unknown. An omitted cache-read, cache-write
+or reasoning count also leaves the corresponding subtotal unknown.
+`observed_input_tokens` and `observed_output_tokens` retain the known portions
+of input and output. A missing latency or tool status does not erase measured
 tokens.
 
 The task and summary reports include `pr_rework`. Each synced PR counts once,
