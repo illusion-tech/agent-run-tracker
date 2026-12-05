@@ -451,7 +451,8 @@ pub fn resolve_or_prepare_producer_id(
             return Ok((own.producer.clone(), true));
         }
         if fits_lineage(&entries, &own.producer, &path_key, &chain) {
-            let unchanged = stored == chain && by_path == Some(&own.producer);
+            // 截尾后重导不缩短已登记的指纹，免得抹掉区分分叉日志的依据。
+            let unchanged = chain.len() <= stored.len() && by_path == Some(&own.producer);
             return Ok((own.producer.clone(), !unchanged));
         }
     } else if let Some(existing) = by_path {
@@ -517,11 +518,22 @@ pub fn persist_producer_id(
 
     if let Some(contents_path) = producer_contents_path(run_id, adapter, content)? {
         let mut entries = load_content_entries(&contents_path)?;
+        let mut chain = line_chain(content);
+        // 同一路径截尾后重导时保留已知的较长指纹：较长内容仍属于该 producer。
+        if let Some(previous) = entries
+            .iter()
+            .find(|entry| entry.path == path_key && entry.producer == producer_id)
+        {
+            let stored = decode_chain(&previous.lines);
+            if stored.len() > chain.len() && stored.starts_with(&chain) {
+                chain = stored;
+            }
+        }
         entries.retain(|entry| entry.path != path_key);
         entries.push(ContentEntry {
             producer: producer_id.to_string(),
             path: path_key.clone(),
-            lines: encode_chain(&line_chain(content)),
+            lines: encode_chain(&chain),
         });
         if let Some(dir) = contents_path.parent() {
             fs::create_dir_all(dir)

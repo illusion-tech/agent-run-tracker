@@ -13,8 +13,10 @@ use crate::adapters::codex::{
     complete_summary_usage, desktop_request_identity,
 };
 use crate::dedup::{
-    CounterStreamDiffer, counter_stream_key, equivalent_events, mark_missing_initial_baseline,
-    matches_existing, native_identity, set_counter_stream_key, tool_time_stats,
+    CounterStreamDiffer, adopt_producer, counter_stream_key, equivalent_events,
+    has_missing_baseline_mark, mark_missing_initial_baseline, matches_existing, message_identity,
+    native_identity, result_summary_group, same_native_event, set_counter_stream_key, stream_shape,
+    tool_time_stats, usage_totals,
 };
 use crate::fs_atomic::{
     SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
@@ -104,7 +106,20 @@ impl ExistingRun {
 
     /// 根据锁内读取的原文预检，提交时会再次核对。
     pub fn prepare(&self, events: &[EventEnvelope]) -> Result<ExistingAppend<'_>, String> {
-        let batch = prepare_events(self.path.clone(), &self.id, events, &self.contents)?;
+        self.prepare_with_legacy(events, &[])
+    }
+
+    /// 同 [`Self::prepare`]，并用 `legacy` 识别旧版本按旧行位置写入的同一批事件。
+    ///
+    /// `legacy` 为空，或与 `events` 一一对应：同一份日志按旧版本的行位置（CRLF 计
+    /// 2 个字节）解析的结果。某事件按新 ID 未找到对应记录，而其旧 ID 的记录与旧版
+    /// 解析结果一致时，视为已写入。
+    pub fn prepare_with_legacy(
+        &self,
+        events: &[EventEnvelope],
+        legacy: &[EventEnvelope],
+    ) -> Result<ExistingAppend<'_>, String> {
+        let batch = prepare_events(self.path.clone(), &self.id, events, legacy, &self.contents)?;
         Ok(ExistingAppend { run: self, batch })
     }
 }
@@ -176,10 +191,17 @@ pub fn prepare_events_for_run_file_checked(
     events: &[EventEnvelope],
     check_existing: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<PreparedRunAppend, String> {
-    prepare_events_for_run_file_with(data_repo_root, repo_name, year_month, run_id, |existing| {
-        check_existing(existing)?;
-        Ok(Cow::Borrowed(events))
-    })
+    prepare_events_for_run_file_with(
+        data_repo_root,
+        repo_name,
+        year_month,
+        run_id,
+        |existing| {
+            check_existing(existing)?;
+            Ok(Cow::Borrowed(events))
+        },
+        &[],
+    )
 }
 
 /// Prepare an append chosen from the destination's locked contents.
@@ -192,6 +214,7 @@ pub fn prepare_events_for_run_file_with<'a>(
     year_month: &str,
     run_id: &str,
     select_events: impl FnOnce(&str) -> Result<Cow<'a, [EventEnvelope]>, String>,
+    legacy: &[EventEnvelope],
 ) -> Result<PreparedRunAppend, String> {
     let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
     let existing = match fs::read_to_string(&path) {
@@ -200,15 +223,19 @@ pub fn prepare_events_for_run_file_with<'a>(
         Err(err) => return Err(format!("读取已有 JSONL {} 失败: {err}", path.display())),
     };
     let events = select_events(&existing)?;
-    prepare_events(path, run_id, &events, &existing)
+    prepare_events(path, run_id, &events, legacy, &existing)
 }
 
 fn prepare_events(
     path: PathBuf,
     run_id: &str,
     events: &[EventEnvelope],
+    legacy: &[EventEnvelope],
     existing: &str,
 ) -> Result<PreparedRunAppend, String> {
+    if !legacy.is_empty() && legacy.len() != events.len() {
+        return Err("内部错误: 旧行位置解析结果与事件数量不一致".to_string());
+    }
     for event in events {
         if event.run_id != run_id {
             return Err(format!(
@@ -225,6 +252,8 @@ fn prepare_events(
     let mut seen_native: HashMap<String, EventEnvelope> = HashMap::new();
     let mut streams = ExistingStreams::default();
     let mut entity_owners: HashMap<String, String> = HashMap::new();
+    let mut seen_messages: HashMap<String, EventEnvelope> = HashMap::new();
+    let mut seen_results: HashMap<String, Vec<EventEnvelope>> = HashMap::new();
     for (idx, line) in existing.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -243,6 +272,14 @@ fn prepare_events(
                 .or_insert_with(|| parsed.clone());
         }
         streams.record(&parsed);
+        if let Some(identity) = message_identity(&parsed) {
+            seen_messages
+                .entry(identity)
+                .or_insert_with(|| parsed.clone());
+        }
+        if let Some(group) = result_summary_group(&parsed) {
+            seen_results.entry(group).or_default().push(parsed.clone());
+        }
         if let Some(id) = entity_id(&parsed) {
             entity_owners
                 .entry(id.to_string())
@@ -252,15 +289,33 @@ fn prepare_events(
     }
 
     let events = continue_counter_streams(events, &seen_native, &streams);
+    let skipped_results = repeated_result_summaries(&events, &seen_results)?;
 
     let mut to_write = Vec::new();
     let mut skipped_duplicates = 0usize;
     let mut skipped_native_duplicates = 0usize;
-    for event in events {
+    for (index, event) in events.into_iter().enumerate() {
         if let Some(anchor) = desktop_coverage_confirmation(&event)
             && !seen_events.contains_key(&format!("{anchor}{DESKTOP_COVERAGE_SUFFIX}{run_id}"))
         {
             // A fresh Run built from the full file has no gap to retire.
+            continue;
+        }
+        if skipped_results.contains(&event.ingest_event_id) {
+            skipped_duplicates += 1;
+            skipped_native_duplicates += 1;
+            continue;
+        }
+        // 旧版本把 CRLF 计为 2 个字节：按旧位置找到一致的记录即视为已写入。
+        if let Some(old) = legacy.get(index)
+            && old.ingest_event_id != event.ingest_event_id
+            && !seen_events.contains_key(&event.ingest_event_id)
+            && seen_events
+                .get(&old.ingest_event_id)
+                .is_some_and(|existing| matches_existing(existing, old))
+        {
+            skipped_duplicates += 1;
+            skipped_native_duplicates += 1;
             continue;
         }
         let identity = native_identity(&event);
@@ -291,6 +346,17 @@ fn prepare_events(
             if !same_ingest_id || existing != &event {
                 skipped_native_duplicates += 1;
             }
+            continue;
+        }
+        // 只有消息 ID 的请求：另一 producer 已写入内容相同的同一消息，说明是复制的日志。
+        if let Some(message) = message_identity(&event)
+            && seen_messages.get(&message).is_some_and(|existing| {
+                provenance_producer(existing) != provenance_producer(&event)
+                    && same_native_event(existing, &event)
+            })
+        {
+            skipped_duplicates += 1;
+            skipped_native_duplicates += 1;
             continue;
         }
         // 不同事件不得共用请求或工具实体 ID，否则派生库会按主键丢弃其中一条。
@@ -350,6 +416,7 @@ fn entity_id(event: &EventEnvelope) -> Option<&str> {
 #[derive(Default)]
 struct ExistingStreams {
     keys: HashSet<CounterStreamKey>,
+    shapes: HashSet<CounterStreamKey>,
     by_producer: HashMap<String, HashSet<String>>,
 }
 
@@ -359,6 +426,7 @@ impl ExistingStreams {
             return;
         };
         self.keys.insert(key.clone());
+        self.shapes.insert(stream_shape(key));
         if let Some(producer) = provenance_producer(event) {
             self.by_producer
                 .entry(producer.to_string())
@@ -388,20 +456,28 @@ fn provenance_producer(event: &EventEnvelope) -> Option<&str> {
 
 /// 让换 producer 或截头后重导的累计快照承接 Run 中已有计数流的基线。
 ///
-/// 本批次中有原生事件与已有事件一致时，说明两者来自同一日志，相关 producer 互相关联。
-/// 新计数流与某个关联 producer 的已有计数流只差 producer 时视为同一计数流，事件改挂
-/// 到已有计数流上，派生库从已有高水位继续求差。
+/// 本批次中有原生事件与已有事件一致时，说明两者来自同一日志。本批次全部事件改用
+/// 第一个一致事件所记录的 producer（`ingest_event_id` 不变），这样只与本批次重叠的
+/// 后续片段，也能经由本批次写入的事件找到同一日志的计数流。新计数流与某个关联
+/// producer 的已有计数流只差 producer 时视为同一计数流，事件改挂到已有计数流上，
+/// 派生库从已有高水位继续求差。
 ///
-/// 找不到对应已有计数流的新计数流：若本批次第一个原生事件已在 Run 中（与已有记录
-/// 连续衔接，或同一文件继续增长），或与已有记录毫无重叠（独立日志），它此前没有用量，
-/// 从零起算；若本批次与已有记录重叠、却从已有记录之前开始，或对应多条已有计数流，
-/// 无法确认起点，将其首个新快照标记为 `missing_initial_baseline`，只建立基线。
+/// 找不到对应已有计数流的新计数流：
+/// - 本批次带原生事件 ID，而 Run 中已有形状相同（只差 producer）、却无法证实同属
+///   一份日志的计数流时，它可能是该计数流不相邻的片段，起点无法确认（没有原生 ID
+///   的来源无从区分，仍按独立日志处理）；
+/// - 本批次与已有记录重叠、却从已有记录之前开始时，起点同样无法确认；
+///
+/// 这两种情况将其首个新快照标记为 `missing_initial_baseline`，只建立基线。其余情况
+/// （与已有记录连续衔接、同一文件继续增长，或与已有记录毫无关联的独立日志）说明它
+/// 此前没有用量，从零起算。
 fn continue_counter_streams(
     events: &[EventEnvelope],
     seen_native: &HashMap<String, EventEnvelope>,
     streams: &ExistingStreams,
 ) -> Vec<EventEnvelope> {
     let mut linked: BTreeSet<String> = BTreeSet::new();
+    let mut root: Option<String> = None;
     let mut first_native_matched: Option<bool> = None;
     for event in events {
         let Some(identity) = native_identity(event) else {
@@ -415,6 +491,7 @@ fn continue_counter_streams(
             continue;
         };
         if let Some(producer) = provenance_producer(existing) {
+            root.get_or_insert_with(|| producer.to_string());
             linked.insert(producer.to_string());
             if let Some(stream_producers) = streams.by_producer.get(producer) {
                 linked.extend(stream_producers.iter().cloned());
@@ -425,6 +502,7 @@ fn continue_counter_streams(
         }
     }
     let starts_inside = first_native_matched != Some(false);
+    let has_native = first_native_matched.is_some();
 
     let mut decisions: HashMap<CounterStreamKey, StreamDecision> = HashMap::new();
     let mut baseline_marked: HashSet<CounterStreamKey> = HashSet::new();
@@ -432,12 +510,15 @@ fn continue_counter_streams(
         .iter()
         .map(|event| {
             let mut event = event.clone();
+            if let Some(root) = &root {
+                adopt_producer(&mut event, root);
+            }
             let Some(key) = counter_stream_key(&event).cloned() else {
                 return event;
             };
             let decision = decisions
                 .entry(key.clone())
-                .or_insert_with(|| decide_stream(&key, &linked, streams, starts_inside))
+                .or_insert_with(|| decide_stream(&key, &linked, streams, starts_inside, has_native))
                 .clone();
             match decision {
                 StreamDecision::Keep => {}
@@ -468,6 +549,7 @@ fn decide_stream(
     linked: &BTreeSet<String>,
     streams: &ExistingStreams,
     starts_inside: bool,
+    has_native: bool,
 ) -> StreamDecision {
     if streams.keys.contains(key) {
         return StreamDecision::Keep;
@@ -483,9 +565,52 @@ fn decide_stream(
         .collect();
     match targets.len() {
         1 => StreamDecision::Continue(targets.remove(0)),
+        0 if has_native && streams.shapes.contains(&stream_shape(key)) => StreamDecision::Unknown,
         0 if starts_inside || linked.is_empty() => StreamDecision::Keep,
         _ => StreamDecision::Unknown,
     }
+}
+
+/// 核对 `stream-json` `result` 汇总：同一结果可能先以总用量、后以分模型明细导入。
+///
+/// 本批次某结果的模型组成与已有记录不同时，按结果整体比较用量合计：一致则整组
+/// 视为已写入，返回其 `ingest_event_id`；不一致则报原生事件冲突。模型组成相同时
+/// 仍逐条按原生身份比较。
+fn repeated_result_summaries(
+    events: &[EventEnvelope],
+    seen_results: &HashMap<String, Vec<EventEnvelope>>,
+) -> Result<HashSet<String>, String> {
+    let mut incoming: BTreeMap<String, Vec<&EventEnvelope>> = BTreeMap::new();
+    for event in events {
+        if let Some(group) = result_summary_group(event) {
+            incoming.entry(group).or_default().push(event);
+        }
+    }
+    let mut skipped = HashSet::new();
+    for (group, batch) in incoming {
+        let Some(existing) = seen_results.get(&group) else {
+            continue;
+        };
+        let models = |items: &mut dyn Iterator<Item = &EventEnvelope>| -> BTreeSet<String> {
+            items
+                .filter_map(|event| match &event.payload {
+                    EventPayload::RequestCompleted { model_id, .. } => Some(model_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        if models(&mut existing.iter()) == models(&mut batch.iter().copied()) {
+            continue;
+        }
+        if usage_totals(existing.iter()) != usage_totals(batch.iter().copied()) {
+            return Err(format!(
+                "原生事件冲突: `{}` 所属的 result 汇总与已有记录的模型组成不同，用量合计也不一致（请核对是否导入了改动过的日志）",
+                batch[0].ingest_event_id
+            ));
+        }
+        skipped.extend(batch.iter().map(|event| event.ingest_event_id.clone()));
+    }
+    Ok(skipped)
 }
 
 /// 构造标准布局的 Run 路径，不访问磁盘。读写已有目录请使用 [`resolve_run_file`]。
@@ -892,6 +1017,102 @@ impl ProducerGroups {
     }
 }
 
+/// 已登记的计数流初始基线（见 [`TelemetryDb::seed_counter_baseline`]）。
+fn seeded_baseline(
+    conn: &Connection,
+    key: &CounterStreamKey,
+) -> Result<Option<NormalizedUsage>, String> {
+    let key_json =
+        serde_json::to_string(key).map_err(|err| format!("序列化计数流键失败: {err}"))?;
+    conn.query_row(
+        "SELECT input_tokens, cache_read_input_tokens, cache_write_input_tokens,
+                    output_tokens, reasoning_output_tokens
+             FROM counter_stream_baselines WHERE stream_key_json = ?1",
+        params![key_json],
+        |row| {
+            Ok(NormalizedUsage {
+                input_tokens: row.get::<_, Option<i64>>(0)?.map(|v| v as u64),
+                cache_read_input_tokens: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
+                cache_write_input_tokens: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                output_tokens: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                reasoning_output_tokens: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+            })
+        },
+    )
+    .map(Some)
+    .or_else(|err| match err {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        err => Err(format!("查询计数流基线失败: {err}")),
+    })
+}
+
+/// 核对旧数据中同一 `stream-json` `result` 的多个版本（总用量与分模型明细）。
+///
+/// 按 producer 区分版本。模型组成不同而用量合计一致时，只计一个版本：优先取分模型
+/// 明细，其次取 producer 最小者，其余记为 `duplicate`；合计不一致时全部记为
+/// `conflict`。结果与行序无关。
+pub(crate) fn result_summary_issues(events: &[EventEnvelope]) -> HashMap<&str, &'static str> {
+    type Versions<'a> = BTreeMap<&'a str, Vec<&'a EventEnvelope>>;
+    let mut groups: BTreeMap<(&str, String), Versions<'_>> = BTreeMap::new();
+    for event in events {
+        if let (Some(group), Some(producer)) =
+            (result_summary_group(event), provenance_producer(event))
+        {
+            groups
+                .entry((event.run_id.as_str(), group))
+                .or_default()
+                .entry(producer)
+                .or_default()
+                .push(event);
+        }
+    }
+    let mut issues = HashMap::new();
+    for versions in groups.into_values() {
+        let models = |items: &[&EventEnvelope]| -> BTreeSet<String> {
+            items
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    EventPayload::RequestCompleted { model_id, .. } => Some(model_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let shapes: BTreeSet<BTreeSet<String>> =
+            versions.values().map(|items| models(items)).collect();
+        if shapes.len() < 2 {
+            continue;
+        }
+        let totals: BTreeSet<[u64; 5]> = versions
+            .values()
+            .map(|items| usage_totals(items.iter().copied()))
+            .collect();
+        let keep = if totals.len() == 1 {
+            let unknown_only: BTreeSet<String> = ["unknown".to_string()].into();
+            versions
+                .iter()
+                .find(|(_, items)| models(items) != unknown_only)
+                .or_else(|| versions.iter().next())
+                .map(|(producer, _)| *producer)
+        } else {
+            None
+        };
+        for (producer, items) in &versions {
+            if Some(*producer) == keep {
+                continue;
+            }
+            let kind = if keep.is_some() {
+                "duplicate"
+            } else {
+                "conflict"
+            };
+            for event in items {
+                issues.insert(event.ingest_event_id.as_str(), kind);
+            }
+        }
+    }
+    issues
+}
+
 /// 返回本批次中原生身份相同、但内容不一致的 `(run_id, 原生身份)`。
 fn conflicting_native_events(events: &[EventEnvelope]) -> HashSet<(&str, String)> {
     let mut first: HashMap<(&str, String), &EventEnvelope> = HashMap::new();
@@ -917,7 +1138,6 @@ fn conflicting_native_events(events: &[EventEnvelope]) -> HashSet<(&str, String)
 /// 本地派生的 SQLite 索引库（不入 Git，随时可由 JSONL 重建；同时持久化累计计数流基线）。
 pub struct TelemetryDb {
     conn: Connection,
-    differ: CounterStreamDiffer,
 }
 
 #[derive(Clone)]
@@ -943,23 +1163,15 @@ impl TelemetryDb {
             fs::create_dir_all(parent).map_err(|err| format!("创建数据库目录失败: {err}"))?;
         }
         let conn = Connection::open(path).map_err(|err| format!("打开 SQLite 失败: {err}"))?;
-        let mut db = Self {
-            conn,
-            differ: CounterStreamDiffer::default(),
-        };
+        let db = Self { conn };
         db.init_schema()?;
-        db.load_persisted_baselines()?;
         Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|err| format!("创建内存库失败: {err}"))?;
-        let mut db = Self {
-            conn,
-            differ: CounterStreamDiffer::default(),
-        };
+        let db = Self { conn };
         db.init_schema()?;
-        db.load_persisted_baselines()?;
         Ok(db)
     }
 
@@ -980,6 +1192,12 @@ impl TelemetryDb {
                     ingest_event_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
                     kind TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS producer_links (
+                    run_id TEXT NOT NULL,
+                    producer TEXT NOT NULL,
+                    parent TEXT NOT NULL,
+                    PRIMARY KEY (run_id, producer)
                 );
                 CREATE TABLE IF NOT EXISTS counter_stream_baselines (
                     stream_key_json TEXT PRIMARY KEY,
@@ -1030,7 +1248,11 @@ impl TelemetryDb {
                     cache_write_input_tokens INTEGER,
                     output_tokens INTEGER,
                     reasoning_output_tokens INTEGER,
-                    metadata_revision INTEGER NOT NULL DEFAULT 0
+                    metadata_revision INTEGER NOT NULL DEFAULT 0,
+                    producer_instance_id TEXT NOT NULL DEFAULT '',
+                    counter_stream_json TEXT,
+                    snapshot_json TEXT,
+                    baseline_mark INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS tool_calls (
                     tool_call_id TEXT PRIMARY KEY,
@@ -1097,6 +1319,11 @@ impl TelemetryDb {
                     WITH gaps AS (
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
                         FROM projected_requests WHERE completeness != 'complete'
+                          -- 只因缺少初始基线而不完整的快照，重算后所在计数流已有更低的快照时，
+                          -- 基线已知，不算缺口。
+                          AND NOT (metric_mode = 'cumulative_snapshot'
+                                   AND missing_initial_baseline = 0
+                                   AND gap_reason = 'missing_initial_baseline')
                         UNION
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
@@ -1128,37 +1355,6 @@ impl TelemetryDb {
                     [],
                 )
                 .map_err(|err| format!("更新 SQLite 响应归属版本失败: {err}"))?;
-        }
-        Ok(())
-    }
-
-    fn load_persisted_baselines(&mut self) -> Result<(), String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT stream_key_json, input_tokens, cache_read_input_tokens,
-                        cache_write_input_tokens, output_tokens, reasoning_output_tokens
-                 FROM counter_stream_baselines",
-            )
-            .map_err(|err| format!("加载计数流基线失败: {err}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let key_json: String = row.get(0)?;
-                let usage = NormalizedUsage {
-                    input_tokens: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
-                    cache_read_input_tokens: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-                    cache_write_input_tokens: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                    output_tokens: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                    reasoning_output_tokens: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-                };
-                Ok((key_json, usage))
-            })
-            .map_err(|err| format!("查询计数流基线失败: {err}"))?;
-        for item in rows {
-            let (key_json, usage) = item.map_err(|err| format!("读取计数流基线失败: {err}"))?;
-            let key: CounterStreamKey = serde_json::from_str(&key_json)
-                .map_err(|err| format!("反序列化计数流键失败: {err}"))?;
-            self.differ.seed_baseline(key, usage);
         }
         Ok(())
     }
@@ -1196,20 +1392,27 @@ impl TelemetryDb {
     }
 
     /// 预先登记某累计计数流的已知初始基线并持久化到 SQLite（不产出净增量）。
+    ///
+    /// 须在导入该计数流的快照之前登记。
     pub fn seed_counter_baseline(
         &mut self,
         key: CounterStreamKey,
         snapshot: NormalizedUsage,
     ) -> Result<(), String> {
-        self.persist_baseline(&key, &snapshot)?;
-        self.differ.seed_baseline(key, snapshot);
-        Ok(())
+        self.persist_baseline(&key, &snapshot)
     }
 
-    /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差并持久化基线。
+    /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过。
+    ///
+    /// 累计快照先按原值登记，导入后按 Run 重算：经共同原生事件关联的 producer 共用
+    /// 计数流（关联持久保存在派生库中），每条计数流的快照按累计值排序后求差。结果与
+    /// 记录行序、分几批导入都无关。
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let conflicted = conflicting_native_events(events);
-        let aliases = self.stream_aliases(events)?;
+        let result_issues = result_summary_issues(events);
+        let mut groups = self.load_producer_groups(events)?;
+        self.link_producers(events, &mut groups)?;
+        self.save_producer_groups(&groups)?;
         let mut inserted = 0usize;
         // Register each Run before applying its ending and coverage fields.
         let starts =
@@ -1229,6 +1432,10 @@ impl TelemetryDb {
             if changed == 0 {
                 continue;
             }
+            if let Some(kind) = result_issues.get(event.ingest_event_id.as_str()) {
+                self.record_native_issue(event, kind)?;
+                continue;
+            }
             // 旧版本可能把同一原生事件以不同 ingest_event_id 写入同一 Run：
             // 内容一致的副本只计一次；内容不一致时全部不计，由 doctor 和任务报告指出。
             if let Some(identity) = native_identity(event) {
@@ -1243,38 +1450,66 @@ impl TelemetryDb {
                 }
             }
             inserted += 1;
-            match counter_stream_key(event).and_then(|key| aliases.get(key)) {
-                Some(target) => {
-                    let mut aliased = event.clone();
-                    set_counter_stream_key(&mut aliased, target.clone());
-                    self.apply_event(&aliased)?;
-                }
-                None => self.apply_event(event)?,
-            }
+            self.apply_event(event)?;
+        }
+        let runs: BTreeSet<&str> = events.iter().map(|event| event.run_id.as_str()).collect();
+        for run in runs {
+            self.recompute_counter_streams(run, &mut groups)?;
         }
         Ok(inserted)
     }
 
-    /// 合并旧版本按不同 producer 写入、实为同一日志的累计计数流。
+    fn load_producer_groups(&self, events: &[EventEnvelope]) -> Result<ProducerGroups, String> {
+        let runs: BTreeSet<&str> = events.iter().map(|event| event.run_id.as_str()).collect();
+        let mut groups = ProducerGroups::default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT producer, parent FROM producer_links WHERE run_id = ?1")
+            .map_err(|err| format!("准备 producer 关联查询失败: {err}"))?;
+        for run in runs {
+            let rows = stmt
+                .query_map(params![run], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|err| format!("查询 producer 关联失败: {err}"))?;
+            for row in rows {
+                let (producer, parent) =
+                    row.map_err(|err| format!("读取 producer 关联失败: {err}"))?;
+                groups.parent.insert((run.to_string(), producer), parent);
+            }
+        }
+        Ok(groups)
+    }
+
+    fn save_producer_groups(&self, groups: &ProducerGroups) -> Result<(), String> {
+        for ((run, producer), parent) in &groups.parent {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO producer_links (run_id, producer, parent)
+                     VALUES (?1, ?2, ?3)",
+                    params![run, producer, parent],
+                )
+                .map_err(|err| format!("保存 producer 关联失败: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// 关联旧版本按不同 producer 写入、实为同一日志的事件。
     ///
     /// 原生事件内容一致的两条记录说明各自的 producer 来自同一日志；同一 producer 的
-    /// 事件与其计数流的 producer 也属于同一日志。只差 producer 且 producer 相互关联的
-    /// 计数流合并为一条，优先沿用派生库中已有基线的计数流，否则取最小键。合并后按
-    /// 单调高水位求差，结果与记录行序无关。
-    fn stream_aliases(
+    /// 事件与其计数流的 producer 也属于同一日志。
+    fn link_producers(
         &self,
         events: &[EventEnvelope],
-    ) -> Result<HashMap<CounterStreamKey, CounterStreamKey>, String> {
-        let mut groups = ProducerGroups::default();
-        let mut keys: Vec<(String, CounterStreamKey)> = Vec::new();
+        groups: &mut ProducerGroups,
+    ) -> Result<(), String> {
         let mut first: HashMap<(String, String), &EventEnvelope> = HashMap::new();
         for event in events {
             let run = event.run_id.as_str();
-            if let Some(key) = counter_stream_key(event) {
-                keys.push((run.to_string(), key.clone()));
-                if let Some(producer) = provenance_producer(event) {
-                    groups.union(run, producer, &key.producer_instance_id);
-                }
+            if let (Some(key), Some(producer)) =
+                (counter_stream_key(event), provenance_producer(event))
+            {
+                groups.union(run, producer, &key.producer_instance_id);
             }
             let Some(identity) = native_identity(event) else {
                 continue;
@@ -1294,41 +1529,110 @@ impl TelemetryDb {
             {
                 groups.union(run, a, b);
             }
-            if let Some(key) = counter_stream_key(&previous) {
-                keys.push((run.to_string(), key.clone()));
-                if let Some(producer) = provenance_producer(&previous) {
-                    groups.union(run, producer, &key.producer_instance_id);
-                }
-            }
         }
+        Ok(())
+    }
 
-        let mut classes: BTreeMap<(String, String, CounterStreamKey), BTreeSet<CounterStreamKey>> =
-            BTreeMap::new();
-        for (run, key) in keys {
-            let root = groups.find(&run, &key.producer_instance_id);
-            let shape = CounterStreamKey {
-                producer_instance_id: String::new(),
-                ..key.clone()
-            };
-            classes.entry((run, root, shape)).or_default().insert(key);
+    /// 按关联后的计数流重算 Run 内全部累计快照的净增量。
+    ///
+    /// 每条计数流的快照按累计值升序求差：最低的快照未标记 `missing_initial_baseline`
+    /// 时从零起算，否则只建立基线、完整总量未知。重复或较低的快照净增量为 0。
+    fn recompute_counter_streams(
+        &mut self,
+        run_id: &str,
+        groups: &mut ProducerGroups,
+    ) -> Result<(), String> {
+        type Row = (String, CounterStreamKey, NormalizedUsage, bool);
+        let rows: Vec<Row> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT request_id, counter_stream_json, snapshot_json, baseline_mark
+                     FROM requests WHERE run_id = ?1 AND counter_stream_json IS NOT NULL",
+                )
+                .map_err(|err| format!("准备累计快照查询失败: {err}"))?;
+            let mapped = stmt
+                .query_map(params![run_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)? != 0,
+                    ))
+                })
+                .map_err(|err| format!("查询累计快照失败: {err}"))?;
+            let mut rows = Vec::new();
+            for item in mapped {
+                let (request_id, key_json, snapshot_json, mark) =
+                    item.map_err(|err| format!("读取累计快照失败: {err}"))?;
+                let key: CounterStreamKey = serde_json::from_str(&key_json)
+                    .map_err(|err| format!("反序列化计数流键失败: {err}"))?;
+                let snapshot: NormalizedUsage = serde_json::from_str(&snapshot_json)
+                    .map_err(|err| format!("反序列化累计快照失败: {err}"))?;
+                rows.push((request_id, key, snapshot, mark));
+            }
+            rows
+        };
+        if rows.is_empty() {
+            return Ok(());
         }
-        let mut aliases = HashMap::new();
-        for members in classes.into_values() {
-            let Some(canonical) = members
-                .iter()
-                .find(|key| self.differ.current_baseline(key).is_some())
-                .or_else(|| members.first())
-                .cloned()
-            else {
-                continue;
+        let mut streams: BTreeMap<CounterStreamKey, Vec<Row>> = BTreeMap::new();
+        for row in rows {
+            let canonical = CounterStreamKey {
+                producer_instance_id: groups.find(run_id, &row.1.producer_instance_id),
+                ..row.1.clone()
             };
-            for key in members {
-                if key != canonical {
-                    aliases.insert(key, canonical.clone());
-                }
+            streams.entry(canonical).or_default().push(row);
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("开始累计快照重算事务失败: {err}"))?;
+        for (canonical, mut members) in streams {
+            members.sort_by(|a, b| {
+                let rank = |u: &NormalizedUsage| {
+                    (
+                        u.input_tokens,
+                        u.cache_read_input_tokens,
+                        u.cache_write_input_tokens,
+                        u.output_tokens,
+                        u.reasoning_output_tokens,
+                    )
+                };
+                rank(&a.2).cmp(&rank(&b.2)).then_with(|| a.0.cmp(&b.0))
+            });
+            let mut differ = CounterStreamDiffer::default();
+            let seed = std::iter::once(&canonical)
+                .chain(members.iter().map(|row| &row.1))
+                .find_map(|key| seeded_baseline(&tx, key).transpose())
+                .transpose()?;
+            if let Some(seed) = seed {
+                differ.seed_baseline(canonical.clone(), seed);
+            }
+            for (request_id, _, snapshot, mark) in &members {
+                let outcome =
+                    differ.observe_snapshot_with_baseline_known(canonical.clone(), snapshot, !mark);
+                let delta = outcome.delta;
+                tx.execute(
+                    "UPDATE requests SET input_tokens = ?2, cache_read_input_tokens = ?3,
+                        cache_write_input_tokens = ?4, output_tokens = ?5,
+                        reasoning_output_tokens = ?6, missing_initial_baseline = ?7
+                     WHERE request_id = ?1",
+                    params![
+                        request_id,
+                        delta.input_tokens.map(|v| v as i64),
+                        delta.cache_read_input_tokens.map(|v| v as i64),
+                        delta.cache_write_input_tokens.map(|v| v as i64),
+                        delta.output_tokens.map(|v| v as i64),
+                        delta.reasoning_output_tokens.map(|v| v as i64),
+                        i64::from(outcome.missing_initial_baseline),
+                    ],
+                )
+                .map_err(|err| format!("更新累计快照净增量失败: {err}"))?;
             }
         }
-        Ok(aliases)
+        tx.commit()
+            .map_err(|err| format!("提交累计快照重算失败: {err}"))
     }
 
     fn registered_native_event(
@@ -1538,48 +1842,57 @@ impl TelemetryDb {
                     }
                 }
                 if let Some(msg_id) = native_message_id {
-                    let exists: i64 = self
-                        .conn
-                        .query_row(
-                            "SELECT COUNT(1) FROM requests WHERE run_id = ?1 AND native_message_id = ?2",
-                            params![event.run_id, msg_id],
-                            |row| row.get(0),
-                        )
-                        .map_err(|err| format!("查询 native_message_id 失败: {err}"))?;
-                    if exists > 0 {
+                    let producers: Vec<String> = {
+                        let mut stmt = self
+                            .conn
+                            .prepare(
+                                "SELECT producer_instance_id FROM requests
+                                 WHERE run_id = ?1 AND native_message_id = ?2",
+                            )
+                            .map_err(|err| format!("查询 native_message_id 失败: {err}"))?;
+                        let rows = stmt
+                            .query_map(params![event.run_id, msg_id], |row| row.get(0))
+                            .map_err(|err| format!("查询 native_message_id 失败: {err}"))?;
+                        rows.collect::<Result<_, _>>()
+                            .map_err(|err| format!("读取 native_message_id 失败: {err}"))?
+                    };
+                    if !producers.is_empty() {
+                        // 同一日志内的并行工具记录共用消息 ID；来自其他 producer 的同一消息
+                        // 说明日志被复制后重复写入，汇总仍只计一次，由 doctor 列出。
+                        if event.native_event_id.is_none()
+                            && !producers.contains(&provenance.producer_instance_id)
+                        {
+                            self.record_native_issue(event, "duplicate")?;
+                        }
                         return Ok(());
                     }
                 }
 
-                let mut missing_initial_baseline = provenance
-                    .gap_reason
-                    .as_deref()
-                    .is_some_and(|g| g.contains("missing_initial_baseline"));
-
-                let effective_usage: NormalizedUsage = match provenance.metric_mode {
-                    MetricMode::Delta => usage.clone(),
+                let baseline_mark = has_missing_baseline_mark(event);
+                let (effective_usage, stream_json, snapshot_json) = match provenance.metric_mode {
+                    MetricMode::Delta => (usage.clone(), None, None),
                     MetricMode::CumulativeSnapshot => {
-                        if let Some(key) = counter_stream {
-                            let outcome = self.differ.observe_snapshot_with_baseline_known(
-                                key.as_ref().clone(),
-                                usage,
-                                !missing_initial_baseline,
-                            );
-                            if outcome.missing_initial_baseline {
-                                missing_initial_baseline = true;
-                            }
-                            if let Some(hwm) = self.differ.current_baseline(key.as_ref()).cloned() {
-                                self.persist_baseline(key.as_ref(), &hwm)?;
-                            }
-                            outcome.delta
-                        } else {
+                        let Some(key) = counter_stream else {
                             return Err(format!(
                                 "累计快照事件 `{}` 缺少 counter_stream 键",
                                 event.ingest_event_id
                             ));
-                        }
+                        };
+                        // 净增量由 recompute_counter_streams 按整条计数流重算。
+                        (
+                            NormalizedUsage::default(),
+                            Some(
+                                serde_json::to_string(key.as_ref())
+                                    .map_err(|err| format!("序列化计数流键失败: {err}"))?,
+                            ),
+                            Some(
+                                serde_json::to_string(usage)
+                                    .map_err(|err| format!("序列化累计快照失败: {err}"))?,
+                            ),
+                        )
                     }
                 };
+                let missing_initial_baseline = false;
 
                 let metadata_revision =
                     desktop_request_identity(event).map_or(0, |(_, revision)| revision);
@@ -1591,8 +1904,9 @@ impl TelemetryDb {
                             scope, metric_mode, completeness, gap_reason, missing_initial_baseline,
                             request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
-                            output_tokens, reasoning_output_tokens, metadata_revision
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                            output_tokens, reasoning_output_tokens, metadata_revision,
+                            producer_instance_id, counter_stream_json, snapshot_json, baseline_mark
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                         ON CONFLICT(request_id) DO UPDATE SET
                             model_id = excluded.model_id,
                             effective_effort = excluded.effective_effort,
@@ -1621,6 +1935,10 @@ impl TelemetryDb {
                             effective_usage.output_tokens.map(|v| v as i64),
                             effective_usage.reasoning_output_tokens.map(|v| v as i64),
                             metadata_revision,
+                            provenance.producer_instance_id,
+                            stream_json,
+                            snapshot_json,
+                            i64::from(baseline_mark),
                         ],
                     )
                     .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
@@ -2441,9 +2759,11 @@ impl TelemetryDb {
             acc
         };
 
-        let any_included_excluded_event = included_run_ids
+        // 被排除的事件即使所在 Run 没有其他用量，也使任务的完整总量与请求数未知；
+        // 只有已由祖先 run_tree 汇总覆盖的后代不受影响。
+        let any_included_excluded_event = run_has_excluded_event
             .iter()
-            .any(|id| run_has_excluded_event.contains(id));
+            .any(|id| !suppressed_descendants.contains(id));
         if any_included_excluded_event {
             uncertain_coverage = true;
             coverage_warnings.push(

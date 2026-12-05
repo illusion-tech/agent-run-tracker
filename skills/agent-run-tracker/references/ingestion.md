@@ -78,7 +78,8 @@ Verify the returned `run_id`, `events_written` and
 same options and private producer registries for retries. A copy of the whole
 log, or one truncated at the tail, reuses the original producer; a CRLF copy
 of an LF log counts as the same log. Head-cut parts must overlap the imported
-data by at least one event to keep exact cumulative totals. Claude Code
+data by at least one event to keep exact cumulative totals; otherwise ART keeps
+the observed usage and reports the complete total as unknown. Claude Code
 events are also recognized by native ID (`events_skipped_native_duplicate`).
 Codex and Antigravity logs have no native IDs: do not cut their head or pass a
 different producer ID. A log imported before ART recorded content

@@ -4,12 +4,32 @@ pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 
+use std::cell::Cell;
+
+thread_local! {
+    static LEGACY_CRLF_OFFSETS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 按旧版本的行位置口径（CRLF 计 2 个字节）执行解析，用于识别旧版本写入的事件。
+pub fn with_legacy_crlf_offsets<T>(parse: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEGACY_CRLF_OFFSETS.with(|flag| flag.set(false));
+        }
+    }
+    LEGACY_CRLF_OFFSETS.with(|flag| flag.set(true));
+    let _reset = Reset;
+    parse()
+}
+
 /// 一行在位置计算中的长度：行尾 `\r\n` 与 `\n` 都按 1 个字节计。
 ///
 /// 只用 LF 换行的日志位置与字节偏移相同，旧 ID 保持不变；同一日志转换为 CRLF
 /// 后，各行仍得到相同位置，与 producer 内容指纹的换行口径一致。
+/// [`with_legacy_crlf_offsets`] 内按原始字节计。
 pub(crate) fn line_span(raw_line: &str) -> usize {
-    if raw_line.ends_with("\r\n") {
+    if raw_line.ends_with("\r\n") && !LEGACY_CRLF_OFFSETS.with(Cell::get) {
         raw_line.len() - 1
     } else {
         raw_line.len()
