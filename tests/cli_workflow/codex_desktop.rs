@@ -525,6 +525,14 @@ fn repeated_tool_results_must_agree_even_after_the_selected_range() {
         }
         assert_eq!(fs::read(&test.run).unwrap(), original);
     }
+    let repeated_call = call.replace(r#""ordinal":0"#, r#""ordinal":2"#);
+    test.write(&format!("{source}\n{repeated_call}"));
+    for cmd in [INSPECT, IMPORT] {
+        let out = test.command(&options(cmd, range));
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("调用标识冲突"));
+    }
+    assert_eq!(fs::read(&test.run).unwrap(), original);
 }
 
 #[test]

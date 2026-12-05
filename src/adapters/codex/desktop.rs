@@ -388,13 +388,17 @@ impl<'a> Rollout<'a> {
             "message" | "reasoning" => self.recognized = true,
             "function_call" | "custom_tool_call" => {
                 self.recognized = true;
-                if past_end {
-                    return Ok(());
-                }
                 let id = item
                     .call_id
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| format!("Codex Desktop 序号 {ordinal} 缺少 call_id"))?;
+                let key = ToolKey::Call(id);
+                if past_end {
+                    if self.calls.contains_key(&key) {
+                        return Err(format!("Codex Desktop 序号 {ordinal} 调用标识冲突"));
+                    }
+                    return Ok(());
+                }
                 let name = item.name.unwrap_or_else(|| item.kind.clone());
                 if selected {
                     label(&name)?;
@@ -407,7 +411,7 @@ impl<'a> Rollout<'a> {
                     outcome: None,
                     unsupported: false,
                 };
-                self.insert_call(ToolKey::Call(id), call)?;
+                self.insert_call(key, call)?;
             }
             "function_call_output" | "custom_tool_call_output" => {
                 self.recognized = true;
