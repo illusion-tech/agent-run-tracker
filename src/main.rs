@@ -305,7 +305,7 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum IngestCommand {
-    /// 导入 Codex CLI JSONL 日志并幂等追加到对应 Run 文件。
+    /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
     Codex {
         #[arg(long)]
         file: PathBuf,
@@ -318,6 +318,15 @@ enum IngestCommand {
         producer_id: Option<String>,
         #[arg(long, default_value = "0")]
         counter_start: String,
+        /// Desktop 起始序号（含）。保留此前的上下文和累计基线。
+        #[arg(long)]
+        from_ordinal: Option<u64>,
+        /// Desktop 最后序号（含）。选中调用的结果可以晚于此序号。
+        #[arg(long)]
+        to_ordinal: Option<u64>,
+        /// 仅用于已停止增长的 Desktop 日志。以未知状态记录未返回的工具。
+        #[arg(long)]
+        finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
@@ -379,6 +388,12 @@ enum IngestCommand {
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
+        /// Codex Desktop 起始序号（含）。
+        #[arg(long)]
+        from_ordinal: Option<u64>,
+        /// Codex Desktop 最后序号（含）。
+        #[arg(long)]
+        to_ordinal: Option<u64>,
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `>= from_step` 的请求组。
         #[arg(long)]
         from_step: Option<u64>,
@@ -391,7 +406,7 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `<= until_ms` 的请求组。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 可选：Antigravity 适配器将文件末尾未齐备工具结果的请求视为已终结。
+        /// 已终止的 Codex Desktop 或 Antigravity 日志保留未完成工具的缺口。
         #[arg(long, default_value_t = false)]
         finalize: bool,
     },
@@ -1117,6 +1132,51 @@ fn active_data_root(
     Ok(root)
 }
 
+fn read_codex(
+    file: &Path,
+    run: &str,
+    session: &str,
+    producer: &str,
+    counter_start: &str,
+    filter: codex::DesktopFilter,
+) -> Result<(Vec<EventEnvelope>, codex::Diagnostics), CliError> {
+    let file =
+        fs::File::open(file).map_err(|err| format!("无法打开 Codex 日志 ({})", err.kind()))?;
+    codex::read_codex_jsonl(
+        run,
+        session,
+        producer,
+        counter_start,
+        std::io::BufReader::new(file),
+        &filter,
+    )
+    .map_err(CliError::Validation)
+}
+
+/// Keep the preview and import diagnostics identical, including for empty ranges.
+#[derive(serde::Serialize)]
+struct IngestResult<'a> {
+    #[serde(flatten)]
+    fields: serde_json::Value,
+    #[serde(flatten)]
+    codex: Option<&'a codex::Diagnostics>,
+}
+
+fn print_codex_diagnostics(diag: &codex::Diagnostics) {
+    println!("  source    : {}", diag.source.unwrap_or("empty"));
+    if let (Some(first), Some(last)) = (diag.first_ordinal, diag.last_ordinal) {
+        println!("  log ordinals : {first}..={last}");
+        println!("  usage summaries : {}", diag.usage_summaries);
+        println!("  pending tools   : {}", diag.pending_tools);
+    }
+    if diag.incomplete_tail {
+        println!("  incomplete final line deferred");
+    }
+    for reason in &diag.gap_reasons {
+        println!("  gap       : {reason}");
+    }
+}
+
 fn handle_ingest(
     action: IngestCommand,
     cwd: &Path,
@@ -1130,6 +1190,9 @@ fn handle_ingest(
             session,
             producer_id,
             counter_start,
+            from_ordinal,
+            to_ordinal,
+            finalize,
             year_month,
         } => {
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
@@ -1139,14 +1202,17 @@ fn handle_ingest(
                 Some(explicit) => (explicit, false),
                 None => resolve_or_prepare_producer_id(run_id, "codex", &file)?,
             };
-            let raw = fs::read_to_string(&file)
-                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let events = codex::parse_codex_jsonl(
+            let (events, diagnostics) = read_codex(
+                &file,
                 run_id,
                 &sess,
                 &effective_producer_id,
                 &counter_start,
-                &raw,
+                codex::DesktopFilter {
+                    from_ordinal,
+                    to_ordinal,
+                    finalize,
+                },
             )?;
             let stats = target.append(&events, || {
                 if should_persist_producer {
@@ -1157,13 +1223,16 @@ fn handle_ingest(
             if cli.json {
                 println!(
                     "{}",
-                    json!({
-                        "ok": true,
-                        "adapter": "codex",
-                        "run_id": run_id,
-                        "producer_id": effective_producer_id,
-                        "events_written": stats.written,
-                        "events_skipped_duplicate": stats.skipped_duplicates,
+                    json!(IngestResult {
+                        fields: json!({
+                            "ok": true,
+                            "adapter": "codex",
+                            "run_id": run_id,
+                            "producer_id": effective_producer_id,
+                            "events_written": stats.written,
+                            "events_skipped_duplicate": stats.skipped_duplicates,
+                        }),
+                        codex: Some(&diagnostics),
                     })
                 );
             } else if !cli.quiet {
@@ -1175,6 +1244,7 @@ fn handle_ingest(
                 } else {
                     println!("Ingested {} codex events into {run_id}", stats.written);
                 }
+                print_codex_diagnostics(&diagnostics);
             }
             Ok(())
         }
@@ -1304,6 +1374,8 @@ fn handle_ingest(
             session,
             producer_id,
             counter_start,
+            from_ordinal,
+            to_ordinal,
             from_step,
             to_step,
             since_ms,
@@ -1311,14 +1383,46 @@ fn handle_ingest(
             finalize,
         } => {
             validate_run_id(&run).map_err(CliError::Validation)?;
-            let raw = fs::read_to_string(&file)
-                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            if !matches!(adapter, CliAdapterKind::Codex)
+                && (from_ordinal.is_some() || to_ordinal.is_some())
+            {
+                return Err(CliError::Validation(
+                    "序号筛选仅适用于 Codex Desktop".into(),
+                ));
+            }
+            let read = || {
+                fs::read_to_string(&file)
+                    .map_err(|err| format!("读取 {} 失败: {err}", file.display()))
+            };
+            let mut diagnostics = None;
             let events = match adapter {
                 CliAdapterKind::Codex => {
-                    codex::parse_codex_jsonl(&run, &session, &producer_id, &counter_start, &raw)?
+                    if from_step.is_some()
+                        || to_step.is_some()
+                        || since_ms.is_some()
+                        || until_ms.is_some()
+                    {
+                        return Err(CliError::Validation(
+                            "Codex Desktop 请用 --from-ordinal 和 --to-ordinal".into(),
+                        ));
+                    }
+                    let (events, diag) = read_codex(
+                        &file,
+                        &run,
+                        &session,
+                        &producer_id,
+                        &counter_start,
+                        codex::DesktopFilter {
+                            from_ordinal,
+                            to_ordinal,
+                            finalize,
+                        },
+                    )?;
+                    diagnostics = Some(diag);
+                    events
                 }
                 CliAdapterKind::ClaudeCode => {
-                    claude_code::parse_claude_code_jsonl(&run, &session, &producer_id, &raw)?
+                    claude_code::parse_claude_code_jsonl(&run, &session, &producer_id, &read()?)?
                 }
                 CliAdapterKind::Antigravity => {
                     let filter = antigravity::AntigravityFilter {
@@ -1331,7 +1435,7 @@ fn handle_ingest(
                     antigravity::parse_antigravity_jsonl_with_filter(
                         &run,
                         &producer_id,
-                        &raw,
+                        &read()?,
                         &filter,
                     )?
                 }
@@ -1349,22 +1453,31 @@ fn handle_ingest(
                     _ => {}
                 }
             }
+            if let Some(diag) = &diagnostics {
+                requests -= diag.usage_summaries;
+            }
             if cli.json {
                 println!(
                     "{}",
-                    json!({
-                        "ok": violations.is_empty(),
-                        "dry_run": true,
-                        "events": events.len(),
-                        "requests": requests,
-                        "tools": tools,
-                        "redaction_violations": violations,
+                    json!(IngestResult {
+                        fields: json!({
+                            "ok": violations.is_empty(),
+                            "dry_run": true,
+                            "events": events.len(),
+                            "requests": requests,
+                            "tools": tools,
+                            "redaction_violations": violations,
+                        }),
+                        codex: diagnostics.as_ref(),
                     })
                 );
             } else {
                 println!("Parsed {} events (DRY-RUN, not written)", events.len());
                 println!("  requests  : {requests}");
                 println!("  tools     : {tools}");
+                if let Some(diag) = &diagnostics {
+                    print_codex_diagnostics(diag);
+                }
                 if violations.is_empty() {
                     println!("  redaction : PASS (0 violations)");
                 } else {

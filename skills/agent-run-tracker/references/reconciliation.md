@@ -109,7 +109,20 @@ art --repo "$repo" --data-repo "$data" --json run link-commit --oid "$oid" --run
 
 ### Import or replay a log
 
-For `codex` or `claude-code`, set `$session` to the verified `session_id`
+For a **Codex Desktop session**, keep the original file and producer. Reuse
+the saved bounds during [preview and import](ingestion.md#inspect-before-writing).
+Use the saved destination, Run and month for the import.
+
+```sh
+art --json ingest inspect codex --file "$log" --run "$run" --from-ordinal "$first" --to-ordinal "$last"
+art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --from-ordinal "$first" --to-ordinal "$last"
+```
+
+Only run the second command once the preview passes. Restore any original
+`--producer-id` and `--finalize` options on both commands. Keep native IDs
+private. Stop if the original boundary cannot be established.
+
+For a **dedicated Codex CLI or Claude Code export**, set `$session` to the verified `session_id`
 from `run_started`. In 0.2.1, omitting `--session` can borrow a different
 active run's session or generate a fallback, even with `--run`. For a
 replay, compare `$session` with prior `counter_stream.owner_id` values for

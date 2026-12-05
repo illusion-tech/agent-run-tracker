@@ -13,6 +13,8 @@ use serde_json::Value;
 
 #[path = "cli_workflow/active_run.rs"]
 mod active_run;
+#[path = "cli_workflow/codex_desktop.rs"]
+mod codex_desktop;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
 #[path = "cli_workflow/validate.rs"]
@@ -314,10 +316,17 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     let out = run_art(&git_repo, &config_path, &["--json", "report", "doctor"]);
     assert!(out.status.success());
     let doctor_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // The CLI fixture's item has no timestamp_ms. Ending the run as complete
+    // must not hide the event-level gap already reported by report task.
     assert_eq!(
         doctor_json["completeness_gaps"].as_array().unwrap().len(),
-        0
+        1
     );
+    assert_eq!(
+        doctor_json["completeness_gaps"][0]["gap_reason"],
+        "missing_timestamp"
+    );
+    assert_eq!(summary_json["complete_runs"], task_json["complete_runs"]);
     assert_eq!(
         doctor_json["unresolved_commits"].as_array().unwrap().len(),
         0

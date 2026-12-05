@@ -34,6 +34,8 @@ pub enum ToolStatus {
     Failed,
     TimedOut,
     Cancelled,
+    /// A call or result was observed without a verifiable execution outcome.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

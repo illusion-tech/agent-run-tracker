@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
+use crate::adapters::codex::DESKTOP_SOURCE;
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{
     SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
@@ -664,6 +665,22 @@ impl TelemetryDb {
                     unresolved_reason TEXT,
                     PRIMARY KEY (run_id, original_oid)
                 );
+                CREATE TEMP VIEW run_coverage AS
+                    WITH gaps AS (
+                        SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
+                        FROM requests WHERE completeness != 'complete'
+                        UNION
+                        SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
+                        FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
+                    ), grouped AS (
+                        SELECT run_id, group_concat(reason, ',' ORDER BY reason) AS reasons
+                        FROM gaps GROUP BY run_id
+                    )
+                    SELECT r.*,
+                        CASE WHEN g.run_id IS NULL THEN r.completeness ELSE 'partial' END AS coverage,
+                        COALESCE(r.gap_reason || ',' || g.reasons, r.gap_reason, g.reasons)
+                            AS coverage_reason
+                    FROM runs r LEFT JOIN grouped g ON r.run_id = g.run_id;
                 ",
             )
             .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))
@@ -1139,10 +1156,10 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT r.run_id, r.task_id, r.role, r.status, r.completeness, r.gap_reason,
+                "SELECT r.run_id, r.task_id, r.role, r.status, r.coverage, r.coverage_reason,
                         r.run_wall_time_ms,
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits
-                 FROM runs r
+                 FROM run_coverage r
                  WHERE (?1 IS NULL OR r.task_id = ?1)
                    AND (?2 IS NULL OR r.status = ?2)
                  ORDER BY r.run_id ASC",
@@ -1206,7 +1223,7 @@ impl TelemetryDb {
         let complete_runs: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(1) FROM runs WHERE completeness = 'complete'",
+                "SELECT COUNT(1) FROM run_coverage WHERE coverage = 'complete'",
                 [],
                 |r| r.get(0),
             )
@@ -1219,10 +1236,6 @@ impl TelemetryDb {
                 |r| r.get(0),
             )
             .map_err(|err| format!("查询失败运行数失败: {err}"))?;
-        let total_requests: i64 = self
-            .conn
-            .query_row("SELECT COUNT(1) FROM requests", [], |r| r.get(0))
-            .map_err(|err| format!("查询请求数失败: {err}"))?;
         let total_tool_calls: i64 = self
             .conn
             .query_row(
@@ -1237,11 +1250,12 @@ impl TelemetryDb {
             .conn
             .prepare(
                 "SELECT model_id, COALESCE(effective_effort, 'unspecified'), COUNT(1)
-                 FROM requests GROUP BY model_id, effective_effort",
+                 FROM requests WHERE NOT (source = ?1 AND scope = 'run_self')
+                 GROUP BY model_id, COALESCE(effective_effort, 'unspecified')",
             )
             .map_err(|err| format!("查询模型档位分布失败: {err}"))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([DESKTOP_SOURCE], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1260,7 +1274,7 @@ impl TelemetryDb {
             total_runs: total_runs as usize,
             complete_runs: complete_runs as usize,
             failed_or_cancelled_runs: failed_or_cancelled_runs as usize,
-            total_requests: total_requests as usize,
+            total_requests: model_effort_requests.values().sum(),
             total_tool_calls: total_tool_calls as usize,
             model_effort_requests,
         })
@@ -1271,9 +1285,9 @@ impl TelemetryDb {
         let mut gap_stmt = self
             .conn
             .prepare(
-                "SELECT run_id, task_id, COALESCE(completeness, 'unknown'), gap_reason
-                 FROM runs
-                 WHERE completeness IS NULL OR completeness != 'complete'
+                "SELECT run_id, task_id, COALESCE(coverage, 'unknown'), coverage_reason
+                 FROM run_coverage
+                 WHERE coverage IS NULL OR coverage != 'complete'
                  ORDER BY run_id ASC",
             )
             .map_err(|err| format!("查询缺口失败: {err}"))?;
@@ -1356,11 +1370,11 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT run_id, parent_run_id, role, status, completeness, gap_reason,
+                "SELECT run_id, parent_run_id, role, status, coverage, coverage_reason,
                         run_wall_time_ms, summary_scope,
                         summary_input_tokens, summary_cache_read, summary_cache_write,
                         summary_output_tokens, summary_reasoning
-                 FROM runs WHERE task_id = ?1 ORDER BY run_id ASC",
+                 FROM run_coverage WHERE task_id = ?1 ORDER BY run_id ASC",
             )
             .map_err(|err| format!("准备 runs 查询失败: {err}"))?;
 
@@ -1412,14 +1426,12 @@ impl TelemetryDb {
         let mut cumulative_turn_snapshots = 0usize;
         let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
-        let mut run_has_incomplete_event: HashMap<&str, Vec<String>> = HashMap::new();
 
         for r in &runs {
             let mut rstmt = self
                 .conn
                 .prepare(
-                    "SELECT source, native_message_id, scope, metric_mode, completeness,
-                            gap_reason, missing_initial_baseline,
+                    "SELECT source, native_message_id, scope, metric_mode, missing_initial_baseline,
                             model_id, COALESCE(effective_effort, 'unspecified'),
                             request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
@@ -1433,30 +1445,26 @@ impl TelemetryDb {
                     let native_message_id: Option<String> = row.get(1)?;
                     let scope: String = row.get(2)?;
                     let metric_mode: String = row.get(3)?;
-                    let completeness: String = row.get(4)?;
-                    let gap_reason: Option<String> = row.get(5)?;
-                    let missing_baseline: bool = row.get::<_, i64>(6)? != 0;
-                    let model_id: String = row.get(7)?;
-                    let effort: String = row.get(8)?;
+                    let missing_baseline: bool = row.get::<_, i64>(4)? != 0;
+                    let model_id: String = row.get(5)?;
+                    let effort: String = row.get(6)?;
                     let request_latency_ms: Option<u64> =
-                        row.get::<_, Option<i64>>(9)?.map(|v| v as u64);
+                        row.get::<_, Option<i64>>(7)?.map(|v| v as u64);
                     let run_api_duration_ms: Option<u64> =
-                        row.get::<_, Option<i64>>(10)?.map(|v| v as u64);
-                    let cost_usd: Option<f64> = row.get(11)?;
+                        row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
+                    let cost_usd: Option<f64> = row.get(9)?;
                     let usage = NormalizedUsage {
-                        input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(15)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
+                        input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                        cache_read_input_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                        cache_write_input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                        output_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
+                        reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
                     };
                     Ok((
                         source,
                         native_message_id,
                         scope,
                         metric_mode,
-                        completeness,
-                        gap_reason,
                         missing_baseline,
                         model_id,
                         effort,
@@ -1473,8 +1481,6 @@ impl TelemetryDb {
                     native_message_id,
                     scope,
                     metric_mode,
-                    completeness,
-                    gap_reason,
                     missing_baseline,
                     model_id,
                     effort,
@@ -1484,9 +1490,10 @@ impl TelemetryDb {
                     usage,
                 ) = item.map_err(|err| format!("读取 requests 失败: {err}"))?;
                 let is_cumulative = metric_mode == "cumulative_snapshot";
-                let is_run_level_summary = !is_cumulative
-                    && scope == "run_tree"
-                    && (source == "claude_code_stream_json" || native_message_id.is_none());
+                let desktop_summary = source == DESKTOP_SOURCE && scope == "run_self";
+                let is_run_level_summary = desktop_summary
+                    || (scope == "run_tree"
+                        && (source == "claude_code_stream_json" || native_message_id.is_none()));
                 if is_cumulative {
                     cumulative_turn_snapshots += 1;
                 } else if is_run_level_summary {
@@ -1508,16 +1515,11 @@ impl TelemetryDb {
                 if missing_baseline {
                     run_has_missing_baseline.insert(r.run_id.as_str());
                 }
-                if completeness != "complete" {
-                    let reason = gap_reason.unwrap_or_else(|| format!("request_{completeness}"));
-                    run_has_incomplete_event
-                        .entry(r.run_id.as_str())
-                        .or_default()
-                        .push(reason);
+                if !desktop_summary {
+                    *effort_distribution
+                        .entry(format!("{model_id}[{effort}]"))
+                        .or_insert(0) += 1;
                 }
-                *effort_distribution
-                    .entry(format!("{model_id}[{effort}]"))
-                    .or_insert(0) += 1;
                 if scope == "run_tree" {
                     per_run_tree_requests
                         .entry(r.run_id.as_str())
@@ -1669,15 +1671,15 @@ impl TelemetryDb {
 
         let observed_input_tokens = sum_opt(|u| u.input_tokens);
         let observed_output_tokens = sum_opt(|u| u.output_tokens);
-        let input_tokens = if any_included_missing_baseline {
+        if any_included_missing_baseline {
             uncertain_coverage = true;
             coverage_warnings.push(
                 "missing_initial_baseline: 存在缺失初始基线的累计流，完整总量保持未知（仅输出已观测增量）".to_string(),
             );
-            None
-        } else {
-            observed_input_tokens
-        };
+        }
+        let input_tokens = observed_input_tokens.filter(|_| {
+            !any_included_missing_baseline && usages_to_sum.iter().all(|u| u.input_tokens.is_some())
+        });
         let cache_read_input_tokens = if any_included_missing_baseline {
             None
         } else {
@@ -1688,11 +1690,10 @@ impl TelemetryDb {
         } else {
             sum_opt(|u| u.cache_write_input_tokens)
         };
-        let output_tokens = if any_included_missing_baseline {
-            None
-        } else {
-            observed_output_tokens
-        };
+        let output_tokens = observed_output_tokens.filter(|_| {
+            !any_included_missing_baseline
+                && usages_to_sum.iter().all(|u| u.output_tokens.is_some())
+        });
         let reasoning_output_tokens = if any_included_missing_baseline {
             None
         } else {
@@ -1734,7 +1735,7 @@ impl TelemetryDb {
             let mut tstmt = self
                 .conn
                 .prepare(
-                    "SELECT attempt_count, started_at_ms, ended_at_ms, completeness, gap_reason
+                    "SELECT attempt_count, started_at_ms, ended_at_ms
                      FROM tool_calls
                      WHERE run_id = ?1 AND parent_tool_call_id IS NULL",
                 )
@@ -1746,49 +1747,27 @@ impl TelemetryDb {
                         row.get::<_, i64>(0)? as u64,
                         row.get::<_, Option<i64>>(1)?,
                         row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|err| format!("查询 tool_calls 失败: {err}"))?;
             for item in trows {
-                let (attempts, start, end, tc_comp, tc_gap) =
+                let (attempts, start, end) =
                     item.map_err(|err| format!("读取 tool_calls 失败: {err}"))?;
                 tool_logical_calls += 1;
                 tool_total_attempts += attempts;
                 if let (Some(s), Some(e)) = (start, end) {
                     intervals.push((s, e));
                 }
-                if tc_comp != "complete" {
-                    let reason = tc_gap.unwrap_or_else(|| format!("tool_{tc_comp}"));
-                    run_has_incomplete_event
-                        .entry(r.run_id.as_str())
-                        .or_default()
-                        .push(reason);
-                }
             }
             let (cum, act) = tool_time_stats(&intervals);
             tool_cumulative_time_ms += cum;
             tool_active_time_ms += act;
 
-            let event_gaps = run_has_incomplete_event.get(r.run_id.as_str());
-            let effective_completeness = if event_gaps.is_some() {
-                Some("partial".to_string())
-            } else {
-                r.completeness.clone()
-            };
-            let effective_gap_reason = match (&r.gap_reason, event_gaps) {
-                (Some(rg), Some(eg)) => Some(format!("{rg}; {}", eg.join(","))),
-                (Some(rg), None) => Some(rg.clone()),
-                (None, Some(eg)) => Some(eg.join(",")),
-                (None, None) => None,
-            };
-
-            if effective_completeness.as_deref() == Some("complete") {
+            if r.completeness.as_deref() == Some("complete") {
                 complete_runs += 1;
             } else {
                 uncertain_coverage = true;
-                if let Some(reason) = &effective_gap_reason {
+                if let Some(reason) = &r.gap_reason {
                     coverage_warnings.push(format!("run `{}`: {reason}", r.run_id));
                 }
             }
@@ -1798,8 +1777,8 @@ impl TelemetryDb {
                 task_id: Some(task_id.to_string()),
                 role: r.role.clone(),
                 status: r.status.clone(),
-                completeness: effective_completeness,
-                gap_reason: effective_gap_reason,
+                completeness: r.completeness.clone(),
+                gap_reason: r.gap_reason.clone(),
                 commit_count: commit_count as usize,
                 wall_time_ms: r.wall_time_ms,
             });
@@ -1823,7 +1802,7 @@ impl TelemetryDb {
             && run_level_usage_summaries == 0
             && cumulative_turn_snapshots == 0;
         let request_latency_known =
-            observed_request_latency_count > 0 && run_level_usage_summaries == 0;
+            request_count_known && observed_request_latency_count == single_model_requests;
         if single_model_requests == 0 && run_level_usage_summaries > 0 {
             coverage_warnings.push("观测到 0 条逐请求记录，实际请求数与单次延迟未知".to_string());
         }

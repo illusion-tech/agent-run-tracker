@@ -8,17 +8,19 @@ Keep `$log` private. Match the export format as well as the harness name.
 | Adapter | Usable source | Boundary check |
 | --- | --- | --- |
 | `codex` | Codex CLI event JSONL with `turn.completed` and item events | The adapter treats usage as cumulative. Confirm the stream starts with this run. A later snapshot may include earlier tasks. |
+| `codex` | Codex Desktop native session JSONL | Keep the whole file private. Select this Run by inclusive ordinal bounds. The prefix supplies context and the cumulative baseline. |
 | `claude-code` | Claude Code OTel, Agent SDK or stream JSONL | Check that request records and any final `modelUsage` cover this run. Do not add parent totals to child totals. |
 | `antigravity` | Antigravity transcript JSONL | Select request groups using the step or timestamp bounds recorded for this run. |
 
-A desktop session file need not match a CLI export. In 0.2.1 only
-Antigravity implements range filters. If the source, session boundary or
+A desktop session file need not match a CLI export. The `v0.2.1` release
+predates Codex Desktop support. Check `art ingest codex --help` for
+`--from-ordinal` before using it. If the source, session boundary or
 cumulative baseline cannot be established, skip the import and record the gap.
 Changing a counter label cannot subtract earlier usage.
 
 ## Inspect before writing
 
-For a dedicated Codex or Claude Code export, set `$adapter` to `codex` or
+For a dedicated Codex CLI or Claude Code export, set `$adapter` to `codex` or
 `claude-code`. Inspect first.
 
 ```sh
@@ -32,6 +34,27 @@ Recheck `art --json run status` and import the same source.
 ```sh
 art --json ingest "$adapter" --file "$log"
 ```
+
+For Codex Desktop, save the first position of this Run and its last position.
+Keep adjacent ranges disjoint. Ordinals start at zero in an unnumbered file
+and count nonblank records. Never use a native session ID as an ART identifier.
+
+```sh
+art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+```
+
+Require `source = codex_desktop_jsonl`. Check `gap_reasons` and
+`usage_summaries` separately from requests. After verifying ownership, import.
+
+```sh
+art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+```
+
+Repeat with the original prefix and lower bound to capture pending tools.
+Results after the upper bound can still complete selected calls. Recheck
+`pending_tools` and `incomplete_tail`. Use `--finalize` only on a stopped log.
+Record partial coverage when evidence is missing. Check that the dataset
+validator accepts unknown tool status before publishing.
 
 For Antigravity, use the same inclusive range for both commands.
 

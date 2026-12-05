@@ -136,7 +136,7 @@ metadata directories are rejected before any write.
 - On Windows, start rejects drive-relative paths such as `C:records`. Use an absolute path or a relative path without a drive letter.
 - Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
 - For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
-- Codex and Claude Code imports also need the saved run's original `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback.
+- Codex CLI and Claude Code imports also need the saved run's original ART `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback. Keep native Desktop session IDs private.
 - For normal completion, end from the original worktree without `--run` and verify the pointer clears. With `--run`, specify the original destination and month. Explicit end leaves the pointer untouched.
 
 Both forms of end require a unique matching `run_started` in the target
@@ -281,12 +281,20 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 ### Log Ingestion (`art ingest`)
 
-- `art ingest codex --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--counter-start <STR>] [--year-month <YYYY-MM>]`
+- `art ingest codex --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--counter-start <STR>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
 - `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--year-month <YYYY-MM>]`
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
   - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). Multiple distinct log files imported into the same run receive distinct producer IDs, while re-importing the same file automatically reuses its persisted producer ID.
   - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk.
-- `art ingest inspect <codex|claude-code|antigravity> --file <PATH>` — checks parsed events for redaction violations without appending them. Only Antigravity applies step/time bounds and `--finalize`. Pass the same options to its preview and import.
+- `art ingest inspect <codex|claude-code|antigravity> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
+
+Both Codex commands identify the `source`. A nonempty unrecognized or mixed
+log fails validation with exit code 2. A recognized log with no completed
+events can succeed. Desktop supports inclusive ordinal bounds and
+`--finalize`. The CLI format rejects these options and uses `--session` and
+`--counter-start` for cumulative counters. Antigravity uses step/time bounds.
+See [Desktop import and replay](adapters.md#codex-desktop) for the range,
+baseline and pending-tool rules.
 
 ### Synchronization (`art sync`)
 
@@ -307,6 +315,13 @@ or if events were split across files. Never edit the pointer to bypass a check.
 - `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution, logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown.
 - `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution. `total_tasks` counts distinct nonempty task IDs across runs and synced PRs.
 - `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) and PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task).
+
+A partial request or logical tool call makes the Run's effective coverage
+partial in all three reports and `run list`, even after `run end` declares
+complete coverage. This also applies to existing records. Missing input or
+output leaves that full token total unknown. The `observed_*` fields retain
+the known portions. A missing latency or tool status does not erase measured
+tokens.
 
 The task and summary reports include `pr_rework`. Each synced PR counts once,
 even without a linked run. The task report uses the PR's `task_id`. The summary
