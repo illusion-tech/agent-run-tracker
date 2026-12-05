@@ -1,0 +1,803 @@
+//! Reconcile private response evidence and cumulative readings before projection.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::schema::{
+    DesktopCreditKind, DesktopUsageCredit, MetricScope, NormalizedUsage, OrdinalRange, TokenField,
+};
+
+use super::DesktopFilter;
+
+const FIELD_COUNT: usize = 5;
+const OVERLAP: &str = "ambiguous_usage_overlap";
+const TOKEN_FIELDS: [TokenField; FIELD_COUNT] = [
+    TokenField::Input,
+    TokenField::Output,
+    TokenField::CacheRead,
+    TokenField::CacheWrite,
+    TokenField::Reasoning,
+];
+pub(super) const INCOMPLETE_FIELDS: [&str; FIELD_COUNT] = [
+    "incomplete_input_tokens",
+    "incomplete_output_tokens",
+    "incomplete_cache_read_input_tokens",
+    "incomplete_cache_write_input_tokens",
+    "incomplete_reasoning_output_tokens",
+];
+
+type Fields = [Option<u64>; FIELD_COUNT];
+
+fn fields(usage: &NormalizedUsage) -> Fields {
+    [
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_write_input_tokens,
+        usage.reasoning_output_tokens,
+    ]
+}
+
+fn usage(fields: Fields) -> NormalizedUsage {
+    let [
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens,
+        cache_write_input_tokens,
+        reasoning_output_tokens,
+    ] = fields;
+    NormalizedUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens,
+        cache_write_input_tokens,
+        reasoning_output_tokens,
+    }
+}
+
+/// Read the exact fields of a Desktop summary separately from its observed
+/// lower bounds. Older summary records already use null for unknown fields.
+pub(crate) fn complete_summary_usage(
+    observed: &NormalizedUsage,
+    gaps: Option<&str>,
+) -> NormalizedUsage {
+    let mut exact = fields(observed);
+    for gap in gaps.into_iter().flat_map(|gaps| gaps.split(',')) {
+        if let Some(field) = INCOMPLETE_FIELDS.iter().position(|&field| field == gap) {
+            exact[field] = None;
+        }
+    }
+    usage(exact)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Response,
+    Snapshot,
+}
+
+#[derive(Debug)]
+struct Evidence {
+    ordinal: u64,
+    fields: Fields,
+    source: Source,
+}
+
+/// One field's residual between cumulative readings. The first and last
+/// positions describe the interval of possible ownership, not an additional
+/// request. Mixed residuals can span multiple readings.
+#[derive(Clone, Copy)]
+struct Span {
+    first: u64,
+    last: u64,
+    anchor: u64,
+    field: usize,
+    count: Option<u64>,
+    gap: Option<Gap>,
+    shares_resume_overlap: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    MissingBaseline,
+    Unattributed,
+}
+
+#[derive(Debug)]
+pub(super) struct Summary {
+    pub ordinal: u64,
+    pub usage: NormalizedUsage,
+    pub missing_baseline: bool,
+    pub unattributed: bool,
+    pub incomplete: [bool; FIELD_COUNT],
+    credits: Vec<DesktopUsageCredit>,
+}
+
+/// The record at a snapshot ordinal can be superseded by later evidence.
+/// Check the existing append-only Run before accepting new usage.
+#[derive(Debug)]
+pub(super) struct SnapshotAudit {
+    canonical: BTreeMap<u64, Summary>,
+    by_snapshot: BTreeMap<u64, Fields>,
+    selected: BTreeMap<u64, Fields>,
+    selected_credits: BTreeSet<(TokenField, u64)>,
+    responses: BTreeSet<u64>,
+}
+
+impl SnapshotAudit {
+    pub(super) fn conflicts(
+        &self,
+        ordinal: u64,
+        existing: &NormalizedUsage,
+        scope: MetricScope,
+        replay: bool,
+    ) -> bool {
+        if scope == MetricScope::Request {
+            return !replay && self.responses.contains(&ordinal);
+        }
+        if scope != MetricScope::RunSelf {
+            return false;
+        }
+        // A slice may have omitted some fields that the whole session can
+        // attribute. Only amounts actually credited need to be reproduced.
+        for (field, old) in fields(existing)
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, old)| is_positive(old))
+        {
+            if replay && self.selected.get(&ordinal).is_some_and(|f| f[field] == old) {
+                continue;
+            }
+            let direct = self
+                .by_snapshot
+                .get(&ordinal)
+                .is_some_and(|f| f[field] == old);
+            let full = self
+                .canonical
+                .get(&ordinal)
+                .filter(|s| fields(&s.usage)[field] == old);
+            if !direct && full.is_none() {
+                return true;
+            }
+            if direct
+                && self
+                    .selected_credits
+                    .contains(&(TOKEN_FIELDS[field], ordinal))
+                || full.is_some_and(|summary| {
+                    summary.credits.iter().any(|credit| {
+                        credit.field == TOKEN_FIELDS[field]
+                            && self
+                                .selected_credits
+                                .contains(&(credit.field, credit.snapshot))
+                    })
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_positive(count: Option<u64>) -> bool {
+    count.is_some_and(|count| count > 0)
+}
+
+pub(super) struct Projection {
+    pub summaries: Vec<Summary>,
+    pub audit: Option<SnapshotAudit>,
+    resumed_readings: Vec<DesktopUsageCredit>,
+    overlap_budget: [u64; FIELD_COUNT],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UsageBounds {
+    pub usage: Option<NormalizedUsage>,
+    pub gaps: BTreeSet<&'static str>,
+}
+
+impl Projection {
+    pub(super) fn credits(&self) -> Vec<DesktopUsageCredit> {
+        self.summaries
+            .iter()
+            .flat_map(|summary| summary.credits.iter().copied())
+            .filter(|credit| credit.kind == DesktopCreditKind::Delta)
+            .chain(self.resumed_readings.iter().copied())
+            .collect()
+    }
+
+    pub(super) fn bounds(&self) -> Result<UsageBounds, String> {
+        let mut gaps = BTreeSet::new();
+        let mut observed = [None; FIELD_COUNT];
+        let mut incomplete = [false; FIELD_COUNT];
+        for summary in &self.summaries {
+            gaps.insert("missing_response_records");
+            if summary.missing_baseline {
+                gaps.insert("missing_initial_baseline");
+            }
+            if summary.unattributed {
+                gaps.insert("unattributed_snapshot_usage");
+            }
+            for (field, amount) in fields(&summary.usage).into_iter().enumerate() {
+                incomplete[field] |= amount.is_none() || summary.incomplete[field];
+                if let Some(amount) = amount {
+                    observed[field] = Some(add(observed[field].unwrap_or(0), amount)?);
+                }
+            }
+        }
+        // Each disconnected range gives a lower bound on its own. The union
+        // also gives one bound using the shared overlap budget only once.
+        let mut growth = [0; FIELD_COUNT];
+        for reading in &self.resumed_readings {
+            let field = reading.field as usize;
+            growth[field] = add(growth[field], reading.tokens)?;
+        }
+        for field in 0..FIELD_COUNT {
+            let lower = growth[field].saturating_sub(self.overlap_budget[field]);
+            if lower > observed[field].unwrap_or(0) {
+                observed[field] = Some(lower);
+                incomplete[field] = true;
+            }
+        }
+        reconcile_subsets(&mut observed, &mut incomplete, || {
+            gaps.insert("unattributed_snapshot_usage");
+        });
+        for ((reason, incomplete), value) in
+            INCOMPLETE_FIELDS.into_iter().zip(incomplete).zip(observed)
+        {
+            if incomplete && value.is_some() {
+                gaps.insert(reason);
+            }
+        }
+        Ok(UsageBounds {
+            usage: (!self.summaries.is_empty()).then(|| usage(observed)),
+            gaps,
+        })
+    }
+}
+
+pub(super) fn decreases(previous: &NormalizedUsage, current: Option<&NormalizedUsage>) -> bool {
+    let current = current.map(fields).unwrap_or([None; FIELD_COUNT]);
+    fields(previous)
+        .into_iter()
+        .zip(current)
+        .any(|(old, new)| old.unwrap_or(0) > new.unwrap_or(0))
+}
+
+pub(super) fn sum_decreases<'a>(
+    previous: impl IntoIterator<Item = &'a NormalizedUsage>,
+    current: Option<&NormalizedUsage>,
+) -> Result<bool, String> {
+    let mut totals = [None; FIELD_COUNT];
+    for usage in previous {
+        for (field, count) in fields(usage).into_iter().enumerate() {
+            if let Some(count) = count {
+                totals[field] = Some(add(totals[field].unwrap_or(0), count)?);
+            }
+        }
+    }
+    Ok(decreases(&usage(totals), current))
+}
+
+#[derive(Default)]
+struct Reconciled {
+    spans: Vec<Span>,
+    overlap_budget: [u64; FIELD_COUNT],
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Totals {
+    zero_origin: Option<bool>,
+    evidence: Vec<Evidence>,
+}
+
+impl Totals {
+    pub(super) fn response(&mut self, ordinal: u64, usage: NormalizedUsage) -> Result<(), String> {
+        self.record(ordinal, usage, Source::Response)
+    }
+
+    pub(super) fn snapshot(
+        &mut self,
+        ordinal: u64,
+        total: NormalizedUsage,
+        fresh: bool,
+    ) -> Result<(), String> {
+        self.zero_origin.get_or_insert(fresh);
+        self.record(ordinal, total, Source::Snapshot)
+    }
+
+    fn record(
+        &mut self,
+        ordinal: u64,
+        usage: NormalizedUsage,
+        source: Source,
+    ) -> Result<(), String> {
+        usage.validate_subset_invariants()?;
+        let fields = fields(&usage);
+        if fields
+            .into_iter()
+            .flatten()
+            .any(|count| count > i64::MAX as u64)
+        {
+            return Err("Codex Desktop token 计数溢出".into());
+        }
+        self.evidence.push(Evidence {
+            ordinal,
+            fields,
+            source,
+        });
+        Ok(())
+    }
+
+    pub(super) fn project(
+        &self,
+        first_ordinal: u64,
+        filter: &DesktopFilter,
+    ) -> Result<Projection, String> {
+        self.project_ranges(
+            first_ordinal,
+            &[OrdinalRange {
+                first: filter.from_ordinal.unwrap_or(0),
+                last: filter.to_ordinal.unwrap_or(u64::MAX),
+            }],
+        )
+    }
+
+    pub(super) fn overlaps(&self, current: OrdinalRange, previous: &[OrdinalRange]) -> bool {
+        self.evidence.iter().any(|ev| {
+            current.includes(ev.ordinal)
+                && previous.iter().any(|range| range.includes(ev.ordinal))
+                && ev.fields.into_iter().any(is_positive)
+        })
+    }
+
+    pub(super) fn project_ranges(
+        &self,
+        first_ordinal: u64,
+        ranges: &[OrdinalRange],
+    ) -> Result<Projection, String> {
+        let mut reconciled = Reconciled::default();
+        if self.zero_origin.is_some() {
+            for field in 0..FIELD_COUNT {
+                self.reconcile_field(field, first_ordinal, ranges, &mut reconciled)?;
+            }
+        }
+
+        let mut summaries = Vec::new();
+        let mut resumed_readings = Vec::new();
+        for &range in ranges {
+            summaries.extend(summarize(
+                reconciled.project_spans(range, &mut resumed_readings)?,
+            )?);
+        }
+        let responses: BTreeSet<_> = self
+            .evidence
+            .iter()
+            .filter(|ev| {
+                ev.source == Source::Response
+                    && ranges.iter().any(|range| range.includes(ev.ordinal))
+            })
+            .map(|ev| ev.ordinal)
+            .collect();
+        let audit = if !responses.is_empty()
+            || summaries
+                .iter()
+                .any(|summary| fields(&summary.usage).into_iter().any(is_positive))
+        {
+            let full_spans = reconciled.project_spans(
+                OrdinalRange {
+                    first: 0,
+                    last: u64::MAX,
+                },
+                &mut Vec::new(),
+            )?;
+            // A selected interval can end before a later field disclosure
+            // groups otherwise independent readings in the full projection.
+            let mut by_snapshot = BTreeMap::new();
+            for span in &full_spans {
+                if let Some(count) = span.count.filter(|&count| count > 0) {
+                    by_snapshot
+                        .entry(span.anchor)
+                        .or_insert([None; FIELD_COUNT])[span.field] = Some(count);
+                }
+            }
+            let canonical = summarize(full_spans)?
+                .into_iter()
+                .map(|summary| (summary.ordinal, summary))
+                .collect();
+            Some(SnapshotAudit {
+                canonical,
+                by_snapshot,
+                selected: summaries
+                    .iter()
+                    .map(|s| (s.ordinal, fields(&s.usage)))
+                    .collect(),
+                selected_credits: summaries
+                    .iter()
+                    .flat_map(|s| {
+                        s.credits
+                            .iter()
+                            .map(|credit| (credit.field, credit.snapshot))
+                    })
+                    .collect(),
+                responses,
+            })
+        } else {
+            None
+        };
+        Ok(Projection {
+            summaries,
+            audit,
+            resumed_readings,
+            overlap_budget: reconciled.overlap_budget,
+        })
+    }
+
+    fn reconcile_field(
+        &self,
+        field: usize,
+        first_ordinal: u64,
+        ranges: &[OrdinalRange],
+        result: &mut Reconciled,
+    ) -> Result<(), String> {
+        let mut origin = (self.zero_origin == Some(true)).then_some(0);
+        let mut last_reading = None;
+        let mut detailed = 0;
+        let mut omitted_detail = false;
+        let mut unresolved_at_baseline = false;
+        let mut uncovered = 0;
+        let mut first_residual: Option<Span> = None;
+        let mut last_late_response = None;
+        let mut spans = Vec::new();
+
+        for ev in &self.evidence {
+            let amount = ev.fields[field];
+            if ev.source == Source::Response {
+                if let Some(amount) = amount {
+                    detailed = add(detailed, amount)?;
+                    if amount > 0 && first_residual.is_some() {
+                        last_late_response = Some(ev.ordinal);
+                    }
+                } else {
+                    omitted_detail = true;
+                }
+                continue;
+            }
+            let Some(total) = amount else { continue };
+            let ordinal = ev.ordinal;
+            let Some(baseline) = origin else {
+                // A resumed source has no zero to subtract for this field.
+                // The first reading may still be catching up to responses
+                // we've already counted, even if their full usage is known.
+                unresolved_at_baseline = detailed > 0 || omitted_detail;
+                if unresolved_at_baseline {
+                    // Every observable response could overlap the counter
+                    // increase, including responses published after a reading.
+                    result.overlap_budget[field] = self
+                        .evidence
+                        .iter()
+                        .filter(|ev| ev.source == Source::Response)
+                        .filter_map(|ev| ev.fields[field])
+                        .try_fold(0, add)?;
+                }
+                if total > detailed || unresolved_at_baseline {
+                    spans.push(Span {
+                        first: if unresolved_at_baseline {
+                            first_ordinal
+                        } else {
+                            ordinal
+                        },
+                        last: ordinal,
+                        anchor: ordinal,
+                        field,
+                        count: None,
+                        gap: Some(if field < 2 {
+                            Gap::MissingBaseline
+                        } else {
+                            Gap::Unattributed
+                        }),
+                        shares_resume_overlap: false,
+                    });
+                }
+                origin = Some(total);
+                last_reading = Some((ordinal, total));
+                detailed = 0;
+                omitted_detail = false;
+                continue;
+            };
+            if last_reading.is_some_and(|(_, previous)| total < previous) {
+                continue;
+            }
+            if unresolved_at_baseline && let Some((previous_ordinal, previous)) = last_reading {
+                let growth = total - previous;
+                spans.push(Span {
+                    first: previous_ordinal + 1,
+                    last: ordinal,
+                    anchor: ordinal,
+                    field,
+                    count: Some(growth),
+                    gap: (growth > 0).then_some(Gap::Unattributed),
+                    shares_resume_overlap: true,
+                });
+                last_reading = Some((ordinal, total));
+                continue;
+            }
+
+            let growth_from_origin = total - baseline;
+            // An exact reading exhausts this field's prior anonymous
+            // coverage. Later responses cannot consume the same remainder.
+            if let (Some(first), Some(_)) = (first_residual, last_late_response)
+                && growth_from_origin == detailed
+                && !omitted_detail
+            {
+                spans.retain(|span: &Span| span.last < first.anchor);
+                spans.push(Span {
+                    last: ordinal,
+                    count: Some(0),
+                    gap: None,
+                    ..first
+                });
+                origin = Some(total);
+                last_reading = Some((ordinal, total));
+                detailed = 0;
+                uncovered = 0;
+                first_residual = None;
+                last_late_response = None;
+                continue;
+            }
+            let remaining = growth_from_origin.saturating_sub(detailed);
+            let growth = remaining.saturating_sub(uncovered);
+            let first = last_reading.map_or(first_ordinal, |(pos, _)| pos + 1);
+            let gap = (growth > 0 && omitted_detail).then_some(Gap::Unattributed);
+            let span = Span {
+                first,
+                last: ordinal,
+                anchor: ordinal,
+                field,
+                count: gap.is_none().then_some(growth),
+                gap,
+                shares_resume_overlap: false,
+            };
+            if growth > 0 {
+                first_residual.get_or_insert(span);
+            }
+            spans.push(span);
+            uncovered = remaining;
+            last_reading = Some((ordinal, total));
+        }
+
+        if let (Some(first), Some(late), Some(baseline), Some((last, total))) =
+            (first_residual, last_late_response, origin, last_reading)
+        {
+            // A cumulative reading can account for overlapping detail only
+            // once. Intermediate readings never establish that a remembered
+            // remainder and a later response are disjoint.
+            spans.retain(|span| span.last < first.anchor);
+            let reconciled = (last > late)
+                .then(|| (total - baseline).checked_sub(detailed))
+                .flatten();
+            let selected_usage = || {
+                self.evidence.iter().any(|ev| {
+                    ev.ordinal >= first.first
+                        && ev.ordinal <= last.max(late)
+                        && ranges.iter().any(|range| range.includes(ev.ordinal))
+                        && ev.fields[field].is_some_and(|v| v > 0)
+                })
+            };
+            if reconciled.is_none() {
+                if selected_usage() {
+                    return Err(ambiguous(first.anchor, last.max(late)));
+                }
+            } else if let Some(count) = reconciled {
+                if count > 0
+                    && !ranges
+                        .iter()
+                        .any(|range| range.includes(first.first) && range.includes(last))
+                    && selected_usage()
+                {
+                    return Err(ambiguous(first.anchor, last));
+                }
+                let gap = (count > 0 && omitted_detail).then_some(Gap::Unattributed);
+                spans.push(Span {
+                    first: first.first,
+                    last,
+                    anchor: first.anchor,
+                    field,
+                    count: gap.is_none().then_some(count),
+                    gap,
+                    shares_resume_overlap: false,
+                });
+            }
+        }
+
+        result.spans.extend(spans);
+        Ok(())
+    }
+}
+
+fn ambiguous(first: u64, last: u64) -> String {
+    format!("Codex Desktop 序号 {first}..={last} 的累计用量无法唯一归属 ({OVERLAP})")
+}
+
+fn add(left: u64, right: u64) -> Result<u64, String> {
+    left.checked_add(right)
+        .filter(|&count| count <= i64::MAX as u64)
+        .ok_or_else(|| "Codex Desktop token 计数溢出".into())
+}
+
+impl Reconciled {
+    fn project_spans(
+        &self,
+        range: OrdinalRange,
+        readings: &mut Vec<DesktopUsageCredit>,
+    ) -> Result<Vec<Span>, String> {
+        let OrdinalRange {
+            first: start,
+            last: end,
+        } = range;
+        let mut selected = Vec::new();
+        let mut resumed: [Option<Span>; FIELD_COUNT] = [None; FIELD_COUNT];
+        for mut span in self.spans.iter().copied() {
+            let first = span.first.max(start);
+            let last = span.last.min(end);
+            if first > last {
+                continue;
+            }
+            let clipped = first != span.first || last != span.last;
+            if span.shares_resume_overlap && !clipped {
+                let field = span.field;
+                if let Some(amount) = span.count.filter(|&count| count > 0) {
+                    readings.push(DesktopUsageCredit {
+                        kind: DesktopCreditKind::ResumedGrowth,
+                        field: TOKEN_FIELDS[field],
+                        snapshot: span.anchor,
+                        interval: OrdinalRange {
+                            first: span.first,
+                            last: span.last,
+                        },
+                        tokens: amount,
+                    });
+                }
+                if let Some(combined) = &mut resumed[field] {
+                    combined.last = span.last;
+                    combined.count =
+                        Some(add(combined.count.unwrap_or(0), span.count.unwrap_or(0))?);
+                    combined.gap = combined.gap.or(span.gap);
+                } else {
+                    resumed[field] = Some(span);
+                }
+                continue;
+            }
+            if clipped && span.count != Some(0) {
+                span.count = None;
+                span.gap.get_or_insert(Gap::Unattributed);
+            }
+            if span.anchor < start {
+                span.anchor = span.last;
+            }
+            span.first = first;
+            span.last = last;
+            selected.push(span);
+        }
+        for mut span in resumed.into_iter().flatten() {
+            // Subtract the shared budget once from the selected counter
+            // growth. No particular part of that budget belongs to a reading.
+            let growth = span.count.unwrap_or(0);
+            let independent = growth.saturating_sub(self.overlap_budget[span.field]);
+            span.count = (growth == 0 || independent > 0).then_some(independent);
+            selected.push(span);
+        }
+        Ok(selected)
+    }
+}
+
+/// Merge overlapping intervals across the fields of the public summary.
+/// Track coverage separately, so adjoining gaps cannot erase known usage.
+fn summarize(mut selected: Vec<Span>) -> Result<Vec<Summary>, String> {
+    selected.sort_unstable_by_key(|span| (span.first, span.last, span.field));
+    let mut summaries = Vec::new();
+    let mut pending = selected.as_slice();
+    while let Some(first) = pending.first() {
+        let mut end = first.last;
+        let mut len = 1;
+        while let Some(next) = pending.get(len).filter(|next| next.first <= end) {
+            end = end.max(next.last);
+            len += 1;
+        }
+        let (group, rest) = pending.split_at(len);
+        if let Some(summary) = summarize_group(group, first.first, end)? {
+            summaries.push(summary);
+        }
+        pending = rest;
+    }
+    Ok(summaries)
+}
+
+fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summary>, String> {
+    if !group
+        .iter()
+        .any(|span| span.gap.is_some() || span.count.is_some_and(|v| v > 0))
+    {
+        return Ok(None);
+    }
+    let mut sums = [None; FIELD_COUNT];
+    let mut incomplete = [false; FIELD_COUNT];
+    let mut frontier = [None; FIELD_COUNT];
+    let mut anchor = group[0].anchor;
+    let mut missing_baseline = false;
+    let mut unattributed = false;
+    let mut credits = Vec::new();
+    for span in group {
+        let field = span.field;
+        let next = frontier[field].map_or(first, |end: u64| end.saturating_add(1));
+        incomplete[field] |= span.first != next || span.count.is_none() || span.gap.is_some();
+        frontier[field] = Some(span.last);
+        if let Some(count) = span.count {
+            sums[field] = Some(add(sums[field].unwrap_or(0), count)?);
+            if count > 0 {
+                credits.push(DesktopUsageCredit {
+                    kind: if span.shares_resume_overlap {
+                        DesktopCreditKind::ResumedGrowth
+                    } else {
+                        DesktopCreditKind::Delta
+                    },
+                    field: TOKEN_FIELDS[field],
+                    snapshot: span.anchor,
+                    interval: OrdinalRange {
+                        first: span.first,
+                        last: span.last,
+                    },
+                    tokens: count,
+                });
+            }
+        }
+        anchor = anchor.min(span.anchor);
+        missing_baseline |= span.gap == Some(Gap::MissingBaseline);
+        unattributed |= span.gap == Some(Gap::Unattributed);
+    }
+    for field in 0..FIELD_COUNT {
+        incomplete[field] |= frontier[field] != Some(last);
+        if incomplete[field] && sums[field] == Some(0) {
+            sums[field] = None;
+        }
+    }
+    // Provider fields do not always have identical counter coverage.
+    // A reported subset exceeding its parent cannot be attributed here.
+    reconcile_subsets(&mut sums, &mut incomplete, || unattributed = true);
+    credits.retain(|credit| is_positive(sums[credit.field as usize]));
+    for (partial, observed) in incomplete.iter_mut().zip(sums) {
+        *partial &= observed.is_some();
+    }
+    Ok(Some(Summary {
+        ordinal: anchor,
+        usage: usage(sums),
+        missing_baseline,
+        unattributed,
+        incomplete,
+        credits,
+    }))
+}
+
+fn reconcile_subsets(
+    sums: &mut Fields,
+    incomplete: &mut [bool; FIELD_COUNT],
+    mut conflict: impl FnMut(),
+) {
+    for (subset, parent) in [(2, 0), (3, 0), (4, 1)] {
+        let Some(subset_count) = sums[subset] else {
+            continue;
+        };
+        let parent_count = sums[parent].unwrap_or(0);
+        if subset_count <= parent_count {
+            continue;
+        }
+        if incomplete[parent] && !incomplete[subset] {
+            // Subsets can overlap each other. A known subset establishes a
+            // minimum for the parent, without adding it to the parent's sum.
+            sums[parent] = Some(subset_count);
+        } else if sums[parent].is_some() {
+            sums[subset] = None;
+            incomplete[subset] = true;
+            conflict();
+        }
+    }
+}

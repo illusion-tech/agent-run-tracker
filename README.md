@@ -9,6 +9,7 @@ Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design
 - **Worktree-scoped CLI** with an active run in `<git-dir>/art/active-run.json`, optional user defaults, structured `--json` output and `--quiet` mode. See [configuration and exit codes](docs/cli-design.md) for command-specific behavior.
 - **Stable Run ID (`run_<26-char lowercase Crockford Base32 ULID>`)**: strictly enforces the 128-bit upper bound (`0`–`7` leading character) and 48-bit millisecond timestamp + 80-bit CSPRNG layout.
 - **Versioned Harness Adapters**:
+  - `codex_desktop_jsonl` (`codex-desktop-0.1`) reads Codex Desktop session logs through `ingest codex`. Use `--from-ordinal` and `--to-ordinal` to select a Run. Preview shows pending calls, coverage gaps and the detected source. Upgrade dataset validators before publishing tool records with `status = unknown`.
   - `codex_cli_jsonl` (`codex-jsonl-0.2`): handles cumulative `turn.completed` snapshots via full `CounterStreamKey` baseline diffing (persisted across restarts in SQLite `counter_stream_baselines`) and separates entity `item_0` lifecycles from persisted `ingest_event_id`.
   - `claude_code_otel` / `claude_code_stream_json` (`claude-code-0.2`): normalizes `input_tokens = uncached + cache_read + cache_creation`, deduplicates parallel tool calls sharing `native_message_id`, and keeps `run_self` and `run_tree` mutually exclusive.
   - `antigravity_transcript` (`antigravity-transcript-0.1`): parses Antigravity local `transcript_full.jsonl` / `transcript.jsonl`, normalizes `input_tokens = uncached + cache_read`, splits canonical `model_id` & `effort`, approximates second-level request latency from paired tool starts, preserves `ui_status` tools, and supports step/time range slicing.
@@ -30,7 +31,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     clear-ended <RUN_ID>   Verify the saved end and release the matching worktree pointer
     list                   List runs (filterable by --task / --status)
   ingest
-    codex                  Import Codex CLI JSONL log into the active/specified run
+    codex                  Import Codex Desktop or CLI JSONL into the active/specified run
     claude-code            Import Claude Code JSONL log into the active/specified run
     antigravity            Import Antigravity transcript JSONL into the active/specified run
     inspect                Dry-run parse & redaction check without writing to disk
@@ -137,7 +138,7 @@ instruction like this.
 
 - [CLI Design (`docs/cli-design.md`)](docs/cli-design.md) — command tree, config precedence, worktree active-run state, `--json` & exit code contracts, v0.3 roadmap.
 - [Architecture & Data Flow (`docs/architecture.md`)](docs/architecture.md) — JSONL source-of-truth vs. derived SQLite cache, `counter_stream_baselines` persistence, redaction gate, and rebase SHA backfill.
-- [Harness Adapter Guide (`docs/adapters.md`)](docs/adapters.md) — Codex CLI, Claude Code and Antigravity mappings and adapter development.
+- [Harness Adapter Guide (`docs/adapters.md`)](docs/adapters.md) — Codex Desktop, Codex CLI, Claude Code and Antigravity mappings and adapter development.
 - [Upstream Telemetry Contract (`schema_version = 1`)](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md) — normative event schema and redaction redlines maintained in `illusion-tech/laneflow`.
 
 ## License

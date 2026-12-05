@@ -13,7 +13,8 @@ src/
 ├── redaction.rs       # Public-repo redaction scanner (forbidden keys, paths, secrets, billed_actual)
 ├── dedup.rs           # CounterStreamDiffer (cumulative snapshot diffing) & tool active-union intervals
 ├── adapters/
-│   ├── codex.rs       # Codex CLI JSONL adapter (`codex_cli_jsonl`)
+│   ├── codex.rs       # Codex format detection and CLI event mapping
+│   ├── codex/         # Desktop event mapping and token accounting
 │   ├── claude_code.rs # Claude Code OTel/SDK and stream JSONL
 │   └── antigravity.rs # Antigravity transcript JSONL
 ├── git_sync.rs        # Deterministic two-step PR -> main SHA backfill (supports SHA-1 & SHA-256)
@@ -52,6 +53,11 @@ When an adapter emits `metric_mode = cumulative_snapshot`, each event carries a 
 - **Equivalence invariant**: Incremental ingestion across process restarts must produce the exact same token deltas and `TaskSummary` as a clean `art sync rebuild` from JSONL.
 
 ### 3.2 Parallel Tool Calls & Parent/Child Scopes
+
+The Desktop adapter pairs tools and reconciles token counts while reading the
+private source. Only the selected deltas enter JSONL. SQLite can rebuild them
+without the private session prefix. The temporary `run_coverage` view combines
+run declarations with distinct request and tool gaps for all reports.
 
 - **Parallel tool calls**: Multiple tool calls sharing the same `native_message_id` within a run are deduplicated by `(run_id, native_message_id)` so request tokens are counted once.
 - **Parent/child mutual exclusion**: If a parent run has child runs with `run_self` request details, the parent's `run_tree` summary is suppressed in task totals to prevent double-counting. If children lack detail, `run_tree` is used and children are suppressed.

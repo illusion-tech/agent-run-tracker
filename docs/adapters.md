@@ -18,6 +18,98 @@ Parses Codex CLI JSONL event logs (`turn.started`, `turn.completed`, `item.start
   - `output_tokens` = `usage.output_tokens`
   - `reasoning_output_tokens` = `usage.reasoning_output_tokens`
 
+### Codex Desktop
+
+`art ingest codex` also recognizes the native JSONL for `openai/codex/desktop`.
+The source is `codex_desktop_jsonl`, version `codex-desktop-0.1`. Check
+`ingest codex --help` for ordinal options. The `v0.2.1` release predates this
+adapter and can silently accept a Desktop log with zero events.
+
+```sh
+art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+```
+
+Use one private session file, including its earlier records. Both bounds are
+inclusive. Without bounds the entire session is eligible. Save disjoint
+ranges for separate Runs. Positions come from strictly increasing `ordinal`
+values. If the entire file lacks ordinals, positions start at zero and count
+nonblank records. Never truncate or renumber that file. Preview and import
+show the first and last positions in the log, `gap_reasons`, `pending_tools`
+and `incomplete_tail`. A blank input or an unfinished turn can yield zero
+events. An unrecognized nonempty log or a mixture of CLI and Desktop records
+fails before writes.
+
+| Native evidence | Stored data |
+| --- | --- |
+| `turn_context` | Configured effort and the fallback model for the matching turn. Requested and reported effort and request latency remain `null`. |
+| `token_usage_record` | One request delta per distinct response. Prefer its explicit model. A bare `gpt-*` model gains the `openai/` prefix in `model_id`. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
+| `event_msg` with `type = token_count` | A cumulative reading of `info.total_token_usage`. The part attributable to the admitted intervals contributes to the Run usage projection. |
+| `response_item` | `function_call` and `custom_tool_call` pair with their corresponding outputs by `call_id`, even out of order. The call position selects the tool. Its result may arrive beyond the upper bound. |
+| `response_item` with `type = web_search_call` | A search is associated with its native item ID when present. A record without an ID is counted by position. The search action stays private. Its start time is unknown. |
+| `event_msg` with `type = mcp_tool_call_end` | Structured completion evidence for the matching function call. `Err` and `Ok` with `isError = true` indicate failure. Details of the result stay private. |
+| Other known native tool calls | Local shell, tool search and image generation are counted with the `unsupported_tool_type` gap. Their outcome stays unknown. |
+
+The adapter reads the prefix and later evidence before projecting the
+selected interval. Cumulative readings and distinct responses are tracked
+separately for all five token fields. When a later reading accounts for
+overlapping responses, the adapter can attribute only the remaining growth.
+An exact cumulative reading can establish a boundary for later increments.
+The session counter spans model changes.
+
+In a fresh session, a field disclosed later can still use the session's zero
+at the start of the log. When a cumulative increase may belong on either side
+of a cut, both slices withhold the affected total and keep their independently
+observed responses and confirmed cumulative increments. An exact cache or
+reasoning increment can raise an incomplete parent field's observed lower
+bound. A summary with an `incomplete_*_tokens` gap reports its value for that
+field as an observed lower bound. A resumed source flags
+`missing_initial_baseline` where applicable. The adapter applies the shared
+response-overlap budget once to the cumulative growth covered by the admitted
+range union.
+
+On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
+bounds that contain the affected usage interval. Malformed input and invalid
+usage still fail validation. A usable tool-only range can be imported even
+when earlier usage has ambiguous coverage. Before appending, the import also
+checks usage from the same private source across Runs of the target repository.
+The local producer registry associates the source with its default and
+explicit producer IDs. If later evidence invalidates a published summary or
+the import would count the same usage again, ART rejects the append before
+changing any Run record. Preview checks the source evidence. Import also
+checks the published records under the repository's Desktop import lock.
+For a given Run and producer, each import joins its selected range with the
+ranges previously admitted to that Run. The append-only `desktop_usage`
+record saves the resulting ranges, the confirmed source intervals by snapshot
+position and token field, and the projected snapshot usage. Each revision
+replaces the previous projection in reports. This includes a projection with
+no residual usage after later responses close a gap. SQLite rebuilds select
+the highest revision independently of event order. A repeat of the same
+source evidence and selection reuses the same revision. Preview uses the
+supplied slice, while import can also use the target Run's earlier admissions.
+
+Keep the same lower bound, source and producer on retries. An unfinished last
+JSON line or pending tool can be completed by replaying the growing log.
+A tool with a join key stays pending if its output has no structured outcome.
+Use `--finalize` on both commands after the log stops growing. Missing
+outcomes then produce partial records. A truncated JSON line fails finalized
+imports.
+
+Only structured result outcomes can establish tool status. The text of a
+result and the call's generation status cannot establish success. Tool
+updates at the same native identity count once. A structured outcome
+survives a result with no outcome. Conflicting terminal evidence aborts both
+preview and import, including results after the bound.
+Unknown outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
+dataset validators before sharing these records.** The current reader also
+supports `desktop_usage` revisions. Earlier v1 readers reject this event type
+and the unknown tool status. Existing v1 records remain readable.
+
+Native IDs are used locally for correlation. Public event identity uses the
+source, ART producer and ordinal. Keep ART's generated Session and producer
+IDs. Session metadata, account details, messages, call arguments and result
+bodies are excluded. Source parse errors omit the raw input and filename.
+
 ### 1.2 Claude Code (`src/adapters/claude_code.rs`, `adapter_version = "claude-code-0.2"`)
 
 Parses flat OTel / SDK records (`claude_code_otel`) and CLI stream JSONL

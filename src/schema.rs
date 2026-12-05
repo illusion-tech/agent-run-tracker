@@ -34,6 +34,8 @@ pub enum ToolStatus {
     Failed,
     TimedOut,
     Cancelled,
+    /// A call or result was observed without a verifiable execution outcome.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +184,49 @@ pub struct EventEnvelope {
     pub payload: EventPayload,
 }
 
+/// Inclusive positions in a private Codex Desktop source, without its path or native IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinalRange {
+    pub first: u64,
+    pub last: u64,
+}
+
+impl OrdinalRange {
+    pub(crate) fn includes(self, ordinal: u64) -> bool {
+        (self.first..=self.last).contains(&ordinal)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenField {
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+    Reasoning,
+}
+
+/// Confirmed part of one source counter interval. The producer, snapshot
+/// position and field keep its identity when adjacent admissions are joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopUsageCredit {
+    pub kind: DesktopCreditKind,
+    pub field: TokenField,
+    pub snapshot: u64,
+    pub interval: OrdinalRange,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopCreditKind {
+    Delta,
+    ResumedGrowth,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event_type", rename_all = "snake_case")]
 pub enum EventPayload {
@@ -239,6 +284,16 @@ pub enum EventPayload {
         cost_basis: Option<CostBasis>,
         #[serde(default)]
         counter_stream: Option<Box<CounterStreamKey>>,
+        provenance: Provenance,
+    },
+    /// A replacement projection for one Run and producer's admitted ranges.
+    /// The highest revision is the only snapshot projection that contributes usage.
+    DesktopUsage {
+        revision: u64,
+        source_last_ordinal: u64,
+        ranges: Vec<OrdinalRange>,
+        credits: Vec<DesktopUsageCredit>,
+        usage: Option<NormalizedUsage>,
         provenance: Provenance,
     },
     ToolCallCompleted {

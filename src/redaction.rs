@@ -93,6 +93,15 @@ const TOOL_CALL_COMPLETED_KEYS: &[&str] = &[
     "provenance",
 ];
 
+const DESKTOP_USAGE_KEYS: &[&str] = &[
+    "revision",
+    "source_last_ordinal",
+    "ranges",
+    "credits",
+    "usage",
+    "provenance",
+];
+
 const COMMIT_LINKED_KEYS: &[&str] = &[
     "original_oid",
     "main_oid",
@@ -177,6 +186,7 @@ pub fn check_raw_public_event_json(raw: &Value) -> Result<(), Vec<String>> {
         Some("run_started") => RUN_STARTED_KEYS,
         Some("run_ended") => RUN_ENDED_KEYS,
         Some("request_completed") => REQUEST_COMPLETED_KEYS,
+        Some("desktop_usage") => DESKTOP_USAGE_KEYS,
         Some("tool_call_completed") => TOOL_CALL_COMPLETED_KEYS,
         Some("commit_linked") => COMMIT_LINKED_KEYS,
         Some(other) => {
@@ -201,7 +211,10 @@ pub fn check_raw_public_event_json(raw: &Value) -> Result<(), Vec<String>> {
     if let Some(prov) = obj.get("provenance") {
         check_object_whitelist(prov, "provenance", PROVENANCE_KEYS, &mut violations);
     }
-    if let Some(usage) = obj.get("usage") {
+    if let Some(usage) = obj
+        .get("usage")
+        .filter(|value| !value.is_null() || event_type != Some("desktop_usage"))
+    {
         check_object_whitelist(usage, "usage", NORMALIZED_USAGE_KEYS, &mut violations);
     }
     if let Some(usage_summary) = obj.get("usage_summary")
@@ -395,7 +408,7 @@ fn looks_like_absolute_path(text: &str) -> bool {
     windows_drive || unix_abs
 }
 
-fn looks_like_secret_token(text: &str) -> bool {
+pub(crate) fn looks_like_secret_token(text: &str) -> bool {
     text.contains("sk-")
         || text.contains("ghp_")
         || text.contains("gho_")
