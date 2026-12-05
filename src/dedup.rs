@@ -3,11 +3,81 @@
 //!    - 已知初始基线（如 120 → 150 → 165）：净增量 = 45；
 //!    - 缺失初始基线（如未知起点，先见 150 再见 165）：首帧建基线不计全量，仅确认观测增量 15，完整总量保持未知；
 //!    - 同一计数流内的重复或乱序快照（`cur <= prev`）：高水位不回退、净增量为 0，绝不因乱序误判重置而双计；
-//! 2. 并发工具区间的累计耗时与时间轴并集计算。
+//! 2. 并发工具区间的累计耗时与时间轴并集计算；
+//! 3. 同一 Run 内按原生事件 ID 识别重复事件，不依赖采集源文件路径或 `producer_instance_id`。
 
 use std::collections::BTreeMap;
 
-use crate::schema::{CounterStreamKey, NormalizedUsage};
+use crate::schema::{CounterStreamKey, EventEnvelope, EventPayload, NormalizedUsage};
+
+/// 返回事件在同一 Run 内的原生身份。
+///
+/// 只有来源提供原生事件 ID（`native_event_id`）的请求与工具事件才有原生身份。
+/// 同一个 `result` 事件会按模型拆成多条请求，因此请求身份包含 `model_id`。
+/// 只有 `native_message_id` 的请求不在此识别：同一消息可对应多条并行工具记录，
+/// 由派生库按消息 ID 去重。
+pub fn native_identity(event: &EventEnvelope) -> Option<String> {
+    let native = event.native_event_id.as_deref()?;
+    let parts = match &event.payload {
+        EventPayload::RequestCompleted {
+            model_id,
+            provenance,
+            ..
+        } => [
+            provenance.source.as_str(),
+            "request",
+            native,
+            model_id.as_str(),
+        ],
+        EventPayload::ToolCallCompleted { provenance, .. } => {
+            [provenance.source.as_str(), "tool", native, ""]
+        }
+        _ => return None,
+    };
+    serde_json::to_string(&parts).ok()
+}
+
+/// 判断两条原生身份相同的事件是否记录同一事实。
+///
+/// 比较前清除采集期派生的标识：`ingest_event_id`、请求与工具实体 ID，以及
+/// provenance 和计数流键中的 `producer_instance_id`。复制或截取同一份日志后，
+/// 这些标识会随 producer 或流内序号变化，但事件内容不变。
+pub fn same_native_event(a: &EventEnvelope, b: &EventEnvelope) -> bool {
+    without_ingest_identity(a) == without_ingest_identity(b)
+}
+
+fn without_ingest_identity(event: &EventEnvelope) -> EventEnvelope {
+    let mut event = event.clone();
+    event.ingest_event_id.clear();
+    match &mut event.payload {
+        EventPayload::RequestCompleted {
+            request_id,
+            counter_stream,
+            provenance,
+            ..
+        } => {
+            request_id.clear();
+            if let Some(key) = counter_stream {
+                key.producer_instance_id.clear();
+            }
+            provenance.producer_instance_id.clear();
+        }
+        EventPayload::ToolCallCompleted {
+            tool_call_id,
+            request_id,
+            parent_tool_call_id,
+            provenance,
+            ..
+        } => {
+            tool_call_id.clear();
+            *request_id = None;
+            *parent_tool_call_id = None;
+            provenance.producer_instance_id.clear();
+        }
+        _ => {}
+    }
+    event
+}
 
 /// 按独立 `CounterStreamKey` 维护累计快照单调高水位基线并产出非负净增量。
 #[derive(Default)]

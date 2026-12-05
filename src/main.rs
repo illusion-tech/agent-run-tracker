@@ -642,13 +642,19 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                             "files_checked": report.files_checked,
                             "events_checked": report.events_checked,
                             "errors": [],
+                            "warnings": report.warnings,
                         })
                     );
                 } else if !opts.quiet {
                     println!(
-                        "validate ok: files={}, events={}",
-                        report.files_checked, report.events_checked
+                        "validate ok: files={}, events={}, warnings={}",
+                        report.files_checked,
+                        report.events_checked,
+                        report.warnings.len()
                     );
+                    for warning in &report.warnings {
+                        eprintln!("! {warning}");
+                    }
                 }
                 Ok(())
             } else {
@@ -660,11 +666,15 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                             "files_checked": report.files_checked,
                             "events_checked": report.events_checked,
                             "errors": report.errors,
+                            "warnings": report.warnings,
                         })
                     );
                 } else {
                     for err in &report.errors {
                         eprintln!("- {err}");
+                    }
+                    for warning in &report.warnings {
+                        eprintln!("! {warning}");
                     }
                 }
                 Err(CliError::Validation(format!(
@@ -1135,12 +1145,12 @@ fn handle_ingest(
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
             let run_id = &target.id;
             let sess = target.session(cwd, session);
-            let (effective_producer_id, should_persist_producer) = match producer_id {
-                Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "codex", &file)?,
-            };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let (effective_producer_id, should_persist_producer) = match producer_id {
+                Some(explicit) => (explicit, false),
+                None => resolve_or_prepare_producer_id(run_id, "codex", &file, &raw)?,
+            };
             let events = codex::parse_codex_jsonl(
                 run_id,
                 &sess,
@@ -1150,7 +1160,7 @@ fn handle_ingest(
             )?;
             let stats = target.append(&events, || {
                 if should_persist_producer {
-                    persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
+                    persist_producer_id(run_id, "codex", &file, &raw, &effective_producer_id)?;
                 }
                 Ok(())
             })?;
@@ -1164,6 +1174,7 @@ fn handle_ingest(
                         "producer_id": effective_producer_id,
                         "events_written": stats.written,
                         "events_skipped_duplicate": stats.skipped_duplicates,
+                        "events_skipped_native_duplicate": stats.skipped_native_duplicates,
                     })
                 );
             } else if !cli.quiet {
@@ -1189,17 +1200,23 @@ fn handle_ingest(
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
             let run_id = &target.id;
             let sess = target.session(cwd, session);
-            let (effective_producer_id, should_persist_producer) = match producer_id {
-                Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "claude-code", &file)?,
-            };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let (effective_producer_id, should_persist_producer) = match producer_id {
+                Some(explicit) => (explicit, false),
+                None => resolve_or_prepare_producer_id(run_id, "claude-code", &file, &raw)?,
+            };
             let events =
                 claude_code::parse_claude_code_jsonl(run_id, &sess, &effective_producer_id, &raw)?;
             let stats = target.append(&events, || {
                 if should_persist_producer {
-                    persist_producer_id(run_id, "claude-code", &file, &effective_producer_id)?;
+                    persist_producer_id(
+                        run_id,
+                        "claude-code",
+                        &file,
+                        &raw,
+                        &effective_producer_id,
+                    )?;
                 }
                 Ok(())
             })?;
@@ -1213,6 +1230,7 @@ fn handle_ingest(
                         "producer_id": effective_producer_id,
                         "events_written": stats.written,
                         "events_skipped_duplicate": stats.skipped_duplicates,
+                        "events_skipped_native_duplicate": stats.skipped_native_duplicates,
                     })
                 );
             } else if !cli.quiet {
@@ -1244,12 +1262,12 @@ fn handle_ingest(
         } => {
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
             let run_id = &target.id;
-            let (effective_producer_id, should_persist_producer) = match producer_id {
-                Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "antigravity", &file)?,
-            };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let (effective_producer_id, should_persist_producer) = match producer_id {
+                Some(explicit) => (explicit, false),
+                None => resolve_or_prepare_producer_id(run_id, "antigravity", &file, &raw)?,
+            };
             let filter = antigravity::AntigravityFilter {
                 from_step,
                 to_step,
@@ -1265,7 +1283,13 @@ fn handle_ingest(
             )?;
             let stats = target.append(&events, || {
                 if should_persist_producer {
-                    persist_producer_id(run_id, "antigravity", &file, &effective_producer_id)?;
+                    persist_producer_id(
+                        run_id,
+                        "antigravity",
+                        &file,
+                        &raw,
+                        &effective_producer_id,
+                    )?;
                 }
                 Ok(())
             })?;
@@ -1279,6 +1303,7 @@ fn handle_ingest(
                         "producer_id": effective_producer_id,
                         "events_written": stats.written,
                         "events_skipped_duplicate": stats.skipped_duplicates,
+                        "events_skipped_native_duplicate": stats.skipped_native_duplicates,
                     })
                 );
             } else if !cli.quiet {
@@ -1693,8 +1718,10 @@ fn render_global_summary(s: &GlobalSummary) {
 }
 
 fn render_doctor_report(d: &DoctorReport) {
-    let total =
-        d.completeness_gaps.len() + d.unresolved_commits.len() + d.missing_rework_rounds.len();
+    let total = d.completeness_gaps.len()
+        + d.unresolved_commits.len()
+        + d.missing_rework_rounds.len()
+        + d.duplicate_native_events.len();
     if total == 0 {
         println!("Doctor ok: 0 data gaps, 0 unresolved commits.");
         return;
@@ -1714,6 +1741,14 @@ fn render_doctor_report(d: &DoctorReport) {
             g.run_id,
             g.completeness,
             g.gap_reason.as_deref().unwrap_or("unspecified")
+        );
+    }
+    for dup in &d.duplicate_native_events {
+        println!(
+            "  [duplicate]  {}  native_events={}  task={}",
+            dup.run_id,
+            dup.duplicates,
+            dup.task_id.as_deref().unwrap_or("unassigned")
         );
     }
     for u in &d.unresolved_commits {

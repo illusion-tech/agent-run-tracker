@@ -52,8 +52,11 @@ after the source session has ended.
 
 Verify the returned `run_id`, `events_written` and
 `events_skipped_duplicate`. An identical replay should add no events. Keep the
-same source path, options and private producer registry for retries. Moving
-the log or changing producer IDs can cause double counting. Stop on conflicts.
+same options and private producer registry for retries. A copy of the whole
+log, or one truncated at the tail, reuses the original producer. Claude Code
+events are also recognized by native ID (`events_skipped_native_duplicate`).
+Codex and Antigravity logs have no native IDs: do not cut their head or pass a
+different producer ID. Stop on conflicts.
 
 ## Finish once
 

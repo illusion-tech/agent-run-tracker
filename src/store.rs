@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
-use crate::dedup::{CounterStreamDiffer, tool_time_stats};
+use crate::dedup::{CounterStreamDiffer, native_identity, same_native_event, tool_time_stats};
 use crate::fs_atomic::{
     SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
 };
@@ -27,7 +27,10 @@ use crate::schema::{
 pub struct PreparedRunAppend {
     pub path: PathBuf,
     pub to_write: Vec<EventEnvelope>,
+    /// 跳过的重复事件总数，含按原生身份识别的重复。
     pub skipped_duplicates: usize,
+    /// 其中 `ingest_event_id` 不同、但原生身份和内容相同的重复（如同一日志换路径重导）。
+    pub skipped_native_duplicates: usize,
 }
 
 /// 批量幂等追加写入的统计结果。
@@ -36,6 +39,7 @@ pub struct AppendBatchStats {
     pub path: PathBuf,
     pub written: usize,
     pub skipped_duplicates: usize,
+    pub skipped_native_duplicates: usize,
 }
 
 /// 持有 Run 锁和锁内读到的原文。核验归属和追加事件都使用同一份记录。
@@ -168,6 +172,7 @@ fn prepare_events(
     }
 
     let mut seen_events: HashMap<String, EventEnvelope> = HashMap::new();
+    let mut seen_native: HashMap<String, EventEnvelope> = HashMap::new();
     for (idx, line) in existing.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -179,11 +184,18 @@ fn prepare_events(
                 idx + 1
             )
         })?;
+        // 旧版本可能已写入原生身份重复的事件，这里只保留首条用于比较，由 validate 告警。
+        if let Some(identity) = native_identity(&parsed) {
+            seen_native
+                .entry(identity)
+                .or_insert_with(|| parsed.clone());
+        }
         seen_events.insert(parsed.ingest_event_id.clone(), parsed);
     }
 
     let mut to_write = Vec::new();
     let mut skipped_duplicates = 0usize;
+    let mut skipped_native_duplicates = 0usize;
     for event in events {
         if let Some(existing) = seen_events.get(&event.ingest_event_id) {
             if existing == event {
@@ -194,16 +206,32 @@ fn prepare_events(
                     event.ingest_event_id
                 ));
             }
-        } else {
-            seen_events.insert(event.ingest_event_id.clone(), event.clone());
-            to_write.push(event.clone());
+            continue;
         }
+        let identity = native_identity(event);
+        if let Some(existing) = identity.as_ref().and_then(|id| seen_native.get(id)) {
+            if same_native_event(existing, event) {
+                skipped_duplicates += 1;
+                skipped_native_duplicates += 1;
+                continue;
+            }
+            return Err(format!(
+                "原生事件冲突: `{}` 与已有的 `{}` 是同一原生事件，但内容不一致（请核对是否导入了改动过的日志或未完成的日志）",
+                event.ingest_event_id, existing.ingest_event_id
+            ));
+        }
+        if let Some(identity) = identity {
+            seen_native.insert(identity, event.clone());
+        }
+        seen_events.insert(event.ingest_event_id.clone(), event.clone());
+        to_write.push(event.clone());
     }
 
     Ok(PreparedRunAppend {
         path,
         to_write,
         skipped_duplicates,
+        skipped_native_duplicates,
     })
 }
 
@@ -304,6 +332,7 @@ impl PreparedRunAppend {
             path: self.path.clone(),
             written: self.to_write.len(),
             skipped_duplicates: self.skipped_duplicates,
+            skipped_native_duplicates: self.skipped_native_duplicates,
         }
     }
 }
@@ -518,6 +547,16 @@ pub struct DoctorReport {
     pub completeness_gaps: Vec<CompletenessGap>,
     pub unresolved_commits: Vec<UnresolvedCommit>,
     pub missing_rework_rounds: Vec<PrReworkGap>,
+    /// 同一 Run 内以不同 `ingest_event_id` 重复写入的原生事件（汇总时只计首条）。
+    pub duplicate_native_events: Vec<DuplicateNativeEvents>,
+}
+
+/// 某个 Run 中按原生身份识别出的重复事件数。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DuplicateNativeEvents {
+    pub run_id: String,
+    pub task_id: Option<String>,
+    pub duplicates: u64,
 }
 
 /// 未采集评审返工轮次的 PR。
@@ -584,6 +623,17 @@ impl TelemetryDb {
                 "
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS native_events (
+                    run_id TEXT NOT NULL,
+                    native_identity TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL,
+                    PRIMARY KEY (run_id, native_identity)
+                );
+                CREATE TABLE IF NOT EXISTS duplicate_native_events (
+                    ingest_event_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    native_identity TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS counter_stream_baselines (
                     stream_key_json TEXT PRIMARY KEY,
@@ -756,6 +806,27 @@ impl TelemetryDb {
                 .map_err(|err| format!("写入幂等键失败: {err}"))?;
             if changed == 0 {
                 continue;
+            }
+            // 旧版本可能把同一原生事件以不同 ingest_event_id 写入同一 Run，汇总只计首条。
+            if let Some(identity) = native_identity(event) {
+                let first = self
+                    .conn
+                    .execute(
+                        "INSERT OR IGNORE INTO native_events (run_id, native_identity, ingest_event_id)
+                         VALUES (?1, ?2, ?3)",
+                        params![event.run_id, identity, event.ingest_event_id],
+                    )
+                    .map_err(|err| format!("写入原生身份失败: {err}"))?;
+                if first == 0 {
+                    self.conn
+                        .execute(
+                            "INSERT OR IGNORE INTO duplicate_native_events (ingest_event_id, run_id, native_identity)
+                             VALUES (?1, ?2, ?3)",
+                            params![event.ingest_event_id, event.run_id, identity],
+                        )
+                        .map_err(|err| format!("记录重复原生事件失败: {err}"))?;
+                    continue;
+                }
             }
             inserted += 1;
             self.apply_event(event)?;
@@ -1331,10 +1402,31 @@ impl TelemetryDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("解析 PR 评审返工缺口失败: {err}"))?;
 
+        let mut dup_stmt = self
+            .conn
+            .prepare(
+                "SELECT d.run_id, r.task_id, COUNT(1)
+                 FROM duplicate_native_events d LEFT JOIN runs r ON r.run_id = d.run_id
+                 GROUP BY d.run_id ORDER BY d.run_id ASC",
+            )
+            .map_err(|err| format!("查询重复原生事件失败: {err}"))?;
+        let duplicate_native_events = dup_stmt
+            .query_map([], |row| {
+                Ok(DuplicateNativeEvents {
+                    run_id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    duplicates: row.get::<_, i64>(2)? as u64,
+                })
+            })
+            .map_err(|err| format!("读取重复原生事件失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("解析重复原生事件失败: {err}"))?;
+
         Ok(DoctorReport {
             completeness_gaps,
             unresolved_commits,
             missing_rework_rounds,
+            duplicate_native_events,
         })
     }
 

@@ -4,13 +4,14 @@
 //! 1. 先解析原始 `serde_json::Value`，执行禁止键名扫描与显式字段白名单校验（防止未知或禁止字段在强类型反序列化时被忽略）；
 //! 2. 再反序列化为强类型结构体，校验 `schema_version`、文件名一致性、Token 子集不变量与全局 `ingest_event_id` 唯一性。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::Value;
 
+use crate::dedup::native_identity;
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -27,6 +28,8 @@ pub struct ValidationReport {
     pub files_checked: usize,
     pub events_checked: usize,
     pub errors: Vec<String>,
+    /// 不影响校验结果的告警，如旧版本以不同 `ingest_event_id` 重复写入的同一原生事件。
+    pub warnings: Vec<String>,
 }
 
 /// 校验数据仓目录下所有 `.jsonl`、PR `.json` 与 Task `.json` 文件的原始白名单、脱敏红线、Schema 与幂等键唯一性。
@@ -75,6 +78,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
 
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+        let mut native_lines: HashMap<String, usize> = HashMap::new();
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -134,6 +138,15 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     file.display(),
                     event.ingest_event_id
                 ));
+            } else if let Some(identity) = native_identity(&event) {
+                if let Some(first) = native_lines.get(&identity) {
+                    report.warnings.push(format!(
+                        "{}:{line_no}: 与第 {first} 行是同一原生事件，但 ingest_event_id 不同（汇总只计首条）",
+                        file.display()
+                    ));
+                } else {
+                    native_lines.insert(identity, line_no);
+                }
             }
             if let EventPayload::RequestCompleted { usage, .. } = &event.payload
                 && let Err(err) = usage.validate_subset_invariants()

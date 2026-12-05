@@ -41,7 +41,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
   report
     task <TASK_ID>         Task-level PR rework, token, effort, tool-time & run coverage
     summary                Cross-task counts, PR rework and model/effort distribution
-    doctor                 Find run gaps, unresolved commits and unknown PR rework counts
+    doctor                 Find run gaps, unresolved commits, unknown PR rework counts and duplicate native events
   validate [DATA_REPO]     Validate JSONL schema, redaction rules, and ingest_event_id uniqueness
 ```
 

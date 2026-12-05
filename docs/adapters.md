@@ -30,6 +30,7 @@ summary for the run tree. Keep summaries separate from individual requests.
 - **Parallel tool-call deduplication**: Preserves `native_message_id` from `message_id` so the storage layer deduplicates token usage across parallel tool calls sharing one assistant message.
 - **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`, allowing `TelemetryDb::task_summary` to enforce mutual exclusion.
 - Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
+- **Native identity**: Events keep the native event UUID or `toolu_…` ID in `native_event_id`. The storage layer deduplicates them within a run by `(source, event kind, native_event_id[, model_id])`, so importing the same log from another path, with another producer or after cutting its head adds nothing.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.1"`)
 
@@ -51,7 +52,7 @@ Use the following checklist when implementing another adapter.
    - `SOURCE_NAME`: stable snake_case identifier (e.g., `"gemini_cli_jsonl"`).
    - `ADAPTER_VERSION`: semver-like string (e.g., `"gemini-cli-0.1"`), bumped whenever mapping semantics change.
 2. **Choose `ingest_event_id` carefully**:
-   - If the upstream format provides a genuinely globally unique event ID, use it.
+   - If the upstream format provides a genuinely globally unique event ID, use it and also set `native_event_id`. The storage layer then deduplicates the event within a run independently of the producer. Keep such events' content free of stream positions other than in derived IDs (`ingest_event_id`, `request_id`, `tool_call_id`), which are ignored when comparing native duplicates.
    - Otherwise, anchor `ingest_event_id` to `(SOURCE_NAME, producer_instance_id, byte_offset_or_seq)` so re-importing the exact same log file is idempotent while a restarted process with a new `producer_instance_id` never collides.
 3. **Prefix entity primary keys**: Always prefix `request_id` and `tool_call_id` with `{run_id}:`.
 4. **Normalize token subsets**:
