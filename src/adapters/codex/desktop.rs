@@ -61,7 +61,7 @@ struct Response {
 struct ResponseMetadata {
     model: Option<String>,
     turn_id: Option<String>,
-    context: Context,
+    turn_context: Option<Context>,
 }
 
 struct ObservedResponse {
@@ -69,6 +69,7 @@ struct ObservedResponse {
     last_ordinal: u64,
     usage: NormalizedUsage,
     identified: bool,
+    fallback_context: Option<Context>,
     records: Vec<ResponseMetadata>,
 }
 
@@ -328,14 +329,13 @@ impl<'a> Rollout<'a> {
         let usage: NormalizedUsage = response.usage.unwrap_or_default().into();
         usage.validate_subset_invariants()?;
         let turn_id = response.turn_id.filter(|id| !id.is_empty());
-        let context = match &turn_id {
-            Some(id) => self.contexts.get(id).cloned().unwrap_or_default(),
-            None => self.context.clone(),
-        };
         let metadata = ResponseMetadata {
             model: response.model.map(normalized_model_label),
+            turn_context: turn_id
+                .as_ref()
+                .and_then(|id| self.contexts.get(id))
+                .cloned(),
             turn_id,
-            context,
         };
         let response_id = response.response_id.filter(|id| !id.is_empty());
         let identified = response_id.is_some();
@@ -357,6 +357,7 @@ impl<'a> Rollout<'a> {
             last_ordinal: ordinal,
             usage,
             identified,
+            fallback_context: metadata.turn_id.is_none().then(|| self.context.clone()),
             records: vec![metadata],
         });
         Ok(())
@@ -378,27 +379,17 @@ impl<'a> Rollout<'a> {
             response
                 .records
                 .iter()
-                .filter(|record| match explicit_turn {
-                    Some(turn) => {
-                        record.turn_id.as_deref() == Some(turn)
-                            || record.context.turn_id.as_deref() == Some(turn)
-                    }
-                    None => true,
-                })
-                .map(|record| &record.context)
+                .filter_map(|record| record.turn_context.as_ref())
         };
-        if explicit_turn.is_none() {
-            agreeing_metadata(
-                contexts().filter_map(|context| context.turn_id.as_deref()),
-                ordinal,
-                "所属 turn",
-            )?;
-        }
+        let fallback = response.fallback_context.as_ref().filter(|context| {
+            explicit_turn.is_none_or(|turn| context.turn_id.as_deref() == Some(turn))
+        });
         let effort = agreeing_metadata(
             contexts().filter_map(|context| context.effort.as_deref()),
             ordinal,
             "effort",
-        )?;
+        )?
+        .or_else(|| fallback.and_then(|context| context.effort.as_deref()));
         let mut context = Context {
             effort: effort.map(str::to_owned),
             ..Context::default()
@@ -409,7 +400,12 @@ impl<'a> Rollout<'a> {
                 .map(normalized_model_label)
                 .collect();
             context.model = agreeing_metadata(models.iter().map(String::as_str), ordinal, "模型")?
-                .map(str::to_owned);
+                .map(str::to_owned)
+                .or_else(|| {
+                    fallback
+                        .and_then(|context| context.model.clone())
+                        .map(normalized_model_label)
+                });
         }
         let mut gaps = Vec::new();
         if !response.identified {

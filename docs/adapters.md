@@ -58,7 +58,8 @@ An exact cumulative reading can establish a boundary for later increments.
 The session counter spans model changes.
 
 Repeated response records provide evidence for one request at its first
-occurrence. Explicit model and turn metadata can complete earlier records.
+occurrence. That occurrence supplies the fallback context. Later copies can
+complete the attribution with explicit model or turn metadata.
 Conflicting explicit metadata fails import. A compatible later refinement
 updates the request's model and effort in SQLite independently of replay order.
 Calls and terminal results are joined before applying the selected call range,
