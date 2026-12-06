@@ -239,8 +239,9 @@ impl DesktopUsageCredit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopCreditKind {
+    /// Attributed usage recorded by earlier revisions.
     Delta,
-    /// Measured growth subject to a shared response overlap budget.
+    /// Measured growth in an original counter interval.
     ResumedGrowth,
 }
 

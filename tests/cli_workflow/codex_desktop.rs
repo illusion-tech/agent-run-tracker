@@ -1152,6 +1152,102 @@ fn shared_snapshot_growth_counts_late_response_usage_once() {
 }
 
 #[test]
+fn late_responses_can_regroup_previously_admitted_counter_readings() {
+    let prefix = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":0}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":8,"output_tokens":1}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":10}}}}"#;
+    let response = r#"{"ordinal":3,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":1,"cache_write_input_tokens":1,"output_tokens":1}}}"#;
+    let reading = |ordinal, total| {
+        serde_json::json!({
+            "ordinal": ordinal,
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"cache_write_input_tokens": total}
+            }}
+        })
+    };
+    for extra_reading in [false, true] {
+        let admitted = if extra_reading {
+            format!("{prefix}\n{}", reading(3, 11))
+        } else {
+            prefix.to_owned()
+        };
+        let late_ordinal = if extra_reading { 4 } else { 3 };
+        let suffix = format!(
+            "{}\n{}",
+            response.replace("\"ordinal\":3", &format!("\"ordinal\":{late_ordinal}")),
+            reading(late_ordinal + 1, 8 + late_ordinal),
+        );
+        let source = format!("{admitted}\n{suffix}");
+        let full = Desktop::new();
+        full.write(&source);
+        full.json(IMPORT);
+        let expected = full.json(TASK);
+        assert_eq!(expected["observed_input_tokens"], 8 + late_ordinal);
+        assert_eq!(expected["observed_output_tokens"], 2);
+        assert_eq!(expected["single_model_requests"], 2);
+        assert_task_rebuild(&full, &expected);
+
+        let replay = Desktop::new();
+        replay.write(&admitted);
+        replay.json(IMPORT);
+        let old = replay.json(TASK);
+        assert_eq!(old["observed_input_tokens"], 7 + late_ordinal);
+        assert_eq!(old["observed_output_tokens"], 1);
+        assert_eq!(old["single_model_requests"], 1);
+
+        // Earlier versions persisted the derived delta as well as its raw increments.
+        let mut events = replay.events();
+        let revision = events.last_mut().unwrap();
+        let credits = revision["credits"].as_array_mut().unwrap();
+        if !credits.iter().any(|credit| credit["kind"] == "delta") {
+            for snapshot in 2..late_ordinal {
+                let mut attributed = credits
+                    .iter()
+                    .find(|credit| credit["snapshot"] == snapshot)
+                    .unwrap()
+                    .clone();
+                attributed["kind"] = "delta".into();
+                attributed["tokens"] = (4 - snapshot).into();
+                credits.push(attributed);
+            }
+            let mut published = events
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            published.push('\n');
+            fs::write(&replay.run, published).unwrap();
+        }
+        let published = fs::read(&replay.run).unwrap();
+
+        replay.write(&source.replacen(
+            "\"cache_write_input_tokens\":10",
+            "\"cache_write_input_tokens\":9",
+            1,
+        ));
+        let changed = replay.command(IMPORT);
+        assert_eq!(changed.status.code(), Some(2), "{changed:?}");
+        assert!(String::from_utf8_lossy(&changed.stderr).contains("ambiguous_usage_overlap"));
+        assert_eq!(fs::read(&replay.run).unwrap(), published);
+
+        replay.write(&source);
+        replay.json(IMPORT);
+        assert!(fs::read(&replay.run).unwrap().starts_with(&published));
+        let events = replay.events();
+        let appended = events.last().unwrap()["credits"].as_array().unwrap();
+        assert_eq!(appended.len(), 1);
+        assert_eq!(appended[0]["kind"], "resumed_growth");
+        assert_eq!(appended[0]["snapshot"], late_ordinal + 1);
+        assert_eq!(appended[0]["tokens"], 1);
+        assert_eq!(replay.json(IMPORT)["events_written"], 0);
+        let rebuilt = replay.json(TASK);
+        assert_eq!(usage_result(&rebuilt), usage_result(&expected));
+        assert_task_rebuild(&replay, &expected);
+    }
+}
+
+#[test]
 fn distinct_responses_each_contribute_their_subset_lower_bounds() {
     let first = r#"{"ordinal":0,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":5,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}}"#;
     for (read, write) in [(8, 6), (6, 8)] {
@@ -1911,6 +2007,103 @@ fn a_tool_only_import_checks_actual_claims_of_an_earlier_run() {
             assert_eq!(rebuilt_new["tool_logical_calls"], u64::from(!exact));
             assert!(rebuilt_new["total_tokens"].is_null());
         }
+    }
+}
+
+#[test]
+fn a_tool_only_run_can_keep_unallocated_counter_measurements_after_regrouping() {
+    let prefix = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":0}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":8,"output_tokens":1}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":6}}}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":10}}}}
+{"ordinal":4,"type":"response_item","payload":{"type":"web_search_call","id":"x","status":"completed"}}"#;
+    let suffix = r#"{"ordinal":5,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":1,"cache_write_input_tokens":1,"output_tokens":1}}}
+{"ordinal":6,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":11}}}}
+{"ordinal":7,"type":"response_item","payload":{"type":"web_search_call","id":"y","status":"completed"}}"#;
+    let mut test = Desktop::new();
+    test.write(prefix);
+    let tools = import_ordinals(&test, 3, 4);
+    assert!(tools.status.success(), "{tools:?}");
+    test.json(&["run", "end", "--status", "succeeded"]);
+    let first_run = test.run.clone();
+    let published = fs::read(&first_run).unwrap();
+    let prior = test.json(TASK);
+    assert_eq!(prior["tool_logical_calls"], 1);
+    assert!(prior["observed_input_tokens"].is_null());
+    assert_eq!(prior["request_count_known"], false);
+    let events = test.events();
+    let revision = events
+        .iter()
+        .find(|ev| ev["event_type"] == "desktop_usage")
+        .unwrap();
+    assert!(
+        revision["credits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|credit| credit["snapshot"] == 3 && credit["tokens"] == 4)
+    );
+
+    test.write(&format!("{prefix}\n{suffix}"));
+    test.start_run();
+    let second = import_ordinals(&test, 7, 7);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(fs::read(&first_run).unwrap(), published);
+    let task = test.json(TASK);
+    assert_eq!(task["tool_logical_calls"], 2);
+    assert_eq!(usage_result(&task), usage_result(&prior));
+    assert_task_rebuild(&test, &task);
+    let rebuilt = test.json(&options(TASK, &["--db", "usage.sqlite"]));
+    assert_eq!(rebuilt["tool_logical_calls"], 2);
+}
+
+#[test]
+fn zero_token_responses_still_claim_a_request_in_their_run() {
+    for (output, producer) in [
+        (0, &[][..]),
+        (1, &[][..]),
+        (0, &["--producer-id", "alias"][..]),
+    ] {
+        let response = serde_json::json!({
+            "ordinal": 0,
+            "type": "token_usage_record",
+            "payload": {"response_id": "r0", "model": "demo", "usage": {
+                "input_tokens": 0, "output_tokens": output,
+            }}
+        });
+        let mut test = Desktop::new();
+        test.write(&response.to_string());
+        test.json(IMPORT);
+        assert_eq!(test.json(IMPORT)["events_written"], 0);
+        test.json(&["run", "end", "--status", "succeeded"]);
+        let first_run = test.run.clone();
+        let published = fs::read(&first_run).unwrap();
+        test.start_run();
+        let before = fs::read(&test.run).unwrap();
+        let duplicate = test.command(&options(IMPORT, producer));
+        assert_eq!(duplicate.status.code(), Some(2), "{duplicate:?}");
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("ambiguous_usage_overlap"));
+        assert_eq!(fs::read(&first_run).unwrap(), published);
+        assert_eq!(fs::read(&test.run).unwrap(), before);
+        let task = test.json(TASK);
+        assert_eq!(task["single_model_requests"], 1);
+        assert_eq!(task["request_count_known"], true);
+        assert_eq!(task["total_tokens"], output);
+        assert_task_rebuild(&test, &task);
+
+        let mut distinct = response.clone();
+        distinct["ordinal"] = 1.into();
+        distinct["payload"]["response_id"] = "r1".into();
+        distinct["payload"]["usage"]["output_tokens"] = 0.into();
+        test.write(&format!("{response}\n{distinct}"));
+        let second = [IMPORT, &["--from-ordinal", "1"], producer].concat();
+        test.json(&second);
+        assert_eq!(test.json(&second)["events_written"], 0);
+        let task = test.json(TASK);
+        assert_eq!(task["single_model_requests"], 2);
+        assert_eq!(task["request_count_known"], true);
+        assert_eq!(task["total_tokens"], output);
+        assert_task_rebuild(&test, &task);
     }
 }
 

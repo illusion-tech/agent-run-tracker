@@ -232,7 +232,7 @@ fn is_positive(count: Option<u64>) -> bool {
 pub(super) struct Projection {
     pub summaries: Vec<Summary>,
     pub audit: Option<SnapshotAudit>,
-    shared_growth: SharedGrowth,
+    shared_growth: [GrowthTotal; FIELD_COUNT],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -274,15 +274,6 @@ pub(super) fn has_usage_claim(usage: &NormalizedUsage, gap_reason: Option<&str>)
 }
 
 impl Projection {
-    pub(super) fn credits(&self) -> Vec<DesktopUsageCredit> {
-        self.summaries
-            .iter()
-            .flat_map(|summary| summary.credits.iter().copied())
-            .filter(|credit| credit.kind == DesktopCreditKind::Delta)
-            .chain(self.shared_growth.readings.iter().copied())
-            .collect()
-    }
-
     pub(super) fn bounds(&self) -> Result<UsageBounds, String> {
         let mut gaps = BTreeSet::new();
         let mut observed = [None; FIELD_COUNT];
@@ -304,7 +295,7 @@ impl Projection {
         }
         // Both estimates may include the same readings. The union of the
         // measured intervals can prove a stronger bound with one shared budget.
-        for (field, growth) in self.shared_growth.totals.iter().enumerate() {
+        for (field, growth) in self.shared_growth.iter().enumerate() {
             let lower = growth.measured.saturating_sub(growth.budget);
             if lower > observed[field].unwrap_or(0) {
                 observed[field] = Some(lower);
@@ -365,7 +356,7 @@ struct GrowthTotal {
 
 #[derive(Default)]
 struct SharedGrowth {
-    readings: Vec<DesktopUsageCredit>,
+    readings: Vec<(TokenField, u64)>,
     totals: [GrowthTotal; FIELD_COUNT],
 }
 
@@ -377,16 +368,7 @@ impl SharedGrowth {
             // Within this counter epoch the budget accumulates each possible
             // response overlap once. Later readings include earlier allowances.
             total.budget = total.budget.max(budget);
-            self.readings.push(DesktopUsageCredit {
-                kind: DesktopCreditKind::ResumedGrowth,
-                field: TOKEN_FIELDS[span.field],
-                snapshot: span.anchor,
-                interval: OrdinalRange {
-                    first: span.first,
-                    last: span.last,
-                },
-                tokens: measured,
-            });
+            self.readings.push((TOKEN_FIELDS[span.field], span.anchor));
         }
         Ok(())
     }
@@ -455,12 +437,87 @@ impl Totals {
         )
     }
 
-    pub(super) fn overlaps(&self, current: OrdinalRange, previous: &[OrdinalRange]) -> bool {
+    pub(super) fn overlaps_admission(
+        &self,
+        current: OrdinalRange,
+        previous: &[OrdinalRange],
+    ) -> bool {
         self.evidence.iter().any(|ev| {
             current.includes(ev.ordinal)
                 && previous.iter().any(|range| range.includes(ev.ordinal))
-                && ev.observed.into_iter().any(is_positive)
+                && (ev.source == Source::Response || ev.observed.into_iter().any(is_positive))
         })
+    }
+
+    /// Record native counter increases in their original measurement intervals.
+    /// Reconciliation can combine spans or retire a residual as detail arrives.
+    pub(super) fn measurements(
+        &self,
+        first_ordinal: u64,
+        ranges: &[OrdinalRange],
+    ) -> Vec<DesktopUsageCredit> {
+        let mut previous = [None; FIELD_COUNT];
+        let mut measurements = Vec::new();
+        for ev in self
+            .evidence
+            .iter()
+            .filter(|ev| ev.source == Source::Snapshot)
+        {
+            for (field, total) in ev.observed.into_iter().enumerate() {
+                let Some(total) = total else { continue };
+                if previous[field].is_some_and(|(_, value)| total < value) {
+                    continue;
+                }
+                let old = previous[field].replace((ev.ordinal, total));
+                let (first, baseline) = match old {
+                    Some((ordinal, value)) => (ordinal + 1, value),
+                    None if self.zero_origin == Some(true) => (first_ordinal, 0),
+                    None => continue,
+                };
+                if total > baseline
+                    && ranges
+                        .iter()
+                        .any(|range| range.includes(first) && range.includes(ev.ordinal))
+                {
+                    measurements.push(DesktopUsageCredit {
+                        kind: DesktopCreditKind::ResumedGrowth,
+                        field: TOKEN_FIELDS[field],
+                        snapshot: ev.ordinal,
+                        interval: OrdinalRange {
+                            first,
+                            last: ev.ordinal,
+                        },
+                        tokens: total - baseline,
+                    });
+                }
+            }
+        }
+        measurements
+    }
+
+    fn admitted_responses<'a>(
+        &'a self,
+        ranges: &'a [OrdinalRange],
+    ) -> impl Iterator<Item = &'a Evidence> {
+        self.evidence.iter().filter(move |ev| {
+            ev.source == Source::Response && ranges.iter().any(|range| range.includes(ev.ordinal))
+        })
+    }
+
+    pub(super) fn observed_usage(
+        &self,
+        ranges: &[OrdinalRange],
+        summary: Option<&NormalizedUsage>,
+    ) -> Result<NormalizedUsage, String> {
+        let mut observed = summary.map(fields).unwrap_or_default();
+        for ev in self.admitted_responses(ranges) {
+            for (total, response) in observed.iter_mut().zip(ev.observed) {
+                if let Some(count) = response {
+                    *total = Some(add(total.unwrap_or(0), count)?);
+                }
+            }
+        }
+        Ok(usage(observed))
     }
 
     pub(super) fn project_ranges(
@@ -483,12 +540,7 @@ impl Totals {
             )?);
         }
         let responses: BTreeSet<_> = self
-            .evidence
-            .iter()
-            .filter(|ev| {
-                ev.source == Source::Response
-                    && ranges.iter().any(|range| range.includes(ev.ordinal))
-            })
+            .admitted_responses(ranges)
             .map(|ev| ev.ordinal)
             .collect();
         let audit = if !responses.is_empty()
@@ -528,8 +580,8 @@ impl Totals {
                 selected_credits: summaries
                     .iter()
                     .flat_map(|s| s.credits.iter())
-                    .chain(&shared_growth.readings)
                     .map(|credit| (credit.field, credit.snapshot))
+                    .chain(shared_growth.readings.iter().copied())
                     .collect(),
                 responses,
             })
@@ -539,7 +591,7 @@ impl Totals {
         Ok(Projection {
             summaries,
             audit,
-            shared_growth,
+            shared_growth: shared_growth.totals,
         })
     }
 
