@@ -330,40 +330,41 @@ impl Diagnostics {
         else {
             return Ok(());
         };
-        if !source.overlaps(current, &[current]) {
-            return Ok(());
-        }
+        let admits_usage = source.overlaps(current, &[current]);
+        let source_last = self.last_ordinal.unwrap_or(0);
         let events = read_run(existing)?;
         for (producer, previous) in latest_revisions(&events)? {
-            if producers.contains(producer) {
-                if previous.source_last_ordinal > self.last_ordinal.unwrap_or(0) {
-                    return Err(format!(
-                        "Codex Desktop 日志早于另一 Run 已用的证据 ({OVERLAP})"
-                    ));
-                }
-                let ranges = previous.ranges();
-                if source.overlaps(current, &ranges) {
-                    return Err(format!(
-                        "Codex Desktop 选区包含另一 Run 已导入的用量 ({OVERLAP})"
-                    ));
-                }
-                if !previous.credits.is_empty() || previous.usage.is_some() {
-                    let projected =
-                        source.project_ranges(self.first_ordinal.unwrap_or(0), &ranges)?;
-                    check_published_credits(&previous, &projected.credits())?;
-                    if let Some(published) = previous.usage
-                        && !projected
-                            .bounds()?
-                            .supports_published(published, previous.gap_reason)
-                    {
-                        return Err(format!(
-                            "Codex Desktop 新证据无法支持另一 Run 已入账的精确值或下界 ({OVERLAP})"
-                        ));
-                    }
-                }
+            if !producers.contains(producer)
+                || (!admits_usage && previous.source_last_ordinal >= source_last)
+            {
+                continue;
+            }
+            if previous.source_last_ordinal > source_last {
+                return Err(format!(
+                    "Codex Desktop 日志早于另一 Run 已用的证据 ({OVERLAP})"
+                ));
+            }
+            let ranges = previous.ranges();
+            if admits_usage && source.overlaps(current, &ranges) {
+                return Err(format!(
+                    "Codex Desktop 选区包含另一 Run 已导入的用量 ({OVERLAP})"
+                ));
+            }
+            let projected = source.project_ranges(self.first_ordinal.unwrap_or(0), &ranges)?;
+            check_published_credits(&previous, &projected.credits())?;
+            if !projected
+                .bounds()?
+                .supports_published(previous.usage, previous.gap_reason)
+            {
+                return Err(format!(
+                    "Codex Desktop 新证据无法支持另一 Run 已入账的用量或请求覆盖 ({OVERLAP})"
+                ));
             }
         }
-        self.check_existing_usage(producers, None, existing)
+        if admits_usage {
+            self.check_existing_usage(producers, None, existing)?;
+        }
+        Ok(())
     }
 }
 

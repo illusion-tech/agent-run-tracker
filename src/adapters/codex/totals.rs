@@ -102,9 +102,8 @@ impl Evidence {
     }
 }
 
-/// One field's residual between cumulative readings. The first and last
-/// positions describe the interval of possible ownership, not an additional
-/// request. Mixed residuals can span multiple readings.
+/// One field's residual between cumulative readings. A separate response
+/// interval can constrain which selections can claim that residual.
 #[derive(Clone, Copy)]
 struct Span {
     first: u64,
@@ -114,6 +113,27 @@ struct Span {
     count: Option<u64>,
     gap: Option<Gap>,
     shares_resume_overlap: bool,
+    overlap: Option<ResponseOverlap>,
+}
+
+#[derive(Clone, Copy)]
+struct ResponseOverlap {
+    interval: OrdinalRange,
+    independent: Option<u64>,
+}
+
+impl Span {
+    fn possible_ownership(&self) -> OrdinalRange {
+        let mut interval = OrdinalRange {
+            first: self.first,
+            last: self.last,
+        };
+        if let Some(overlap) = self.overlap {
+            interval.first = interval.first.min(overlap.interval.first);
+            interval.last = interval.last.max(overlap.interval.last);
+        }
+        interval
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,9 +238,14 @@ pub(super) struct UsageBounds {
 impl UsageBounds {
     pub(super) fn supports_published(
         &self,
-        previous: &NormalizedUsage,
+        previous: Option<&NormalizedUsage>,
         gap_reason: Option<&str>,
     ) -> bool {
+        let Some(previous) = previous else {
+            // A new summary shows that the admitted response rows alone do
+            // not cover the Run. Even an all-null summary adds a coverage gap.
+            return self.usage.is_none();
+        };
         if decreases(previous, self.usage.as_ref()) {
             return false;
         }
@@ -496,11 +521,32 @@ impl Totals {
         let mut first_residual: Option<Span> = None;
         let mut last_late_response = None;
         let mut spans = Vec::new();
+        let mut settled_through = None;
+        let mut bounded_responses: Option<OrdinalRange> = None;
+        let mut unbounded_responses: Option<OrdinalRange> = None;
 
         for ev in &self.evidence {
             let amount = ev.observed[field];
             if ev.source == Source::Response {
-                omitted_detail |= !ev.exact[field];
+                if !ev.exact[field] {
+                    omitted_detail = true;
+                    let upper = parent
+                        .filter(|&index| ev.exact[index])
+                        .and_then(|index| ev.observed[index]);
+                    if upper != Some(0) {
+                        let responses = if upper.is_some() {
+                            &mut bounded_responses
+                        } else {
+                            &mut unbounded_responses
+                        };
+                        responses
+                            .get_or_insert(OrdinalRange {
+                                first: ev.ordinal,
+                                last: ev.ordinal,
+                            })
+                            .last = ev.ordinal;
+                    }
+                }
                 let overlap = ev.response_overlap(field, parent);
                 if let Some(amount) = amount {
                     detailed = add(detailed, amount)?;
@@ -547,6 +593,7 @@ impl Totals {
                             Gap::Unattributed
                         }),
                         shares_resume_overlap: false,
+                        overlap: None,
                     });
                 }
                 origin = Some(total);
@@ -569,6 +616,7 @@ impl Totals {
                     count: Some(growth),
                     gap: (growth > 0).then_some(Gap::Unattributed),
                     shares_resume_overlap: true,
+                    overlap: None,
                 });
                 last_reading = Some((ordinal, total));
                 continue;
@@ -594,6 +642,7 @@ impl Totals {
                 previous_remaining = 0;
                 first_residual = None;
                 last_late_response = None;
+                settled_through = Some(ordinal);
                 continue;
             }
             let remaining = growth_from_origin.saturating_sub(detailed);
@@ -603,6 +652,12 @@ impl Totals {
             let first = last_reading.map_or(first_ordinal, |(pos, _)| pos + 1);
             let gap =
                 (remaining > previous_remaining && omitted_detail).then_some(Gap::Unattributed);
+            // Earlier readings may have consumed none of the subset budget.
+            // A separate slice can only rely on what exceeds the full budget
+            // in its own measurement interval.
+            let own_growth = remaining
+                .saturating_sub(previous_remaining)
+                .saturating_sub(subset_overlap);
             let span = Span {
                 first,
                 last: ordinal,
@@ -611,6 +666,12 @@ impl Totals {
                 count: Some(growth),
                 gap,
                 shares_resume_overlap: false,
+                overlap: bounded_responses
+                    .filter(|_| own_growth < growth)
+                    .map(|interval| ResponseOverlap {
+                        interval,
+                        independent: (own_growth > 0).then_some(own_growth),
+                    }),
             };
             if growth > 0 {
                 first_residual.get_or_insert(span);
@@ -664,10 +725,26 @@ impl Totals {
                     count: Some(count),
                     gap,
                     shares_resume_overlap: false,
+                    overlap: None,
                 });
             }
         }
 
+        if let Some(interval) = unbounded_responses {
+            // Keep the cumulative interval for durable credit identity. A cut
+            // can rely on its growth only if it also covers the unresolved detail.
+            for span in &mut spans {
+                if settled_through.is_none_or(|ordinal| span.anchor > ordinal)
+                    && (is_positive(span.count) || span.gap == Some(Gap::Unattributed))
+                {
+                    span.overlap = Some(ResponseOverlap {
+                        interval,
+                        independent: None,
+                    });
+                    span.gap.get_or_insert(Gap::Unattributed);
+                }
+            }
+        }
         result.spans.extend(spans);
         Ok(())
     }
@@ -696,12 +773,13 @@ impl Reconciled {
         let mut selected = Vec::new();
         let mut resumed: [Option<Span>; FIELD_COUNT] = [None; FIELD_COUNT];
         for mut span in self.spans.iter().copied() {
-            let first = span.first.max(start);
-            let last = span.last.min(end);
+            let ownership = span.possible_ownership();
+            let first = ownership.first.max(start);
+            let last = ownership.last.min(end);
             if first > last {
                 continue;
             }
-            let clipped = first != span.first || last != span.last;
+            let clipped = first != ownership.first || last != ownership.last;
             if span.shares_resume_overlap && !clipped {
                 let field = span.field;
                 if let Some(amount) = span.count.filter(|&count| count > 0) {
@@ -726,15 +804,22 @@ impl Reconciled {
                 }
                 continue;
             }
-            if clipped && span.count != Some(0) {
-                span.count = None;
-                span.gap.get_or_insert(Gap::Unattributed);
+            if clipped {
+                if span.count != Some(0) {
+                    span.count = span
+                        .overlap
+                        .filter(|_| start <= span.first && span.last <= end)
+                        .and_then(|overlap| overlap.independent);
+                    span.gap.get_or_insert(Gap::Unattributed);
+                }
+                if !is_positive(span.count) {
+                    if span.anchor < start {
+                        span.anchor = last;
+                    }
+                    span.first = first;
+                    span.last = last;
+                }
             }
-            if span.anchor < start {
-                span.anchor = span.last;
-            }
-            span.first = first;
-            span.last = last;
             selected.push(span);
         }
         for mut span in resumed.into_iter().flatten() {
