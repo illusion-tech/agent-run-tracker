@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -319,9 +319,9 @@ struct ContentEntry {
 fn producer_contents_path(
     run_id: &str,
     adapter: &str,
-    content: &str,
+    fingerprint: &LogFingerprint,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(group) = producer_content_group(run_id, adapter, content) else {
+    let Some(group) = producer_content_group(run_id, adapter, fingerprint) else {
         return Ok(None);
     };
     let reg_path = producer_registry_path()?;
@@ -342,16 +342,99 @@ fn load_content_entries(path: &Path) -> Result<Vec<ContentEntry>, String> {
         .map_err(|err| format!("解析内容注册表 {} 失败: {err}", path.display()))
 }
 
+/// 源日志的内容指纹：首个非空行与每行末尾处的累计指纹。
+///
+/// 既可从已读入的文本计算，也可逐行流式读取文件计算，两者结果相同；流式计算
+/// 只保留首个非空行和每行 8 字节的指纹，不读入整份日志。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogFingerprint {
+    first_line: Option<String>,
+    chain: Vec<u64>,
+    has_crlf: bool,
+}
+
+impl LogFingerprint {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    /// 从已读入的日志文本计算指纹。
+    pub fn from_text(content: &str) -> Self {
+        let mut fingerprint = Self::default();
+        for segment in content.split_inclusive('\n') {
+            fingerprint.push_line(segment.as_bytes());
+        }
+        fingerprint
+    }
+
+    /// 逐行流式读取日志文件并计算指纹。
+    ///
+    /// # Errors
+    /// 文件无法读取，或首个非空行不是合法 UTF-8 时返回错误。
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let file =
+            fs::File::open(path).map_err(|err| format!("读取 {} 失败: {err}", path.display()))?;
+        let mut reader = BufReader::new(file);
+        let mut fingerprint = Self::default();
+        let mut segment = Vec::new();
+        loop {
+            segment.clear();
+            let read = reader
+                .read_until(b'\n', &mut segment)
+                .map_err(|err| format!("读取 {} 失败: {err}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            if fingerprint.first_line.is_none() && std::str::from_utf8(&segment).is_err() {
+                return Err(format!("{} 不是合法的 UTF-8 文本", path.display()));
+            }
+            fingerprint.push_line(&segment);
+        }
+        Ok(fingerprint)
+    }
+
+    /// 日志中是否有以 CRLF 结尾的行。
+    pub fn has_crlf(&self) -> bool {
+        self.has_crlf
+    }
+
+    /// 计入一行（含行尾换行；文件末尾可以没有换行）。
+    ///
+    /// 行尾 `\n` / `\r\n` 和文件末尾缺少换行都按同一行尾处理，与适配器按行计算位置的
+    /// 口径一致，因此转换换行符或补上末行换行后，两份日志仍判定为同一内容。
+    fn push_line(&mut self, segment: &[u8]) {
+        let line = segment.strip_suffix(b"\n").unwrap_or(segment);
+        let stripped = line.strip_suffix(b"\r");
+        if stripped.is_some() && line.len() < segment.len() {
+            self.has_crlf = true;
+        }
+        let line = stripped.unwrap_or(line);
+        if self.first_line.is_none()
+            && let Ok(text) = std::str::from_utf8(line)
+        {
+            let text = text.trim_start_matches('\u{feff}').trim();
+            if !text.is_empty() {
+                self.first_line = Some(text.to_string());
+            }
+        }
+        let mut hash = self.chain.last().copied().unwrap_or(Self::OFFSET_BASIS);
+        for byte in line.iter().copied().chain(std::iter::once(b'\n')) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(Self::PRIME);
+        }
+        self.chain.push(hash);
+    }
+}
+
 /// 按 Run、适配器与日志首个非空行分组的指纹。与解析器一致，文件末尾没有换行的
 /// 完整记录也算一行。首行相同不代表日志相同：复用 producer 前必须核对前缀关系。
 ///
 /// 指纹只用作本机私有注册表的文件名，不写入公开数据仓，也不承担完整性校验，
 /// 因此使用稳定的 FNV-1a，并带算法与版本前缀。
-fn producer_content_group(run_id: &str, adapter: &str, content: &str) -> Option<String> {
-    let first_line = content
-        .split_inclusive('\n')
-        .map(|line| line.trim_start_matches('\u{feff}').trim())
-        .find(|line| !line.is_empty())?;
+fn producer_content_group(
+    run_id: &str,
+    adapter: &str,
+    fingerprint: &LogFingerprint,
+) -> Option<String> {
+    let first_line = fingerprint.first_line.as_deref()?;
     let key = format!("{run_id}|{adapter}|{first_line}");
     Some(format!("fnv1a128-v1-{:032x}", fnv1a_128(key.as_bytes())))
 }
@@ -362,27 +445,6 @@ fn fnv1a_128(bytes: &[u8]) -> u128 {
     bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
         (hash ^ u128::from(*byte)).wrapping_mul(PRIME)
     })
-}
-
-/// 计算每行末尾处覆盖此前全部内容的累计指纹。
-///
-/// 行尾 `\n` / `\r\n` 和文件末尾缺少换行都按同一行尾处理，与适配器按行计算位置的
-/// 口径一致，因此转换换行符或补上末行换行后，两份日志仍判定为同一内容。
-fn line_chain(content: &str) -> Vec<u64> {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
-    content
-        .split_inclusive('\n')
-        .map(|segment| {
-            let line = segment.strip_suffix('\n').unwrap_or(segment);
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            for byte in line.bytes().chain(std::iter::once(b'\n')) {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
-            }
-            hash
-        })
-        .collect()
 }
 
 fn encode_chain(chain: &[u64]) -> String {
@@ -430,27 +492,27 @@ pub fn resolve_or_prepare_producer_id(
     run_id: &str,
     adapter: &str,
     source_file: &Path,
-    content: &str,
+    fingerprint: &LogFingerprint,
 ) -> Result<(String, bool), String> {
     let reg = load_producer_registry(&producer_registry_path()?)?;
     let path_key = producer_registry_key(run_id, adapter, source_file)?;
     let by_path = reg.get(&path_key);
-    let Some(contents_path) = producer_contents_path(run_id, adapter, content)? else {
+    let Some(contents_path) = producer_contents_path(run_id, adapter, fingerprint)? else {
         return match by_path {
             Some(existing) => Ok((existing.clone(), false)),
             None => Ok((new_producer_id()?, true)),
         };
     };
     let entries = load_content_entries(&contents_path)?;
-    let chain = line_chain(content);
+    let chain = fingerprint.chain.as_slice();
     let own = entries.iter().find(|entry| entry.path == path_key);
 
     if let Some(own) = own {
         let stored = decode_chain(&own.lines);
-        if !shares_prefix(&stored, &chain) {
+        if !shares_prefix(&stored, chain) {
             return Ok((own.producer.clone(), true));
         }
-        if fits_lineage(&entries, &own.producer, &path_key, &chain) {
+        if fits_lineage(&entries, &own.producer, &path_key, chain) {
             // 截尾后重导不缩短已登记的指纹，免得抹掉区分分叉日志的依据。
             let unchanged = chain.len() <= stored.len() && by_path == Some(&own.producer);
             return Ok((own.producer.clone(), !unchanged));
@@ -470,7 +532,7 @@ pub fn resolve_or_prepare_producer_id(
     if let Some(producer) = producers
         .into_iter()
         .filter(|producer| Some(*producer) != previous)
-        .find(|producer| fits_lineage(&entries, producer, &path_key, &chain))
+        .find(|producer| fits_lineage(&entries, producer, &path_key, chain))
     {
         return Ok((producer.to_string(), true));
     }
@@ -509,16 +571,16 @@ pub fn persist_producer_id(
     run_id: &str,
     adapter: &str,
     source_file: &Path,
-    content: &str,
+    fingerprint: &LogFingerprint,
     producer_id: &str,
 ) -> Result<(), String> {
     let reg_path = producer_registry_path()?;
     let path_key = producer_registry_key(run_id, adapter, source_file)?;
     let _lock = SingleWriterLock::acquire(&config_lock_path()?)?;
 
-    if let Some(contents_path) = producer_contents_path(run_id, adapter, content)? {
+    if let Some(contents_path) = producer_contents_path(run_id, adapter, fingerprint)? {
         let mut entries = load_content_entries(&contents_path)?;
-        let mut chain = line_chain(content);
+        let mut chain = fingerprint.chain.clone();
         // 同一路径截尾后重导时保留已知的较长指纹：较长内容仍属于该 producer。
         if let Some(previous) = entries
             .iter()

@@ -1036,3 +1036,31 @@ fn marking_a_missing_baseline_is_idempotent() {
     agent_run_tracker::dedup::mark_missing_initial_baseline(&mut events[0]);
     assert_eq!(events[0], once);
 }
+
+#[test]
+fn streamed_and_in_memory_fingerprints_agree() {
+    use agent_run_tracker::config::LogFingerprint;
+
+    let tmp = temp_dir("native-dedup-fingerprint");
+    fs::create_dir_all(&tmp).unwrap();
+    let samples = [
+        "",
+        "\n\n",
+        "{\"a\":1}\n{\"b\":2}\n",
+        "{\"a\":1}\r\n{\"b\":2}\r\n",
+        "\u{feff}\n  {\"a\":1}\n{\"b\":2}",
+        "{\"a\":1}\r\n{\"b\":2}\r",
+    ];
+    for (index, sample) in samples.iter().enumerate() {
+        let path = tmp.join(format!("sample-{index}.jsonl"));
+        fs::write(&path, sample).unwrap();
+        let streamed = LogFingerprint::from_file(&path).unwrap();
+        assert_eq!(streamed, LogFingerprint::from_text(sample), "{sample:?}");
+        assert_eq!(streamed.has_crlf(), sample.contains("\r\n"), "{sample:?}");
+    }
+    // LF 与 CRLF 版本的指纹相同，只有换行标记不同。
+    let lf = LogFingerprint::from_text(samples[2]);
+    let crlf = LogFingerprint::from_text(samples[3]);
+    assert_ne!(lf, crlf);
+    assert!(crlf.has_crlf() && !lf.has_crlf());
+}

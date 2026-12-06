@@ -19,9 +19,9 @@ use serde_json::json;
 
 use agent_run_tracker::adapters::{self, antigravity, claude_code, codex};
 use agent_run_tracker::config::{
-    ActiveRun, ActiveRunLock, UserConfig, codex_source_producers, configured_data_repo,
-    current_head_oid, load_active_run, load_user_config, persist_producer_id, resolve_data_repo,
-    resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
+    ActiveRun, ActiveRunLock, LogFingerprint, UserConfig, codex_source_producers,
+    configured_data_repo, current_head_oid, load_active_run, load_user_config, persist_producer_id,
+    resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::fs_atomic::SingleWriterLock;
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
@@ -1030,10 +1030,10 @@ impl RunTarget {
 
 /// 含 CRLF 的日志另按旧版本的行位置解析一遍，用于识别升级前已写入的事件。
 fn legacy_crlf_events<E>(
-    raw: &str,
+    has_crlf: bool,
     parse: impl FnOnce() -> Result<Vec<EventEnvelope>, E>,
 ) -> Result<Vec<EventEnvelope>, E> {
-    if raw.contains("\r\n") {
+    if has_crlf {
         adapters::with_legacy_crlf_offsets(parse)
     } else {
         Ok(Vec::new())
@@ -1252,12 +1252,12 @@ fn handle_ingest(
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
             let run_id = &target.id;
             let sess = target.session(cwd, session);
-            let raw = fs::read_to_string(&file)
-                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            // 流式计算内容指纹，不把整份日志读入内存；解析同样逐行读取。
+            let fingerprint = LogFingerprint::from_file(&file)?;
             let uses_default_producer = producer_id.is_none();
             let (mut effective_producer_id, mut should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "codex", &file, &raw)?,
+                None => resolve_or_prepare_producer_id(run_id, "codex", &file, &fingerprint)?,
             };
             let filter = codex::DesktopFilter {
                 from_ordinal,
@@ -1286,7 +1286,7 @@ fn handle_ingest(
                 // A different importer may have registered this source while
                 // we were parsing. Replay with its identity under the lock.
                 let (producer, fresh) =
-                    resolve_or_prepare_producer_id(run_id, "codex", &file, &raw)?;
+                    resolve_or_prepare_producer_id(run_id, "codex", &file, &fingerprint)?;
                 if !fresh {
                     (events, diagnostics) = parse(&producer)?;
                     effective_producer_id = producer;
@@ -1295,7 +1295,7 @@ fn handle_ingest(
             }
             // Desktop 事件按序号而非字节位置标识，只有 CLI 格式需要识别旧行位置。
             let legacy = if desktop_lock.is_none() {
-                legacy_crlf_events(&raw, || {
+                legacy_crlf_events(fingerprint.has_crlf(), || {
                     parse(&effective_producer_id).map(|(events, _)| events)
                 })?
             } else {
@@ -1330,14 +1330,20 @@ fn handle_ingest(
                 &legacy,
                 || {
                     if should_persist_producer {
-                        persist_producer_id(run_id, "codex", &file, &raw, &effective_producer_id)?;
+                        persist_producer_id(
+                            run_id,
+                            "codex",
+                            &file,
+                            &fingerprint,
+                            &effective_producer_id,
+                        )?;
                     } else if !uses_default_producer && desktop_lock.is_some() {
                         let association = format!("codex-desktop:{effective_producer_id}");
                         persist_producer_id(
                             run_id,
                             &association,
                             &file,
-                            &raw,
+                            &fingerprint,
                             &effective_producer_id,
                         )?;
                     }
@@ -1386,22 +1392,23 @@ fn handle_ingest(
             let sess = target.session(cwd, session);
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let fingerprint = LogFingerprint::from_text(&raw);
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "claude-code", &file, &raw)?,
+                None => resolve_or_prepare_producer_id(run_id, "claude-code", &file, &fingerprint)?,
             };
             let parse = || {
                 claude_code::parse_claude_code_jsonl(run_id, &sess, &effective_producer_id, &raw)
             };
             let events = parse()?;
-            let legacy = legacy_crlf_events(&raw, parse)?;
+            let legacy = legacy_crlf_events(fingerprint.has_crlf(), parse)?;
             let stats = target.append_with_legacy(&events, &legacy, || {
                 if should_persist_producer {
                     persist_producer_id(
                         run_id,
                         "claude-code",
                         &file,
-                        &raw,
+                        &fingerprint,
                         &effective_producer_id,
                     )?;
                 }
@@ -1451,9 +1458,10 @@ fn handle_ingest(
             let run_id = &target.id;
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let fingerprint = LogFingerprint::from_text(&raw);
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "antigravity", &file, &raw)?,
+                None => resolve_or_prepare_producer_id(run_id, "antigravity", &file, &fingerprint)?,
             };
             let filter = antigravity::AntigravityFilter {
                 from_step,
@@ -1474,7 +1482,7 @@ fn handle_ingest(
                         run_id,
                         "antigravity",
                         &file,
-                        &raw,
+                        &fingerprint,
                         &effective_producer_id,
                     )?;
                 }
