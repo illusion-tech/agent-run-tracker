@@ -63,10 +63,13 @@ of a cut, both slices withhold the affected total and keep their independently
 observed responses and confirmed cumulative increments. A cache or reasoning
 lower bound also establishes a lower bound for its parent field. The parent
 uses the largest applicable bound. A summary with an `incomplete_*_tokens`
-gap reports its value for that field as an observed lower bound. A resumed source flags
-`missing_initial_baseline` where applicable. The adapter applies the shared
-response-overlap budget once to the cumulative growth covered by the admitted
-range union.
+gap reports its value for that field as an observed lower bound. Each response
+contributes its own parent lower bounds before summation. A full interval between
+readings retains confirmed input and output growth even with incomplete
+responses, after accounting for the response lower bounds already counted.
+A resumed source flags `missing_initial_baseline` where applicable. The
+adapter applies the shared response-overlap budget once to the cumulative
+growth covered by the admitted range union.
 
 On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
 bounds that contain the affected usage interval. Malformed input and invalid
@@ -79,7 +82,8 @@ the import would count the same usage again, ART rejects the append before
 changing any Run record. Preview checks the source evidence. Import also
 checks the published records under the repository's Desktop import lock. It
 reprojects an earlier Run's original ranges with the new evidence and verifies
-that its already published net usage remains supported.
+that each published exact value still holds and each published lower bound
+is still supported.
 
 For a given Run and producer, each import joins its selected range with the
 ranges previously admitted to that Run. A `desktop_usage` record with

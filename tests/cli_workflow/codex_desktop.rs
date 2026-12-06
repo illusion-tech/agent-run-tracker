@@ -824,6 +824,50 @@ fn late_resumed_responses_cannot_retract_another_runs_net_usage() {
 }
 
 #[test]
+fn growing_source_cannot_invalidate_another_runs_exact_usage() {
+    let source = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}
+{"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5,"output_tokens":1}}}}
+{"ordinal":2,"type":"turn_context","payload":{"model":"demo"}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2}}}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}"#;
+    let lines: Vec<_> = source.lines().collect();
+    for visible in 3..=5 {
+        let mut test = Desktop::new();
+        test.write(&lines[..visible].join("\n"));
+        test.json(&options(IMPORT, &["--to-ordinal", "2"]));
+        test.json(&["run", "end", "--status", "succeeded"]);
+        let prior = test.run.clone();
+        let published = fs::read(&prior).unwrap();
+        assert_eq!(
+            test.json(TASK)["total_tokens"].as_u64(),
+            (visible == 3).then_some(6)
+        );
+
+        test.write(source);
+        test.start_run();
+        let before = fs::read(&test.run).unwrap();
+        let out = import_ordinals(&test, 4, 4);
+        assert_eq!(fs::read(&prior).unwrap(), published);
+        if visible == 3 {
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+            assert_eq!(fs::read(&test.run).unwrap(), before);
+            assert_eq!(test.json(TASK)["total_tokens"], 6);
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            let task = test.json(TASK);
+            assert_eq!(task["observed_input_tokens"], 7);
+            assert_eq!(task["observed_output_tokens"], 2);
+            assert!(task["input_tokens"].is_null());
+            assert!(task["output_tokens"].is_null());
+            assert!(task["total_tokens"].is_null());
+            assert_eq!(task["single_model_requests"], 0);
+            assert_task_rebuild(&test, &task);
+        }
+    }
+}
+
+#[test]
 fn different_summary_ordinals_still_cannot_credit_the_same_snapshot_interval() {
     let source = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
 {"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12}}}}
@@ -886,6 +930,96 @@ fn residuals_are_reconciled_for_all_five_token_fields() {
         ("single_model_requests", 1),
     ] {
         assert_eq!(task[field], expected, "{field}");
+    }
+}
+
+#[test]
+fn incomplete_responses_preserve_confirmed_snapshot_growth() {
+    let first = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0}}}}"#;
+    let last = r#"{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":1,"cached_input_tokens":8}}}}"#;
+    for (usage, input) in [
+        (serde_json::json!({"output_tokens": 1}), None),
+        (
+            serde_json::json!({"output_tokens": 1,"input_tokens": 0}),
+            Some(100),
+        ),
+        (
+            serde_json::json!({"output_tokens": 1,"cached_input_tokens": 8}),
+            None,
+        ),
+    ] {
+        let response = serde_json::json!({
+            "ordinal": 1,
+            "type": "token_usage_record",
+            "payload": {"response_id": "a", "usage": usage}
+        });
+        let source = format!("{first}\n{response}\n{last}");
+        let task = assert_import_equivalence(&source, 0, 2);
+        assert_eq!(task["observed_input_tokens"], 100, "{usage}");
+        assert_eq!(task["input_tokens"].as_u64(), input, "{usage}");
+        assert_eq!(task["observed_output_tokens"], 1, "{usage}");
+        assert_eq!(task["output_tokens"], 1, "{usage}");
+        assert_eq!(task["single_model_requests"], 1, "{usage}");
+
+        let finalized = Desktop::new();
+        finalized.write(&source);
+        finalized.json(&options(IMPORT, &["--finalize"]));
+        assert_eq!(usage_result(&finalized.json(TASK)), usage_result(&task));
+        assert_task_rebuild(&finalized, &task);
+    }
+}
+
+#[test]
+fn distinct_responses_each_contribute_their_subset_lower_bounds() {
+    let first = r#"{"ordinal":0,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":5,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}}"#;
+    for (read, write) in [(8, 6), (6, 8)] {
+        let test = Desktop::new();
+        let second = serde_json::json!({
+            "ordinal": 1,
+            "type": "token_usage_record",
+            "payload": {"response_id": "b", "usage": {
+                "cached_input_tokens": read,
+                "cache_write_input_tokens": write,
+                "reasoning_output_tokens": 8,
+            }}
+        });
+        test.write(&format!("{first}\n{second}"));
+        test.json(IMPORT);
+        let task = test.json(TASK);
+        assert_eq!(task["observed_input_tokens"], 13);
+        assert_eq!(task["observed_output_tokens"], 9);
+        assert_eq!(task["cache_read_input_tokens"], read);
+        assert_eq!(task["cache_write_input_tokens"], write);
+        assert_eq!(task["reasoning_output_tokens"], 8);
+        assert_eq!(task["single_model_requests"], 2);
+        for field in ["input_tokens", "output_tokens", "total_tokens"] {
+            assert!(task[field].is_null(), "{field}: {task}");
+        }
+        assert_task_rebuild(&test, &task);
+    }
+}
+
+#[test]
+fn snapshot_subsets_do_not_repeat_within_a_response_parent_lower_bound() {
+    let lines = [
+        r#"{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"cached_input_tokens":8,"output_tokens":1}}}"#,
+        r#"{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":0}}}}"#,
+        r#"{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":10}}}}"#,
+    ];
+    for resumed in [true, false] {
+        let test = Desktop::new();
+        let session = serde_json::json!({
+            "ordinal": 0,
+            "type": "session_meta",
+            "payload": {"id": "private", "missing_initial_baseline": resumed}
+        });
+        test.write(&format!("{session}\n{}", lines.join("\n")));
+        test.json(IMPORT);
+        let task = test.json(TASK);
+        assert_eq!(task["observed_input_tokens"], 10, "resumed {resumed}");
+        assert!(task["input_tokens"].is_null());
+        assert_eq!(task["single_model_requests"], 1);
+        assert_task_rebuild(&test, &task);
     }
 }
 
@@ -1116,6 +1250,13 @@ fn usage_result(report: &Value) -> Vec<Value> {
     .into_iter()
     .map(|field| report[field].clone())
     .collect()
+}
+
+fn assert_task_rebuild(test: &Desktop, expected: &Value) {
+    test.json(&["validate"]);
+    test.json(&["sync", "rebuild", "--db", "usage.sqlite"]);
+    let rebuilt = test.json(&options(TASK, &["--db", "usage.sqlite"]));
+    assert_eq!(usage_result(&rebuilt), usage_result(expected));
 }
 
 fn import_ordinals(test: &Desktop, first: usize, last: usize) -> Output {

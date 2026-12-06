@@ -347,18 +347,17 @@ impl Diagnostics {
                         "Codex Desktop 选区包含另一 Run 已导入的用量 ({OVERLAP})"
                     ));
                 }
-                let has_published_usage = previous
-                    .usage
-                    .is_some_and(|usage| totals::decreases(usage, None));
-                if !previous.credits.is_empty() || has_published_usage {
+                if !previous.credits.is_empty() || previous.usage.is_some() {
                     let projected =
                         source.project_ranges(self.first_ordinal.unwrap_or(0), &ranges)?;
                     check_published_credits(&previous, &projected.credits())?;
                     if let Some(published) = previous.usage
-                        && totals::decreases(published, projected.bounds()?.usage.as_ref())
+                        && !projected
+                            .bounds()?
+                            .supports_published(published, previous.gap_reason)
                     {
                         return Err(format!(
-                            "Codex Desktop 新证据会下调另一 Run 已入账的净用量 ({OVERLAP})"
+                            "Codex Desktop 新证据无法支持另一 Run 已入账的精确值或下界 ({OVERLAP})"
                         ));
                     }
                 }

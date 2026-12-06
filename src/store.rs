@@ -1673,14 +1673,19 @@ impl TelemetryDb {
                         output_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
                         reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
                     };
-                    let usage = if source == DESKTOP_SOURCE && scope == "run_self" {
-                        let gap_reason: Option<String> = row.get(15)?;
-                        UsageObservation {
-                            complete: complete_summary_usage(&observed, gap_reason.as_deref()),
-                            observed,
+                    let usage = match (source.as_str(), scope.as_str()) {
+                        (DESKTOP_SOURCE, "run_self") => {
+                            let gap_reason: Option<String> = row.get(15)?;
+                            UsageObservation {
+                                complete: complete_summary_usage(&observed, gap_reason.as_deref()),
+                                observed,
+                            }
                         }
-                    } else {
-                        observed.into()
+                        (DESKTOP_SOURCE, "request") => UsageObservation {
+                            observed: observed.observed_lower_bound(),
+                            complete: observed,
+                        },
+                        _ => observed.into(),
                     };
                     Ok((
                         source,
