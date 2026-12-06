@@ -1070,15 +1070,28 @@ fn a_slice_charges_the_possible_overlap_of_an_undisclosed_subset() {
     let constant = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":0}}}}
 {"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":8,"output_tokens":1}}}
 {"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":6}}}}"#;
-    for (ending, tail_input) in [(10, None), (20, Some(6))] {
-        let reading = serde_json::json!({
-            "ordinal": 3,
+    let reading = |ordinal, tokens| {
+        serde_json::json!({
+            "ordinal": ordinal,
             "type": "event_msg",
             "payload": {"type": "token_count", "info": {
-                "total_token_usage": {"cache_write_input_tokens": ending}
+                "total_token_usage": {"cache_write_input_tokens": tokens}
             }}
-        });
-        let source = format!("{constant}\n{reading}");
+        })
+    };
+    for (ending, intermediate, tail_input) in [
+        (10, None, None),
+        (10, Some(8), None),
+        (20, None, Some(6)),
+        (20, Some(6), Some(6)),
+        (20, Some(13), Some(6)),
+        (20, Some(20), Some(6)),
+    ] {
+        let between = intermediate.map_or_else(
+            || serde_json::json!({"ordinal": 3, "type": "turn_context", "payload": {"model": "demo"}}),
+            |tokens| reading(3, tokens),
+        );
+        let source = format!("{constant}\n{between}\n{}", reading(4, ending));
 
         let tail = Desktop::new();
         tail.write(&source);
@@ -1087,7 +1100,7 @@ fn a_slice_charges_the_possible_overlap_of_an_undisclosed_subset() {
         assert_eq!(
             task["observed_input_tokens"].as_u64(),
             tail_input,
-            "{ending}"
+            "{ending} with {intermediate:?}"
         );
         assert!(task["input_tokens"].is_null());
         assert_task_rebuild(&tail, &task);
@@ -1097,8 +1110,45 @@ fn a_slice_charges_the_possible_overlap_of_an_undisclosed_subset() {
         full.json(IMPORT);
         let task = full.json(TASK);
         assert_eq!(task["observed_input_tokens"], ending);
+        assert_eq!(task["observed_output_tokens"], 1);
         assert_task_rebuild(&full, &task);
+
+        if intermediate == Some(13) {
+            let tail_replay = assert_import_equivalence(&source, 3, 4);
+            assert_eq!(tail_replay["observed_input_tokens"], 6);
+
+            let disconnected = Desktop::new();
+            disconnected.write(&format!(
+                "{constant}\n{between}\n{}\n{}",
+                reading(4, 15),
+                reading(5, 20),
+            ));
+            for ordinal in [3, 5] {
+                let imported = import_ordinals(&disconnected, ordinal, ordinal);
+                assert!(imported.status.success(), "{imported:?}");
+            }
+            let task = disconnected.json(TASK);
+            assert_eq!(task["observed_input_tokens"], 4);
+            assert_task_rebuild(&disconnected, &task);
+        }
     }
+}
+
+#[test]
+fn shared_snapshot_growth_counts_late_response_usage_once() {
+    let test = Desktop::new();
+    test.write(r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":0}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":8,"output_tokens":1}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":6}}}}
+{"ordinal":3,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":6,"cache_write_input_tokens":6,"output_tokens":1}}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":6}}}}
+{"ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":14}}}}"#);
+    test.json(IMPORT);
+    let task = test.json(TASK);
+    assert_eq!(task["observed_input_tokens"], 14);
+    assert_eq!(task["observed_output_tokens"], 2);
+    assert_eq!(task["single_model_requests"], 2);
+    assert_task_rebuild(&test, &task);
 }
 
 #[test]
@@ -1785,6 +1835,83 @@ fn ambiguous_usage_in_the_prefix_does_not_block_a_tool_only_range() {
     assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 2);
     assert_eq!(test.events()[1]["status"], "succeeded");
     assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 0);
+}
+
+#[test]
+fn a_tool_only_import_checks_actual_claims_of_an_earlier_run() {
+    for (detail, previous_requests, previous_tools) in [
+        (
+            r#"{"ordinal":1,"type":"response_item","payload":{"type":"web_search_call","id":"x","status":"completed"}}"#,
+            0,
+            1,
+        ),
+        (
+            r#"{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            1,
+            0,
+        ),
+    ] {
+        let lines = [
+            r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}"#,
+            detail,
+            r#"{"ordinal":2,"type":"turn_context","payload":{"model":"demo"}}"#,
+            r#"{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2}}}}"#,
+            r#"{"ordinal":4,"type":"response_item","payload":{"type":"web_search_call","id":"y","status":"completed"}}"#,
+        ];
+        let complete = lines.join("\n");
+        for visible in [3, 5] {
+            let mut test = Desktop::new();
+            test.write(&lines[..visible].join("\n"));
+            test.json(&options(IMPORT, &["--to-ordinal", "2"]));
+            test.json(&[
+                "run",
+                "end",
+                "--status",
+                "succeeded",
+                "--completeness",
+                "partial",
+                "--gap-reason",
+                "missing_usage",
+            ]);
+            let first_run = test.run.clone();
+            let published = fs::read(&first_run).unwrap();
+            let old_task = test.json(TASK);
+            let exact = previous_requests == 1 && visible == 3;
+            assert_eq!(old_task["total_tokens"].as_u64(), exact.then_some(6));
+            assert_eq!(old_task["request_count_known"], exact);
+            assert_eq!(old_task["tool_logical_calls"], previous_tools);
+            assert_eq!(old_task["single_model_requests"], previous_requests);
+
+            test.write(&complete);
+            test.start_task_run("next");
+            let before = fs::read(&test.run).unwrap();
+            let range = &["--from-ordinal", "4", "--to-ordinal", "4"];
+            let inspect = test.json(&options(INSPECT, range));
+            assert_eq!(inspect["tools"], 1);
+            assert_eq!(inspect["requests"], 0);
+            assert_eq!(inspect["usage_summaries"], 0);
+            let imported = test.command(&options(IMPORT, range));
+            if exact {
+                assert_eq!(imported.status.code(), Some(2), "{imported:?}");
+                assert!(
+                    String::from_utf8_lossy(&imported.stderr).contains("ambiguous_usage_overlap")
+                );
+                assert_eq!(fs::read(&test.run).unwrap(), before);
+            } else {
+                assert!(imported.status.success(), "{imported:?}");
+                assert_eq!(test.json(&options(IMPORT, range))["events_written"], 0);
+            }
+            assert_eq!(fs::read(&first_run).unwrap(), published);
+            test.json(&["validate"]);
+            test.json(&["sync", "rebuild", "--db", "tools.sqlite"]);
+            let rebuilt_old = test.json(&options(TASK, &["--db", "tools.sqlite"]));
+            assert_eq!(usage_result(&rebuilt_old), usage_result(&old_task));
+            assert_eq!(rebuilt_old["tool_logical_calls"], previous_tools);
+            let rebuilt_new = test.json(&["report", "task", "next", "--db", "tools.sqlite"]);
+            assert_eq!(rebuilt_new["tool_logical_calls"], u64::from(!exact));
+            assert!(rebuilt_new["total_tokens"].is_null());
+        }
+    }
 }
 
 #[test]
