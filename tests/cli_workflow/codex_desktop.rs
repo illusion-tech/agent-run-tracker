@@ -24,13 +24,17 @@ impl Desktop {
     }
 
     fn start_run(&mut self) {
+        self.start_task_run("demo");
+    }
+
+    fn start_task_run(&mut self, task: &str) {
         let started = self.json(&[
             "run",
             "start",
             "--harness",
             "openai/codex/desktop",
             "--task",
-            "demo",
+            task,
         ]);
         self.run = started["jsonl_path"].as_str().unwrap().into();
     }
@@ -825,44 +829,81 @@ fn late_resumed_responses_cannot_retract_another_runs_net_usage() {
 
 #[test]
 fn growing_source_cannot_invalidate_another_runs_exact_usage() {
-    let source = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}
-{"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5,"output_tokens":1}}}}
-{"ordinal":2,"type":"turn_context","payload":{"model":"demo"}}
-{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2}}}}
-{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}"#;
-    let lines: Vec<_> = source.lines().collect();
-    for visible in 3..=5 {
-        let mut test = Desktop::new();
-        test.write(&lines[..visible].join("\n"));
-        test.json(&options(IMPORT, &["--to-ordinal", "2"]));
-        test.json(&["run", "end", "--status", "succeeded"]);
-        let prior = test.run.clone();
-        let published = fs::read(&prior).unwrap();
-        assert_eq!(
-            test.json(TASK)["total_tokens"].as_u64(),
-            (visible == 3).then_some(6)
-        );
+    for (detail, requests) in [
+        (
+            r#"{"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5,"output_tokens":1}}}}"#,
+            0,
+        ),
+        (
+            r#"{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            1,
+        ),
+    ] {
+        let lines = [
+            r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}"#,
+            detail,
+            r#"{"ordinal":2,"type":"turn_context","payload":{"model":"demo"}}"#,
+            r#"{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2}}}}"#,
+            r#"{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}"#,
+        ];
+        let source = lines.join("\n");
+        for (suffix_task, suffix_start, expected_observed) in
+            [("demo", 4, (7, 2)), ("next", 3, (5, 1))]
+        {
+            for visible in 3..=5 {
+                let mut test = Desktop::new();
+                test.write(&lines[..visible].join("\n"));
+                test.json(&options(IMPORT, &["--to-ordinal", "2"]));
+                test.json(&["run", "end", "--status", "succeeded"]);
+                let prior = test.run.clone();
+                let published = fs::read(&prior).unwrap();
+                let previous = test.json(TASK);
+                assert_eq!(
+                    previous["total_tokens"].as_u64(),
+                    (visible == 3).then_some(6)
+                );
+                assert_eq!(
+                    previous["request_count_known"],
+                    visible == 3 && requests == 1
+                );
+                if requests == 1 && visible == 3 {
+                    let revision = test
+                        .events()
+                        .into_iter()
+                        .find(|event| event["event_type"] == "desktop_usage")
+                        .unwrap();
+                    assert!(revision["usage"].is_null());
+                    assert_eq!(revision["credits"], serde_json::json!([]));
+                }
 
-        test.write(source);
-        test.start_run();
-        let before = fs::read(&test.run).unwrap();
-        let out = import_ordinals(&test, 4, 4);
-        assert_eq!(fs::read(&prior).unwrap(), published);
-        if visible == 3 {
-            assert_eq!(out.status.code(), Some(2), "{out:?}");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
-            assert_eq!(fs::read(&test.run).unwrap(), before);
-            assert_eq!(test.json(TASK)["total_tokens"], 6);
-        } else {
-            assert!(out.status.success(), "{out:?}");
-            let task = test.json(TASK);
-            assert_eq!(task["observed_input_tokens"], 7);
-            assert_eq!(task["observed_output_tokens"], 2);
-            assert!(task["input_tokens"].is_null());
-            assert!(task["output_tokens"].is_null());
-            assert!(task["total_tokens"].is_null());
-            assert_eq!(task["single_model_requests"], 0);
-            assert_task_rebuild(&test, &task);
+                test.write(&source);
+                test.start_task_run(suffix_task);
+                let before = fs::read(&test.run).unwrap();
+                let out = import_ordinals(&test, suffix_start, 4);
+                assert_eq!(fs::read(&prior).unwrap(), published);
+                if visible == 3 {
+                    assert_eq!(out.status.code(), Some(2), "{out:?}");
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap")
+                    );
+                    assert_eq!(fs::read(&test.run).unwrap(), before);
+                } else {
+                    assert!(out.status.success(), "{out:?}");
+                }
+                let task = test.json(TASK);
+                if visible == 3 {
+                    assert_eq!(usage_result(&task), usage_result(&previous));
+                } else {
+                    assert_eq!(task["observed_input_tokens"], expected_observed.0);
+                    assert_eq!(task["observed_output_tokens"], expected_observed.1);
+                    assert!(task["input_tokens"].is_null());
+                    assert!(task["output_tokens"].is_null());
+                    assert!(task["total_tokens"].is_null());
+                    assert_eq!(task["single_model_requests"], requests);
+                    assert_eq!(task["request_count_known"], false);
+                }
+                assert_task_rebuild(&test, &task);
+            }
         }
     }
 }
@@ -966,6 +1007,97 @@ fn incomplete_responses_preserve_confirmed_snapshot_growth() {
         finalized.json(&options(IMPORT, &["--finalize"]));
         assert_eq!(usage_result(&finalized.json(TASK)), usage_result(&task));
         assert_task_rebuild(&finalized, &task);
+    }
+}
+
+#[test]
+fn a_later_snapshot_cannot_attribute_growth_to_a_slice_that_excludes_an_incomplete_response() {
+    let first = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}"#;
+    let middle = r#"{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0}}}}"#;
+    let last = r#"{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":1}}}}"#;
+    for (usage, tail_input) in [
+        (serde_json::json!({"output_tokens": 1}), None),
+        (
+            serde_json::json!({"input_tokens": 100, "output_tokens": 1}),
+            None,
+        ),
+        (
+            serde_json::json!({"input_tokens": 0, "output_tokens": 1}),
+            Some(100),
+        ),
+        (
+            serde_json::json!({"cached_input_tokens": 8, "output_tokens": 1}),
+            None,
+        ),
+    ] {
+        let response = serde_json::json!({
+            "ordinal": 1,
+            "type": "token_usage_record",
+            "payload": {"response_id": "a", "usage": usage}
+        });
+        let source = format!("{first}\n{response}\n{middle}\n{last}");
+        let tail = Desktop::new();
+        tail.write(&source);
+        tail.json(&options(IMPORT, &["--from-ordinal", "3"]));
+        let task = tail.json(TASK);
+        assert_eq!(
+            task["observed_input_tokens"].as_u64(),
+            tail_input,
+            "{usage}"
+        );
+        assert_eq!(task["single_model_requests"], 0, "{usage}");
+        assert_task_rebuild(&tail, &task);
+
+        let full = Desktop::new();
+        full.write(&source);
+        full.json(IMPORT);
+        let task = full.json(TASK);
+        assert_eq!(task["observed_input_tokens"], 100, "{usage}");
+        assert_eq!(task["observed_output_tokens"], 1, "{usage}");
+        assert_eq!(task["single_model_requests"], 1, "{usage}");
+        assert_task_rebuild(&full, &task);
+        if usage["input_tokens"].is_null() && usage["cached_input_tokens"].is_null() {
+            assert_eq!(
+                usage_result(&assert_import_equivalence(&source, 0, 3)),
+                usage_result(&task),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_slice_charges_the_possible_overlap_of_an_undisclosed_subset() {
+    let constant = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":0}}}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":8,"output_tokens":1}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"cache_write_input_tokens":6}}}}"#;
+    for (ending, tail_input) in [(10, None), (20, Some(6))] {
+        let reading = serde_json::json!({
+            "ordinal": 3,
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"cache_write_input_tokens": ending}
+            }}
+        });
+        let source = format!("{constant}\n{reading}");
+
+        let tail = Desktop::new();
+        tail.write(&source);
+        tail.json(&options(IMPORT, &["--from-ordinal", "3"]));
+        let task = tail.json(TASK);
+        assert_eq!(
+            task["observed_input_tokens"].as_u64(),
+            tail_input,
+            "{ending}"
+        );
+        assert!(task["input_tokens"].is_null());
+        assert_task_rebuild(&tail, &task);
+
+        let full = Desktop::new();
+        full.write(&source);
+        full.json(IMPORT);
+        let task = full.json(TASK);
+        assert_eq!(task["observed_input_tokens"], ending);
+        assert_task_rebuild(&full, &task);
     }
 }
 
