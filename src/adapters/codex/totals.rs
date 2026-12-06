@@ -111,6 +111,7 @@ struct Span {
     anchor: u64,
     field: usize,
     count: Option<u64>,
+    flat: bool,
     gap: Option<Gap>,
     shares_resume_overlap: bool,
     bounded: Option<BoundedGrowth>,
@@ -465,34 +466,63 @@ impl Totals {
         {
             for (field, total) in ev.observed.into_iter().enumerate() {
                 let Some(total) = total else { continue };
-                if previous[field].is_some_and(|(_, value)| total < value) {
-                    continue;
-                }
-                let old = previous[field].replace((ev.ordinal, total));
-                let (first, baseline) = match old {
-                    Some((ordinal, value)) => (ordinal + 1, value),
-                    None if self.zero_origin == Some(true) => (first_ordinal, 0),
-                    None => continue,
+                let baseline = match previous[field] {
+                    Some((ordinal, value)) if total >= value => Some((ordinal + 1, value)),
+                    None if self.zero_origin == Some(true) => Some((first_ordinal, 0)),
+                    _ => None,
                 };
-                if total > baseline
-                    && ranges
-                        .iter()
-                        .any(|range| range.includes(first) && range.includes(ev.ordinal))
-                {
-                    measurements.push(DesktopUsageCredit {
-                        kind: DesktopCreditKind::ResumedGrowth,
-                        field: TOKEN_FIELDS[field],
-                        snapshot: ev.ordinal,
-                        interval: OrdinalRange {
-                            first,
-                            last: ev.ordinal,
-                        },
-                        tokens: total - baseline,
-                    });
+                if previous[field].is_none_or(|(_, value)| total >= value) {
+                    previous[field] = Some((ev.ordinal, total));
                 }
+                let Some(range) = ranges.iter().find(|range| range.includes(ev.ordinal)) else {
+                    continue;
+                };
+                let (kind, first, tokens) = match baseline {
+                    Some((first, value)) if range.includes(first) => {
+                        (DesktopCreditKind::ResumedGrowth, first, total - value)
+                    }
+                    _ => (DesktopCreditKind::CounterReading, ev.ordinal, total),
+                };
+                measurements.push(DesktopUsageCredit {
+                    kind,
+                    field: TOKEN_FIELDS[field],
+                    snapshot: ev.ordinal,
+                    interval: OrdinalRange {
+                        first,
+                        last: ev.ordinal,
+                    },
+                    tokens,
+                });
             }
         }
         measurements
+    }
+
+    pub(super) fn counter_reading(&self, snapshot: u64, field: TokenField) -> Option<u64> {
+        let index = self
+            .evidence
+            .binary_search_by_key(&snapshot, |ev| ev.ordinal)
+            .ok()?;
+        let evidence = &self.evidence[index];
+        if evidence.source == Source::Snapshot {
+            evidence.observed[field as usize]
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn supports_response(&self, ordinal: u64, published: &NormalizedUsage) -> bool {
+        self.evidence
+            .binary_search_by_key(&ordinal, |ev| ev.ordinal)
+            .ok()
+            .map(|index| &self.evidence[index])
+            .is_some_and(|ev| {
+                ev.source == Source::Response
+                    && fields(published)
+                        .into_iter()
+                        .zip(ev.observed.into_iter().zip(ev.exact))
+                        .all(|(expected, (count, exact))| expected == count.filter(|_| exact))
+            })
     }
 
     fn admitted_responses<'a>(
@@ -532,17 +562,18 @@ impl Totals {
             }
         }
 
+        let responses: BTreeSet<_> = self
+            .admitted_responses(ranges)
+            .map(|ev| ev.ordinal)
+            .collect();
         let mut summaries = Vec::new();
         let mut shared_growth = SharedGrowth::default();
         for &range in ranges {
             summaries.extend(summarize(
                 reconciled.project_spans(range, &mut shared_growth)?,
+                responses.is_empty(),
             )?);
         }
-        let responses: BTreeSet<_> = self
-            .admitted_responses(ranges)
-            .map(|ev| ev.ordinal)
-            .collect();
         let audit = if !responses.is_empty()
             || !shared_growth.readings.is_empty()
             || summaries
@@ -566,7 +597,7 @@ impl Totals {
                         .or_insert([None; FIELD_COUNT])[span.field] = Some(count);
                 }
             }
-            let canonical = summarize(full_spans)?
+            let canonical = summarize(full_spans, false)?
                 .into_iter()
                 .map(|summary| (summary.ordinal, summary))
                 .collect();
@@ -681,6 +712,7 @@ impl Totals {
                         anchor: ordinal,
                         field,
                         count: None,
+                        flat: false,
                         gap: Some(if field < 2 {
                             Gap::MissingBaseline
                         } else {
@@ -709,6 +741,7 @@ impl Totals {
                     anchor: ordinal,
                     field,
                     count: Some(growth),
+                    flat: growth == 0,
                     gap: (growth > 0).then_some(Gap::Unattributed),
                     shares_resume_overlap: true,
                     bounded: None,
@@ -769,6 +802,7 @@ impl Totals {
                 anchor: ordinal,
                 field,
                 count: Some(growth),
+                flat: last_reading.is_some_and(|(_, previous)| previous == total),
                 gap,
                 shares_resume_overlap: false,
                 bounded,
@@ -824,6 +858,7 @@ impl Totals {
                     anchor: first.anchor,
                     field,
                     count: Some(count),
+                    flat: false,
                     gap,
                     shares_resume_overlap: false,
                     bounded: None,
@@ -903,6 +938,7 @@ impl Reconciled {
                 shared_growth.record(&span, growth.measured, growth.budget)?;
             }
             if clipped {
+                span.flat = false;
                 if span.count != Some(0) {
                     span.count = bounded
                         .map(|growth| growth.independent)
@@ -933,7 +969,7 @@ impl Reconciled {
 
 /// Merge overlapping intervals across the fields of the public summary.
 /// Track coverage separately, so adjoining gaps cannot erase known usage.
-fn summarize(mut selected: Vec<Span>) -> Result<Vec<Summary>, String> {
+fn summarize(mut selected: Vec<Span>, keep_flat: bool) -> Result<Vec<Summary>, String> {
     selected.sort_unstable_by_key(|span| (span.first, span.last, span.field));
     let mut summaries = Vec::new();
     let mut pending = selected.as_slice();
@@ -945,7 +981,7 @@ fn summarize(mut selected: Vec<Span>) -> Result<Vec<Summary>, String> {
             len += 1;
         }
         let (group, rest) = pending.split_at(len);
-        if let Some(summary) = summarize_group(group, first.first, end)? {
+        if let Some(summary) = summarize_group(group, first.first, end, keep_flat)? {
             summaries.push(summary);
         }
         pending = rest;
@@ -953,10 +989,15 @@ fn summarize(mut selected: Vec<Span>) -> Result<Vec<Summary>, String> {
     Ok(summaries)
 }
 
-fn summarize_group(group: &[Span], first: u64, last: u64) -> Result<Option<Summary>, String> {
+fn summarize_group(
+    group: &[Span],
+    first: u64,
+    last: u64,
+    keep_flat: bool,
+) -> Result<Option<Summary>, String> {
     if !group
         .iter()
-        .any(|span| span.gap.is_some() || span.count.is_some_and(|v| v > 0))
+        .any(|span| span.gap.is_some() || is_positive(span.count) || (keep_flat && span.flat))
     {
         return Ok(None);
     }

@@ -6,6 +6,9 @@ use serde_json::Value;
 
 use super::{run_art, run_git, temp_dir};
 
+#[path = "codex_desktop/acceptance.rs"]
+mod acceptance;
+
 struct Desktop {
     root: PathBuf,
     run: PathBuf,
@@ -873,7 +876,13 @@ fn growing_source_cannot_invalidate_another_runs_exact_usage() {
                         .find(|event| event["event_type"] == "desktop_usage")
                         .unwrap();
                     assert!(revision["usage"].is_null());
-                    assert_eq!(revision["credits"], serde_json::json!([]));
+                    assert!(
+                        revision["credits"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|credit| credit["tokens"] == 0)
+                    );
                 }
 
                 test.write(&source);
@@ -1967,7 +1976,11 @@ fn a_tool_only_import_checks_actual_claims_of_an_earlier_run() {
                 "--completeness",
                 "partial",
                 "--gap-reason",
-                "missing_usage",
+                if previous_requests == 0 {
+                    "missing_usage"
+                } else {
+                    "missing_request_latency"
+                },
             ]);
             let first_run = test.run.clone();
             let published = fs::read(&first_run).unwrap();

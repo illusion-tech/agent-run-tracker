@@ -32,6 +32,74 @@ pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
 pub(crate) use totals::complete_summary_usage;
 pub(crate) const DESKTOP_COVERAGE_SUFFIX: &str = ":coverage:";
 pub(crate) const DESKTOP_COVERAGE_CONFIRMATION_SUFFIX: &str = ":coverage-confirmed:";
+pub(crate) const DESKTOP_METADATA_SUFFIX: &str = ":metadata:";
+
+pub(crate) fn desktop_request_identity(event: &EventEnvelope) -> Option<(u64, i64)> {
+    let EventPayload::RequestCompleted {
+        request_id,
+        provenance,
+        ..
+    } = &event.payload
+    else {
+        return None;
+    };
+    if provenance.source != DESKTOP_SOURCE || provenance.scope != MetricScope::Request {
+        return None;
+    }
+    let base = request_id.strip_prefix(&format!("{}:", event.run_id))?;
+    let position = base.strip_prefix(&format!(
+        "{DESKTOP_SOURCE}:{}:ord:",
+        provenance.producer_instance_id
+    ))?;
+    let ordinal: u64 = position.parse().ok()?;
+    if ordinal.to_string() != position {
+        return None;
+    }
+    if base == event.ingest_event_id {
+        return Some((ordinal, 0));
+    }
+    let revision_text = event
+        .ingest_event_id
+        .strip_prefix(base)?
+        .strip_prefix(DESKTOP_METADATA_SUFFIX)?;
+    let revision: i64 = revision_text.parse().ok()?;
+    (u64::try_from(revision).ok()? > ordinal && revision.to_string() == revision_text)
+        .then_some((ordinal, revision))
+}
+
+pub(crate) fn desktop_request_with_metadata(
+    previous: &EventEnvelope,
+    current: &EventEnvelope,
+) -> Option<EventEnvelope> {
+    let mut revised = previous.clone();
+    let (
+        EventPayload::RequestCompleted {
+            model_id,
+            raw_model_id,
+            effort,
+            provenance,
+            ..
+        },
+        EventPayload::RequestCompleted {
+            model_id: current_model,
+            raw_model_id: current_raw,
+            effort: current_effort,
+            provenance: current_provenance,
+            ..
+        },
+    ) = (&mut revised.payload, &current.payload)
+    else {
+        return None;
+    };
+    model_id.clone_from(current_model);
+    raw_model_id.clone_from(current_raw);
+    effort.clone_from(current_effort);
+    provenance
+        .gap_reason
+        .clone_from(&current_provenance.gap_reason);
+    revised.ingest_event_id.clone_from(&current.ingest_event_id);
+    Some(revised)
+}
 
 pub(crate) fn validate_desktop_usage_history(events: &[EventEnvelope]) -> Result<(), String> {
     projection::validate_history(events)
@@ -69,6 +137,10 @@ pub struct Diagnostics {
     snapshot_audit: Option<totals::SnapshotAudit>,
     #[serde(skip)]
     desktop_totals: Option<totals::Totals>,
+    #[serde(skip)]
+    desktop_tool_ordinals: BTreeSet<u64>,
+    #[serde(skip)]
+    desktop_requests: BTreeMap<u64, EventEnvelope>,
 }
 
 impl Diagnostics {
@@ -114,11 +186,15 @@ impl Diagnostics {
             {
                 continue;
             }
-            let prefix = format!("{DESKTOP_SOURCE}:{producer}:ord:");
-            if let Some(ordinal) = event
-                .ingest_event_id
-                .strip_prefix(&prefix)
-                .and_then(|n| n.parse::<u64>().ok())
+            let ordinal = if provenance.scope == MetricScope::Request {
+                desktop_request_identity(event).map(|(ordinal, _)| ordinal)
+            } else {
+                event
+                    .ingest_event_id
+                    .strip_prefix(&format!("{DESKTOP_SOURCE}:{producer}:ord:"))
+                    .and_then(|n| n.parse().ok())
+            };
+            if let Some(ordinal) = ordinal
                 && audit.conflicts(
                     ordinal,
                     usage,
@@ -349,7 +425,7 @@ fn read_jsonl(
         }
         diagnostics.source = Some(source);
         if source == DESKTOP_SOURCE {
-            desktop.read(line, lines - 1, &mut events)?;
+            desktop.read(line, lines - 1)?;
             continue;
         }
         if filter.from_ordinal.is_some() || filter.to_ordinal.is_some() || filter.finalize {

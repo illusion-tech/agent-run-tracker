@@ -14,7 +14,9 @@ use crate::schema::{
 };
 
 use super::totals::{INCOMPLETE_FIELDS, Totals};
-use super::{CodexUsage, DESKTOP_COVERAGE_SUFFIX, DesktopFilter, Diagnostics};
+use super::{
+    CodexUsage, DESKTOP_COVERAGE_SUFFIX, DESKTOP_METADATA_SUFFIX, DesktopFilter, Diagnostics,
+};
 
 pub const SOURCE_NAME: &str = "codex_desktop_jsonl";
 const ADAPTER_VERSION: &str = "codex-desktop-0.1";
@@ -54,6 +56,20 @@ struct Response {
     response_id: Option<String>,
     model: Option<String>,
     usage: Option<CodexUsage>,
+}
+
+struct ResponseMetadata {
+    model: Option<String>,
+    turn_id: Option<String>,
+    context: Context,
+}
+
+struct ObservedResponse {
+    at: Position,
+    last_ordinal: u64,
+    usage: NormalizedUsage,
+    identified: bool,
+    records: Vec<ResponseMetadata>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +199,14 @@ struct Outcome {
     ended_at_ms: Option<i64>,
 }
 
+struct ToolResult {
+    at: Position,
+    call_id: String,
+    call_kind: &'static str,
+    status: ToolStatus,
+    requires_call: bool,
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ToolKey {
     Call(String),
@@ -203,8 +227,10 @@ pub(super) struct Rollout<'a> {
     thread: Option<String>,
     context: Context,
     contexts: HashMap<String, Context>,
-    responses: HashMap<String, NormalizedUsage>,
+    response_ids: HashMap<String, usize>,
+    responses: Vec<ObservedResponse>,
     calls: BTreeMap<ToolKey, Call>,
+    tool_results: Vec<ToolResult>,
     snapshots: BTreeMap<u64, (Position, Context)>,
     totals: Totals,
 }
@@ -224,8 +250,10 @@ impl<'a> Rollout<'a> {
             thread: None,
             context: Context::default(),
             contexts: HashMap::new(),
-            responses: HashMap::new(),
+            response_ids: HashMap::new(),
+            responses: Vec::new(),
             calls: BTreeMap::new(),
+            tool_results: Vec::new(),
             snapshots: BTreeMap::new(),
             totals: Totals::default(),
         }
@@ -248,16 +276,9 @@ impl<'a> Rollout<'a> {
         Ok(ordinal)
     }
 
-    pub(super) fn read(
-        &mut self,
-        line: Line<'_>,
-        index: u64,
-        events: &mut Vec<EventEnvelope>,
-    ) -> Result<(), String> {
+    pub(super) fn read(&mut self, line: Line<'_>, index: u64) -> Result<(), String> {
         let ordinal = self.note_position(&line, index)?;
         let kind = line.kind.as_deref().unwrap_or_default();
-        let past_end = self.filter.after_range(ordinal);
-        let selected = self.filter.includes(ordinal);
         self.resumed |= line.missing_initial_baseline;
         if !self.recognized {
             label(self.producer)?;
@@ -293,60 +314,123 @@ impl<'a> Rollout<'a> {
                     self.contexts.insert(id.clone(), self.context.clone());
                 }
             }
-            "token_usage_record" => {
-                events.extend(self.response(at, decode(payload, ordinal)?, selected)?)
-            }
+            "token_usage_record" => self.response(at, decode(payload, ordinal)?)?,
             "event_msg" => self.message(at, decode(payload, ordinal)?, payload)?,
-            "response_item" if !past_end || !self.calls.is_empty() => {
-                self.item(at, decode(payload, ordinal)?)?
-            }
+            "response_item" => self.item(at, decode(payload, ordinal)?)?,
             _ => {}
         }
         Ok(())
     }
 
-    fn response(
-        &mut self,
-        at: Position,
-        response: Response,
-        selected: bool,
-    ) -> Result<Option<EventEnvelope>, String> {
+    fn response(&mut self, at: Position, response: Response) -> Result<(), String> {
         let ordinal = at.ordinal;
         check_session(&mut self.thread, response.thread_id, self.producer)?;
         let usage: NormalizedUsage = response.usage.unwrap_or_default().into();
         usage.validate_subset_invariants()?;
-        let mut gaps = Vec::new();
-        if let Some(id) = response.response_id.filter(|id| !id.is_empty()) {
-            if let Some(seen) = self.responses.get(&id) {
-                if seen != &usage {
+        let turn_id = response.turn_id.filter(|id| !id.is_empty());
+        let context = match &turn_id {
+            Some(id) => self.contexts.get(id).cloned().unwrap_or_default(),
+            None => self.context.clone(),
+        };
+        let metadata = ResponseMetadata {
+            model: response.model.map(normalized_model_label),
+            turn_id,
+            context,
+        };
+        let response_id = response.response_id.filter(|id| !id.is_empty());
+        let identified = response_id.is_some();
+        if let Some(id) = response_id {
+            if let Some(&index) = self.response_ids.get(&id) {
+                let previous = &mut self.responses[index];
+                if previous.usage != usage {
                     return Err(format!("Codex Desktop 序号 {ordinal} 重复响应的用量冲突"));
                 }
-                return Ok(None);
+                previous.last_ordinal = ordinal;
+                previous.records.push(metadata);
+                return Ok(());
             }
-            self.responses.insert(id, usage.clone());
-        } else {
-            gaps.push("missing_response_id");
+            self.response_ids.insert(id, self.responses.len());
         }
         self.totals.response(ordinal, usage.clone())?;
-        if selected {
-            gaps.push("missing_request_latency");
-            let unknown = Context::default();
-            let context = match &response.turn_id {
-                Some(id) => self.contexts.get(id).unwrap_or(&unknown),
-                None => &self.context,
-            };
-            return self
-                .usage_event(
-                    at,
-                    usage,
-                    context,
-                    response.model.as_deref(),
-                    UsageKind::Response,
-                    gaps,
-                )
-                .map(Some);
+        self.responses.push(ObservedResponse {
+            at,
+            last_ordinal: ordinal,
+            usage,
+            identified,
+            records: vec![metadata],
+        });
+        Ok(())
+    }
+
+    fn request_event(&self, response: &ObservedResponse) -> Result<EventEnvelope, String> {
+        let ordinal = response.at.ordinal;
+        let explicit_model = agreeing_metadata(
+            response.records.iter().filter_map(|r| r.model.as_deref()),
+            ordinal,
+            "模型",
+        )?;
+        let explicit_turn = agreeing_metadata(
+            response.records.iter().filter_map(|r| r.turn_id.as_deref()),
+            ordinal,
+            "所属 turn",
+        )?;
+        let contexts = || {
+            response
+                .records
+                .iter()
+                .filter(|record| match explicit_turn {
+                    Some(turn) => {
+                        record.turn_id.as_deref() == Some(turn)
+                            || record.context.turn_id.as_deref() == Some(turn)
+                    }
+                    None => true,
+                })
+                .map(|record| &record.context)
+        };
+        if explicit_turn.is_none() {
+            agreeing_metadata(
+                contexts().filter_map(|context| context.turn_id.as_deref()),
+                ordinal,
+                "所属 turn",
+            )?;
         }
-        Ok(None)
+        let effort = agreeing_metadata(
+            contexts().filter_map(|context| context.effort.as_deref()),
+            ordinal,
+            "effort",
+        )?;
+        let mut context = Context {
+            effort: effort.map(str::to_owned),
+            ..Context::default()
+        };
+        if explicit_model.is_none() {
+            let models: Vec<_> = contexts()
+                .filter_map(|context| context.model.clone())
+                .map(normalized_model_label)
+                .collect();
+            context.model = agreeing_metadata(models.iter().map(String::as_str), ordinal, "模型")?
+                .map(str::to_owned);
+        }
+        let mut gaps = Vec::new();
+        if !response.identified {
+            gaps.push("missing_response_id");
+        }
+        gaps.push("missing_request_latency");
+        let mut event = self.usage_event(
+            response.at,
+            response.usage.clone(),
+            &context,
+            explicit_model,
+            UsageKind::Response,
+            gaps,
+        )?;
+        if response.last_ordinal > ordinal {
+            let revision = i64::try_from(response.last_ordinal)
+                .map_err(|_| "Codex Desktop 响应修订序号溢出")?;
+            event.ingest_event_id.push_str(DESKTOP_METADATA_SUFFIX);
+            event.ingest_event_id.push_str(&revision.to_string());
+        }
+        Ok(event)
     }
 
     fn message(
@@ -379,17 +463,17 @@ impl<'a> Rollout<'a> {
         }
         if msg.kind == "mcp_tool_call_end" {
             let end: McpEnd = decode(payload, ordinal)?;
-            if let Some(call) = self.calls.get_mut(&ToolKey::Call(end.call_id))
-                && call.kind == "function_call"
-            {
-                let status = match end.result {
-                    McpResult::Ok(result) if !result.is_error.unwrap_or(false) => {
-                        ToolStatus::Succeeded
-                    }
-                    _ => ToolStatus::Failed,
-                };
-                call.settle(at, status)?;
-            }
+            let status = match end.result {
+                McpResult::Ok(result) if !result.is_error.unwrap_or(false) => ToolStatus::Succeeded,
+                _ => ToolStatus::Failed,
+            };
+            self.tool_results.push(ToolResult {
+                at,
+                call_id: end.call_id,
+                call_kind: "function_call",
+                status,
+                requires_call: false,
+            });
         }
         Ok(())
     }
@@ -397,7 +481,6 @@ impl<'a> Rollout<'a> {
     fn item(&mut self, at: Position, item: Item) -> Result<(), String> {
         let ordinal = at.ordinal;
         let selected = self.filter.includes(ordinal);
-        let past_end = self.filter.after_range(ordinal);
         match item.kind.as_str() {
             "message" | "reasoning" => self.recognized = true,
             "function_call" | "custom_tool_call" => {
@@ -407,12 +490,6 @@ impl<'a> Rollout<'a> {
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| format!("Codex Desktop 序号 {ordinal} 缺少 call_id"))?;
                 let key = ToolKey::Call(id);
-                if past_end {
-                    if self.calls.contains_key(&key) {
-                        return Err(format!("Codex Desktop 序号 {ordinal} 调用标识冲突"));
-                    }
-                    return Ok(());
-                }
                 let name = item.name.unwrap_or_else(|| item.kind.clone());
                 if selected {
                     label(&name)?;
@@ -432,18 +509,19 @@ impl<'a> Rollout<'a> {
                 let Some(id) = item.call_id else {
                     return missing_tool_call(ordinal, selected);
                 };
-                let Some(call) = self.calls.get_mut(&ToolKey::Call(id)) else {
-                    return missing_tool_call(ordinal, selected);
-                };
-                if call.kind == "local_shell_call" && item.kind == "function_call_output" {
-                    // The native shell item already accounts for this call.
-                    return Ok(());
-                }
-                if item.kind.strip_suffix("_output") != Some(call.kind.as_str()) {
-                    return Err(format!("Codex Desktop 序号 {ordinal} 工具结果类型冲突"));
-                }
                 let status = tool_status(item.status.as_deref(), item.success, ordinal)?;
-                call.settle(at, status)?;
+                let call_kind = if item.kind == "function_call_output" {
+                    "function_call"
+                } else {
+                    "custom_tool_call"
+                };
+                self.tool_results.push(ToolResult {
+                    at,
+                    call_id: id,
+                    call_kind,
+                    status,
+                    requires_call: true,
+                });
             }
             "web_search_call" => {
                 self.recognized = true;
@@ -451,30 +529,28 @@ impl<'a> Rollout<'a> {
             }
             "local_shell_call" | "tool_search_call" | "image_generation_call" => {
                 self.recognized = true;
-                if !past_end {
-                    let key = match item.kind.as_str() {
-                        "local_shell_call" => item
-                            .call_id
-                            .or(item.id)
-                            .filter(|id| !id.is_empty())
-                            .map_or(ToolKey::Position(ordinal), ToolKey::Call),
-                        _ => ToolKey::Position(ordinal),
-                    };
-                    self.insert_call(
-                        key,
-                        Call {
-                            at,
-                            name: item.kind.clone(),
-                            kind: item.kind,
-                            started_at_ms: None,
-                            outcome: Some(Outcome {
-                                status: ToolStatus::Unknown,
-                                ended_at_ms: None,
-                            }),
-                            unsupported: true,
-                        },
-                    )?;
-                }
+                let key = match item.kind.as_str() {
+                    "local_shell_call" => item
+                        .call_id
+                        .or(item.id)
+                        .filter(|id| !id.is_empty())
+                        .map_or(ToolKey::Position(ordinal), ToolKey::Call),
+                    _ => ToolKey::Position(ordinal),
+                };
+                self.insert_call(
+                    key,
+                    Call {
+                        at,
+                        name: item.kind.clone(),
+                        kind: item.kind,
+                        started_at_ms: None,
+                        outcome: Some(Outcome {
+                            status: ToolStatus::Unknown,
+                            ended_at_ms: None,
+                        }),
+                        unsupported: true,
+                    },
+                )?;
             }
             _ => {}
         }
@@ -485,6 +561,27 @@ impl<'a> Rollout<'a> {
         let ordinal = call.at.ordinal;
         if self.calls.insert(key, call).is_some() {
             return Err(format!("Codex Desktop 序号 {ordinal} 调用标识冲突"));
+        }
+        Ok(())
+    }
+
+    fn settle_tool_results(&mut self) -> Result<(), String> {
+        for result in self.tool_results.drain(..) {
+            let ordinal = result.at.ordinal;
+            let Some(call) = self.calls.get_mut(&ToolKey::Call(result.call_id)) else {
+                missing_tool_call(
+                    ordinal,
+                    result.requires_call && self.filter.includes(ordinal),
+                )?;
+                continue;
+            };
+            if call.kind == result.call_kind {
+                call.settle(result.at, result.status)?;
+            } else if result.requires_call
+                && !(call.kind == "local_shell_call" && result.call_kind == "function_call")
+            {
+                return Err(format!("Codex Desktop 序号 {ordinal} 工具结果类型冲突"));
+            }
         }
         Ok(())
     }
@@ -668,11 +765,21 @@ impl<'a> Rollout<'a> {
     }
 
     pub(super) fn finish(
-        self,
+        mut self,
         events: &mut Vec<EventEnvelope>,
         diag: &mut Diagnostics,
         defer_usage: bool,
     ) -> Result<(), String> {
+        self.settle_tool_results()?;
+        for response in &self.responses {
+            let event = self.request_event(response)?;
+            if self.filter.includes(response.at.ordinal) {
+                events.push(event.clone());
+            }
+            if defer_usage {
+                diag.desktop_requests.insert(response.at.ordinal, event);
+            }
+        }
         if !defer_usage {
             let projection = self.totals.project(self.first.unwrap_or(0), self.filter)?;
             diag.snapshot_audit = projection.audit;
@@ -710,6 +817,7 @@ impl<'a> Rollout<'a> {
             if self.filter.includes(call.at.ordinal) {
                 if self.filter.finalize || call.has_publishable_result(key) {
                     events.push(self.tool_event(call));
+                    diag.desktop_tool_ordinals.insert(call.at.ordinal);
                 } else {
                     diag.pending_tools += 1;
                 }
@@ -734,6 +842,28 @@ impl<'a> Rollout<'a> {
         }
         Ok(())
     }
+}
+
+fn normalized_model_label(model: String) -> String {
+    match model.strip_prefix("openai/") {
+        Some(label) if label.starts_with("gpt-") => label.to_owned(),
+        _ => model,
+    }
+}
+
+fn agreeing_metadata<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    ordinal: u64,
+    field: &str,
+) -> Result<Option<&'a str>, String> {
+    let mut values = values.into_iter();
+    let first = values.next();
+    if values.any(|value| Some(value) != first) {
+        return Err(format!(
+            "Codex Desktop 序号 {ordinal} 重复响应的{field}冲突"
+        ));
+    }
+    Ok(first)
 }
 
 fn missing_tool_call(ordinal: u64, selected: bool) -> Result<(), String> {

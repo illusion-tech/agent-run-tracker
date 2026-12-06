@@ -62,6 +62,17 @@ pub enum Completeness {
     Unknown,
 }
 
+pub(crate) fn has_declared_usage_gap(gap_reason: Option<&str>) -> bool {
+    gap_reason.is_some_and(|reasons| {
+        reasons.split(',').map(str::trim).any(|reason| {
+            matches!(
+                reason,
+                "missing_usage" | "missing_response_records" | "unsupported_harness_adapter"
+            )
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostBasis {
@@ -243,6 +254,8 @@ pub enum DesktopCreditKind {
     Delta,
     /// Measured growth in an original counter interval.
     ResumedGrowth,
+    /// An original counter value at a selected position without a full measurement interval.
+    CounterReading,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
