@@ -117,6 +117,16 @@ impl NormalizedUsage {
         Some(self.input_tokens? + self.output_tokens?)
     }
 
+    pub(crate) fn observed_lower_bound(&self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.or(self
+                .cache_read_input_tokens
+                .max(self.cache_write_input_tokens)),
+            output_tokens: self.output_tokens.or(self.reasoning_output_tokens),
+            ..self.clone()
+        }
+    }
+
     pub fn validate_subset_invariants(&self) -> Result<(), String> {
         if let (Some(inp), Some(cr)) = (self.input_tokens, self.cache_read_input_tokens)
             && cr > inp

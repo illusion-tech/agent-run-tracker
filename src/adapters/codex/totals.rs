@@ -17,6 +17,7 @@ const TOKEN_FIELDS: [TokenField; FIELD_COUNT] = [
     TokenField::CacheWrite,
     TokenField::Reasoning,
 ];
+const SUBSET_PARENTS: [(usize, usize); 3] = [(2, 0), (3, 0), (4, 1)];
 pub(super) const INCOMPLETE_FIELDS: [&str; FIELD_COUNT] = [
     "incomplete_input_tokens",
     "incomplete_output_tokens",
@@ -60,13 +61,23 @@ pub(crate) fn complete_summary_usage(
     observed: &NormalizedUsage,
     gaps: Option<&str>,
 ) -> NormalizedUsage {
+    usage(exact_fields(
+        observed,
+        gaps.into_iter().flat_map(|gaps| gaps.split(',')),
+    ))
+}
+
+fn exact_fields<'a>(observed: &NormalizedUsage, gaps: impl IntoIterator<Item = &'a str>) -> Fields {
     let mut exact = fields(observed);
-    for gap in gaps.into_iter().flat_map(|gaps| gaps.split(',')) {
+    for gap in gaps {
+        if gap == "missing_initial_baseline" {
+            return [None; FIELD_COUNT];
+        }
         if let Some(field) = INCOMPLETE_FIELDS.iter().position(|&field| field == gap) {
             exact[field] = None;
         }
     }
-    usage(exact)
+    exact
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +89,17 @@ enum Source {
 #[derive(Debug)]
 struct Evidence {
     ordinal: u64,
-    fields: Fields,
+    observed: Fields,
+    exact: [bool; FIELD_COUNT],
     source: Source,
+}
+
+impl Evidence {
+    fn response_overlap(&self, field: usize, parent: Option<usize>) -> u64 {
+        self.observed[field]
+            .or_else(|| parent.and_then(|index| self.observed[index]))
+            .unwrap_or(0)
+    }
 }
 
 /// One field's residual between cumulative readings. The first and last
@@ -195,6 +215,25 @@ pub(super) struct UsageBounds {
     pub gaps: BTreeSet<&'static str>,
 }
 
+impl UsageBounds {
+    pub(super) fn supports_published(
+        &self,
+        previous: &NormalizedUsage,
+        gap_reason: Option<&str>,
+    ) -> bool {
+        if decreases(previous, self.usage.as_ref()) {
+            return false;
+        }
+        let exact = self.usage.as_ref().map_or([None; FIELD_COUNT], |usage| {
+            exact_fields(usage, self.gaps.iter().copied())
+        });
+        fields(&complete_summary_usage(previous, gap_reason))
+            .into_iter()
+            .zip(exact)
+            .all(|(old, new)| old.is_none() || old == new)
+    }
+}
+
 impl Projection {
     pub(super) fn credits(&self) -> Vec<DesktopUsageCredit> {
         self.summaries
@@ -255,7 +294,7 @@ impl Projection {
     }
 }
 
-pub(super) fn decreases(previous: &NormalizedUsage, current: Option<&NormalizedUsage>) -> bool {
+fn decreases(previous: &NormalizedUsage, current: Option<&NormalizedUsage>) -> bool {
     let current = current.map(fields).unwrap_or([None; FIELD_COUNT]);
     fields(previous)
         .into_iter()
@@ -312,8 +351,8 @@ impl Totals {
         source: Source,
     ) -> Result<(), String> {
         usage.validate_subset_invariants()?;
-        let fields = fields(&usage);
-        if fields
+        let exact = fields(&usage);
+        if exact
             .into_iter()
             .flatten()
             .any(|count| count > i64::MAX as u64)
@@ -322,7 +361,12 @@ impl Totals {
         }
         self.evidence.push(Evidence {
             ordinal,
-            fields,
+            observed: if source == Source::Response {
+                fields(&usage.observed_lower_bound())
+            } else {
+                exact
+            },
+            exact: exact.map(|count| count.is_some()),
             source,
         });
         Ok(())
@@ -346,7 +390,7 @@ impl Totals {
         self.evidence.iter().any(|ev| {
             current.includes(ev.ordinal)
                 && previous.iter().any(|range| range.includes(ev.ordinal))
-                && ev.fields.into_iter().any(is_positive)
+                && ev.observed.into_iter().any(is_positive)
         })
     }
 
@@ -439,26 +483,33 @@ impl Totals {
         ranges: &[OrdinalRange],
         result: &mut Reconciled,
     ) -> Result<(), String> {
+        let parent = SUBSET_PARENTS
+            .into_iter()
+            .find_map(|(subset, parent)| (subset == field).then_some(parent));
         let mut origin = (self.zero_origin == Some(true)).then_some(0);
         let mut last_reading = None;
         let mut detailed = 0;
+        let mut subset_overlap = 0;
         let mut omitted_detail = false;
         let mut unresolved_at_baseline = false;
-        let mut uncovered = 0;
+        let mut previous_remaining = 0_u64;
         let mut first_residual: Option<Span> = None;
         let mut last_late_response = None;
         let mut spans = Vec::new();
 
         for ev in &self.evidence {
-            let amount = ev.fields[field];
+            let amount = ev.observed[field];
             if ev.source == Source::Response {
+                omitted_detail |= !ev.exact[field];
+                let overlap = ev.response_overlap(field, parent);
                 if let Some(amount) = amount {
                     detailed = add(detailed, amount)?;
-                    if amount > 0 && first_residual.is_some() {
-                        last_late_response = Some(ev.ordinal);
-                    }
                 } else {
-                    omitted_detail = true;
+                    // An omitted subset may be part of the response's counted parent.
+                    subset_overlap = add(subset_overlap, overlap)?;
+                }
+                if overlap > 0 && first_residual.is_some() {
+                    last_late_response = Some(ev.ordinal);
                 }
                 continue;
             }
@@ -476,7 +527,7 @@ impl Totals {
                         .evidence
                         .iter()
                         .filter(|ev| ev.source == Source::Response)
-                        .filter_map(|ev| ev.fields[field])
+                        .map(|ev| ev.response_overlap(field, parent))
                         .try_fold(0, add)?;
                 }
                 if total > detailed || unresolved_at_baseline {
@@ -501,6 +552,7 @@ impl Totals {
                 origin = Some(total);
                 last_reading = Some((ordinal, total));
                 detailed = 0;
+                subset_overlap = 0;
                 omitted_detail = false;
                 continue;
             };
@@ -539,21 +591,24 @@ impl Totals {
                 origin = Some(total);
                 last_reading = Some((ordinal, total));
                 detailed = 0;
-                uncovered = 0;
+                previous_remaining = 0;
                 first_residual = None;
                 last_late_response = None;
                 continue;
             }
             let remaining = growth_from_origin.saturating_sub(detailed);
-            let growth = remaining.saturating_sub(uncovered);
+            let independent = remaining.saturating_sub(subset_overlap);
+            let previous_independent = previous_remaining.saturating_sub(subset_overlap);
+            let growth = independent.saturating_sub(previous_independent);
             let first = last_reading.map_or(first_ordinal, |(pos, _)| pos + 1);
-            let gap = (growth > 0 && omitted_detail).then_some(Gap::Unattributed);
+            let gap =
+                (remaining > previous_remaining && omitted_detail).then_some(Gap::Unattributed);
             let span = Span {
                 first,
                 last: ordinal,
                 anchor: ordinal,
                 field,
-                count: gap.is_none().then_some(growth),
+                count: Some(growth),
                 gap,
                 shares_resume_overlap: false,
             };
@@ -561,7 +616,7 @@ impl Totals {
                 first_residual.get_or_insert(span);
             }
             spans.push(span);
-            uncovered = remaining;
+            previous_remaining = remaining;
             last_reading = Some((ordinal, total));
         }
 
@@ -580,14 +635,18 @@ impl Totals {
                     ev.ordinal >= first.first
                         && ev.ordinal <= last.max(late)
                         && ranges.iter().any(|range| range.includes(ev.ordinal))
-                        && ev.fields[field].is_some_and(|v| v > 0)
+                        && match ev.source {
+                            Source::Response => ev.response_overlap(field, parent) > 0,
+                            Source::Snapshot => is_positive(ev.observed[field]),
+                        }
                 })
             };
             if reconciled.is_none() {
                 if selected_usage() {
                     return Err(ambiguous(first.anchor, last.max(late)));
                 }
-            } else if let Some(count) = reconciled {
+            } else if let Some(remaining) = reconciled {
+                let count = remaining.saturating_sub(subset_overlap);
                 if count > 0
                     && !ranges
                         .iter()
@@ -596,13 +655,13 @@ impl Totals {
                 {
                     return Err(ambiguous(first.anchor, last));
                 }
-                let gap = (count > 0 && omitted_detail).then_some(Gap::Unattributed);
+                let gap = (remaining > 0 && omitted_detail).then_some(Gap::Unattributed);
                 spans.push(Span {
                     first: first.first,
                     last,
                     anchor: first.anchor,
                     field,
-                    count: gap.is_none().then_some(count),
+                    count: Some(count),
                     gap,
                     shares_resume_overlap: false,
                 });
@@ -782,7 +841,7 @@ fn reconcile_subsets(
     incomplete: &mut [bool; FIELD_COUNT],
     mut conflict: impl FnMut(),
 ) {
-    for (subset, parent) in [(2, 0), (3, 0), (4, 1)] {
+    for (subset, parent) in SUBSET_PARENTS {
         let Some(subset_count) = sums[subset] else {
             continue;
         };
