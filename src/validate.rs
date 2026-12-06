@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::adapters::codex::DESKTOP_SOURCE;
+use crate::adapters::codex::{DESKTOP_SOURCE, validate_desktop_usage_history};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -78,6 +78,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
 
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+        let mut desktop_revisions = Vec::new();
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -152,6 +153,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 credits,
                 usage,
                 provenance,
+                ..
             } = &event.payload
             {
                 let producer = &provenance.producer_instance_id;
@@ -165,7 +167,6 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     || provenance.source != DESKTOP_SOURCE
                     || provenance.scope != MetricScope::RunSelf
                     || provenance.metric_mode != MetricMode::Delta
-                    || ranges.is_empty()
                     || ranges
                         .iter()
                         .any(|range| range.first > range.last || range.last > *source_last_ordinal)
@@ -176,10 +177,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         credit.tokens == 0
                             || i64::try_from(credit.tokens).is_err()
                             || !credit.interval.includes(credit.snapshot)
-                            || !ranges.iter().any(|range| {
-                                range.includes(credit.interval.first)
-                                    && range.includes(credit.interval.last)
-                            })
+                            || credit.interval.last > *source_last_ordinal
                     })
                 {
                     report.errors.push(format!(
@@ -211,6 +209,12 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     }
                 }
             }
+            if matches!(event.payload, EventPayload::DesktopUsage { .. }) {
+                desktop_revisions.push(event);
+            }
+        }
+        if let Err(err) = validate_desktop_usage_history(&desktop_revisions) {
+            report.errors.push(format!("{}: {err}", file.display()));
         }
     }
 

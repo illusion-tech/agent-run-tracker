@@ -60,10 +60,10 @@ The session counter spans model changes.
 In a fresh session, a field disclosed later can still use the session's zero
 at the start of the log. When a cumulative increase may belong on either side
 of a cut, both slices withhold the affected total and keep their independently
-observed responses and confirmed cumulative increments. An exact cache or
-reasoning increment can raise an incomplete parent field's observed lower
-bound. A summary with an `incomplete_*_tokens` gap reports its value for that
-field as an observed lower bound. A resumed source flags
+observed responses and confirmed cumulative increments. A cache or reasoning
+lower bound also establishes a lower bound for its parent field. The parent
+uses the largest applicable bound. A summary with an `incomplete_*_tokens`
+gap reports its value for that field as an observed lower bound. A resumed source flags
 `missing_initial_baseline` where applicable. The adapter applies the shared
 response-overlap budget once to the cumulative growth covered by the admitted
 range union.
@@ -77,16 +77,21 @@ The local producer registry associates the source with its default and
 explicit producer IDs. If later evidence invalidates a published summary or
 the import would count the same usage again, ART rejects the append before
 changing any Run record. Preview checks the source evidence. Import also
-checks the published records under the repository's Desktop import lock.
+checks the published records under the repository's Desktop import lock. It
+reprojects an earlier Run's original ranges with the new evidence and verifies
+that its already published net usage remains supported.
+
 For a given Run and producer, each import joins its selected range with the
-ranges previously admitted to that Run. The append-only `desktop_usage`
-record saves the resulting ranges, the confirmed source intervals by snapshot
-position and token field, and the projected snapshot usage. Each revision
-replaces the previous projection in reports. This includes a projection with
-no residual usage after later responses close a gap. SQLite rebuilds select
-the highest revision independently of event order. A repeat of the same
-source evidence and selection reuses the same revision. Preview uses the
-supplied slice, while import can also use the target Run's earlier admissions.
+ranges previously admitted to that Run. A `desktop_usage` record with
+`update = "delta"` appends newly admitted ranges and new or changed credits.
+A credit's identity uses its kind, snapshot position, and token field. Earlier
+records without `update` supply a full snapshot of the admitted ranges and
+credits. Each revision includes the net usage for the resulting union. SQLite
+rebuilds use the highest revision for reported usage independently of event
+order. This also clears temporary gaps when later evidence explains the entire
+snapshot interval. Replaying the same evidence and selection reuses the same
+revision. Preview uses the supplied slice, while import can also use the target
+Run's earlier admissions.
 
 Keep the same lower bound, source and producer on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.
@@ -101,8 +106,9 @@ updates at the same native identity count once. A structured outcome
 survives a result with no outcome. Conflicting terminal evidence aborts both
 preview and import, including results after the bound.
 Unknown outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
-dataset validators before sharing these records.** The current reader also
-supports `desktop_usage` revisions. Earlier v1 readers reject this event type
+dataset validators before sharing these records.** The public event JSON Schema
+also needs the `desktop_usage` event type and nullable `recorded_at_ms` for
+events without a source timestamp. Earlier v1 readers reject this event type
 and the unknown tool status. Existing v1 records remain readable.
 
 Native IDs are used locally for correlation. Public event identity uses the

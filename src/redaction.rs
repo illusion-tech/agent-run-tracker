@@ -96,6 +96,7 @@ const TOOL_CALL_COMPLETED_KEYS: &[&str] = &[
 const DESKTOP_USAGE_KEYS: &[&str] = &[
     "revision",
     "source_last_ordinal",
+    "update",
     "ranges",
     "credits",
     "usage",

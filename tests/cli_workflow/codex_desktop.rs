@@ -757,6 +757,73 @@ fn growing_source_checks_usage_published_to_an_earlier_run() {
 }
 
 #[test]
+fn late_resumed_responses_cannot_retract_another_runs_net_usage() {
+    let prefix = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private","missing_initial_baseline":true}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":10,"output_tokens":2}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":6,"output_tokens":1}}}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":106,"output_tokens":21}}}}"#;
+    let tail = r#"{"ordinal":4,"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":90,"output_tokens":18}}}
+{"ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":106,"output_tokens":21}}}}"#;
+    for late in [
+        tail.to_owned(),
+        tail.replace("90,\"output_tokens\":18", "60,\"output_tokens\":12"),
+    ] {
+        let source = format!("{prefix}\n{late}");
+        for producer in [&[][..], &["--producer-id", "same-source"][..]] {
+            let left = [IMPORT, &["--to-ordinal", "3"], producer].concat();
+            let right = [IMPORT, &["--from-ordinal", "4"], producer].concat();
+            let mut test = Desktop::new();
+            test.write(prefix);
+            test.json(&left);
+            test.json(&["run", "end", "--status", "succeeded"]);
+            let prior_run = test.run.clone();
+            let published = fs::read(&prior_run).unwrap();
+            test.write(&source);
+            test.start_run();
+            let before = fs::read(&test.run).unwrap();
+            let out = test.command(&right);
+            assert_eq!(out.status.code(), Some(2), "{producer:?}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+            assert_eq!(fs::read(&test.run).unwrap(), before);
+            assert_eq!(fs::read(&prior_run).unwrap(), published);
+            assert_eq!(test.json(TASK)["single_model_requests"], 1);
+
+            let mut complete = Desktop::new();
+            complete.write(&source);
+            complete.json(&left);
+            complete.json(&["run", "end", "--status", "succeeded"]);
+            let prior_complete = complete.run.clone();
+            complete.start_run();
+            complete.json(&right);
+            complete.json(&["validate"]);
+            let expected = complete.json(TASK);
+            assert_eq!(expected["observed_input_tokens"], 100);
+            assert_eq!(expected["observed_output_tokens"], 20);
+            assert_eq!(expected["single_model_requests"], 2);
+            let mut events = Vec::new();
+            for path in [&complete.run, &prior_complete] {
+                for line in fs::read_to_string(path).unwrap().lines().rev() {
+                    events.push(serde_json::from_str(line).unwrap());
+                }
+            }
+            let mut db = agent_run_tracker::store::TelemetryDb::open_in_memory().unwrap();
+            db.ingest_events(&events).unwrap();
+            assert_eq!(
+                usage_result(&serde_json::to_value(db.task_summary("demo").unwrap()).unwrap()),
+                usage_result(&expected)
+            );
+
+            let same = Desktop::new();
+            same.write(prefix);
+            same.json(&left);
+            same.write(&source);
+            same.json(&right);
+            assert_eq!(usage_result(&same.json(TASK)), usage_result(&expected));
+        }
+    }
+}
+
+#[test]
 fn different_summary_ordinals_still_cannot_credit_the_same_snapshot_interval() {
     let source = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
 {"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12}}}}
@@ -1123,15 +1190,19 @@ fn assert_import_equivalence(source: &str, first: usize, last: usize) -> Value {
                 expected,
                 "{first}..={last} at {cut} {mode}"
             );
-            let last_revision = test
+            let mut admitted = Vec::new();
+            for event in test
                 .events()
-                .into_iter()
-                .rfind(|event| event["event_type"] == "desktop_usage")
-                .unwrap();
-            assert_eq!(
-                last_revision["ranges"],
-                serde_json::json!([{"first": first, "last": last}])
-            );
+                .iter()
+                .filter(|event| event["event_type"] == "desktop_usage")
+            {
+                for range in event["ranges"].as_array().unwrap() {
+                    admitted
+                        .extend(range["first"].as_u64().unwrap()..=range["last"].as_u64().unwrap());
+                }
+            }
+            admitted.sort_unstable();
+            assert_eq!(admitted, (first as u64..=last as u64).collect::<Vec<_>>());
             test.json(&["validate"]);
             test.json(&["sync", "rebuild", "--db", "equivalence.sqlite"]);
             let db = TelemetryDb::open(&test.root.join("equivalence.sqlite")).unwrap();
@@ -1229,8 +1300,9 @@ fn exact_subsets_bound_partial_parents_across_all_cuts_and_growth() {
             ),
             snapshot(1, serde_json::json!({(native_parent):5})),
             snapshot(2, serde_json::json!({(other):1,(native):8})),
+            r#"{"ordinal":3,"type":"turn_context","payload":{"model":"demo"}}"#.into(),
             snapshot(
-                3,
+                4,
                 serde_json::json!({(native_parent):20,(other):2,(native):10}),
             ),
         ]
@@ -1239,7 +1311,126 @@ fn exact_subsets_bound_partial_parents_across_all_cuts_and_growth() {
         assert_eq!(result[subset], 8, "{subset}");
         assert_eq!(result[observed], 8, "{observed}");
         assert!(result[parent].is_null(), "{parent}");
+
+        let widened = assert_import_equivalence(&source, 0, 3);
+        assert_eq!(widened[observed], 8, "{observed}");
+        assert!(widened[parent].is_null(), "{parent}");
+        assert!(widened[subset].is_null(), "{subset}");
+
+        let same = Desktop::new();
+        same.write(&source);
+        assert!(import_ordinals(&same, 0, 2).status.success());
+        let widen = import_ordinals(&same, 0, 3);
+        assert!(widen.status.success(), "{widen:?}");
+        assert_eq!(usage_result(&same.json(TASK)), usage_result(&widened));
+        let revision = same.events().pop().unwrap();
+        assert_eq!(revision["usage"][subset], 8, "{subset}");
+        assert_eq!(revision["usage"][parent], 8, "{parent}");
     }
+}
+
+#[test]
+fn growing_snapshot_replay_does_not_copy_previous_credits() {
+    use agent_run_tracker::store::TelemetryDb;
+    use std::io::Write;
+
+    let growing = Desktop::new();
+    let one_shot = Desktop::new();
+    let mut source = fs::File::create(growing.root.join("private.jsonl")).unwrap();
+    let mut sizes = Vec::new();
+    for count in 1..=128 {
+        writeln!(source, "{}", serde_json::json!({
+            "ordinal":count - 1, "type":"event_msg",
+            "payload":{"type":"token_count", "info":{"total_token_usage":{"input_tokens":count,"output_tokens":count}}},
+        })).unwrap();
+        assert_eq!(growing.json(IMPORT)["events_written"], 1);
+        if [32, 64, 128].contains(&count) {
+            let revisions: Vec<_> = growing
+                .events()
+                .into_iter()
+                .filter(|event| event["event_type"] == "desktop_usage")
+                .collect();
+            let credits: usize = revisions
+                .iter()
+                .map(|event| event["credits"].as_array().unwrap().len())
+                .sum();
+            assert_eq!(credits, 2 * count);
+            sizes.push(fs::metadata(&growing.run).unwrap().len());
+        }
+    }
+    drop(source);
+    fs::copy(
+        growing.root.join("private.jsonl"),
+        one_shot.root.join("private.jsonl"),
+    )
+    .unwrap();
+    one_shot.json(IMPORT);
+    let full_size = fs::metadata(&one_shot.run).unwrap().len();
+    eprintln!(
+        "Desktop usage JSONL bytes at 32/64/128 snapshots: {sizes:?}; one-shot 128: {full_size}"
+    );
+    assert!(sizes.windows(2).all(|pair| pair[1] * 2 < pair[0] * 5));
+    assert!(sizes[2] < full_size * 6);
+    assert_eq!(growing.json(IMPORT)["events_written"], 0);
+    growing.json(&["validate"]);
+    let expected = one_shot.json(TASK);
+    assert_eq!(expected["total_tokens"], 256);
+    assert_eq!(usage_result(&growing.json(TASK)), usage_result(&expected));
+    let reversed: Vec<_> = fs::read_to_string(&growing.run)
+        .unwrap()
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&reversed).unwrap();
+    assert_eq!(
+        usage_result(&serde_json::to_value(db.task_summary("demo").unwrap()).unwrap()),
+        usage_result(&expected)
+    );
+}
+
+#[test]
+fn desktop_usage_delta_extends_a_legacy_snapshot_in_either_file_order() {
+    let source = r#"{"ordinal":0,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1,"output_tokens":1}}}}
+{"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2,"output_tokens":2}}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3,"output_tokens":3}}}}"#;
+    let (prefix, _) = source.rsplit_once('\n').unwrap();
+    let test = Desktop::new();
+    test.write(prefix);
+    test.json(IMPORT);
+    let initial = fs::read_to_string(&test.run).unwrap();
+    let legacy = initial
+        .replace("\"update\":\"delta\",", "")
+        .replace("codex-desktop-0.3", "codex-desktop-0.2");
+    assert_ne!(legacy, initial);
+    fs::write(&test.run, &legacy).unwrap();
+    test.json(&["validate"]);
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+    test.write(source);
+    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    let current = fs::read_to_string(&test.run).unwrap();
+    assert!(current.starts_with(&legacy));
+    let final_revision = test.events().pop().unwrap();
+    assert_eq!(
+        final_revision["ranges"],
+        serde_json::json!([{"first":2,"last":2}])
+    );
+    assert_eq!(final_revision["credits"].as_array().unwrap().len(), 2);
+
+    let lines: Vec<_> = current.lines().collect();
+    fs::write(
+        &test.run,
+        format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1]),
+    )
+    .unwrap();
+    test.json(&["validate"]);
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+    assert_eq!(test.json(TASK)["total_tokens"], 6);
+
+    fs::write(&test.run, format!("{}\n{}\n", lines[0], lines[2])).unwrap();
+    assert_eq!(test.command(&["validate"]).status.code(), Some(2));
+    assert_eq!(test.command(IMPORT).status.code(), Some(2));
 }
 
 #[test]
