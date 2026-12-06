@@ -113,13 +113,16 @@ struct Span {
     count: Option<u64>,
     gap: Option<Gap>,
     shares_resume_overlap: bool,
-    overlap: Option<ResponseOverlap>,
+    bounded: Option<BoundedGrowth>,
+    unresolved: Option<OrdinalRange>,
 }
 
 #[derive(Clone, Copy)]
-struct ResponseOverlap {
-    interval: OrdinalRange,
-    independent: Option<u64>,
+struct BoundedGrowth {
+    responses: OrdinalRange,
+    independent: u64,
+    measured: u64,
+    budget: u64,
 }
 
 impl Span {
@@ -128,9 +131,13 @@ impl Span {
             first: self.first,
             last: self.last,
         };
-        if let Some(overlap) = self.overlap {
-            interval.first = interval.first.min(overlap.interval.first);
-            interval.last = interval.last.max(overlap.interval.last);
+        let bounded_overlap = self
+            .bounded
+            .filter(|growth| self.count.is_some_and(|count| growth.independent < count))
+            .map(|growth| growth.responses);
+        for responses in [bounded_overlap, self.unresolved].into_iter().flatten() {
+            interval.first = interval.first.min(responses.first);
+            interval.last = interval.last.max(responses.last);
         }
         interval
     }
@@ -225,8 +232,7 @@ fn is_positive(count: Option<u64>) -> bool {
 pub(super) struct Projection {
     pub summaries: Vec<Summary>,
     pub audit: Option<SnapshotAudit>,
-    resumed_readings: Vec<DesktopUsageCredit>,
-    overlap_budget: [u64; FIELD_COUNT],
+    shared_growth: SharedGrowth,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -240,11 +246,12 @@ impl UsageBounds {
         &self,
         previous: Option<&NormalizedUsage>,
         gap_reason: Option<&str>,
+        had_requests: bool,
     ) -> bool {
         let Some(previous) = previous else {
             // A new summary shows that the admitted response rows alone do
             // not cover the Run. Even an all-null summary adds a coverage gap.
-            return self.usage.is_none();
+            return !had_requests || self.usage.is_none();
         };
         if decreases(previous, self.usage.as_ref()) {
             return false;
@@ -259,13 +266,20 @@ impl UsageBounds {
     }
 }
 
+pub(super) fn has_usage_claim(usage: &NormalizedUsage, gap_reason: Option<&str>) -> bool {
+    fields(usage).into_iter().any(is_positive)
+        || fields(&complete_summary_usage(usage, gap_reason))
+            .into_iter()
+            .any(|amount| amount.is_some())
+}
+
 impl Projection {
     pub(super) fn credits(&self) -> Vec<DesktopUsageCredit> {
         self.summaries
             .iter()
             .flat_map(|summary| summary.credits.iter().copied())
             .filter(|credit| credit.kind == DesktopCreditKind::Delta)
-            .chain(self.resumed_readings.iter().copied())
+            .chain(self.shared_growth.readings.iter().copied())
             .collect()
     }
 
@@ -288,15 +302,10 @@ impl Projection {
                 }
             }
         }
-        // Each disconnected range gives a lower bound on its own. The union
-        // also gives one bound using the shared overlap budget only once.
-        let mut growth = [0; FIELD_COUNT];
-        for reading in &self.resumed_readings {
-            let field = reading.field as usize;
-            growth[field] = add(growth[field], reading.tokens)?;
-        }
-        for field in 0..FIELD_COUNT {
-            let lower = growth[field].saturating_sub(self.overlap_budget[field]);
+        // Both estimates may include the same readings. The union of the
+        // measured intervals can prove a stronger bound with one shared budget.
+        for (field, growth) in self.shared_growth.totals.iter().enumerate() {
+            let lower = growth.measured.saturating_sub(growth.budget);
             if lower > observed[field].unwrap_or(0) {
                 observed[field] = Some(lower);
                 incomplete[field] = true;
@@ -346,6 +355,41 @@ pub(super) fn sum_decreases<'a>(
 struct Reconciled {
     spans: Vec<Span>,
     overlap_budget: [u64; FIELD_COUNT],
+}
+
+#[derive(Default)]
+struct GrowthTotal {
+    measured: u64,
+    budget: u64,
+}
+
+#[derive(Default)]
+struct SharedGrowth {
+    readings: Vec<DesktopUsageCredit>,
+    totals: [GrowthTotal; FIELD_COUNT],
+}
+
+impl SharedGrowth {
+    fn record(&mut self, span: &Span, measured: u64, budget: u64) -> Result<(), String> {
+        if measured > 0 {
+            let total = &mut self.totals[span.field];
+            total.measured = add(total.measured, measured)?;
+            // Within this counter epoch the budget accumulates each possible
+            // response overlap once. Later readings include earlier allowances.
+            total.budget = total.budget.max(budget);
+            self.readings.push(DesktopUsageCredit {
+                kind: DesktopCreditKind::ResumedGrowth,
+                field: TOKEN_FIELDS[span.field],
+                snapshot: span.anchor,
+                interval: OrdinalRange {
+                    first: span.first,
+                    last: span.last,
+                },
+                tokens: measured,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -432,10 +476,10 @@ impl Totals {
         }
 
         let mut summaries = Vec::new();
-        let mut resumed_readings = Vec::new();
+        let mut shared_growth = SharedGrowth::default();
         for &range in ranges {
             summaries.extend(summarize(
-                reconciled.project_spans(range, &mut resumed_readings)?,
+                reconciled.project_spans(range, &mut shared_growth)?,
             )?);
         }
         let responses: BTreeSet<_> = self
@@ -448,6 +492,7 @@ impl Totals {
             .map(|ev| ev.ordinal)
             .collect();
         let audit = if !responses.is_empty()
+            || !shared_growth.readings.is_empty()
             || summaries
                 .iter()
                 .any(|summary| fields(&summary.usage).into_iter().any(is_positive))
@@ -457,7 +502,7 @@ impl Totals {
                     first: 0,
                     last: u64::MAX,
                 },
-                &mut Vec::new(),
+                &mut SharedGrowth::default(),
             )?;
             // A selected interval can end before a later field disclosure
             // groups otherwise independent readings in the full projection.
@@ -482,11 +527,9 @@ impl Totals {
                     .collect(),
                 selected_credits: summaries
                     .iter()
-                    .flat_map(|s| {
-                        s.credits
-                            .iter()
-                            .map(|credit| (credit.field, credit.snapshot))
-                    })
+                    .flat_map(|s| s.credits.iter())
+                    .chain(&shared_growth.readings)
+                    .map(|credit| (credit.field, credit.snapshot))
                     .collect(),
                 responses,
             })
@@ -496,8 +539,7 @@ impl Totals {
         Ok(Projection {
             summaries,
             audit,
-            resumed_readings,
-            overlap_budget: reconciled.overlap_budget,
+            shared_growth,
         })
     }
 
@@ -593,7 +635,8 @@ impl Totals {
                             Gap::Unattributed
                         }),
                         shares_resume_overlap: false,
-                        overlap: None,
+                        bounded: None,
+                        unresolved: None,
                     });
                 }
                 origin = Some(total);
@@ -616,7 +659,8 @@ impl Totals {
                     count: Some(growth),
                     gap: (growth > 0).then_some(Gap::Unattributed),
                     shares_resume_overlap: true,
-                    overlap: None,
+                    bounded: None,
+                    unresolved: None,
                 });
                 last_reading = Some((ordinal, total));
                 continue;
@@ -652,12 +696,21 @@ impl Totals {
             let first = last_reading.map_or(first_ordinal, |(pos, _)| pos + 1);
             let gap =
                 (remaining > previous_remaining && omitted_detail).then_some(Gap::Unattributed);
-            // Earlier readings may have consumed none of the subset budget.
-            // A separate slice can only rely on what exceeds the full budget
-            // in its own measurement interval.
-            let own_growth = remaining
-                .saturating_sub(previous_remaining)
-                .saturating_sub(subset_overlap);
+            let bounded = if let Some(responses) = bounded_responses {
+                Some(BoundedGrowth {
+                    responses,
+                    independent: remaining
+                        .saturating_sub(previous_remaining)
+                        .saturating_sub(subset_overlap),
+                    // Pool the actual counter increments. Net residuals can
+                    // contract when a response supplies detail between readings.
+                    measured: last_reading
+                        .map_or(growth_from_origin, |(_, previous)| total - previous),
+                    budget: add(detailed, subset_overlap)?,
+                })
+            } else {
+                None
+            };
             let span = Span {
                 first,
                 last: ordinal,
@@ -666,12 +719,8 @@ impl Totals {
                 count: Some(growth),
                 gap,
                 shares_resume_overlap: false,
-                overlap: bounded_responses
-                    .filter(|_| own_growth < growth)
-                    .map(|interval| ResponseOverlap {
-                        interval,
-                        independent: (own_growth > 0).then_some(own_growth),
-                    }),
+                bounded,
+                unresolved: None,
             };
             if growth > 0 {
                 first_residual.get_or_insert(span);
@@ -725,7 +774,8 @@ impl Totals {
                     count: Some(count),
                     gap,
                     shares_resume_overlap: false,
-                    overlap: None,
+                    bounded: None,
+                    unresolved: None,
                 });
             }
         }
@@ -737,10 +787,7 @@ impl Totals {
                 if settled_through.is_none_or(|ordinal| span.anchor > ordinal)
                     && (is_positive(span.count) || span.gap == Some(Gap::Unattributed))
                 {
-                    span.overlap = Some(ResponseOverlap {
-                        interval,
-                        independent: None,
-                    });
+                    span.unresolved = Some(interval);
                     span.gap.get_or_insert(Gap::Unattributed);
                 }
             }
@@ -764,7 +811,7 @@ impl Reconciled {
     fn project_spans(
         &self,
         range: OrdinalRange,
-        readings: &mut Vec<DesktopUsageCredit>,
+        shared_growth: &mut SharedGrowth,
     ) -> Result<Vec<Span>, String> {
         let OrdinalRange {
             first: start,
@@ -782,18 +829,7 @@ impl Reconciled {
             let clipped = first != ownership.first || last != ownership.last;
             if span.shares_resume_overlap && !clipped {
                 let field = span.field;
-                if let Some(amount) = span.count.filter(|&count| count > 0) {
-                    readings.push(DesktopUsageCredit {
-                        kind: DesktopCreditKind::ResumedGrowth,
-                        field: TOKEN_FIELDS[field],
-                        snapshot: span.anchor,
-                        interval: OrdinalRange {
-                            first: span.first,
-                            last: span.last,
-                        },
-                        tokens: amount,
-                    });
-                }
+                shared_growth.record(&span, span.count.unwrap_or(0), self.overlap_budget[field])?;
                 if let Some(combined) = &mut resumed[field] {
                     combined.last = span.last;
                     combined.count =
@@ -804,12 +840,21 @@ impl Reconciled {
                 }
                 continue;
             }
+            let measurement_selected = start <= span.first && span.last <= end;
+            let unresolved_selected = span
+                .unresolved
+                .is_none_or(|interval| start <= interval.first && interval.last <= end);
+            let bounded = span
+                .bounded
+                .filter(|_| measurement_selected && unresolved_selected);
+            if let Some(growth) = bounded {
+                shared_growth.record(&span, growth.measured, growth.budget)?;
+            }
             if clipped {
                 if span.count != Some(0) {
-                    span.count = span
-                        .overlap
-                        .filter(|_| start <= span.first && span.last <= end)
-                        .and_then(|overlap| overlap.independent);
+                    span.count = bounded
+                        .map(|growth| growth.independent)
+                        .filter(|&count| count > 0);
                     span.gap.get_or_insert(Gap::Unattributed);
                 }
                 if !is_positive(span.count) {

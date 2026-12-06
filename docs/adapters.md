@@ -71,10 +71,10 @@ A reading can catch up to an earlier response after an intervening snapshot.
 When an omitted field could explain the growth, a slice must cover that
 response as well as the measured interval to claim the full lower bound.
 A disclosed parent bounds its omitted subset, so a slice can still credit
-growth beyond the possible overlap.
-A resumed source flags `missing_initial_baseline` where applicable. The
-adapter applies the shared response-overlap budget once to the cumulative
-growth covered by the admitted range union.
+growth beyond the possible overlap. The adapter pools the measured growth
+across admitted intervals and deducts each possible response overlap once.
+A resumed source flags `missing_initial_baseline` where applicable and uses
+the same calculation for its shared overlap budget.
 
 On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
 bounds that contain the affected usage interval. Malformed input and invalid
@@ -89,8 +89,9 @@ checks the published records under the repository's Desktop import lock. It
 reprojects an earlier Run's original ranges with the new evidence and verifies
 that each published exact value still holds and each published lower bound
 is still supported. This includes admissions whose entire usage comes from
-individual responses. A new summary with only coverage gaps also invalidates
-the earlier request-count coverage.
+individual responses. A new summary with only coverage gaps invalidates
+previously known request-count coverage. With no prior usage or request-count
+claim to invalidate, independent tool records can still be imported.
 
 For a given Run and producer, each import joins its selected range with the
 ranges previously admitted to that Run. A `desktop_usage` record with

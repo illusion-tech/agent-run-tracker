@@ -333,9 +333,30 @@ impl Diagnostics {
         let admits_usage = source.overlaps(current, &[current]);
         let source_last = self.last_ordinal.unwrap_or(0);
         let events = read_run(existing)?;
+        let request_producers: BTreeSet<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::RequestCompleted { provenance, .. }
+                    if provenance.source == DESKTOP_SOURCE
+                        && provenance.scope == MetricScope::Request =>
+                {
+                    Some(provenance.producer_instance_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
         for (producer, previous) in latest_revisions(&events)? {
             if !producers.contains(producer)
                 || (!admits_usage && previous.source_last_ordinal >= source_last)
+            {
+                continue;
+            }
+            let had_requests = request_producers.contains(producer);
+            if !had_requests
+                && previous.credits.is_empty()
+                && !previous
+                    .usage
+                    .is_some_and(|usage| totals::has_usage_claim(usage, previous.gap_reason))
             {
                 continue;
             }
@@ -352,10 +373,11 @@ impl Diagnostics {
             }
             let projected = source.project_ranges(self.first_ordinal.unwrap_or(0), &ranges)?;
             check_published_credits(&previous, &projected.credits())?;
-            if !projected
-                .bounds()?
-                .supports_published(previous.usage, previous.gap_reason)
-            {
+            if !projected.bounds()?.supports_published(
+                previous.usage,
+                previous.gap_reason,
+                had_requests,
+            ) {
                 return Err(format!(
                     "Codex Desktop 新证据无法支持另一 Run 已入账的用量或请求覆盖 ({OVERLAP})"
                 ));

@@ -240,6 +240,7 @@ impl DesktopUsageCredit {
 #[serde(rename_all = "snake_case")]
 pub enum DesktopCreditKind {
     Delta,
+    /// Measured growth subject to a shared response overlap budget.
     ResumedGrowth,
 }
 
