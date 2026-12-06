@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{
-    Completeness, DesktopUsageCredit, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    NormalizedUsage, OrdinalRange, Provenance, SCHEMA_VERSION,
+    Completeness, DesktopCreditKind, DesktopUsageCredit, DesktopUsageUpdate, EventEnvelope,
+    EventPayload, MetricMode, MetricScope, NormalizedUsage, OrdinalRange, Provenance,
+    SCHEMA_VERSION, TokenField,
 };
 
 use super::{DESKTOP_SOURCE, DesktopFilter, Diagnostics, totals};
@@ -21,68 +22,178 @@ pub(super) fn read_run(contents: &str) -> Result<Vec<EventEnvelope>, String> {
         .collect()
 }
 
-pub(super) struct Revision<'a> {
+type CreditKey = (DesktopCreditKind, TokenField, u64);
+
+struct Revision<'a> {
+    event: &'a EventEnvelope,
     number: u64,
     source_last_ordinal: u64,
-    ranges: &'a [OrdinalRange],
-    credits: &'a [DesktopUsageCredit],
+    admitted: BTreeMap<u64, u64>,
+    credits: BTreeMap<CreditKey, &'a DesktopUsageCredit>,
     usage: Option<&'a NormalizedUsage>,
     gap_reason: Option<&'a str>,
 }
 
-pub(super) fn latest_revisions(events: &[EventEnvelope]) -> BTreeMap<&str, Revision<'_>> {
+impl Revision<'_> {
+    fn ranges(&self) -> Vec<OrdinalRange> {
+        self.admitted
+            .iter()
+            .map(|(&first, &last)| OrdinalRange { first, last })
+            .collect()
+    }
+}
+
+pub(super) fn validate_history(events: &[EventEnvelope]) -> Result<(), String> {
+    latest_revisions(events).map(|_| ())
+}
+
+fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<'_>>, String> {
+    // The public log can be read in either order. Apply changes in revision
+    // order, retaining only the current intervals and credit values.
+    let mut ordered: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            if let EventPayload::DesktopUsage {
+                revision,
+                provenance,
+                ..
+            } = &event.payload
+                && provenance.source == DESKTOP_SOURCE
+            {
+                Some((*revision, event))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ordered.sort_unstable_by_key(|(revision, _)| *revision);
     let mut latest = BTreeMap::<_, Revision<'_>>::new();
-    for event in events {
-        if let EventPayload::DesktopUsage {
-            revision,
+    for (revision, event) in ordered {
+        let EventPayload::DesktopUsage {
             source_last_ordinal,
+            update,
             ranges,
             credits,
             usage,
             provenance,
+            ..
         } = &event.payload
-            && provenance.source == DESKTOP_SOURCE
+        else {
+            continue;
+        };
+        let producer = provenance.producer_instance_id.as_str();
+        let previous = latest.remove(producer);
+        let invalid = || format!("Codex Desktop 用量修订 {revision} 的证据或范围无效");
+        let incremental = *update == DesktopUsageUpdate::Delta;
+        if previous.as_ref().is_some_and(|old| old.number >= revision)
+            || incremental
+                && (previous.as_ref().map_or(0, |old| old.number).checked_add(1) != Some(revision)
+                    || previous
+                        .as_ref()
+                        .is_some_and(|old| old.source_last_ordinal > *source_last_ordinal))
         {
-            let producer = provenance.producer_instance_id.as_str();
-            if latest
-                .get(producer)
-                .is_none_or(|old| old.number < *revision)
-            {
-                latest.insert(
-                    producer,
-                    Revision {
-                        number: *revision,
-                        source_last_ordinal: *source_last_ordinal,
-                        ranges,
-                        credits,
-                        usage: usage.as_ref(),
-                        gap_reason: provenance.gap_reason.as_deref(),
-                    },
-                );
+            return Err(invalid());
+        }
+        let (mut admitted, mut known) = previous.filter(|_| incremental).map_or_else(
+            || (BTreeMap::new(), BTreeMap::new()),
+            |old| (old.admitted, old.credits),
+        );
+        for &range in ranges {
+            if range.first > range.last || range.last > *source_last_ordinal {
+                return Err(invalid());
             }
+            include_range(&mut admitted, range);
         }
+        if admitted.is_empty() {
+            return Err(invalid());
+        }
+        let mut changed = BTreeSet::new();
+        for credit in credits {
+            let key = credit.key();
+            if !changed.insert(key)
+                || !credit.interval.includes(credit.snapshot)
+                || !admitted
+                    .range(..=credit.interval.first)
+                    .next_back()
+                    .is_some_and(|(_, &last)| last >= credit.interval.last)
+                || known
+                    .get(&key)
+                    .is_some_and(|old| old.tokens > credit.tokens)
+            {
+                return Err(invalid());
+            }
+            known.insert(key, credit);
+        }
+        latest.insert(
+            producer,
+            Revision {
+                event,
+                number: revision,
+                source_last_ordinal: *source_last_ordinal,
+                admitted,
+                credits: known,
+                usage: usage.as_ref(),
+                gap_reason: provenance.gap_reason.as_deref(),
+            },
+        );
     }
-    latest
+    Ok(latest)
 }
 
-fn insert_range(ranges: &[OrdinalRange], current: OrdinalRange) -> Vec<OrdinalRange> {
-    let mut ordered = ranges.to_vec();
-    ordered.push(current);
-    ordered.sort_unstable_by_key(|range| range.first);
-    let mut joined: Vec<OrdinalRange> = Vec::new();
-    for range in ordered {
-        if let Some(tail) = joined
-            .last_mut()
-            .filter(|tail| range.first <= tail.last.saturating_add(1))
-        {
-            tail.last = tail.last.max(range.last);
-        } else {
-            joined.push(range);
-        }
+fn include_range(admitted: &mut BTreeMap<u64, u64>, mut range: OrdinalRange) {
+    if let Some((&first, &last)) = admitted.range(..=range.first).next_back()
+        && range.first <= last.saturating_add(1)
+    {
+        admitted.remove(&first);
+        range.first = first;
+        range.last = range.last.max(last);
     }
-    joined
+    while let Some((&first, &last)) = admitted
+        .range(range.first..=range.last.saturating_add(1))
+        .next()
+    {
+        admitted.remove(&first);
+        range.last = range.last.max(last);
+    }
+    admitted.insert(range.first, range.last);
 }
 
+fn new_admissions(admitted: &[OrdinalRange], current: OrdinalRange) -> Vec<OrdinalRange> {
+    let mut pending = current.first;
+    let mut additions = Vec::new();
+    for range in admitted {
+        if range.last < pending {
+            continue;
+        }
+        if range.first > current.last {
+            break;
+        }
+        if pending < range.first {
+            additions.push(OrdinalRange {
+                first: pending,
+                last: range.first - 1,
+            });
+        }
+        if range.last >= current.last {
+            return additions;
+        }
+        pending = range.last + 1;
+    }
+    additions.push(OrdinalRange {
+        first: pending,
+        last: current.last,
+    });
+    additions
+}
+
+fn include_admission(previous: Option<&Revision<'_>>, current: OrdinalRange) -> Vec<OrdinalRange> {
+    let mut admitted = previous.map_or_else(BTreeMap::new, |old| old.admitted.clone());
+    include_range(&mut admitted, current);
+    admitted
+        .into_iter()
+        .map(|(first, last)| OrdinalRange { first, last })
+        .collect()
+}
 impl Diagnostics {
     fn current_range(&self, filter: &DesktopFilter) -> Option<OrdinalRange> {
         let first = self.first_ordinal?.max(filter.from_ordinal.unwrap_or(0));
@@ -108,7 +219,7 @@ impl Diagnostics {
             return Ok(None);
         };
         let events = read_run(existing)?;
-        let revisions = latest_revisions(&events);
+        let revisions = latest_revisions(&events)?;
         let previous = revisions.get(producer);
         let first = self.first_ordinal.unwrap_or(0);
         let source_last_ordinal = self.last_ordinal.unwrap_or(0);
@@ -119,7 +230,7 @@ impl Diagnostics {
                 "Codex Desktop 日志早于已发布的用量证据 ({OVERLAP})"
             ));
         }
-        let ranges = insert_range(previous.map_or(&[], |old| old.ranges), current);
+        let ranges = include_admission(previous, current);
         let projected = source.project_ranges(first, &ranges)?;
         let credits = projected.credits();
         if let Some(previous) = previous {
@@ -153,19 +264,28 @@ impl Diagnostics {
             }
         }
         let gap_reason = (!gaps.is_empty()).then(|| gaps.into_iter().collect::<Vec<_>>().join(","));
-        let unchanged = previous.is_some_and(|old| {
-            old.ranges == ranges
-                && old.credits == credits
-                && old.usage == usage.as_ref()
-                && old.gap_reason == gap_reason.as_deref()
-        });
+        let ranges = new_admissions(&previous.map_or_else(Vec::new, Revision::ranges), current);
+        let credits: Vec<_> = credits
+            .into_iter()
+            .filter(|credit| {
+                previous
+                    .and_then(|old| old.credits.get(&credit.key()))
+                    .is_none_or(|&old| old != credit)
+            })
+            .collect();
+        if let Some(old) = previous
+            && ranges.is_empty()
+            && credits.is_empty()
+            && old.usage == usage.as_ref()
+            && old.gap_reason == gap_reason.as_deref()
+        {
+            return Ok(Some(old.event.clone()));
+        }
         let revision = previous
             .map_or(0, |old| old.number)
-            .checked_add(u64::from(!unchanged))
+            .checked_add(1)
+            .filter(|&number| i64::try_from(number).is_ok())
             .ok_or("Codex Desktop 修订序号溢出")?;
-        let source_last_ordinal = previous
-            .filter(|_| unchanged)
-            .map_or(source_last_ordinal, |old| old.source_last_ordinal);
         Ok(Some(EventEnvelope {
             schema_version: SCHEMA_VERSION,
             ingest_event_id: format!("{DESKTOP_SOURCE}:{producer}:usage:{run}:{revision}"),
@@ -175,6 +295,7 @@ impl Diagnostics {
             payload: EventPayload::DesktopUsage {
                 revision,
                 source_last_ordinal,
+                update: DesktopUsageUpdate::Delta,
                 ranges,
                 credits,
                 usage,
@@ -189,7 +310,7 @@ impl Diagnostics {
                         Completeness::Partial
                     },
                     gap_reason,
-                    adapter_version: "codex-desktop-0.2".into(),
+                    adapter_version: "codex-desktop-0.3".into(),
                 },
             },
         }))
@@ -213,22 +334,33 @@ impl Diagnostics {
             return Ok(());
         }
         let events = read_run(existing)?;
-        for (producer, previous) in latest_revisions(&events) {
+        for (producer, previous) in latest_revisions(&events)? {
             if producers.contains(producer) {
                 if previous.source_last_ordinal > self.last_ordinal.unwrap_or(0) {
                     return Err(format!(
                         "Codex Desktop 日志早于另一 Run 已用的证据 ({OVERLAP})"
                     ));
                 }
-                if source.overlaps(current, previous.ranges) {
+                let ranges = previous.ranges();
+                if source.overlaps(current, &ranges) {
                     return Err(format!(
                         "Codex Desktop 选区包含另一 Run 已导入的用量 ({OVERLAP})"
                     ));
                 }
-                if !previous.credits.is_empty() {
+                let has_published_usage = previous
+                    .usage
+                    .is_some_and(|usage| totals::decreases(usage, None));
+                if !previous.credits.is_empty() || has_published_usage {
                     let projected =
-                        source.project_ranges(self.first_ordinal.unwrap_or(0), previous.ranges)?;
+                        source.project_ranges(self.first_ordinal.unwrap_or(0), &ranges)?;
                     check_published_credits(&previous, &projected.credits())?;
+                    if let Some(published) = previous.usage
+                        && totals::decreases(published, projected.bounds()?.usage.as_ref())
+                    {
+                        return Err(format!(
+                            "Codex Desktop 新证据会下调另一 Run 已入账的净用量 ({OVERLAP})"
+                        ));
+                    }
                 }
             }
         }
@@ -242,13 +374,13 @@ fn check_published_credits(
 ) -> Result<(), String> {
     let current: BTreeMap<_, _> = current
         .iter()
-        .map(|credit| ((credit.kind, credit.field, credit.snapshot), credit.tokens))
+        .map(|credit| (credit.key(), credit.tokens))
         .collect();
-    if previous.credits.iter().any(|old| {
-        current
-            .get(&(old.kind, old.field, old.snapshot))
-            .is_none_or(|&count| count < old.tokens)
-    }) {
+    if previous
+        .credits
+        .iter()
+        .any(|(key, old)| current.get(key).is_none_or(|&count| count < old.tokens))
+    {
         return Err(format!("Codex Desktop 新证据与已发布用量重叠 ({OVERLAP})"));
     }
     Ok(())

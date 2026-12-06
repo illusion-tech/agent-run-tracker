@@ -220,11 +220,31 @@ pub struct DesktopUsageCredit {
     pub tokens: u64,
 }
 
+impl DesktopUsageCredit {
+    pub(crate) fn key(self) -> (DesktopCreditKind, TokenField, u64) {
+        (self.kind, self.field, self.snapshot)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopCreditKind {
     Delta,
     ResumedGrowth,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopUsageUpdate {
+    #[default]
+    Snapshot,
+    Delta,
+}
+
+impl DesktopUsageUpdate {
+    fn is_snapshot(&self) -> bool {
+        *self == Self::Snapshot
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -287,10 +307,12 @@ pub enum EventPayload {
         provenance: Provenance,
     },
     /// A replacement projection for one Run and producer's admitted ranges.
-    /// The highest revision is the only snapshot projection that contributes usage.
+    /// The highest revision supplies the totals. Its evidence can extend earlier revisions.
     DesktopUsage {
         revision: u64,
         source_last_ordinal: u64,
+        #[serde(default, skip_serializing_if = "DesktopUsageUpdate::is_snapshot")]
+        update: DesktopUsageUpdate,
         ranges: Vec<OrdinalRange>,
         credits: Vec<DesktopUsageCredit>,
         usage: Option<NormalizedUsage>,

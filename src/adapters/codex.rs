@@ -33,6 +33,10 @@ pub(crate) use totals::complete_summary_usage;
 pub(crate) const DESKTOP_COVERAGE_SUFFIX: &str = ":coverage:";
 pub(crate) const DESKTOP_COVERAGE_CONFIRMATION_SUFFIX: &str = ":coverage-confirmed:";
 
+pub(crate) fn validate_desktop_usage_history(events: &[EventEnvelope]) -> Result<(), String> {
+    projection::validate_history(events)
+}
+
 /// Inclusive Desktop positions. A tool belongs to the position of its call.
 #[derive(Debug, Default)]
 pub struct DesktopFilter {
@@ -84,7 +88,17 @@ impl Diagnostics {
             return Ok(());
         };
         let events = projection::read_run(existing)?;
-        let revisions = projection::latest_revisions(&events);
+        let revised_producers: BTreeSet<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::DesktopUsage { provenance, .. }
+                    if provenance.source == DESKTOP_SOURCE =>
+                {
+                    Some(provenance.producer_instance_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
         for event in &events {
             let EventPayload::RequestCompleted {
                 usage, provenance, ..
@@ -96,7 +110,7 @@ impl Diagnostics {
             if provenance.source != DESKTOP_SOURCE
                 || !source_producers.contains(producer)
                 || provenance.scope == MetricScope::RunSelf
-                    && revisions.contains_key(producer.as_str())
+                    && revised_producers.contains(producer.as_str())
             {
                 continue;
             }

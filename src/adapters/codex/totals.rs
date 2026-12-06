@@ -790,9 +790,9 @@ fn reconcile_subsets(
         if subset_count <= parent_count {
             continue;
         }
-        if incomplete[parent] && !incomplete[subset] {
-            // Subsets can overlap each other. A known subset establishes a
-            // minimum for the parent, without adding it to the parent's sum.
+        if incomplete[parent] {
+            // Subsets can overlap each other. Each proven lower bound also
+            // bounds its parent, even when the subset's total is incomplete.
             sums[parent] = Some(subset_count);
         } else if sums[parent].is_some() {
             sums[subset] = None;
