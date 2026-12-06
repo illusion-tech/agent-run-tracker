@@ -439,6 +439,95 @@ fn request_metadata_merges_across_order_and_updates_without_counting_twice() {
 }
 
 #[test]
+fn repeated_responses_across_turns_use_first_context_until_explicitly_enriched() {
+    let turn = |ordinal, id, model, effort| {
+        json!({"ordinal": ordinal, "type": "turn_context", "payload": {
+            "turn_id": id, "model": model, "effort": effort,
+        }})
+    };
+    for (b_model, b_effort, mut first, added_metadata, expected) in [
+        (
+            "fallback",
+            "high",
+            json!({"model":"beta"}),
+            json!({}),
+            json!({"beta[high]":2}),
+        ),
+        (
+            "later",
+            "low",
+            json!({}),
+            json!({}),
+            json!({"fallback[high]":1,"beta[low]":1}),
+        ),
+        (
+            "later",
+            "low",
+            json!({}),
+            json!({"model":"beta"}),
+            json!({"beta[high]":1,"beta[low]":1}),
+        ),
+        (
+            "later",
+            "low",
+            json!({}),
+            json!({"turn_id":"b"}),
+            json!({"later[low]":1,"beta[low]":1}),
+        ),
+    ] {
+        let usage = json!({"input_tokens":2,"output_tokens":1});
+        first["usage"] = usage.clone();
+        let mut repeated = first.clone();
+        repeated
+            .as_object_mut()
+            .unwrap()
+            .extend(added_metadata.as_object().unwrap().clone());
+        let prefix = format!(
+            "{}\n{}",
+            turn(0, "a", "fallback", "high"),
+            response(1, "r", first)
+        );
+        let full = format!(
+            "{prefix}\n{}\n{}\n{}",
+            turn(2, "b", b_model, b_effort),
+            response(3, "r", repeated),
+            response(4, "s", json!({"turn_id":"b","model":"beta","usage":usage}))
+        );
+
+        for growing in [false, true] {
+            let test = Desktop::new();
+            if growing {
+                test.write(&prefix);
+                test.json(IMPORT);
+                let before = test.json(TASK);
+                assert_eq!(before["single_model_requests"], 1);
+                assert_eq!(before["total_tokens"], 3);
+                let published = fs::read(&test.run).unwrap();
+                test.write(&full);
+                test.json(&options(IMPORT, &["--from-ordinal", "2"]));
+                assert!(fs::read(&test.run).unwrap().starts_with(&published));
+            } else {
+                test.write(&full);
+                test.json(IMPORT);
+            }
+            assert_eq!(test.json(IMPORT)["events_written"], 0);
+            let task = test.json(TASK);
+            assert_eq!(task["input_tokens"], 4);
+            assert_eq!(task["output_tokens"], 2);
+            assert_eq!(task["single_model_requests"], 2);
+            assert_eq!(task["request_count_known"], true);
+            assert_eq!(task["effort_distribution"], expected);
+            assert_task_rebuild(&test, &task);
+            let rebuilt = test.json(&options(TASK, &["--db", "usage.sqlite"]));
+            assert_eq!(rebuilt["effort_distribution"], expected);
+            let reversed = reverse_rebuild(&[&test.run]);
+            assert_eq!(usage_result(&reversed), usage_result(&task));
+            assert_eq!(reversed["effort_distribution"], expected);
+        }
+    }
+}
+
+#[test]
 fn task_coverage_preserves_observations_across_runs_and_rebuild_orders() {
     for (reason, has_tool, complete) in [
         ("missing_usage", true, false),
