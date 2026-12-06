@@ -1262,6 +1262,7 @@ fn handle_ingest(
                             run_id,
                             &effective_producer_id,
                             existing,
+                            &mut events,
                         )? {
                             events.push(projection);
                         }

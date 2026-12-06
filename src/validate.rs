@@ -4,14 +4,17 @@
 //! 1. 先解析原始 `serde_json::Value`，执行禁止键名扫描与显式字段白名单校验（防止未知或禁止字段在强类型反序列化时被忽略）；
 //! 2. 再反序列化为强类型结构体，校验 `schema_version`、文件名一致性、Token 子集不变量与全局 `ingest_event_id` 唯一性。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::adapters::codex::{DESKTOP_SOURCE, validate_desktop_usage_history};
+use crate::adapters::codex::{
+    DESKTOP_SOURCE, desktop_request_identity, desktop_request_with_metadata,
+    validate_desktop_usage_history,
+};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
@@ -21,7 +24,8 @@ use crate::redaction::{
 };
 use crate::run_id::validate_run_id;
 use crate::schema::{
-    EventEnvelope, EventPayload, MetricMode, MetricScope, SCHEMA_VERSION, TaskClosureRecord,
+    DesktopCreditKind, EventEnvelope, EventPayload, MetricMode, MetricScope, SCHEMA_VERSION,
+    TaskClosureRecord,
 };
 use crate::store::parse_pr_source;
 
@@ -79,6 +83,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
         let mut desktop_revisions = Vec::new();
+        let mut desktop_requests = HashMap::new();
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -146,6 +151,29 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     .errors
                     .push(format!("{}:{line_no}: {err}", file.display()));
             }
+            if let EventPayload::RequestCompleted {
+                request_id,
+                provenance,
+                ..
+            } = &event.payload
+                && provenance.source == DESKTOP_SOURCE
+                && provenance.scope == MetricScope::Request
+            {
+                let valid = desktop_request_identity(&event).is_some()
+                    && desktop_requests.get(request_id).is_none_or(|old| {
+                        desktop_request_with_metadata(old, &event).as_ref() == Some(&event)
+                    });
+                if valid {
+                    desktop_requests
+                        .entry(request_id.clone())
+                        .or_insert_with(|| event.clone());
+                } else {
+                    report.errors.push(format!(
+                        "{}:{line_no}: Codex Desktop 响应归属修订不一致",
+                        file.display()
+                    ));
+                }
+            }
             if let EventPayload::DesktopUsage {
                 revision,
                 source_last_ordinal,
@@ -174,7 +202,10 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         .windows(2)
                         .any(|pair| pair[1].first <= pair[0].last.saturating_add(1))
                     || credits.iter().any(|credit| {
-                        credit.tokens == 0
+                        (credit.kind == DesktopCreditKind::Delta && credit.tokens == 0)
+                            || (credit.kind == DesktopCreditKind::CounterReading
+                                && (credit.interval.first != credit.snapshot
+                                    || credit.interval.last != credit.snapshot))
                             || i64::try_from(credit.tokens).is_err()
                             || !credit.interval.includes(credit.snapshot)
                             || credit.interval.last > *source_last_ordinal

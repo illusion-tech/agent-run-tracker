@@ -5,10 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::schema::{
     Completeness, DesktopCreditKind, DesktopUsageCredit, DesktopUsageUpdate, EventEnvelope,
     EventPayload, MetricMode, MetricScope, NormalizedUsage, OrdinalRange, Provenance,
-    SCHEMA_VERSION, TokenField,
+    SCHEMA_VERSION, TokenField, has_declared_usage_gap,
 };
 
-use super::{DESKTOP_SOURCE, DesktopFilter, Diagnostics, totals};
+use super::{
+    DESKTOP_SOURCE, DesktopFilter, Diagnostics, desktop_request_identity,
+    desktop_request_with_metadata, totals,
+};
 
 const OVERLAP: &str = "ambiguous_usage_overlap";
 
@@ -68,6 +71,7 @@ fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<
         .collect();
     ordered.sort_unstable_by_key(|(revision, _)| *revision);
     let mut latest = BTreeMap::<_, Revision<'_>>::new();
+    let mut measurements = BTreeMap::new();
     for (revision, event) in ordered {
         let EventPayload::DesktopUsage {
             source_last_ordinal,
@@ -116,9 +120,14 @@ fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<
                     .range(..=credit.interval.first)
                     .next_back()
                     .is_some_and(|(_, &last)| last >= credit.interval.last)
-                || known
-                    .get(&key)
-                    .is_some_and(|old| old.tokens > credit.tokens)
+                || (credit.kind == DesktopCreditKind::Delta
+                    && known
+                        .get(&key)
+                        .is_some_and(|old| old.tokens > credit.tokens))
+                || (credit.kind != DesktopCreditKind::Delta
+                    && measurements
+                        .insert((producer, key), credit)
+                        .is_some_and(|old| old != credit))
             {
                 return Err(invalid());
             }
@@ -213,12 +222,15 @@ impl Diagnostics {
         run: &str,
         producer: &str,
         existing: &str,
+        incoming: &mut Vec<EventEnvelope>,
     ) -> Result<Option<EventEnvelope>, String> {
         let (Some(source), Some(current)) = (&self.desktop_totals, self.current_range(filter))
         else {
             return Ok(None);
         };
         let events = read_run(existing)?;
+        check_published_responses(source, &events, |id| id == producer)?;
+        self.refresh_request_metadata(producer, filter, &events, incoming)?;
         let revisions = latest_revisions(&events)?;
         let previous = revisions.get(producer);
         let first = self.first_ordinal.unwrap_or(0);
@@ -235,7 +247,7 @@ impl Diagnostics {
         let projected = source.project_ranges(first, &ranges)?;
         let totals::UsageBounds { usage, gaps } = projected.bounds()?;
         if let Some(previous) = previous {
-            check_published_measurements(previous, &credits)?;
+            check_published_measurements(source, previous, &credits)?;
             let attributed = previous
                 .usage
                 .map(|usage| totals::complete_summary_usage(usage, previous.gap_reason));
@@ -244,21 +256,24 @@ impl Diagnostics {
                     "Codex Desktop 新证据无法支持此 Run 已精确归属的用量 ({OVERLAP})"
                 ));
             }
-            let recorded_requests: Vec<_> = events
+            let recorded_requests: BTreeMap<_, _> = events
                 .iter()
                 .filter_map(|event| match &event.payload {
                     EventPayload::RequestCompleted {
-                        usage, provenance, ..
+                        request_id,
+                        usage,
+                        provenance,
+                        ..
                     } if provenance.source == DESKTOP_SOURCE
                         && provenance.scope == MetricScope::Request
                         && provenance.producer_instance_id == producer =>
                     {
-                        Some(usage.observed_lower_bound())
+                        Some((request_id, usage.observed_lower_bound()))
                     }
                     _ => None,
                 })
                 .collect();
-            let published = previous.usage.into_iter().chain(&recorded_requests);
+            let published = previous.usage.into_iter().chain(recorded_requests.values());
             let observed = source.observed_usage(&ranges, usage.as_ref())?;
             if totals::sum_decreases(published, Some(&observed))? {
                 return Err(format!(
@@ -345,6 +360,73 @@ impl Diagnostics {
         }))
     }
 
+    fn refresh_request_metadata(
+        &self,
+        producer: &str,
+        filter: &DesktopFilter,
+        published: &[EventEnvelope],
+        incoming: &mut Vec<EventEnvelope>,
+    ) -> Result<(), String> {
+        let mut latest = BTreeMap::<u64, (i64, &EventEnvelope)>::new();
+        for event in published {
+            if let EventPayload::RequestCompleted { provenance, .. } = &event.payload
+                && provenance.producer_instance_id == producer
+                && let Some((ordinal, revision)) = desktop_request_identity(event)
+                && latest.get(&ordinal).is_none_or(|(old, _)| revision > *old)
+            {
+                latest.insert(ordinal, (revision, event));
+            }
+        }
+        if latest.is_empty() {
+            return Ok(());
+        }
+        incoming.retain(|event| {
+            desktop_request_identity(event)
+                .is_none_or(|(ordinal, _)| !latest.contains_key(&ordinal))
+        });
+        for (ordinal, (revision, old)) in latest {
+            let Some(current) = self.desktop_requests.get(&ordinal) else {
+                return Err(format!(
+                    "Codex Desktop 序号 {ordinal} 已发布响应缺失 ({OVERLAP})"
+                ));
+            };
+            let (_, current_revision) = desktop_request_identity(current).unwrap_or_default();
+            let mut replayed = current.clone();
+            replayed.ingest_event_id.clone_from(&old.ingest_event_id);
+            if let (
+                EventPayload::RequestCompleted {
+                    model_id,
+                    raw_model_id,
+                    ..
+                },
+                EventPayload::RequestCompleted {
+                    model_id: old_model,
+                    raw_model_id: old_raw,
+                    ..
+                },
+            ) = (&mut replayed.payload, &old.payload)
+                && model_id == old_model
+            {
+                raw_model_id.clone_from(old_raw);
+            }
+            if &replayed == old {
+                if filter.includes(ordinal) {
+                    incoming.push(old.clone());
+                }
+                continue;
+            }
+            if current_revision <= revision
+                || desktop_request_with_metadata(old, current).as_ref() != Some(current)
+            {
+                return Err(format!(
+                    "Codex Desktop 序号 {ordinal} 已发布响应归属冲突 ({OVERLAP})"
+                ));
+            }
+            incoming.push(current.clone());
+        }
+        Ok(())
+    }
+
     /// Check whether the new admission would overlap another Run's recorded usage.
     ///
     /// # Errors
@@ -363,30 +445,41 @@ impl Diagnostics {
         let first = self.first_ordinal.unwrap_or(0);
         let source_last = self.last_ordinal.unwrap_or(0);
         let events = read_run(existing)?;
-        let request_producers: BTreeSet<_> = events
-            .iter()
-            .filter_map(|event| match &event.payload {
-                EventPayload::RequestCompleted { provenance, .. }
-                    if provenance.source == DESKTOP_SOURCE
-                        && provenance.scope == MetricScope::Request =>
-                {
-                    Some(provenance.producer_instance_id.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        for (producer, previous) in latest_revisions(&events)? {
-            if !producers.contains(producer)
-                || (!claims_source && previous.source_last_ordinal >= source_last)
+        let request_producers =
+            check_published_responses(source, &events, |id| producers.contains(id))?;
+        let declared_gap = events.iter().any(|event| {
+            matches!(&event.payload, EventPayload::RunEnded { provenance, .. }
+                if has_declared_usage_gap(provenance.gap_reason.as_deref()))
+        });
+        for event in &events {
+            let EventPayload::ToolCallCompleted { provenance, .. } = &event.payload else {
+                continue;
+            };
+            let producer = &provenance.producer_instance_id;
+            if provenance.source == DESKTOP_SOURCE
+                && producers.contains(producer)
+                && event
+                    .ingest_event_id
+                    .strip_prefix(&format!("{DESKTOP_SOURCE}:{producer}:ord:"))
+                    .and_then(|ordinal| ordinal.parse().ok())
+                    .is_some_and(|ordinal| self.desktop_tool_ordinals.contains(&ordinal))
             {
+                return Err(format!(
+                    "Codex Desktop 工具调用已归属另一 Run 或 producer ({OVERLAP})"
+                ));
+            }
+        }
+        for (producer, previous) in latest_revisions(&events)? {
+            if !producers.contains(producer) {
                 continue;
             }
             let had_requests = request_producers.contains(producer);
-            let has_claim = had_requests
+            let known_request_count = had_requests && !declared_gap;
+            let must_preserve_bounds = known_request_count
                 || previous
                     .usage
                     .is_some_and(|usage| totals::has_usage_claim(usage, previous.gap_reason));
-            if !has_claim && previous.credits.is_empty() {
+            if !had_requests && !must_preserve_bounds && previous.credits.is_empty() {
                 continue;
             }
             if previous.source_last_ordinal > source_last {
@@ -401,13 +494,17 @@ impl Diagnostics {
                 ));
             }
             if !previous.credits.is_empty() {
-                check_published_measurements(&previous, &source.measurements(first, &ranges))?;
+                check_published_measurements(
+                    source,
+                    &previous,
+                    &source.measurements(first, &ranges),
+                )?;
             }
-            if has_claim
+            if must_preserve_bounds
                 && !source
                     .project_ranges(first, &ranges)?
                     .bounds()?
-                    .supports_published(previous.usage, previous.gap_reason, had_requests)
+                    .supports_published(previous.usage, previous.gap_reason, known_request_count)
             {
                 return Err(format!(
                     "Codex Desktop 新证据无法支持另一 Run 已入账的用量或请求覆盖 ({OVERLAP})"
@@ -421,15 +518,56 @@ impl Diagnostics {
     }
 }
 
+fn check_published_responses<'a>(
+    source: &totals::Totals,
+    events: &'a [EventEnvelope],
+    includes_producer: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<&'a str>, String> {
+    let mut producers = BTreeSet::new();
+    for event in events {
+        let EventPayload::RequestCompleted {
+            usage, provenance, ..
+        } = &event.payload
+        else {
+            continue;
+        };
+        let producer = provenance.producer_instance_id.as_str();
+        if provenance.source != DESKTOP_SOURCE
+            || provenance.scope != MetricScope::Request
+            || !includes_producer(producer)
+        {
+            continue;
+        }
+        let ordinal = desktop_request_identity(event).map(|(ordinal, _)| ordinal);
+        if !ordinal.is_some_and(|ordinal| source.supports_response(ordinal, usage)) {
+            return Err(format!(
+                "Codex Desktop 已发布的响应测量与当前日志不符 ({OVERLAP})"
+            ));
+        }
+        producers.insert(producer);
+    }
+    Ok(producers)
+}
+
 fn check_published_measurements(
+    source: &totals::Totals,
     previous: &Revision<'_>,
     current: &[DesktopUsageCredit],
 ) -> Result<(), String> {
     let readings: BTreeMap<_, _> = current
         .iter()
+        .filter(|reading| reading.kind == DesktopCreditKind::ResumedGrowth)
         .map(|reading| ((reading.field, reading.snapshot), reading))
         .collect();
     for &old in previous.credits.values() {
+        if old.kind == DesktopCreditKind::CounterReading {
+            if source.counter_reading(old.snapshot, old.field) != Some(old.tokens) {
+                return Err(format!(
+                    "Codex Desktop 已发布的快照读数与当前日志不符 ({OVERLAP})"
+                ));
+            }
+            continue;
+        }
         let supported = readings
             .get(&(old.field, old.snapshot))
             .is_some_and(|&reading| {
@@ -452,6 +590,7 @@ fn check_published_measurements(
                                 .sum::<u64>()
                                 >= old.tokens
                     }
+                    DesktopCreditKind::CounterReading => false,
                 }
             });
         if !supported {

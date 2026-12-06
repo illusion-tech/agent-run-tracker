@@ -57,6 +57,13 @@ overlapping responses, the adapter can attribute only the remaining growth.
 An exact cumulative reading can establish a boundary for later increments.
 The session counter spans model changes.
 
+Repeated response records provide evidence for one request at its first
+occurrence. Explicit model and turn metadata can complete earlier records.
+Conflicting explicit metadata fails import. A compatible later refinement
+updates the request's model and effort in SQLite independently of replay order.
+Calls and terminal results are joined before applying the selected call range,
+including results that precede their calls in the log.
+
 In a fresh session, a field disclosed later can still use the session's zero
 at the start of the log. When a cumulative increase may belong on either side
 of a cut, both slices withhold the affected total and keep their independently
@@ -93,13 +100,17 @@ individual responses. A new summary with only coverage gaps invalidates
 previously known request-count coverage. With no prior usage or request-count
 claim to invalidate, independent tool records can still be imported.
 A response claims one request in its source and Run even when its input and
-output token counts are zero.
+output token counts are zero. A tool's source and call position identify its
+owning Run. The import verifies published counters and response measurements
+when a subsequent Run selects only tools as well.
 
 For a given Run and producer, each import joins its selected range with the
 ranges previously admitted to that Run. A `desktop_usage` record with
 `update = "delta"` appends newly admitted ranges and counter measurements.
 Measurements retain the source snapshot position and token field as responses
-arrive and attribution is recomputed. Earlier attributed credits can be
+arrive and attribution is recomputed. Zero increases and initial readings
+preserve evidence for later imports. A measured flat slice can report zero
+observed usage. Earlier attributed credits can be
 verified against their original measurement intervals. Records without
 `update` supply a full snapshot of admitted ranges and credits. Each revision
 includes the net usage and coverage for the resulting union. SQLite
@@ -108,6 +119,10 @@ order. This also clears temporary gaps when later evidence explains the entire
 snapshot interval. Replaying the same evidence and selection reuses the same
 revision. Preview uses the supplied slice, while import can also use the target
 Run's earlier admissions.
+
+A Run that declares missing usage or response records leaves task-wide coverage
+incomplete. The report preserves observed usage and request counts from recorded
+Runs. Timing and tool status gaps preserve independently known token totals.
 
 Keep the same lower bound, source and producer on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.

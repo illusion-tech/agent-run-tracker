@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::adapters::codex::{
     DESKTOP_COVERAGE_CONFIRMATION_SUFFIX, DESKTOP_COVERAGE_SUFFIX, DESKTOP_SOURCE,
-    complete_summary_usage,
+    complete_summary_usage, desktop_request_identity,
 };
 use crate::dedup::{CounterStreamDiffer, tool_time_stats};
 use crate::fs_atomic::{
@@ -25,6 +25,7 @@ use crate::run_id::validate_run_id;
 use crate::schema::{
     Completeness, CounterStreamKey, EventEnvelope, EventPayload, MetricMode, MetricScope,
     NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
+    has_declared_usage_gap,
 };
 
 /// 已通过脱敏与幂等冲突预检、待落盘的 Run 追加批次。
@@ -736,7 +737,8 @@ impl TelemetryDb {
                     cache_read_input_tokens INTEGER,
                     cache_write_input_tokens INTEGER,
                     output_tokens INTEGER,
-                    reasoning_output_tokens INTEGER
+                    reasoning_output_tokens INTEGER,
+                    metadata_revision INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS tool_calls (
                     tool_call_id TEXT PRIMARY KEY,
@@ -782,7 +784,12 @@ impl TelemetryDb {
                     PRIMARY KEY (run_id, original_oid)
                 );
                 CREATE TEMP VIEW projected_requests AS
-                    SELECT r.* FROM requests r
+                    SELECT r.request_id, r.run_id, r.native_message_id, r.source, r.model_id,
+                           r.effective_effort, r.scope, r.metric_mode, r.completeness,
+                           r.gap_reason, r.missing_initial_baseline, r.request_latency_ms,
+                           r.run_api_duration_ms, r.cost_usd, r.input_tokens, r.cache_read_input_tokens,
+                           r.cache_write_input_tokens, r.output_tokens, r.reasoning_output_tokens
+                    FROM requests r
                     WHERE NOT (r.source = 'codex_desktop_jsonl' AND r.scope = 'run_self' AND EXISTS (
                         SELECT 1 FROM desktop_usage d WHERE d.run_id = r.run_id
                           AND instr(r.request_id, d.run_id || ':codex_desktop_jsonl:' || d.producer || ':ord:') = 1
@@ -812,7 +819,21 @@ impl TelemetryDb {
                     FROM runs r LEFT JOIN grouped g ON r.run_id = g.run_id;
                 ",
             )
-            .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))
+            .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))?;
+        let has_metadata_revision = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = 'metadata_revision')",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).map_err(|err| format!("检查 SQLite 响应归属版本失败: {err}"))?;
+        if !has_metadata_revision {
+            self.conn
+                .execute(
+                    "ALTER TABLE requests ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|err| format!("更新 SQLite 响应归属版本失败: {err}"))?;
+        }
+        Ok(())
     }
 
     fn load_persisted_baselines(&mut self) -> Result<(), String> {
@@ -892,7 +913,14 @@ impl TelemetryDb {
     /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差并持久化基线。
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
-        for event in events {
+        // Register each Run before applying its ending and coverage fields.
+        let starts =
+            |event: &&EventEnvelope| matches!(event.payload, EventPayload::RunStarted { .. });
+        for event in events
+            .iter()
+            .filter(starts)
+            .chain(events.iter().filter(|event| !starts(event)))
+        {
             let changed = self
                 .conn
                 .execute(
@@ -1099,6 +1127,8 @@ impl TelemetryDb {
                     }
                 };
 
+                let metadata_revision =
+                    desktop_request_identity(event).map_or(0, |(_, revision)| revision);
                 self.conn
                     .execute(
                         "INSERT OR IGNORE INTO requests (
@@ -1106,8 +1136,15 @@ impl TelemetryDb {
                             scope, metric_mode, completeness, gap_reason, missing_initial_baseline,
                             request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
-                            output_tokens, reasoning_output_tokens
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                            output_tokens, reasoning_output_tokens, metadata_revision
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                        ON CONFLICT(request_id) DO UPDATE SET
+                            model_id = excluded.model_id,
+                            effective_effort = excluded.effective_effort,
+                            completeness = excluded.completeness,
+                            gap_reason = excluded.gap_reason,
+                            metadata_revision = excluded.metadata_revision
+                        WHERE excluded.metadata_revision > requests.metadata_revision",
                         params![
                             request_id,
                             event.run_id,
@@ -1128,6 +1165,7 @@ impl TelemetryDb {
                             effective_usage.cache_write_input_tokens.map(|v| v as i64),
                             effective_usage.output_tokens.map(|v| v as i64),
                             effective_usage.reasoning_output_tokens.map(|v| v as i64),
+                            metadata_revision,
                         ],
                     )
                     .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
@@ -1575,6 +1613,7 @@ impl TelemetryDb {
             status: Option<String>,
             completeness: Option<String>,
             gap_reason: Option<String>,
+            missing_usage: bool,
             wall_time_ms: Option<u64>,
             summary_scope: Option<String>,
             summary_usage: NormalizedUsage,
@@ -1586,13 +1625,14 @@ impl TelemetryDb {
                 "SELECT run_id, parent_run_id, role, status, coverage, coverage_reason,
                         run_wall_time_ms, summary_scope,
                         summary_input_tokens, summary_cache_read, summary_cache_write,
-                        summary_output_tokens, summary_reasoning
+                        summary_output_tokens, summary_reasoning, gap_reason
                  FROM run_coverage WHERE task_id = ?1 ORDER BY run_id ASC",
             )
             .map_err(|err| format!("准备 runs 查询失败: {err}"))?;
 
         let runs: Vec<RunRow> = stmt
             .query_map(params![task_id], |row| {
+                let declared_gap: Option<String> = row.get(13)?;
                 Ok(RunRow {
                     run_id: row.get(0)?,
                     parent_run_id: row.get(1)?,
@@ -1600,6 +1640,7 @@ impl TelemetryDb {
                     status: row.get(3)?,
                     completeness: row.get(4)?,
                     gap_reason: row.get(5)?,
+                    missing_usage: has_declared_usage_gap(declared_gap.as_deref()),
                     wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
                     summary_scope: row.get(7)?,
                     summary_usage: NormalizedUsage {
@@ -1895,6 +1936,9 @@ impl TelemetryDb {
         let any_included_missing_baseline = included_run_ids
             .iter()
             .any(|id| run_has_missing_baseline.contains(id));
+        let missing_task_usage = runs
+            .iter()
+            .any(|run| run.missing_usage && !suppressed_descendants.contains(run.run_id.as_str()));
 
         let observed_input_tokens = sum_opt(|u| u.input_tokens);
         let observed_output_tokens = sum_opt(|u| u.output_tokens);
@@ -1905,7 +1949,7 @@ impl TelemetryDb {
             );
         }
         let full_total = |field: fn(&NormalizedUsage) -> Option<u64>| -> Option<u64> {
-            if any_included_missing_baseline || usages_to_sum.is_empty() {
+            if missing_task_usage || any_included_missing_baseline || usages_to_sum.is_empty() {
                 return None;
             }
             usages_to_sum.iter().map(|u| field(&u.complete)).sum()
@@ -2016,7 +2060,8 @@ impl TelemetryDb {
 
         let request_count_known = single_model_requests > 0
             && run_level_usage_summaries == 0
-            && cumulative_turn_snapshots == 0;
+            && cumulative_turn_snapshots == 0
+            && !runs.iter().any(|run| run.missing_usage);
         let request_latency_known =
             request_count_known && observed_request_latency_count == single_model_requests;
         if single_model_requests == 0 && run_level_usage_summaries > 0 {
