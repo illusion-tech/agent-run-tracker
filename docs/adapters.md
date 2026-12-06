@@ -92,13 +92,17 @@ is still supported. This includes admissions whose entire usage comes from
 individual responses. A new summary with only coverage gaps invalidates
 previously known request-count coverage. With no prior usage or request-count
 claim to invalidate, independent tool records can still be imported.
+A response claims one request in its source and Run even when its input and
+output token counts are zero.
 
 For a given Run and producer, each import joins its selected range with the
 ranges previously admitted to that Run. A `desktop_usage` record with
-`update = "delta"` appends newly admitted ranges and new or changed credits.
-A credit's identity uses its kind, snapshot position, and token field. Earlier
-records without `update` supply a full snapshot of the admitted ranges and
-credits. Each revision includes the net usage for the resulting union. SQLite
+`update = "delta"` appends newly admitted ranges and counter measurements.
+Measurements retain the source snapshot position and token field as responses
+arrive and attribution is recomputed. Earlier attributed credits can be
+verified against their original measurement intervals. Records without
+`update` supply a full snapshot of admitted ranges and credits. Each revision
+includes the net usage and coverage for the resulting union. SQLite
 rebuilds use the highest revision for reported usage independently of event
 order. This also clears temporary gaps when later evidence explains the entire
 snapshot interval. Replaying the same evidence and selection reuses the same
