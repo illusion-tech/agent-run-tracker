@@ -1,0 +1,682 @@
+//! The data-repository write transaction: the one way to append Run records.
+//!
+//! [`DataRepo::begin`] names one Run, takes the data-repo ingest lock,
+//! refreshes the local catalog and opens the Run file under its lock. A
+//! transaction writes exactly one Run, because only appending to one file is
+//! atomic; the transaction itself is the opened Run, so no handle can outlive
+//! it. It stages batches and commits once:
+//!
+//! - staging applies the shared record rules, compares replays with the
+//!   records already present, adds anchor evidence, checks claims against
+//!   the other Run files, and checks the Run's records against each other;
+//! - staged batches are private, and [`RunTxn::commit`] consumes the
+//!   transaction, so a batch cannot be changed or committed twice, and a
+//!   failed commit leaves the file as it was;
+//! - a thread holds at most one transaction, and other threads and processes
+//!   wait for it.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+
+use crate::catalog::{Catalog, CatalogError, same_file};
+use crate::fs_atomic::{
+    IngestLock, SingleWriterLock, append_bytes_atomic, check_original, replace_verified,
+};
+use crate::identity::{self, DesktopRecord, RecordKey};
+use crate::layout::{
+    ReadLayout, Section, check_record_destination, pr_file_path, repo_key, repos_dir,
+    thousand_bucket, validate_year_month,
+};
+use crate::rules::{RunChecker, Violation, describe, owned_elsewhere, record_violations};
+use crate::run_id::validate_run_id;
+use crate::schema::{EVENT_SCHEMA_VERSION, EventEnvelope, PrSyncRecord, TaskClosureRecord};
+use crate::store::parse_pr_source;
+
+/// Why a write did not happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// The records break an invariant; retrying the same input fails again.
+    Validation(String),
+    /// The data repository could not be read, locked or written.
+    Runtime(String),
+}
+
+impl WriteError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Validation(message) | Self::Runtime(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl From<WriteError> for String {
+    fn from(err: WriteError) -> Self {
+        match err {
+            WriteError::Validation(message) | WriteError::Runtime(message) => message,
+        }
+    }
+}
+
+fn runtime(message: String) -> WriteError {
+    WriteError::Runtime(message)
+}
+
+fn rejected(violations: &[Violation]) -> WriteError {
+    WriteError::Validation(describe(violations))
+}
+
+/// One Run file in the standard layout.
+#[derive(Clone, Copy, Debug)]
+pub struct RunRef<'a> {
+    pub repo: &'a str,
+    pub month: &'a str,
+    pub run_id: &'a str,
+}
+
+/// How a transaction opens a Run file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOpen {
+    /// A new Run: the file must not exist yet.
+    Create,
+    /// A recorded Run: the file must exist; a moved directory is never rebuilt.
+    Existing,
+    /// Append to the Run, creating its file if needed.
+    CreateOrAppend,
+}
+
+/// Outcome of staging one batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageReport {
+    pub written: usize,
+    pub skipped_duplicates: usize,
+}
+
+/// Outcome of a committed transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitReport {
+    pub path: PathBuf,
+    pub created: bool,
+    pub written: usize,
+    pub skipped_duplicates: usize,
+}
+
+/// A data repository as a write target.
+#[derive(Clone, Debug)]
+pub struct DataRepo {
+    root: PathBuf,
+}
+
+impl DataRepo {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Begin a write transaction on one Run.
+    ///
+    /// A transaction writes exactly one Run file, because only appending to
+    /// one file is atomic. The transaction is the opened Run: nothing that
+    /// names it can outlive the transaction.
+    ///
+    /// # Errors
+    /// Fails when this thread already holds a transaction on this data repo,
+    /// when another holder keeps the lock for 30 seconds, when part of the
+    /// data repo cannot be read, when the target is invalid or does not
+    /// satisfy `mode`, and when the Run holds records of another contract.
+    pub fn begin(&self, target: RunRef<'_>, mode: RunOpen) -> Result<RunTxn<'_>, WriteError> {
+        let state = local_state_dir(&self.root).map_err(runtime)?;
+        let lock = IngestLock::acquire(
+            &state.join("ingest.lock"),
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(runtime)?;
+        let catalog = Catalog::open_complete(&self.root, &state).map_err(|err| match err {
+            CatalogError::Invalid(message) => WriteError::Validation(message),
+            other => runtime(other.message()),
+        })?;
+        let run = OpenRun::open(&self.root, target, mode)?;
+        Ok(RunTxn {
+            catalog,
+            run,
+            _lock: lock,
+            _repo: PhantomData,
+            _thread: PhantomData,
+        })
+    }
+
+    /// Append one batch to a Run in its own transaction.
+    ///
+    /// # Errors
+    /// Returns the staging or commit error.
+    pub fn append(
+        &self,
+        target: RunRef<'_>,
+        events: &[EventEnvelope],
+    ) -> Result<CommitReport, WriteError> {
+        let mut txn = self.begin(target, RunOpen::CreateOrAppend)?;
+        txn.stage(events)?;
+        Ok(txn.commit()?.into_report())
+    }
+}
+
+struct OpenRun {
+    path: PathBuf,
+    run_id: String,
+    contents: String,
+    existed: bool,
+    mode: RunOpen,
+    records: Vec<EventEnvelope>,
+    known: HashMap<String, usize>,
+    baseline: Option<usize>,
+    staged: Vec<EventEnvelope>,
+    skipped: usize,
+    _lock: SingleWriterLock,
+}
+
+impl OpenRun {
+    /// Open a Run file under its file lock and read its records.
+    fn open(root: &Path, target: RunRef<'_>, mode: RunOpen) -> Result<Self, WriteError> {
+        let path = resolve_run_file(root, target.repo, target.month, target.run_id)
+            .map_err(WriteError::Validation)?;
+        let lock_path = lock_for_run(&path, target.run_id);
+        let lock = match mode {
+            RunOpen::Existing => SingleWriterLock::in_existing_dir(&lock_path)
+                .map_err(|err| runtime(format!("{err}，请核对数据仓分支与 Run 锁")))?,
+            RunOpen::Create | RunOpen::CreateOrAppend => {
+                SingleWriterLock::acquire(&lock_path).map_err(runtime)?
+            }
+        };
+        let unavailable = |err: std::io::Error| {
+            runtime(format!(
+                "原始记录 {} 不可用，请核对数据仓分支后重试: {err}",
+                path.display()
+            ))
+        };
+        let (existed, contents) = match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(runtime(format!("原始记录 {} 不是普通文件", path.display())));
+            }
+            Ok(_) if mode == RunOpen::Create => {
+                return Err(WriteError::Validation(format!(
+                    "Run {} 的文件已存在，拒绝覆盖",
+                    target.run_id
+                )));
+            }
+            Ok(_) => (true, fs::read_to_string(&path).map_err(unavailable)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && mode != RunOpen::Existing => {
+                (false, String::new())
+            }
+            Err(err) => return Err(unavailable(err)),
+        };
+        let mut records = Vec::new();
+        let mut known = HashMap::new();
+        for (idx, line) in contents.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event: EventEnvelope = serde_json::from_str(line).map_err(|err| {
+                WriteError::Validation(format!(
+                    "解析已有 JSONL {} 第 {} 行失败: {err}",
+                    path.display(),
+                    idx + 1
+                ))
+            })?;
+            if event.schema_version != EVENT_SCHEMA_VERSION {
+                return Err(WriteError::Validation(format!(
+                    "{} 第 {} 行为 schema_version {}，当前仅支持 {EVENT_SCHEMA_VERSION}；请从原始日志重新采集该 Run (unsupported_schema_version)",
+                    path.display(),
+                    idx + 1,
+                    event.schema_version
+                )));
+            }
+            known.insert(event.ingest_event_id.clone(), records.len());
+            records.push(event);
+        }
+        Ok(Self {
+            path,
+            run_id: target.run_id.to_owned(),
+            contents,
+            existed,
+            mode,
+            records,
+            known,
+            baseline: None,
+            staged: Vec::new(),
+            skipped: 0,
+            _lock: lock,
+        })
+    }
+
+    fn record(&self, id: &str) -> Option<&EventEnvelope> {
+        let idx = *self.known.get(id)?;
+        self.records
+            .get(idx)
+            .or_else(|| self.staged.get(idx - self.records.len()))
+    }
+
+    fn all(&self) -> impl Iterator<Item = &EventEnvelope> {
+        self.records.iter().chain(&self.staged)
+    }
+
+    fn checker<'a>(&'a self, extra: impl IntoIterator<Item = &'a EventEnvelope>) -> RunChecker {
+        let mut checker = RunChecker::new(&self.run_id);
+        for (idx, event) in self.all().chain(extra).enumerate() {
+            checker.push(idx + 1, event);
+        }
+        checker
+    }
+}
+
+/// A write transaction on one Run of a data repository. It stays on the
+/// thread that began it.
+pub struct RunTxn<'r> {
+    catalog: Catalog,
+    run: OpenRun,
+    /// Declared last, so it is dropped last: the Run lock and the catalog
+    /// are released before the next writer can take the ingest lock.
+    _lock: IngestLock,
+    _repo: PhantomData<&'r DataRepo>,
+    _thread: PhantomData<*const ()>,
+}
+
+impl<'r> RunTxn<'r> {
+    /// The Run file's content as read under its lock.
+    pub fn contents(&self) -> &str {
+        &self.run.contents
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.run.path
+    }
+
+    /// Confirm that the Run file still holds the content read under its lock.
+    ///
+    /// # Errors
+    /// Fails when the file was moved or changed.
+    pub fn verify_unchanged(&self) -> Result<(), WriteError> {
+        check_original(&self.run.path, self.run.contents.as_bytes()).map_err(runtime)
+    }
+
+    /// The contents of the other Run files that hold records of one upstream
+    /// source anchor.
+    ///
+    /// # Errors
+    /// Fails when a listed Run file cannot be read.
+    pub fn records_with_anchor(
+        &self,
+        source: &str,
+        anchor: &str,
+    ) -> Result<Vec<String>, WriteError> {
+        self.catalog
+            .files_with_anchor(source, anchor)
+            .map_err(runtime)?
+            .into_iter()
+            .filter(|file| !same_file(file, &self.run.path))
+            .map(|file| {
+                fs::read_to_string(&file)
+                    .map_err(|err| runtime(format!("读取 {} 失败: {err}", file.display())))
+            })
+            .collect()
+    }
+
+    /// Stage a batch for the Run.
+    ///
+    /// # Errors
+    /// Rejects the whole batch when any record breaks a rule, conflicts with
+    /// a recorded fact, or claims what another Run holds.
+    pub fn stage(&mut self, events: &[EventEnvelope]) -> Result<StageReport, WriteError> {
+        let open = &self.run;
+        for (idx, event) in events.iter().enumerate() {
+            let mut violations = record_violations(event);
+            if event.run_id != open.run_id {
+                violations.push(Violation {
+                    code: "run_id_mismatch",
+                    message: format!(
+                        "事件 run_id ({}) 与目标 run_id ({}) 不一致",
+                        event.run_id, open.run_id
+                    ),
+                });
+            }
+            if !violations.is_empty() {
+                return Err(WriteError::Validation(format!(
+                    "待写入批次第 {} 条: {}",
+                    idx + 1,
+                    describe(&violations)
+                )));
+            }
+        }
+
+        let (to_write, skipped) = replay(open, events)?;
+
+        for event in &to_write {
+            for claim in identity::claims(event) {
+                if let Some(owner) = self
+                    .catalog
+                    .other_owner(&claim, &open.path)
+                    .map_err(runtime)?
+                {
+                    return Err(rejected(&[owned_elsewhere(&claim, Some(&owner))]));
+                }
+            }
+        }
+
+        // The Run's records must stay consistent with each other.
+        let open = &mut self.run;
+        let baseline = match open.baseline {
+            Some(count) => count,
+            None => open.checker([]).finish().len(),
+        };
+        let found = open.checker(&to_write).finish();
+        if found.len() > baseline {
+            let found: Vec<Violation> = found.into_iter().map(|(_, v)| v).collect();
+            return Err(rejected(&found));
+        }
+
+        for event in &to_write {
+            open.known.insert(
+                event.ingest_event_id.clone(),
+                open.records.len() + open.staged.len(),
+            );
+            open.staged.push(event.clone());
+        }
+        open.skipped += skipped;
+        open.baseline = Some(baseline);
+        Ok(StageReport {
+            written: to_write.len(),
+            skipped_duplicates: skipped,
+        })
+    }
+
+    /// Append the staged records. The Run file is replaced atomically after
+    /// verifying that it still holds the content read under its lock, so a
+    /// failed commit leaves the file as it was.
+    ///
+    /// The returned value keeps every lock, so the caller can publish what
+    /// depends on the new records (for example an active Run pointer) or undo
+    /// a created file before another writer sees the data repo.
+    ///
+    /// # Errors
+    /// Fails when the Run file changed or cannot be written.
+    pub fn commit(self) -> Result<Committed<'r>, WriteError> {
+        let open = &self.run;
+        let mut tail = Vec::new();
+        if !open.staged.is_empty() && open.contents.as_bytes().last().is_some_and(|&c| c != b'\n') {
+            tail.push(b'\n');
+        }
+        for event in &open.staged {
+            serde_json::to_writer(&mut tail, event)
+                .map_err(|err| runtime(format!("序列化事件失败: {err}")))?;
+            tail.push(b'\n');
+        }
+        let creates = !open.existed && (!tail.is_empty() || open.mode == RunOpen::Create);
+        if open.existed && tail.is_empty() {
+            check_original(&open.path, open.contents.as_bytes()).map_err(runtime)?;
+        } else if open.existed {
+            append_bytes_atomic(&open.path, open.contents.as_bytes(), &tail).map_err(runtime)?;
+        } else if creates {
+            replace_verified(&open.path, &tail, None).map_err(runtime)?;
+        }
+        let report = CommitReport {
+            path: open.path.clone(),
+            created: creates,
+            written: open.staged.len(),
+            skipped_duplicates: open.skipped,
+        };
+        Ok(Committed { _txn: self, report })
+    }
+}
+
+/// A committed transaction. Its locks are released on drop.
+pub struct Committed<'r> {
+    _txn: RunTxn<'r>,
+    report: CommitReport,
+}
+
+impl Committed<'_> {
+    pub fn report(&self) -> &CommitReport {
+        &self.report
+    }
+
+    pub fn into_report(self) -> CommitReport {
+        self.report
+    }
+}
+
+/// Compare a batch with the Run's records: skip identical replays, keep a
+/// later anchor as evidence, reject different content under one identity.
+fn replay(
+    open: &OpenRun,
+    events: &[EventEnvelope],
+) -> Result<(Vec<EventEnvelope>, usize), WriteError> {
+    let mut to_write: Vec<EventEnvelope> = Vec::new();
+    let mut fresh: HashMap<String, usize> = HashMap::new();
+    let mut skipped = 0usize;
+    let mismatch = |id: &str| {
+        WriteError::Validation(format!(
+            "ingest_event_id 冲突: `{id}` 的上游会话与已知锚点不一致 (source_anchor_mismatch)"
+        ))
+    };
+    let lookup = |id: &str, to_write: &[EventEnvelope], fresh: &HashMap<String, usize>| {
+        fresh
+            .get(id)
+            .map(|&idx| to_write[idx].clone())
+            .or_else(|| open.record(id).cloned())
+    };
+    let covered: HashSet<String> = open
+        .all()
+        .map(|event| event.ingest_event_id.clone())
+        .collect();
+    for event in events {
+        let key = RecordKey::decode(&event.ingest_event_id)
+            .map_err(|err| WriteError::Validation(err.to_string()))?;
+        if let RecordKey::CodexDesktop {
+            anchor,
+            record: DesktopRecord::CoverageConfirmed { ordinal, run },
+        } = &key
+        {
+            let marker = RecordKey::CodexDesktop {
+                anchor: anchor.clone(),
+                record: DesktopRecord::Coverage {
+                    ordinal: *ordinal,
+                    run: run.clone(),
+                },
+            };
+            if !covered.contains(&marker.encode()) {
+                // A fresh Run built from the full file has no gap to retire.
+                continue;
+            }
+        }
+        let Some(existing) = lookup(&event.ingest_event_id, &to_write, &fresh) else {
+            fresh.insert(event.ingest_event_id.clone(), to_write.len());
+            to_write.push(event.clone());
+            continue;
+        };
+        if !existing.same_record(event) {
+            if let (Some(known), Some(new)) = (existing.source_anchor(), event.source_anchor())
+                && known != new
+            {
+                return Err(mismatch(&event.ingest_event_id));
+            }
+            return Err(WriteError::Validation(format!(
+                "ingest_event_id 冲突: `{}` 已存在但内容不一致（同一上游记录内容不一致：请检查是否改写了原日志或误用了 --source-anchor）",
+                event.ingest_event_id
+            )));
+        }
+        skipped += 1;
+        // Keep a later anchor for a record first written without one, so a
+        // third, different anchor is still a contradiction.
+        let evidence_id = RecordKey::AnchorEvidence(Box::new(key)).encode();
+        let known = existing.source_anchor().map(str::to_owned).or_else(|| {
+            lookup(&evidence_id, &to_write, &fresh)
+                .and_then(|evidence| evidence.source_anchor().map(str::to_owned))
+        });
+        match (known, event.source_anchor()) {
+            (Some(known), Some(new)) if known != new => {
+                return Err(mismatch(&event.ingest_event_id));
+            }
+            (None, Some(_)) => {
+                if let Some(evidence) = existing.anchor_evidence(event) {
+                    fresh.insert(evidence_id, to_write.len());
+                    to_write.push(evidence);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((to_write, skipped))
+}
+
+/// Directory for local, rebuildable state of one data repository: the ingest
+/// lock and the catalog. It ignores itself in Git and lies outside `data/`,
+/// so readers and `validate` never see it.
+pub(crate) fn local_state_dir(data_root: &Path) -> Result<PathBuf, String> {
+    let dir = data_root.join(".art");
+    fs::create_dir_all(&dir).map_err(|err| format!("创建 {} 失败: {err}", dir.display()))?;
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, "*\n")
+            .map_err(|err| format!("写入 {} 失败: {err}", ignore.display()))?;
+    }
+    Ok(dir)
+}
+
+/// 构造标准布局的 Run 路径，不访问磁盘。读写已有目录请使用 [`resolve_run_file`]。
+pub fn run_file_path(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> PathBuf {
+    repos_dir(data_repo_root)
+        .join(repo_name)
+        .join(Section::Runs.name())
+        .join(year_month)
+        .join(format!("{run_id}.jsonl"))
+}
+
+/// 校验输入并按分类目录的实际拼写定位 Run。取锁和写入共用此路径。
+pub fn resolve_run_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> Result<PathBuf, String> {
+    validate_run_id(run_id)?;
+    validate_year_month(year_month)?;
+    let repos = repos_dir(data_repo_root);
+    let repo = repos.join(repo_key(&repos, repo_name)?);
+    let file = Section::Runs
+        .dir(data_repo_root, &repo)?
+        .join(year_month)
+        .join(format!("{run_id}.jsonl"));
+    check_record_destination(data_repo_root, &file)?;
+    Ok(file)
+}
+
+fn lock_for_run(path: &Path, run_id: &str) -> PathBuf {
+    path.with_file_name(format!(".{run_id}.jsonl.lock"))
+}
+
+/// 构造标准布局的 Run 锁路径，不访问磁盘。
+pub fn run_write_lock_path(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> PathBuf {
+    lock_for_run(
+        &run_file_path(data_repo_root, repo_name, year_month, run_id),
+        run_id,
+    )
+}
+
+/// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入立即拒绝。
+pub fn acquire_run_write_lock(
+    data_repo_root: &Path,
+    repo_name: &str,
+    year_month: &str,
+    run_id: &str,
+) -> Result<SingleWriterLock, String> {
+    let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
+    SingleWriterLock::acquire(&lock_for_run(&path, run_id))
+}
+
+fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String> {
+    let repos = repos_dir(root);
+    let dir = repos.join(repo_key(&repos, key)?);
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("创建仓库目录 {} 失败: {err}", dir.display()))?;
+    // 并发创建目录时，以实际落盘的拼写为准。
+    if recorded != repo_key(&repos, key)? {
+        return Err(format!("记录的 repo 与仓库目录 {} 不一致", dir.display()));
+    }
+    Ok(dir)
+}
+
+/// 回填沿用读取时的仓库键与编号校验，并保留核验过的原文供原子替换前复核。
+fn previous_pr(root: &Path, path: &Path) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("无法核对 {}，{err}", path.display())),
+        Ok(meta) if !meta.is_file() => return Err(format!("{} 不是普通 PR 文件", path.display())),
+        Ok(_) => {}
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("无法读取原 PR 记录 {}，{err}", path.display()))?;
+    let repos = repos_dir(root);
+    parse_pr_source(&mut ReadLayout::new(&repos), path, &content)
+        .map_err(|err| format!("无法确认原记录的 repo 和 pr_number，拒绝替换。{err}"))?;
+    Ok(Some(content))
+}
+
+/// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
+pub fn write_pr_sync_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    record: &PrSyncRecord,
+) -> Result<PathBuf, String> {
+    let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
+    let prs = Section::Prs.dir(data_repo_root, &dir)?;
+    let path = pr_file_path(&prs, record.pr_number);
+    check_record_destination(data_repo_root, &path)?;
+    let original = previous_pr(data_repo_root, &path)?;
+    let text =
+        serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
+    replace_verified(
+        &path,
+        format!("{text}\n").as_bytes(),
+        original.as_deref().map(str::as_bytes),
+    )?;
+    Ok(path)
+}
+
+/// 将无 PR 工作项闭环记录写入 `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<n>.json`。
+pub fn write_task_closure_file(
+    data_repo_root: &Path,
+    repo_name: &str,
+    issue_number: u64,
+    record: &TaskClosureRecord,
+) -> Result<PathBuf, String> {
+    let bucket = thousand_bucket(issue_number);
+    let repo = record_dir(data_repo_root, repo_name, &record.repo)?;
+    let dir = Section::Tasks.dir(data_repo_root, &repo)?.join(bucket);
+    let path = dir.join(format!("task-{issue_number}.json"));
+    check_record_destination(data_repo_root, &path)?;
+    fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
+    let text = serde_json::to_string_pretty(record)
+        .map_err(|err| format!("序列化 Task 记录失败: {err}"))?;
+    fs::write(&path, format!("{text}\n")).map_err(|err| format!("写入 Task 记录失败: {err}"))?;
+    Ok(path)
+}

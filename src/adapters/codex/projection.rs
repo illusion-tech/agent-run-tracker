@@ -1,17 +1,18 @@
-//! Reconcile a producer's admitted intervals before replacing its Run summary.
+//! Reconcile a source anchor's admitted intervals before replacing its Run summary.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{
-    Completeness, DesktopCreditKind, DesktopUsageCredit, DesktopUsageUpdate, EventEnvelope,
-    EventPayload, MetricMode, MetricScope, NormalizedUsage, OrdinalRange, Provenance,
-    SCHEMA_VERSION, TokenField, has_declared_usage_gap,
+    Completeness, DesktopCreditKind, DesktopUsageCredit, DesktopUsageUpdate, EVENT_SCHEMA_VERSION,
+    EventEnvelope, EventPayload, MetricMode, MetricScope, NormalizedUsage, OrdinalRange,
+    Provenance, TokenField, has_declared_usage_gap,
 };
 
 use super::{
-    DESKTOP_SOURCE, DesktopFilter, Diagnostics, desktop_request_identity,
-    desktop_request_with_metadata, totals,
+    DESKTOP_SOURCE, DesktopFilter, Diagnostics, desktop_position, desktop_request_identity,
+    desktop_request_with_metadata, source_anchor, totals,
 };
+use crate::identity::{DesktopRecord, PublicAnchor, RecordKey};
 
 const OVERLAP: &str = "ambiguous_usage_overlap";
 
@@ -85,8 +86,8 @@ fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<
         else {
             continue;
         };
-        let producer = provenance.producer_instance_id.as_str();
-        let previous = latest.remove(producer);
+        let anchor = source_anchor(provenance);
+        let previous = latest.remove(anchor);
         let invalid = || format!("Codex Desktop 用量修订 {revision} 的证据或范围无效");
         let incremental = *update == DesktopUsageUpdate::Delta;
         if previous.as_ref().is_some_and(|old| old.number >= revision)
@@ -126,7 +127,7 @@ fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<
                         .is_some_and(|old| old.tokens > credit.tokens))
                 || (credit.kind != DesktopCreditKind::Delta
                     && measurements
-                        .insert((producer, key), credit)
+                        .insert((anchor, key), credit)
                         .is_some_and(|old| old != credit))
             {
                 return Err(invalid());
@@ -134,7 +135,7 @@ fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<
             known.insert(key, credit);
         }
         latest.insert(
-            producer,
+            anchor,
             Revision {
                 event,
                 number: revision,
@@ -220,19 +221,21 @@ impl Diagnostics {
         &mut self,
         filter: &DesktopFilter,
         run: &str,
-        producer: &str,
         existing: &str,
         incoming: &mut Vec<EventEnvelope>,
     ) -> Result<Option<EventEnvelope>, String> {
-        let (Some(source), Some(current)) = (&self.desktop_totals, self.current_range(filter))
-        else {
+        let (Some(source), Some(current), Some(anchor)) = (
+            &self.desktop_totals,
+            self.current_range(filter),
+            self.source_anchor.as_deref(),
+        ) else {
             return Ok(None);
         };
         let events = read_run(existing)?;
-        check_published_responses(source, &events, |id| id == producer)?;
-        self.refresh_request_metadata(producer, filter, &events, incoming)?;
+        check_published_responses(source, &events, |id| id == anchor)?;
+        self.refresh_request_metadata(anchor, filter, &events, incoming)?;
         let revisions = latest_revisions(&events)?;
-        let previous = revisions.get(producer);
+        let previous = revisions.get(anchor);
         let first = self.first_ordinal.unwrap_or(0);
         let source_last_ordinal = self.last_ordinal.unwrap_or(0);
         if let Some(previous) = previous
@@ -266,7 +269,7 @@ impl Diagnostics {
                         ..
                     } if provenance.source == DESKTOP_SOURCE
                         && provenance.scope == MetricScope::Request
-                        && provenance.producer_instance_id == producer =>
+                        && source_anchor(provenance) == anchor =>
                     {
                         Some((request_id, usage.observed_lower_bound()))
                     }
@@ -287,8 +290,7 @@ impl Diagnostics {
             .extend(gaps.iter().map(|reason| (*reason).to_owned()));
 
         if previous.is_none() {
-            let producers = BTreeSet::from([producer.to_owned()]);
-            self.check_existing_usage(&producers, Some(producer), existing)?;
+            self.check_existing_usage(true, existing)?;
             let legacy: Vec<_> = events
                 .iter()
                 .filter_map(|event| match &event.payload {
@@ -296,7 +298,7 @@ impl Diagnostics {
                         usage, provenance, ..
                     } if provenance.source == DESKTOP_SOURCE
                         && provenance.scope == MetricScope::RunSelf
-                        && provenance.producer_instance_id == producer =>
+                        && source_anchor(provenance) == anchor =>
                     {
                         Some(usage)
                     }
@@ -331,8 +333,15 @@ impl Diagnostics {
             .filter(|&number| i64::try_from(number).is_ok())
             .ok_or("Codex Desktop 修订序号溢出")?;
         Ok(Some(EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: format!("{DESKTOP_SOURCE}:{producer}:usage:{run}:{revision}"),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::CodexDesktop {
+                anchor: PublicAnchor::parse(anchor)?,
+                record: DesktopRecord::Usage {
+                    run: run.to_owned(),
+                    revision,
+                },
+            }
+            .encode(),
             native_event_id: None,
             run_id: run.to_owned(),
             recorded_at_ms: None,
@@ -345,7 +354,8 @@ impl Diagnostics {
                 usage,
                 provenance: Provenance {
                     source: DESKTOP_SOURCE.into(),
-                    producer_instance_id: producer.to_owned(),
+                    producer_instance_id: self.producer_instance_id.clone(),
+                    source_anchor: Some(anchor.to_owned()),
                     metric_mode: MetricMode::Delta,
                     scope: MetricScope::RunSelf,
                     completeness: if gap_reason.is_none() {
@@ -362,7 +372,7 @@ impl Diagnostics {
 
     fn refresh_request_metadata(
         &self,
-        producer: &str,
+        anchor: &str,
         filter: &DesktopFilter,
         published: &[EventEnvelope],
         incoming: &mut Vec<EventEnvelope>,
@@ -370,7 +380,7 @@ impl Diagnostics {
         let mut latest = BTreeMap::<u64, (i64, &EventEnvelope)>::new();
         for event in published {
             if let EventPayload::RequestCompleted { provenance, .. } = &event.payload
-                && provenance.producer_instance_id == producer
+                && source_anchor(provenance) == anchor
                 && let Some((ordinal, revision)) = desktop_request_identity(event)
                 && latest.get(&ordinal).is_none_or(|(old, _)| revision > *old)
             {
@@ -409,14 +419,15 @@ impl Diagnostics {
             {
                 raw_model_id.clone_from(old_raw);
             }
-            if &replayed == old {
+            if replayed.same_record(old) {
                 if filter.includes(ordinal) {
                     incoming.push(old.clone());
                 }
                 continue;
             }
             if current_revision <= revision
-                || desktop_request_with_metadata(old, current).as_ref() != Some(current)
+                || !desktop_request_with_metadata(old, current)
+                    .is_some_and(|merged| merged.same_record(current))
             {
                 return Err(format!(
                     "Codex Desktop 序号 {ordinal} 已发布响应归属冲突 ({OVERLAP})"
@@ -434,19 +445,20 @@ impl Diagnostics {
     pub fn check_other_desktop_usage(
         &self,
         filter: &DesktopFilter,
-        producers: &BTreeSet<String>,
         existing: &str,
     ) -> Result<(), String> {
-        let (Some(source), Some(current)) = (&self.desktop_totals, self.current_range(filter))
-        else {
+        let (Some(source), Some(current), Some(target)) = (
+            &self.desktop_totals,
+            self.current_range(filter),
+            self.source_anchor.as_deref(),
+        ) else {
             return Ok(());
         };
         let claims_source = source.overlaps_admission(current, &[current]);
         let first = self.first_ordinal.unwrap_or(0);
         let source_last = self.last_ordinal.unwrap_or(0);
         let events = read_run(existing)?;
-        let request_producers =
-            check_published_responses(source, &events, |id| producers.contains(id))?;
+        let request_anchors = check_published_responses(source, &events, |id| id == target)?;
         let declared_gap = events.iter().any(|event| {
             matches!(&event.payload, EventPayload::RunEnded { provenance, .. }
                 if has_declared_usage_gap(provenance.gap_reason.as_deref()))
@@ -455,25 +467,20 @@ impl Diagnostics {
             let EventPayload::ToolCallCompleted { provenance, .. } = &event.payload else {
                 continue;
             };
-            let producer = &provenance.producer_instance_id;
+            let anchor = source_anchor(provenance);
             if provenance.source == DESKTOP_SOURCE
-                && producers.contains(producer)
-                && event
-                    .ingest_event_id
-                    .strip_prefix(&format!("{DESKTOP_SOURCE}:{producer}:ord:"))
-                    .and_then(|ordinal| ordinal.parse().ok())
+                && anchor == target
+                && desktop_position(event, anchor)
                     .is_some_and(|ordinal| self.desktop_tool_ordinals.contains(&ordinal))
             {
-                return Err(format!(
-                    "Codex Desktop 工具调用已归属另一 Run 或 producer ({OVERLAP})"
-                ));
+                return Err(format!("Codex Desktop 工具调用已归属另一 Run ({OVERLAP})"));
             }
         }
-        for (producer, previous) in latest_revisions(&events)? {
-            if !producers.contains(producer) {
+        for (anchor, previous) in latest_revisions(&events)? {
+            if anchor != target {
                 continue;
             }
-            let had_requests = request_producers.contains(producer);
+            let had_requests = request_anchors.contains(anchor);
             let known_request_count = had_requests && !declared_gap;
             let must_preserve_bounds = known_request_count
                 || previous
@@ -512,7 +519,7 @@ impl Diagnostics {
             }
         }
         if claims_source {
-            self.check_existing_usage(producers, None, existing)?;
+            self.check_existing_usage(false, existing)?;
         }
         Ok(())
     }
@@ -521,9 +528,9 @@ impl Diagnostics {
 fn check_published_responses<'a>(
     source: &totals::Totals,
     events: &'a [EventEnvelope],
-    includes_producer: impl Fn(&str) -> bool,
+    includes_anchor: impl Fn(&str) -> bool,
 ) -> Result<BTreeSet<&'a str>, String> {
-    let mut producers = BTreeSet::new();
+    let mut anchors = BTreeSet::new();
     for event in events {
         let EventPayload::RequestCompleted {
             usage, provenance, ..
@@ -531,10 +538,10 @@ fn check_published_responses<'a>(
         else {
             continue;
         };
-        let producer = provenance.producer_instance_id.as_str();
+        let anchor = source_anchor(provenance);
         if provenance.source != DESKTOP_SOURCE
             || provenance.scope != MetricScope::Request
-            || !includes_producer(producer)
+            || !includes_anchor(anchor)
         {
             continue;
         }
@@ -544,9 +551,9 @@ fn check_published_responses<'a>(
                 "Codex Desktop 已发布的响应测量与当前日志不符 ({OVERLAP})"
             ));
         }
-        producers.insert(producer);
+        anchors.insert(anchor);
     }
-    Ok(producers)
+    Ok(anchors)
 }
 
 fn check_published_measurements(

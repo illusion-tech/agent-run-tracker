@@ -1,0 +1,158 @@
+//! Schemas of the caches that ART created before it marked them.
+//!
+//! Taken from the Git history of ART: each CREATE statement of the layouts
+//! written before `application_id` marked the caches, as SQLite stores it,
+//! with comments removed and whitespace collapsed, and the table names of
+//! each complete layout. New layouts are marked and never added here.
+
+use crate::cache_file::Earlier;
+
+pub(crate) const PROJECTION: Earlier = Earlier {
+    table_sets: &[
+        &[
+            "commit_links",
+            "counter_observations",
+            "desktop_usage",
+            "ingested_events",
+            "message_facts",
+            "pr_reviews",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "counter_observations",
+            "desktop_usage",
+            "ingested_events",
+            "pr_reviews",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "counter_stream_baselines",
+            "desktop_usage",
+            "duplicate_native_events",
+            "ingested_events",
+            "native_events",
+            "pr_reviews",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "counter_stream_baselines",
+            "desktop_usage",
+            "ingested_events",
+            "native_event_issues",
+            "native_events",
+            "pr_reviews",
+            "producer_links",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "counter_stream_baselines",
+            "desktop_usage",
+            "ingested_events",
+            "native_event_issues",
+            "native_events",
+            "pr_reviews",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "counter_stream_baselines",
+            "desktop_usage",
+            "ingested_events",
+            "pr_reviews",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "counter_stream_baselines",
+            "ingested_events",
+            "pr_reviews",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "counter_stream_baselines",
+            "ingested_events",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+        &[
+            "commit_links",
+            "ingested_events",
+            "requests",
+            "runs",
+            "tool_calls",
+        ],
+    ],
+    schema: &[
+        "CREATE INDEX counter_observations_by_stream ON counter_observations (stream_key_json)",
+        "CREATE INDEX message_facts_by_message ON message_facts (run_id, source, native_message_id)",
+        "CREATE TABLE commit_links ( run_id TEXT NOT NULL, original_oid TEXT NOT NULL, main_oid TEXT, pr_number INTEGER, link_role TEXT NOT NULL, unresolved_reason TEXT, PRIMARY KEY (run_id, original_oid) )",
+        "CREATE TABLE counter_observations ( ingest_event_id TEXT PRIMARY KEY, stream_key_json TEXT NOT NULL, request_id TEXT, run_id TEXT NOT NULL, order_ms INTEGER, fresh INTEGER NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER )",
+        "CREATE TABLE counter_observations ( ingest_event_id TEXT PRIMARY KEY, stream_key_json TEXT NOT NULL, request_id TEXT, run_id TEXT NOT NULL, order_ms INTEGER, fresh INTEGER NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER, share_json TEXT )",
+        "CREATE TABLE counter_stream_baselines ( stream_key_json TEXT PRIMARY KEY, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER )",
+        "CREATE TABLE desktop_usage ( run_id TEXT NOT NULL, producer TEXT NOT NULL, revision INTEGER NOT NULL, has_summary INTEGER NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER, PRIMARY KEY (run_id, producer) )",
+        "CREATE TABLE desktop_usage ( run_id TEXT NOT NULL, source_anchor TEXT NOT NULL, revision INTEGER NOT NULL, has_summary INTEGER NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER, PRIMARY KEY (run_id, source_anchor) )",
+        "CREATE TABLE duplicate_native_events ( ingest_event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, native_identity TEXT NOT NULL )",
+        "CREATE TABLE ingested_events ( ingest_event_id TEXT PRIMARY KEY )",
+        "CREATE TABLE message_facts ( ingest_event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, run_id TEXT NOT NULL, source TEXT NOT NULL, native_message_id TEXT NOT NULL, fact_json TEXT NOT NULL )",
+        "CREATE TABLE native_event_issues ( ingest_event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL )",
+        "CREATE TABLE native_events ( run_id TEXT NOT NULL, native_identity TEXT NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY (run_id, native_identity) )",
+        "CREATE TABLE native_events ( run_id TEXT NOT NULL, native_identity TEXT NOT NULL, ingest_event_id TEXT NOT NULL, PRIMARY KEY (run_id, native_identity) )",
+        "CREATE TABLE pr_reviews ( repo TEXT NOT NULL, pr_number INTEGER NOT NULL, task_id TEXT, review_rework_rounds INTEGER, PRIMARY KEY (repo, pr_number) )",
+        "CREATE TABLE producer_links ( run_id TEXT NOT NULL, producer TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (run_id, producer) )",
+        "CREATE TABLE requests ( request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, native_message_id TEXT, model_id TEXT NOT NULL, effective_effort TEXT, scope TEXT NOT NULL, completeness TEXT NOT NULL, request_latency_ms INTEGER NOT NULL, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER )",
+        "CREATE TABLE requests ( request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, native_message_id TEXT, model_id TEXT NOT NULL, effective_effort TEXT, scope TEXT NOT NULL, metric_mode TEXT NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, missing_initial_baseline INTEGER NOT NULL DEFAULT 0, request_latency_ms INTEGER, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER )",
+        "CREATE TABLE requests ( request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, native_message_id TEXT, source TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL, effective_effort TEXT, scope TEXT NOT NULL, metric_mode TEXT NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, missing_initial_baseline INTEGER NOT NULL DEFAULT 0, request_latency_ms INTEGER, run_api_duration_ms INTEGER, cost_usd REAL, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER )",
+        "CREATE TABLE requests ( request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, native_message_id TEXT, source TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL, effective_effort TEXT, scope TEXT NOT NULL, metric_mode TEXT NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, missing_initial_baseline INTEGER NOT NULL DEFAULT 0, request_latency_ms INTEGER, run_api_duration_ms INTEGER, cost_usd REAL, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER, metadata_revision INTEGER NOT NULL DEFAULT 0 )",
+        "CREATE TABLE requests ( request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, native_message_id TEXT, source TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL, effective_effort TEXT, scope TEXT NOT NULL, metric_mode TEXT NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, missing_initial_baseline INTEGER NOT NULL DEFAULT 0, request_latency_ms INTEGER, run_api_duration_ms INTEGER, cost_usd REAL, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER, metadata_revision INTEGER NOT NULL DEFAULT 0, producer_instance_id TEXT NOT NULL DEFAULT '', counter_stream_json TEXT, snapshot_json TEXT, baseline_mark INTEGER NOT NULL DEFAULT 0 )",
+        "CREATE TABLE requests ( request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, native_message_id TEXT, source TEXT NOT NULL DEFAULT '', source_anchor TEXT, model_id TEXT NOT NULL, effective_effort TEXT, scope TEXT NOT NULL, metric_mode TEXT NOT NULL, completeness TEXT NOT NULL, gap_reason TEXT, missing_initial_baseline INTEGER NOT NULL DEFAULT 0, request_latency_ms INTEGER, run_api_duration_ms INTEGER, cost_usd REAL, input_tokens INTEGER, cache_read_input_tokens INTEGER, cache_write_input_tokens INTEGER, output_tokens INTEGER, reasoning_output_tokens INTEGER, lo_input_tokens INTEGER, lo_cache_read_input_tokens INTEGER, lo_cache_write_input_tokens INTEGER, lo_output_tokens INTEGER, lo_reasoning_output_tokens INTEGER, metadata_revision INTEGER NOT NULL DEFAULT 0 )",
+        "CREATE TABLE runs ( run_id TEXT PRIMARY KEY, parent_run_id TEXT, session_id TEXT NOT NULL, task_id TEXT, role TEXT NOT NULL, harness_id TEXT NOT NULL, harness_version TEXT NOT NULL, status TEXT, started_at_ms INTEGER, ended_at_ms INTEGER, run_wall_time_ms INTEGER, completeness TEXT, gap_reason TEXT, summary_scope TEXT, summary_input_tokens INTEGER, summary_cache_read INTEGER, summary_cache_write INTEGER, summary_output_tokens INTEGER, summary_reasoning INTEGER )",
+        "CREATE TABLE tool_calls ( tool_call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, parent_tool_call_id TEXT, tool_name TEXT NOT NULL, tool_category TEXT NOT NULL, status TEXT NOT NULL, attempt_count INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER NOT NULL )",
+        "CREATE TABLE tool_calls ( tool_call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, parent_tool_call_id TEXT, tool_name TEXT NOT NULL, tool_category TEXT NOT NULL, status TEXT NOT NULL, attempt_count INTEGER NOT NULL, started_at_ms INTEGER, ended_at_ms INTEGER, completeness TEXT NOT NULL, gap_reason TEXT )",
+    ],
+};
+
+pub(crate) const CATALOG: Earlier = Earlier {
+    table_sets: &[
+        &["anchors", "claims", "files"],
+        &["anchors", "claims", "files", "streams"],
+    ],
+    schema: &[
+        "CREATE INDEX anchors_by_path ON anchors (path)",
+        "CREATE INDEX claims_by_path ON claims (path)",
+        "CREATE INDEX streams_by_path ON streams (path)",
+        "CREATE TABLE anchors ( source TEXT NOT NULL, anchor TEXT NOT NULL, path BLOB NOT NULL, PRIMARY KEY (source, anchor, path) )",
+        "CREATE TABLE claims ( key TEXT NOT NULL, path BLOB NOT NULL, PRIMARY KEY (key, path) )",
+        "CREATE TABLE files ( path BLOB PRIMARY KEY, len INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, file_id BLOB NOT NULL, changed_ns INTEGER NOT NULL )",
+        "CREATE TABLE files ( path BLOB PRIMARY KEY, len INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, file_id INTEGER NOT NULL, changed_ns INTEGER NOT NULL )",
+        "CREATE TABLE streams ( stream TEXT NOT NULL, path BLOB NOT NULL, PRIMARY KEY (stream, path) )",
+    ],
+};
+
+pub(crate) const OWNERSHIP: Earlier = Earlier {
+    table_sets: &[&["anchors", "claims", "files"]],
+    schema: &[
+        "CREATE TABLE anchors ( source TEXT NOT NULL, anchor TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (source, anchor, path) )",
+        "CREATE TABLE claims ( key TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (key, path) )",
+        "CREATE TABLE files ( path TEXT PRIMARY KEY, len INTEGER NOT NULL, mtime_ns INTEGER NOT NULL )",
+    ],
+};

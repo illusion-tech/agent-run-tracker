@@ -5,7 +5,41 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// PR and Task record contract version.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Run event contract version. v2 derives identity from upstream facts only.
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
+
+/// Public form of a source anchor: the upstream conversation, thread or
+/// session ID, or an explicit `--source-anchor`. Only a digest is published,
+/// so native IDs stay private while every machine derives the same value.
+pub fn public_source_anchor(source: &str, native: &str) -> String {
+    public_digest("src_", b"art-source-anchor-v2", source, native)
+}
+
+/// Public form of an execution stream ID: one run of a harness command that
+/// appends to an upstream thread. A resumed thread has several of them.
+pub fn public_execution_id(source: &str, execution: &str) -> String {
+    public_digest("exe_", b"art-execution-v2", source, execution)
+}
+
+fn public_digest(prefix: &str, domain: &[u8], source: &str, value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update([0]);
+    hasher.update(source.as_bytes());
+    hasher.update([0]);
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(prefix.len() + 32);
+    out.push_str(prefix);
+    for byte in &digest[..16] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,13 +144,19 @@ impl EffortTriple {
     }
 }
 
-/// 归一化五字段 Token 用量（未知必须记 `None`，绝不填 `0`）。
+/// 归一化 Token 用量：只记录上游实际披露的字段（未知必须记 `None`，绝不填 `0`）。
 ///
 /// 加总铁律：`total_tokens = input_tokens + output_tokens`。
 /// 缓存与 reasoning 均为子集，严禁与总量再次相加。
+///
+/// `input_tokens` 只记录上游披露的输入总量；`uncached_input_tokens` 是单独披露
+/// 的未缓存输入。未披露的总量不由适配器推导，而由投影在归属之后按来源语义统一
+/// 推导（[`crate::usage::Bounds::close`]）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedUsage {
     pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncached_input_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_write_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -128,17 +168,35 @@ impl NormalizedUsage {
         Some(self.input_tokens? + self.output_tokens?)
     }
 
+    /// The proven lower bound of each field, under the constraints that hold
+    /// for every source.
     pub(crate) fn observed_lower_bound(&self) -> Self {
-        Self {
-            input_tokens: self.input_tokens.or(self
-                .cache_read_input_tokens
-                .max(self.cache_write_input_tokens)),
-            output_tokens: self.output_tokens.or(self.reasoning_output_tokens),
-            ..self.clone()
-        }
+        crate::usage::Bounds::disclosed(self)
+            .close(crate::usage::Semantics::ANY)
+            .0
+            .lower_usage()
     }
 
     pub fn validate_subset_invariants(&self) -> Result<(), String> {
+        if let (Some(total), Some(uncached), Some(read), Some(write)) = (
+            self.input_tokens,
+            self.uncached_input_tokens,
+            self.cache_read_input_tokens,
+            self.cache_write_input_tokens,
+        ) && total != uncached + read + write
+        {
+            return Err(format!(
+                "input_tokens ({total}) 必须等于 uncached_input_tokens、cache_read_input_tokens 与 cache_write_input_tokens 之和 ({})",
+                uncached + read + write
+            ));
+        }
+        if let (Some(inp), Some(un)) = (self.input_tokens, self.uncached_input_tokens)
+            && un > inp
+        {
+            return Err(format!(
+                "uncached_input_tokens ({un}) 不得大于 input_tokens ({inp})"
+            ));
+        }
         if let (Some(inp), Some(cr)) = (self.input_tokens, self.cache_read_input_tokens)
             && cr > inp
         {
@@ -168,7 +226,11 @@ impl NormalizedUsage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub source: String,
+    /// Provenance only: never part of an identity or counter-stream comparison.
     pub producer_instance_id: String,
+    /// Public source anchor (see [`public_source_anchor`]); absent for lifecycle events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_anchor: Option<String>,
     pub metric_mode: MetricMode,
     pub scope: MetricScope,
     pub completeness: Completeness,
@@ -181,7 +243,8 @@ pub struct Provenance {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CounterStreamKey {
     pub source: String,
-    pub producer_instance_id: String,
+    /// Separates independent upstream counters, even with equal session and start time.
+    pub source_anchor: String,
     pub scope: String,
     pub owner_id: String,
     pub metric_name: String,
@@ -193,7 +256,7 @@ pub struct CounterStreamKey {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub schema_version: u32,
-    /// 采集事件幂等身份（来源无原生唯一 ID 时，由采集期固化的 `producer_instance_id` + 流位置构成）。
+    /// 采集事件幂等身份：原生事件 ID，或源锚点加逻辑记录序号；不含 producer 与字节偏移。
     pub ingest_event_id: String,
     /// 原生事件 ID（仅当来源接口提供真正唯一事件 ID 时保留，允许为 `null`）。
     #[serde(default)]
@@ -320,9 +383,12 @@ pub enum EventPayload {
         /// 运行级 API 耗时（如 Claude Code `result.duration_api_ms`），与单次 `request_latency_ms` 严格分离。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_api_duration_ms: Option<u64>,
+        /// 运行级耗时（如 Claude Code `result.duration_ms`），按上游原值保留，与单次 `request_latency_ms` 严格分离。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_duration_ms: Option<u64>,
         usage: NormalizedUsage,
         #[serde(default)]
-        raw_usage: Option<Value>,
+        raw_usage: Option<Box<Value>>,
         #[serde(default)]
         cost_usd: Option<f64>,
         #[serde(default)]
@@ -362,6 +428,13 @@ pub enum EventPayload {
         ended_at_ms: Option<i64>,
         provenance: Provenance,
     },
+    /// A source anchor learned for a record that was first written without
+    /// one. Records identified by native IDs need no anchor, so a later import
+    /// may corroborate it; any further anchor must agree with this one.
+    SourceAnchorEvidence {
+        record_id: String,
+        provenance: Provenance,
+    },
     CommitLinked {
         original_oid: String,
         #[serde(default)]
@@ -372,6 +445,88 @@ pub enum EventPayload {
         #[serde(default)]
         unresolved_reason: Option<String>,
     },
+}
+
+impl EventPayload {
+    fn provenance_mut(&mut self) -> Option<&mut Provenance> {
+        match self {
+            Self::RunStarted { provenance, .. }
+            | Self::RunEnded { provenance, .. }
+            | Self::RequestCompleted { provenance, .. }
+            | Self::DesktopUsage { provenance, .. }
+            | Self::SourceAnchorEvidence { provenance, .. }
+            | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
+            Self::CommitLinked { .. } => None,
+        }
+    }
+}
+
+impl EventPayload {
+    pub(crate) fn provenance(&self) -> Option<&Provenance> {
+        match self {
+            Self::RunStarted { provenance, .. }
+            | Self::RunEnded { provenance, .. }
+            | Self::RequestCompleted { provenance, .. }
+            | Self::DesktopUsage { provenance, .. }
+            | Self::SourceAnchorEvidence { provenance, .. }
+            | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
+            Self::CommitLinked { .. } => None,
+        }
+    }
+}
+
+impl EventEnvelope {
+    /// The upstream source anchor this record names, if any.
+    pub fn source_anchor(&self) -> Option<&str> {
+        self.payload.provenance()?.source_anchor.as_deref()
+    }
+
+    /// Evidence that corroborates `self` with the anchor `with` carries.
+    pub fn anchor_evidence(&self, with: &Self) -> Option<Self> {
+        let provenance = with.payload.provenance()?.clone();
+        provenance.source_anchor.as_ref()?;
+        let record = crate::identity::RecordKey::decode(&self.ingest_event_id).ok()?;
+        Some(Self {
+            schema_version: self.schema_version,
+            ingest_event_id: crate::identity::RecordKey::AnchorEvidence(Box::new(record)).encode(),
+            native_event_id: None,
+            run_id: self.run_id.clone(),
+            recorded_at_ms: None,
+            payload: EventPayload::SourceAnchorEvidence {
+                record_id: self.ingest_event_id.clone(),
+                provenance,
+            },
+        })
+    }
+}
+
+impl EventEnvelope {
+    /// The one fact comparison shared by the writer, replay checks and
+    /// `validate`. The producer is provenance only. A source anchor on a
+    /// record identified by native IDs is optional corroboration: a missing
+    /// anchor is compatible with a known one, two different anchors are not.
+    pub fn same_record(&self, other: &Self) -> bool {
+        let mut left = self.clone();
+        let mut right = other.clone();
+        let left_anchor = left
+            .payload
+            .provenance()
+            .and_then(|p| p.source_anchor.clone());
+        let right_anchor = right
+            .payload
+            .provenance()
+            .and_then(|p| p.source_anchor.clone());
+        let compatible = left_anchor.is_none() || right_anchor.is_none();
+        for event in [&mut left, &mut right] {
+            if let Some(provenance) = event.payload.provenance_mut() {
+                provenance.producer_instance_id.clear();
+                if compatible {
+                    provenance.source_anchor = None;
+                }
+            }
+        }
+        left == right
+    }
 }
 
 /// PR 合入后落盘到 `prs/<bucket>/pr-<n>.json` 的逐提交映射与验收摘要。

@@ -20,19 +20,31 @@ Changing a counter label cannot subtract earlier usage.
 
 ## Inspect before writing
 
-For a dedicated Codex CLI or Claude Code export, set `$adapter` to `codex` or
-`claude-code`. Inspect first.
+For a dedicated Codex CLI export, choose one stable execution ID for this
+`exec` or `exec resume` output and save it as `$exec`. Reuse it for every
+preview and replay of the same output, and never reuse it for another
+output. Only its digest is published. Inspect first.
 
 ```sh
-art --json ingest inspect "$adapter" --file "$log"
+art --json ingest inspect codex --file "$log" --execution-id "$exec"
+```
+
+For a Claude Code export, inspect without an execution ID.
+
+```sh
+art --json ingest inspect claude-code --file "$log"
 ```
 
 Require exit code 0, `ok: true`, no `redaction_violations` and plausible
 `events`, `requests` and `tools`. An empty parse does not establish coverage.
-Recheck `art --json run status` and import the same source.
+A Claude Code stream log without a final `result` publishes its streamed
+messages and open tools only with `--finalize`; add it to both commands only
+after the log stops growing. Recheck `art --json run status` and import the
+same source with the same options.
 
 ```sh
-art --json ingest "$adapter" --file "$log"
+art --json ingest codex --file "$log" --execution-id "$exec"
+art --json ingest claude-code --file "$log"
 ```
 
 For Codex Desktop, save the first position of this Run and its last position.
@@ -74,9 +86,11 @@ leave pending tool results deferred. Add `--finalize` to both commands only
 after the source session has ended.
 
 Verify the returned `run_id`, `events_written` and
-`events_skipped_duplicate`. An identical replay should add no events. Keep the
-same source path, options and private producer registry for retries. Moving
-the log or changing producer IDs can cause double counting. Stop on conflicts.
+`events_skipped_duplicate`. An identical replay should add no events, even
+from a moved or copied log or under another producer. Keep the same range,
+execution ID and finalization options for retries. A record that already
+belongs to another Run fails with `record_owned_by_other_run`; do not import
+it twice. Stop on conflicts.
 
 ## Finish once
 

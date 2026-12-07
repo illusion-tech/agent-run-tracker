@@ -19,22 +19,25 @@
 //! - 工具调用保留全部逻辑调用，其中 `update_focus` / `update_steps` 归类为 `tool_category = "ui_status"`。
 //! - 单个转录文件只覆盖当前会话自身（子 Agent 拥有独立 `conversationId` 与转录文件），
 //!   因此 `metric_mode = Delta`、`scope = RunSelf`。
-//! - `ingest_event_id` 锚定到 `(SOURCE_NAME, producer_instance_id, step_index)`，与字节偏移解耦，
-//!   重复追加导入幂等。
+//! - `ingest_event_id` 锚定到 `(SOURCE_NAME, 源锚点, step_index)`，与字节偏移和 producer 解耦，
+//!   重复追加导入幂等。源锚点为上游会话 ID（由调用方从转录目录或 `--source-anchor` 提供）。
 //! - 解析期仅提取白名单数值与枚举元数据，立即丢弃 `content` / `thinking` / `tool_calls[].args`，
 //!   确保通过公开数据仓脱敏红线。
+
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::adapters::parse_rfc3339_to_epoch_ms;
+use crate::adapters::{AnchorResolver, parse_rfc3339_to_epoch_ms};
+use crate::identity::{ANTIGRAVITY, AntigravityPart, RecordKey};
 use crate::schema::{
-    Completeness, EffortTriple, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    NormalizedUsage, Provenance, RunStatus, SCHEMA_VERSION, ToolStatus,
+    Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
 };
 
-pub const SOURCE_NAME: &str = "antigravity_transcript";
-pub const ADAPTER_VERSION: &str = "antigravity-transcript-0.1";
+pub const SOURCE_NAME: &str = ANTIGRAVITY;
+pub const ADAPTER_VERSION: &str = "antigravity-transcript-0.2";
 
 const KNOWN_EFFORT_SUFFIXES: &[&str] = &["minimal", "medium", "xhigh", "high", "low"];
 
@@ -159,15 +162,51 @@ struct ParsedStep {
     kind: ParsedStepKind,
 }
 
-/// 解析 Antigravity `transcript_full.jsonl`（或 `transcript.jsonl`）全文，产出脱敏契约 v1 事件。
+/// Antigravity stores each conversation under `brain/<conversation-id>/`
+/// with its transcript in `.system_generated/logs/`.
+fn conversation_id(file: &Path) -> Option<String> {
+    let logs = file.parent()?;
+    let generated = logs.parent()?;
+    let conversation = generated.parent()?;
+    let is_layout = logs.file_name()? == "logs"
+        && generated.file_name()? == ".system_generated"
+        && conversation.parent()?.file_name()? == "brain";
+    is_layout
+        .then(|| conversation.file_name()?.to_str().map(str::to_owned))
+        .flatten()
+}
+
+/// 从转录文件的规范化路径读取原生 conversation ID，并按与其他适配器相同的规则核对
+/// `--source-anchor`。目录外的副本须显式给出锚点。
+///
+/// # Errors
+/// 显式锚点与目录中的 conversation ID 矛盾时返回 `source_anchor_mismatch`。
+pub fn resolve_source_anchor(
+    file: &Path,
+    explicit: Option<&str>,
+) -> Result<Option<String>, String> {
+    let resolved = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let mut resolver = AnchorResolver::new(SOURCE_NAME, explicit);
+    match conversation_id(&resolved) {
+        Some(native) => {
+            resolver.observe(&native)?;
+            Ok(Some(native))
+        }
+        None => Ok(explicit.map(str::to_owned)),
+    }
+}
+
+/// 解析 Antigravity `transcript_full.jsonl`（或 `transcript.jsonl`）全文，产出脱敏契约 v2 事件。
 pub fn parse_antigravity_jsonl(
     run_id: &str,
     producer_instance_id: &str,
+    source_anchor: Option<&str>,
     jsonl_content: &str,
 ) -> Result<Vec<EventEnvelope>, String> {
     parse_antigravity_jsonl_with_filter(
         run_id,
         producer_instance_id,
+        source_anchor,
         jsonl_content,
         &AntigravityFilter::default(),
     )
@@ -177,9 +216,11 @@ pub fn parse_antigravity_jsonl(
 pub fn parse_antigravity_jsonl_with_filter(
     run_id: &str,
     producer_instance_id: &str,
+    source_anchor: Option<&str>,
     jsonl_content: &str,
     filter: &AntigravityFilter,
 ) -> Result<Vec<EventEnvelope>, String> {
+    let anchor_result = AnchorResolver::new(SOURCE_NAME, source_anchor).public();
     let mut steps = Vec::new();
     let mut byte_offset: usize = 0;
 
@@ -310,6 +351,7 @@ pub fn parse_antigravity_jsonl_with_filter(
                     .map(|u| u + cache_read_tokens.unwrap_or(0) + cache_write_tokens.unwrap_or(0));
                 let usage = NormalizedUsage {
                     input_tokens: normalized_input,
+                    uncached_input_tokens: None,
                     cache_read_input_tokens: *cache_read_tokens,
                     cache_write_input_tokens: *cache_write_tokens,
                     output_tokens: *output_tokens,
@@ -367,13 +409,17 @@ pub fn parse_antigravity_jsonl_with_filter(
                     (Completeness::Partial, Some(gap_reasons.join(",")))
                 };
 
-                let request_id = format!("{run_id}:{producer_instance_id}:step:{planner_step}");
+                let anchor = anchor_result.clone()?;
+                let request_key = RecordKey::Antigravity {
+                    anchor: anchor.clone(),
+                    step: planner_step,
+                    part: AntigravityPart::Request,
+                };
+                let request_id = request_key.entity(run_id);
 
                 events.push(EventEnvelope {
-                    schema_version: SCHEMA_VERSION,
-                    ingest_event_id: format!(
-                        "{SOURCE_NAME}:{producer_instance_id}:step:{planner_step}"
-                    ),
+                    schema_version: EVENT_SCHEMA_VERSION,
+                    ingest_event_id: request_key.encode(),
                     native_event_id: None,
                     run_id: run_id.to_string(),
                     recorded_at_ms: planner_ended_at_ms.or(planner_started_at_ms),
@@ -394,14 +440,16 @@ pub fn parse_antigravity_jsonl_with_filter(
                         ended_at_ms: planner_ended_at_ms,
                         request_latency_ms,
                         run_api_duration_ms: None,
+                        run_duration_ms: None,
                         usage,
-                        raw_usage,
+                        raw_usage: raw_usage.map(Box::new),
                         cost_usd: None,
                         cost_basis: None,
                         counter_stream: None,
                         provenance: Provenance {
                             source: SOURCE_NAME.to_string(),
                             producer_instance_id: producer_instance_id.to_string(),
+                            source_anchor: Some(anchor.to_string()),
                             metric_mode: MetricMode::Delta,
                             scope: MetricScope::RunSelf,
                             completeness: req_completeness,
@@ -413,8 +461,14 @@ pub fn parse_antigravity_jsonl_with_filter(
 
                 for (tool_idx, tool_name) in tool_names.iter().enumerate() {
                     let tool_category = classify_tool_category(tool_name).to_string();
+                    let index = u64::try_from(tool_idx).unwrap_or(u64::MAX);
                     if let Some(&g_idx) = paired_generics.get(tool_idx) {
                         let g_step = steps[g_idx].step_index;
+                        let tool_key = RecordKey::Antigravity {
+                            anchor: anchor.clone(),
+                            step: g_step,
+                            part: AntigravityPart::Tool { index },
+                        };
                         let g_created = steps[g_idx].created_at_ms;
                         let (g_status, header_created, header_completed, command_failed) =
                             match &steps[g_idx].kind {
@@ -443,17 +497,13 @@ pub fn parse_antigravity_jsonl_with_filter(
                             };
 
                         events.push(EventEnvelope {
-                            schema_version: SCHEMA_VERSION,
-                            ingest_event_id: format!(
-                                "{SOURCE_NAME}:{producer_instance_id}:step:{g_step}:tool:{tool_idx}"
-                            ),
+                            schema_version: EVENT_SCHEMA_VERSION,
+                            ingest_event_id: tool_key.encode(),
                             native_event_id: None,
                             run_id: run_id.to_string(),
                             recorded_at_ms: ended_at_ms.or(started_at_ms),
                             payload: EventPayload::ToolCallCompleted {
-                                tool_call_id: format!(
-                                    "{run_id}:{producer_instance_id}:step:{g_step}:tool:{tool_idx}"
-                                ),
+                                tool_call_id: tool_key.entity(run_id),
                                 native_item_id: Some(format!(
                                     "step:{planner_step}:tool:{tool_idx}"
                                 )),
@@ -468,6 +518,7 @@ pub fn parse_antigravity_jsonl_with_filter(
                                 provenance: Provenance {
                                     source: SOURCE_NAME.to_string(),
                                     producer_instance_id: producer_instance_id.to_string(),
+                                    source_anchor: Some(anchor.to_string()),
                                     metric_mode: MetricMode::Delta,
                                     scope: MetricScope::RunSelf,
                                     completeness,
@@ -478,19 +529,22 @@ pub fn parse_antigravity_jsonl_with_filter(
                         });
                     } else {
                         // 工具调用缺少对应的 GENERIC 结果（如会话中断或日志截断），保留 partial 事实。
+                        let tool_key = RecordKey::Antigravity {
+                            anchor: anchor.clone(),
+                            step: planner_step,
+                            part: AntigravityPart::DanglingTool { index },
+                        };
                         events.push(EventEnvelope {
-                            schema_version: SCHEMA_VERSION,
-                            ingest_event_id: format!(
-                                "{SOURCE_NAME}:{producer_instance_id}:step:{planner_step}:dangling_tool:{tool_idx}"
-                            ),
+                            schema_version: EVENT_SCHEMA_VERSION,
+                            ingest_event_id: tool_key.encode(),
                             native_event_id: None,
                             run_id: run_id.to_string(),
                             recorded_at_ms: planner_started_at_ms,
                             payload: EventPayload::ToolCallCompleted {
-                                tool_call_id: format!(
-                                    "{run_id}:{producer_instance_id}:step:{planner_step}:dangling_tool:{tool_idx}"
-                                ),
-                                native_item_id: Some(format!("step:{planner_step}:tool:{tool_idx}")),
+                                tool_call_id: tool_key.entity(run_id),
+                                native_item_id: Some(format!(
+                                    "step:{planner_step}:tool:{tool_idx}"
+                                )),
                                 request_id: Some(request_id.clone()),
                                 parent_tool_call_id: None,
                                 tool_name: tool_name.clone(),
@@ -502,6 +556,7 @@ pub fn parse_antigravity_jsonl_with_filter(
                                 provenance: Provenance {
                                     source: SOURCE_NAME.to_string(),
                                     producer_instance_id: producer_instance_id.to_string(),
+                                    source_anchor: Some(anchor.to_string()),
                                     metric_mode: MetricMode::Delta,
                                     scope: MetricScope::RunSelf,
                                     completeness: Completeness::Partial,

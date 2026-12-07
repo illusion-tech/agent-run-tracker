@@ -350,3 +350,97 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// Data-repo ingest lock held through an operating-system file lock, so the
+/// operating system releases it when the holder exits, even after a crash.
+/// The lock file stays in place; only the lock on it matters.
+///
+/// One guard serves one write transaction. A thread that already holds the
+/// lock cannot take it again: an independent transaction must not run inside
+/// another. Other threads and processes wait for the holder.
+#[derive(Debug)]
+pub struct IngestLock {
+    path: PathBuf,
+    owner: std::thread::ThreadId,
+    _file: fs::File,
+}
+
+/// Lock files held by threads of this process.
+static HELD_INGEST_LOCKS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn held_ingest_locks() -> std::sync::MutexGuard<'static, Vec<(PathBuf, std::thread::ThreadId)>> {
+    HELD_INGEST_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl IngestLock {
+    /// Wait up to `timeout` for the lock at `lock_path`.
+    ///
+    /// # Errors
+    /// Fails at once when this thread already holds the lock or the lock file
+    /// cannot be opened; contention fails only after `timeout`.
+    pub fn acquire(lock_path: &Path, timeout: std::time::Duration) -> Result<Self, String> {
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("创建锁目录 {} 失败: {err}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|err| format!("打开锁文件 {} 失败: {err}", lock_path.display()))?;
+        let path = fs::canonicalize(lock_path)
+            .map_err(|err| format!("解析锁文件 {} 失败: {err}", lock_path.display()))?;
+        let me = std::thread::current().id();
+        if held_ingest_locks()
+            .iter()
+            .any(|(held, owner)| *held == path && *owner == me)
+        {
+            return Err(format!(
+                "当前线程已有进行中的数据仓写入事务，请先提交或放弃它: {}",
+                lock_path.display()
+            ));
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(format!(
+                        "等待数据仓导入锁超时（{} 秒），另一导入仍在进行: {}",
+                        timeout.as_secs(),
+                        lock_path.display()
+                    ));
+                }
+                Err(fs::TryLockError::Error(err)) => {
+                    return Err(format!("锁定 {} 失败: {err}", lock_path.display()));
+                }
+            }
+        }
+        held_ingest_locks().push((path.clone(), me));
+        Ok(Self {
+            path,
+            owner: me,
+            _file: file,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IngestLock {
+    fn drop(&mut self) {
+        held_ingest_locks().retain(|(held, owner)| !(*held == self.path && *owner == self.owner));
+    }
+}

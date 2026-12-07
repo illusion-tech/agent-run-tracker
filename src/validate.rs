@@ -4,29 +4,22 @@
 //! 1. 先解析原始 `serde_json::Value`，执行禁止键名扫描与显式字段白名单校验（防止未知或禁止字段在强类型反序列化时被忽略）；
 //! 2. 再反序列化为强类型结构体，校验 `schema_version`、文件名一致性、Token 子集不变量与全局 `ingest_event_id` 唯一性。
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::adapters::codex::{
-    DESKTOP_SOURCE, desktop_request_identity, desktop_request_with_metadata,
-    validate_desktop_usage_history,
-};
+use crate::identity;
 use crate::layout::{
     ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
 };
 use crate::redaction::{
-    check_public_redaction, check_raw_public_event_json, check_raw_public_pr_json,
-    check_raw_public_task_json,
+    check_raw_public_event_json, check_raw_public_pr_json, check_raw_public_task_json,
 };
+use crate::rules::{ClaimRegistry, RunChecker, record_violations};
 use crate::run_id::validate_run_id;
-use crate::schema::{
-    DesktopCreditKind, EventEnvelope, EventPayload, MetricMode, MetricScope, SCHEMA_VERSION,
-    TaskClosureRecord,
-};
+use crate::schema::{EventEnvelope, SCHEMA_VERSION, TaskClosureRecord};
 use crate::store::parse_pr_source;
 
 #[derive(Debug, Default)]
@@ -62,7 +55,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             return Ok(report);
         }
     };
-    let mut seen_ingest_ids: HashSet<String> = HashSet::new();
+    let mut claims = ClaimRegistry::default();
 
     for file in sources.runs {
         report.files_checked += 1;
@@ -82,8 +75,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
 
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-        let mut desktop_revisions = Vec::new();
-        let mut desktop_requests = HashMap::new();
+        let mut run = RunChecker::new(&expected_run_id);
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -110,7 +102,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 }
             }
 
-            // 阶段 2：强类型反序列化与契约不变量校验
+            // 阶段 2：强类型反序列化，再执行与写入端共用的规则
             let event: EventEnvelope = match serde_json::from_value(raw_val) {
                 Ok(ev) => ev,
                 Err(err) => {
@@ -122,130 +114,28 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 }
             };
             report.events_checked += 1;
-
-            if event.schema_version != SCHEMA_VERSION {
-                report.errors.push(format!(
-                    "{}:{line_no}: 不支持的 schema_version {}",
-                    file.display(),
-                    event.schema_version
-                ));
-            }
-            if event.run_id != expected_run_id {
-                report.errors.push(format!(
-                    "{}:{line_no}: 事件 run_id `{}` 与文件名 `{expected_run_id}` 不一致",
-                    file.display(),
-                    event.run_id
-                ));
-            }
-            if !seen_ingest_ids.insert(event.ingest_event_id.clone()) {
-                report.errors.push(format!(
-                    "{}:{line_no}: 重复的 ingest_event_id `{}`",
-                    file.display(),
-                    event.ingest_event_id
-                ));
-            }
-            if let EventPayload::RequestCompleted { usage, .. } = &event.payload
-                && let Err(err) = usage.validate_subset_invariants()
-            {
+            let mut found = record_violations(&event);
+            found.extend(claims.insert(&identity::claims(&event), &file));
+            run.push(line_no, &event);
+            for violation in found {
+                // 原始 JSON 阶段已报告的脱敏问题不重复列出。
+                if violation.code == "redaction"
+                    && report
+                        .errors
+                        .iter()
+                        .any(|e| e.ends_with(&violation.message))
+                {
+                    continue;
+                }
                 report
                     .errors
-                    .push(format!("{}:{line_no}: {err}", file.display()));
-            }
-            if let EventPayload::RequestCompleted {
-                request_id,
-                provenance,
-                ..
-            } = &event.payload
-                && provenance.source == DESKTOP_SOURCE
-                && provenance.scope == MetricScope::Request
-            {
-                let valid = desktop_request_identity(&event).is_some()
-                    && desktop_requests.get(request_id).is_none_or(|old| {
-                        desktop_request_with_metadata(old, &event).as_ref() == Some(&event)
-                    });
-                if valid {
-                    desktop_requests
-                        .entry(request_id.clone())
-                        .or_insert_with(|| event.clone());
-                } else {
-                    report.errors.push(format!(
-                        "{}:{line_no}: Codex Desktop 响应归属修订不一致",
-                        file.display()
-                    ));
-                }
-            }
-            if let EventPayload::DesktopUsage {
-                revision,
-                source_last_ordinal,
-                ranges,
-                credits,
-                usage,
-                provenance,
-                ..
-            } = &event.payload
-            {
-                let producer = &provenance.producer_instance_id;
-                let expected = format!(
-                    "{DESKTOP_SOURCE}:{producer}:usage:{}:{revision}",
-                    event.run_id
-                );
-                if *revision == 0
-                    || i64::try_from(*revision).is_err()
-                    || event.ingest_event_id != expected
-                    || provenance.source != DESKTOP_SOURCE
-                    || provenance.scope != MetricScope::RunSelf
-                    || provenance.metric_mode != MetricMode::Delta
-                    || ranges
-                        .iter()
-                        .any(|range| range.first > range.last || range.last > *source_last_ordinal)
-                    || ranges
-                        .windows(2)
-                        .any(|pair| pair[1].first <= pair[0].last.saturating_add(1))
-                    || credits.iter().any(|credit| {
-                        (credit.kind == DesktopCreditKind::Delta && credit.tokens == 0)
-                            || (credit.kind == DesktopCreditKind::CounterReading
-                                && (credit.interval.first != credit.snapshot
-                                    || credit.interval.last != credit.snapshot))
-                            || i64::try_from(credit.tokens).is_err()
-                            || !credit.interval.includes(credit.snapshot)
-                            || credit.interval.last > *source_last_ordinal
-                    })
-                {
-                    report.errors.push(format!(
-                        "{}:{line_no}: Codex Desktop 用量修订或选区无效",
-                        file.display()
-                    ));
-                }
-                if let Some(usage) = usage
-                    && let Err(err) = usage.validate_subset_invariants()
-                {
-                    report
-                        .errors
-                        .push(format!("{}:{line_no}: {err}", file.display()));
-                }
-            }
-            if let EventPayload::ToolCallCompleted { attempt_count, .. } = &event.payload
-                && *attempt_count == 0
-            {
-                report.errors.push(format!(
-                    "{}:{line_no}: attempt_count 包含首次执行，必须 >= 1",
-                    file.display()
-                ));
-            }
-            if let Err(violations) = check_public_redaction(&event) {
-                for v in violations {
-                    let msg = format!("{}:{line_no}: 脱敏违规: {v}", file.display());
-                    if !report.errors.iter().any(|e| e.ends_with(&v)) {
-                        report.errors.push(msg);
-                    }
-                }
-            }
-            if matches!(event.payload, EventPayload::DesktopUsage { .. }) {
-                desktop_revisions.push(event);
+                    .push(format!("{}:{line_no}: {violation}", file.display()));
             }
         }
-        if let Err(err) = validate_desktop_usage_history(&desktop_revisions) {
-            report.errors.push(format!("{}: {err}", file.display()));
+        for (line_no, violation) in run.finish() {
+            report
+                .errors
+                .push(format!("{}:{line_no}: {violation}", file.display()));
         }
     }
 

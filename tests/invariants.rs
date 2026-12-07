@@ -1,6 +1,5 @@
 //! 对应 LaneFlow #1683 全部可信度与去重不变量的端到端集成测试。
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,16 +11,18 @@ use agent_run_tracker::adapters::antigravity::{
 };
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
-use agent_run_tracker::dedup::{CounterStreamDiffer, tool_time_stats};
+use agent_run_tracker::counter::{Reading, attribute};
+use agent_run_tracker::dedup::tool_time_stats;
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::identity::{ArtCliEvent, ClaudeRecord, RecordKey};
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
-    CommitLinkRole, Completeness, CostBasis, CounterStreamKey, EffortTriple, EventEnvelope,
+    CommitLinkRole, Completeness, CostBasis, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope,
     EventPayload, MetricMode, MetricScope, NormalizedUsage, PrSyncRecord, Provenance, RunRole,
     RunStatus, SCHEMA_VERSION, ToolStatus,
 };
-use agent_run_tracker::store::{TelemetryDb, append_event_to_run_file};
+use agent_run_tracker::store::TelemetryDb;
 use agent_run_tracker::validate::validate_data_repo;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -41,6 +42,7 @@ fn sample_provenance(source: &str, mode: MetricMode, scope: MetricScope) -> Prov
     Provenance {
         source: source.to_string(),
         producer_instance_id: "inst-1".to_string(),
+        source_anchor: None,
         metric_mode: mode,
         scope,
         completeness: Completeness::Complete,
@@ -57,8 +59,12 @@ fn run_started(
     role: RunRole,
 ) -> EventEnvelope {
     EventEnvelope {
-        schema_version: SCHEMA_VERSION,
-        ingest_event_id: format!("test:{run_id}:start"),
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: RecordKey::ArtCli {
+            run: run_id.to_owned(),
+            event: ArtCliEvent::RunStarted,
+        }
+        .encode(),
         native_event_id: None,
         run_id: run_id.to_string(),
         recorded_at_ms: Some(1_000),
@@ -72,7 +78,10 @@ fn run_started(
             base_oid: Some("0000000000000000000000000000000000000001".to_string()),
             service_tier: None,
             started_at_ms: 1_000,
-            provenance: sample_provenance("test", MetricMode::Delta, MetricScope::RunSelf),
+            provenance: Provenance {
+                producer_instance_id: run_id.to_owned(),
+                ..sample_provenance("art_cli", MetricMode::Delta, MetricScope::RunSelf)
+            },
         },
     }
 }
@@ -81,64 +90,35 @@ fn run_started(
 /// 绝不交叉相减或误判重置。
 #[test]
 fn cumulative_counter_stream_diff_separates_interleaved_models() {
-    let mut differ = CounterStreamDiffer::default();
-    let make_key = |model: &str| {
-        let mut dims = BTreeMap::new();
-        dims.insert("model".to_string(), model.to_string());
-        dims.insert("type".to_string(), "input".to_string());
-        CounterStreamKey {
-            source: "claude_code_otel".to_string(),
-            producer_instance_id: "proc-1".to_string(),
-            scope: "session_total".to_string(),
-            owner_id: "sess-1".to_string(),
-            metric_name: "token.usage".to_string(),
-            dimensions_canonical: dims,
-            counter_start_time: "1700000000000000000".to_string(),
-        }
+    let usage = |input| NormalizedUsage {
+        input_tokens: Some(input),
+        ..Default::default()
     };
-
-    let key_a = make_key("model-a");
-    let key_b = make_key("model-b");
-
     // 交错到达：A=100, B=10, A=120, B=15 -> 净增量应为 A: +20, B: +5, 总增量 25
-    differ.seed_baseline(
-        key_a.clone(),
-        NormalizedUsage {
-            input_tokens: Some(100),
-            ..Default::default()
-        },
-    );
-    differ.seed_baseline(
-        key_b.clone(),
-        NormalizedUsage {
-            input_tokens: Some(10),
-            ..Default::default()
-        },
-    );
-
-    let out_a = differ.observe_snapshot(
-        key_a,
-        &NormalizedUsage {
-            input_tokens: Some(120),
-            ..Default::default()
-        },
-    );
-    let out_b = differ.observe_snapshot(
-        key_b,
-        &NormalizedUsage {
-            input_tokens: Some(15),
-            ..Default::default()
-        },
-    );
-
-    assert!(!out_a.stale_or_duplicate);
-    assert!(!out_b.stale_or_duplicate);
-    assert_eq!(out_a.delta.input_tokens, Some(20));
-    assert_eq!(out_b.delta.input_tokens, Some(5));
-    assert_eq!(
-        out_a.delta.input_tokens.unwrap() + out_b.delta.input_tokens.unwrap(),
-        25
-    );
+    let (a0, b0, a1, b1) = (usage(100), usage(10), usage(120), usage(15));
+    let stream = |readings: [(&'static str, i64, &NormalizedUsage); 2]| -> Vec<Option<u64>> {
+        let readings: Vec<Reading<'_>> = readings
+            .iter()
+            .map(|(id, at, usage)| Reading {
+                id,
+                run_id: "run",
+                order_ms: Some(*at),
+                fresh: false,
+                usage,
+            })
+            .collect();
+        attribute(&readings, false)
+            .into_iter()
+            .map(|share| share.exact().input_tokens)
+            .collect()
+    };
+    // Each stream is attributed on its own; readings of another model never
+    // serve as its baseline.
+    let model_a = stream([("a0", 1, &a0), ("a1", 3, &a1)]);
+    let model_b = stream([("b0", 2, &b0), ("b1", 4, &b1)]);
+    assert_eq!(model_a, [None, Some(20)]);
+    assert_eq!(model_b, [None, Some(5)]);
+    assert_eq!(model_a[1].unwrap() + model_b[1].unwrap(), 25);
 }
 
 /// 验收 2：Codex JSONL 无原生事件 ID、`item_0` 跨 started/completed 复用且重启进程重新编号，
@@ -156,7 +136,15 @@ fn codex_jsonl_reimport_and_item_lifecycle_are_idempotent() {
 {\"type\":\"turn.started\",\"timestamp_ms\":4000}\n\
 {\"type\":\"turn.completed\",\"timestamp_ms\":5500,\"model\":\"openai/gpt-6-astra\",\"effort\":\"high\",\"usage\":{\"input_tokens\":8000,\"cached_input_tokens\":3000,\"output_tokens\":1400,\"reasoning_output_tokens\":350}}\n";
 
-    let events = parse_codex_jsonl(&run_id, "sess-codex", "proc-a", "t0", codex_log).unwrap();
+    let events = parse_codex_jsonl(
+        &run_id,
+        Some("sess-codex"),
+        "proc-a",
+        Some("proc-a"),
+        "t0",
+        codex_log,
+    )
+    .unwrap();
     assert_eq!(events.len(), 3, "1 tool_call + 2 turn.completed");
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
@@ -194,18 +182,19 @@ fn claude_code_normalizes_input_dedups_parallel_messages_and_parent_child_scopes
     let task_id = "gh:illusion-tech/laneflow#1683-claude";
 
     // 父 Run：两条事件共享同一 message_id "msg_parallel"（并行工具），加上一条 includes_subagents=true 的 run_tree 汇总
+    // 同一会话：只有锚点证明 run_tree 汇总与 run_self 明细属于同一会话时，汇总才能给出完整值。
     let parent_log = "\
-{\"event_id\":\"e1\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
-{\"event_id\":\"e2\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
-{\"event_id\":\"e3\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":5000,\"uncached_input_tokens\":2000,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":500,\"output_tokens\":1000,\"includes_subagents\":true}\n";
+{\"event_id\":\"e1\",\"session_id\":\"sess-parent\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
+{\"event_id\":\"e2\",\"session_id\":\"sess-parent\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
+{\"event_id\":\"e3\",\"session_id\":\"sess-parent\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":5000,\"uncached_input_tokens\":2000,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":500,\"output_tokens\":1000,\"includes_subagents\":true}\n";
 
     // 子 Run：自身明细（input = 1000 + 1000 + 0 = 2000, output = 400）
     let child_log = "\
-{\"event_id\":\"c1\",\"message_id\":\"msg_child\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"medium\",\"started_at_ms\":2200,\"ended_at_ms\":4000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":0,\"output_tokens\":400,\"includes_subagents\":false}\n";
+{\"event_id\":\"c1\",\"session_id\":\"sess-child\",\"message_id\":\"msg_child\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"medium\",\"started_at_ms\":2200,\"ended_at_ms\":4000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":0,\"output_tokens\":400,\"includes_subagents\":false}\n";
 
     let parent_events =
-        parse_claude_code_jsonl(&parent_run, "sess-cc", "cc-1", parent_log).unwrap();
-    let child_events = parse_claude_code_jsonl(&child_run, "sess-cc", "cc-1", child_log).unwrap();
+        parse_claude_code_jsonl(&parent_run, "cc-1", None, true, parent_log).unwrap();
+    let child_events = parse_claude_code_jsonl(&child_run, "cc-1", None, true, child_log).unwrap();
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
@@ -231,12 +220,13 @@ fn claude_code_normalizes_input_dedups_parallel_messages_and_parent_child_scopes
     let summary = db.task_summary(task_id).unwrap();
     // 父 run_self（共享 msg_parallel 只计一次）：input = 1000+4000+500 = 5500, output = 600
     // 子 run_self：input = 1000+1000 = 2000, output = 400
-    // 父 run_tree（e3）不得与子明细叠加！合计应为 input = 7500, output = 1000, total = 8500
-    assert_eq!(summary.input_tokens, Some(7500));
-    assert_eq!(summary.cache_read_input_tokens, Some(5000));
-    assert_eq!(summary.cache_write_input_tokens, Some(500));
-    assert_eq!(summary.output_tokens, Some(1000));
-    assert_eq!(summary.total_tokens, Some(8500));
+    // 父 run_tree（e3）不得与子明细叠加：父自身加子为 7500/1000，e3 也是 7500/1000，
+    // 已观测值取两者中较大的下界，绝不是 13000。e3 可能包含父自身与子明细的任意部分，
+    // 不比较时间就不能证明完整值，完整值未知。
+    assert_eq!(summary.observed_input_tokens, Some(7500));
+    assert_eq!(summary.observed_output_tokens, Some(1000));
+    assert_eq!(summary.input_tokens, None);
+    assert_eq!(summary.total_tokens, None);
 }
 
 /// 验收 4：并发工具的累计耗时与活动时间（区间并集）计算正确。
@@ -259,8 +249,12 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
     db.ingest_events(&[
         run_started(&run_fail, None, "s1", task_id, RunRole::Implementation),
         EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: "ev-fail-end".to_string(),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::ArtCli {
+                run: run_fail.clone(),
+                event: ArtCliEvent::RunEnded,
+            }
+            .encode(),
             native_event_id: None,
             run_id: run_fail.clone(),
             recorded_at_ms: Some(5000),
@@ -274,8 +268,9 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
                 cost_usd: None,
                 cost_basis: None,
                 provenance: Provenance {
-                    source: "web_session".to_string(),
+                    source: "art_cli".to_string(),
                     producer_instance_id: "w1".to_string(),
+                    source_anchor: None,
                     metric_mode: MetricMode::Delta,
                     scope: MetricScope::RunSelf,
                     completeness: Completeness::Unknown,
@@ -286,8 +281,12 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
         },
         run_started(&run_review, None, "s2", task_id, RunRole::Review),
         EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: "ev-rev-end".to_string(),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::ArtCli {
+                run: run_review.clone(),
+                event: ArtCliEvent::RunEnded,
+            }
+            .encode(),
             native_event_id: None,
             run_id: run_review.clone(),
             recorded_at_ms: Some(9000),
@@ -300,7 +299,7 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
                 raw_usage: None,
                 cost_usd: None,
                 cost_basis: None,
-                provenance: sample_provenance("test", MetricMode::Delta, MetricScope::RunSelf),
+                provenance: sample_provenance("art_cli", MetricMode::Delta, MetricScope::RunSelf),
             },
         },
     ])
@@ -401,8 +400,14 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
         EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: "link-1".to_string(),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::ArtCli {
+                run: run_primary.clone(),
+                event: ArtCliEvent::CommitLinked {
+                    original_oid: oid_a.clone(),
+                },
+            }
+            .encode(),
             native_event_id: None,
             run_id: run_primary.clone(),
             recorded_at_ms: Some(100),
@@ -415,8 +420,14 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
             },
         },
         EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: "link-2".to_string(),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::ArtCli {
+                run: run_primary.clone(),
+                event: ArtCliEvent::CommitLinked {
+                    original_oid: oid_b.clone(),
+                },
+            }
+            .encode(),
             native_event_id: None,
             run_id: run_primary.clone(),
             recorded_at_ms: Some(200),
@@ -429,8 +440,14 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
             },
         },
         EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: "link-3".to_string(),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::ArtCli {
+                run: run_contrib.clone(),
+                event: ArtCliEvent::CommitLinked {
+                    original_oid: oid_b.clone(),
+                },
+            }
+            .encode(),
             native_event_id: None,
             run_id: run_contrib.clone(),
             recorded_at_ms: Some(250),
@@ -507,7 +524,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
 
     // 违规：私人实付账单 + 绝对路径 + prompt 键
     let bad_event = EventEnvelope {
-        schema_version: SCHEMA_VERSION,
+        schema_version: EVENT_SCHEMA_VERSION,
         ingest_event_id: "bad-1".to_string(),
         native_event_id: None,
         run_id: run_id.clone(),
@@ -522,15 +539,16 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
             started_at_ms: Some(1000),
             ended_at_ms: Some(2000),
             request_latency_ms: Some(1000),
+            run_duration_ms: None,
             run_api_duration_ms: None,
             usage: NormalizedUsage {
                 input_tokens: Some(100),
                 output_tokens: Some(20),
                 ..Default::default()
             },
-            raw_usage: Some(
+            raw_usage: Some(Box::new(
                 serde_json::json!({"prompt": "secret", "cwd": "C:\\Users\\alice\\repo"}),
-            ),
+            )),
             cost_usd: Some(0.05),
             cost_basis: Some(CostBasis::BilledActual),
             counter_stream: None,
@@ -542,6 +560,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
 
     // 合规写入数据仓目录，跑 validate，然后重建两遍 SQLite 断言结果一致
     let data_root = temp_dir("data-repo");
+    let tool_key = RecordKey::ClaudeStream(ClaudeRecord::Tool("toolu_1".into()));
     append_event_to_run_file(
         &data_root,
         "laneflow",
@@ -554,13 +573,13 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
         "laneflow",
         "2026-12",
         &EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: "ok-tool-1".to_string(),
-            native_event_id: None,
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: tool_key.encode(),
+            native_event_id: Some("toolu_1".to_string()),
             run_id: run_id.clone(),
             recorded_at_ms: Some(3000),
             payload: EventPayload::ToolCallCompleted {
-                tool_call_id: "tc-1".to_string(),
+                tool_call_id: tool_key.entity(&run_id),
                 native_item_id: None,
                 request_id: None,
                 parent_tool_call_id: None,
@@ -570,7 +589,11 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
                 attempt_count: 2,
                 started_at_ms: Some(1500),
                 ended_at_ms: Some(3000),
-                provenance: sample_provenance("test", MetricMode::Delta, MetricScope::RunSelf),
+                provenance: sample_provenance(
+                    "claude_code_stream_json",
+                    MetricMode::Delta,
+                    MetricScope::RunSelf,
+                ),
             },
         },
     )
@@ -639,7 +662,8 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
     );
 
     let run_id = encode_run_id(1_764_815_970_000, [0x42; 10]).unwrap();
-    let events = parse_antigravity_jsonl(&run_id, "prod_ag_1", transcript).unwrap();
+    let events =
+        parse_antigravity_jsonl(&run_id, "prod_ag_1", Some("prod_ag_1"), transcript).unwrap();
     // 2 requests + 3 tools = 5 events
     assert_eq!(events.len(), 5);
 
@@ -751,6 +775,7 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
     let filtered = parse_antigravity_jsonl_with_filter(
         &run_id,
         "prod_ag_1",
+        Some("prod_ag_1"),
         transcript,
         &AntigravityFilter {
             from_step: Some(5),
@@ -813,7 +838,13 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
         r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:00:04Z","content":"Created At: 2026-12-04T12:00:04+09:00\nCompleted At: 2026-12-04T12:00:05+09:00\nOK"}"#,
         "\n",
     );
-    let evs = parse_antigravity_jsonl(&run_id, "prod_reg_1", transcript_settings).unwrap();
+    let evs = parse_antigravity_jsonl(
+        &run_id,
+        "prod_reg_1",
+        Some("prod_reg_1"),
+        transcript_settings,
+    )
+    .unwrap();
     assert_eq!(evs.len(), 2);
     match &evs[0].payload {
         EventPayload::RequestCompleted {
@@ -840,8 +871,13 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
         r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:01:02Z","content":"Created At: 2026-12-04T12:01:02+09:00\nCompleted At: 2026-12-04T12:01:03+09:00\nOK"}"#,
         "\n",
     );
-    let evs_quoted =
-        parse_antigravity_jsonl(&run_id, "prod_reg_2", transcript_quoted_only).unwrap();
+    let evs_quoted = parse_antigravity_jsonl(
+        &run_id,
+        "prod_reg_2",
+        Some("prod_reg_2"),
+        transcript_quoted_only,
+    )
+    .unwrap();
     match &evs_quoted[0].payload {
         EventPayload::RequestCompleted { effort, .. } => {
             assert_eq!(effort.configured_effort, None);
@@ -858,7 +894,13 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
         r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:02:02Z","content":"Created At: 2026-12-04T12:02:02+09:00\nCompleted At: 2026-12-04T12:02:03+09:00\nOK"}"#,
         "\n",
     );
-    let evs_mi = parse_antigravity_jsonl(&run_id, "prod_reg_3", transcript_missing_input).unwrap();
+    let evs_mi = parse_antigravity_jsonl(
+        &run_id,
+        "prod_reg_3",
+        Some("prod_reg_3"),
+        transcript_missing_input,
+    )
+    .unwrap();
     match &evs_mi[0].payload {
         EventPayload::RequestCompleted {
             usage, provenance, ..
@@ -879,7 +921,13 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
         r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:03:02Z","content":"Created At: 2026-12-04T12:03:02+09:00\nCompleted At: 2026-12-04T12:03:03+09:00\nOK"}"#,
         "\n",
     );
-    let evs_mo = parse_antigravity_jsonl(&run_id, "prod_reg_4", transcript_missing_output).unwrap();
+    let evs_mo = parse_antigravity_jsonl(
+        &run_id,
+        "prod_reg_4",
+        Some("prod_reg_4"),
+        transcript_missing_output,
+    )
+    .unwrap();
     match &evs_mo[0].payload {
         EventPayload::RequestCompleted {
             usage, provenance, ..
@@ -899,12 +947,19 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
         r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T03:04:02Z","content":"Created At: 2026-12-04T12:04:02+09:00\nCompleted At: 2026-12-04T12:04:03+09:00\nOK"}"#,
         "\n",
     );
-    let deferred = parse_antigravity_jsonl(&run_id, "prod_reg_5", transcript_inflight).unwrap();
+    let deferred = parse_antigravity_jsonl(
+        &run_id,
+        "prod_reg_5",
+        Some("prod_reg_5"),
+        transcript_inflight,
+    )
+    .unwrap();
     assert!(deferred.is_empty());
 
     let finalized = parse_antigravity_jsonl_with_filter(
         &run_id,
         "prod_reg_5",
+        Some("prod_reg_5"),
         transcript_inflight,
         &AntigravityFilter {
             finalize: true,
@@ -930,4 +985,23 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
         }
         other => panic!("expected ToolCallCompleted, got {other:?}"),
     }
+}
+
+fn append_event_to_run_file(
+    root: &std::path::Path,
+    repo: &str,
+    month: &str,
+    event: &agent_run_tracker::schema::EventEnvelope,
+) -> Result<std::path::PathBuf, String> {
+    agent_run_tracker::write::DataRepo::new(root)
+        .append(
+            agent_run_tracker::write::RunRef {
+                repo,
+                month,
+                run_id: &event.run_id,
+            },
+            std::slice::from_ref(event),
+        )
+        .map(|report| report.path)
+        .map_err(String::from)
 }

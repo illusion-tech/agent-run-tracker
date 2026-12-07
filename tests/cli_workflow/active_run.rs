@@ -129,7 +129,7 @@ fn invalid_months_are_rejected_before_creating_or_changing_a_run() {
     let id = run["run_id"].as_str().unwrap();
     let file = w.runs().join(format!("{id}.jsonl"));
     assert!(
-        agent_run_tracker::store::acquire_run_write_lock(&w.data, "demo", "2026/12", id).is_err()
+        agent_run_tracker::write::acquire_run_write_lock(&w.data, "demo", "2026/12", id).is_err()
     );
     let before = fs::read(&file).unwrap();
     let pointer = fs::read(w.pointer()).unwrap();
@@ -590,7 +590,7 @@ fn interrupted_end_can_clear_only_the_expected_closed_run_under_both_locks() {
     }
     {
         let _held =
-            agent_run_tracker::store::acquire_run_write_lock(&w.data, "demo", MONTH, id).unwrap();
+            agent_run_tracker::write::acquire_run_write_lock(&w.data, "demo", MONTH, id).unwrap();
         assert_eq!(w.run(&w.tree, &clear).status.code(), Some(1));
     }
     assert_eq!(
@@ -661,7 +661,7 @@ fn invalid_or_ambiguous_records_never_release_the_pointer() {
         ("harness_id", "different".into()),
         ("harness_version", "different".into()),
         ("started_at_ms", 0.into()),
-        ("schema_version", 2.into()),
+        ("schema_version", 1.into()),
     ] {
         invalid.push(format!("{}\n{end}", alter(start, field, value)));
     }
@@ -1001,10 +1001,10 @@ fn legacy_drive_pointer_requires_the_original_directory_and_absolute_confirmatio
 }
 
 #[test]
-fn explicit_end_accepts_a_public_event_key_but_pointer_cleanup_requires_cli_keys() {
+fn explicit_end_accepts_another_producer_but_pointer_cleanup_requires_cli_records() {
     use agent_run_tracker::schema::EventEnvelope;
-    use agent_run_tracker::store::append_event_to_run_file;
     use agent_run_tracker::validate::validate_data_repo;
+    use agent_run_tracker::write::{DataRepo, RunRef};
 
     let w = Workspace::new("public-start");
     let run = success(w.start(&w.tree, "one"));
@@ -1012,9 +1012,23 @@ fn explicit_end_accepts_a_public_event_key_but_pointer_cleanup_requires_cli_keys
     let file = run["jsonl_path"].as_str().unwrap();
     let pointer = fs::read(w.pointer()).unwrap();
     let mut start: EventEnvelope = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-    start.ingest_event_id = "persist:start".into();
+    // Only the CLI writes Run boundaries under its own producer instance.
+    let agent_run_tracker::schema::EventPayload::RunStarted { provenance, .. } = &mut start.payload
+    else {
+        panic!("first record must be run_started");
+    };
+    provenance.producer_instance_id = "persist".into();
     fs::remove_file(file).unwrap();
-    append_event_to_run_file(&w.data, "demo", MONTH, &start).unwrap();
+    DataRepo::new(&w.data)
+        .append(
+            RunRef {
+                repo: "demo",
+                month: MONTH,
+                run_id: &start.run_id,
+            },
+            std::slice::from_ref(&start),
+        )
+        .unwrap();
     let validation = validate_data_repo(&w.data).unwrap();
     assert_eq!(validation.events_checked, 1);
     assert!(validation.errors.is_empty());
@@ -1045,7 +1059,7 @@ fn explicit_end_accepts_a_public_event_key_but_pointer_cleanup_requires_cli_keys
 #[test]
 fn a_prepared_append_requires_the_unchanged_original_even_for_duplicates() {
     use agent_run_tracker::schema::{CommitLinkRole, EventEnvelope, EventPayload};
-    use agent_run_tracker::store::ExistingRun;
+    use agent_run_tracker::write::{DataRepo, RunOpen, RunRef};
 
     let w = Workspace::new("changed-record");
     let first = success(w.start(&w.tree, "one"));
@@ -1055,7 +1069,13 @@ fn a_prepared_append_requires_the_unchanged_original_even_for_duplicates() {
     let pointer = fs::read(w.pointer()).unwrap();
     let start: EventEnvelope = serde_json::from_str(&original).unwrap();
     let link = EventEnvelope {
-        ingest_event_id: "test:link".into(),
+        ingest_event_id: agent_run_tracker::identity::RecordKey::ArtCli {
+            run: id.to_owned(),
+            event: agent_run_tracker::identity::ArtCliEvent::CommitLinked {
+                original_oid: "a".repeat(40),
+            },
+        }
+        .encode(),
         payload: EventPayload::CommitLinked {
             original_oid: "a".repeat(40),
             main_oid: None,
@@ -1068,17 +1088,23 @@ fn a_prepared_append_requires_the_unchanged_original_even_for_duplicates() {
     let other = original.replace("demo/test/cli", "demo/test/new");
     assert_ne!(original, other);
     assert_eq!(original.len(), other.len());
-    for replacement in [None, Some(&other)] {
-        let run = ExistingRun::open(&w.data, "demo", MONTH, id).unwrap();
-        let pending = run.prepare(std::slice::from_ref(&link)).unwrap();
-        let duplicate = run.prepare(std::slice::from_ref(&start)).unwrap();
+    let repo = DataRepo::new(&w.data);
+    let target = RunRef {
+        repo: "demo",
+        month: MONTH,
+        run_id: id,
+    };
+    for (replacement, batch) in [None, Some(&other)]
+        .into_iter()
+        .flat_map(|r| [(r, &link), (r, &start)])
+    {
+        let mut txn = repo.begin(target, RunOpen::Existing).unwrap();
+        txn.stage(std::slice::from_ref(batch)).unwrap();
         fs::remove_file(file).unwrap();
         if let Some(text) = replacement {
             fs::write(file, text).unwrap();
         }
-        assert!(pending.commit().is_err());
-        assert!(duplicate.commit().is_err());
-        drop(run);
+        assert!(txn.commit().is_err());
         if let Some(text) = replacement {
             assert_eq!(fs::read_to_string(file).unwrap(), *text);
         } else {
@@ -1146,7 +1172,17 @@ fn switching_data_branches_mid_ingest_cannot_recreate_a_missing_run() {
     );
     let log = br#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"demo/model","usage":{"input_tokens":10,"output_tokens":1}}"#;
     let mut ingest = w.command(&w.tree);
-    ingest.args(["ingest", "codex", "--file"]).arg(&source);
+    ingest
+        .args([
+            "ingest",
+            "codex",
+            "--source-anchor",
+            "fifo-thread",
+            "--execution-id",
+            "fifo-exec",
+            "--file",
+        ])
+        .arg(&source);
     let mut cli = ingest
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

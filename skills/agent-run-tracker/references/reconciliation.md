@@ -122,25 +122,33 @@ Only run the second command once the preview passes. Restore any original
 `--producer-id` and `--finalize` options on both commands. Keep native IDs
 private. Stop if the original boundary cannot be established.
 
-For a **dedicated Codex CLI or Claude Code export**, set `$session` to the verified `session_id`
-from `run_started`. In 0.2.1, omitting `--session` can borrow a different
-active run's session or generate a fallback, even with `--run`. For a
-replay, compare `$session` with prior `counter_stream.owner_id` values for
-this source where present. Stop if the session or producer differs or
-cannot be verified. Preserve the [source boundaries and producer identity](ingestion.md),
-including any original `--producer-id` and Codex `--counter-start` overrides.
+For a **dedicated Codex CLI export**, set `$exec` to the execution ID saved
+when the output was first imported. Stop if it cannot be recovered: a new
+value would publish the same records under new identities. Preserve the
+[source boundaries](ingestion.md), including any original Codex
+`--counter-start` override.
 
 ```sh
-art --json ingest inspect "$adapter" --file "$log" --run "$run" --session "$session"
+art --json ingest inspect codex --file "$log" --run "$run" --execution-id "$exec"
 ```
 
 Only import after the preview passes the checks in the ingestion guide.
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json ingest "$adapter" --file "$log" --run "$run" --year-month "$month" --session "$session"
+art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --execution-id "$exec"
 ```
 
-Antigravity imports have no `--session` option. Reuse the original range
+For a **Claude Code export**, use the same commands with `claude-code` and
+without `--execution-id`. Add `--finalize` to both only if the original
+import used it, or the stream log has stopped growing without a final
+`result`.
+
+```sh
+art --json ingest inspect claude-code --file "$log" --run "$run"
+art --repo "$repo" --data-repo "$data" --json ingest claude-code --file "$log" --run "$run" --year-month "$month"
+```
+
+The producer and source path never change an identity. For Antigravity, reuse the original range
 for preview and import, with the same explicit destination, run and month
 on import. For an identical replay, expect zero new events. Verify any
 other active pointer stayed unchanged.

@@ -5,13 +5,14 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use agent_run_tracker::config::{ActiveRun, ActiveRunLock, UserConfig, load_active_run};
+use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::validate_year_month;
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{
-    Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope, Provenance, RunStatus,
-    SCHEMA_VERSION,
+    Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
+    Provenance, RunStatus,
 };
-use agent_run_tracker::store::ExistingRun;
+use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn};
 use serde_json::json;
 
 use super::{
@@ -83,8 +84,12 @@ impl Outcome {
             wall_ms,
         };
         let event = EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: format!("art_cli:{id}:run_ended"),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::ArtCli {
+                run: id.to_owned(),
+                event: ArtCliEvent::RunEnded,
+            }
+            .encode(),
             native_event_id: None,
             run_id: id.to_owned(),
             recorded_at_ms: Some(ended_at_ms),
@@ -100,6 +105,7 @@ impl Outcome {
                 provenance: Provenance {
                     source: "art_cli".to_string(),
                     producer_instance_id: id.to_owned(),
+                    source_anchor: None,
                     metric_mode: MetricMode::Delta,
                     scope: MetricScope::RunSelf,
                     completeness: self.completeness,
@@ -181,11 +187,20 @@ fn finish(
     outcome: Option<Outcome>,
     pointer: Pointer<'_>,
 ) -> Result<(), CliError> {
-    let run = ExistingRun::open(root, repo, month, id)?;
+    let data = DataRepo::new(root);
+    let mut txn = data.begin(
+        RunRef {
+            repo,
+            month,
+            run_id: id,
+        },
+        RunOpen::Existing,
+    )?;
+    let path = txn.path().to_path_buf();
     if cli.json {
-        require_utf8_path(run.path(), "Run 记录")?;
+        require_utf8_path(&path, "Run 记录")?;
     }
-    let (started_at_ms, saved) = recorded_lifecycle(&run, id, &pointer)?;
+    let (started_at_ms, saved) = recorded_lifecycle(&txn, id, &pointer)?;
     let already_ended = saved.is_some();
     let terminal = match saved {
         Some(saved) => {
@@ -200,26 +215,25 @@ fn finish(
                     saved.status
                 ).into());
             }
-            run.ensure_unchanged()?;
+            txn.verify_unchanged()?;
             saved
         }
         None => {
             let outcome = outcome.ok_or_else(|| format!("{id} 尚无 run_ended，保留活动指针"))?;
             let (terminal, event) = outcome.event(id, started_at_ms)?;
-            run.prepare(&[event])
-                .map_err(CliError::Validation)?
-                .commit()?;
+            txn.stage(&[event])?;
             terminal
         }
     };
+    // 提交后仍持有锁，直到指针清理完成。
+    let _committed = txn.commit()?;
     if let Pointer::Clear(tree, active) = pointer {
         if active.year_month != month {
             // 原始年月经验证只可能是 YYYY/MM 或 YYYY\\MM。两处都有文件时无法确认迁移。
-            let runs = run
-                .path()
+            let runs = path
                 .ancestors()
                 .nth(2)
-                .ok_or_else(|| format!("缺少 Run 月份目录: {}", run.path().display()))?;
+                .ok_or_else(|| format!("缺少 Run 月份目录: {}", path.display()))?;
             let old = runs.join(&active.year_month).join(format!("{id}.jsonl"));
             match fs::symlink_metadata(&old) {
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -228,7 +242,7 @@ fn finish(
                     return Err(format!(
                         "{} 与 {} 同时存在，保留活动指针",
                         old.display(),
-                        run.path().display()
+                        path.display()
                     )
                     .into());
                 }
@@ -238,19 +252,19 @@ fn finish(
             "{id} 已有 run_ended，但{err}。核对 art run status 并修复后，用 art run clear-ended {id} 清理"
         ))?;
     }
-    terminal.report(cli, id, run.path(), already_ended);
+    terminal.report(cli, id, &path, already_ended);
     Ok(())
 }
 
 /// 读日志期间目标可能已被换成同名文件。隐式追加前核对起点和活动指针。
-pub(super) fn check_active_record(run: &ExistingRun, active: &ActiveRun) -> Result<(), CliError> {
-    recorded_lifecycle(run, &active.run_id, &Pointer::Keep(Some(active)))?;
+pub(super) fn check_active_record(txn: &RunTxn<'_>, active: &ActiveRun) -> Result<(), CliError> {
+    recorded_lifecycle(txn, &active.run_id, &Pointer::Keep(Some(active)))?;
     Ok(())
 }
 
 /// 核对整份原始记录。归属不明、起点缺失或有多个终态时，保留指针和 JSONL。
 fn recorded_lifecycle(
-    run: &ExistingRun,
+    txn: &RunTxn<'_>,
     id: &str,
     pointer: &Pointer<'_>,
 ) -> Result<(i64, Option<Terminal>), CliError> {
@@ -260,24 +274,32 @@ fn recorded_lifecycle(
     };
     // Rust 调用方自行分配事件键。只有工作树指针的清理要求 CLI 创建的边界事件。
     let clearing = matches!(pointer, Pointer::Clear(..));
-    let mut start_key = format!("art_cli:{id}:run_started");
-    let end_key = format!("art_cli:{id}:run_ended");
+    let cli_key = |event| {
+        RecordKey::ArtCli {
+            run: id.to_owned(),
+            event,
+        }
+        .encode()
+    };
+    let mut start_key = cli_key(ArtCliEvent::RunStarted);
+    let end_key = cli_key(ArtCliEvent::RunEnded);
+    let path = txn.path();
     let mut start = None;
     let mut end = None;
-    for (idx, line) in run.contents().lines().enumerate() {
+    for (idx, line) in txn.contents().lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let invalid = |why: &str| {
             CliError::Validation(format!(
                 "{}:{}: {why}，保留指针和原始记录",
-                run.path().display(),
+                path.display(),
                 idx + 1
             ))
         };
         let event: EventEnvelope = serde_json::from_str(line)
             .map_err(|err| invalid(&format!("无法解析运行记录: {err}")))?;
-        if event.run_id != id || event.schema_version != SCHEMA_VERSION {
+        if event.run_id != id || event.schema_version != EVENT_SCHEMA_VERSION {
             return Err(invalid("Run ID 或 schema_version 不符"));
         }
         let from_cli = |key: &str, timestamp: i64, provenance: &Provenance| {

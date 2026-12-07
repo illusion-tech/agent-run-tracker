@@ -1,17 +1,18 @@
 # Harness Adapter Guide
 
-Versioned adapters translate raw harness logs or telemetry streams into normalized, redacted `schema_version = 1` `EventEnvelope` records.
+Versioned adapters translate raw harness logs or telemetry streams into normalized, redacted `schema_version = 2` `EventEnvelope` records (see architecture section 6).
 
 ## 1. Existing Adapters
 
-### 1.1 `codex_cli_jsonl` (`src/adapters/codex.rs`, `adapter_version = "codex-jsonl-0.2"`)
+### 1.1 `codex_cli_jsonl` (`src/adapters/codex.rs`, `adapter_version = "codex-jsonl-0.3"`)
 
 Parses Codex CLI JSONL event logs (`turn.started`, `turn.completed`, `item.started`, `item.completed`).
 
-- **Cumulative token snapshots**: `turn.completed` emits session-cumulative usage, so the adapter marks `metric_mode = cumulative_snapshot`, `scope = session_total`, and attaches a full `CounterStreamKey` scoped by `(source, producer_instance_id, session_id, model, counter_start_time)`.
+- **Cumulative token snapshots**: `turn.completed` emits session-cumulative usage, so the adapter marks `metric_mode = cumulative_snapshot`, `scope = session_total`, and attaches a full `CounterStreamKey` scoped by `(source, source_anchor, counter_start_time)`. A thread keeps one counter across model and reasoning-effort changes, so the key carries no model or effort dimension; each request still records its own model. The upstream thread owns the counter; the Run and ART session are attribution only, so one counter spans Runs and worktrees.
 - **Entity ID reuse across restarts**: Codex reuses `item.id` (e.g., `item_0`) across `item.started`/`item.completed` and resets numbering on process restart.
-  - `ingest_event_id` is anchored to `(source, producer_instance_id, byte_offset)`—strictly decoupled from `native_item_id`.
-  - `request_id` and `tool_call_id` are prefixed with `{run_id}:` to prevent primary key collisions across runs sharing a `producer_instance_id`.
+  - `ingest_event_id` is anchored to `(source, source_anchor, execution, logical_record_ordinal)`—strictly decoupled from `native_item_id`. The anchor comes from `thread.started.thread_id`; a log without it needs `--source-anchor`.
+  - One thread can hold several executions (`exec`, then `exec resume`), and each stdout log counts records from 0. Stdout names no execution, so every import needs `--execution-id`: one stable value per execution output, reused when that output is replayed or copied. Only its digest is published.
+  - `request_id` and `tool_call_id` are `{run_id}:` plus the record key, so they use the same anchor, execution and ordinal.
 - **Token mapping**:
   - `input_tokens` = `usage.input_tokens` (already includes cached tokens in Codex)
   - `cache_read_input_tokens` = `usage.cached_input_tokens`
@@ -88,9 +89,9 @@ On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
 bounds that contain the affected usage interval. Malformed input and invalid
 usage still fail validation. A usable tool-only range can be imported even
 when earlier usage has ambiguous coverage. Before appending, the import also
-checks usage from the same private source across Runs of the target repository.
-The local producer registry associates the source with its default and
-explicit producer IDs. If later evidence invalidates a published summary or
+checks usage from the same upstream session across Runs of the target
+repository. The session's source anchor identifies it on any path, machine
+or producer. If later evidence invalidates a published summary or
 the import would count the same usage again, ART rejects the append before
 changing any Run record. Preview checks the source evidence. Import also
 checks the published records under the repository's Desktop import lock. It
@@ -105,7 +106,7 @@ output token counts are zero. A tool's source and call position identify its
 owning Run. The import verifies published counters and response measurements
 when a subsequent Run selects only tools as well.
 
-For a given Run and producer, each import joins its selected range with the
+For a given Run and source anchor, each import joins its selected range with the
 ranges previously admitted to that Run. A `desktop_usage` record with
 `update = "delta"` appends newly admitted ranges and counter measurements.
 Measurements retain the source snapshot position and token field as responses
@@ -125,7 +126,7 @@ A Run that declares missing usage or response records leaves task-wide coverage
 incomplete. The report preserves observed usage and request counts from recorded
 Runs. Timing and tool status gaps preserve independently known token totals.
 
-Keep the same lower bound, source and producer on retries. An unfinished last
+Keep the same lower bound and source on retries. An unfinished last
 JSON line or pending tool can be completed by replaying the growing log.
 A tool with a join key stays pending if its output has no structured outcome.
 Use `--finalize` on both commands after the log stops growing. Missing
@@ -144,24 +145,41 @@ events without a source timestamp. Earlier v1 readers reject this event type
 and the unknown tool status. Existing v1 records remain readable.
 
 Native IDs are used locally for correlation. Public event identity uses the
-source, ART producer and ordinal. Keep ART's generated Session and producer
-IDs. Session metadata, account details, messages, call arguments and result
+source, the public source anchor and the ordinal. The anchor is a digest of
+the upstream session ID, read from `session_meta` or from a response's own
+`session_id`, so the session ID itself stays private. A `thread_id` is checked
+for consistency but never anchors records, so a late `session_meta` cannot move
+responses that a shorter prefix already identified. A log without a session ID
+needs `--source-anchor`. Session metadata, account details, messages, call arguments and result
 bodies are excluded. Source parse errors omit the raw input and filename.
 
-### 1.2 Claude Code (`src/adapters/claude_code.rs`, `adapter_version = "claude-code-0.2"`)
+### 1.2 Claude Code (`src/adapters/claude_code.rs`, `adapter_version = "claude-code-0.4"`)
 
 Parses flat OTel / SDK records (`claude_code_otel`) and CLI stream JSONL
-(`claude_code_stream_json`). The latter can include a final `result.modelUsage`
+(`claude_code_stream_json`). The latter can include a final `result`
 summary for the run tree. Keep summaries separate from individual requests.
 
-- **Input token normalization**: Claude Code reports `uncached_input_tokens` excluding cache read/creation. The adapter normalizes:
-  `input_tokens = uncached_input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
-  (preserving `None` if all three are `None`).
+- **Input categories**: Claude Code reports input in three disjoint categories and never an input total. The adapter records only what upstream discloses: `uncached_input_tokens`, `cache_read_input_tokens` and `cache_write_input_tokens`, with `input_tokens` absent. The projection derives the input total under the partition semantics of the source, after a counter has attributed each category (architecture sections 3.2 and 6.3), so a derived total is never attributed as if it had been disclosed.
 - **Parallel tool-call deduplication**: Preserves `native_message_id` from `message_id` so the storage layer deduplicates token usage across parallel tool calls sharing one assistant message.
-- **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`, allowing `TelemetryDb::task_summary` to enforce mutual exclusion.
-- Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
+- **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`. In stream JSONL, a `result` and the snapshots of other turns report disjoint usage, so they add up into the tree usage of the Run. A flat OTel `run_tree` record summarizes usage that `run_self` records of the same anchor also report, so it replaces them in the tree usage of that anchor. `TelemetryDb::task_summary` weighs tree usage against own usage plus child Runs field by field (architecture section 3.2).
+- **Summary facts**: a stream-json `result` publishes one record per fact it states, each disclosing only what upstream states (architecture section 6.2). Its identity names the fact and the disclosed fields, so copies of one `result` that state more or fewer fields describe the same facts and merge field by field:
 
-### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.1"`)
+  | Upstream field | Upstream meaning | Record |
+  | --- | --- | --- |
+  | `usage` | token usage of the turn's top-level agent loop | turn record `<locator>:turn:<fields>`, `run_self`, delta; only when it states a token field |
+  | timestamp, `duration_ms`, `duration_api_ms` | when the `result` was written, how long the call took, its API duration | time record `<locator>:time:<fields>`, `run_tree`; `duration_ms` is `run_duration_ms`, never a request latency |
+  | the assistant messages of the turn | their last streamed usage | one message record per message that `usage` does not count, `<locator>:message:<id>:<fields>`: every message of a subagent, `run_tree`; a top-level message only when the `result` states no turn usage, `run_self` |
+
+  The per-model usage and the costs of a `result` (`model_usage_since_last_result`, `modelUsage`, `total_cost_usd`) are not published, so a stream-json turn states no cost. A subagent's messages add beside the turn; their streamed usage may miss later usage of a message, so a unit with messages of subagents proves only a lower bound of its whole usage. All facts of one `result` share an observation unit claim.
+- **Conversation reset**: a `conversation_reset` line that names `new_conversation_id` ends one upstream session and starts the one it names. Each part of the stream is parsed as a log of its own session, and the session that was reset is finalized at the reset; an explicit `--source-anchor` applies to the first part. Lines of different sessions without a reset between them remain one log of several sessions and are rejected (`multiple_source_anchors`).
+- Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
+- **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind. An OTel event and a stream-json result with the same native ID therefore never share a request.
+- **Streaming and `--finalize`**: stream-json assistant snapshots change while a message streams, and a `tool_use` may still receive its result. Both wait for a `result` event. A terminal `result`, successful or not, ends the turn: tool calls still open then become partial records. A `result` is dated by its own evidence only, never by `system.init`, so a copy holding only the `result` is the same record as in the full log. Pass `--finalize` only after the log stops growing: the last snapshot of each message then becomes a partial request, and an open tool becomes a partial record under the same identity as its closed form.
+- **Optional session evidence**: a record with a native ID needs no anchor. Its anchor is corroboration only: a replay with and without it is the same record, while two different anchors or different usage conflict. When a replay supplies the anchor of a record first written without one, the writer appends a `source_anchor_evidence` record, so a later, different anchor still conflicts.
+- An OTel delta with `message_id` but no `event_id` is keyed by the message, so a trimmed copy of the log finds the same record. Cumulative readings are never keyed by the message, because one message may report several readings.
+- A per-request delta that names a message claims it in the whole data repo: two Runs never hold the same message.
+
+### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
 Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` or `transcript.jsonl`).
 
@@ -171,7 +189,36 @@ Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-dat
 - **In-flight tail deferral & `--finalize`**: While a transcript is still growing, a trailing `PLANNER_RESPONSE` with missing `GENERIC` tool results is deferred rather than written as an immutable `dangling_tool` (preventing content conflicts or tool double-counting on subsequent re-imports). Pass `--finalize` only when the session has ended/aborted and no further log lines will be appended.
 - **Tool calls & `ui_status`**: Pairs `PLANNER_RESPONSE.tool_calls` positionally with following `GENERIC` steps, extracts `Created At` / `Completed At` timestamps and exit status while discarding all content/args, and retains UI status tools (`update_focus`, `update_steps`) under `tool_category = "ui_status"`.
 - **Scope & long-session slicing**: Each transcript covers a single conversation (`metric_mode = delta`, `scope = run_self`; subagents write separate transcripts). `--from-step`, `--to-step`, `--since-ms`, and `--until-ms` select `PLANNER_RESPONSE` request groups (including all paired tool calls of matched requests) while preserving earlier `configured_effort` state.
-- **Stable event identity**: Anchors `ingest_event_id` to `(SOURCE_NAME, producer_instance_id, step_index)` and leaves `native_message_id = None` so re-imports are idempotent and multi-source imports into the same run never collide on identical step numbers.
+- **Stable event identity**: Anchors `ingest_event_id` to `(SOURCE_NAME, source_anchor, step_index)` and leaves `native_message_id = None` so re-imports are idempotent and multi-source imports into the same run never collide on identical step numbers. The anchor is the conversation ID from the `brain/<conversation-id>/` directory of the resolved path, so relative and absolute paths agree. An explicit `--source-anchor` must match that ID; a copied transcript outside the layout needs one.
+
+## 1.4 Schema v2 Identity Mapping
+
+This table applies the identity model in
+[architecture section 6](architecture.md#6-identity-and-write-model-schema-v2).
+Identities and counter streams follow it. The range import entries marked
+"new" and the summary and revision kinds are still targets.
+
+| Source | Source anchor | Record identity | Counter identity | Range import |
+| --- | --- | --- | --- | --- |
+| `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
+| `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
+| `claude_code_stream_json` | Native `session_id` | Event `uuid`; summaries by `uuid` and model; tools by `tool_use` ID | None (delta records) | Event positions (new) |
+| `claude_code_otel` | Session attribute | `event_id`, else `message_id`, else logical record ordinal | Anchor and `start_time_unix_nano`, else `"0"` | Event positions (new) |
+| `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
+
+- The facts of a Claude Code `result` become Run usage summaries, not
+  request records.
+- Codex Desktop metadata refinements become revisions of the response record.
+- Without an anchor in the log, `--source-anchor` is required.
+- An identity that names a native ID binds it. A Claude Code event located
+  by `uuid` or `event_id` carries the same value in `native_event_id`, and
+  an event that carries a `native_event_id` is located by it; an OTel
+  record keyed by its message carries no `native_event_id`. A record keyed
+  by `message_id` carries the same `native_message_id`. A record is located
+  by logical ordinal only when the upstream log gives it no native event ID.
+- A cumulative counter's `owner_id` is its source anchor.
+- Within one source anchor, each piece of upstream usage has one record: a
+  turn's `result` and its finalized snapshots never both enter a Run.
 
 ## 2. Adding a New Harness Adapter
 
@@ -182,8 +229,8 @@ Use the following checklist when implementing another adapter.
    - `ADAPTER_VERSION`: semver-like string (e.g., `"gemini-cli-0.1"`), bumped whenever mapping semantics change.
 2. **Choose `ingest_event_id` carefully**:
    - If the upstream format provides a genuinely globally unique event ID, use it.
-   - Otherwise, anchor `ingest_event_id` to `(SOURCE_NAME, producer_instance_id, byte_offset_or_seq)` so re-importing the exact same log file is idempotent while a restarted process with a new `producer_instance_id` never collides.
-3. **Prefix entity primary keys**: Always prefix `request_id` and `tool_call_id` with `{run_id}:`.
+   - Otherwise, anchor `ingest_event_id` to `(SOURCE_NAME, source_anchor, logical_record_ordinal)` using `AnchorResolver`. The anchor is the upstream conversation, thread or session ID, or `--source-anchor`. Never use a path, producer, byte offset or random value.
+3. **Derive entity primary keys from the record key**: `request_id` and `tool_call_id` are `RecordKey::entity(run_id)`, that is `{run_id}:` plus the key the record describes. Build keys with `identity::RecordKey`; never format them by hand, because free-text segments are escaped and numbers are canonical (architecture section 6.2).
 4. **Normalize token subsets**:
    - Enforce `cache_read_input_tokens <= input_tokens`, `cache_write_input_tokens <= input_tokens`, and `reasoning_output_tokens <= output_tokens`.
    - Never substitute `0` for unknown/missing metrics—leave them `None`.

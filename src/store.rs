@@ -1,431 +1,63 @@
 //! JSONL 事实源写入与本地派生 SQLite（`telemetry.db`）幂等归并查询。
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use serde_json::json;
 
-use crate::adapters::codex::{
-    DESKTOP_COVERAGE_CONFIRMATION_SUFFIX, DESKTOP_COVERAGE_SUFFIX, DESKTOP_SOURCE,
-    complete_summary_usage, desktop_request_identity,
-};
-use crate::dedup::{CounterStreamDiffer, tool_time_stats};
-use crate::fs_atomic::{
-    SingleWriterLock, append_bytes_atomic, check_original, replace_verified, write_bytes_atomic,
-};
+use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage, desktop_request_identity};
+use crate::cache_file;
+use crate::catalog::{StreamView, is_damaged};
+use crate::counter::{Reading, attribute};
+use crate::coverage::{ApiReading, Cost, Part, Row as CoverageRow, RunNode, RunUsage, cover};
+use crate::dedup::tool_time_stats;
+use crate::identity::{Claim, DesktopRecord, RecordKey, SummaryPart};
 use crate::layout::{
-    ReadLayout, Section, SourceError, check_record_destination, is_case_alias, is_pr_source,
-    repo_key, repo_location, repo_sources, repos_dir, validate_year_month,
+    ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
+    repo_sources, repo_sources_partial,
 };
-use crate::redaction::check_public_redaction;
-use crate::run_id::validate_run_id;
+use crate::rules::{Metric, describe, projection_violations};
 use crate::schema::{
-    Completeness, CounterStreamKey, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
-    has_declared_usage_gap,
+    Completeness, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION, has_declared_usage_gap,
 };
+use crate::usage::{self, Bounds, FIELDS, Semantics};
 
-/// 已通过脱敏与幂等冲突预检、待落盘的 Run 追加批次。
-#[derive(Clone, Debug)]
-pub struct PreparedRunAppend {
-    pub path: PathBuf,
-    pub to_write: Vec<EventEnvelope>,
-    pub skipped_duplicates: usize,
-}
-
-/// 批量幂等追加写入的统计结果。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppendBatchStats {
-    pub path: PathBuf,
-    pub written: usize,
-    pub skipped_duplicates: usize,
-}
-
-/// 持有 Run 锁和锁内读到的原文。核验归属和追加事件都使用同一份记录。
-pub struct ExistingRun {
-    path: PathBuf,
-    id: String,
-    contents: String,
-    _lock: SingleWriterLock,
-}
-
-/// 绑定原文和锁的追加批次，不能交给允许建档的提交入口。
-pub struct ExistingAppend<'a> {
-    run: &'a ExistingRun,
-    batch: PreparedRunAppend,
-}
-
-impl ExistingRun {
-    /// 只打开已有的普通文件。即使整个运行目录已移走，也不重建。
-    pub fn open(root: &Path, repo: &str, month: &str, id: &str) -> Result<Self, String> {
-        let path = resolve_run_file(root, repo, month, id)?;
-        let unavailable = |err| {
-            format!(
-                "原始记录 {} 不可用，请核对数据仓分支后重试: {err}",
-                path.display()
-            )
-        };
-        let lock = SingleWriterLock::in_existing_dir(&lock_for_run(&path, id))
-            .map_err(|err| format!("{err}，请核对数据仓分支与 Run 锁"))?;
-        if !fs::symlink_metadata(&path).map_err(unavailable)?.is_file() {
-            return Err(format!("原始记录 {} 不是普通文件", path.display()));
-        }
-        let contents = fs::read_to_string(&path).map_err(unavailable)?;
-        Ok(Self {
-            path,
-            id: id.to_owned(),
-            contents,
-            _lock: lock,
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn contents(&self) -> &str {
-        &self.contents
-    }
-
-    /// 只清理指针时也需确认已核验的记录仍在原处。
-    pub fn ensure_unchanged(&self) -> Result<(), String> {
-        check_original(&self.path, self.contents.as_bytes())
-    }
-
-    /// 根据锁内读取的原文预检，提交时会再次核对。
-    pub fn prepare(&self, events: &[EventEnvelope]) -> Result<ExistingAppend<'_>, String> {
-        let batch = prepare_events(self.path.clone(), &self.id, events, &self.contents)?;
-        Ok(ExistingAppend { run: self, batch })
-    }
-}
-
-impl ExistingAppend<'_> {
-    /// 即使没有新事件，也不将原记录已移走的情况报告为成功。
-    pub fn commit(self) -> Result<AppendBatchStats, String> {
-        let original = self.run.contents.as_bytes();
-        let mut tail = Vec::new();
-        self.batch
-            .serialize_into(&mut tail, original.last().copied())?;
-        append_bytes_atomic(&self.run.path, original, &tail)?;
-        Ok(self.batch.stats())
-    }
-}
-
-/// 将单条已脱敏事件幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`。
-///
-/// 若目标文件中已存在相同 `ingest_event_id` 且内容一致，则跳过重复写入；
-/// 若同键但内容不一致，则直接报冲突错误（fail-closed）。
-pub fn append_event_to_run_file(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    event: &EventEnvelope,
-) -> Result<PathBuf, String> {
-    let stats = append_events_to_run_file(
-        data_repo_root,
-        repo_name,
-        year_month,
-        &event.run_id,
-        std::slice::from_ref(event),
-    )?;
-    Ok(stats.path)
-}
-
-/// 在不写入磁盘的前提下完成 Run ID、脱敏红线与 `ingest_event_id` 幂等/冲突预检。
-///
-/// 与 `commit_prepared_run_append` 配合使用时，调用方可先预检、再写前持久化
-/// `producers.json`，最后落盘 JSONL，避免配置目录不可写导致“JSONL 已写但注册表失败、
-/// 重试双计”的半提交状态。
-pub fn prepare_events_for_run_file(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-    events: &[EventEnvelope],
-) -> Result<PreparedRunAppend, String> {
-    prepare_events_for_run_file_checked(
-        data_repo_root,
-        repo_name,
-        year_month,
-        run_id,
-        events,
-        |_| Ok(()),
-    )
-}
-
-/// Validate source-specific replay constraints against the input used for
-/// append preflight. Hold the Run's write lock through preflight and commit.
-///
-/// # Errors
-/// Returns a read error, a caller-supplied validation error or a batch conflict.
-pub fn prepare_events_for_run_file_checked(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-    events: &[EventEnvelope],
-    check_existing: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<PreparedRunAppend, String> {
-    prepare_events_for_run_file_with(data_repo_root, repo_name, year_month, run_id, |existing| {
-        check_existing(existing)?;
-        Ok(Cow::Borrowed(events))
-    })
-}
-
-/// Prepare an append chosen from the destination's locked contents.
-///
-/// # Errors
-/// Returns source read, selection and append-preflight errors.
-pub fn prepare_events_for_run_file_with<'a>(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-    select_events: impl FnOnce(&str) -> Result<Cow<'a, [EventEnvelope]>, String>,
-) -> Result<PreparedRunAppend, String> {
-    let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
-    let existing = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(format!("读取已有 JSONL {} 失败: {err}", path.display())),
-    };
-    let events = select_events(&existing)?;
-    prepare_events(path, run_id, &events, &existing)
-}
-
-fn prepare_events(
-    path: PathBuf,
-    run_id: &str,
-    events: &[EventEnvelope],
-    existing: &str,
-) -> Result<PreparedRunAppend, String> {
-    for event in events {
-        if event.run_id != run_id {
-            return Err(format!(
-                "事件 run_id ({}) 与目标 run_id ({run_id}) 不一致",
-                event.run_id
-            ));
-        }
-        if let Err(violations) = check_public_redaction(event) {
-            return Err(format!("脱敏校验未通过: {}", violations.join("; ")));
-        }
-    }
-
-    let mut seen_events: HashMap<String, EventEnvelope> = HashMap::new();
-    for (idx, line) in existing.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let parsed: EventEnvelope = serde_json::from_str(line).map_err(|err| {
-            format!(
-                "解析已有 JSONL {} 第 {} 行失败: {err}",
-                path.display(),
-                idx + 1
-            )
-        })?;
-        seen_events.insert(parsed.ingest_event_id.clone(), parsed);
-    }
-
-    let mut to_write = Vec::new();
-    let mut skipped_duplicates = 0usize;
-    for event in events {
-        if let Some(anchor) = desktop_coverage_confirmation(event)
-            && !seen_events.contains_key(&format!("{anchor}{DESKTOP_COVERAGE_SUFFIX}{run_id}"))
-        {
-            // A fresh Run built from the full file has no gap to retire.
-            continue;
-        }
-        if let Some(existing) = seen_events.get(&event.ingest_event_id) {
-            if existing == event {
-                skipped_duplicates += 1;
-            } else {
-                return Err(format!(
-                    "ingest_event_id 冲突: `{}` 已存在但内容不一致（请检查是否误复用了 --producer-id 或覆写了原日志文件）",
-                    event.ingest_event_id
-                ));
-            }
-        } else {
-            seen_events.insert(event.ingest_event_id.clone(), event.clone());
-            to_write.push(event.clone());
-        }
-    }
-
-    Ok(PreparedRunAppend {
-        path,
-        to_write,
-        skipped_duplicates,
-    })
-}
-
-fn desktop_coverage_confirmation(event: &EventEnvelope) -> Option<&str> {
-    let EventPayload::RequestCompleted { provenance, .. } = &event.payload else {
-        return None;
-    };
-    if provenance.source != DESKTOP_SOURCE || provenance.scope != MetricScope::RunSelf {
-        return None;
-    }
-    event.ingest_event_id.strip_suffix(&format!(
-        "{DESKTOP_COVERAGE_CONFIRMATION_SUFFIX}{}",
-        event.run_id
-    ))
-}
-
-/// 构造标准布局的 Run 路径，不访问磁盘。读写已有目录请使用 [`resolve_run_file`]。
-pub fn run_file_path(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-) -> PathBuf {
-    repos_dir(data_repo_root)
-        .join(repo_name)
-        .join(Section::Runs.name())
-        .join(year_month)
-        .join(format!("{run_id}.jsonl"))
-}
-
-/// 校验输入并按分类目录的实际拼写定位 Run。取锁和写入共用此路径。
-pub fn resolve_run_file(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-) -> Result<PathBuf, String> {
-    validate_run_id(run_id)?;
-    validate_year_month(year_month)?;
-    let repos = repos_dir(data_repo_root);
-    let repo = repos.join(repo_key(&repos, repo_name)?);
-    let file = Section::Runs
-        .dir(data_repo_root, &repo)?
-        .join(year_month)
-        .join(format!("{run_id}.jsonl"));
-    check_record_destination(data_repo_root, &file)?;
-    Ok(file)
-}
-
-fn lock_for_run(path: &Path, run_id: &str) -> PathBuf {
-    path.with_file_name(format!(".{run_id}.jsonl.lock"))
-}
-
-/// 构造标准布局的锁路径，不访问磁盘。实际加锁请使用 [`acquire_run_write_lock`]。
-pub fn run_write_lock_path(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-) -> PathBuf {
-    lock_for_run(
-        &run_file_path(data_repo_root, repo_name, year_month, run_id),
-        run_id,
-    )
-}
-
-/// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入立即拒绝。
-pub fn acquire_run_write_lock(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-) -> Result<SingleWriterLock, String> {
-    let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
-    SingleWriterLock::acquire(&lock_for_run(&path, run_id))
-}
-
-/// Visit other Run records under the same repository key, including archives.
-///
-/// # Errors
-/// Returns any layout, read or validation error. Hold the writer lock for the
-/// operation that relies on these records until the new batch is committed.
-pub fn check_other_run_records(
-    data_root: &Path,
-    repo: &str,
-    target: &Path,
-    mut check: impl FnMut(&str) -> Result<(), String>,
-) -> Result<(), String> {
-    let repos = repos_dir(data_root);
-    let repo = repos.join(repo_key(&repos, repo)?);
-    let mut layout = ReadLayout::new(&repos);
-    let sources = repo_sources(&mut layout, Some(&repo)).map_err(SourceError::into_message)?;
-    for file in sources.runs.into_iter().filter(|file| file != target) {
-        let contents = fs::read_to_string(&file)
-            .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-        check(&contents)?;
-    }
-    Ok(())
-}
-
-/// 将 `prepare_events_for_run_file` 校验通过的事件通过同目录临时文件原子替换落盘。
-pub fn commit_prepared_run_append(
-    prepared: &PreparedRunAppend,
-) -> Result<AppendBatchStats, String> {
-    if !prepared.to_write.is_empty() {
-        let mut buf = if prepared.path.exists() {
-            fs::read(&prepared.path)
-                .map_err(|err| format!("读取已有 JSONL {} 失败: {err}", prepared.path.display()))?
-        } else {
-            Vec::new()
-        };
-        let previous = buf.last().copied();
-        prepared.serialize_into(&mut buf, previous)?;
-        write_bytes_atomic(&prepared.path, &buf)?;
-    }
-    Ok(prepared.stats())
-}
-
-impl PreparedRunAppend {
-    fn serialize_into(&self, buf: &mut Vec<u8>, previous: Option<u8>) -> Result<(), String> {
-        if !self.to_write.is_empty() && previous.is_some_and(|c| c != b'\n') {
-            buf.push(b'\n');
-        }
-        for event in &self.to_write {
-            serde_json::to_writer(&mut *buf, event)
-                .map_err(|err| format!("序列化事件失败: {err}"))?;
-            buf.push(b'\n');
-        }
+/// The one admission of a record into the projection, for records of this
+/// business repository and context records alike.
+fn admit(event: &EventEnvelope, file: &Path, line: usize) -> Result<(), String> {
+    require_event_version(event, file, line)?;
+    let violations = projection_violations(event);
+    if violations.is_empty() {
         Ok(())
-    }
-
-    fn stats(&self) -> AppendBatchStats {
-        AppendBatchStats {
-            path: self.path.clone(),
-            written: self.to_write.len(),
-            skipped_duplicates: self.skipped_duplicates,
-        }
+    } else {
+        Err(format!(
+            "{} 第 {line} 条 `{}`: {}",
+            file.display(),
+            event.ingest_event_id,
+            describe(&violations)
+        ))
     }
 }
 
-/// 将一批已脱敏事件按 `ingest_event_id` 幂等追加写入 `data/v1/repos/<repo>/runs/<YYYY-MM>/<run_id>.jsonl`（带单写者锁与原子替换）。
-pub fn append_events_to_run_file(
-    data_repo_root: &Path,
-    repo_name: &str,
-    year_month: &str,
-    run_id: &str,
-    events: &[EventEnvelope],
-) -> Result<AppendBatchStats, String> {
-    let _lock = acquire_run_write_lock(data_repo_root, repo_name, year_month, run_id)?;
-    let prepared =
-        prepare_events_for_run_file(data_repo_root, repo_name, year_month, run_id, events)?;
-    commit_prepared_run_append(&prepared)
-}
-
-fn pr_file_path(prs: &Path, number: u64) -> PathBuf {
-    prs.join(thousand_bucket(number))
-        .join(format!("pr-{number}.json"))
-}
-
-fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String> {
-    let repos = repos_dir(root);
-    let dir = repos.join(repo_key(&repos, key)?);
-    fs::create_dir_all(&dir)
-        .map_err(|err| format!("创建仓库目录 {} 失败: {err}", dir.display()))?;
-    // 并发创建目录时，以实际落盘的拼写为准。
-    if recorded != repo_key(&repos, key)? {
-        return Err(format!("记录的 repo 与仓库目录 {} 不一致", dir.display()));
+/// Run files hold one event contract. ART never appends to or projects a Run
+/// that still holds records of an earlier contract; collect it again instead.
+pub(crate) fn require_event_version(
+    event: &EventEnvelope,
+    file: &Path,
+    line: usize,
+) -> Result<(), String> {
+    if event.schema_version == EVENT_SCHEMA_VERSION {
+        return Ok(());
     }
-    Ok(dir)
+    Err(format!(
+        "{} 第 {line} 行为 schema_version {}，当前仅支持 {EVENT_SCHEMA_VERSION}；请从原始日志重新采集该 Run (unsupported_schema_version)",
+        file.display(),
+        event.schema_version
+    ))
 }
 
 /// 一个 (repo, pr_number) 只有一个合法来源。报错列出实际来源和该身份对应的路径。
@@ -458,68 +90,6 @@ pub(crate) fn parse_pr_source(
         ));
     }
     Ok(record)
-}
-
-/// 回填沿用读取时的仓库键与编号校验，并保留核验过的原文供原子替换前复核。
-fn previous_pr(root: &Path, path: &Path) -> Result<Option<String>, String> {
-    match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("无法核对 {}，{err}", path.display())),
-        Ok(meta) if !meta.is_file() => return Err(format!("{} 不是普通 PR 文件", path.display())),
-        Ok(_) => {}
-    }
-    let content = fs::read_to_string(path)
-        .map_err(|err| format!("无法读取原 PR 记录 {}，{err}", path.display()))?;
-    let repos = repos_dir(root);
-    parse_pr_source(&mut ReadLayout::new(&repos), path, &content)
-        .map_err(|err| format!("无法确认原记录的 repo 和 pr_number，拒绝替换。{err}"))?;
-    Ok(Some(content))
-}
-
-/// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
-pub fn write_pr_sync_file(
-    data_repo_root: &Path,
-    repo_name: &str,
-    record: &PrSyncRecord,
-) -> Result<PathBuf, String> {
-    let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let prs = Section::Prs.dir(data_repo_root, &dir)?;
-    let path = pr_file_path(&prs, record.pr_number);
-    check_record_destination(data_repo_root, &path)?;
-    let original = previous_pr(data_repo_root, &path)?;
-    let text =
-        serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
-    replace_verified(
-        &path,
-        format!("{text}\n").as_bytes(),
-        original.as_deref().map(str::as_bytes),
-    )?;
-    Ok(path)
-}
-
-/// 将无 PR 工作项闭环记录写入 `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<n>.json`。
-pub fn write_task_closure_file(
-    data_repo_root: &Path,
-    repo_name: &str,
-    issue_number: u64,
-    record: &TaskClosureRecord,
-) -> Result<PathBuf, String> {
-    let bucket = thousand_bucket(issue_number);
-    let repo = record_dir(data_repo_root, repo_name, &record.repo)?;
-    let dir = Section::Tasks.dir(data_repo_root, &repo)?.join(bucket);
-    let path = dir.join(format!("task-{issue_number}.json"));
-    check_record_destination(data_repo_root, &path)?;
-    fs::create_dir_all(&dir).map_err(|err| format!("创建 tasks 目录失败: {err}"))?;
-    let text = serde_json::to_string_pretty(record)
-        .map_err(|err| format!("序列化 Task 记录失败: {err}"))?;
-    fs::write(&path, format!("{text}\n")).map_err(|err| format!("写入 Task 记录失败: {err}"))?;
-    Ok(path)
-}
-
-fn thousand_bucket(number: u64) -> String {
-    let low = (number / 1000) * 1000;
-    let high = u128::from(low) + 999;
-    format!("{low:04}-{high:04}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -563,10 +133,15 @@ pub struct TaskSummary {
     pub observed_output_tokens: Option<u64>,
     pub reasoning_output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
-    /// SDK/价目表估算成本汇总（仅纳入未抑制的 Run，绝不含私人实付账单）。
+    /// 完整的 SDK/价目表估算成本（仅纳入未抑制的 Run，绝不含私人实付账单）；证据不能确定完整估算时为空。
     pub estimated_cost_usd: Option<f64>,
-    /// 运行级 API 耗时汇总（如 Claude Code `result.duration_api_ms`），与单次请求延迟严格分离。
+    /// 已观测的估算成本下界；没有任何金额证据时为空，明确披露为零时为 0。
+    pub observed_estimated_cost_usd: Option<f64>,
+    /// 完整的运行级 API 耗时（如 Claude Code `result.duration_api_ms`），与单次请求延迟严格分离；
+    /// 同一条流有多个读数而上游未说明其关系时为空。
     pub run_api_duration_ms: Option<u64>,
+    /// 已观测的运行级 API 耗时下界：每条流取最大的读数，各流相加。
+    pub observed_run_api_duration_ms: Option<u64>,
     /// 观测到的逐请求模型调用记录数（仅统计逐请求事件，不把整轮累计快照或运行级汇总算作单次请求）。
     pub single_model_requests: usize,
     /// 运行级按模型汇总记录数（如 Claude Code `result.modelUsage`，不含逐请求证据）。
@@ -636,66 +211,163 @@ pub struct UnresolvedCommit {
 /// 本地派生的 SQLite 索引库（不入 Git，随时可由 JSONL 重建；同时持久化累计计数流基线）。
 pub struct TelemetryDb {
     conn: Connection,
-    differ: CounterStreamDiffer,
+    /// Counter streams whose observations changed since the last recompute.
+    dirty_streams: HashSet<String>,
+    /// Rebuilds recompute every stream once, after all files are loaded.
+    defer_recompute: bool,
 }
 
-#[derive(Clone)]
-struct UsageObservation {
-    observed: NormalizedUsage,
-    complete: NormalizedUsage,
-}
+/// SQLite cache layout version, tied to the run event schema.
+const CACHE_SCHEMA_VERSION: u32 = 14;
+/// `projection_state` key: why context readings could not all be read.
+const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
+/// `projection_state` key: why a context record was not used.
+const INVALID_CONTEXT: &str = "invalid_context";
 
-impl From<NormalizedUsage> for UsageObservation {
-    fn from(usage: NormalizedUsage) -> Self {
-        Self {
-            complete: usage.clone(),
-            observed: usage,
-        }
-    }
-}
+/// Derived tables, cleared when a business repo is loaded again.
+const DERIVED_TABLES: &[&str] = &[
+    "ingested_events",
+    "projection_state",
+    "counter_observations",
+    "unit_facts",
+    "anchor_evidence",
+    "runs",
+    "requests",
+    "tool_calls",
+    "desktop_usage",
+    "pr_reviews",
+    "commit_links",
+];
 
 impl TelemetryDb {
+    /// Open a projection cache. A damaged or foreign SQLite file is removed
+    /// and rebuilt: the projection is derived from the Run files.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|err| format!("创建数据库目录失败: {err}"))?;
         }
-        let conn = Connection::open(path).map_err(|err| format!("打开 SQLite 失败: {err}"))?;
-        let mut db = Self {
-            conn,
-            differ: CounterStreamDiffer::default(),
+        let attempt = || -> Result<Option<Self>, rusqlite::Error> {
+            let db = Self {
+                conn: Connection::open(path)?,
+                dirty_streams: HashSet::new(),
+                defer_recompute: false,
+            };
+            Ok(db.init_schema()?.then_some(db))
         };
-        db.init_schema()?;
-        db.load_persisted_baselines()?;
-        Ok(db)
+        match attempt() {
+            Ok(Some(db)) => Ok(db),
+            Ok(None) => Err(format!(
+                "{} 不是 ART 创建的投影缓存，未作改动",
+                path.display()
+            )),
+            Err(err) if is_damaged(&err) => {
+                // Only a cache that ART created is removed and rebuilt; any
+                // other file keeps its bytes.
+                cache_file::remove_damaged(path, cache_file::PROJECTION, &err.to_string())?;
+                match attempt() {
+                    Ok(Some(db)) => Ok(db),
+                    Ok(None) => Err(format!("{} 无法重建为投影缓存", path.display())),
+                    Err(err) => Err(format!("重建 SQLite 缓存失败: {err}")),
+                }
+            }
+            Err(err) => Err(format!("打开 SQLite 失败: {err}")),
+        }
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|err| format!("创建内存库失败: {err}"))?;
-        let mut db = Self {
+        let db = Self {
             conn,
-            differ: CounterStreamDiffer::default(),
+            dirty_streams: HashSet::new(),
+            defer_recompute: false,
         };
-        db.init_schema()?;
-        db.load_persisted_baselines()?;
+        db.init_schema()
+            .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))?;
         Ok(db)
     }
 
-    fn init_schema(&self) -> Result<(), String> {
+    /// Create or reset the cache layout. Returns `false`, changing nothing,
+    /// when the database is not a projection cache that ART may reset.
+    fn init_schema(&self) -> Result<bool, rusqlite::Error> {
+        // The cache is derived from event schema v2. Drop a cache built from
+        // an earlier contract instead of mixing identities.
+        let version: u32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let id: i32 = self
+            .conn
+            .query_row("PRAGMA application_id", [], |row| row.get(0))?;
+        if version != CACHE_SCHEMA_VERSION || id != cache_file::PROJECTION {
+            if !cache_file::ownership(
+                &self.conn,
+                cache_file::PROJECTION,
+                &crate::cache_layouts::PROJECTION,
+            )?
+            .may_reset()
+            {
+                return Ok(false);
+            }
+            self.conn.execute_batch(
+                "DROP TABLE IF EXISTS counter_stream_baselines; DROP TABLE IF EXISTS message_facts;",
+            )?;
+            for table in DERIVED_TABLES {
+                self.conn
+                    .execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
+            }
+            cache_file::mark(&self.conn, cache_file::PROJECTION)?;
+            self.conn
+                .pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
+        }
         self.conn
             .execute_batch(
                 "
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY
                 );
-                CREATE TABLE IF NOT EXISTS counter_stream_baselines (
-                    stream_key_json TEXT PRIMARY KEY,
+                -- Facts about the projection itself that change its output,
+                -- kept here so that they commit and roll back with it.
+                CREATE TABLE IF NOT EXISTS projection_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS counter_observations (
+                    ingest_event_id TEXT PRIMARY KEY,
+                    stream_key_json TEXT NOT NULL,
+                    request_id TEXT,
+                    run_id TEXT NOT NULL,
+                    order_ms INTEGER,
+                    fresh INTEGER NOT NULL,
+                    completeness TEXT NOT NULL,
+                    gap_reason TEXT,
                     input_tokens INTEGER,
                     cache_read_input_tokens INTEGER,
                     cache_write_input_tokens INTEGER,
                     output_tokens INTEGER,
-                    reasoning_output_tokens INTEGER
+                    reasoning_output_tokens INTEGER,
+                    uncached_input_tokens INTEGER,
+                    -- A cumulative estimated cost, attributed like a token
+                    -- field.
+                    cost_usd REAL,
+                    share_json TEXT
+                );
+                CREATE INDEX IF NOT EXISTS counter_observations_by_stream
+                    ON counter_observations (stream_key_json);
+                CREATE TABLE IF NOT EXISTS unit_facts (
+                    ingest_event_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    unit TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    fact_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS unit_facts_by_unit
+                    ON unit_facts (run_id, unit);
+                CREATE TABLE IF NOT EXISTS anchor_evidence (
+                    run_id TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    source_anchor TEXT NOT NULL,
+                    PRIMARY KEY (run_id, record_id)
                 );
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
@@ -712,17 +384,16 @@ impl TelemetryDb {
                     completeness TEXT,
                     gap_reason TEXT,
                     summary_scope TEXT,
-                    summary_input_tokens INTEGER,
-                    summary_cache_read INTEGER,
-                    summary_cache_write INTEGER,
-                    summary_output_tokens INTEGER,
-                    summary_reasoning INTEGER
+                    -- The usage that `run_ended` discloses, as disclosed.
+                    summary_source TEXT,
+                    summary_usage_json TEXT
                 );
                 CREATE TABLE IF NOT EXISTS requests (
                     request_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
                     native_message_id TEXT,
                     source TEXT NOT NULL DEFAULT '',
+                    source_anchor TEXT,
                     model_id TEXT NOT NULL,
                     effective_effort TEXT,
                     scope TEXT NOT NULL,
@@ -732,13 +403,30 @@ impl TelemetryDb {
                     missing_initial_baseline INTEGER NOT NULL DEFAULT 0,
                     request_latency_ms INTEGER,
                     run_api_duration_ms INTEGER,
+                    -- The proven lower bound of the estimated cost; `cost_usd`
+                    -- holds the complete estimate when it is proven.
+                    lo_cost_usd REAL,
                     cost_usd REAL,
                     input_tokens INTEGER,
                     cache_read_input_tokens INTEGER,
                     cache_write_input_tokens INTEGER,
                     output_tokens INTEGER,
                     reasoning_output_tokens INTEGER,
-                    metadata_revision INTEGER NOT NULL DEFAULT 0
+                    lo_input_tokens INTEGER,
+                    lo_cache_read_input_tokens INTEGER,
+                    lo_cache_write_input_tokens INTEGER,
+                    lo_output_tokens INTEGER,
+                    lo_reasoning_output_tokens INTEGER,
+                    ended_at_ms INTEGER,
+                    metadata_revision INTEGER NOT NULL DEFAULT 0,
+                    -- `request` for an upstream request; `summary` for a fact
+                    -- of a stream summary, which states usage but is no
+                    -- request; `unit_facts` for a summary that states only
+                    -- its times or cost.
+                    role TEXT NOT NULL DEFAULT 'request',
+                    -- The observation unit of a summary row: rows of one
+                    -- unit state its times once.
+                    unit TEXT
                 );
                 CREATE TABLE IF NOT EXISTS tool_calls (
                     tool_call_id TEXT PRIMARY KEY,
@@ -755,7 +443,7 @@ impl TelemetryDb {
                 );
                 CREATE TABLE IF NOT EXISTS desktop_usage (
                     run_id TEXT NOT NULL,
-                    producer TEXT NOT NULL,
+                    source_anchor TEXT NOT NULL,
                     revision INTEGER NOT NULL,
                     has_summary INTEGER NOT NULL,
                     completeness TEXT NOT NULL,
@@ -765,7 +453,7 @@ impl TelemetryDb {
                     cache_write_input_tokens INTEGER,
                     output_tokens INTEGER,
                     reasoning_output_tokens INTEGER,
-                    PRIMARY KEY (run_id, producer)
+                    PRIMARY KEY (run_id, source_anchor)
                 );
                 CREATE TABLE IF NOT EXISTS pr_reviews (
                     repo TEXT NOT NULL,
@@ -783,25 +471,32 @@ impl TelemetryDb {
                     unresolved_reason TEXT,
                     PRIMARY KEY (run_id, original_oid)
                 );
-                CREATE TEMP VIEW projected_requests AS
+                CREATE TEMP VIEW IF NOT EXISTS projected_requests AS
                     SELECT r.request_id, r.run_id, r.native_message_id, r.source, r.model_id,
                            r.effective_effort, r.scope, r.metric_mode, r.completeness,
                            r.gap_reason, r.missing_initial_baseline, r.request_latency_ms,
                            r.run_api_duration_ms, r.cost_usd, r.input_tokens, r.cache_read_input_tokens,
-                           r.cache_write_input_tokens, r.output_tokens, r.reasoning_output_tokens
+                           r.cache_write_input_tokens, r.output_tokens, r.reasoning_output_tokens,
+                           r.source_anchor, r.lo_input_tokens, r.lo_cache_read_input_tokens,
+                           r.lo_cache_write_input_tokens, r.lo_output_tokens,
+                           r.lo_reasoning_output_tokens, r.ended_at_ms, r.role, r.unit,
+                           r.lo_cost_usd
                     FROM requests r
                     WHERE NOT (r.source = 'codex_desktop_jsonl' AND r.scope = 'run_self' AND EXISTS (
                         SELECT 1 FROM desktop_usage d WHERE d.run_id = r.run_id
-                          AND instr(r.request_id, d.run_id || ':codex_desktop_jsonl:' || d.producer || ':ord:') = 1
+                          AND instr(r.request_id, d.run_id || ':codex_desktop_jsonl:' || d.source_anchor || ':ord:') = 1
                     ))
                     UNION ALL
-                    SELECT run_id || ':desktop_usage:' || producer, run_id, NULL,
+                    SELECT run_id || ':desktop_usage:' || source_anchor, run_id, NULL,
                            'codex_desktop_jsonl', 'unknown', NULL, 'run_self', 'delta',
                            completeness, gap_reason, COALESCE(instr(gap_reason, 'missing_initial_baseline') > 0, 0),
                            NULL, NULL, NULL, input_tokens, cache_read_input_tokens,
-                           cache_write_input_tokens, output_tokens, reasoning_output_tokens
+                           cache_write_input_tokens, output_tokens, reasoning_output_tokens,
+                           source_anchor, input_tokens, cache_read_input_tokens,
+                           cache_write_input_tokens, output_tokens, reasoning_output_tokens, NULL,
+                           'request', NULL, NULL
                     FROM desktop_usage WHERE has_summary;
-                CREATE TEMP VIEW run_coverage AS
+                CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
                     WITH gaps AS (
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
                         FROM projected_requests WHERE completeness != 'complete'
@@ -818,100 +513,357 @@ impl TelemetryDb {
                             AS coverage_reason
                     FROM runs r LEFT JOIN grouped g ON r.run_id = g.run_id;
                 ",
-            )
-            .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))?;
-        let has_metadata_revision = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = 'metadata_revision')",
-            [],
-            |row| row.get::<_, bool>(0),
-        ).map_err(|err| format!("检查 SQLite 响应归属版本失败: {err}"))?;
-        if !has_metadata_revision {
-            self.conn
-                .execute(
-                    "ALTER TABLE requests ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )
-                .map_err(|err| format!("更新 SQLite 响应归属版本失败: {err}"))?;
-        }
-        Ok(())
+            )?;
+        Ok(true)
     }
 
-    fn load_persisted_baselines(&mut self) -> Result<(), String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT stream_key_json, input_tokens, cache_read_input_tokens,
-                        cache_write_input_tokens, output_tokens, reasoning_output_tokens
-                 FROM counter_stream_baselines",
+    fn state(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM projection_state WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
             )
-            .map_err(|err| format!("加载计数流基线失败: {err}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let key_json: String = row.get(0)?;
-                let usage = NormalizedUsage {
-                    input_tokens: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
-                    cache_read_input_tokens: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-                    cache_write_input_tokens: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                    output_tokens: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                    reasoning_output_tokens: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-                };
-                Ok((key_json, usage))
-            })
-            .map_err(|err| format!("查询计数流基线失败: {err}"))?;
-        for item in rows {
-            let (key_json, usage) = item.map_err(|err| format!("读取计数流基线失败: {err}"))?;
-            let key: CounterStreamKey = serde_json::from_str(&key_json)
-                .map_err(|err| format!("反序列化计数流键失败: {err}"))?;
-            self.differ.seed_baseline(key, usage);
-        }
-        Ok(())
+            .optional()
+            .map_err(|err| format!("读取投影状态失败: {err}"))
     }
 
-    fn persist_baseline(
-        &self,
-        key: &CounterStreamKey,
-        snapshot: &NormalizedUsage,
-    ) -> Result<(), String> {
-        let key_json =
-            serde_json::to_string(key).map_err(|err| format!("序列化计数流键失败: {err}"))?;
+    fn set_state(&self, key: &str, value: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO counter_stream_baselines (
-                    stream_key_json, input_tokens, cache_read_input_tokens,
-                    cache_write_input_tokens, output_tokens, reasoning_output_tokens
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                ON CONFLICT(stream_key_json) DO UPDATE SET
-                    input_tokens = excluded.input_tokens,
-                    cache_read_input_tokens = excluded.cache_read_input_tokens,
-                    cache_write_input_tokens = excluded.cache_write_input_tokens,
-                    output_tokens = excluded.output_tokens,
-                    reasoning_output_tokens = excluded.reasoning_output_tokens",
+                "INSERT INTO projection_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map(drop)
+            .map_err(|err| format!("写入投影状态失败: {err}"))
+    }
+
+    /// Record one cumulative snapshot of an upstream counter. `request_id` is
+    /// `None` for a snapshot that only serves as a baseline, such as one held
+    /// by a Run of another business repository.
+    fn observe_counter(
+        &mut self,
+        event: &EventEnvelope,
+        key: &CounterStreamKey,
+        request_id: Option<&str>,
+    ) -> Result<(), String> {
+        let EventPayload::RequestCompleted {
+            usage,
+            ended_at_ms,
+            provenance,
+            cost_usd,
+            ..
+        } = &event.payload
+        else {
+            return Ok(());
+        };
+        let key_json =
+            serde_json::to_string(key).map_err(|err| format!("序列化计数流键失败: {err}"))?;
+        let fresh = !provenance.gap_reason.as_deref().is_some_and(lacks_baseline);
+        let changed = self
+            .conn
+            .execute(
+                // A reading first seen as context from another business
+                // repository becomes local when its Run is projected here.
+                "INSERT INTO counter_observations (
+                    ingest_event_id, stream_key_json, request_id, run_id, order_ms, fresh,
+                    completeness, gap_reason, input_tokens, cache_read_input_tokens,
+                    cache_write_input_tokens, output_tokens, reasoning_output_tokens,
+                    uncached_input_tokens, cost_usd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ON CONFLICT(ingest_event_id) DO UPDATE SET request_id = excluded.request_id
+                WHERE counter_observations.request_id IS NULL AND excluded.request_id IS NOT NULL",
                 params![
+                    event.ingest_event_id,
                     key_json,
-                    snapshot.input_tokens.map(|v| v as i64),
-                    snapshot.cache_read_input_tokens.map(|v| v as i64),
-                    snapshot.cache_write_input_tokens.map(|v| v as i64),
-                    snapshot.output_tokens.map(|v| v as i64),
-                    snapshot.reasoning_output_tokens.map(|v| v as i64),
+                    request_id,
+                    event.run_id,
+                    ended_at_ms.or(event.recorded_at_ms),
+                    i64::from(fresh),
+                    completeness_str(provenance.completeness),
+                    provenance.gap_reason,
+                    usage.input_tokens.map(|v| v as i64),
+                    usage.cache_read_input_tokens.map(|v| v as i64),
+                    usage.cache_write_input_tokens.map(|v| v as i64),
+                    usage.output_tokens.map(|v| v as i64),
+                    usage.reasoning_output_tokens.map(|v| v as i64),
+                    usage.uncached_input_tokens.map(|v| v as i64),
+                    cost_usd,
                 ],
             )
-            .map_err(|err| format!("持久化计数流基线失败: {err}"))?;
+            .map_err(|err| format!("记录累计快照失败: {err}"))?;
+        if changed > 0 {
+            self.dirty_streams.insert(key_json);
+        }
         Ok(())
     }
 
-    /// 预先登记某累计计数流的已知初始基线并持久化到 SQLite（不产出净增量）。
-    pub fn seed_counter_baseline(
-        &mut self,
-        key: CounterStreamKey,
-        snapshot: NormalizedUsage,
-    ) -> Result<(), String> {
-        self.persist_baseline(&key, &snapshot)?;
-        self.differ.seed_baseline(key, snapshot);
+    /// Recompute the net usage of every Run in the changed counter streams.
+    /// The result depends only on the set of observations, never on the order
+    /// or batches in which they arrived.
+    fn recompute_dirty_streams(&mut self) -> Result<(), String> {
+        let streams: Vec<String> = self.dirty_streams.drain().collect();
+        for key_json in streams {
+            self.recompute_stream(&key_json)?;
+        }
         Ok(())
     }
 
-    /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差并持久化基线。
+    fn recompute_stream(&self, key_json: &str) -> Result<(), String> {
+        struct Row {
+            id: String,
+            request_id: Option<String>,
+            run_id: String,
+            order_ms: Option<i64>,
+            fresh: bool,
+            completeness: String,
+            gap_reason: Option<String>,
+            usage: NormalizedUsage,
+            /// The cumulative cost in billionths of a dollar, as the only
+            /// field of a usage, so it is attributed like a token field.
+            cost: NormalizedUsage,
+            share_json: Option<String>,
+        }
+        let read_error = |err: rusqlite::Error| format!("读取累计快照失败: {err}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT ingest_event_id, request_id, run_id, order_ms, fresh, completeness,
+                        gap_reason, input_tokens, cache_read_input_tokens,
+                        cache_write_input_tokens, output_tokens, reasoning_output_tokens,
+                        share_json, uncached_input_tokens, cost_usd
+                 FROM counter_observations WHERE stream_key_json = ?1",
+            )
+            .map_err(read_error)?;
+        let rows: Vec<Row> = stmt
+            .query_map(params![key_json], |row| {
+                let token = |idx| -> rusqlite::Result<Option<u64>> {
+                    Ok(row.get::<_, Option<i64>>(idx)?.map(|v| v as u64))
+                };
+                Ok(Row {
+                    id: row.get(0)?,
+                    request_id: row.get(1)?,
+                    run_id: row.get(2)?,
+                    order_ms: row.get(3)?,
+                    fresh: row.get::<_, i64>(4)? != 0,
+                    completeness: row.get(5)?,
+                    gap_reason: row.get(6)?,
+                    usage: NormalizedUsage {
+                        input_tokens: token(7)?,
+                        uncached_input_tokens: token(13)?,
+                        cache_read_input_tokens: token(8)?,
+                        cache_write_input_tokens: token(9)?,
+                        output_tokens: token(10)?,
+                        reasoning_output_tokens: token(11)?,
+                    },
+                    share_json: row.get(12)?,
+                    cost: NormalizedUsage {
+                        output_tokens: row.get::<_, Option<f64>>(14)?.map(to_nanos),
+                        ..NormalizedUsage::default()
+                    },
+                })
+            })
+            .map_err(read_error)?
+            .collect::<Result<_, _>>()
+            .map_err(read_error)?;
+        fn reading_of(row: &Row) -> Reading<'_> {
+            Reading {
+                id: &row.id,
+                run_id: &row.run_id,
+                order_ms: row.order_ms,
+                fresh: row.fresh,
+                usage: &row.usage,
+            }
+        }
+        let readings: Vec<Reading<'_>> = rows.iter().map(reading_of).collect();
+        let unavailable = self.state(UNAVAILABLE_CONTEXT)?.is_some();
+        let invalid = self.state(INVALID_CONTEXT)?.is_some();
+        let unseen = unavailable || invalid;
+        let semantics = serde_json::from_str::<CounterStreamKey>(key_json)
+            .map(|key| Semantics::of(&key.source))
+            .map_err(|err| format!("解析计数流键失败: {err}"))?;
+        let cost_readings: Vec<Reading<'_>> = rows
+            .iter()
+            .map(|row| Reading {
+                usage: &row.cost,
+                ..reading_of(row)
+            })
+            .collect();
+        let cost_shares = attribute(&cost_readings, unseen);
+        for ((row, share), cost_share) in rows
+            .iter()
+            .zip(attribute(&readings, unseen))
+            .zip(cost_shares)
+        {
+            // Context readings set baselines; only this repository's Runs are reported.
+            let Some(request_id) = &row.request_id else {
+                continue;
+            };
+            let mut gaps: Vec<&str> = row
+                .gap_reason
+                .as_deref()
+                .map(|g| g.split(',').collect())
+                .unwrap_or_default();
+            // The input total and the other constrained fields are derived
+            // after attribution, from the categories each share proves.
+            let (bounds, conflicts) = share.bounds().close(semantics);
+            let mut uncertain = false;
+            for (flag, gap) in [
+                (!conflicts.is_empty(), "usage_field_conflict"),
+                (share.undisclosed_growth, "undisclosed_field_growth"),
+                (share.ambiguous_order, "ambiguous_counter_order"),
+                (share.order_conflict, "counter_order_conflict"),
+                (
+                    share.unseen_readings && unavailable,
+                    "external_baseline_unavailable",
+                ),
+                (share.unseen_readings && invalid, "invalid_context_reading"),
+            ] {
+                if flag {
+                    uncertain = true;
+                    if !gaps.contains(&gap) {
+                        gaps.push(gap);
+                    }
+                }
+            }
+            let completeness = if uncertain {
+                "partial"
+            } else {
+                row.completeness.as_str()
+            };
+            let exact = bounds.exact_usage();
+            let lower = bounds.lower_usage();
+            let missing_baseline = share.missing_initial_baseline;
+            // The cost share, back in USD. Each reading is rounded to the
+            // nearest billionth, so the difference of two can exceed what
+            // they state by up to one billionth: the lower bound gives it up,
+            // and never exceeds what the readings prove.
+            let cost = cost_share.fields[crate::usage::OUTPUT];
+            let cost_exact = cost.and_then(|b| b.exact_value()).map(from_nanos);
+            let cost_lo = cost.map(|b| from_nanos(b.lo.saturating_sub(1)));
+            let projected = json!([
+                exact.input_tokens,
+                exact.cache_read_input_tokens,
+                exact.cache_write_input_tokens,
+                exact.output_tokens,
+                exact.reasoning_output_tokens,
+                lower.input_tokens,
+                lower.cache_read_input_tokens,
+                lower.cache_write_input_tokens,
+                lower.output_tokens,
+                lower.reasoning_output_tokens,
+                missing_baseline,
+                completeness,
+                (!gaps.is_empty()).then(|| gaps.join(",")),
+                cost_exact,
+                cost_lo,
+            ])
+            .to_string();
+            // Write back only the shares that changed.
+            if row.share_json.as_deref() == Some(projected.as_str()) {
+                continue;
+            }
+            self.conn
+                .execute(
+                    "UPDATE requests SET
+                        input_tokens = ?2, cache_read_input_tokens = ?3,
+                        cache_write_input_tokens = ?4, output_tokens = ?5,
+                        reasoning_output_tokens = ?6, missing_initial_baseline = ?7,
+                        completeness = ?8, gap_reason = ?9,
+                        lo_input_tokens = ?10, lo_cache_read_input_tokens = ?11,
+                        lo_cache_write_input_tokens = ?12, lo_output_tokens = ?13,
+                        lo_reasoning_output_tokens = ?14,
+                        cost_usd = ?15, lo_cost_usd = ?16
+                     WHERE request_id = ?1",
+                    params![
+                        request_id,
+                        sql(exact.input_tokens),
+                        sql(exact.cache_read_input_tokens),
+                        sql(exact.cache_write_input_tokens),
+                        sql(exact.output_tokens),
+                        sql(exact.reasoning_output_tokens),
+                        i64::from(missing_baseline),
+                        completeness,
+                        (!gaps.is_empty()).then(|| gaps.join(",")),
+                        sql(lower.input_tokens),
+                        sql(lower.cache_read_input_tokens),
+                        sql(lower.cache_write_input_tokens),
+                        sql(lower.output_tokens),
+                        sql(lower.reasoning_output_tokens),
+                        cost_exact,
+                        cost_lo,
+                    ],
+                )
+                .map_err(|err| format!("更新累计快照净增量失败: {err}"))?;
+            self.conn
+                .execute(
+                    "UPDATE counter_observations SET share_json = ?2 WHERE ingest_event_id = ?1",
+                    params![row.id, projected],
+                )
+                .map_err(|err| format!("记录累计快照份额失败: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差。
+    ///
+    /// The batch passes the shared record rules or is rejected whole, and it
+    /// is projected entirely or not at all.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
+        // Reject the whole batch before projecting any of it.
+        for (idx, event) in events.iter().enumerate() {
+            admit(event, Path::new("待投影批次"), idx + 1)?;
+        }
+        self.atomically(|db| db.ingest_batch(events))
+    }
+
+    /// Run `apply` as one unit. Outside a transaction it begins one that takes
+    /// the write lock at once; inside one it uses a savepoint. Any failure,
+    /// including a failed commit, rolls the unit back and restores the
+    /// streams awaiting recomputation, so a retry starts from the same state.
+    fn atomically<T>(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let dirty = self.dirty_streams.clone();
+        let outermost = self.conn.is_autocommit();
+        let (begin, commit) = if outermost {
+            ("BEGIN IMMEDIATE", "COMMIT")
+        } else {
+            ("SAVEPOINT projection_unit", "RELEASE projection_unit")
+        };
+        self.conn
+            .execute_batch(begin)
+            .map_err(|err| format!("开始投影批次失败: {err}"))?;
+        let result = apply(self).and_then(|value| {
+            self.conn
+                .execute_batch(commit)
+                .map_err(|err| format!("提交投影批次失败: {err}"))?;
+            Ok(value)
+        });
+        if let Err(err) = result {
+            self.dirty_streams = dirty;
+            let rollback = if outermost {
+                // A failed COMMIT leaves the transaction open.
+                if self.conn.is_autocommit() {
+                    Ok(())
+                } else {
+                    self.conn.execute_batch("ROLLBACK")
+                }
+            } else {
+                self.conn
+                    .execute_batch("ROLLBACK TO projection_unit; RELEASE projection_unit")
+            };
+            return Err(match rollback {
+                Ok(()) => err,
+                Err(rollback) => format!("{err}；回滚投影批次失败: {rollback}"),
+            });
+        }
+        result
+    }
+
+    fn ingest_batch(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
         // Register each Run before applying its ending and coverage fields.
         let starts =
@@ -933,6 +885,9 @@ impl TelemetryDb {
             }
             inserted += 1;
             self.apply_event(event)?;
+        }
+        if !self.defer_recompute {
+            self.recompute_dirty_streams()?;
         }
         Ok(inserted)
     }
@@ -987,16 +942,11 @@ impl TelemetryDb {
                 provenance,
                 ..
             } => {
-                let (inp, cr, cw, out, reas) = match usage_summary {
-                    Some(u) => (
-                        u.input_tokens.map(|v| v as i64),
-                        u.cache_read_input_tokens.map(|v| v as i64),
-                        u.cache_write_input_tokens.map(|v| v as i64),
-                        u.output_tokens.map(|v| v as i64),
-                        u.reasoning_output_tokens.map(|v| v as i64),
-                    ),
-                    None => (None, None, None, None, None),
-                };
+                let summary = usage_summary
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|err| format!("序列化 Run 用量汇总失败: {err}"))?;
                 self.conn
                     .execute(
                         "UPDATE runs SET
@@ -1006,11 +956,8 @@ impl TelemetryDb {
                             completeness = ?5,
                             gap_reason = ?6,
                             summary_scope = ?7,
-                            summary_input_tokens = ?8,
-                            summary_cache_read = ?9,
-                            summary_cache_write = ?10,
-                            summary_output_tokens = ?11,
-                            summary_reasoning = ?12
+                            summary_source = ?8,
+                            summary_usage_json = ?9
                         WHERE run_id = ?1",
                         params![
                             event.run_id,
@@ -1020,11 +967,8 @@ impl TelemetryDb {
                             completeness_str(provenance.completeness),
                             provenance.gap_reason,
                             scope_str(provenance.scope),
-                            inp,
-                            cr,
-                            cw,
-                            out,
-                            reas,
+                            provenance.source,
+                            summary,
                         ],
                     )
                     .map_err(|err| format!("更新 run_ended 失败: {err}"))?;
@@ -1036,139 +980,85 @@ impl TelemetryDb {
                 effort,
                 request_latency_ms,
                 run_api_duration_ms,
+                run_duration_ms,
                 usage,
                 cost_usd,
                 counter_stream,
                 provenance,
+                ended_at_ms,
                 ..
             } => {
-                if provenance.source == DESKTOP_SOURCE && provenance.scope == MetricScope::RunSelf {
-                    let suffix = format!("{DESKTOP_COVERAGE_SUFFIX}{}", event.run_id);
-                    if let Some(anchor) = desktop_coverage_confirmation(event) {
-                        let gap_id = format!("{}:{anchor}{suffix}", event.run_id);
-                        self.conn
-                            .execute(
-                                "DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2",
-                                params![gap_id, event.run_id],
-                            )
-                            .map_err(|err| format!("确认 Codex Desktop 用量覆盖失败: {err}"))?;
-                        return Ok(());
-                    }
-                    if let Some(summary_id) = request_id.strip_suffix(&suffix) {
-                        let anchor = event
-                            .ingest_event_id
-                            .strip_suffix(&suffix)
-                            .unwrap_or(&event.ingest_event_id);
-                        let confirmation_id = format!(
-                            "{anchor}{DESKTOP_COVERAGE_CONFIRMATION_SUFFIX}{}",
-                            event.run_id
-                        );
-                        let covered = self.conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM requests WHERE request_id = ?1 AND run_id = ?2)
-                                 OR EXISTS(SELECT 1 FROM ingested_events WHERE ingest_event_id = ?3)",
-                            params![summary_id, event.run_id, confirmation_id],
-                            |row| row.get::<_, bool>(0),
-                        ).map_err(|err| format!("查询 Codex Desktop 用量覆盖失败: {err}"))?;
-                        if covered {
-                            return Ok(());
-                        }
-                    } else {
-                        // The snapshot now belongs to the Run and replaces
-                        // its coverage marker in the derived index.
-                        self.conn
-                            .execute(
-                                "DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2",
-                                params![format!("{request_id}{suffix}"), event.run_id],
-                            )
-                            .map_err(|err| format!("更新 Codex Desktop 用量覆盖失败: {err}"))?;
-                    }
+                if provenance.source == DESKTOP_SOURCE
+                    && provenance.scope == MetricScope::RunSelf
+                    && self.apply_desktop_coverage(event)?
+                {
+                    return Ok(());
                 }
-                if let Some(msg_id) = native_message_id {
-                    let exists: i64 = self
-                        .conn
-                        .query_row(
-                            "SELECT COUNT(1) FROM requests WHERE run_id = ?1 AND native_message_id = ?2",
-                            params![event.run_id, msg_id],
-                            |row| row.get(0),
-                        )
-                        .map_err(|err| format!("查询 native_message_id 失败: {err}"))?;
-                    if exists > 0 {
-                        return Ok(());
-                    }
-                }
-
-                let mut missing_initial_baseline = provenance
-                    .gap_reason
-                    .as_deref()
-                    .is_some_and(|g| g.contains("missing_initial_baseline"));
-
-                let effective_usage: NormalizedUsage = match provenance.metric_mode {
-                    MetricMode::Delta => usage.clone(),
-                    MetricMode::CumulativeSnapshot => {
-                        if let Some(key) = counter_stream {
-                            let outcome = self.differ.observe_snapshot_with_baseline_known(
-                                key.as_ref().clone(),
-                                usage,
-                                !missing_initial_baseline,
-                            );
-                            if outcome.missing_initial_baseline {
-                                missing_initial_baseline = true;
-                            }
-                            if let Some(hwm) = self.differ.current_baseline(key.as_ref()).cloned() {
-                                self.persist_baseline(key.as_ref(), &hwm)?;
-                            }
-                            outcome.delta
-                        } else {
-                            return Err(format!(
-                                "累计快照事件 `{}` 缺少 counter_stream 键",
-                                event.ingest_event_id
-                            ));
-                        }
-                    }
+                let metric = Metric::of(provenance, counter_stream.as_deref())?;
+                // A record first written without an anchor takes the anchor
+                // its evidence carries, whichever arrives first.
+                let source_anchor = match &provenance.source_anchor {
+                    Some(anchor) => Some(anchor.clone()),
+                    None => self.evidence_anchor(&event.run_id, &event.ingest_event_id)?,
                 };
-
-                let metadata_revision =
-                    desktop_request_identity(event).map_or(0, |(_, revision)| revision);
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO requests (
-                            request_id, run_id, native_message_id, source, model_id, effective_effort,
-                            scope, metric_mode, completeness, gap_reason, missing_initial_baseline,
-                            request_latency_ms, run_api_duration_ms, cost_usd,
-                            input_tokens, cache_read_input_tokens, cache_write_input_tokens,
-                            output_tokens, reasoning_output_tokens, metadata_revision
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-                        ON CONFLICT(request_id) DO UPDATE SET
-                            model_id = excluded.model_id,
-                            effective_effort = excluded.effective_effort,
-                            completeness = excluded.completeness,
-                            gap_reason = excluded.gap_reason,
-                            metadata_revision = excluded.metadata_revision
-                        WHERE excluded.metadata_revision > requests.metadata_revision",
-                        params![
-                            request_id,
-                            event.run_id,
-                            native_message_id,
-                            provenance.source,
-                            model_id,
-                            effort.effective().map(|(val, _)| val),
-                            scope_str(provenance.scope),
-                            metric_mode_str(provenance.metric_mode),
-                            completeness_str(provenance.completeness),
-                            provenance.gap_reason,
-                            i64::from(missing_initial_baseline),
-                            request_latency_ms.map(|v| v as i64),
-                            run_api_duration_ms.map(|v| v as i64),
-                            cost_usd,
-                            effective_usage.input_tokens.map(|v| v as i64),
-                            effective_usage.cache_read_input_tokens.map(|v| v as i64),
-                            effective_usage.cache_write_input_tokens.map(|v| v as i64),
-                            effective_usage.output_tokens.map(|v| v as i64),
-                            effective_usage.reasoning_output_tokens.map(|v| v as i64),
-                            metadata_revision,
-                        ],
-                    )
-                    .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
+                // Facts keep what the record discloses. They are merged and
+                // reconciled on disclosed values, and closed once, when the
+                // request is projected (`upsert_request`).
+                let fact = RequestFact {
+                    request_id: request_id.clone(),
+                    run_id: event.run_id.clone(),
+                    native_message_id: native_message_id.clone(),
+                    source: provenance.source.clone(),
+                    source_anchor,
+                    model_id: model_id.clone(),
+                    effort: effort.effective().map(|(val, _)| val.to_owned()),
+                    scope: scope_str(provenance.scope).to_owned(),
+                    metric_mode: metric_mode_str(provenance.metric_mode).to_owned(),
+                    completeness: completeness_str(provenance.completeness).to_owned(),
+                    gap_reason: provenance.gap_reason.clone(),
+                    request_latency_ms: *request_latency_ms,
+                    run_api_duration_ms: *run_api_duration_ms,
+                    run_duration_ms: *run_duration_ms,
+                    cost_usd: *cost_usd,
+                    lo_cost_usd: *cost_usd,
+                    ended_at_ms: ended_at_ms.or(event.recorded_at_ms),
+                    bounds: Bounds::disclosed(usage),
+                    metadata_revision: desktop_request_identity(event)
+                        .map_or(0, |(_, revision)| revision),
+                    // A record of a stream summary states usage, but it is
+                    // no request.
+                    role: if RecordKey::decode(&event.ingest_event_id)
+                        .is_ok_and(|key| key.summary().is_some())
+                    {
+                        "summary".to_owned()
+                    } else {
+                        request_role()
+                    },
+                    unit: RecordKey::decode(&event.ingest_event_id)
+                        .ok()
+                        .and_then(|key| key.unit())
+                        .map(|unit| unit.encode()),
+                };
+                match (metric, Unit::of(event)) {
+                    // The delta records of one observation unit state one
+                    // upstream usage: they merge, whatever order they
+                    // arrive in.
+                    (Metric::Delta, Some(unit)) => self.observe_unit(event, &unit, &fact)?,
+                    (Metric::Delta, None) => self.upsert_request(&fact)?,
+                    (Metric::Cumulative(key), _) => {
+                        // The share is recomputed from every reading of the
+                        // stream once the batch is applied.
+                        self.observe_counter(event, key, Some(request_id))?;
+                        // A cumulative cost is no cost of the record: its
+                        // share is attributed with the stream.
+                        self.upsert_request(&RequestFact {
+                            bounds: Bounds::default(),
+                            cost_usd: None,
+                            lo_cost_usd: None,
+                            ..fact
+                        })?;
+                    }
+                }
             }
             EventPayload::DesktopUsage {
                 revision,
@@ -1182,11 +1072,11 @@ impl TelemetryDb {
                 self.conn
                     .execute(
                         "INSERT INTO desktop_usage (
-                        run_id, producer, revision, has_summary, completeness, gap_reason,
+                        run_id, source_anchor, revision, has_summary, completeness, gap_reason,
                         input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                         output_tokens, reasoning_output_tokens
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                    ON CONFLICT(run_id, producer) DO UPDATE SET
+                    ON CONFLICT(run_id, source_anchor) DO UPDATE SET
                         revision = excluded.revision,
                         has_summary = excluded.has_summary,
                         completeness = excluded.completeness,
@@ -1199,7 +1089,7 @@ impl TelemetryDb {
                     WHERE desktop_usage.revision < excluded.revision",
                         params![
                             event.run_id,
-                            provenance.producer_instance_id,
+                            provenance.source_anchor.as_deref().unwrap_or_default(),
                             revision,
                             usage.is_some(),
                             completeness_str(provenance.completeness),
@@ -1248,6 +1138,15 @@ impl TelemetryDb {
                     )
                     .map_err(|err| format!("写入 tool_call_completed 失败: {err}"))?;
             }
+            // Corroboration: the anchor of a record written without one.
+            EventPayload::SourceAnchorEvidence {
+                record_id,
+                provenance,
+            } => {
+                if let Some(anchor) = &provenance.source_anchor {
+                    self.apply_anchor_evidence(&event.run_id, record_id, anchor)?;
+                }
+            }
             EventPayload::CommitLinked {
                 original_oid,
                 main_oid,
@@ -1279,6 +1178,268 @@ impl TelemetryDb {
         Ok(())
     }
 
+    /// Insert a request, or apply a later metadata revision of it.
+    fn upsert_request(&self, fact: &RequestFact) -> Result<(), String> {
+        let mut fact = fact.clone();
+        let (bounds, conflicts) = fact.bounds.close(Semantics::of(&fact.source));
+        if !conflicts.is_empty() {
+            // The record states fields that contradict each other.
+            fact.mark("usage_field_conflict");
+        }
+        fact.bounds = bounds;
+        let fact = &fact;
+        let missing_initial_baseline = fact.gap_reason.as_deref().is_some_and(lacks_baseline);
+        let usage = &fact.bounds.exact_usage();
+        let lower = &fact.bounds.lower_usage();
+        self.conn
+            .execute(
+                "INSERT INTO requests (
+                    request_id, run_id, native_message_id, source, source_anchor, model_id,
+                    effective_effort, scope, metric_mode, completeness, gap_reason,
+                    missing_initial_baseline, request_latency_ms, run_api_duration_ms, cost_usd,
+                    input_tokens, cache_read_input_tokens, cache_write_input_tokens,
+                    output_tokens, reasoning_output_tokens,
+                    lo_input_tokens, lo_cache_read_input_tokens, lo_cache_write_input_tokens,
+                    lo_output_tokens, lo_reasoning_output_tokens, metadata_revision, ended_at_ms,
+                    role, unit, lo_cost_usd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                          ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
+                          ?30)
+                ON CONFLICT(request_id) DO UPDATE SET
+                    model_id = excluded.model_id,
+                    effective_effort = excluded.effective_effort,
+                    completeness = excluded.completeness,
+                    gap_reason = excluded.gap_reason,
+                    metadata_revision = excluded.metadata_revision
+                WHERE excluded.metadata_revision > requests.metadata_revision",
+                params![
+                    fact.request_id,
+                    fact.run_id,
+                    fact.native_message_id,
+                    fact.source,
+                    fact.source_anchor,
+                    fact.model_id,
+                    fact.effort,
+                    fact.scope,
+                    fact.metric_mode,
+                    fact.completeness,
+                    fact.gap_reason,
+                    i64::from(missing_initial_baseline),
+                    fact.request_latency_ms.map(|v| v as i64),
+                    fact.run_api_duration_ms.map(|v| v as i64),
+                    fact.cost_usd,
+                    sql(usage.input_tokens),
+                    sql(usage.cache_read_input_tokens),
+                    sql(usage.cache_write_input_tokens),
+                    sql(usage.output_tokens),
+                    sql(usage.reasoning_output_tokens),
+                    sql(lower.input_tokens),
+                    sql(lower.cache_read_input_tokens),
+                    sql(lower.cache_write_input_tokens),
+                    sql(lower.output_tokens),
+                    sql(lower.reasoning_output_tokens),
+                    fact.metadata_revision,
+                    fact.ended_at_ms,
+                    fact.role,
+                    fact.unit,
+                    fact.lo_cost_usd,
+                ],
+            )
+            .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
+        Ok(())
+    }
+
+    /// The anchor that evidence gives a record of `run_id`, if any.
+    fn evidence_anchor(&self, run_id: &str, record_id: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT source_anchor FROM anchor_evidence WHERE run_id = ?1 AND record_id = ?2",
+                params![run_id, record_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("读取锚点佐证失败: {err}"))
+    }
+
+    /// Give a record written without an anchor the anchor of its evidence:
+    /// its request, and the facts and requests of its observation unit.
+    fn apply_anchor_evidence(
+        &self,
+        run_id: &str,
+        record_id: &str,
+        anchor: &str,
+    ) -> Result<(), String> {
+        let error = |err: rusqlite::Error| format!("应用锚点佐证失败: {err}");
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO anchor_evidence (run_id, record_id, source_anchor)
+                 VALUES (?1, ?2, ?3)",
+                params![run_id, record_id, anchor],
+            )
+            .map_err(error)?;
+        if let Ok(key) = RecordKey::decode(record_id) {
+            self.conn
+                .execute(
+                    "UPDATE requests SET source_anchor = ?3
+                     WHERE run_id = ?1 AND request_id = ?2 AND source_anchor IS NULL",
+                    params![run_id, key.entity(run_id), anchor],
+                )
+                .map_err(error)?;
+        }
+        self.conn
+            .execute(
+                "UPDATE unit_facts SET fact_json = json_set(fact_json, '$.source_anchor', ?3)
+                 WHERE run_id = ?1 AND ingest_event_id = ?2
+                   AND json_extract(fact_json, '$.source_anchor') IS NULL",
+                params![run_id, record_id, anchor],
+            )
+            .map_err(error)?;
+        self.conn
+            .execute(
+                "UPDATE requests SET source_anchor = ?3
+                 WHERE run_id = ?1 AND source_anchor IS NULL AND request_id IN (
+                     SELECT json_extract(fact_json, '$.request_id') FROM unit_facts
+                     WHERE run_id = ?1 AND unit IN (
+                         SELECT unit FROM unit_facts WHERE run_id = ?1 AND ingest_event_id = ?2
+                     )
+                 )",
+                params![run_id, record_id, anchor],
+            )
+            .map_err(error)?;
+        Ok(())
+    }
+
+    /// Record one fact of an observation unit and replace the requests of
+    /// the unit with the reconciliation of all its facts.
+    fn observe_unit(
+        &self,
+        event: &EventEnvelope,
+        unit: &Unit,
+        fact: &RequestFact,
+    ) -> Result<(), String> {
+        let fact_json =
+            serde_json::to_string(fact).map_err(|err| format!("序列化请求事实失败: {err}"))?;
+        let key = unit.key();
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO unit_facts (ingest_event_id, run_id, unit, role, fact_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    event.ingest_event_id,
+                    event.run_id,
+                    key,
+                    unit.role(),
+                    fact_json
+                ],
+            )
+            .map_err(|err| format!("记录观测单元事实失败: {err}"))?;
+        let read_error = |err: rusqlite::Error| format!("读取观测单元事实失败: {err}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT ingest_event_id, role, fact_json FROM unit_facts
+                 WHERE run_id = ?1 AND unit = ?2 ORDER BY ingest_event_id",
+            )
+            .map_err(read_error)?;
+        let facts: Vec<(String, String, RequestFact)> = stmt
+            .query_map(params![event.run_id, key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(read_error)?
+            .map(|row| {
+                let (id, role, json) = row.map_err(read_error)?;
+                serde_json::from_str(&json)
+                    .map(|fact| (id, role, fact))
+                    .map_err(|err| format!("解析观测单元事实失败: {err}"))
+            })
+            .collect::<Result<_, String>>()?;
+        let mut delete = self
+            .conn
+            .prepare_cached("DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2")
+            .map_err(|err| format!("更新观测单元请求失败: {err}"))?;
+        for (_, _, fact) in &facts {
+            delete
+                .execute(params![fact.request_id, event.run_id])
+                .map_err(|err| format!("更新观测单元请求失败: {err}"))?;
+        }
+        let rows = match unit {
+            Unit::Message { .. } => {
+                RequestFact::merge(facts.into_iter().map(|(_, _, f)| f).collect())
+                    .into_iter()
+                    .collect()
+            }
+            Unit::Summary { unit, .. } => RequestFact::reconcile(unit, facts),
+        };
+        for row in &rows {
+            self.upsert_request(row)?;
+        }
+        Ok(())
+    }
+
+    /// Keep one Codex Desktop request per position: a coverage marker stands
+    /// for a position until the Run holds the position itself or a
+    /// confirmation retires the marker. Returns whether the event is fully
+    /// handled.
+    fn apply_desktop_coverage(&self, event: &EventEnvelope) -> Result<bool, String> {
+        let Ok(RecordKey::CodexDesktop { anchor, record }) =
+            RecordKey::decode(&event.ingest_event_id)
+        else {
+            return Ok(false);
+        };
+        let run = event.run_id.as_str();
+        let key = |record| RecordKey::CodexDesktop {
+            anchor: anchor.clone(),
+            record,
+        };
+        let marker = |ordinal| {
+            key(DesktopRecord::Coverage {
+                ordinal,
+                run: run.to_owned(),
+            })
+            .entity(run)
+        };
+        let delete = |request_id: String, what: &str| {
+            self.conn
+                .execute(
+                    "DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2",
+                    params![request_id, run],
+                )
+                .map_err(|err| format!("{what}失败: {err}"))
+        };
+        match record {
+            DesktopRecord::CoverageConfirmed { ordinal, .. } => {
+                delete(marker(ordinal), "确认 Codex Desktop 用量覆盖")?;
+                Ok(true)
+            }
+            DesktopRecord::Coverage { ordinal, .. } => {
+                let position = key(DesktopRecord::Position(ordinal)).entity(run);
+                let confirmation = key(DesktopRecord::CoverageConfirmed {
+                    ordinal,
+                    run: run.to_owned(),
+                })
+                .encode();
+                self.conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM requests WHERE request_id = ?1 AND run_id = ?2)
+                             OR EXISTS(SELECT 1 FROM ingested_events WHERE ingest_event_id = ?3)",
+                        params![position, run, confirmation],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|err| format!("查询 Codex Desktop 用量覆盖失败: {err}"))
+            }
+            DesktopRecord::Position(ordinal) | DesktopRecord::Revision { ordinal, .. } => {
+                // The position now belongs to the Run and replaces its marker.
+                delete(marker(ordinal), "更新 Codex Desktop 用量覆盖")?;
+                Ok(false)
+            }
+            DesktopRecord::Usage { .. } => Ok(false),
+        }
+    }
+
     /// 一次同步同时更新 PR 评审记录和该 PR 的全部提交映射。
     pub fn apply_pr_sync(&self, record: &PrSyncRecord) -> Result<(), String> {
         let tx = self
@@ -1290,7 +1451,7 @@ impl TelemetryDb {
             .map_err(|err| format!("提交 PR 同步事务失败: {err}"))
     }
 
-    fn index_pr(tx: &Transaction<'_>, record: &PrSyncRecord) -> Result<(), String> {
+    fn index_pr(tx: &Connection, record: &PrSyncRecord) -> Result<(), String> {
         let pr_number = record.pr_number as i64;
         tx.execute(
             "INSERT INTO pr_reviews (repo, pr_number, task_id, review_rework_rounds)
@@ -1337,8 +1498,113 @@ impl TelemetryDb {
             .map_err(|err| format!("查询 commit_links 失败: {err}"))
     }
 
-    /// 从数据仓目录（`data/v1/repos/<repo>`）全量幂等重建本地 SQLite。
+    fn load_run_files(&mut self, files: &[PathBuf]) -> Result<usize, String> {
+        let mut total = 0;
+        for file in files {
+            let text = fs::read_to_string(file)
+                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+            let mut events = Vec::new();
+            for (idx, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let ev: EventEnvelope = serde_json::from_str(line).map_err(|err| {
+                    format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
+                })?;
+                require_event_version(&ev, file, idx + 1)?;
+                events.push(ev);
+            }
+            total += self.ingest_events(&events)?;
+        }
+        Ok(total)
+    }
+
+    /// Counter streams that this repository's Runs report.
+    fn local_streams(&self) -> Result<HashSet<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT stream_key_json FROM counter_observations
+                 WHERE request_id IS NOT NULL",
+            )
+            .map_err(|err| format!("读取计数流失败: {err}"))?;
+        stmt.query_map([], |row| row.get(0))
+            .map_err(|err| format!("读取计数流失败: {err}"))?
+            .collect::<Result<_, _>>()
+            .map_err(|err| format!("读取计数流失败: {err}"))
+    }
+
+    /// Readings of `streams` in one Run file of another business repository.
+    /// They set baselines only; the file is otherwise not projected.
+    ///
+    /// A context record passes the same admission as a local one: a line
+    /// that cannot be decoded makes the file unreadable, and a record that
+    /// breaks a rule is not used. Returns why records were not used.
+    fn load_context_readings(
+        &mut self,
+        file: &Path,
+        streams: &HashSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let text = fs::read_to_string(file)
+            .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+        let mut invalid = Vec::new();
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            // Decode every record: a text filter would miss escaped JSON.
+            let ev: EventEnvelope = serde_json::from_str(line).map_err(|err| {
+                format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
+            })?;
+            // Only readings of these streams matter, and a cumulative record
+            // of no known stream may be one of them.
+            let class = crate::rules::counter_class(&ev);
+            let wanted = match &class {
+                crate::rules::CounterClass::NotCounter => false,
+                crate::rules::CounterClass::Stream(key) => streams.contains(key),
+                crate::rules::CounterClass::Suspect => true,
+            };
+            if !wanted {
+                continue;
+            }
+            if let Err(err) = admit(&ev, file, idx + 1) {
+                invalid.push(err);
+                continue;
+            }
+            match (&class, &ev.payload) {
+                (
+                    crate::rules::CounterClass::Stream(_),
+                    EventPayload::RequestCompleted {
+                        counter_stream: Some(key),
+                        ..
+                    },
+                ) => self.observe_counter(&ev, key, None)?,
+                _ => invalid.push(format!(
+                    "{} 第 {} 行的累计记录没有有效的计数流键",
+                    file.display(),
+                    idx + 1
+                )),
+            }
+        }
+        Ok(invalid)
+    }
+
+    /// 从数据仓目录（`data/v1/repos/<repo>`）重建本地 SQLite。
+    ///
+    /// The projection is replaced, in one transaction, by the one that the
+    /// business repo's current files define: what an earlier load saw never
+    /// remains. A failure leaves the previous projection.
     pub fn load_repo_dir(&mut self, repo_data_dir: &Path) -> Result<usize, String> {
+        self.atomically(|db| db.reload_repo_dir(repo_data_dir))
+    }
+
+    fn reload_repo_dir(&mut self, repo_data_dir: &Path) -> Result<usize, String> {
+        for table in DERIVED_TABLES {
+            self.conn
+                .execute(&format!("DELETE FROM {table}"), [])
+                .map_err(|err| format!("清空投影失败: {err}"))?;
+        }
+        self.dirty_streams.clear();
         let (repos, key) = repo_location(repo_data_dir)?;
         let repo_data_dir = repos.join(&key);
         if !repo_data_dir
@@ -1347,53 +1613,67 @@ impl TelemetryDb {
         {
             return Ok(0);
         }
-        let mut total = 0usize;
         let mut layout = ReadLayout::new(repos);
         let sources =
             repo_sources(&mut layout, Some(&repo_data_dir)).map_err(SourceError::into_message)?;
-        for file in sources.runs {
+        // Project each Run file as it is read. Only counter readings wait for
+        // the end, so memory does not grow with the data repository.
+        self.defer_recompute = true;
+        let loaded = self.load_run_files(&sources.runs);
+        self.defer_recompute = false;
+        let total = loaded?;
+        // A counter can continue in a Run of another business repository.
+        // Only streams that this repository reports are read there. Every
+        // readable reading is used; an unreadable part leaves the shares of
+        // these streams as ranges instead of failing the report.
+        let streams = self.local_streams()?;
+        if !streams.is_empty() {
+            let canonical =
+                |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let local: HashSet<PathBuf> = sources.runs.iter().map(|file| canonical(file)).collect();
+            let (files, mut unreadable) = context_files(repos, &streams)?;
+            let mut invalid = Vec::new();
+            for file in files
+                .iter()
+                .filter(|file| !local.contains(&canonical(file)))
+            {
+                match self.load_context_readings(file, &streams) {
+                    Ok(found) => invalid.extend(found),
+                    Err(err) => unreadable.push(err),
+                }
+            }
+            if let Some(reason) = unreadable.into_iter().next() {
+                self.set_state(UNAVAILABLE_CONTEXT, &reason)?;
+            }
+            if let Some(reason) = invalid.into_iter().next() {
+                self.set_state(INVALID_CONTEXT, &reason)?;
+            }
+            self.dirty_streams.extend(streams);
+        }
+        self.recompute_dirty_streams()?;
+
+        let mut errors = Vec::new();
+        for file in sources.records {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let mut batch = Vec::new();
-            for (idx, line) in text.lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let ev: EventEnvelope = serde_json::from_str(line).map_err(|err| {
-                    format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
-                })?;
-                batch.push(ev);
+            let raw: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|err| format!("{}: JSON 语法错误: {err}", file.display()))?;
+            if !is_pr_source(&file, &raw) {
+                continue;
             }
-            total += self.ingest_events(&batch)?;
+            match parse_pr_source(&mut layout, &file, &text) {
+                Ok(rec) if rec.repo == key => Self::index_pr(&self.conn, &rec)?,
+                // 仓库根目录也可能是上层仓库的编号区间。
+                Ok(_) => {}
+                Err(err) => errors.push(err),
+            }
         }
-
-        if !sources.records.is_empty() {
-            let tx = self
-                .conn
-                .transaction()
-                .map_err(|err| format!("开始 PR 重建事务失败: {err}"))?;
-            let mut errors = Vec::new();
-            for file in sources.records {
-                let text = fs::read_to_string(&file)
-                    .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-                let raw: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|err| format!("{}: JSON 语法错误: {err}", file.display()))?;
-                if !is_pr_source(&file, &raw) {
-                    continue;
-                }
-                match parse_pr_source(&mut layout, &file, &text) {
-                    Ok(rec) if rec.repo == key => Self::index_pr(&tx, &rec)?,
-                    // 仓库根目录也可能是上层仓库的编号区间。
-                    Ok(_) => {}
-                    Err(err) => errors.push(err),
-                }
-            }
-            if !errors.is_empty() {
-                // 即使两个源文件都位于错误路径，也列出两者，回滚整批 PR。
-                return Err(errors.join("\n"));
-            }
-            tx.commit()
-                .map_err(|err| format!("提交 PR 重建事务失败: {err}"))?;
+        if !errors.is_empty() {
+            // 即使两个源文件都位于错误路径，也列出两者，整次加载回滚。
+            return Err(errors.join(
+                "
+",
+            ));
         }
         Ok(total)
     }
@@ -1501,7 +1781,7 @@ impl TelemetryDb {
             .conn
             .prepare(
                 "SELECT model_id, COALESCE(effective_effort, 'unspecified'), COUNT(1)
-                 FROM requests WHERE NOT (source = ?1 AND scope = 'run_self')
+                 FROM requests WHERE NOT (source = ?1 AND scope = 'run_self') AND role = 'request'
                  GROUP BY model_id, COALESCE(effective_effort, 'unspecified')",
             )
             .map_err(|err| format!("查询模型档位分布失败: {err}"))?;
@@ -1616,23 +1896,25 @@ impl TelemetryDb {
             missing_usage: bool,
             wall_time_ms: Option<u64>,
             summary_scope: Option<String>,
-            summary_usage: NormalizedUsage,
+            summary_source: Option<String>,
+            summary_usage: Option<NormalizedUsage>,
+            ended_at_ms: Option<i64>,
         }
 
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT run_id, parent_run_id, role, status, coverage, coverage_reason,
-                        run_wall_time_ms, summary_scope,
-                        summary_input_tokens, summary_cache_read, summary_cache_write,
-                        summary_output_tokens, summary_reasoning, gap_reason
+                        run_wall_time_ms, summary_scope, summary_source,
+                        summary_usage_json, gap_reason, ended_at_ms
                  FROM run_coverage WHERE task_id = ?1 ORDER BY run_id ASC",
             )
             .map_err(|err| format!("准备 runs 查询失败: {err}"))?;
 
         let runs: Vec<RunRow> = stmt
             .query_map(params![task_id], |row| {
-                let declared_gap: Option<String> = row.get(13)?;
+                let declared_gap: Option<String> = row.get(10)?;
+                let summary: Option<String> = row.get(9)?;
                 Ok(RunRow {
                     run_id: row.get(0)?,
                     parent_run_id: row.get(1)?,
@@ -1643,43 +1925,23 @@ impl TelemetryDb {
                     missing_usage: has_declared_usage_gap(declared_gap.as_deref()),
                     wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
                     summary_scope: row.get(7)?,
-                    summary_usage: NormalizedUsage {
-                        input_tokens: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
-                    },
+                    summary_source: row.get(8)?,
+                    summary_usage: summary.and_then(|json| serde_json::from_str(&json).ok()),
+                    ended_at_ms: row.get(11)?,
                 })
             })
             .map_err(|err| format!("查询 runs 失败: {err}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("读取 runs 行失败: {err}"))?;
 
-        let run_ids: HashSet<&str> = runs.iter().map(|r| r.run_id.as_str()).collect();
-        let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
-        for r in &runs {
-            if let Some(parent) = r.parent_run_id.as_deref()
-                && run_ids.contains(parent)
-            {
-                children_of
-                    .entry(parent)
-                    .or_default()
-                    .push(r.run_id.as_str());
-            }
-        }
-
-        let mut per_run_self_requests: BTreeMap<&str, Vec<UsageObservation>> = BTreeMap::new();
-        let mut per_run_tree_requests: BTreeMap<&str, Vec<UsageObservation>> = BTreeMap::new();
-        let mut per_run_tree_costs: BTreeMap<&str, f64> = BTreeMap::new();
-        let mut per_run_self_costs: BTreeMap<&str, f64> = BTreeMap::new();
-        let mut per_run_api_duration_ms: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut per_run_usage: HashMap<&str, RunUsage> = HashMap::new();
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
         let mut single_model_requests = 0usize;
         let mut run_level_usage_summaries = 0usize;
         let mut cumulative_turn_snapshots = 0usize;
         let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
+        let mut summary_conflicts: Vec<String> = Vec::new();
 
         for r in &runs {
             let mut rstmt = self
@@ -1689,7 +1951,11 @@ impl TelemetryDb {
                             model_id, COALESCE(effective_effort, 'unspecified'),
                             request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
-                            output_tokens, reasoning_output_tokens, gap_reason
+                            output_tokens, reasoning_output_tokens, gap_reason,
+                            lo_input_tokens, lo_cache_read_input_tokens,
+                            lo_cache_write_input_tokens, lo_output_tokens,
+                            lo_reasoning_output_tokens, source_anchor, ended_at_ms, role,
+                            unit, request_id, lo_cost_usd
                      FROM projected_requests WHERE run_id = ?1",
                 )
                 .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
@@ -1706,28 +1972,42 @@ impl TelemetryDb {
                         row.get::<_, Option<i64>>(7)?.map(|v| v as u64);
                     let run_api_duration_ms: Option<u64> =
                         row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
-                    let cost_usd: Option<f64> = row.get(9)?;
+                    let cost_exact: Option<f64> = row.get(9)?;
                     let observed = NormalizedUsage {
+                        uncached_input_tokens: None,
                         input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
                         output_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
                         reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
                     };
-                    let usage = match (source.as_str(), scope.as_str()) {
+                    let lower = NormalizedUsage {
+                        uncached_input_tokens: None,
+                        input_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
+                        cache_read_input_tokens: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
+                        cache_write_input_tokens: row.get::<_, Option<i64>>(18)?.map(|v| v as u64),
+                        output_tokens: row.get::<_, Option<i64>>(19)?.map(|v| v as u64),
+                        reasoning_output_tokens: row.get::<_, Option<i64>>(20)?.map(|v| v as u64),
+                    };
+                    let anchor: Option<String> = row.get(21)?;
+                    let ended_at_ms: Option<i64> = row.get(22)?;
+                    // The exact columns hold proven values only; the lower
+                    // columns hold every proven lower bound.
+                    let exact = match (source.as_str(), scope.as_str()) {
                         (DESKTOP_SOURCE, "run_self") => {
                             let gap_reason: Option<String> = row.get(15)?;
-                            UsageObservation {
-                                complete: complete_summary_usage(&observed, gap_reason.as_deref()),
-                                observed,
-                            }
+                            complete_summary_usage(&observed, gap_reason.as_deref())
                         }
-                        (DESKTOP_SOURCE, "request") => UsageObservation {
-                            observed: observed.observed_lower_bound(),
-                            complete: observed,
-                        },
-                        _ => observed.into(),
+                        _ => observed,
                     };
+                    let usage = Bounds {
+                        exact: usage::fields(&exact),
+                        lower: usage::fields(&lower),
+                    };
+                    let role: String = row.get(23)?;
+                    let unit: Option<String> = row.get(24)?;
+                    let request_id: String = row.get(25)?;
+                    let lo_cost_usd: Option<f64> = row.get(26)?;
                     Ok((
                         source,
                         native_message_id,
@@ -1738,11 +2018,19 @@ impl TelemetryDb {
                         effort,
                         request_latency_ms,
                         run_api_duration_ms,
-                        cost_usd,
+                        (cost_exact, lo_cost_usd),
                         usage,
+                        anchor,
+                        ended_at_ms,
+                        role,
+                        unit,
+                        request_id,
                     ))
                 })
                 .map_err(|err| format!("查询 requests 失败: {err}"))?;
+            let rows = rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("读取 requests 失败: {err}"))?;
             for item in rows {
                 let (
                     source,
@@ -1754,211 +2042,135 @@ impl TelemetryDb {
                     effort,
                     request_latency_ms,
                     run_api_duration_ms,
-                    cost_usd,
+                    (cost_exact, lo_cost_usd),
                     usage,
-                ) = item.map_err(|err| format!("读取 requests 失败: {err}"))?;
-                let is_cumulative = metric_mode == "cumulative_snapshot";
-                let desktop_summary = source == DESKTOP_SOURCE && scope == "run_self";
-                let is_run_level_summary = desktop_summary
-                    || (scope == "run_tree"
-                        && (source == "claude_code_stream_json" || native_message_id.is_none()));
-                if is_cumulative {
-                    cumulative_turn_snapshots += 1;
-                } else if is_run_level_summary {
-                    run_level_usage_summaries += 1;
+                    anchor,
+                    ended_at_ms,
+                    role,
+                    unit,
+                    request_id,
+                ) = item;
+                let part = if role == "unit_facts" {
+                    Part::Facts
                 } else {
-                    single_model_requests += 1;
-                    if request_latency_ms.is_some() {
-                        observed_request_latency_count += 1;
+                    summary_part(&r.run_id, &request_id)
+                };
+                // A summary row that discloses no token field is no token
+                // evidence.
+                let states_tokens = usage.lower.iter().any(Option::is_some);
+                let usage =
+                    (part != Part::Facts && (role == "request" || states_tokens)).then_some(usage);
+                // Usage whose cost no record states leaves the estimate
+                // incomplete.
+                let cost = match (cost_exact, lo_cost_usd) {
+                    (None, None) => usage.is_some().then_some(Cost::UNPRICED),
+                    (exact, lo) => Some(Cost::stated(lo.or(exact).unwrap_or(0.0), exact)),
+                };
+                // The API duration belongs to the stream of its source and
+                // anchor; the rows of one unit state it once.
+                let unit = unit.unwrap_or_else(|| request_id.clone());
+                let api = run_api_duration_ms.map(|ms| ApiReading {
+                    stream: anchor.as_ref().map(|a| format!("{source}\u{1f}{a}")),
+                    unit: unit.clone(),
+                    ms,
+                });
+                if usage.is_some() {
+                    let is_cumulative = metric_mode == "cumulative_snapshot";
+                    let desktop_summary = source == DESKTOP_SOURCE && scope == "run_self";
+                    let is_run_level_summary = desktop_summary
+                        || role == "summary"
+                        || (scope == "run_tree" && native_message_id.is_none());
+                    if is_run_level_summary {
+                        run_level_usage_summaries += 1;
+                    } else if is_cumulative {
+                        cumulative_turn_snapshots += 1;
+                    } else {
+                        single_model_requests += 1;
+                        if request_latency_ms.is_some() {
+                            observed_request_latency_count += 1;
+                        }
+                    }
+                    if missing_baseline {
+                        run_has_missing_baseline.insert(r.run_id.as_str());
+                    }
+                    if !desktop_summary && role == "request" {
+                        *effort_distribution
+                            .entry(format!("{model_id}[{effort}]"))
+                            .or_insert(0) += 1;
                     }
                 }
-                if let Some(api_ms) = run_api_duration_ms {
-                    let entry = per_run_api_duration_ms
-                        .entry(r.run_id.as_str())
-                        .or_insert(0);
-                    if api_ms > *entry {
-                        *entry = api_ms;
-                    }
-                }
-                if missing_baseline {
-                    run_has_missing_baseline.insert(r.run_id.as_str());
-                }
-                if !desktop_summary {
-                    *effort_distribution
-                        .entry(format!("{model_id}[{effort}]"))
-                        .or_insert(0) += 1;
-                }
-                if scope == "run_tree" {
-                    per_run_tree_requests
-                        .entry(r.run_id.as_str())
-                        .or_default()
-                        .push(usage);
-                    if let Some(cost) = cost_usd {
-                        *per_run_tree_costs.entry(r.run_id.as_str()).or_insert(0.0) += cost;
-                    }
-                } else {
-                    per_run_self_requests
-                        .entry(r.run_id.as_str())
-                        .or_default()
-                        .push(usage);
-                    if let Some(cost) = cost_usd {
-                        *per_run_self_costs.entry(r.run_id.as_str()).or_insert(0.0) += cost;
-                    }
-                }
+                per_run_usage
+                    .entry(r.run_id.as_str())
+                    .or_default()
+                    .push(CoverageRow {
+                        source,
+                        anchor,
+                        unit,
+                        part,
+                        tree: scope == "run_tree",
+                        usage,
+                        cost,
+                        api,
+                        ended_at_ms,
+                    });
             }
-        }
-
-        // 按树形自顶向下遍历，确保父节点 `run_tree` 在子节点/孙节点之前判定并抑制整棵子树。
-        let run_by_id: HashMap<&str, &RunRow> =
-            runs.iter().map(|r| (r.run_id.as_str(), r)).collect();
-        let mut visit_order: Vec<&str> = Vec::with_capacity(runs.len());
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut queue: std::collections::VecDeque<&str> = runs
-            .iter()
-            .filter(|r| {
-                r.parent_run_id
-                    .as_deref()
-                    .is_none_or(|p| !run_ids.contains(p))
-            })
-            .map(|r| r.run_id.as_str())
-            .collect();
-        while let Some(id) = queue.pop_front() {
-            if visited.insert(id) {
-                visit_order.push(id);
-                if let Some(children) = children_of.get(id) {
-                    for &c in children {
-                        queue.push_back(c);
-                    }
-                }
-            }
-        }
-        for r in &runs {
-            if visited.insert(r.run_id.as_str()) {
-                visit_order.push(r.run_id.as_str());
-            }
-        }
-
-        let run_has_self_detail = |id: &str| -> bool {
-            if per_run_self_requests.get(id).is_some_and(|v| !v.is_empty()) {
-                return true;
-            }
-            run_by_id.get(id).is_some_and(|r| {
-                r.summary_scope.as_deref() == Some("run_self")
-                    && (r.summary_usage.input_tokens.is_some()
-                        || r.summary_usage.output_tokens.is_some())
-            })
-        };
-        let run_has_tree_summary = |r: &RunRow| -> bool {
-            per_run_tree_requests
-                .get(r.run_id.as_str())
-                .is_some_and(|v| !v.is_empty())
-                || (r.summary_scope.as_deref() == Some("run_tree")
-                    && (r.summary_usage.input_tokens.is_some()
-                        || r.summary_usage.output_tokens.is_some()))
-        };
-
-        let mut usages_to_sum: Vec<UsageObservation> = Vec::new();
-        let mut suppressed_descendants: HashSet<&str> = HashSet::new();
-        let mut included_run_ids: HashSet<&str> = HashSet::new();
-        let mut uncertain_coverage = false;
-        let mut coverage_warnings: Vec<String> = Vec::new();
-
-        for id in visit_order {
-            if suppressed_descendants.contains(id) {
-                continue;
-            }
-            let r = run_by_id[id];
-            let descendants = collect_descendants(id, &children_of);
-            let any_desc_has_detail = descendants.iter().any(|d| run_has_self_detail(d));
-            let all_desc_have_detail = !descendants.is_empty()
-                && descendants
-                    .iter()
-                    .all(|d| run_has_self_detail(d) || run_has_tree_summary(run_by_id[d]));
-
-            let has_self_reqs = per_run_self_requests.get(id).is_some_and(|v| !v.is_empty());
-
-            if has_self_reqs && (descendants.is_empty() || all_desc_have_detail) {
-                usages_to_sum.extend(per_run_self_requests[id].iter().cloned());
-                included_run_ids.insert(id);
-                continue;
-            }
-
-            if run_has_tree_summary(r) && (descendants.is_empty() || !all_desc_have_detail) {
-                if let Some(tree_reqs) = per_run_tree_requests.get(id)
-                    && !tree_reqs.is_empty()
-                {
-                    usages_to_sum.extend(tree_reqs.iter().cloned());
-                } else {
-                    usages_to_sum.push(r.summary_usage.clone().into());
-                }
-                included_run_ids.insert(id);
-                if any_desc_has_detail {
-                    uncertain_coverage = true;
-                    coverage_warnings.push(format!(
-                        "partial_subtree_coverage: run `{id}` 的 run_tree 汇总已覆盖部分后代明细，已抑制全部后代避免双计"
-                    ));
-                }
-                suppressed_descendants.extend(descendants);
-                continue;
-            }
-
-            if has_self_reqs {
-                usages_to_sum.extend(per_run_self_requests[id].iter().cloned());
-                included_run_ids.insert(id);
-                if !descendants.is_empty() && !all_desc_have_detail {
-                    uncertain_coverage = true;
-                    coverage_warnings.push(format!(
-                        "incomplete_subtree: run `{id}` 存在缺少用量的后代节点"
-                    ));
-                }
-                continue;
-            }
-
-            if r.summary_scope.as_deref() == Some("run_self")
-                && (r.summary_usage.input_tokens.is_some()
-                    || r.summary_usage.output_tokens.is_some())
+            // A usage summary on `run_ended` states the usage of the Run, or
+            // of its tree, as of its end, beside whatever records the Run
+            // has. Any disclosed field counts, closed under the semantics of
+            // the source that wrote it, like a request.
+            let usage = per_run_usage.entry(r.run_id.as_str()).or_default();
+            if let Some(summary) = &r.summary_usage
+                && usage::fields(summary).iter().any(Option::is_some)
             {
-                usages_to_sum.push(r.summary_usage.clone().into());
-                included_run_ids.insert(id);
+                let source = r.summary_source.as_deref().unwrap_or_default();
+                let (bounds, conflicts) = Bounds::disclosed(summary).close(Semantics::of(source));
+                if !conflicts.is_empty() {
+                    summary_conflicts.push(format!(
+                        "usage_field_conflict: run `{}` 的用量汇总字段互相矛盾（{}），这些字段的完整值未知",
+                        r.run_id,
+                        conflicts.join(", ")
+                    ));
+                }
+                usage.summarize(
+                    bounds,
+                    r.summary_scope.as_deref() == Some("run_tree"),
+                    r.ended_at_ms,
+                );
             }
         }
 
-        let sum_opt = |extract: fn(&NormalizedUsage) -> Option<u64>| -> Option<u64> {
-            let mut acc: Option<u64> = None;
-            for u in &usages_to_sum {
-                if let Some(v) = extract(&u.observed) {
-                    acc = Some(acc.unwrap_or(0) + v);
-                }
-            }
-            acc
-        };
-
-        let any_included_missing_baseline = included_run_ids
+        let nodes: Vec<RunNode> = runs
             .iter()
-            .any(|id| run_has_missing_baseline.contains(id));
-        let missing_task_usage = runs
+            .map(|r| RunNode {
+                run_id: &r.run_id,
+                parent_run_id: r.parent_run_id.as_deref(),
+                missing_usage: r.missing_usage,
+            })
+            .collect();
+        let coverage = cover(&nodes, &per_run_usage);
+        let mut coverage_warnings = coverage.warnings;
+        coverage_warnings.extend(summary_conflicts);
+        let mut uncertain_coverage = !coverage_warnings.is_empty();
+        if coverage
+            .token_runs
             .iter()
-            .any(|run| run.missing_usage && !suppressed_descendants.contains(run.run_id.as_str()));
-
-        let observed_input_tokens = sum_opt(|u| u.input_tokens);
-        let observed_output_tokens = sum_opt(|u| u.output_tokens);
-        if any_included_missing_baseline {
+            .any(|id| run_has_missing_baseline.contains(id))
+        {
             uncertain_coverage = true;
             coverage_warnings.push(
-                "missing_initial_baseline: 存在缺失初始基线的累计流，完整总量保持未知（仅输出已观测增量）".to_string(),
+                "missing_initial_baseline: 存在缺失初始基线的累计流，缺少基线的字段完整值未知"
+                    .to_string(),
             );
         }
-        let full_total = |field: fn(&NormalizedUsage) -> Option<u64>| -> Option<u64> {
-            if missing_task_usage || any_included_missing_baseline || usages_to_sum.is_empty() {
-                return None;
-            }
-            usages_to_sum.iter().map(|u| field(&u.complete)).sum()
-        };
-        let input_tokens = full_total(|u| u.input_tokens);
-        let output_tokens = full_total(|u| u.output_tokens);
-        let cache_read_input_tokens = full_total(|u| u.cache_read_input_tokens);
-        let cache_write_input_tokens = full_total(|u| u.cache_write_input_tokens);
-        let reasoning_output_tokens = full_total(|u| u.reasoning_output_tokens);
+        let observed = coverage.totals.lower_usage();
+        let exact = coverage.totals.exact_usage();
+        let observed_input_tokens = observed.input_tokens;
+        let observed_output_tokens = observed.output_tokens;
+        let input_tokens = exact.input_tokens;
+        let output_tokens = exact.output_tokens;
+        let cache_read_input_tokens = exact.cache_read_input_tokens;
+        let cache_write_input_tokens = exact.cache_write_input_tokens;
+        let reasoning_output_tokens = exact.reasoning_output_tokens;
         let total_tokens = match (input_tokens, output_tokens) {
             (Some(i), Some(o)) => Some(i + o),
             _ => None,
@@ -2044,19 +2256,10 @@ impl TelemetryDb {
             });
         }
 
-        let mut estimated_cost_usd: Option<f64> = None;
-        let mut run_api_duration_ms: Option<u64> = None;
-        for &id in &included_run_ids {
-            if let Some(&cost) = per_run_tree_costs
-                .get(id)
-                .or_else(|| per_run_self_costs.get(id))
-            {
-                estimated_cost_usd = Some(estimated_cost_usd.unwrap_or(0.0) + cost);
-            }
-            if let Some(&api_ms) = per_run_api_duration_ms.get(id) {
-                run_api_duration_ms = Some(run_api_duration_ms.unwrap_or(0) + api_ms);
-            }
-        }
+        let estimated_cost_usd = coverage.cost.and_then(|c| c.exact);
+        let observed_estimated_cost_usd = coverage.cost.map(|c| c.lo);
+        let run_api_duration_ms = coverage.api.and_then(|a| a.exact);
+        let observed_run_api_duration_ms = coverage.api.map(|a| a.lo);
 
         let request_count_known = single_model_requests > 0
             && run_level_usage_summaries == 0
@@ -2084,7 +2287,9 @@ impl TelemetryDb {
             reasoning_output_tokens,
             total_tokens,
             estimated_cost_usd,
+            observed_estimated_cost_usd,
             run_api_duration_ms,
+            observed_run_api_duration_ms,
             single_model_requests,
             run_level_usage_summaries,
             cumulative_turn_snapshots,
@@ -2102,22 +2307,369 @@ impl TelemetryDb {
     }
 }
 
-fn collect_descendants<'a>(
-    root: &'a str,
-    children_of: &HashMap<&'a str, Vec<&'a str>>,
-) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack: Vec<&'a str> = children_of.get(root).cloned().unwrap_or_default();
-    while let Some(node) = stack.pop() {
-        if seen.insert(node) {
-            out.push(node);
-            if let Some(kids) = children_of.get(node) {
-                stack.extend(kids.iter().copied());
+/// Run files of the data repo that may hold readings of `streams`, and the
+/// parts that could not be read. The catalog locates them by stream; without
+/// a usable catalog every readable Run file is a candidate. Both views read
+/// the same readings: the catalog also lists files with cumulative records
+/// of no known stream.
+fn context_files(
+    repos: &Path,
+    streams: &HashSet<String>,
+) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    // The catalog is read without changing it; any failure to use it
+    // falls back to the direct scan, so the report never depends on it.
+    let located = crate::layout::data_root_of(repos)
+        .ok_or_else(|| format!("{} 不是数据仓的仓库目录", repos.display()))
+        .and_then(|root| {
+            let state = crate::write::local_state_dir(root)?;
+            let (view, unreadable) = StreamView::read(root, &state)?;
+            Ok((
+                view.files_for(streams.iter().map(String::as_str)),
+                unreadable,
+            ))
+        });
+    if let Ok(located) = located {
+        return Ok(located);
+    }
+    let mut layout = ReadLayout::new(repos);
+    let all = repo_sources_partial(&mut layout, None).map_err(SourceError::into_message)?;
+    Ok((all.runs, all.unreadable))
+}
+
+/// A cost in USD as whole billionths of a dollar, to the nearest one.
+fn to_nanos(usd: f64) -> u64 {
+    // Costs are finite and non-negative (`invalid_cost`); the cast
+    // saturates beyond `u64::MAX` billionths.
+    (usd * 1e9).round() as u64
+}
+
+fn from_nanos(nanos: u64) -> f64 {
+    nanos as f64 / 1e9
+}
+
+/// Whether a record states that its counter's starting value is unknown:
+/// lost readings of a resumed counter, or a summary whose totals may carry
+/// over from earlier processes.
+fn lacks_baseline(gap_reason: &str) -> bool {
+    gap_reason.contains("missing_initial_baseline")
+        || gap_reason.contains("unknown_initial_baseline")
+}
+
+fn sql(value: Option<u64>) -> Option<i64> {
+    value.map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+}
+
+/// What one request record states, as stored for merging.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct RequestFact {
+    request_id: String,
+    run_id: String,
+    native_message_id: Option<String>,
+    source: String,
+    source_anchor: Option<String>,
+    model_id: String,
+    effort: Option<String>,
+    scope: String,
+    metric_mode: String,
+    completeness: String,
+    gap_reason: Option<String>,
+    request_latency_ms: Option<u64>,
+    run_api_duration_ms: Option<u64>,
+    /// How long a summary's unit took, as upstream states it.
+    #[serde(default)]
+    run_duration_ms: Option<u64>,
+    cost_usd: Option<f64>,
+    /// The proven lower bound of the cost; a delta states its cost exactly.
+    #[serde(default)]
+    lo_cost_usd: Option<f64>,
+    /// Upstream end of the request, when known.
+    ended_at_ms: Option<i64>,
+    /// The usage it discloses; closed once, when the request is projected.
+    bounds: Bounds,
+    metadata_revision: i64,
+    /// `request`, `summary` or `unit_facts` (the `role` column).
+    #[serde(default = "request_role")]
+    role: String,
+    /// The observation unit of a summary row.
+    #[serde(default)]
+    unit: Option<String>,
+}
+
+fn request_role() -> String {
+    "request".to_owned()
+}
+
+/// What a projected row of `run_id` is to coverage, from the identity in its
+/// request ID.
+fn summary_part(run_id: &str, request_id: &str) -> Part {
+    let part = request_id
+        .strip_prefix(run_id)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|id| RecordKey::decode(id).ok())
+        .and_then(|key| key.summary().map(|(part, _)| part.clone()));
+    match part {
+        None => Part::Record,
+        Some(SummaryPart::Turn) => Part::Turn,
+        Some(SummaryPart::Message(_)) => Part::Message,
+        Some(SummaryPart::Time) => Part::Facts,
+    }
+}
+
+/// An observation unit of a delta record, as the projection keys it.
+enum Unit {
+    /// One upstream message of one source.
+    Message { source: String, message: String },
+    /// A stream summary: the disclosures of its facts.
+    Summary { unit: String, fact: String },
+}
+
+impl Unit {
+    fn of(event: &EventEnvelope) -> Option<Self> {
+        if let EventPayload::RequestCompleted {
+            native_message_id: Some(message),
+            provenance,
+            ..
+        } = &event.payload
+        {
+            return Some(Self::Message {
+                source: provenance.source.clone(),
+                message: message.clone(),
+            });
+        }
+        let key = RecordKey::decode(&event.ingest_event_id).ok()?;
+        Some(Self::Summary {
+            unit: key.unit()?.encode(),
+            fact: key.fact()?,
+        })
+    }
+
+    fn key(&self) -> String {
+        match self {
+            Self::Message { source, message } => Claim::Message {
+                source: source.clone(),
+                message: message.clone(),
             }
+            .key(),
+            Self::Summary { unit, .. } => Claim::Unit(unit.clone()).key(),
         }
     }
-    out
+
+    fn role(&self) -> &str {
+        match self {
+            Self::Message { .. } => "message",
+            Self::Summary { fact, .. } => fact,
+        }
+    }
+}
+
+impl RequestFact {
+    fn gaps(&self) -> Vec<String> {
+        self.gap_reason
+            .iter()
+            .flat_map(|g| g.split(',').map(str::to_owned))
+            .collect()
+    }
+
+    /// Mark the request partial with `gap`, keeping its other gaps.
+    fn mark(&mut self, gap: &str) {
+        let mut gaps = self.gaps();
+        gaps.push(gap.to_owned());
+        gaps.sort();
+        gaps.dedup();
+        self.completeness = "partial".to_owned();
+        self.gap_reason = Some(gaps.join(","));
+    }
+
+    /// The rows of one stream summary, from the disclosures of its facts.
+    ///
+    /// Every disclosure of one fact is merged field by field first: a field
+    /// that one disclosure states is taken from it, equal values agree, and
+    /// different values leave the field unknown, with
+    /// `fact_disclosure_conflict`. The time fact then dates every row of the
+    /// unit: its timestamp is their end, and `missing_timestamp` holds when
+    /// no disclosure states it. The turn and each message become a `summary`
+    /// row: usage, but no request. A summary that states only its times
+    /// becomes a `unit_facts` row, which carries its API duration.
+    fn reconcile(unit: &str, facts: Vec<(String, String, Self)>) -> Vec<Self> {
+        let mut by_fact: BTreeMap<String, (Option<SummaryPart>, Vec<Self>)> = BTreeMap::new();
+        for (id, fact, record) in facts {
+            let part = RecordKey::decode(&id)
+                .ok()
+                .and_then(|key| key.summary().map(|(part, _)| part.clone()));
+            let entry = by_fact.entry(fact).or_insert((part, Vec::new()));
+            entry.1.push(record);
+        }
+        let mut time: Option<Self> = None;
+        let mut rows: Vec<Self> = Vec::new();
+        for (_, (part, records)) in by_fact {
+            let Some(merged) = Self::merge_disclosures(records) else {
+                continue;
+            };
+            match part {
+                Some(SummaryPart::Time) => time = Some(merged),
+                _ => rows.push(merged),
+            }
+        }
+        let ended_at_ms = time.as_ref().and_then(|t| t.ended_at_ms);
+        let api = time.as_ref().and_then(|t| t.run_api_duration_ms);
+        if rows.is_empty() {
+            let Some(mut facts_row) = time.clone() else {
+                return Vec::new();
+            };
+            "unit_facts".clone_into(&mut facts_row.role);
+            facts_row.bounds = Bounds::default();
+            rows.push(facts_row);
+        }
+        for row in &mut rows {
+            if row.role != "unit_facts" {
+                "summary".clone_into(&mut row.role);
+            }
+            row.unit = Some(unit.to_owned());
+            row.ended_at_ms = ended_at_ms;
+            row.run_api_duration_ms = api;
+            if let Some(time) = &time {
+                for gap in time.gaps() {
+                    row.mark(&gap);
+                }
+            }
+            if ended_at_ms.is_none() {
+                row.mark("missing_timestamp");
+            }
+        }
+        rows
+    }
+
+    /// Merge the disclosures of one fact of a stream summary. The merged
+    /// row takes the smallest identity of the disclosures.
+    fn merge_disclosures(mut records: Vec<Self>) -> Option<Self> {
+        records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        let mut records = records.into_iter();
+        let mut merged = records.next()?;
+        fn same<T: PartialEq + Copy>(into: &mut Option<T>, from: Option<T>, conflict: &mut bool) {
+            match (*into, from) {
+                (None, from) => *into = from,
+                (Some(a), Some(b)) if a != b => {
+                    *into = None;
+                    *conflict = true;
+                }
+                _ => {}
+            }
+        }
+        // A field that two disclosures state differently stays unknown.
+        let mut token_conflict = [false; FIELDS];
+        let mut cost_conflict = false;
+        let mut time_conflict = [false; 3];
+        for record in records {
+            for i in 0..FIELDS {
+                if token_conflict[i] {
+                    continue;
+                }
+                same(
+                    &mut merged.bounds.exact[i],
+                    record.bounds.exact[i],
+                    &mut token_conflict[i],
+                );
+                merged.bounds.lower[i] = merged.bounds.lower[i].max(record.bounds.lower[i]);
+            }
+            match (merged.cost_usd, record.cost_usd) {
+                (None, from) if !cost_conflict => merged.cost_usd = from,
+                (Some(a), Some(b)) if !crate::observation_unit::costs_agree(a, b) => {
+                    merged.cost_usd = None;
+                    cost_conflict = true;
+                }
+                _ => {}
+            }
+            if !time_conflict[0] {
+                same(
+                    &mut merged.ended_at_ms,
+                    record.ended_at_ms,
+                    &mut time_conflict[0],
+                );
+            }
+            for (k, into, from) in [
+                (1, &mut merged.run_duration_ms, record.run_duration_ms),
+                (
+                    2,
+                    &mut merged.run_api_duration_ms,
+                    record.run_api_duration_ms,
+                ),
+            ] {
+                if !time_conflict[k] {
+                    same(into, from, &mut time_conflict[k]);
+                }
+            }
+            merged.source_anchor = merged.source_anchor.or(record.source_anchor.clone());
+        }
+        for (i, c) in token_conflict.iter().enumerate() {
+            if *c {
+                merged.bounds.exact[i] = None;
+            }
+        }
+        merged.lo_cost_usd = merged.cost_usd;
+        if token_conflict.contains(&true) || cost_conflict || time_conflict.contains(&true) {
+            merged.mark("fact_disclosure_conflict");
+        }
+        Some(merged)
+    }
+
+    /// Merge the facts of one message, given in identity order. A field that
+    /// one fact proves exactly is taken from it, equal values agree, and
+    /// lower bounds keep the larger one; the merge is then closed under the
+    /// semantics of the source, so complementary categories add up. A field
+    /// with two different exact values, or an exact value below a proven
+    /// bound, has no exact value, with `message_field_conflict`. The merged
+    /// request takes the smallest identity of the group.
+    fn merge(facts: Vec<Self>) -> Option<Self> {
+        let mut facts = facts.into_iter();
+        let mut merged = facts.next()?;
+        let mut bounds = merged.bounds;
+        let mut conflicted = [false; FIELDS];
+        let mut complete = merged.completeness == "complete";
+        let mut gaps = merged.gaps();
+        for fact in facts {
+            for i in 0..FIELDS {
+                match (bounds.exact[i], fact.bounds.exact[i]) {
+                    (None, from) => bounds.exact[i] = from,
+                    (Some(a), Some(b)) if a != b => conflicted[i] = true,
+                    _ => {}
+                }
+                bounds.lower[i] = bounds.lower[i].max(fact.bounds.lower[i]);
+            }
+            merged.source_anchor = merged.source_anchor.or(fact.source_anchor.clone());
+            merged.effort = merged.effort.or(fact.effort.clone());
+            merged.request_latency_ms = merged.request_latency_ms.or(fact.request_latency_ms);
+            merged.run_api_duration_ms = merged.run_api_duration_ms.or(fact.run_api_duration_ms);
+            merged.cost_usd = merged.cost_usd.or(fact.cost_usd);
+            merged.lo_cost_usd = merged.lo_cost_usd.or(fact.lo_cost_usd);
+            merged.ended_at_ms = merged.ended_at_ms.max(fact.ended_at_ms);
+            if merged.model_id == "unknown" {
+                merged.model_id.clone_from(&fact.model_id);
+            }
+            complete |= fact.completeness == "complete";
+            gaps.extend(fact.gaps());
+        }
+        for (exact, conflict) in bounds.exact.iter_mut().zip(conflicted) {
+            if conflict {
+                *exact = None;
+            }
+        }
+        let (bounds, more) = bounds.close(Semantics::of(&merged.source));
+        merged.bounds = bounds;
+        let conflict = conflicted.contains(&true) || !more.is_empty();
+        gaps.sort();
+        gaps.dedup();
+        merged.gap_reason = (!gaps.is_empty()).then(|| gaps.join(","));
+        if complete && !conflict {
+            merged.completeness = "complete".to_owned();
+            merged.gap_reason = None;
+        } else {
+            merged.completeness = "partial".to_owned();
+            if conflict {
+                merged.mark("message_field_conflict");
+            }
+        }
+        Some(merged)
+    }
 }
 
 fn metric_mode_str(m: MetricMode) -> &'static str {

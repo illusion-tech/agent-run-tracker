@@ -13,6 +13,15 @@ pub fn repos_dir(data_root: &Path) -> PathBuf {
     data_root.join(REPOS)
 }
 
+/// 仓库键共同根目录所在的数据仓根目录，即 [`repos_dir`] 的逆运算。不在数据仓布局中的
+/// 目录没有数据仓根目录。
+pub(crate) fn data_root_of(repos: &Path) -> Option<&Path> {
+    repos
+        .ends_with(REPOS)
+        .then(|| repos.ancestors().nth(Path::new(REPOS).components().count()))
+        .flatten()
+}
+
 fn canonical_dir(path: &Path) -> Result<Option<PathBuf>, String> {
     match fs::canonicalize(path) {
         Ok(dir) => Ok(Some(dir)),
@@ -371,7 +380,7 @@ impl Section {
         for dir in &dirs {
             // 找到一份本仓记录即可，不解析文件，也不进入子仓的分类目录。
             if let ControlFlow::Break(file) =
-                visit_sources(root, Some(repo), dir, |p| Ok(ControlFlow::Break(p)))
+                visit_sources(root, Some(repo), dir, None, |p| Ok(ControlFlow::Break(p)))
                     .map_err(SourceError::into_message)?
             {
                 if let Some((_, previous)) = source {
@@ -497,6 +506,9 @@ pub(crate) fn run_source_repo<'a>(
 pub(crate) struct RepoSources {
     pub runs: Vec<PathBuf>,
     pub records: Vec<PathBuf>,
+    /// Directories and entries that could not be read, when the walk was
+    /// asked to continue past them.
+    pub unreadable: Vec<String>,
 }
 
 /// 目录无法读取时校验不能完成。能确认的归档冲突则属于布局违规。
@@ -524,12 +536,32 @@ pub(crate) fn repo_sources(
     layout: &mut ReadLayout<'_>,
     repo: Option<&Path>,
 ) -> Result<RepoSources, SourceError> {
+    walk_sources(layout, repo, false)
+}
+
+/// Like [`repo_sources`], but continues past directories and entries that
+/// cannot be read and lists them in [`RepoSources::unreadable`]. Readers use
+/// it to keep every readable record; writers need a complete view.
+pub(crate) fn repo_sources_partial(
+    layout: &mut ReadLayout<'_>,
+    repo: Option<&Path>,
+) -> Result<RepoSources, SourceError> {
+    walk_sources(layout, repo, true)
+}
+
+fn walk_sources(
+    layout: &mut ReadLayout<'_>,
+    repo: Option<&Path>,
+    tolerant: bool,
+) -> Result<RepoSources, SourceError> {
     let mut sources = RepoSources::default();
     let data = layout
         .repos
         .parent()
         .ok_or_else(|| "缺少 data/v1 目录".to_owned())?;
-    let _ = visit_sources(layout.root, repo, repo.unwrap_or(data), |path| {
+    let mut unreadable = Vec::new();
+    let skipped = tolerant.then_some(&mut unreadable);
+    let _ = visit_sources(layout.root, repo, repo.unwrap_or(data), skipped, |path| {
         if path.extension().is_some_and(|ext| ext == "json") {
             // 保留本仓错放的 PR，包括 tasks 下的记录或多嵌套一层的文件。
             sources.records.push(path);
@@ -540,25 +572,48 @@ pub(crate) fn repo_sources(
     })?;
     sources.runs.sort();
     sources.records.sort();
+    sources.unreadable = unreadable;
     Ok(sources)
 }
 
 /// 只进入本仓的分类目录。再次遇到分类目录时，已到达子仓库的记录。
+/// `skipped` collects read failures instead of returning them; layout
+/// conflicts are always errors.
 fn visit_sources(
     root: &Path,
     repo: Option<&Path>,
     start: &Path,
+    mut skipped: Option<&mut Vec<String>>,
     mut visit: impl FnMut(PathBuf) -> Result<ControlFlow<PathBuf>, String>,
 ) -> Result<ControlFlow<PathBuf>, SourceError> {
     // 先遍历当前范围内的实际目录，核对所有归档入口后再进入归档。
     let mut dirs = VecDeque::from([start.to_owned()]);
     let mut archives = BTreeMap::<PathBuf, PathBuf>::new();
+    let mut skip = |err: String| -> Result<(), SourceError> {
+        match skipped.as_deref_mut() {
+            Some(list) => {
+                list.push(err);
+                Ok(())
+            }
+            None => Err(SourceError::Read(err)),
+        }
+    };
     while let Some(dir) = dirs.pop_front() {
-        for entry in
-            fs::read_dir(&dir).map_err(|err| format!("读取目录 {} 失败: {err}", dir.display()))?
-        {
-            let entry =
-                entry.map_err(|err| format!("读取目录 {} 的条目失败: {err}", dir.display()))?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                skip(format!("读取目录 {} 失败: {err}", dir.display()))?;
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    skip(format!("读取目录 {} 的条目失败: {err}", dir.display()))?;
+                    continue;
+                }
+            };
             let path = entry.path();
             let section = Section::at(&path).is_some();
             let descend = match repo {
@@ -570,13 +625,14 @@ fn visit_sources(
             if !descend && !matches!(ext, Some("json" | "jsonl")) {
                 continue;
             }
-            let meta = fs::metadata(&path)
-                .map_err(|err| format!("无法读取 {} 的元数据: {err}", path.display()))?;
-            if entry
-                .file_type()
-                .map_err(|err| format!("无法读取 {} 的元数据: {err}", path.display()))?
-                .is_symlink()
-            {
+            let (meta, file_type) = match (fs::metadata(&path), entry.file_type()) {
+                (Ok(meta), Ok(file_type)) => (meta, file_type),
+                (Err(err), _) | (_, Err(err)) => {
+                    skip(format!("无法读取 {} 的元数据: {err}", path.display()))?;
+                    continue;
+                }
+            };
+            if file_type.is_symlink() {
                 if meta.is_dir() && is_case_alias(&path) {
                     continue;
                 }
@@ -620,4 +676,17 @@ pub(crate) fn is_pr_source(file: &Path, value: &serde_json::Value) -> bool {
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.starts_with("pr-"))
         || file.ancestors().nth(2).and_then(Section::at) == Some(Section::Prs)
+}
+
+/// PR 记录在编号区间目录中的路径。
+pub(crate) fn pr_file_path(prs: &Path, number: u64) -> PathBuf {
+    prs.join(thousand_bucket(number))
+        .join(format!("pr-{number}.json"))
+}
+
+/// 千号区间目录名，如 `0000-0999`。
+pub(crate) fn thousand_bucket(number: u64) -> String {
+    let low = (number / 1000) * 1000;
+    let high = u128::from(low) + 999;
+    format!("{low:04}-{high:04}")
 }
