@@ -18,6 +18,7 @@ src/
 │   ├── claude_code.rs # Claude Code OTel/SDK and stream JSONL
 │   └── antigravity.rs # Antigravity transcript JSONL
 ├── git_sync.rs        # Deterministic two-step PR -> main SHA backfill (supports SHA-1 & SHA-256)
+├── git_dir.rs         # Git directory and HEAD discovery, asking Git outside the default rules
 ├── store.rs           # Append-only JSONL writer + derived SQLite cache & query engine
 └── validate.rs        # Full data-repository validator (schema, Run ID, redaction, idempotency)
 ```

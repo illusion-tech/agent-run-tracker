@@ -1,0 +1,6 @@
+# 仓库统一工具链：channel 是工具链版本的唯一事实来源，Cargo.toml 的 rust-version
+# 取同一版本，升级时两处一起改。CI 经 .github/actions/setup-rust 读取本文件安装；
+# rustup 在任何 checkout 副本内按本文件自动选用同一 channel。本文件只保留
+# [toolchain] 的 channel 一项。
+[toolchain]
+channel = "1.100.0"

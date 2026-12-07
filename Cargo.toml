@@ -2,7 +2,7 @@
 name = "agent-run-tracker"
 version = "0.2.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100.0"
 description = "Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories."
 license = "Apache-2.0"
 repository = "https://github.com/illusion-tech/agent-run-tracker"
