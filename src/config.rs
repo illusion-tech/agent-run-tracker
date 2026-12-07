@@ -84,39 +84,24 @@ pub fn save_user_config(config: &UserConfig) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// 解析当前工作目录所属 Git worktree 的 `.git` 目录。
+/// 解析当前工作目录所属 Git worktree 的 Git 目录。常见布局在进程内解析，其余交给
+/// Git（见 [`crate::git_dir`]）。
 pub fn current_git_dir(cwd: &Path) -> Result<PathBuf, String> {
-    let out = Command::new("git")
-        .current_dir(cwd)
-        .args(["rev-parse", "--is-inside-work-tree", "--git-dir"])
-        .output()
-        .map_err(|err| format!("无法执行 git rev-parse --git-dir: {err}"))?;
-    if !out.status.success() {
-        return Err("当前目录不是 Git 仓库（无法定位 worktree 活动运行指针）".to_string());
-    }
-    let raw =
-        String::from_utf8(out.stdout).map_err(|err| format!("git-dir 输出不是 UTF-8: {err}"))?;
-    let mut lines = raw.lines();
-    if lines.next() != Some("true") {
-        return Err("请在 Git 工作树内操作活动运行，裸仓或 Git 元数据目录不可用".into());
-    }
-    let dir = lines
-        .next()
-        .filter(|dir| !dir.is_empty())
-        .ok_or("缺少 Git 目录")?;
-    if lines.next().is_some() {
-        return Err("无法确定 Git 工作树目录".into());
-    }
-    let path = PathBuf::from(dir);
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Ok(cwd.join(path))
-    }
+    crate::git_dir::worktree_git_dir(cwd)
 }
 
 /// 读取当前 Git 仓库的 HEAD 提交哈希（无提交时返回 `None`）。
+///
+/// HEAD is read in process from the files ref backend when Git discovers
+/// repositories by its default rules; anything else asks Git.
 pub fn current_head_oid(cwd: &Path) -> Option<String> {
+    if crate::git_dir::DiscoveryEnv::current().is_default()
+        && let Ok(oid) = current_git_dir(cwd)
+            .map_err(drop)
+            .and_then(|dir| crate::git_dir::head_oid(&dir).map_err(drop))
+    {
+        return oid;
+    }
     let out = Command::new("git")
         .current_dir(cwd)
         .args(["rev-parse", "HEAD"])
