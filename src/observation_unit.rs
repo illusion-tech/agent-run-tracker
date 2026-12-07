@@ -1,7 +1,7 @@
 //! Observation units: the facts of one Claude Code stream summary.
 //!
 //! A stream summary (`result`) states several facts: the usage of its turn,
-//! the usage of the messages that the turn does not count, and its times.
+//! the usage and cost of each model, the cost of the call and its times.
 //! Copies of the summary may disclose more or fewer fields of each fact, so
 //! each record names the fact and the fields it discloses. The rule set and
 //! the projection merge every disclosure of one fact field by field with

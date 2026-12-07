@@ -825,9 +825,9 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
         "\n"
     );
     let cc_evs = parse_claude_code_jsonl(&cc_run, "prod_cc", None, true, cc_stream).unwrap();
-    // 1 条真实 tool_use/tool_result + result 的时间记录，以及 result 未披露 usage 时的
-    // 1 条消息事实（同一观测单元）。result 的 modelUsage 与 total_cost_usd 不发布。
-    assert_eq!(cc_evs.len(), 3);
+    // 1 条真实 tool_use/tool_result + result 的分模型增量、分模型累计、总成本累计与时间记录，
+    // 以及 result 未披露 usage 时的 1 条消息事实（同一观测单元，分模型增量已包含它，不重复计数）。
+    assert_eq!(cc_evs.len(), 6);
     for ev in &cc_evs {
         let raw = serde_json::to_string(ev).unwrap();
         assert!(!raw.contains("alice"), "本地路径绝不能泄露");
@@ -848,18 +848,19 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     db.ingest_events(&[make_run_ended(&cc_run, Completeness::Complete)])
         .unwrap();
     let summary = db.task_summary("task#cc-stream").unwrap();
-    // 消息事实只证明这一轮用量的下界：完整值未知，保留观测值。
-    assert_eq!(summary.input_tokens, None);
-    assert_eq!(summary.observed_input_tokens, Some(202));
-    assert_eq!(summary.output_tokens, None);
-    assert_eq!(summary.observed_output_tokens, Some(6));
+    assert_eq!(summary.input_tokens, Some(202));
+    assert_eq!(summary.cache_read_input_tokens, Some(120));
+    assert_eq!(summary.cache_write_input_tokens, Some(80));
+    assert_eq!(summary.output_tokens, Some(68));
+    assert_eq!(summary.reasoning_output_tokens, Some(64));
     assert_eq!(summary.tool_logical_calls, 1);
     assert_eq!(summary.single_model_requests, 0);
-    assert_eq!(summary.run_level_usage_summaries, 1);
+    // 分模型增量、分模型累计与消息事实
+    assert_eq!(summary.run_level_usage_summaries, 3);
     assert!(!summary.request_count_known);
     assert!(!summary.request_latency_known);
     assert_eq!(summary.run_api_duration_ms, Some(3200));
-    assert_eq!(summary.estimated_cost_usd, None);
+    assert!((summary.estimated_cost_usd.unwrap() - 0.05).abs() < 1e-9);
     assert!(
         summary
             .coverage_warnings
@@ -869,15 +870,15 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     assert_eq!(summary.complete_runs, 1);
 }
 
-/// 门槛 3D：多请求、同一模型的 Claude Code Run 的 `result` 未披露这一轮的 usage 时：
-/// - 各消息最后一次流式用量是这一轮用量的下界，完整值未知；
+/// 门槛 3D：多请求、同一模型的 Claude Code Run 仅含运行级 `result.modelUsage` 汇总时：
+/// - 保留完整 token 与估算成本汇总；
 /// - 绝不把运行级汇总计作 `single_model_requests = 1` 或把 `duration_api_ms` 填入 `request_latency_ms`；
 /// - 报告「观测到 0 条逐请求记录，实际请求数与单次延迟未知」，并将运行级 API 耗时单列为 `run_api_duration_ms`。
 #[test]
 fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
     let cc_run = encode_run_id(1_712_000_070_000, [10u8; 10]).unwrap();
     // 模拟一次包含 3 轮工具循环（3 个不同 message.id，均使用同一模型 claude-opus-5-5）的 Claude Code Run，
-    // 最终的 result 未披露这一轮的 usage，只陈述运行级 duration_api_ms；其 modelUsage 不发布。
+    // 最终由 result.modelUsage 汇总全部 token、估算成本与运行级 duration_api_ms。
     let multi_turn_stream = concat!(
         r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","written_at":"2026-12-03T12:10:00.000Z"}"#,
         "\n",
@@ -897,10 +898,11 @@ fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
 
     let evs =
         parse_claude_code_jsonl(&cc_run, "prod_multi", None, true, multi_turn_stream).unwrap();
-    // 2 条真实工具调用 + 运行级汇总的时间记录，以及 3 条消息事实（同一观测单元）
-    assert_eq!(evs.len(), 6);
+    // 2 条真实工具调用 + 运行级汇总的分模型增量、分模型累计、总成本累计与时间记录，
+    // 以及 3 条消息事实（同一观测单元）
+    assert_eq!(evs.len(), 9);
 
-    // 运行级汇总的记录绝不填入 request_latency_ms；
+    // 运行级汇总的记录绝不填入 request_latency_ms；成本由分模型记录陈述，
     // run_api_duration_ms = 6782 由时间记录陈述。
     let unit_record = |part: &str| {
         evs.iter()
@@ -917,6 +919,9 @@ fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
                 "运行级汇总绝不得填入单次请求延迟"
             );
         }
+    }
+    if let EventPayload::RequestCompleted { cost_usd, .. } = &unit_record("model").payload {
+        assert!((cost_usd.unwrap() - 0.1845).abs() < 1e-9);
     }
     if let EventPayload::RequestCompleted {
         run_api_duration_ms,
@@ -943,17 +948,18 @@ fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
         .unwrap();
 
     let s = db.task_summary("task#cc-multi-req").unwrap();
-    // 3 条消息的输入 610 + 865 + 1220 = 2695、输出 135 是观测下界，完整值未知
-    assert_eq!(s.input_tokens, None);
-    assert_eq!(s.observed_input_tokens, Some(2695));
-    assert_eq!(s.output_tokens, None);
-    assert_eq!(s.observed_output_tokens, Some(135));
-    assert_eq!(s.total_tokens, None);
-    assert_eq!(s.estimated_cost_usd, None);
+    // 保留完整 token 与估算成本汇总：45 + 2500 + 150 = 2695
+    assert_eq!(s.input_tokens, Some(2695));
+    assert_eq!(s.cache_read_input_tokens, Some(2500));
+    assert_eq!(s.cache_write_input_tokens, Some(150));
+    assert_eq!(s.output_tokens, Some(135));
+    assert_eq!(s.reasoning_output_tokens, Some(90));
+    assert_eq!(s.total_tokens, Some(2830));
+    assert!((s.estimated_cost_usd.unwrap() - 0.1845).abs() < 1e-9);
     // 多请求同模型汇总绝不被算成 single_model_requests = 1
     assert_eq!(s.single_model_requests, 0);
-    // 3 条消息事实都是汇总的事实，不是请求
-    assert_eq!(s.run_level_usage_summaries, 3);
+    // 分模型增量、分模型累计与 3 条消息事实都是汇总的事实，不是请求
+    assert_eq!(s.run_level_usage_summaries, 5);
     assert!(!s.request_count_known);
     assert!(!s.request_latency_known);
     assert_eq!(s.run_api_duration_ms, Some(6782));

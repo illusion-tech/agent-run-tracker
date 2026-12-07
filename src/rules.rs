@@ -475,14 +475,18 @@ fn summary_record_shape(event: &EventEnvelope, key: Option<&RecordKey>, out: &mu
             "摘要记录只陈述写入时间，开始时间由投影从时长推出",
         ));
     }
+    let cumulative = provenance.metric_mode == MetricMode::CumulativeSnapshot;
     let shape = match part {
         SummaryPart::Turn => provenance.scope == MetricScope::RunSelf,
         SummaryPart::Message(_) => matches!(
             provenance.scope,
             MetricScope::RunSelf | MetricScope::RunTree
         ),
-        SummaryPart::Time => provenance.scope == MetricScope::RunTree,
-    } && provenance.metric_mode == MetricMode::Delta;
+        SummaryPart::Model(_)
+        | SummaryPart::ModelTotal(_)
+        | SummaryPart::CostTotal
+        | SummaryPart::Time => provenance.scope == MetricScope::RunTree,
+    } && cumulative == part.is_cumulative();
     if !shape {
         out.push(Violation::new(
             "invalid_unit_record",
