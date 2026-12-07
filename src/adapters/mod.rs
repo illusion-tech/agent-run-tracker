@@ -4,6 +4,68 @@ pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 
+use crate::identity::PublicAnchor;
+
+/// Resolves a log's source anchor from upstream evidence, or from an explicit
+/// `--source-anchor` when the log carries none. Never derived from a path,
+/// producer or random value.
+#[derive(Debug)]
+pub(crate) struct AnchorResolver {
+    source: &'static str,
+    explicit: Option<String>,
+    native: Option<String>,
+}
+
+impl AnchorResolver {
+    pub(crate) fn new(source: &'static str, explicit: Option<&str>) -> Self {
+        Self {
+            source,
+            explicit: explicit.map(str::to_owned),
+            native: None,
+        }
+    }
+
+    /// Record an upstream conversation, thread or session ID.
+    ///
+    /// # Errors
+    /// One log must belong to one upstream source, and an explicit anchor
+    /// must agree with the upstream ID.
+    pub(crate) fn observe(&mut self, native: &str) -> Result<(), String> {
+        if native.is_empty() {
+            return Ok(());
+        }
+        if self.native.as_deref().is_some_and(|seen| seen != native) {
+            return Err("同一日志包含多个上游会话，请分别导入 (multiple_source_anchors)".into());
+        }
+        if self
+            .explicit
+            .as_deref()
+            .is_some_and(|explicit| explicit != native)
+        {
+            return Err(
+                "--source-anchor 与日志中的上游会话 ID 不一致 (source_anchor_mismatch)".into(),
+            );
+        }
+        self.native = Some(native.to_owned());
+        Ok(())
+    }
+
+    /// Public anchor for identities and counter streams.
+    ///
+    /// # Errors
+    /// Fails when neither the log nor the command supplies an anchor.
+    pub(crate) fn public(&self) -> Result<PublicAnchor, String> {
+        self.native
+            .as_deref()
+            .or(self.explicit.as_deref())
+            .filter(|anchor| !anchor.is_empty())
+            .map(|anchor| PublicAnchor::derive(self.source, anchor))
+            .ok_or_else(|| {
+                "日志未提供上游会话 ID，请使用 --source-anchor 指定 (missing_source_anchor)".into()
+            })
+    }
+}
+
 /// 将 RFC 3339 时间戳（如 `2026-12-03T12:36:58.123Z` 或带 `±HH:MM` 偏移）解析为 Unix 毫秒。
 pub(crate) fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
     let input = input.trim();

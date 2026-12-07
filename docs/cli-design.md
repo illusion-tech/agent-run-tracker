@@ -146,7 +146,7 @@ at the end are removed, so a path keeps its trailing spaces.
 - On Windows, start rejects drive-relative paths such as `C:records`. Use an absolute path or a relative path without a drive letter.
 - Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
 - For saved-run imports and commit links, pass the original `--repo`, `--data-repo`, `--run` and `--year-month`. With explicit `--run`, the month defaults to the current UTC month.
-- Codex CLI and Claude Code imports also need the saved run's original ART `--session`. Otherwise 0.2.1 can take the session from an unrelated active run or generate a fallback. Keep native Desktop session IDs private.
+- Codex CLI imports need `--execution-id`: one stable value per `exec` or `exec resume` output, reused whenever that output is replayed. Keep native session IDs private; only digests are published.
 - For normal completion, end from the original worktree without `--run` and verify the pointer clears. With `--run`, specify the original destination and month. Explicit end leaves the pointer untouched.
 
 Both forms of end require a unique matching `run_started` in the target
@@ -291,18 +291,23 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 ### Log Ingestion (`art ingest`)
 
-- `art ingest codex --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--counter-start <STR>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
-- `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--session <ID>] [--producer-id <ID>] [--year-month <YYYY-MM>]`
-- `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). Multiple distinct log files imported into the same run receive distinct producer IDs, while re-importing the same file automatically reuses its persisted producer ID.
-  - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk.
+- `art ingest codex --file <PATH> [--run <RUN_ID>] [--execution-id <ID>] [--producer-id <ID>] [--counter-start <STR>] [--source-anchor <ID>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
+- `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--finalize] [--year-month <YYYY-MM>]`
+- `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
+  - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). The producer ID is provenance only: it never enters an event identity or counter stream, and a replay under another producer is a duplicate.
+  - `--source-anchor` names the upstream conversation, thread or session when the log does not. Event identity derives from that anchor (published only as a digest) or from native event IDs, so importing a copy from another path or machine is idempotent. An anchor that contradicts the log fails validation.
+  - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk. A replay compares upstream facts only: the producer is ignored, and a record without an anchor matches the same record with one.
+  - Each record belongs to one Run in the whole data repo, and so does each upstream message of a per-request delta. A record or message already present in another Run, in any business repo, fails with `record_owned_by_other_run`. Library writers follow the same checks.
+  - All writes hold the data-repo ingest lock `<data-repo>/.art/ingest.lock`, an operating-system file lock that a crashed process releases automatically. A second import waits up to 30 seconds and then fails. Claims of other Runs are checked against the rebuildable local catalog `.art/catalog.sqlite`, which reparses only Run files that changed; a write fails when part of the data repository cannot be read. A Run started by the CLI keeps its locks until the active Run pointer is published or the new file is withdrawn. The `.art/` directory ignores itself and is never published.
+  - A Run file with `schema_version = 1` events fails with `unsupported_schema_version` before any write and in `sync rebuild`. Collect that Run again from its private log.
+  - Adapter input problems (missing or contradicting anchors, a missing `--execution-id`, unparsable records) exit `2` with `kind = validation`; unreadable files exit `1` with `kind = runtime`.
 - `art ingest inspect <codex|claude-code|antigravity> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
 
 Both Codex commands identify the `source`. A nonempty unrecognized or mixed
 log fails validation with exit code 2. A recognized log with no completed
 events can succeed. Desktop supports inclusive ordinal bounds and
-`--finalize`. The CLI format rejects these options and uses `--session` and
-`--counter-start` for cumulative counters. Antigravity uses step/time bounds.
+`--finalize`. The CLI format rejects these options and uses `--execution-id`
+and `--counter-start`. Antigravity uses step/time bounds.
 See [Desktop import and replay](adapters.md#codex-desktop) for the range,
 baseline and pending-tool rules.
 

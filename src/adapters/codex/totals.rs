@@ -48,6 +48,7 @@ fn usage(fields: Fields) -> NormalizedUsage {
     ] = fields;
     NormalizedUsage {
         input_tokens,
+        uncached_input_tokens: None,
         output_tokens,
         cache_read_input_tokens,
         cache_write_input_tokens,

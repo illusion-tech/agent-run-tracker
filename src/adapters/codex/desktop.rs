@@ -6,19 +6,18 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
-use crate::adapters::parse_rfc3339_to_epoch_ms;
+use crate::adapters::{AnchorResolver, parse_rfc3339_to_epoch_ms};
+use crate::identity::{CODEX_DESKTOP, DesktopRecord, PublicAnchor, RecordKey};
 use crate::redaction::looks_like_secret_token;
 use crate::schema::{
-    Completeness, EffortTriple, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    NormalizedUsage, Provenance, RunStatus, SCHEMA_VERSION, ToolStatus,
+    Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
 };
 
 use super::totals::{INCOMPLETE_FIELDS, Totals};
-use super::{
-    CodexUsage, DESKTOP_COVERAGE_SUFFIX, DESKTOP_METADATA_SUFFIX, DesktopFilter, Diagnostics,
-};
+use super::{CodexUsage, DesktopFilter, Diagnostics};
 
-pub const SOURCE_NAME: &str = "codex_desktop_jsonl";
+pub const SOURCE_NAME: &str = CODEX_DESKTOP;
 const ADAPTER_VERSION: &str = "codex-desktop-0.1";
 
 #[derive(Deserialize)]
@@ -51,6 +50,7 @@ struct Context {
 
 #[derive(Deserialize)]
 struct Response {
+    session_id: Option<String>,
     thread_id: Option<String>,
     turn_id: Option<String>,
     response_id: Option<String>,
@@ -218,6 +218,9 @@ enum ToolKey {
 pub(super) struct Rollout<'a> {
     run: &'a str,
     producer: &'a str,
+    anchor: AnchorResolver,
+    /// Resolved in `finish`, before any record is built.
+    public_anchor: Option<PublicAnchor>,
     filter: &'a DesktopFilter,
     first: Option<u64>,
     last: Option<u64>,
@@ -225,6 +228,8 @@ pub(super) struct Rollout<'a> {
     recognized: bool,
     resumed: bool,
     session: Option<String>,
+    /// Upstream session ID from `session_meta` or a response; the only anchor evidence.
+    native_session: Option<String>,
     thread: Option<String>,
     context: Context,
     contexts: HashMap<String, Context>,
@@ -237,10 +242,17 @@ pub(super) struct Rollout<'a> {
 }
 
 impl<'a> Rollout<'a> {
-    pub(super) fn new(run: &'a str, producer: &'a str, filter: &'a DesktopFilter) -> Self {
+    pub(super) fn new(
+        run: &'a str,
+        producer: &'a str,
+        explicit_anchor: Option<&str>,
+        filter: &'a DesktopFilter,
+    ) -> Self {
         Self {
             run,
             producer,
+            anchor: AnchorResolver::new(SOURCE_NAME, explicit_anchor),
+            public_anchor: None,
             filter,
             first: None,
             last: None,
@@ -248,6 +260,7 @@ impl<'a> Rollout<'a> {
             recognized: false,
             resumed: false,
             session: None,
+            native_session: None,
             thread: None,
             context: Context::default(),
             contexts: HashMap::new(),
@@ -307,6 +320,7 @@ impl<'a> Rollout<'a> {
             "session_meta" => {
                 let session: Session = decode(payload, ordinal)?;
                 self.resumed |= session.missing_initial_baseline;
+                check_session(&mut self.native_session, session.id.clone(), self.producer)?;
                 check_session(&mut self.session, session.id, self.producer)?;
             }
             "turn_context" => {
@@ -325,6 +339,8 @@ impl<'a> Rollout<'a> {
 
     fn response(&mut self, at: Position, response: Response) -> Result<(), String> {
         let ordinal = at.ordinal;
+        check_session(&mut self.native_session, response.session_id, self.producer)?;
+        // A thread ID is not proven equal to the session ID; keep it a separate check.
         check_session(&mut self.thread, response.thread_id, self.producer)?;
         let usage: NormalizedUsage = response.usage.unwrap_or_default().into();
         usage.validate_subset_invariants()?;
@@ -421,10 +437,13 @@ impl<'a> Rollout<'a> {
             gaps,
         )?;
         if response.last_ordinal > ordinal {
-            let revision = i64::try_from(response.last_ordinal)
-                .map_err(|_| "Codex Desktop 响应修订序号溢出")?;
-            event.ingest_event_id.push_str(DESKTOP_METADATA_SUFFIX);
-            event.ingest_event_id.push_str(&revision.to_string());
+            i64::try_from(response.last_ordinal).map_err(|_| "Codex Desktop 响应修订序号溢出")?;
+            event.ingest_event_id = self
+                .key(DesktopRecord::Revision {
+                    ordinal,
+                    revision: response.last_ordinal,
+                })
+                .encode();
         }
         Ok(event)
     }
@@ -619,13 +638,23 @@ impl<'a> Rollout<'a> {
         Ok(())
     }
 
+    fn key(&self, record: DesktopRecord) -> RecordKey {
+        RecordKey::CodexDesktop {
+            anchor: self
+                .public_anchor
+                .clone()
+                .expect("the anchor is resolved before records are built"),
+            record,
+        }
+    }
+
     fn id(&self, at: Position) -> String {
-        format!("{SOURCE_NAME}:{}:ord:{}", self.producer, at.ordinal)
+        self.key(DesktopRecord::Position(at.ordinal)).encode()
     }
 
     fn envelope(&self, at: Position, payload: EventPayload) -> EventEnvelope {
         EventEnvelope {
-            schema_version: SCHEMA_VERSION,
+            schema_version: EVENT_SCHEMA_VERSION,
             ingest_event_id: self.id(at),
             native_event_id: None,
             run_id: self.run.to_owned(),
@@ -638,6 +667,7 @@ impl<'a> Rollout<'a> {
         Provenance {
             source: SOURCE_NAME.into(),
             producer_instance_id: self.producer.to_owned(),
+            source_anchor: self.public_anchor.as_ref().map(ToString::to_string),
             metric_mode: MetricMode::Delta,
             scope,
             completeness: if gaps.is_empty() {
@@ -675,17 +705,16 @@ impl<'a> Rollout<'a> {
         if at.ms.is_none() {
             gaps.push("missing_timestamp");
         }
-        let mut ingest_event_id = self.id(at);
-        let suffix = match kind {
+        let key = self.key(match kind {
             UsageKind::SnapshotSummary if !self.filter.includes(at.ordinal) => {
-                Some(DESKTOP_COVERAGE_SUFFIX)
+                DesktopRecord::Coverage {
+                    ordinal: at.ordinal,
+                    run: self.run.to_owned(),
+                }
             }
-            _ => None,
-        };
-        if let Some(suffix) = suffix {
-            ingest_event_id.push_str(suffix);
-            ingest_event_id.push_str(self.run);
-        }
+            _ => DesktopRecord::Position(at.ordinal),
+        });
+        let ingest_event_id = key.encode();
         let scope = match kind {
             UsageKind::Response => MetricScope::Request,
             UsageKind::SnapshotSummary => MetricScope::RunSelf,
@@ -693,7 +722,7 @@ impl<'a> Rollout<'a> {
         let mut event = self.envelope(
             at,
             EventPayload::RequestCompleted {
-                request_id: format!("{}:{ingest_event_id}", self.run),
+                request_id: key.entity(self.run),
                 native_message_id: None,
                 model_id: if raw.starts_with("gpt-") {
                     format!("openai/{raw}")
@@ -709,6 +738,7 @@ impl<'a> Rollout<'a> {
                 started_at_ms: None,
                 ended_at_ms: at.ms,
                 request_latency_ms: None,
+                run_duration_ms: None,
                 run_api_duration_ms: None,
                 usage,
                 raw_usage: None,
@@ -745,7 +775,9 @@ impl<'a> Rollout<'a> {
         self.envelope(
             call.at,
             EventPayload::ToolCallCompleted {
-                tool_call_id: format!("{}:{}", self.run, self.id(call.at)),
+                tool_call_id: self
+                    .key(DesktopRecord::Position(call.at.ordinal))
+                    .entity(self.run),
                 native_item_id: None,
                 request_id: None,
                 parent_tool_call_id: None,
@@ -766,6 +798,25 @@ impl<'a> Rollout<'a> {
         diag: &mut Diagnostics,
         defer_usage: bool,
     ) -> Result<(), String> {
+        // Only the upstream session ID anchors records, so a late `session_meta`
+        // cannot move responses that a shorter prefix already identified.
+        if let Some(native) = self.native_session.clone() {
+            self.anchor.observe(&native)?;
+        }
+        match self.anchor.public() {
+            Ok(anchor) => {
+                diag.source_anchor = Some(anchor.to_string());
+                self.public_anchor = Some(anchor);
+            }
+            Err(err)
+                if !self.responses.is_empty()
+                    || !self.calls.is_empty()
+                    || !self.snapshots.is_empty() =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
         self.settle_tool_results()?;
         for response in &self.responses {
             let event = self.request_event(response)?;

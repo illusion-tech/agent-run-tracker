@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use agent_run_tracker::schema::SCHEMA_VERSION;
+use agent_run_tracker::schema::EVENT_SCHEMA_VERSION;
 use serde_json::{Value, json};
 
 use super::{art_bin, temp_dir};
@@ -16,7 +16,7 @@ fn record(root: &Path, id: &str, version: u32) -> PathBuf {
     let event = json!({
         "schema_version": version,
         "run_id": id,
-        "ingest_event_id": format!("{id}:link"),
+        "ingest_event_id": format!("art_cli:{id}:commit:{}", "a".repeat(40)),
         "event_type": "commit_linked",
         "original_oid": "a".repeat(40),
         "link_role": "primary_author",
@@ -62,9 +62,9 @@ fn environment_overrides_config_and_explicit_roots_override_environment() {
     fs::write(&config, r#"{"default_data_repo":"A"}"#).unwrap();
     let files = [
         config,
-        record(&cwd.join("A"), GOOD, SCHEMA_VERSION),
-        record(&cwd.join("B"), GOOD, SCHEMA_VERSION),
-        record(&cwd.join("B"), BAD, SCHEMA_VERSION + 1),
+        record(&cwd.join("A"), GOOD, EVENT_SCHEMA_VERSION),
+        record(&cwd.join("B"), GOOD, EVENT_SCHEMA_VERSION),
+        record(&cwd.join("B"), BAD, EVENT_SCHEMA_VERSION + 1),
     ];
     let before = files.each_ref().map(|path| fs::read(path).unwrap());
     let run = |args: &[&str]| {
@@ -96,8 +96,8 @@ fn environment_overrides_config_and_explicit_roots_override_environment() {
 fn blank_or_unset_environment_uses_config_then_current_directory() {
     let cwd = temp_dir("validate-fallback");
     let config = cwd.join("config.json");
-    record(&cwd.join("A"), GOOD, SCHEMA_VERSION);
-    record(&cwd, BAD, SCHEMA_VERSION + 1);
+    record(&cwd.join("A"), GOOD, EVENT_SCHEMA_VERSION);
+    record(&cwd, BAD, EVENT_SCHEMA_VERSION + 1);
     fs::write(&config, r#"{"default_data_repo":"A"}"#).unwrap();
     let run = |env: Option<&str>| {
         let mut cmd = command(&cwd);
@@ -173,10 +173,10 @@ fn a_project_without_search_permission_cannot_pass_a_partial_scan() {
     use std::os::unix::fs::PermissionsExt;
 
     let cwd = temp_dir("validate-partial-scan");
-    record(&cwd, GOOD, SCHEMA_VERSION);
+    record(&cwd, GOOD, EVENT_SCHEMA_VERSION);
     let project = cwd.join("data/v1/repos/demo");
     fs::rename(&project, project.with_file_name("other")).unwrap();
-    let bad = record(&cwd, BAD, SCHEMA_VERSION + 1);
+    let bad = record(&cwd, BAD, EVENT_SCHEMA_VERSION + 1);
     let original = fs::read(&bad).unwrap();
     let validate = || command(&cwd).arg("validate").output().unwrap();
     let chmod = |mode| fs::set_permissions(&project, fs::Permissions::from_mode(mode)).unwrap();
@@ -217,7 +217,7 @@ fn non_utf8_name() -> std::ffi::OsString {
 fn a_non_utf8_environment_path_is_not_skipped() {
     let cwd = temp_dir("validate-os-path");
     let root = cwd.join(non_utf8_name());
-    record(&root, BAD, SCHEMA_VERSION + 1);
+    record(&root, BAD, EVENT_SCHEMA_VERSION + 1);
     let out = command(&cwd)
         .env("ART_DATA_REPO", root)
         .arg("validate")
@@ -351,7 +351,7 @@ fn run_writes_check_paths_after_resolving_the_working_directory_and_links() {
 fn rebuild_accepts_a_native_source_with_a_separate_output() {
     let cwd = temp_dir("rebuild-native-source");
     let root = cwd.join(non_utf8_name());
-    let source = record(&root, GOOD, SCHEMA_VERSION);
+    let source = record(&root, GOOD, EVENT_SCHEMA_VERSION);
     let bytes = fs::read(&source).unwrap();
     let mut rebuild = command(&cwd);
     rebuild

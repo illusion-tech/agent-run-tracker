@@ -3,8 +3,8 @@
 //! 关键边界处理：
 //! - Codex JSONL 事件无原生全局唯一事件 ID，`item.id`（如 `item_0`）在同一进程内被
 //!   `item.started` / `item.completed` 复用且重启进程后重新从 `item_0` 编号；
-//!   因此以 `(source, producer_instance_id, byte_offset)` 固化 `ingest_event_id`，
-//!   与实体 `native_item_id` 严格分离。
+//!   因此以 `(source, 源锚点, 逻辑记录序号)` 固化 `ingest_event_id`，源锚点取自
+//!   `thread.started.thread_id` 或显式 `--source-anchor`，与实体 `native_item_id` 严格分离。
 //! - `turn.completed` 上报的是会话累计快照（`metric_mode = CumulativeSnapshot`），
 //!   必须携带完整 `CounterStreamKey` 交给归并器按独立计数流求差，且不被当作单次模型请求计入请求数。
 //! - 仅将真实工具事件（如 `command_execution` / `mcp_tool_call` / `file_change` / `web_search`）
@@ -17,23 +17,24 @@ use std::io::BufRead;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::AnchorResolver;
+use crate::identity::{CODEX_CLI, DesktopRecord, ExecutionDigest, RecordKey};
 use crate::schema::{
-    Completeness, CounterStreamKey, EffortTriple, EventEnvelope, EventPayload, MetricMode,
-    MetricScope, NormalizedUsage, Provenance, RunStatus, SCHEMA_VERSION, ToolStatus,
+    Completeness, CounterStreamKey, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope,
+    EventPayload, MetricMode, MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
 };
 
-pub const SOURCE_NAME: &str = "codex_cli_jsonl";
-pub const ADAPTER_VERSION: &str = "codex-jsonl-0.2";
+pub const SOURCE_NAME: &str = CODEX_CLI;
+pub const ADAPTER_VERSION: &str = "codex-jsonl-0.3";
 
 mod desktop;
 mod projection;
 mod totals;
 pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
 pub(crate) use totals::complete_summary_usage;
-pub(crate) const DESKTOP_COVERAGE_SUFFIX: &str = ":coverage:";
-pub(crate) const DESKTOP_COVERAGE_CONFIRMATION_SUFFIX: &str = ":coverage-confirmed:";
-pub(crate) const DESKTOP_METADATA_SUFFIX: &str = ":metadata:";
 
+/// The ordinal and revision of a Desktop response record, from its decoded
+/// identity. The revision is zero for the response's own record.
 pub(crate) fn desktop_request_identity(event: &EventEnvelope) -> Option<(u64, i64)> {
     let EventPayload::RequestCompleted {
         request_id,
@@ -46,25 +47,32 @@ pub(crate) fn desktop_request_identity(event: &EventEnvelope) -> Option<(u64, i6
     if provenance.source != DESKTOP_SOURCE || provenance.scope != MetricScope::Request {
         return None;
     }
-    let base = request_id.strip_prefix(&format!("{}:", event.run_id))?;
-    let position = base.strip_prefix(&format!(
-        "{DESKTOP_SOURCE}:{}:ord:",
-        provenance.producer_instance_id
-    ))?;
-    let ordinal: u64 = position.parse().ok()?;
-    if ordinal.to_string() != position {
+    let key = RecordKey::decode(&event.ingest_event_id).ok()?;
+    if *request_id != key.entity(&event.run_id) {
         return None;
     }
-    if base == event.ingest_event_id {
-        return Some((ordinal, 0));
+    match key {
+        RecordKey::CodexDesktop {
+            record: DesktopRecord::Position(ordinal),
+            ..
+        } => Some((ordinal, 0)),
+        RecordKey::CodexDesktop {
+            record: DesktopRecord::Revision { ordinal, revision },
+            ..
+        } if revision > ordinal => Some((ordinal, i64::try_from(revision).ok()?)),
+        _ => None,
     }
-    let revision_text = event
-        .ingest_event_id
-        .strip_prefix(base)?
-        .strip_prefix(DESKTOP_METADATA_SUFFIX)?;
-    let revision: i64 = revision_text.parse().ok()?;
-    (u64::try_from(revision).ok()? > ordinal && revision.to_string() == revision_text)
-        .then_some((ordinal, revision))
+}
+
+/// The native ordinal of a Desktop record of `anchor` at one position.
+pub(crate) fn desktop_position(event: &EventEnvelope, anchor: &str) -> Option<u64> {
+    match RecordKey::decode(&event.ingest_event_id).ok()? {
+        RecordKey::CodexDesktop {
+            anchor: own,
+            record: DesktopRecord::Position(ordinal),
+        } if own.as_str() == anchor => Some(ordinal),
+        _ => None,
+    }
 }
 
 pub(crate) fn desktop_request_with_metadata(
@@ -123,6 +131,11 @@ impl DesktopFilter {
     }
 }
 
+/// Public source anchor that groups records of one upstream source.
+pub(crate) fn source_anchor(provenance: &Provenance) -> &str {
+    provenance.source_anchor.as_deref().unwrap_or_default()
+}
+
 /// Non-sensitive diagnostics shared by preview and import.
 #[derive(Debug, Default, Serialize)]
 pub struct Diagnostics {
@@ -133,6 +146,11 @@ pub struct Diagnostics {
     pub incomplete_tail: bool,
     pub usage_summaries: usize,
     pub gap_reasons: BTreeSet<String>,
+    /// Public source anchor; absent for an empty log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_anchor: Option<String>,
+    #[serde(skip)]
+    producer_instance_id: String,
     #[serde(skip)]
     snapshot_audit: Option<totals::SnapshotAudit>,
     #[serde(skip)]
@@ -144,33 +162,24 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
-    /// Check usage already published for the same private source before appending.
-    /// Only the current Run and producer can replay an already published event.
+    /// Check usage already published for the same upstream source before appending.
+    /// Only the current Run can replay an already published event.
     ///
     /// # Errors
     /// A conflict that requires retracting published usage cannot be fixed by
     /// appending another usage event.
-    pub fn check_existing_usage(
-        &self,
-        source_producers: &BTreeSet<String>,
-        replay_producer: Option<&str>,
-        existing: &str,
-    ) -> Result<(), String> {
+    pub fn check_existing_usage(&self, replay: bool, existing: &str) -> Result<(), String> {
+        let Some(anchor) = self.source_anchor.as_deref() else {
+            return Ok(());
+        };
         let Some(audit) = &self.snapshot_audit else {
             return Ok(());
         };
         let events = projection::read_run(existing)?;
-        let revised_producers: BTreeSet<_> = events
-            .iter()
-            .filter_map(|event| match &event.payload {
-                EventPayload::DesktopUsage { provenance, .. }
-                    if provenance.source == DESKTOP_SOURCE =>
-                {
-                    Some(provenance.producer_instance_id.as_str())
-                }
-                _ => None,
-            })
-            .collect();
+        let revised = events.iter().any(|event| {
+            matches!(&event.payload, EventPayload::DesktopUsage { provenance, .. }
+                if provenance.source == DESKTOP_SOURCE && source_anchor(provenance) == anchor)
+        });
         for event in &events {
             let EventPayload::RequestCompleted {
                 usage, provenance, ..
@@ -178,29 +187,19 @@ impl Diagnostics {
             else {
                 continue;
             };
-            let producer = &provenance.producer_instance_id;
             if provenance.source != DESKTOP_SOURCE
-                || !source_producers.contains(producer)
-                || provenance.scope == MetricScope::RunSelf
-                    && revised_producers.contains(producer.as_str())
+                || source_anchor(provenance) != anchor
+                || provenance.scope == MetricScope::RunSelf && revised
             {
                 continue;
             }
             let ordinal = if provenance.scope == MetricScope::Request {
                 desktop_request_identity(event).map(|(ordinal, _)| ordinal)
             } else {
-                event
-                    .ingest_event_id
-                    .strip_prefix(&format!("{DESKTOP_SOURCE}:{producer}:ord:"))
-                    .and_then(|n| n.parse().ok())
+                desktop_position(event, anchor)
             };
             if let Some(ordinal) = ordinal
-                && audit.conflicts(
-                    ordinal,
-                    usage,
-                    provenance.scope,
-                    replay_producer == Some(producer.as_str()),
-                )
+                && audit.conflicts(ordinal, usage, provenance.scope, replay)
             {
                 return Err(format!(
                     "Codex Desktop 序号 {ordinal} 的已保存用量与当前导入重叠 (ambiguous_usage_overlap)"
@@ -226,6 +225,8 @@ struct CodexLine {
     #[serde(default)]
     item: Option<CodexItem>,
     #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
     missing_initial_baseline: bool,
 }
 
@@ -243,6 +244,7 @@ impl From<CodexUsage> for NormalizedUsage {
     fn from(u: CodexUsage) -> Self {
         Self {
             input_tokens: u.input_tokens,
+            uncached_input_tokens: None,
             cache_read_input_tokens: u.cached_input_tokens,
             cache_write_input_tokens: u.cache_write_input_tokens,
             output_tokens: u.output_tokens,
@@ -282,19 +284,20 @@ fn is_real_tool_item(item: &CodexItem) -> bool {
 
 /// 识别并解析一份完整的 Codex CLI 或 Desktop JSONL 文本。
 ///
-/// `producer_instance_id` 在采集落盘时固化（同一份日志重复导入时保持一致，
-/// 恢复会话的新进程生成新值），避免重启后 `item_0` 冲突。
+/// 身份只取决于源锚点与逻辑记录序号；`producer_instance_id` 仅作溯源元数据。
 pub fn parse_codex_jsonl(
     run_id: &str,
-    session_id: &str,
+    execution_id: Option<&str>,
     producer_instance_id: &str,
+    source_anchor: Option<&str>,
     counter_start_time: &str,
     jsonl_content: &str,
 ) -> Result<Vec<EventEnvelope>, String> {
     read_codex_jsonl(
         run_id,
-        session_id,
+        execution_id,
         producer_instance_id,
+        source_anchor,
         counter_start_time,
         jsonl_content.as_bytes(),
         &DesktopFilter::default(),
@@ -309,16 +312,17 @@ pub fn parse_codex_jsonl(
 /// inconsistent usage. Diagnostics never quote source data.
 pub fn read_codex_jsonl(
     run_id: &str,
-    session_id: &str,
+    execution_id: Option<&str>,
     producer_instance_id: &str,
+    source_anchor: Option<&str>,
     counter_start_time: &str,
     reader: impl BufRead,
     filter: &DesktopFilter,
 ) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
     read_jsonl(
         run_id,
-        session_id,
-        producer_instance_id,
+        execution_id,
+        (producer_instance_id, source_anchor),
         counter_start_time,
         reader,
         filter,
@@ -333,16 +337,17 @@ pub fn read_codex_jsonl(
 /// Rejects malformed, mixed or unsupported source records.
 pub fn read_codex_for_import(
     run_id: &str,
-    session_id: &str,
+    execution_id: Option<&str>,
     producer_instance_id: &str,
+    source_anchor: Option<&str>,
     counter_start_time: &str,
     reader: impl BufRead,
     filter: &DesktopFilter,
 ) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
     read_jsonl(
         run_id,
-        session_id,
-        producer_instance_id,
+        execution_id,
+        (producer_instance_id, source_anchor),
         counter_start_time,
         reader,
         filter,
@@ -350,10 +355,11 @@ pub fn read_codex_for_import(
     )
 }
 
+/// `source` is the provenance producer and the explicit source anchor, if any.
 fn read_jsonl(
     run_id: &str,
-    session_id: &str,
-    producer_instance_id: &str,
+    execution_id: Option<&str>,
+    (producer_instance_id, source_anchor): (&str, Option<&str>),
     counter_start_time: &str,
     mut reader: impl BufRead,
     filter: &DesktopFilter,
@@ -362,12 +368,26 @@ fn read_jsonl(
     if matches!((filter.from_ordinal, filter.to_ordinal), (Some(from), Some(to)) if from > to) {
         return Err("--from-ordinal 不能大于 --to-ordinal".into());
     }
-    let mut diagnostics = Diagnostics::default();
-    let mut desktop = desktop::Rollout::new(run_id, producer_instance_id, filter);
+    let mut diagnostics = Diagnostics {
+        producer_instance_id: producer_instance_id.to_owned(),
+        ..Diagnostics::default()
+    };
+    let mut desktop = desktop::Rollout::new(run_id, producer_instance_id, source_anchor, filter);
+    let mut anchor = AnchorResolver::new(SOURCE_NAME, source_anchor);
+    // Standard output carries no execution evidence of its own: a resumed
+    // thread starts a new stream at record 0, so the caller names it.
+    let execution = execution_id
+        .filter(|id| !id.is_empty())
+        .map(|id| ExecutionDigest::derive(SOURCE_NAME, id));
+    let require_execution = || {
+        execution.clone().ok_or_else(|| {
+            "Codex CLI 输出缺少执行实例标识，请使用 --execution-id (missing_execution_id)"
+                .to_owned()
+        })
+    };
     let mut events = Vec::new();
     let mut turn_started_ms: Option<i64> = None;
     let mut item_started_ms: HashMap<String, i64> = HashMap::new();
-    let mut turn_seq: u64 = 0;
 
     let mut byte_offset: u64 = 0;
     let mut lines = 0;
@@ -425,6 +445,9 @@ fn read_jsonl(
         }
         diagnostics.source = Some(source);
         if source == DESKTOP_SOURCE {
+            if execution.is_some() {
+                return Err("--execution-id 仅适用于 Codex CLI 输出".into());
+            }
             desktop.read(line, lines - 1)?;
             continue;
         }
@@ -438,12 +461,22 @@ fn read_jsonl(
         }
         let ts = parsed.timestamp_ms;
 
+        // Logical record ordinal: nonblank records from the start of the log.
+        let ordinal = lines - 1;
         match parsed.kind.as_str() {
+            "thread.started" => {
+                anchor.observe(parsed.thread_id.as_deref().unwrap_or_default())?;
+            }
             "turn.started" => {
                 turn_started_ms = ts;
             }
             "turn.completed" => {
-                turn_seq += 1;
+                let anchor = anchor.public()?;
+                let key = RecordKey::CodexCli {
+                    anchor: anchor.clone(),
+                    execution: require_execution()?,
+                    ordinal,
+                };
                 let started_at = turn_started_ms.take().or(ts);
                 let ended_at = ts;
                 let latency_ms = match (started_at, ended_at) {
@@ -463,19 +496,17 @@ fn read_jsonl(
                 let usage: NormalizedUsage = parsed.usage.unwrap_or_default().into();
                 usage.validate_subset_invariants()?;
 
-                let mut dims = BTreeMap::new();
-                dims.insert("model".to_string(), raw_model.clone());
-                if let Some(ref eff) = parsed.effort {
-                    dims.insert("effort".to_string(), eff.clone());
-                }
-
                 let stream_key = CounterStreamKey {
                     source: SOURCE_NAME.to_string(),
-                    producer_instance_id: producer_instance_id.to_string(),
+                    source_anchor: anchor.to_string(),
                     scope: "session_total".to_string(),
-                    owner_id: session_id.to_string(),
+                    // The upstream thread owns the counter across executions.
+                    owner_id: anchor.to_string(),
                     metric_name: "turn.completed.usage".to_string(),
-                    dimensions_canonical: dims,
+                    // Codex keeps one cumulative counter per thread. A model or
+                    // effort change does not start another counter; the net
+                    // increase goes to the model and effort of its reading.
+                    dimensions_canonical: BTreeMap::new(),
                     counter_start_time: counter_start_time.to_string(),
                 };
 
@@ -493,15 +524,13 @@ fn read_jsonl(
                 };
 
                 events.push(EventEnvelope {
-                    schema_version: SCHEMA_VERSION,
-                    ingest_event_id: format!(
-                        "{SOURCE_NAME}:{producer_instance_id}:off:{current_offset}"
-                    ),
+                    schema_version: EVENT_SCHEMA_VERSION,
+                    ingest_event_id: key.encode(),
                     native_event_id: None,
                     run_id: run_id.to_string(),
                     recorded_at_ms: ts,
                     payload: EventPayload::RequestCompleted {
-                        request_id: format!("{run_id}:{producer_instance_id}:turn:{turn_seq}"),
+                        request_id: key.entity(run_id),
                         native_message_id: None,
                         model_id: raw_model.clone(),
                         raw_model_id: raw_model,
@@ -514,15 +543,17 @@ fn read_jsonl(
                         started_at_ms: started_at,
                         ended_at_ms: ended_at,
                         request_latency_ms: latency_ms,
+                        run_duration_ms: None,
                         run_api_duration_ms: None,
                         usage,
-                        raw_usage: raw_usage_val,
+                        raw_usage: raw_usage_val.map(Box::new),
                         cost_usd: None,
                         cost_basis: None,
                         counter_stream: Some(Box::new(stream_key)),
                         provenance: Provenance {
                             source: SOURCE_NAME.to_string(),
                             producer_instance_id: producer_instance_id.to_string(),
+                            source_anchor: Some(anchor.to_string()),
                             metric_mode: MetricMode::CumulativeSnapshot,
                             scope: MetricScope::SessionTotal,
                             completeness,
@@ -545,6 +576,12 @@ fn read_jsonl(
                     if !is_real_tool_item(&item) {
                         continue;
                     }
+                    let anchor = anchor.public()?;
+                    let key = RecordKey::CodexCli {
+                        anchor: anchor.clone(),
+                        execution: require_execution()?,
+                        ordinal,
+                    };
                     let started_at = item_started_ms.remove(&item.id).or(ts);
                     let ended_at = ts;
                     let status = match item.status.as_deref() {
@@ -568,18 +605,13 @@ fn read_jsonl(
                         .or(item.item_type)
                         .unwrap_or_else(|| "shell".to_string());
                     events.push(EventEnvelope {
-                        schema_version: SCHEMA_VERSION,
-                        ingest_event_id: format!(
-                            "{SOURCE_NAME}:{producer_instance_id}:off:{current_offset}"
-                        ),
+                        schema_version: EVENT_SCHEMA_VERSION,
+                        ingest_event_id: key.encode(),
                         native_event_id: None,
                         run_id: run_id.to_string(),
                         recorded_at_ms: ts,
                         payload: EventPayload::ToolCallCompleted {
-                            tool_call_id: format!(
-                                "{run_id}:{producer_instance_id}:{}:{current_offset}",
-                                item.id
-                            ),
+                            tool_call_id: key.entity(run_id),
                             native_item_id: Some(item.id),
                             request_id: None,
                             parent_tool_call_id: None,
@@ -592,6 +624,7 @@ fn read_jsonl(
                             provenance: Provenance {
                                 source: SOURCE_NAME.to_string(),
                                 producer_instance_id: producer_instance_id.to_string(),
+                                source_anchor: Some(anchor.to_string()),
                                 metric_mode: MetricMode::Delta,
                                 scope: MetricScope::RunSelf,
                                 completeness,
@@ -613,6 +646,9 @@ fn read_jsonl(
         return Err(
             "不支持的 Codex 日志格式 (unsupported_codex_format)，需要 CLI 或 Desktop JSONL".into(),
         );
+    }
+    if diagnostics.source == Some(SOURCE_NAME) {
+        diagnostics.source_anchor = anchor.public().ok().map(|anchor| anchor.to_string());
     }
     if diagnostics.source == Some(DESKTOP_SOURCE) {
         desktop.finish(&mut events, &mut diagnostics, defer_usage)?;

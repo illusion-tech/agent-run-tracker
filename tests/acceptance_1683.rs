@@ -1,6 +1,5 @@
 //! LaneFlow #1683 终审验收集成测试（覆盖 4 项门槛全部正反例）。
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,15 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::config::config_lock_path;
-use agent_run_tracker::dedup::CounterStreamDiffer;
+use agent_run_tracker::counter::{Reading, attribute};
 use agent_run_tracker::fs_atomic::{SingleWriterLock, write_bytes_atomic_short_write_fault};
 use agent_run_tracker::git_sync::{GitCommitInfo, map_rebased_commits, read_git_commits};
+use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
-    Completeness, CounterStreamKey, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    NormalizedUsage, Provenance, RunRole, RunStatus, SCHEMA_VERSION,
+    Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
+    NormalizedUsage, Provenance, RunRole, RunStatus,
 };
-use agent_run_tracker::store::{TelemetryDb, acquire_run_write_lock};
+use agent_run_tracker::store::TelemetryDb;
+use agent_run_tracker::write::acquire_run_write_lock;
 use serde_json::Value;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +62,14 @@ fn run_git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+fn lifecycle_key(run_id: &str, event: ArtCliEvent) -> String {
+    RecordKey::ArtCli {
+        run: run_id.to_owned(),
+        event,
+    }
+    .encode()
+}
+
 fn make_run_started(
     run_id: &str,
     parent_run_id: Option<&str>,
@@ -68,8 +77,8 @@ fn make_run_started(
     harness: &str,
 ) -> EventEnvelope {
     EventEnvelope {
-        schema_version: SCHEMA_VERSION,
-        ingest_event_id: format!("accept:{run_id}:start"),
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: lifecycle_key(run_id, ArtCliEvent::RunStarted),
         native_event_id: None,
         run_id: run_id.to_string(),
         recorded_at_ms: Some(1_000),
@@ -84,8 +93,9 @@ fn make_run_started(
             service_tier: None,
             started_at_ms: 1_000,
             provenance: Provenance {
-                source: "accept_test".to_string(),
+                source: "art_cli".to_string(),
                 producer_instance_id: run_id.to_string(),
+                source_anchor: None,
                 metric_mode: MetricMode::Delta,
                 scope: MetricScope::RunSelf,
                 completeness: Completeness::Complete,
@@ -98,8 +108,8 @@ fn make_run_started(
 
 fn make_run_ended(run_id: &str, completeness: Completeness) -> EventEnvelope {
     EventEnvelope {
-        schema_version: SCHEMA_VERSION,
-        ingest_event_id: format!("accept:{run_id}:end"),
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: lifecycle_key(run_id, ArtCliEvent::RunEnded),
         native_event_id: None,
         run_id: run_id.to_string(),
         recorded_at_ms: Some(9_000),
@@ -113,8 +123,9 @@ fn make_run_ended(run_id: &str, completeness: Completeness) -> EventEnvelope {
             cost_usd: None,
             cost_basis: None,
             provenance: Provenance {
-                source: "accept_test".to_string(),
+                source: "art_cli".to_string(),
                 producer_instance_id: run_id.to_string(),
+                source_anchor: None,
                 metric_mode: MetricMode::Delta,
                 scope: MetricScope::RunSelf,
                 completeness,
@@ -137,7 +148,7 @@ fn gate1_raw_json_whitelist_and_forbidden_keys_before_deserialization() {
     let run_dir_a = data_a.join("data/v1/repos/demo/runs/2026-04");
     fs::create_dir_all(&run_dir_a).unwrap();
     let line_prompt = format!(
-        r#"{{"schema_version":1,"ingest_event_id":"g1:1","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"prompt":"secret user prompt","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
+        r#"{{"schema_version":2,"ingest_event_id":"g1:1","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"prompt":"secret user prompt","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
     );
     fs::write(
         run_dir_a.join(format!("{run_id}.jsonl")),
@@ -166,7 +177,7 @@ fn gate1_raw_json_whitelist_and_forbidden_keys_before_deserialization() {
     let run_dir_b = data_b.join("data/v1/repos/demo/runs/2026-04");
     fs::create_dir_all(&run_dir_b).unwrap();
     let line_unlisted = format!(
-        r#"{{"schema_version":1,"ingest_event_id":"g1:2","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"extra_debug_blob":"should_not_pass","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
+        r#"{{"schema_version":2,"ingest_event_id":"g1:2","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"extra_debug_blob":"should_not_pass","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
     );
     fs::write(
         run_dir_b.join(format!("{run_id}.jsonl")),
@@ -260,6 +271,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
     fs::write(
         &log_old,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_120"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -276,6 +289,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
             "demo",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_old",
             "--file",
             log_old.to_str().unwrap(),
         ],
@@ -292,6 +307,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
     fs::write(
         &log_new,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_165"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000020000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":165,"cached_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -311,6 +328,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
                 "demo",
                 "ingest",
                 "codex",
+                "--execution-id",
+                "exec-log_new",
                 "--file",
                 log_new.to_str().unwrap(),
             ],
@@ -339,6 +358,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
                 "demo",
                 "ingest",
                 "codex",
+                "--execution-id",
+                "exec-log_new",
                 "--file",
                 log_new.to_str().unwrap(),
             ],
@@ -375,6 +396,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
             "demo",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_new",
             "--file",
             log_new.to_str().unwrap(),
         ],
@@ -395,6 +418,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
             "demo",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_new",
             "--file",
             log_new.to_str().unwrap(),
         ],
@@ -431,67 +456,34 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
 #[test]
 fn gate3_codex_baselines_missing_baseline_out_of_order_tools_and_missing_ts() {
     // 1. 已知基线 120 → 150 → 165，再加乱序 150 与重复 165：净增量必须严格为 45
-    let mut differ = CounterStreamDiffer::default();
-    let mut dims = BTreeMap::new();
-    dims.insert("model".to_string(), "openai/gpt-5.4".to_string());
-    let key = CounterStreamKey {
-        source: "codex_cli_jsonl".to_string(),
-        producer_instance_id: "prod_known".to_string(),
-        scope: "session_total".to_string(),
-        owner_id: "sess_1".to_string(),
-        metric_name: "turn.completed.usage".to_string(),
-        dimensions_canonical: dims.clone(),
-        counter_start_time: "0".to_string(),
+    let usage = |input| NormalizedUsage {
+        input_tokens: Some(input),
+        ..Default::default()
     };
-    differ.seed_baseline(
-        key.clone(),
-        NormalizedUsage {
-            input_tokens: Some(120),
-            ..Default::default()
-        },
-    );
-    let d1 = differ.observe_snapshot(
-        key.clone(),
-        &NormalizedUsage {
-            input_tokens: Some(150),
-            ..Default::default()
-        },
-    );
-    let d2 = differ.observe_snapshot(
-        key.clone(),
-        &NormalizedUsage {
-            input_tokens: Some(165),
-            ..Default::default()
-        },
-    );
-    // 乱序旧快照 150 与重复快照 165 均不得加量
-    let d_ooo = differ.observe_snapshot(
-        key.clone(),
-        &NormalizedUsage {
-            input_tokens: Some(150),
-            ..Default::default()
-        },
-    );
-    let d_dup = differ.observe_snapshot(
-        key.clone(),
-        &NormalizedUsage {
-            input_tokens: Some(165),
-            ..Default::default()
-        },
-    );
-    assert_eq!(d1.delta.input_tokens, Some(30));
-    assert_eq!(d2.delta.input_tokens, Some(15));
-    assert_eq!(d_ooo.delta.input_tokens, Some(0));
-    assert!(d_ooo.stale_or_duplicate);
-    assert_eq!(d_dup.delta.input_tokens, Some(0));
-    assert!(d_dup.stale_or_duplicate);
-    assert_eq!(
-        d1.delta.input_tokens.unwrap()
-            + d2.delta.input_tokens.unwrap()
-            + d_ooo.delta.input_tokens.unwrap()
-            + d_dup.delta.input_tokens.unwrap(),
-        45
-    );
+    let snapshots = [
+        ("base", Some(10), false, usage(120)),
+        ("d1", Some(20), true, usage(150)),
+        ("d2", Some(30), true, usage(165)),
+        ("ooo", Some(40), true, usage(150)),
+        ("dup", Some(50), true, usage(165)),
+    ];
+    let readings: Vec<Reading<'_>> = snapshots
+        .iter()
+        .map(|(id, at, fresh, usage)| Reading {
+            id,
+            run_id: "run",
+            order_ms: *at,
+            fresh: *fresh,
+            usage,
+        })
+        .collect();
+    let shares: Vec<Option<u64>> = attribute(&readings, false)
+        .into_iter()
+        .map(|share| share.exact().input_tokens)
+        .collect();
+    // 基线快照只建立起点；乱序与重复快照不加量。
+    assert_eq!(shares, [None, Some(30), Some(15), Some(0), Some(0)]);
+    assert_eq!(shares.iter().flatten().sum::<u64>(), 45);
 
     // 2. 缺初始基线：仅见 150、165 → observed_input_tokens = Some(15)，input_tokens = None（完整总量未知）
     let run_missing = encode_run_id(1_712_000_010_000, [2u8; 10]).unwrap();
@@ -501,8 +493,15 @@ fn gate3_codex_baselines_missing_baseline_out_of_order_tools_and_missing_ts() {
         r#"{"timestamp_ms":2000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"high","missing_initial_baseline":true,"usage":{"input_tokens":165,"cached_input_tokens":25,"cache_write_input_tokens":10,"output_tokens":50,"reasoning_output_tokens":8}}"#,
         "\n"
     );
-    let evs_missing =
-        parse_codex_jsonl(&run_missing, "sess_m", "prod_m", "0", codex_missing_base).unwrap();
+    let evs_missing = parse_codex_jsonl(
+        &run_missing,
+        Some("sess_m"),
+        "prod_m",
+        Some("prod_m"),
+        "0",
+        codex_missing_base,
+    )
+    .unwrap();
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[make_run_started(
         &run_missing,
@@ -534,7 +533,15 @@ fn gate3_codex_baselines_missing_baseline_out_of_order_tools_and_missing_ts() {
         r#"{"type":"turn.completed","model":"openai/gpt-5.4","effort":"high","usage":{"input_tokens":200,"cached_input_tokens":80,"cache_write_input_tokens":20,"output_tokens":60,"reasoning_output_tokens":15}}"#,
         "\n"
     );
-    let evs_tools = parse_codex_jsonl(&run_tools, "sess_t", "prod_t", "0", codex_mixed).unwrap();
+    let evs_tools = parse_codex_jsonl(
+        &run_tools,
+        Some("sess_t"),
+        "prod_t",
+        Some("prod_t"),
+        "0",
+        codex_mixed,
+    )
+    .unwrap();
     // 跳过 agent_message 和 reasoning，仅保留 1 条 command_execution + 1 条 turn.completed
     assert_eq!(evs_tools.len(), 2);
     for ev in &evs_tools {
@@ -580,10 +587,9 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
         "\n"
     );
 
-    let parent_evs =
-        parse_claude_code_jsonl(&parent_id, "sess_tree", "prod_p", parent_log).unwrap();
+    let parent_evs = parse_claude_code_jsonl(&parent_id, "prod_p", None, true, parent_log).unwrap();
     let grandchild_evs =
-        parse_claude_code_jsonl(&grandchild_id, "sess_tree", "prod_gc", grandchild_log).unwrap();
+        parse_claude_code_jsonl(&grandchild_id, "prod_gc", None, true, grandchild_log).unwrap();
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
@@ -612,9 +618,12 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
     .unwrap();
 
     let summary = db.task_summary("task#3level").unwrap();
-    // 关键不变量：Parent 的 run_tree (100) 已包含 Grandchild (30)，绝不能得出 130！
-    assert_eq!(summary.input_tokens, Some(100));
-    assert_eq!(summary.output_tokens, Some(40));
+    // 关键不变量：Parent 的 run_tree (100) 可能已包含 Grandchild (30)，绝不能得出 130。
+    // 树记录与后代记录并存时覆盖关系不唯一：观测值取较大的下界，完整值未知。
+    assert_eq!(summary.observed_input_tokens, Some(100));
+    assert_eq!(summary.observed_output_tokens, Some(40));
+    assert_eq!(summary.input_tokens, None);
+    assert_eq!(summary.output_tokens, None);
     assert!(summary.uncertain_coverage);
     assert!(
         summary
@@ -787,7 +796,8 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
         r#"{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":100,"cache_write_input_tokens":50,"output_tokens":20,"reasoning_output_tokens":12}}"#,
         "\n"
     );
-    let codex_evs = parse_codex_jsonl(&codex_run, "sess_c", "prod_c", "0", codex_bom).unwrap();
+    let codex_evs =
+        parse_codex_jsonl(&codex_run, Some("sess_c"), "prod_c", None, "0", codex_bom).unwrap();
     assert_eq!(
         codex_evs.len(),
         1,
@@ -811,12 +821,13 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
         "\n",
         r#"{"type":"rate_limit_event","uuid":"u4","written_at":"2026-12-03T12:00:03.000Z"}"#,
         "\n",
-        r#"{"type":"result","subtype":"success","uuid":"u5","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":3200,"num_turns":1,"is_error":false,"total_cost_usd":0.05,"modelUsage":{"claude-opus-5-5":{"inputTokens":2,"outputTokens":68,"cacheReadInputTokens":120,"cacheCreationInputTokens":80,"thinkingTokens":64,"costUSD":0.05}}}"#,
+        r#"{"type":"result","subtype":"success","uuid":"u5","session_id":"sess-native-1","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":3200,"num_turns":1,"is_error":false,"total_cost_usd":0.05,"modelUsage":{"claude-opus-5-5":{"inputTokens":2,"outputTokens":68,"cacheReadInputTokens":120,"cacheCreationInputTokens":80,"thinkingTokens":64,"costUSD":0.05}},"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":2,"outputTokens":68,"cacheReadInputTokens":120,"cacheCreationInputTokens":80,"thinkingTokens":64,"costUSD":0.05}}}"#,
         "\n"
     );
-    let cc_evs = parse_claude_code_jsonl(&cc_run, "sess_cc", "prod_cc", cc_stream).unwrap();
-    // 1 条真实 tool_use/tool_result + 1 条权威 result.modelUsage（不与流式 assistant 重复计数）
-    assert_eq!(cc_evs.len(), 2);
+    let cc_evs = parse_claude_code_jsonl(&cc_run, "prod_cc", None, true, cc_stream).unwrap();
+    // 1 条真实 tool_use/tool_result + result 的时间记录，以及 result 未披露 usage 时的
+    // 1 条消息事实（同一观测单元）。result 的 modelUsage 与 total_cost_usd 不发布。
+    assert_eq!(cc_evs.len(), 3);
     for ev in &cc_evs {
         let raw = serde_json::to_string(ev).unwrap();
         assert!(!raw.contains("alice"), "本地路径绝不能泄露");
@@ -837,18 +848,18 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     db.ingest_events(&[make_run_ended(&cc_run, Completeness::Complete)])
         .unwrap();
     let summary = db.task_summary("task#cc-stream").unwrap();
-    assert_eq!(summary.input_tokens, Some(202));
-    assert_eq!(summary.cache_read_input_tokens, Some(120));
-    assert_eq!(summary.cache_write_input_tokens, Some(80));
-    assert_eq!(summary.output_tokens, Some(68));
-    assert_eq!(summary.reasoning_output_tokens, Some(64));
+    // 消息事实只证明这一轮用量的下界：完整值未知，保留观测值。
+    assert_eq!(summary.input_tokens, None);
+    assert_eq!(summary.observed_input_tokens, Some(202));
+    assert_eq!(summary.output_tokens, None);
+    assert_eq!(summary.observed_output_tokens, Some(6));
     assert_eq!(summary.tool_logical_calls, 1);
     assert_eq!(summary.single_model_requests, 0);
     assert_eq!(summary.run_level_usage_summaries, 1);
     assert!(!summary.request_count_known);
     assert!(!summary.request_latency_known);
     assert_eq!(summary.run_api_duration_ms, Some(3200));
-    assert!((summary.estimated_cost_usd.unwrap() - 0.05).abs() < 1e-9);
+    assert_eq!(summary.estimated_cost_usd, None);
     assert!(
         summary
             .coverage_warnings
@@ -858,15 +869,15 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     assert_eq!(summary.complete_runs, 1);
 }
 
-/// 门槛 3D：多请求、同一模型的 Claude Code Run 仅含运行级 `result.modelUsage` 汇总时：
-/// - 保留完整 token 与估算成本汇总；
+/// 门槛 3D：多请求、同一模型的 Claude Code Run 的 `result` 未披露这一轮的 usage 时：
+/// - 各消息最后一次流式用量是这一轮用量的下界，完整值未知；
 /// - 绝不把运行级汇总计作 `single_model_requests = 1` 或把 `duration_api_ms` 填入 `request_latency_ms`；
 /// - 报告「观测到 0 条逐请求记录，实际请求数与单次延迟未知」，并将运行级 API 耗时单列为 `run_api_duration_ms`。
 #[test]
 fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
     let cc_run = encode_run_id(1_712_000_070_000, [10u8; 10]).unwrap();
     // 模拟一次包含 3 轮工具循环（3 个不同 message.id，均使用同一模型 claude-opus-5-5）的 Claude Code Run，
-    // 最终由 result.modelUsage 汇总全部 token、估算成本与运行级 duration_api_ms。
+    // 最终的 result 未披露这一轮的 usage，只陈述运行级 duration_api_ms；其 modelUsage 不发布。
     let multi_turn_stream = concat!(
         r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","written_at":"2026-12-03T12:10:00.000Z"}"#,
         "\n",
@@ -880,33 +891,39 @@ fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
         "\n",
         r#"{"type":"assistant","uuid":"m3","timestamp":"2026-12-03T12:10:06.000Z","parent_tool_use_id":null,"message":{"id":"msg_turn_3","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":1200,"output_tokens":60}}}"#,
         "\n",
-        r#"{"type":"result","subtype":"success","uuid":"res_multi_1","written_at":"2026-12-03T12:10:08.000Z","duration_ms":8000,"duration_api_ms":6782,"num_turns":3,"is_error":false,"total_cost_usd":0.1845,"modelUsage":{"claude-opus-5-5":{"inputTokens":45,"outputTokens":135,"cacheReadInputTokens":2500,"cacheCreationInputTokens":150,"thinkingTokens":90,"costUSD":0.1845}}}"#,
+        r#"{"type":"result","subtype":"success","uuid":"res_multi_1","session_id":"sess-multi-1","written_at":"2026-12-03T12:10:08.000Z","duration_ms":8000,"duration_api_ms":6782,"num_turns":3,"is_error":false,"total_cost_usd":0.1845,"modelUsage":{"claude-opus-5-5":{"inputTokens":45,"outputTokens":135,"cacheReadInputTokens":2500,"cacheCreationInputTokens":150,"thinkingTokens":90,"costUSD":0.1845}},"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":45,"outputTokens":135,"cacheReadInputTokens":2500,"cacheCreationInputTokens":150,"thinkingTokens":90,"costUSD":0.1845}}}"#,
         "\n"
     );
 
     let evs =
-        parse_claude_code_jsonl(&cc_run, "sess_multi", "prod_multi", multi_turn_stream).unwrap();
-    // 2 条真实工具调用 + 1 条运行级 modelUsage 汇总
-    assert_eq!(evs.len(), 3);
+        parse_claude_code_jsonl(&cc_run, "prod_multi", None, true, multi_turn_stream).unwrap();
+    // 2 条真实工具调用 + 运行级汇总的时间记录，以及 3 条消息事实（同一观测单元）
+    assert_eq!(evs.len(), 6);
 
-    // 确认运行级汇总事件本身绝不填入 request_latency_ms，且单列 run_api_duration_ms = 6782
-    let summary_ev = evs
-        .iter()
-        .find(|ev| matches!(ev.payload, EventPayload::RequestCompleted { .. }))
-        .expect("应产出 1 条运行级 modelUsage 汇总");
+    // 运行级汇总的记录绝不填入 request_latency_ms；
+    // run_api_duration_ms = 6782 由时间记录陈述。
+    let unit_record = |part: &str| {
+        evs.iter()
+            .find(|ev| ev.ingest_event_id.contains(&format!(":{part}:")))
+            .unwrap_or_else(|| panic!("应产出摘要{part}记录"))
+    };
+    for ev in &evs {
+        if let EventPayload::RequestCompleted {
+            request_latency_ms, ..
+        } = &ev.payload
+        {
+            assert_eq!(
+                *request_latency_ms, None,
+                "运行级汇总绝不得填入单次请求延迟"
+            );
+        }
+    }
     if let EventPayload::RequestCompleted {
-        request_latency_ms,
         run_api_duration_ms,
-        cost_usd,
         ..
-    } = &summary_ev.payload
+    } = &unit_record("time").payload
     {
-        assert_eq!(
-            *request_latency_ms, None,
-            "运行级汇总绝不得填入单次请求延迟"
-        );
         assert_eq!(*run_api_duration_ms, Some(6782));
-        assert!((cost_usd.unwrap() - 0.1845).abs() < 1e-9);
     }
     for ev in &evs {
         let raw_val = serde_json::to_value(ev).unwrap();
@@ -926,17 +943,17 @@ fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
         .unwrap();
 
     let s = db.task_summary("task#cc-multi-req").unwrap();
-    // 保留完整 token 与估算成本汇总：45 + 2500 + 150 = 2695
-    assert_eq!(s.input_tokens, Some(2695));
-    assert_eq!(s.cache_read_input_tokens, Some(2500));
-    assert_eq!(s.cache_write_input_tokens, Some(150));
-    assert_eq!(s.output_tokens, Some(135));
-    assert_eq!(s.reasoning_output_tokens, Some(90));
-    assert_eq!(s.total_tokens, Some(2830));
-    assert!((s.estimated_cost_usd.unwrap() - 0.1845).abs() < 1e-9);
+    // 3 条消息的输入 610 + 865 + 1220 = 2695、输出 135 是观测下界，完整值未知
+    assert_eq!(s.input_tokens, None);
+    assert_eq!(s.observed_input_tokens, Some(2695));
+    assert_eq!(s.output_tokens, None);
+    assert_eq!(s.observed_output_tokens, Some(135));
+    assert_eq!(s.total_tokens, None);
+    assert_eq!(s.estimated_cost_usd, None);
     // 多请求同模型汇总绝不被算成 single_model_requests = 1
     assert_eq!(s.single_model_requests, 0);
-    assert_eq!(s.run_level_usage_summaries, 1);
+    // 3 条消息事实都是汇总的事实，不是请求
+    assert_eq!(s.run_level_usage_summaries, 3);
     assert!(!s.request_count_known);
     assert!(!s.request_latency_known);
     assert_eq!(s.run_api_duration_ms, Some(6782));

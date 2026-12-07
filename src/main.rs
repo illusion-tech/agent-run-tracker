@@ -19,26 +19,27 @@ use serde_json::json;
 
 use agent_run_tracker::adapters::{antigravity, claude_code, codex};
 use agent_run_tracker::config::{
-    ActiveRun, ActiveRunLock, UserConfig, codex_source_producers, configured_data_repo,
-    current_head_oid, load_active_run, load_user_config, persist_producer_id, resolve_data_repo,
-    resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
+    ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
+    load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
+    resolve_repo_name, save_user_config,
 };
-use agent_run_tracker::fs_atomic::SingleWriterLock;
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::run_id::{generate_run_id, validate_run_id};
 use agent_run_tracker::schema::{
-    CommitLinkRole, Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
+    CommitLinkRole, Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
 use agent_run_tracker::store::{
-    AppendBatchStats, DoctorReport, ExistingRun, GlobalSummary, PrReworkSummary, RunListRow,
-    TaskSummary, TelemetryDb, acquire_run_write_lock, check_other_run_records,
-    commit_prepared_run_append, prepare_events_for_run_file, prepare_events_for_run_file_with,
-    resolve_run_file, write_pr_sync_file, write_task_closure_file,
+    DoctorReport, GlobalSummary, PrReworkSummary, RunListRow, TaskSummary, TelemetryDb,
 };
 use agent_run_tracker::validate::validate_data_repo;
+use agent_run_tracker::write::{
+    CommitReport, DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file,
+    write_pr_sync_file, write_task_closure_file,
+};
 
 #[derive(Debug)]
 struct GlobalOpts {
@@ -57,6 +58,15 @@ enum CliError {
 impl From<String> for CliError {
     fn from(value: String) -> Self {
         Self::Runtime(value)
+    }
+}
+
+impl From<WriteError> for CliError {
+    fn from(err: WriteError) -> Self {
+        match err {
+            WriteError::Validation(message) => Self::Validation(message),
+            WriteError::Runtime(message) => Self::Runtime(message),
+        }
     }
 }
 
@@ -314,13 +324,17 @@ enum IngestCommand {
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
+        /// Codex CLI 执行实例标识。同一线程的每次 `exec` / `exec resume` 输出须各取一个稳定值；只发布其摘要。
         #[arg(long)]
-        session: Option<String>,
+        execution_id: Option<String>,
         /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long, default_value = "0")]
         counter_start: String,
+        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
         /// Desktop 起始序号（含）。保留此前的上下文和累计基线。
         #[arg(long)]
         from_ordinal: Option<u64>,
@@ -340,11 +354,15 @@ enum IngestCommand {
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        #[arg(long)]
-        session: Option<String>,
         /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
+        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
+        /// 仅用于已停止增长的 `stream-json` 日志。没有 `result` 时发布最后的 assistant 快照，并记录未闭合的工具。
+        #[arg(long)]
+        finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
@@ -358,6 +376,9 @@ enum IngestCommand {
         /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
+        /// 上游会话 ID。缺省取标准转录目录 `brain/<conversation-id>/`；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
         /// 可选：按 `PLANNER_RESPONSE` 步号筛选，仅导入 `step_index >= from_step` 的请求及其关联工具组。
         #[arg(long)]
         from_step: Option<u64>,
@@ -385,12 +406,16 @@ enum IngestCommand {
         file: PathBuf,
         #[arg(long, default_value = "run_01kbg8m2q4r6t8v9x0z2b4d6f8")]
         run: String,
-        #[arg(long, default_value = "inspect-session")]
-        session: String,
+        /// Codex CLI 执行实例标识。
+        #[arg(long)]
+        execution_id: Option<String>,
         #[arg(long, default_value = "inspect-proc")]
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
+        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
         /// Codex Desktop 起始序号（含）。
         #[arg(long)]
         from_ordinal: Option<u64>,
@@ -409,7 +434,7 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `<= until_ms` 的请求组。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 已终止的 Codex Desktop 或 Antigravity 日志保留未完成工具的缺口。
+        /// 仅用于已停止增长的 Codex Desktop、Claude Code `stream-json` 或 Antigravity 日志，与导入时一致。
         #[arg(long, default_value_t = false)]
         finalize: bool,
     },
@@ -572,13 +597,11 @@ fn load_db_for_query(
         .or_else(|| cfg.default_db_path.clone());
     let mut store = match effective_db {
         Some(path) => {
-            // rusqlite 在 Unix 上接受原生路径，其他平台要求 UTF-8。先检查再删除旧缓存。
+            // rusqlite 在 Unix 上接受原生路径，其他平台要求 UTF-8。
             #[cfg(not(unix))]
             require_utf8_path(&path, "SQLite 缓存")?;
-            if path.exists() {
-                fs::remove_file(&path)
-                    .map_err(|err| CliError::Runtime(format!("清理旧缓存失败: {err}")))?;
-            }
+            // 打开时只重置 ART 创建的缓存，其他文件保留原字节并报错；加载在
+            // 一个事务内整体替换投影，因此无需先删除旧缓存。
             TelemetryDb::open(&path)?
         }
         None => TelemetryDb::open_in_memory()?,
@@ -701,28 +724,21 @@ fn persist_run_start(
     active: &ActiveRun,
     event: &EventEnvelope,
 ) -> Result<(PathBuf, PathBuf), CliError> {
-    let _run_lock = acquire_run_write_lock(
-        &active.data_repo,
-        &active.repo,
-        &active.year_month,
-        &active.run_id,
+    let repo = DataRepo::new(&active.data_repo);
+    let mut txn = repo.begin(
+        RunRef {
+            repo: &active.repo,
+            month: &active.year_month,
+            run_id: &active.run_id,
+        },
+        RunOpen::Create,
     )?;
-    let prepared = prepare_events_for_run_file(
-        &active.data_repo,
-        &active.repo,
-        &active.year_month,
-        &active.run_id,
-        std::slice::from_ref(event),
-    )
-    .map_err(CliError::Validation)?;
-    match fs::symlink_metadata(&prepared.path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("无法检查 Run 文件: {err}").into()),
-        Ok(_) => return Err(format!("Run {} 的文件已存在，拒绝覆盖", active.run_id).into()),
-    }
-    let record = commit_prepared_run_append(&prepared)?;
+    txn.stage(std::slice::from_ref(event))?;
+    // 提交后仍持有数据仓与 Run 的锁，直到指针发布或撤回完成。
+    let committed = txn.commit()?;
+    let record = committed.report();
     match worktree.activate(active) {
-        Ok(pointer) => Ok((record.path, pointer)),
+        Ok(pointer) => Ok((record.path.clone(), pointer)),
         Err(err) => {
             let recovery = match fs::remove_file(&record.path) {
                 Ok(()) => "已撤回本次新记录。修复指针写入问题并确认工作树空闲后再启动".to_string(),
@@ -778,8 +794,12 @@ fn handle_run(
             let run_role: RunRole = role.into();
 
             let event = EventEnvelope {
-                schema_version: SCHEMA_VERSION,
-                ingest_event_id: format!("art_cli:{run_id}:run_started"),
+                schema_version: EVENT_SCHEMA_VERSION,
+                ingest_event_id: RecordKey::ArtCli {
+                    run: run_id.clone(),
+                    event: ArtCliEvent::RunStarted,
+                }
+                .encode(),
                 native_event_id: None,
                 run_id: run_id.clone(),
                 recorded_at_ms: Some(started_at_ms),
@@ -796,6 +816,7 @@ fn handle_run(
                     provenance: Provenance {
                         source: "art_cli".to_string(),
                         producer_instance_id: run_id.clone(),
+                        source_anchor: None,
                         metric_mode: MetricMode::Delta,
                         scope: MetricScope::RunSelf,
                         completeness: Completeness::Complete,
@@ -881,8 +902,14 @@ fn handle_run(
                 .ok_or_else(|| CliError::Runtime("无法确定提交 OID：请传入 --oid".to_string()))?;
             let ts = now_ms();
             let event = EventEnvelope {
-                schema_version: SCHEMA_VERSION,
-                ingest_event_id: format!("art_cli:{run_id}:commit:{original_oid}"),
+                schema_version: EVENT_SCHEMA_VERSION,
+                ingest_event_id: RecordKey::ArtCli {
+                    run: run_id.clone(),
+                    event: ArtCliEvent::CommitLinked {
+                        original_oid: original_oid.clone(),
+                    },
+                }
+                .encode(),
                 native_event_id: None,
                 run_id: run_id.clone(),
                 recorded_at_ms: Some(ts),
@@ -958,49 +985,41 @@ struct RunTarget {
 }
 
 impl RunTarget {
-    fn session(&self, cwd: &Path, supplied: Option<String>) -> String {
-        supplied
-            .or_else(|| self.active.as_ref().map(|a| a.session_id.clone()))
-            .or_else(|| load_active_run(cwd).ok().flatten().map(|a| a.session_id))
-            .unwrap_or_else(|| format!("sess_{}", self.id))
-    }
-
-    /// 输入日志可能读取很久。读取后才加锁，并在锁内核验起点、预检和提交。
+    /// 输入日志可能读取很久。读取后才开启写入事务，并在事务内核验起点、预检和提交。
     fn append(
         &self,
         events: &[EventEnvelope],
         before_commit: impl FnOnce() -> Result<(), String>,
-    ) -> Result<AppendBatchStats, CliError> {
-        self.append_checked(|_| Ok(Cow::Borrowed(events)), before_commit)
+    ) -> Result<CommitReport, CliError> {
+        self.append_with(|_| Ok(Cow::Borrowed(events)), before_commit)
     }
 
-    fn append_checked<'a>(
+    /// `prepare` 在事务内读取目标 Run 与同一来源的其他 Run，再决定待写批次。
+    fn append_with<'a>(
         &self,
-        select_events: impl FnOnce(&str) -> Result<Cow<'a, [EventEnvelope]>, String>,
+        prepare: impl FnOnce(&RunTxn<'_>) -> Result<Cow<'a, [EventEnvelope]>, CliError>,
         before_commit: impl FnOnce() -> Result<(), String>,
-    ) -> Result<AppendBatchStats, CliError> {
-        let Self {
-            id,
-            month,
-            root,
-            repo,
-            active,
-        } = self;
-        if let Some(active) = active {
-            let run = ExistingRun::open(root, repo, month, id)?;
-            run_end::check_active_record(&run, active)?;
-            let events = select_events(run.contents()).map_err(CliError::Validation)?;
-            let prepared = run.prepare(&events).map_err(CliError::Validation)?;
-            before_commit()?;
-            Ok(prepared.commit()?)
+    ) -> Result<CommitReport, CliError> {
+        let repo = DataRepo::new(&self.root);
+        let target = RunRef {
+            repo: &self.repo,
+            month: &self.month,
+            run_id: &self.id,
+        };
+        // 活动 Run 只追加到已有记录；显式 --run 保留按指定目标建档的行为。
+        let mode = if self.active.is_some() {
+            RunOpen::Existing
         } else {
-            // 显式 --run 保留按指定目标建档的行为。
-            let _lock = acquire_run_write_lock(root, repo, month, id)?;
-            let prepared = prepare_events_for_run_file_with(root, repo, month, id, select_events)
-                .map_err(CliError::Validation)?;
-            before_commit()?;
-            Ok(commit_prepared_run_append(&prepared)?)
+            RunOpen::CreateOrAppend
+        };
+        let mut txn = repo.begin(target, mode)?;
+        if let Some(active) = &self.active {
+            run_end::check_active_record(&txn, active)?;
         }
+        let events = prepare(&txn)?;
+        txn.stage(&events)?;
+        before_commit()?;
+        Ok(txn.commit()?.into_report())
     }
 }
 
@@ -1147,8 +1166,8 @@ fn active_data_root(
 fn read_codex(
     file: &Path,
     run: &str,
-    session: &str,
-    producer: &str,
+    execution_id: Option<&str>,
+    (producer, source_anchor): (&str, Option<&str>),
     counter_start: &str,
     filter: &codex::DesktopFilter,
     importing: bool,
@@ -1162,8 +1181,9 @@ fn read_codex(
     };
     read(
         run,
-        session,
+        execution_id,
         producer,
+        source_anchor,
         counter_start,
         std::io::BufReader::new(file),
         filter,
@@ -1205,9 +1225,10 @@ fn handle_ingest(
         IngestCommand::Codex {
             file,
             run,
-            session,
+            execution_id,
             producer_id,
             counter_start,
+            source_anchor,
             from_ordinal,
             to_ordinal,
             finalize,
@@ -1215,9 +1236,7 @@ fn handle_ingest(
         } => {
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
             let run_id = &target.id;
-            let sess = target.session(cwd, session);
-            let uses_default_producer = producer_id.is_none();
-            let (mut effective_producer_id, mut should_persist_producer) = match producer_id {
+            let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
                 None => resolve_or_prepare_producer_id(run_id, "codex", &file)?,
             };
@@ -1226,66 +1245,40 @@ fn handle_ingest(
                 to_ordinal,
                 finalize,
             };
-            let parse = |producer: &str| {
-                read_codex(
-                    &file,
-                    run_id,
-                    &sess,
-                    producer,
-                    &counter_start,
-                    &filter,
-                    true,
-                )
-            };
-            let (mut events, mut diagnostics) = parse(&effective_producer_id)?;
-            let desktop_lock = (diagnostics.source == Some(codex::DESKTOP_SOURCE))
-                .then(|| {
-                    let repo_dir = repos_dir(&target.root).join(&target.repo);
-                    SingleWriterLock::acquire(&repo_dir.join(".codex-desktop-ingest.lock"))
-                })
-                .transpose()?;
-            if desktop_lock.is_some() && should_persist_producer {
-                // A different importer may have registered this source while
-                // we were parsing. Replay with its identity under the lock.
-                let (producer, fresh) = resolve_or_prepare_producer_id(run_id, "codex", &file)?;
-                if !fresh {
-                    (events, diagnostics) = parse(&producer)?;
-                    effective_producer_id = producer;
-                    should_persist_producer = false;
-                }
-            }
-            let stats = target.append_checked(
-                |existing| {
-                    if desktop_lock.is_some() {
-                        if let Some(projection) = diagnostics.prepare_desktop_usage(
-                            &filter,
-                            run_id,
-                            &effective_producer_id,
-                            existing,
-                            &mut events,
-                        )? {
+            let (mut events, mut diagnostics) = read_codex(
+                &file,
+                run_id,
+                execution_id.as_deref(),
+                (&effective_producer_id, source_anchor.as_deref()),
+                &counter_start,
+                &filter,
+                true,
+            )?;
+            let desktop = diagnostics.source == Some(codex::DESKTOP_SOURCE);
+            let stats = target.append_with(
+                |txn| {
+                    if desktop {
+                        if let Some(projection) = diagnostics
+                            .prepare_desktop_usage(&filter, run_id, txn.contents(), &mut events)
+                            .map_err(CliError::Validation)?
+                        {
                             events.push(projection);
                         }
-                        let mut producers = codex_source_producers(&file)?;
-                        producers.remove(&effective_producer_id);
-                        if !producers.is_empty() {
-                            diagnostics.check_other_desktop_usage(&filter, &producers, existing)?;
+                        // Records of the same upstream session share one source anchor,
+                        // whatever path, machine or producer imported them.
+                        if let Some(anchor) = diagnostics.source_anchor.as_deref() {
+                            for other in txn.records_with_anchor(codex::DESKTOP_SOURCE, anchor)? {
+                                diagnostics
+                                    .check_other_desktop_usage(&filter, &other)
+                                    .map_err(CliError::Validation)?;
+                            }
                         }
-                        producers.insert(effective_producer_id.clone());
-                        let path =
-                            resolve_run_file(&target.root, &target.repo, &target.month, run_id)?;
-                        check_other_run_records(&target.root, &target.repo, &path, |record| {
-                            diagnostics.check_other_desktop_usage(&filter, &producers, record)
-                        })?;
                     }
                     Ok(Cow::Owned(events))
                 },
                 || {
                     if should_persist_producer {
                         persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
-                    } else if !uses_default_producer && desktop_lock.is_some() {
-                        let association = format!("codex-desktop:{effective_producer_id}");
-                        persist_producer_id(run_id, &association, &file, &effective_producer_id)?;
                     }
                     Ok(())
                 },
@@ -1322,21 +1315,27 @@ fn handle_ingest(
         IngestCommand::ClaudeCode {
             file,
             run,
-            session,
             producer_id,
+            source_anchor,
+            finalize,
             year_month,
         } => {
             let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
             let run_id = &target.id;
-            let sess = target.session(cwd, session);
             let (effective_producer_id, should_persist_producer) = match producer_id {
                 Some(explicit) => (explicit, false),
                 None => resolve_or_prepare_producer_id(run_id, "claude-code", &file)?,
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let events =
-                claude_code::parse_claude_code_jsonl(run_id, &sess, &effective_producer_id, &raw)?;
+            let events = claude_code::parse_claude_code_jsonl(
+                run_id,
+                &effective_producer_id,
+                source_anchor.as_deref(),
+                finalize,
+                &raw,
+            )
+            .map_err(CliError::Validation)?;
             let stats = target.append(&events, || {
                 if should_persist_producer {
                     persist_producer_id(run_id, "claude-code", &file, &effective_producer_id)?;
@@ -1375,6 +1374,7 @@ fn handle_ingest(
             file,
             run,
             producer_id,
+            source_anchor,
             from_step,
             to_step,
             since_ms,
@@ -1397,12 +1397,16 @@ fn handle_ingest(
                 until_ms,
                 finalize,
             };
+            let anchor = antigravity::resolve_source_anchor(&file, source_anchor.as_deref())
+                .map_err(CliError::Validation)?;
             let events = antigravity::parse_antigravity_jsonl_with_filter(
                 run_id,
                 &effective_producer_id,
+                anchor.as_deref(),
                 &raw,
                 &filter,
-            )?;
+            )
+            .map_err(CliError::Validation)?;
             let stats = target.append(&events, || {
                 if should_persist_producer {
                     persist_producer_id(run_id, "antigravity", &file, &effective_producer_id)?;
@@ -1441,9 +1445,10 @@ fn handle_ingest(
             adapter,
             file,
             run,
-            session,
+            execution_id,
             producer_id,
             counter_start,
+            source_anchor,
             from_ordinal,
             to_ordinal,
             from_step,
@@ -1479,8 +1484,8 @@ fn handle_ingest(
                     let (events, diag) = read_codex(
                         &file,
                         &run,
-                        &session,
-                        &producer_id,
+                        execution_id.as_deref(),
+                        (&producer_id, source_anchor.as_deref()),
                         &counter_start,
                         &codex::DesktopFilter {
                             from_ordinal,
@@ -1492,9 +1497,14 @@ fn handle_ingest(
                     diagnostics = Some(diag);
                     events
                 }
-                CliAdapterKind::ClaudeCode => {
-                    claude_code::parse_claude_code_jsonl(&run, &session, &producer_id, &read()?)?
-                }
+                CliAdapterKind::ClaudeCode => claude_code::parse_claude_code_jsonl(
+                    &run,
+                    &producer_id,
+                    source_anchor.as_deref(),
+                    finalize,
+                    &read()?,
+                )
+                .map_err(CliError::Validation)?,
                 CliAdapterKind::Antigravity => {
                     let filter = antigravity::AntigravityFilter {
                         from_step,
@@ -1503,12 +1513,19 @@ fn handle_ingest(
                         until_ms,
                         finalize,
                     };
+                    // Read first, as import does: an unreadable file is a runtime error.
+                    let raw = read()?;
+                    let anchor =
+                        antigravity::resolve_source_anchor(&file, source_anchor.as_deref())
+                            .map_err(CliError::Validation)?;
                     antigravity::parse_antigravity_jsonl_with_filter(
                         &run,
                         &producer_id,
-                        &read()?,
+                        anchor.as_deref(),
+                        &raw,
                         &filter,
-                    )?
+                    )
+                    .map_err(CliError::Validation)?
                 }
             };
             let mut violations = Vec::new();
@@ -1767,13 +1784,17 @@ fn render_task_summary(s: &TaskSummary) {
         s.request_count_known,
         s.request_latency_known
     );
-    if let Some(api_ms) = s.run_api_duration_ms {
+    if let Some(observed) = s.observed_run_api_duration_ms {
         println!(
-            "Run API  : run_api_duration_ms={api_ms} (run-level aggregate, not per-request latency)"
+            "Run API  : run_api_duration_ms={} (observed={observed}; run-level aggregate, not per-request latency)",
+            format_opt_u64(s.run_api_duration_ms)
         );
     }
-    if let Some(cost) = s.estimated_cost_usd {
-        println!("Cost Est : ${cost:.6} (sdk_estimated)");
+    if let Some(observed) = s.observed_estimated_cost_usd {
+        let complete = s
+            .estimated_cost_usd
+            .map_or_else(|| "n/a".to_owned(), |cost| format!("${cost:.6}"));
+        println!("Cost Est : {complete} (observed=${observed:.6}; sdk_estimated)");
     }
     println!(
         "Tokens   : input={} (observed={}, cache_read={}, cache_write={})",

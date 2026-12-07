@@ -4,7 +4,7 @@ use std::process::Output;
 
 use serde_json::Value;
 
-use super::{run_art, run_git, temp_dir};
+use super::{init_empty_repo, run_art, temp_dir};
 
 #[path = "codex_desktop/acceptance.rs"]
 mod acceptance;
@@ -17,7 +17,7 @@ struct Desktop {
 impl Desktop {
     fn new() -> Self {
         let root = temp_dir("desktop");
-        run_git(&root, &["init", "--template=", "-b", "main"]);
+        init_empty_repo(&root);
         let mut test = Self {
             root,
             run: PathBuf::new(),
@@ -45,6 +45,29 @@ impl Desktop {
     fn command(&self, args: &[&str]) -> Output {
         let mut opts = vec!["--data-repo", "data", "--repo", "demo", "--json"];
         opts.extend_from_slice(args);
+        let log = args
+            .iter()
+            .position(|arg| *arg == "--file")
+            .and_then(|i| args.get(i + 1))
+            .filter(|_| args.contains(&"codex"))
+            .and_then(|file| fs::read_to_string(self.root.join(file)).ok());
+        if let Some(log) = log {
+            // Most fixtures omit `session_meta`; give them the session ID the others use.
+            // Desktop anchors only on a session ID; Codex CLI on `thread.started`.
+            if !args.contains(&"--source-anchor")
+                && !log.contains(r#""session_id""#)
+                && !log.contains("thread.started")
+                && !log
+                    .lines()
+                    .any(|line| line.contains("session_meta") && line.contains(r#""id""#))
+            {
+                opts.extend_from_slice(&["--source-anchor", "private"]);
+            }
+            // A Codex CLI stdout log names no execution; give each one the same value.
+            if log.contains(r#""type":"turn."#) || log.contains(r#""type":"item."#) {
+                opts.extend_from_slice(&["--execution-id", "private-exec"]);
+            }
+        }
         run_art(&self.root, &self.root.join("config.json"), &opts)
     }
 
@@ -52,6 +75,20 @@ impl Desktop {
         let out = self.command(args);
         assert!(out.status.success(), "{args:?}: {out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Validate the data repository and rebuild its projection in process:
+    /// the semantic checks that need no CLI process.
+    fn rebuilt(&self) -> Value {
+        use agent_run_tracker::store::TelemetryDb;
+        use agent_run_tracker::validate::validate_data_repo;
+
+        let data = self.root.join("data");
+        let report = validate_data_repo(&data).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.load_repo_dir(&data.join("data/v1/repos/demo")).unwrap();
+        serde_json::to_value(db.task_summary("demo").unwrap()).unwrap()
     }
 
     fn write(&self, source: &str) {
@@ -927,9 +964,9 @@ fn different_summary_ordinals_still_cannot_credit_the_same_snapshot_interval() {
     test.write(source);
     test.json(IMPORT);
     let published = fs::read(&test.run).unwrap();
-    let duplicate = test.command(&options(IMPORT, &["--producer-id", "different-producer"]));
-    assert_eq!(duplicate.status.code(), Some(2), "{duplicate:?}");
-    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("ambiguous_usage_overlap"));
+    // The source anchor, not the producer, identifies the upstream session.
+    let duplicate = test.json(&options(IMPORT, &["--producer-id", "different-producer"]));
+    assert_eq!(duplicate["events_written"], 0, "{duplicate}");
     assert_eq!(fs::read(&test.run).unwrap(), published);
     for open_new_run in [false, true] {
         if open_new_run {
@@ -1540,10 +1577,7 @@ fn usage_result(report: &Value) -> Vec<Value> {
 }
 
 fn assert_task_rebuild(test: &Desktop, expected: &Value) {
-    test.json(&["validate"]);
-    test.json(&["sync", "rebuild", "--db", "usage.sqlite"]);
-    let rebuilt = test.json(&options(TASK, &["--db", "usage.sqlite"]));
-    assert_eq!(usage_result(&rebuilt), usage_result(expected));
+    assert_eq!(usage_result(&test.rebuilt()), usage_result(expected));
 }
 
 fn import_ordinals(test: &Desktop, first: usize, last: usize) -> Output {
@@ -1613,11 +1647,6 @@ fn assert_import_equivalence(source: &str, first: usize, last: usize) -> Value {
                 serde_json::from_slice::<Value>(&retry.stdout).unwrap()["events_written"],
                 0
             );
-            assert_eq!(
-                usage_result(&test.json(TASK)),
-                expected,
-                "{first}..={last} at {cut} {mode}"
-            );
             let mut admitted = Vec::new();
             for event in test
                 .events()
@@ -1631,12 +1660,8 @@ fn assert_import_equivalence(source: &str, first: usize, last: usize) -> Value {
             }
             admitted.sort_unstable();
             assert_eq!(admitted, (first as u64..=last as u64).collect::<Vec<_>>());
-            test.json(&["validate"]);
-            test.json(&["sync", "rebuild", "--db", "equivalence.sqlite"]);
-            let db = TelemetryDb::open(&test.root.join("equivalence.sqlite")).unwrap();
-            let rebuilt = serde_json::to_value(db.task_summary("demo").unwrap()).unwrap();
             assert_eq!(
-                usage_result(&rebuilt),
+                usage_result(&test.rebuilt()),
                 expected,
                 "rebuild {first}..={last} at {cut} {mode}"
             );
@@ -1884,8 +1909,9 @@ fn late_responses_retire_gaps_on_both_sides_of_the_cut() {
         let producer = "previous-desktop-producer";
         let (events, _) = agent_run_tracker::adapters::codex::read_codex_jsonl(
             run_id,
-            "demo",
+            None,
             producer,
+            Some("private"),
             "",
             prefix.as_bytes(),
             &agent_run_tracker::adapters::codex::DesktopFilter {
@@ -2343,4 +2369,88 @@ fn waiting_finalization_and_cli_compatibility() {
             .to_string()
             .contains("missing_tool_result")
     );
+}
+
+/// A late `session_meta` must not move responses a shorter prefix identified.
+#[test]
+fn desktop_anchor_stays_put_when_session_meta_arrives_late() {
+    let test = Desktop::new();
+    let response = r#"{"ordinal":0,"type":"token_usage_record","payload":{"session_id":"S","thread_id":"T","response_id":"R","usage":{"input_tokens":12,"output_tokens":3}}}"#;
+    test.write(response);
+    // The response's own session ID is the anchor, so naming it agrees.
+    let explicit = test.json(&options(INSPECT, &["--source-anchor", "S"]));
+    assert_eq!(explicit["requests"], 1);
+    assert_eq!(test.json(IMPORT)["events_written"], 2);
+
+    test.write(&format!(
+        "{response}\n{}",
+        r#"{"ordinal":1,"type":"session_meta","payload":{"id":"S"}}"#
+    ));
+    // The request keeps its ID; only the range record grows to the new ordinal.
+    let again = test.json(IMPORT);
+    assert_eq!(again["events_skipped_duplicate"], 1, "{again}");
+    assert_eq!(again["events_written"], 1, "{again}");
+    let requests = |test: &Desktop| {
+        test.events()
+            .iter()
+            .filter(|ev| ev["event_type"] == "request_completed")
+            .count()
+    };
+    assert_eq!(requests(&test), 1);
+    // Replaying from another machine writes nothing either.
+    assert_eq!(
+        test.json(&options(IMPORT, &["--producer-id", "other-machine"]))["events_written"],
+        0
+    );
+
+    test.write(&format!(
+        "{response}\n{}",
+        r#"{"ordinal":1,"type":"session_meta","payload":{"id":"other"}}"#
+    ));
+    assert_eq!(test.command(IMPORT).status.code(), Some(2));
+
+    test.json(&["run", "end", "--status", "succeeded"]);
+    test.json(&["validate"]);
+    test.json(&["sync", "rebuild", "--db", "cache.sqlite"]);
+    let report = test.json(TASK);
+    assert_eq!(report["single_model_requests"], 1);
+    assert_eq!(report["input_tokens"], 12);
+    assert_eq!(report["output_tokens"], 3);
+}
+
+/// Metadata found later is one revision, whichever machine imports it.
+#[test]
+fn desktop_metadata_revision_is_written_once_across_producers() {
+    let test = Desktop::new();
+    let first = concat!(
+        r#"{"ordinal":0,"type":"session_meta","payload":{"id":"S"}}"#,
+        "\n",
+        r#"{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"R","usage":{"input_tokens":12,"output_tokens":3}}}"#,
+    );
+    test.write(first);
+    assert_eq!(
+        test.json(&options(IMPORT, &["--producer-id", "machine-a"]))["events_written"],
+        2
+    );
+    test.write(&format!(
+        "{first}\n{}",
+        r#"{"ordinal":2,"type":"token_usage_record","payload":{"response_id":"R","model":"demo","usage":{"input_tokens":12,"output_tokens":3}}}"#
+    ));
+    let revised = test.json(&options(IMPORT, &["--producer-id", "machine-b"]));
+    let requests = || {
+        test.events()
+            .into_iter()
+            .filter(|ev| ev["event_type"] == "request_completed")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(requests().len(), 2, "{revised}");
+    assert_eq!(requests()[1]["model_id"], "demo");
+    let again = test.json(&options(IMPORT, &["--producer-id", "machine-c"]));
+    assert_eq!(requests().len(), 2, "{again}");
+    test.json(&["run", "end", "--status", "succeeded"]);
+    test.json(&["validate"]);
+    test.json(&["sync", "rebuild", "--db", "cache.sqlite"]);
+    let report = test.json(TASK);
+    assert_eq!(report["single_model_requests"], 1);
+    assert_eq!(report["input_tokens"], 12);
 }

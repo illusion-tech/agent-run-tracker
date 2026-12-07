@@ -71,6 +71,7 @@ const REQUEST_COMPLETED_KEYS: &[&str] = &[
     "ended_at_ms",
     "request_latency_ms",
     "run_api_duration_ms",
+    "run_duration_ms",
     "usage",
     "raw_usage",
     "cost_usd",
@@ -103,6 +104,8 @@ const DESKTOP_USAGE_KEYS: &[&str] = &[
     "provenance",
 ];
 
+const SOURCE_ANCHOR_EVIDENCE_KEYS: &[&str] = &["record_id", "provenance"];
+
 const COMMIT_LINKED_KEYS: &[&str] = &[
     "original_oid",
     "main_oid",
@@ -114,6 +117,7 @@ const COMMIT_LINKED_KEYS: &[&str] = &[
 const PROVENANCE_KEYS: &[&str] = &[
     "source",
     "producer_instance_id",
+    "source_anchor",
     "metric_mode",
     "scope",
     "completeness",
@@ -123,6 +127,7 @@ const PROVENANCE_KEYS: &[&str] = &[
 
 const NORMALIZED_USAGE_KEYS: &[&str] = &[
     "input_tokens",
+    "uncached_input_tokens",
     "cache_read_input_tokens",
     "cache_write_input_tokens",
     "output_tokens",
@@ -133,7 +138,7 @@ const EFFORT_TRIPLE_KEYS: &[&str] = &["configured_effort", "requested_effort", "
 
 const COUNTER_STREAM_KEYS: &[&str] = &[
     "source",
-    "producer_instance_id",
+    "source_anchor",
     "scope",
     "owner_id",
     "metric_name",
@@ -190,6 +195,7 @@ pub fn check_raw_public_event_json(raw: &Value) -> Result<(), Vec<String>> {
         Some("desktop_usage") => DESKTOP_USAGE_KEYS,
         Some("tool_call_completed") => TOOL_CALL_COMPLETED_KEYS,
         Some("commit_linked") => COMMIT_LINKED_KEYS,
+        Some("source_anchor_evidence") => SOURCE_ANCHOR_EVIDENCE_KEYS,
         Some(other) => {
             violations.push(format!("未知的 event_type `{other}`"));
             &[]

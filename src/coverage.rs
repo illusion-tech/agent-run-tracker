@@ -1,0 +1,804 @@
+//! Report coverage: how the usage records of a Task add up.
+//!
+//! Each Run states usage of two kinds. Its own usage comes from `run_self`
+//! records. Its tree usage comes from `run_tree` records together with the
+//! `run_self` records that they do not already summarize. A tree record may
+//! cover some descendants and miss others, so the two kinds are
+//! alternatives, not parts. A usage summary on `run_ended` is one more
+//! alternative.
+//!
+//! Coverage proves an exact value only where it holds whatever the records
+//! describe; it never compares the times of records. When several
+//! descriptions may describe the same usage, they are **alternatives**: the
+//! observed value is, per field, the largest lower bound among them, which
+//! every legal interpretation exceeds, and the complete value is known only
+//! when one description is complete on its own:
+//!
+//! - **Sessions.** For a source whose tree records summarize the own
+//!   records of the same anchor, a session with only own records or only
+//!   tree records is what they state; a session with both is unresolved,
+//!   with `session_summary_unresolved`. Sessions are disjoint and add up.
+//!   Records without an anchor may belong to any session, so beside a
+//!   record of the other kind only bounds that hold however they are placed
+//!   remain.
+//! - **Stream summaries.** The facts of one Claude Code `result` describe
+//!   one unit: its turn usage is its own usage, and the messages of its
+//!   subagents, which the turn does not count, prove only a lower bound of
+//!   the whole unit.
+//! - **Runs.** Without tree records, a Run is its own usage plus its
+//!   children. With tree records and no usage recorded below it, it is its
+//!   tree usage. With usage recorded below, the two are alternatives, with
+//!   `partial_subtree_coverage`.
+//! - **Run summaries.** A `run_self` summary stands for the own usage of
+//!   the Run, a `run_tree` summary for its whole tree when no usage is
+//!   recorded below; otherwise it is one more alternative, with
+//!   `run_summary_unresolved`.
+//! - Every Run is checked against the constraints that hold for every
+//!   source ([`Semantics::ANY`]): an exact value below a proven lower bound
+//!   is withdrawn, with `coverage_bounds_conflict`.
+//!
+//! Tokens and cost follow the same rules, each by its own evidence; API
+//! durations are added per upstream stream over the whole Task
+//! ([`api_duration`]). Every field is decided on its own.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use crate::identity::TreeRecords;
+use crate::usage::{Bounds, Semantics};
+
+/// An estimated cost in USD: at least `lo`, and `exact` when the evidence
+/// proves the complete estimate. `priced` says whether any record states a
+/// cost at all: usage without a cost makes the estimate incomplete, and a
+/// report without any stated cost has no cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cost {
+    pub lo: f64,
+    pub exact: Option<f64>,
+    pub priced: bool,
+}
+
+impl Cost {
+    /// A stated cost.
+    pub fn stated(lo: f64, exact: Option<f64>) -> Self {
+        Self {
+            lo,
+            exact,
+            priced: true,
+        }
+    }
+
+    /// Usage whose cost no record states: at least zero, never complete.
+    pub const UNPRICED: Self = Self {
+        lo: 0.0,
+        exact: None,
+        priced: false,
+    };
+}
+
+/// A measure that Runs add up: token bounds or a cost.
+trait Measure: Copy {
+    /// Evidence that proves nothing: at least zero, never complete.
+    fn evidence() -> Self;
+    fn plus(&self, other: &Self) -> Self;
+    /// Keep the exact value of `self`; raise its lower bound to `other`'s.
+    fn at_least(self, other: &Self) -> Self;
+    fn unknown(self) -> Self;
+    fn has_exact(&self) -> bool;
+}
+
+impl Measure for Bounds {
+    fn evidence() -> Self {
+        Bounds::default()
+    }
+    fn plus(&self, other: &Self) -> Self {
+        self.add(other)
+    }
+    fn at_least(self, other: &Self) -> Self {
+        Bounds::at_least(self, other)
+    }
+    fn unknown(self) -> Self {
+        Bounds::unknown(self)
+    }
+    fn has_exact(&self) -> bool {
+        self.exact.iter().any(Option::is_some)
+    }
+}
+
+impl Measure for Cost {
+    fn evidence() -> Self {
+        Cost::stated(0.0, None)
+    }
+    fn plus(&self, other: &Self) -> Self {
+        Self {
+            lo: self.lo + other.lo,
+            exact: self.exact.zip(other.exact).map(|(a, b)| a + b),
+            priced: self.priced || other.priced,
+        }
+    }
+    fn at_least(self, other: &Self) -> Self {
+        Self {
+            lo: self.lo.max(other.lo),
+            priced: self.priced || other.priced,
+            ..self
+        }
+    }
+    fn unknown(self) -> Self {
+        Self {
+            exact: None,
+            ..self
+        }
+    }
+    fn has_exact(&self) -> bool {
+        self.exact.is_some()
+    }
+}
+
+/// Withdraw an exact cost below its proven lower bound. Returns whether it
+/// was withdrawn.
+fn withdraw_cost(cost: &mut Cost) -> bool {
+    if cost
+        .exact
+        .is_some_and(|exact| exact < cost.lo - 1e-9 * cost.lo.max(1.0))
+    {
+        cost.exact = None;
+        return true;
+    }
+    false
+}
+
+/// What a projected row is to coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// A request, a counter share or a summary of a source without stream
+    /// summary facts: own or tree usage by its scope.
+    Record,
+    /// The facts of a Claude Code stream summary.
+    Turn,
+    Message,
+    /// The times of a unit, or anything else that states no usage.
+    Facts,
+}
+
+/// One API duration that a summary states: the stream it belongs to (its
+/// source and anchor, unknown without an anchor), the unit that states it,
+/// and the amount.
+#[derive(Clone, Debug)]
+pub(crate) struct ApiReading {
+    pub stream: Option<String>,
+    pub unit: String,
+    pub ms: u64,
+}
+
+/// An API duration in milliseconds: at least `lo`, and `exact` when every
+/// stream states it once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApiDuration {
+    pub lo: u64,
+    pub exact: Option<u64>,
+}
+
+/// One projected row, as coverage reads it.
+#[derive(Clone, Debug)]
+pub(crate) struct Row {
+    pub source: String,
+    pub anchor: Option<String>,
+    /// The observation unit of a stream summary fact; any other row is a
+    /// unit of its own.
+    pub unit: String,
+    pub part: Part,
+    pub tree: bool,
+    /// `None` when the row is no evidence about tokens.
+    pub usage: Option<Bounds>,
+    /// `None` when the row has no cost to state.
+    pub cost: Option<Cost>,
+    pub api: Option<ApiReading>,
+    pub ended_at_ms: Option<i64>,
+}
+
+/// Sum two optional measures: `None` is no evidence.
+fn add<M: Measure>(a: Option<M>, b: Option<M>) -> Option<M> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.plus(&b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Records of one kind.
+#[derive(Default)]
+struct Records {
+    usage: Vec<Bounds>,
+    cost: Option<Cost>,
+}
+
+impl Records {
+    fn push(&mut self, usage: Option<Bounds>, cost: Option<Cost>) {
+        self.usage.extend(usage);
+        self.cost = add(self.cost, cost);
+    }
+
+    /// The tokens the records state; `None` without token evidence.
+    fn tokens(&self) -> Option<Bounds> {
+        self.usage.iter().fold(None, |acc, b| add(acc, Some(*b)))
+    }
+
+    fn cost(&self) -> Option<Cost> {
+        self.cost
+    }
+}
+
+/// How a measure is read from records.
+#[derive(Clone, Copy)]
+struct View<M> {
+    of: fn(&Records) -> Option<M>,
+}
+
+const TOKENS: View<Bounds> = View {
+    of: Records::tokens,
+};
+
+const COST: View<Cost> = View { of: Records::cost };
+
+/// The facts of one stream summary unit.
+#[derive(Default)]
+struct UnitFacts {
+    turn: Records,
+    top_messages: Records,
+    sub_messages: Records,
+}
+
+impl UnitFacts {
+    /// The own usage of the unit: its turn, or what its top-level messages
+    /// prove of it.
+    fn own<M: Measure>(&self, view: View<M>) -> Option<M> {
+        let messages = (view.of)(&self.top_messages);
+        match ((view.of)(&self.turn), messages) {
+            (Some(turn), messages) => Some(messages.map_or(turn, |m| turn.at_least(&m))),
+            (None, Some(messages)) => Some(messages.unknown()),
+            (None, None) => None,
+        }
+    }
+
+    /// The usage of the whole unit, when it states more than its own. The
+    /// turn leaves out subagents, and the messages they streamed may miss
+    /// some of their usage, so they prove only that the unit used more than
+    /// its own usage.
+    fn whole<M: Measure>(&self, view: View<M>) -> Option<M> {
+        let sub = (view.of)(&self.sub_messages)?;
+        let beside = self.own(view).map_or(sub, |own| own.plus(&sub));
+        let messages = (view.of)(&self.top_messages).map_or(sub, |top| top.plus(&sub));
+        Some(beside.at_least(&messages).unknown())
+    }
+}
+
+/// A usage summary on `run_ended`.
+#[derive(Clone, Copy)]
+struct RunSummary {
+    usage: Bounds,
+    tree: bool,
+    at: Option<i64>,
+}
+
+/// The usage records of one Run.
+#[derive(Default)]
+pub(crate) struct RunUsage {
+    /// `run_self` records of sources whose tree records are disjoint.
+    own: Records,
+    /// `run_tree` records of sources whose tree records are disjoint.
+    tree: Records,
+    /// Records of sources whose tree records summarize the `run_self`
+    /// records of the same anchor: `(own, tree)` per `(source, anchor)`.
+    summarized: BTreeMap<(String, Option<String>), (Records, Records)>,
+    /// Stream summary units, per `(source, unit)`.
+    units: BTreeMap<(String, String), UnitFacts>,
+    summary: Option<RunSummary>,
+    api: Vec<(ApiReading, bool)>,
+    /// The latest known end of an own record.
+    own_end: Option<i64>,
+}
+
+/// One measure of one Run as its records state it.
+struct Described<M> {
+    own: Option<M>,
+    /// `None` when no record states the tree.
+    tree: Option<M>,
+    warnings: Vec<String>,
+}
+
+impl RunUsage {
+    /// Record one projected row.
+    pub fn push(&mut self, row: Row) {
+        if let Some(api) = row.api {
+            self.api.push((api, row.tree));
+        }
+        if !row.tree && row.usage.is_some() {
+            self.own_end = self.own_end.max(row.ended_at_ms);
+        }
+        match row.part {
+            Part::Facts => {}
+            Part::Turn | Part::Message => {
+                let unit = self.units.entry((row.source, row.unit)).or_default();
+                let records = match (row.part, row.tree) {
+                    (Part::Turn, _) => &mut unit.turn,
+                    (_, false) => &mut unit.top_messages,
+                    (_, true) => &mut unit.sub_messages,
+                };
+                records.push(row.usage, row.cost);
+            }
+            Part::Record => {
+                let records = match TreeRecords::of(&row.source) {
+                    TreeRecords::Disjoint if row.tree => &mut self.tree,
+                    TreeRecords::Disjoint => &mut self.own,
+                    TreeRecords::Summary => {
+                        let (own, tree) =
+                            self.summarized.entry((row.source, row.anchor)).or_default();
+                        if row.tree { tree } else { own }
+                    }
+                };
+                records.push(row.usage, row.cost);
+            }
+        }
+    }
+
+    /// The usage summary of the Run, as of its end.
+    pub fn summarize(&mut self, usage: Bounds, describes_tree: bool, ended_at_ms: Option<i64>) {
+        self.summary = Some(RunSummary {
+            usage,
+            tree: describes_tree,
+            at: ended_at_ms,
+        });
+    }
+
+    /// Whether the Run has evidence about tokens.
+    fn has_usage(&self) -> bool {
+        let described = self.describe(TOKENS, "");
+        described.own.is_some() || described.tree.is_some() || self.summary.is_some()
+    }
+
+    /// Whether the Run states the tokens of its tree.
+    fn covers_tree(&self) -> bool {
+        self.describe(TOKENS, "").tree.is_some() || self.summary.is_some_and(|s| s.tree)
+    }
+
+    /// One measure of the Run: its own usage, and its tree usage when some
+    /// record states it.
+    fn describe<M: Measure>(&self, view: View<M>, id: &str) -> Described<M> {
+        let mut warnings = Vec::new();
+        let own_disjoint = (view.of)(&self.own);
+        let tree_disjoint = (view.of)(&self.tree);
+        let mut own = own_disjoint;
+        let mut tree_described = tree_disjoint.is_some();
+        let mut tree = add(own_disjoint, tree_disjoint);
+        let sources: BTreeSet<&str> = self.summarized.keys().map(|(s, _)| s.as_str()).collect();
+        for source in sources {
+            let (sessions_own, value, any_tree, unresolved) = self.source_usage(view, source);
+            if unresolved {
+                warnings.push(format!(
+                    "session_summary_unresolved: run `{id}` 中来源 `{source}` 的会话汇总与自身记录可能描述同一用量，完整值未知，观测值取各种描述中最大的下界"
+                ));
+            }
+            own = add(own, sessions_own);
+            tree = add(tree, value);
+            tree_described |= any_tree;
+        }
+        for unit in self.units.values() {
+            let unit_own = unit.own(view);
+            own = add(own, unit_own);
+            match unit.whole(view) {
+                Some(whole) => {
+                    tree_described = true;
+                    tree = add(tree, Some(whole));
+                }
+                None => tree = add(tree, unit_own),
+            }
+        }
+        Described {
+            own,
+            tree: tree_described.then_some(tree).flatten(),
+            warnings,
+        }
+    }
+
+    /// One measure of one source whose tree records summarize the
+    /// `run_self` records of the same anchor: the own records, the value of
+    /// the sessions, whether any tree record states the measure, and
+    /// whether some session is unresolved.
+    fn source_usage<M: Measure>(
+        &self,
+        view: View<M>,
+        source: &str,
+    ) -> (Option<M>, Option<M>, bool, bool) {
+        let groups: Vec<(&Option<String>, Option<M>, Option<M>)> = self
+            .summarized
+            .iter()
+            .filter(|((s, _), _)| s == source)
+            .map(|((_, anchor), (own, tree))| (anchor, (view.of)(own), (view.of)(tree)))
+            .collect();
+        let mut unresolved = false;
+        let mut sum = None;
+        let mut anchored = None;
+        let mut own_all = None;
+        let mut tree_all = None;
+        for &(anchor, own, tree) in &groups {
+            own_all = add(own_all, own);
+            tree_all = add(tree_all, tree);
+            let value = match (own, tree) {
+                (own, None) => own,
+                (None, tree) => tree,
+                // A summary of a session may include any of its own
+                // records, or none.
+                (Some(own), Some(tree)) => {
+                    unresolved = true;
+                    Some(tree.at_least(&own).unknown())
+                }
+            };
+            if anchor.is_some() {
+                anchored = add(anchored, value);
+            }
+            sum = add(sum, value);
+        }
+        let unplaced_own = groups
+            .iter()
+            .any(|(a, own, _)| a.is_none() && own.is_some());
+        let unplaced_tree = groups
+            .iter()
+            .any(|(a, _, tree)| a.is_none() && tree.is_some());
+        if (unplaced_own && tree_all.is_some()) || (unplaced_tree && own_all.is_some()) {
+            // However the records are placed, every own record is a distinct
+            // request, every tree record a distinct summary, and anchored
+            // sessions are disjoint.
+            let mut bound = own_all.unwrap_or_else(M::evidence);
+            for other in [tree_all, anchored].into_iter().flatten() {
+                bound = bound.at_least(&other);
+            }
+            sum = Some(bound.unknown());
+            unresolved = true;
+        }
+        (own_all, sum, tree_all.is_some(), unresolved)
+    }
+}
+
+/// Add up the API durations of a Task.
+///
+/// Upstream does not say whether two summaries of one stream (one source
+/// and anchor) state disjoint durations or one running total, so a stream
+/// proves the largest it states, wherever its summaries are, and is
+/// complete only with one unit. Distinct streams add up. A duration without
+/// an anchor may belong to any stream. A `run_tree` duration of a Run may
+/// include the durations below it; both ways of counting are lower bounds.
+fn api_duration(
+    runs: &[&str],
+    tree_children: &HashMap<&str, Vec<&str>>,
+    usage: &HashMap<&str, RunUsage>,
+) -> Option<ApiDuration> {
+    let readings: Vec<(&str, &ApiReading, bool)> = runs
+        .iter()
+        .flat_map(|&id| {
+            usage
+                .get(id)
+                .into_iter()
+                .flat_map(move |u| u.api.iter().map(move |(a, tree)| (id, a, *tree)))
+        })
+        .collect();
+    if readings.is_empty() {
+        return None;
+    }
+    let mut descendants: HashMap<&str, HashSet<&str>> = HashMap::new();
+    fn below<'a>(
+        id: &'a str,
+        tree_children: &HashMap<&'a str, Vec<&'a str>>,
+        out: &mut HashSet<&'a str>,
+    ) {
+        for &child in tree_children.get(id).into_iter().flatten() {
+            if out.insert(child) {
+                below(child, tree_children, out);
+            }
+        }
+    }
+    for &id in runs {
+        let mut set = HashSet::new();
+        below(id, tree_children, &mut set);
+        descendants.insert(id, set);
+    }
+    let with_api: HashSet<&str> = readings.iter().map(|(id, _, _)| *id).collect();
+    // A tree duration of a Run with durations below it may include them.
+    let covering: HashSet<&str> = readings
+        .iter()
+        .filter(|(id, _, tree)| *tree && descendants[id].iter().any(|d| with_api.contains(d)))
+        .map(|(id, _, _)| *id)
+        .collect();
+    let covered: HashSet<&str> = covering
+        .iter()
+        .flat_map(|id| descendants[id].iter().copied())
+        .collect();
+    let sum = |keep: &dyn Fn(&(&str, &ApiReading, bool)) -> bool| -> (u64, bool) {
+        let mut streams: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+        let mut unplaced = 0u64;
+        let mut any_unplaced = false;
+        for reading in readings.iter().filter(|r| keep(r)) {
+            let (_, api, _) = reading;
+            match &api.stream {
+                Some(stream) => {
+                    let ms = streams
+                        .entry(stream)
+                        .or_default()
+                        .entry(api.unit.as_str())
+                        .or_default();
+                    *ms = (*ms).max(api.ms);
+                }
+                None => {
+                    unplaced = unplaced.max(api.ms);
+                    any_unplaced = true;
+                }
+            }
+        }
+        let anchored: u64 = streams
+            .values()
+            .map(|units| units.values().copied().max().unwrap_or(0))
+            .sum();
+        let exact = !any_unplaced && streams.values().all(|units| units.len() == 1);
+        (anchored.max(unplaced), exact)
+    };
+    // Without the covering tree durations, or without what they may cover.
+    let (beside, exact) = sum(&|(id, _, tree)| !(*tree && covering.contains(id)));
+    let (over, _) = sum(&|(id, _, _)| !covered.contains(id));
+    Some(ApiDuration {
+        lo: beside.max(over),
+        exact: (covering.is_empty() && exact).then_some(beside),
+    })
+}
+
+/// One Run of a Task as coverage sees it.
+pub(crate) struct RunNode<'a> {
+    pub run_id: &'a str,
+    pub parent_run_id: Option<&'a str>,
+    /// The Run declares that usage records are missing.
+    pub missing_usage: bool,
+}
+
+/// The coverage of a Task.
+pub(crate) struct Coverage<'a> {
+    pub totals: Bounds,
+    /// Runs whose tokens the report counts on their own: no ancestor states
+    /// the tokens of its tree.
+    pub token_runs: Vec<&'a str>,
+    /// The estimated cost; `None` when no record states a cost.
+    pub cost: Option<Cost>,
+    pub api: Option<ApiDuration>,
+    pub warnings: Vec<String>,
+}
+
+/// The value of one Run tree; `None` where no record states the measure.
+struct Subtree {
+    tokens: Option<Bounds>,
+    cost: Option<Cost>,
+}
+
+fn unresolved_summary(id: &str) -> String {
+    format!(
+        "run_summary_unresolved: run `{id}` 的结束汇总与其记录可能描述同一用量，不能确定的字段完整值未知，观测值取各种描述中最大的下界"
+    )
+}
+
+/// Weigh the descriptions of one measure of a Run: its own usage plus its
+/// children, and its tree usage. Without tree records the first stands;
+/// with tree records and nothing recorded below, the tree usage; with
+/// both, they are alternatives.
+fn weigh<M: Measure>(
+    id: &str,
+    own: Option<M>,
+    tree: Option<M>,
+    children: Option<M>,
+    warnings: &mut Vec<String>,
+) -> Option<M> {
+    let own_and_children = add(own, children);
+    let Some(tree) = tree else {
+        return own_and_children;
+    };
+    let value = own_and_children.map_or(tree, |a| tree.at_least(&a));
+    if children.is_none() {
+        return Some(value);
+    }
+    if value.has_exact() || own_and_children.is_some_and(|a| a.has_exact()) {
+        warnings.push(format!(
+            "partial_subtree_coverage: run `{id}` 的 run_tree 记录可能覆盖后代记录的任意部分，完整值未知，观测值取两者中较大的下界"
+        ));
+    }
+    Some(value.unknown())
+}
+
+/// Add up the usage of the Runs of a Task.
+pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>) -> Coverage<'a> {
+    let ids: HashSet<&str> = runs.iter().map(|r| r.run_id).collect();
+    let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for run in runs {
+        if let Some(parent) = run.parent_run_id.filter(|p| ids.contains(p)) {
+            children_of.entry(parent).or_default().push(run.run_id);
+        }
+    }
+    // A forest in breadth-first order: parents before children. A Run on a
+    // parent cycle starts a tree of its own, so every Run appears once.
+    let starts = runs
+        .iter()
+        .filter(|r| r.parent_run_id.is_none_or(|p| !ids.contains(p)))
+        .chain(runs.iter())
+        .map(|r| r.run_id);
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut roots = Vec::new();
+    let mut order = Vec::new();
+    let mut tree_children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for start in starts {
+        if !visited.insert(start) {
+            continue;
+        }
+        roots.push(start);
+        let mut queue = std::collections::VecDeque::from([start]);
+        while let Some(id) = queue.pop_front() {
+            order.push(id);
+            for &child in children_of.get(id).into_iter().flatten() {
+                if visited.insert(child) {
+                    tree_children.entry(id).or_default().push(child);
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    let missing: HashSet<&str> = runs
+        .iter()
+        .filter(|r| r.missing_usage)
+        .map(|r| r.run_id)
+        .collect();
+    let empty = RunUsage::default();
+    let usage_of = |id: &str| usage.get(id).unwrap_or(&empty);
+
+    // Children before parents: the value of each Run tree.
+    let mut subtree: HashMap<&str, Subtree> = HashMap::new();
+    let mut warnings = Vec::new();
+    for &id in order.iter().rev() {
+        let records = usage_of(id);
+        let children = tree_children.get(id).map_or(&[][..], Vec::as_slice);
+        let child_tokens = children
+            .iter()
+            .fold(None, |acc, c| add(acc, subtree[c].tokens));
+        let child_cost = children
+            .iter()
+            .fold(None, |acc, c| add(acc, subtree[c].cost));
+
+        let tokens = records.describe(TOKENS, id);
+        warnings.extend(tokens.warnings);
+        // A `run_self` summary states the own usage of the Run as of its
+        // end: a record that ended later contradicts it.
+        let mut own = tokens.own;
+        if let Some(summary) = records.summary.filter(|s| !s.tree) {
+            let mut stated = own.map_or(summary.usage, |o| summary.usage.at_least(&o));
+            if records
+                .own_end
+                .zip(summary.at)
+                .is_some_and(|(e, at)| e > at)
+            {
+                stated = stated.unknown();
+                warnings.push(unresolved_summary(id));
+            }
+            own = Some(stated);
+        }
+        let mut value = weigh(id, own, tokens.tree, child_tokens, &mut warnings);
+        // A `run_tree` summary states the whole tree as of the end of the
+        // Run; usage recorded below may outlast it.
+        if let Some(summary) = records.summary.filter(|s| s.tree) {
+            let mut stated = value.map_or(summary.usage, |v| summary.usage.at_least(&v));
+            if child_tokens.is_some() {
+                stated = stated.unknown();
+                warnings.push(unresolved_summary(id));
+            }
+            value = Some(stated);
+        }
+
+        let cost = records.describe(COST, id);
+        let mut cost = weigh(id, cost.own, cost.tree, child_cost, &mut Vec::new());
+
+        // A Run that declares missing usage records leaves every measure
+        // of its tree unknown, whatever its records state.
+        if missing.contains(id) {
+            value = Some(value.unwrap_or_default().unknown());
+            cost = Some(cost.unwrap_or(Cost::UNPRICED).unknown());
+        }
+        // An exact value below a proven bound is withdrawn.
+        let mut conflicts = value
+            .as_mut()
+            .map(|v| v.withdraw_contradicted(Semantics::ANY))
+            .unwrap_or_default();
+        if cost.as_mut().is_some_and(withdraw_cost) {
+            conflicts.push("estimated_cost_usd");
+        }
+        if !conflicts.is_empty() {
+            warnings.push(format!(
+                "coverage_bounds_conflict: run `{id}` 的完整值低于已证明的下界（{}），这些字段的完整值未知",
+                conflicts.join(", ")
+            ));
+        }
+        subtree.insert(
+            id,
+            Subtree {
+                tokens: value,
+                cost,
+            },
+        );
+    }
+
+    // Parents before children: Runs whose tokens no ancestor states.
+    let mut covered: HashSet<&str> = HashSet::new();
+    let mut token_runs = Vec::new();
+    for &id in &order {
+        let records = usage_of(id);
+        if !covered.contains(id) && records.has_usage() {
+            token_runs.push(id);
+        }
+        if covered.contains(id) || records.covers_tree() {
+            covered.extend(tree_children.get(id).into_iter().flatten().copied());
+        }
+    }
+
+    let tokens = roots
+        .iter()
+        .fold(None, |acc, r| add(acc, subtree[r].tokens));
+    let cost = roots.iter().fold(None, |acc, r| add(acc, subtree[r].cost));
+
+    Coverage {
+        totals: tokens.unwrap_or_default(),
+        token_runs,
+        cost: cost.filter(|c| c.priced),
+        api: api_duration(&order, &tree_children, usage),
+        warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::CLAUDE_OTEL;
+    use crate::usage::{OUTPUT, REASONING};
+
+    fn row(tree: bool, usage: Bounds) -> Row {
+        Row {
+            source: CLAUDE_OTEL.to_owned(),
+            anchor: Some("s".to_owned()),
+            unit: if tree { "t" } else { "o" }.to_owned(),
+            part: Part::Record,
+            tree,
+            usage: Some(usage),
+            cost: None,
+            api: None,
+            ended_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_session_summary_below_its_own_records_is_not_exact() {
+        // The tree record of session `s` states output 2; an own record of
+        // the same session proves 5 reasoning output, so at least 5 output.
+        let mut tree = Bounds::default();
+        tree.exact[OUTPUT] = Some(2);
+        tree.lower[OUTPUT] = Some(2);
+        let mut own = Bounds::default();
+        own.lower[REASONING] = Some(5);
+        own.lower[OUTPUT] = Some(5);
+        let mut usage = RunUsage::default();
+        usage.push(row(true, tree));
+        usage.push(row(false, own));
+        let runs = [RunNode {
+            run_id: "r",
+            parent_run_id: None,
+            missing_usage: false,
+        }];
+        let coverage = cover(&runs, &HashMap::from([("r", usage)]));
+        assert_eq!(coverage.totals.exact[OUTPUT], None);
+        assert_eq!(coverage.totals.lower[OUTPUT], Some(5));
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("session_summary_unresolved")),
+            "{:?}",
+            coverage.warnings
+        );
+    }
+}

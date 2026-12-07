@@ -1,0 +1,1518 @@
+//! Report coverage, observation units and anchor evidence.
+mod support;
+
+use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+use agent_run_tracker::schema::{EventEnvelope, EventPayload};
+use agent_run_tracker::store::{TaskSummary, TelemetryDb};
+use support::{append, run, started, started_under, temp};
+
+/// Parse a finished Claude Code log of `run`.
+fn log(run: &str, anchor: Option<&str>, lines: &[&str]) -> Vec<EventEnvelope> {
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    parse_claude_code_jsonl(run, "prod", anchor, true, &text).unwrap()
+}
+
+fn requests(events: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
+    events
+        .into_iter()
+        .filter(|e| matches!(e.payload, EventPayload::RequestCompleted { .. }))
+        .collect()
+}
+
+fn project(batches: &[&[EventEnvelope]]) -> TaskSummary {
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    for batch in batches {
+        db.ingest_events(batch).unwrap();
+    }
+    db.task_summary("t").unwrap()
+}
+
+fn load(root: &std::path::Path) -> TaskSummary {
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&support::repo_dir(root, "demo")).unwrap();
+    db.task_summary("t").unwrap()
+}
+
+fn observed(s: &TaskSummary) -> (Option<u64>, Option<u64>) {
+    (s.observed_input_tokens, s.observed_output_tokens)
+}
+
+fn exact(s: &TaskSummary) -> (Option<u64>, Option<u64>) {
+    (s.input_tokens, s.output_tokens)
+}
+
+const FIRST: &str = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M1","model":"claude","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}}"#;
+const RESULT: &str = r#"{"type":"result","uuid":"R1","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}"#;
+const TAIL: &str = r#"{"type":"assistant","uuid":"U2","session_id":"S","message":{"id":"M2","model":"claude","usage":{"input_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
+const CHILD: &str = r#"{"type":"assistant","uuid":"C1","session_id":"S2","message":{"id":"MC","model":"claude","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
+
+#[test]
+fn the_turn_of_a_result_and_a_child_add_up() {
+    let (parent, child) = (run(1), run(2));
+    let parent_log = log(&parent, None, &[FIRST, RESULT, TAIL]);
+    let child_log = log(&child, None, &[CHILD]);
+    let root = started(&parent, "t");
+    let under = started_under(&child, Some(&parent), "t");
+
+    // No child: the turn and the message after it.
+    let alone = project(&[std::slice::from_ref(&root), &parent_log]);
+    assert_eq!(observed(&alone), (Some(14), Some(5)));
+    assert_eq!(exact(&alone), (Some(14), Some(5)));
+
+    // A child without usage records changes nothing.
+    let silent = project(&[&[root.clone(), under.clone()], &parent_log]);
+    assert_eq!(observed(&silent), (Some(14), Some(5)));
+    assert_eq!(exact(&silent), (Some(14), Some(5)));
+
+    // The turn counts only the parent's own loop, so a child with usage
+    // adds beside it.
+    let both = project(&[&[root, under], &parent_log, &child_log]);
+    assert_eq!(observed(&both), (Some(15), Some(6)));
+    assert_eq!(exact(&both), (Some(15), Some(6)));
+    assert!(
+        !has(&both, "partial_subtree_coverage"),
+        "{:?}",
+        both.coverage_warnings
+    );
+}
+
+/// OTel records of a session: M1 reported by the Run itself, and a tree
+/// summary that includes it and ends after it.
+const OWN: &str = r#"{"event_id":"e1","message_id":"M1","model":"claude","uncached_input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2,"includes_subagents":false,"is_cumulative":false,"ended_at_ms":1000}"#;
+const SUMMARY: &str = r#"{"event_id":"e2","message_id":"M2","model":"claude","uncached_input_tokens":14,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":5,"includes_subagents":true,"is_cumulative":false,"ended_at_ms":2000}"#;
+
+#[test]
+fn a_late_anchor_joins_its_record_to_the_summary_of_that_anchor() {
+    let a = run(6);
+    let head = [started(&a, "t")];
+    // First imported without an anchor, then again with one.
+    let bare = log(&a, None, &[OWN]);
+    let anchored = log(&a, Some("native-session"), &[OWN, SUMMARY]);
+    assert_eq!(bare[0].source_anchor(), None);
+    let evidence = bare[0].anchor_evidence(&anchored[0]).unwrap();
+    let summary = anchored[1].clone();
+
+    let root = temp("late-anchor");
+    append(&root, "demo", &a, &head).unwrap();
+    append(&root, "demo", &a, &bare).unwrap();
+    let report = append(&root, "demo", &a, &anchored).unwrap();
+    assert_eq!(report.written, 2, "the evidence and the summary");
+
+    let reports = [
+        ("loaded", load(&root)),
+        (
+            "evidence after the record",
+            project(&[&head, &bare, &[evidence.clone(), summary.clone()]]),
+        ),
+        (
+            "evidence before the record",
+            project(&[&head, &[evidence, summary], &bare]),
+        ),
+    ];
+    // The own record joins the session of the summary, so the two are
+    // alternatives: never 24/7, and complete only where the evidence
+    // proves it without comparing times.
+    for (label, s) in &reports {
+        assert_eq!(observed(s), (Some(14), Some(5)), "{label}");
+        assert_eq!(exact(s), (None, None), "{label}");
+        assert!(has(s, "session_summary_unresolved"), "{label}");
+    }
+}
+
+/// A cumulative reading of a counter whose start the source did not see.
+fn unbased(run: &str, id: &str, at: i64, input: u64, output: u64) -> EventEnvelope {
+    support::claude(
+        run,
+        &format!(
+            r#"{{"event_id":"{id}","session_id":"S","model":"claude","ended_at_ms":{at},"uncached_input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output},"is_cumulative":true,"missing_initial_baseline":true,"start_time_unix_nano":"1"}}"#
+        ),
+    )
+    .remove(0)
+}
+
+#[test]
+fn each_field_of_a_counter_is_exact_when_its_own_baseline_is_known() {
+    let a = run(7);
+    let head = [started(&a, "t")];
+    // Output starts at zero, input does not.
+    let s = project(&[
+        &head,
+        &[unbased(&a, "r1", 100, 10, 0), unbased(&a, "r2", 200, 15, 5)],
+    ]);
+    assert_eq!(s.output_tokens, Some(5));
+    assert_eq!(s.input_tokens, None);
+    assert_eq!(observed(&s), (Some(5), Some(5)));
+    // And the mirror case.
+    let s = project(&[
+        &head,
+        &[unbased(&a, "r1", 100, 0, 10), unbased(&a, "r2", 200, 5, 15)],
+    ]);
+    assert_eq!(s.input_tokens, Some(5));
+    assert_eq!(s.output_tokens, None);
+}
+
+#[test]
+fn a_session_seen_only_in_a_later_turn_changes_no_report() {
+    let a = run(8);
+    let head = [started(&a, "t")];
+    // The first turn names no session; the later one does.
+    let first = FIRST.replace(r#""session_id":"S","#, "");
+    let result = RESULT.replace(r#""session_id":"S","#, "");
+    let prefix = format!("{first}\n{result}\n");
+    let whole = format!("{prefix}{TAIL}\n");
+    let parse =
+        |log: &str, finalize| parse_claude_code_jsonl(&a, "prod", None, finalize, log).unwrap();
+    assert!(
+        parse(&prefix, false)
+            .iter()
+            .all(|e| e.source_anchor().is_none())
+    );
+
+    let once = temp("late-session-once");
+    append(&once, "demo", &a, &head).unwrap();
+    append(&once, "demo", &a, &parse(&whole, true)).unwrap();
+    let grown = temp("late-session-grown");
+    append(&grown, "demo", &a, &head).unwrap();
+    append(&grown, "demo", &a, &parse(&prefix, false)).unwrap();
+    let report = append(&grown, "demo", &a, &parse(&whole, true)).unwrap();
+    assert_eq!(
+        report.written, 3,
+        "the evidence of the turn and the times, and the tail"
+    );
+    assert_eq!(
+        append(&grown, "demo", &a, &parse(&whole, true))
+            .unwrap()
+            .written,
+        0
+    );
+
+    let reports = [
+        ("whole file", load(&once)),
+        ("grown file", load(&grown)),
+        (
+            "batches",
+            project(&[&head, &parse(&prefix, false), &parse(&whole, true)]),
+        ),
+    ];
+    for (label, s) in &reports {
+        assert_eq!(observed(s), (Some(14), Some(5)), "{label}");
+        assert_eq!(exact(s), (Some(14), Some(5)), "{label}");
+    }
+}
+
+/// An OTel record of `run` with the given scope, usage and end time.
+fn otel(
+    run: &str,
+    anchor: &str,
+    id: &str,
+    tree: bool,
+    (input, output): (u64, u64),
+    ended: i64,
+) -> Vec<EventEnvelope> {
+    let line = format!(
+        r#"{{"event_id":"{id}","message_id":"{id}","model":"claude","uncached_input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output},"includes_subagents":{tree},"is_cumulative":false,"ended_at_ms":{ended}}}"#
+    );
+    log(run, Some(anchor), &[&line])
+}
+
+#[test]
+fn a_tree_record_smaller_than_its_children_leaves_the_total_unknown() {
+    let (parent, child) = (run(11), run(12));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    let s = project(&[
+        &head,
+        &otel(&parent, "p", "T", true, (10, 2), 2000),
+        &otel(&child, "c", "C", false, (15, 3), 1000),
+    ]);
+    assert_eq!(observed(&s), (Some(15), Some(3)));
+    assert_eq!(exact(&s), (None, None));
+    assert!(
+        s.coverage_warnings
+            .iter()
+            .any(|w| w.contains("partial_subtree_coverage")),
+        "{:?}",
+        s.coverage_warnings
+    );
+}
+
+#[test]
+fn a_tree_record_and_the_records_below_it_are_alternatives() {
+    let (parent, child) = (run(13), run(14));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    // The tree record states the parent's own usage plus the child's. Times
+    // change nothing: the tree record may cover any part of the child.
+    for child_ended in [1500, 2500] {
+        let s = project(&[
+            &head,
+            &otel(&parent, "p", "O", false, (10, 2), 1000),
+            &otel(&parent, "p", "T", true, (14, 5), 2000),
+            &otel(&child, "c", "C", false, (4, 3), child_ended),
+        ]);
+        assert_eq!(observed(&s), (Some(14), Some(5)), "{child_ended}");
+        assert_eq!(exact(&s), (None, None), "{child_ended}");
+        assert!(has(&s, "partial_subtree_coverage"), "{child_ended}");
+    }
+}
+
+/// An OTel record of `run`, with or without a session anchor.
+fn record(
+    run: &str,
+    anchor: Option<&str>,
+    id: &str,
+    tree: bool,
+    (input, output): (u64, u64),
+    ended: i64,
+) -> Vec<EventEnvelope> {
+    let line = format!(
+        r#"{{"event_id":"{id}","message_id":"{id}","model":"claude","uncached_input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output},"includes_subagents":{tree},"is_cumulative":false,"ended_at_ms":{ended}}}"#
+    );
+    log(run, anchor, &[&line])
+}
+
+fn has(s: &TaskSummary, code: &str) -> bool {
+    s.coverage_warnings.iter().any(|w| w.contains(code))
+}
+
+#[test]
+fn each_session_is_resolved_before_sessions_add_up() {
+    let a = run(15);
+    let head = [started(&a, "t")];
+    // S1 states only a tree summary; S2's summary is below its own records.
+    let s1 = record(&a, Some("s1"), "T1", true, (100, 20), 1000);
+    let s2_tree = record(&a, Some("s2"), "T2", true, (10, 2), 2000);
+    let s2_own = record(&a, Some("s2"), "O2", false, (50, 10), 1500);
+    for (label, s) in [
+        ("in order", project(&[&head, &s1, &s2_tree, &s2_own])),
+        ("reversed", project(&[&head, &s2_own, &s2_tree, &s1])),
+    ] {
+        assert_eq!(observed(&s), (Some(150), Some(30)), "{label}");
+        assert_eq!(exact(&s), (None, None), "{label}");
+        assert!(has(&s, "session_summary_unresolved"), "{label}");
+    }
+    // Through the writer, and a reopened cache, the same.
+    let root = temp("sessions");
+    append(&root, "demo", &a, &head).unwrap();
+    for batch in [&s1, &s2_tree, &s2_own] {
+        append(&root, "demo", &a, batch).unwrap();
+    }
+    let s = load(&root);
+    assert_eq!(
+        (observed(&s), exact(&s)),
+        ((Some(150), Some(30)), (None, None))
+    );
+}
+
+#[test]
+fn a_session_summary_and_its_own_records_are_alternatives() {
+    let a = run(16);
+    let head = [started(&a, "t")];
+    let tree = record(&a, Some("s"), "T", true, (10, 2), 10);
+    let own = record(&a, Some("s"), "O", false, (10, 2), 500);
+    let s = project(&[&head, &tree, &own]);
+    assert_eq!(observed(&s), (Some(10), Some(2)));
+    assert_eq!(exact(&s), (None, None));
+    assert!(has(&s, "session_summary_unresolved"));
+    // Distinct summaries add up; the own records are their alternative.
+    for (later, expected) in [((0, 0), (10, 2)), ((1, 1), (11, 3)), ((10, 2), (20, 4))] {
+        let s = project(&[
+            &head,
+            &tree,
+            &own,
+            &record(&a, Some("s"), "T2", true, later, 501),
+        ]);
+        assert_eq!(exact(&s), (None, None), "{later:?}");
+        assert_eq!(
+            observed(&s),
+            (Some(expected.0), Some(expected.1)),
+            "{later:?}"
+        );
+        assert!(has(&s, "session_summary_unresolved"), "{later:?}");
+    }
+}
+
+#[test]
+fn tree_records_of_several_sessions_and_a_child_are_alternatives() {
+    let (parent, child) = (run(23), run(24));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    let early = record(&parent, Some("a"), "T", true, (10, 2), 10);
+    let child_request = record(&child, Some("c"), "C", false, (10, 2), 500);
+    // The parent's tree records of two sessions add up; the child is their
+    // alternative, whatever the times.
+    for (later, expected) in [((0, 0), (10, 2)), ((1, 1), (11, 3)), ((10, 2), (20, 4))] {
+        let s = project(&[
+            &head,
+            &early,
+            &record(&parent, Some("b"), "T2", true, later, 501),
+            &child_request,
+        ]);
+        assert_eq!(exact(&s), (None, None), "{later:?}");
+        assert_eq!(
+            observed(&s),
+            (Some(expected.0), Some(expected.1)),
+            "{later:?}"
+        );
+        assert!(has(&s, "partial_subtree_coverage"), "{later:?}");
+    }
+}
+
+#[test]
+fn records_without_a_session_keep_a_lower_bound_until_one_is_known() {
+    let a = run(17);
+    let head = [started(&a, "t")];
+    // Neither record names its session: the summary may or may not cover
+    // the own record.
+    let s = project(&[
+        &head,
+        &record(&a, None, "O", false, (3, 3), 1),
+        &record(&a, None, "T", true, (8, 8), 2),
+    ]);
+    assert_eq!(observed(&s), (Some(8), Some(8)));
+    assert_eq!(exact(&s), (None, None));
+    assert!(has(&s, "session_summary_unresolved"));
+    // With anchors the evidence decides: in one session the two are
+    // alternatives, in two sessions they add up.
+    let same = project(&[
+        &head,
+        &record(&a, Some("s"), "O", false, (3, 3), 1),
+        &record(&a, Some("s"), "T", true, (8, 8), 2),
+    ]);
+    assert_eq!(
+        (observed(&same), exact(&same)),
+        ((Some(8), Some(8)), (None, None))
+    );
+    let apart = project(&[
+        &head,
+        &record(&a, Some("s"), "O", false, (3, 3), 1),
+        &record(&a, Some("u"), "T", true, (8, 8), 2),
+    ]);
+    assert_eq!(exact(&apart), (Some(11), Some(11)));
+    // One anchored session beside an unanchored record: unresolved too.
+    let mixed = project(&[
+        &head,
+        &record(&a, None, "O", false, (3, 3), 1),
+        &record(&a, Some("u"), "T", true, (8, 8), 2),
+    ]);
+    assert_eq!(
+        (observed(&mixed), exact(&mixed)),
+        ((Some(8), Some(8)), (None, None))
+    );
+}
+
+#[test]
+fn independent_tree_records_add_up_however_their_sessions_are_named() {
+    let a = run(25);
+    let head = [started(&a, "t")];
+    // Two tree records of distinct events: no own record they could share,
+    // so they add up whichever sessions they belong to.
+    for (first, second) in [
+        (None, None),
+        (Some("s"), None),
+        (None, Some("s")),
+        (Some("s"), Some("s")),
+        (Some("s"), Some("u")),
+    ] {
+        let s = project(&[
+            &head,
+            &record(&a, first, "T1", true, (3, 3), 1),
+            &record(&a, second, "T2", true, (8, 8), 2),
+        ]);
+        let label = format!("{first:?} {second:?}");
+        assert_eq!(exact(&s), (Some(11), Some(11)), "{label}");
+        assert!(!has(&s, "unresolved"), "{label}: {:?}", s.coverage_warnings);
+    }
+}
+
+/// `run_ended` of `run` at `at` with a usage summary of `scope`.
+fn ended(run: &str, at: i64, tree: bool, (input, output): (u64, u64)) -> EventEnvelope {
+    use agent_run_tracker::schema::{
+        Completeness, EVENT_SCHEMA_VERSION, MetricMode, MetricScope, Provenance, RunStatus,
+    };
+    let summary = format!(
+        r#"{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":{output}}}"#
+    );
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: format!("art_cli:{run}:run_ended"),
+        native_event_id: None,
+        run_id: run.to_owned(),
+        recorded_at_ms: Some(at),
+        payload: EventPayload::RunEnded {
+            status: RunStatus::Succeeded,
+            ended_at_ms: at,
+            run_wall_time_ms: u64::try_from(at - 1).unwrap(),
+            known_wait_time_ms: None,
+            usage_summary: Some(serde_json::from_str(&summary).unwrap()),
+            raw_usage: None,
+            cost_usd: None,
+            cost_basis: None,
+            provenance: Provenance {
+                source: "art_cli".to_owned(),
+                producer_instance_id: run.to_owned(),
+                source_anchor: None,
+                metric_mode: MetricMode::Delta,
+                scope: if tree {
+                    MetricScope::RunTree
+                } else {
+                    MetricScope::RunSelf
+                },
+                completeness: Completeness::Complete,
+                gap_reason: None,
+                adapter_version: "test".to_owned(),
+            },
+        },
+    }
+}
+
+#[test]
+fn a_run_summary_states_usage_as_of_the_end_of_its_run() {
+    let (parent, child) = (run(26), run(27));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    // Parent and child each state 10/2, as a record or as a run summary.
+    let parent_tree = |summary: bool| {
+        if summary {
+            vec![ended(&parent, 3000, true, (10, 2))]
+        } else {
+            record(&parent, Some("p"), "T", true, (10, 2), 3000)
+        }
+    };
+    let child_usage = |summary: bool| {
+        if summary {
+            vec![ended(&child, 2000, false, (10, 2))]
+        } else {
+            record(&child, Some("c"), "C", false, (10, 2), 2000)
+        }
+    };
+    for parent_summary in [false, true] {
+        // Alone, the parent's tree is what it states.
+        let alone = project(&[&head, &parent_tree(parent_summary)]);
+        assert_eq!(exact(&alone), (Some(10), Some(2)), "{parent_summary}");
+        for child_summary in [false, true] {
+            let label = format!("parent summary {parent_summary}, child summary {child_summary}");
+            // The child may or may not be inside the parent's tree.
+            let s = project(&[
+                &head,
+                &parent_tree(parent_summary),
+                &child_usage(child_summary),
+            ]);
+            assert_eq!(observed(&s), (Some(10), Some(2)), "{label}");
+            assert_eq!(exact(&s), (None, None), "{label}");
+        }
+    }
+    // A run_self summary stands for the records of its Run.
+    let own = record(&child, Some("c"), "C", false, (4, 1), 2000);
+    let s = project(&[&head, &own, &[ended(&child, 3000, false, (10, 2))]]);
+    assert_eq!(exact(&s), (Some(10), Some(2)));
+    // A record that ended after the summary contradicts it.
+    let late = record(&child, Some("c"), "L", false, (4, 1), 4000);
+    let s = project(&[&head, &late, &[ended(&child, 3000, false, (10, 2))]]);
+    assert_eq!(
+        (observed(&s), exact(&s)),
+        ((Some(10), Some(2)), (None, None))
+    );
+    assert!(
+        has(&s, "run_summary_unresolved"),
+        "{:?}",
+        s.coverage_warnings
+    );
+}
+
+#[test]
+fn a_record_that_states_no_tokens_never_hides_a_run_summary() {
+    let a = run(28);
+    let head = [started(&a, "t")];
+    let summary = [ended(&a, 5000, false, (7, 2))];
+    let alone = project(&[&head, &summary]);
+    assert_eq!(exact(&alone), (Some(7), Some(2)));
+    // A summary that states only its times, ended before the Run.
+    let times = requests(log(
+        &a,
+        None,
+        &[
+            r#"{"type":"result","uuid":"R5","session_id":"S","written_at":"2026-12-03T12:00:01.000Z","duration_ms":10,"duration_api_ms":4}"#,
+        ],
+    ));
+    for (label, s) in [
+        ("times after", project(&[&head, &summary, &times])),
+        ("times before", project(&[&head, &times, &summary])),
+    ] {
+        assert_eq!(exact(&s), (Some(7), Some(2)), "{label}");
+        assert_eq!(s.observed_estimated_cost_usd, None, "{label}");
+    }
+    // Records that state more than the summary contradict it.
+    let more = record(&a, Some("s"), "O", false, (10, 2), 4000);
+    let s = project(&[&head, &summary, &more]);
+    // Input contradicts; output agrees.
+    assert_eq!(exact(&s), (None, Some(2)));
+    assert_eq!(observed(&s), (Some(10), Some(2)));
+    assert!(
+        has(&s, "coverage_bounds_conflict"),
+        "{:?}",
+        s.coverage_warnings
+    );
+}
+
+/// One record of a generated scenario.
+#[derive(Clone, Debug)]
+struct Generated {
+    child: bool,
+    tree: bool,
+    anchor: Option<&'static str>,
+    usage: (u64, u64),
+    ended: i64,
+}
+
+fn generated_report(
+    parent: &str,
+    child: &str,
+    records: &[Generated],
+    extra: &[EventEnvelope],
+) -> TaskSummary {
+    let head = [
+        started(parent, "t"),
+        started_under(child, Some(parent), "t"),
+    ];
+    let mut events: Vec<EventEnvelope> = Vec::new();
+    for (k, r) in records.iter().enumerate() {
+        let run = if r.child { child } else { parent };
+        events.extend(record(
+            run,
+            r.anchor,
+            &format!("G{k}"),
+            r.tree,
+            r.usage,
+            r.ended,
+        ));
+    }
+    project(&[&head, &events, extra])
+}
+
+#[test]
+fn more_evidence_never_lowers_what_is_observed() {
+    let (parent, child) = (run(29), run(30));
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let anchors = [None, Some("s"), Some("u")];
+    let cost = requests(log(
+        &parent,
+        None,
+        &[
+            r#"{"type":"result","uuid":"RC","session_id":"S","written_at":"2026-12-03T12:00:01.000Z","duration_ms":10,"total_cost_usd":1}"#,
+        ],
+    ));
+    let at_most = |before: &TaskSummary, after: &TaskSummary, label: &str| {
+        for (b, a) in [
+            (before.observed_input_tokens, after.observed_input_tokens),
+            (before.observed_output_tokens, after.observed_output_tokens),
+        ] {
+            assert!(
+                b.unwrap_or(0) <= a.unwrap_or(0),
+                "{label}: {before:?} -> {after:?}"
+            );
+        }
+        for (exact, observed) in [
+            (after.input_tokens, after.observed_input_tokens),
+            (after.output_tokens, after.observed_output_tokens),
+        ] {
+            assert!(
+                exact.is_none_or(|e| Some(e) >= observed),
+                "{label}: {after:?}"
+            );
+        }
+    };
+    for case in 0..120 {
+        let mut records: Vec<Generated> = (0..1 + next(5))
+            .map(|_| Generated {
+                child: next(3) == 0,
+                tree: next(2) == 0,
+                anchor: anchors[next(3) as usize],
+                usage: (next(6), next(4)),
+                ended: 1 + 100 * next(6) as i64,
+            })
+            .collect();
+        let before = generated_report(&parent, &child, &records, &[]);
+        // One more record.
+        let mut more = records.clone();
+        more.push(Generated {
+            child: next(3) == 0,
+            tree: next(2) == 0,
+            anchor: anchors[next(3) as usize],
+            usage: (next(6), next(4)),
+            ended: 1 + 100 * next(6) as i64,
+        });
+        let label = format!("case {case}: {records:?} + {:?}", more.last());
+        at_most(
+            &before,
+            &generated_report(&parent, &child, &more, &[]),
+            &label,
+        );
+        // An anchor for a record that had none.
+        if let Some(k) = records.iter().position(|r| r.anchor.is_none()) {
+            records[k].anchor = anchors[1 + next(2) as usize];
+            let label = format!("case {case}: anchored {k} in {records:?}");
+            at_most(
+                &before,
+                &generated_report(&parent, &child, &records, &[]),
+                &label,
+            );
+            records[k].anchor = None;
+        }
+        // A summary that states only its cost.
+        let label = format!("case {case}: cost beside {records:?}");
+        at_most(
+            &before,
+            &generated_report(&parent, &child, &records, &cost),
+            &label,
+        );
+    }
+}
+
+/// A cumulative OTel reading of `run` in session `anchor`.
+fn reading_at(
+    run: &str,
+    anchor: &str,
+    id: &str,
+    (input, output): (u64, u64),
+    at: i64,
+) -> Vec<EventEnvelope> {
+    let line = format!(
+        r#"{{"event_id":"{id}","model":"claude","ended_at_ms":{at},"uncached_input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output},"is_cumulative":true,"start_time_unix_nano":"1"}}"#
+    );
+    log(run, Some(anchor), &[&line])
+}
+
+#[test]
+fn a_counter_share_and_a_summary_are_alternatives() {
+    let (parent, child) = (run(34), run(35));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    // The summary at 100 ms; the counter read 0 at 20 ms and 10/2 at 200 ms,
+    // in the same Run or in a child. However the readings fall in time, the
+    // growth may be inside the summary: the two are alternatives, and an
+    // equal reading at 80 ms changes nothing.
+    for counter_run in [&parent, &child] {
+        let tree = record(&parent, Some("s"), "T", true, (10, 2), 100);
+        let first = reading_at(counter_run, "s", "r0", (0, 0), 20);
+        let late = reading_at(counter_run, "s", "r2", (10, 2), 200);
+        let early = reading_at(counter_run, "s", "r1", (10, 2), 80);
+        for s in [
+            project(&[&head, &tree, &first, &late]),
+            project(&[&head, &tree, &first, &early, &late]),
+        ] {
+            assert_eq!(exact(&s), (None, None), "{counter_run}");
+            assert_eq!(observed(&s), (Some(10), Some(2)), "{counter_run}");
+        }
+    }
+    // Both pieces of evidence in the child, and the parent states the same
+    // value in its tree: never twice.
+    let tree = record(&child, Some("s"), "T", true, (10, 2), 100);
+    let first = reading_at(&child, "s", "r0", (0, 0), 20);
+    let late = reading_at(&child, "s", "r2", (10, 2), 200);
+    let early = reading_at(&child, "s", "r1", (10, 2), 80);
+    let parent_tree = record(&parent, Some("p"), "P", true, (10, 2), 300);
+    for s in [
+        project(&[&head, &tree, &first, &late, &parent_tree]),
+        project(&[&head, &tree, &first, &early, &late, &parent_tree]),
+        project(&[
+            &head,
+            &tree,
+            &first,
+            &late,
+            &[ended(&parent, 300, true, (10, 2))],
+        ]),
+    ] {
+        assert_eq!(observed(&s), (Some(10), Some(2)));
+        assert_eq!(exact(&s), (None, None));
+    }
+}
+
+#[test]
+fn a_reading_that_omits_a_field_changes_no_other_field() {
+    let a = run(60);
+    let head = [started(&a, "t")];
+    // The summary at 100 ms states 10/0; the counter read 0/0, then an input
+    // of 0 without an output, then an input of 10. The share and the
+    // summary are alternatives, whatever the output says.
+    let tree = record(&a, Some("s"), "T", true, (10, 0), 100);
+    let first = reading_at(&a, "s", "r0", (0, 0), 20);
+    let middle = log(
+        &a,
+        Some("s"),
+        &[
+            r#"{"event_id":"r1","model":"claude","ended_at_ms":120,"uncached_input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"is_cumulative":true,"start_time_unix_nano":"1"}"#,
+        ],
+    );
+    for output in [0, 3] {
+        let late = reading_at(&a, "s", "r2", (10, output), 200);
+        let s = project(&[&head, &tree, &first, &middle, &late]);
+        assert_eq!(observed(&s).0, Some(10), "output {output}");
+        assert_eq!(s.input_tokens, None, "output {output}");
+    }
+}
+
+#[test]
+fn a_zero_summary_changes_nothing() {
+    let (parent, child) = (run(36), run(37));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    let parent_tree = record(&parent, Some("p"), "P", true, (10, 2), 300);
+    let child_tree = record(&child, Some("c"), "C", true, (10, 2), 200);
+    let base = project(&[&head, &parent_tree, &child_tree]);
+    assert_eq!(observed(&base), (Some(10), Some(2)));
+    assert_eq!(exact(&base), (None, None));
+    for at in [150, 500] {
+        let zero = record(&child, Some("c"), "Z", true, (0, 0), at);
+        let s = project(&[&head, &parent_tree, &child_tree, &zero]);
+        assert_eq!(
+            (observed(&s), exact(&s)),
+            (observed(&base), exact(&base)),
+            "{at}"
+        );
+    }
+}
+
+#[test]
+fn a_field_a_request_does_not_state_is_never_taken_as_zero() {
+    let a = run(38);
+    let head = [started(&a, "t")];
+    let tree = record(&a, Some("s"), "T", true, (10, 2), 20);
+    let silent = log(
+        &a,
+        Some("s"),
+        &[
+            r#"{"event_id":"O","message_id":"O","model":"claude","output_tokens":0,"includes_subagents":false,"is_cumulative":false,"ended_at_ms":100}"#,
+        ],
+    );
+    // An omitted input, an explicit zero, a positive input: the summary and
+    // the request are alternatives, and a later zero summary resolves none.
+    for (label, own, input) in [
+        ("omitted", silent, 10),
+        ("zero", record(&a, Some("s"), "O", false, (0, 0), 100), 10),
+        ("seven", record(&a, Some("s"), "O", false, (7, 0), 100), 10),
+    ] {
+        for extra in [vec![], record(&a, Some("s"), "Z", true, (0, 0), 501)] {
+            let s = project(&[&head, &tree, &own, &extra]);
+            assert_eq!(exact(&s), (None, None), "{label}");
+            assert_eq!(observed(&s), (Some(input), Some(2)), "{label}");
+        }
+    }
+}
+
+#[test]
+fn a_summary_and_a_request_add_up_only_in_distinct_sessions() {
+    let a = run(39);
+    let head = [started(&a, "t")];
+    for (tree_anchor, own_anchor, expected) in [
+        (None, None, ((10, 2), None)),
+        (Some("s"), None, ((10, 2), None)),
+        (None, Some("s"), ((10, 2), None)),
+        (Some("s"), Some("s"), ((10, 2), None)),
+        (Some("s"), Some("u"), ((20, 4), Some((20, 4)))),
+    ] {
+        let s = project(&[
+            &head,
+            &record(&a, tree_anchor, "T", true, (10, 2), 10),
+            &record(&a, own_anchor, "O", false, (10, 2), 500),
+        ]);
+        let label = format!("{tree_anchor:?} {own_anchor:?}");
+        assert_eq!(
+            observed(&s),
+            (Some(expected.0.0), Some(expected.0.1)),
+            "{label}"
+        );
+        assert_eq!(s.input_tokens.zip(s.output_tokens), expected.1, "{label}");
+    }
+}
+
+#[test]
+fn an_independent_session_adds_beside_another_sessions_summary() {
+    let (parent, child) = (run(40), run(41));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    let tree = record(&parent, Some("s1"), "T", true, (5, 2), 300);
+    let child_request = record(&child, Some("s1"), "C", false, (5, 2), 200);
+    let s = project(&[&head, &tree, &child_request]);
+    assert_eq!(
+        (observed(&s), exact(&s)),
+        ((Some(5), Some(2)), (None, None))
+    );
+    // S2 adds on both sides of the alternative.
+    for at in [10, 500] {
+        let other = record(&parent, Some("s2"), "O", false, (100, 20), at);
+        let s = project(&[&head, &tree, &child_request, &other]);
+        assert_eq!(observed(&s), (Some(105), Some(22)), "{at}");
+        assert_eq!(exact(&s), (None, None), "{at}");
+    }
+}
+
+#[test]
+fn equal_readings_and_zero_summaries_never_lower_what_is_observed() {
+    let (parent, child) = (run(42), run(43));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    for case in 0..200 {
+        // Tree records of the parent, and a counter of the parent or child.
+        let mut events: Vec<EventEnvelope> = Vec::new();
+        for k in 0..1 + next(3) {
+            let anchor = ["s", "u"][next(2) as usize];
+            events.extend(record(
+                &parent,
+                Some(anchor),
+                &format!("T{k}"),
+                true,
+                (next(20), next(5)),
+                1 + 50 * next(10) as i64,
+            ));
+        }
+        let counter_run = if next(2) == 0 { &parent } else { &child };
+        let mut values: Vec<(u64, u64, i64)> = Vec::new();
+        let (mut input, mut output) = (0, 0);
+        for k in 0..1 + next(4) {
+            input += next(8);
+            output += next(3);
+            let at = 1 + 60 * k as i64 + next(50) as i64;
+            values.push((input, output, at));
+            events.extend(reading_at(
+                counter_run,
+                "s",
+                &format!("R{k}"),
+                (input, output),
+                at,
+            ));
+        }
+        let before = project(&[&head, &events]);
+        let check = |after: &TaskSummary, label: &str| {
+            for (b, a) in [
+                (before.observed_input_tokens, after.observed_input_tokens),
+                (before.observed_output_tokens, after.observed_output_tokens),
+            ] {
+                assert!(
+                    b.unwrap_or(0) <= a.unwrap_or(0),
+                    "case {case} {label}: {before:?} -> {after:?}"
+                );
+            }
+        };
+        // A compatible equal reading: after the reading of the previous
+        // value, no later than the reading of its own.
+        let k = next(values.len() as u64) as usize;
+        let (i, o, at) = values[k];
+        let previous = k.checked_sub(1).map_or(0, |p| values[p].2);
+        let equal_at = previous + 1 + next((at - previous) as u64) as i64;
+        let equal = reading_at(counter_run, "s", "E", (i, o), equal_at);
+        check(&project(&[&head, &events, &equal]), "equal reading");
+        // A zero summary anywhere.
+        let zero = record(
+            &parent,
+            Some(["s", "u"][next(2) as usize]),
+            "Z",
+            true,
+            (0, 0),
+            1 + 50 * next(12) as i64,
+        );
+        check(&project(&[&head, &events, &zero]), "zero summary");
+    }
+}
+
+#[test]
+fn each_metric_is_covered_by_its_own_evidence() {
+    let (parent, child) = (run(44), run(45));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    // The parent's request states its cost.
+    let parent_request = log(
+        &parent,
+        Some("p"),
+        &[
+            r#"{"event_id":"P","message_id":"P","model":"claude","uncached_input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"includes_subagents":false,"is_cumulative":false,"ended_at_ms":100,"estimated_cost_usd":0.5}"#,
+        ],
+    );
+    // The child's request states its cost; its summary states its API
+    // duration.
+    let mut child_result = log(
+        &child,
+        Some("c"),
+        &[
+            r#"{"event_id":"C","message_id":"C","model":"claude","uncached_input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"includes_subagents":false,"is_cumulative":false,"ended_at_ms":100,"estimated_cost_usd":2}"#,
+        ],
+    );
+    child_result.extend(requests(log(
+        &child,
+        None,
+        &[
+            r#"{"type":"result","uuid":"CR","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_api_ms":17}"#,
+        ],
+    )));
+    let metrics = |s: &TaskSummary| {
+        (
+            observed(s),
+            s.observed_estimated_cost_usd,
+            s.estimated_cost_usd,
+            s.run_api_duration_ms,
+        )
+    };
+    let alone = project(&[&head, &parent_request, &child_result]);
+    assert_eq!(exact(&alone), (Some(7), Some(2)));
+    assert_eq!(
+        metrics(&alone),
+        ((Some(7), Some(2)), Some(2.5), Some(2.5), Some(17))
+    );
+    // A token summary of the parent's tree states no cost or API duration:
+    // the child's stay. Its tokens may cover any part of the child's.
+    let tokens = [ended(&parent, 1_900_000_000_000, true, (7, 2))];
+    let s = project(&[&head, &parent_request, &child_result, &tokens]);
+    assert_eq!(metrics(&s), metrics(&alone));
+    assert_eq!(exact(&s), (None, None));
+    // A request without a cost leaves the estimate incomplete.
+    let unpriced = record(&parent, Some("p"), "Q", false, (1, 1), 150);
+    let s = project(&[&head, &parent_request, &child_result, &unpriced]);
+    assert_eq!(
+        (s.observed_estimated_cost_usd, s.estimated_cost_usd),
+        (Some(2.5), None)
+    );
+
+    // In one session, a tree record that states no cost leaves the cost of
+    // the request it may include as a lower bound.
+    let a = run(48);
+    let head = [started(&a, "t")];
+    let own = log(
+        &a,
+        Some("s"),
+        &[
+            r#"{"event_id":"O","message_id":"O","model":"claude","uncached_input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"includes_subagents":false,"is_cumulative":false,"ended_at_ms":10,"estimated_cost_usd":1.75}"#,
+        ],
+    );
+    let tree = record(&a, Some("s"), "T", true, (2, 1), 20);
+    for (label, s) in [
+        ("tree after", project(&[&head, &own, &tree])),
+        ("tree before", project(&[&head, &tree, &own])),
+    ] {
+        assert_eq!(observed(&s), (Some(2), Some(1)), "{label}");
+        assert_eq!(s.observed_estimated_cost_usd, Some(1.75), "{label}");
+        assert_eq!(s.estimated_cost_usd, None, "{label}");
+    }
+}
+
+/// A stream summary of Claude Code with the usage of the turn's top-level
+/// loop.
+fn result_line(uuid: &str, second: u32, turn: Option<(u64, u64)>) -> String {
+    let mut fields = vec![
+        format!(r#""type":"result","uuid":"{uuid}","session_id":"S""#),
+        format!(r#""written_at":"2026-12-03T12:00:{second:02}.000Z""#),
+    ];
+    if let Some((input, output)) = turn {
+        fields.push(format!(
+            r#""usage":{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output}}}"#
+        ));
+    }
+    format!("{{{}}}", fields.join(","))
+}
+
+#[test]
+fn disclosures_of_one_fact_merge_field_by_field() {
+    let a = run(52);
+    let head = [started(&a, "t")];
+    let copy = |entry: &str| {
+        requests(log(
+            &a,
+            None,
+            &[&format!(
+                r#"{{"type":"result","uuid":"R1","session_id":"S","usage":{{{entry}}}}}"#
+            )],
+        ))
+    };
+    // The cache reads first, the uncached input later, and an explicit zero
+    // output last.
+    let cached = copy(r#""cache_read_input_tokens":3"#);
+    let input = copy(r#""input_tokens":5"#);
+    let output = copy(r#""output_tokens":0"#);
+    for (label, order) in [
+        ("cache reads first", vec![&cached, &input, &output]),
+        ("output first", vec![&output, &input, &cached]),
+    ] {
+        let root = temp("fact-fields");
+        append(&root, "demo", &a, &head).unwrap();
+        for batch in &order {
+            append(&root, "demo", &a, batch).unwrap_or_else(|err| panic!("{label}: {err}"));
+        }
+        for (how, s) in [
+            ("loaded", load(&root)),
+            ("projected", {
+                let mut batches: Vec<&[EventEnvelope]> = vec![&head];
+                batches.extend(order.iter().map(|b| b.as_slice()));
+                project(&batches)
+            }),
+        ] {
+            assert_eq!(s.observed_input_tokens, Some(8), "{label} {how}");
+            assert_eq!(s.output_tokens, Some(0), "{label} {how}");
+            assert!(
+                !has(&s, "conflict"),
+                "{label} {how}: {:?}",
+                s.coverage_warnings
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    // A copy that states another input conflicts on that field only.
+    let other = copy(r#""input_tokens":6,"output_tokens":0"#);
+    let root = temp("fact-conflict");
+    append(&root, "demo", &a, &head).unwrap();
+    append(&root, "demo", &a, &input).unwrap();
+    let err = append(&root, "demo", &a, &other).unwrap_err();
+    assert!(err.contains("fact_disclosure_conflict"), "{err}");
+    let s = project(&[&head, &input, &other]);
+    assert_eq!(s.observed_input_tokens, Some(6));
+    assert!(
+        has(&s, "fact_disclosure_conflict"),
+        "{:?}",
+        s.coverage_warnings
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn copies_that_state_more_or_fewer_times_describe_the_same_facts() {
+    let a = run(53);
+    let head = [started(&a, "t")];
+    // Both copies state the time and the duration; the second also states
+    // the API duration and the usage.
+    let brief = r#"{"type":"result","uuid":"R4","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000}"#;
+    let full = r#"{"type":"result","uuid":"R4","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":17,"usage":{"input_tokens":11,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}"#;
+    let copy = |line: &str| requests(log(&a, None, &[line]));
+    for (label, copies) in [
+        ("brief first", vec![copy(brief), copy(full)]),
+        ("full first", vec![copy(full), copy(brief)]),
+        (
+            "replayed",
+            vec![copy(brief), copy(full), copy(brief), copy(full)],
+        ),
+    ] {
+        let check = |s: &TaskSummary, how: &str| {
+            assert_eq!(exact(s), (Some(11), Some(1)), "{label} {how}");
+            assert_eq!(s.run_api_duration_ms, Some(17), "{label} {how}");
+            assert!(
+                !has(s, "missing_timestamp"),
+                "{label} {how}: {:?}",
+                s.coverage_warnings
+            );
+        };
+        let batches: Vec<&[EventEnvelope]> = std::iter::once(&head[..])
+            .chain(copies.iter().map(Vec::as_slice))
+            .collect();
+        check(&project(&batches), "batches");
+        check(&project(&[&head, &copies.concat()]), "together");
+        let root = temp("fact-time-copies");
+        append(&root, "demo", &a, &head).unwrap();
+        for batch in &copies {
+            append(&root, "demo", &a, batch).unwrap_or_else(|err| panic!("{label}: {err}"));
+        }
+        check(&load(&root), "written");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    // A copy that states a different API duration still conflicts.
+    let other = r#"{"type":"result","uuid":"R4","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_api_ms":18}"#;
+    let root = temp("fact-time-conflict");
+    append(&root, "demo", &a, &head).unwrap();
+    append(&root, "demo", &a, &copy(full)).unwrap();
+    let err = append(&root, "demo", &a, &copy(other)).unwrap_err();
+    assert!(err.contains("fact_disclosure_conflict"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_summary_that_states_only_its_times_is_metadata() {
+    let a = run(54);
+    let head = [started(&a, "t")];
+    let line = r#"{"type":"result","uuid":"R7","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_ms":1000,"duration_api_ms":17}"#;
+    let records = requests(log(&a, None, &[line]));
+    assert_eq!(records.len(), 1, "one time record");
+    let root = temp("times-only");
+    append(&root, "demo", &a, &head).unwrap();
+    assert_eq!(append(&root, "demo", &a, &records).unwrap().written, 1);
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&support::repo_dir(&root, "demo")).unwrap();
+    let s = db.task_summary("t").unwrap();
+    assert_eq!(s.run_api_duration_ms, Some(17));
+    assert_eq!(s.observed_run_api_duration_ms, Some(17));
+    assert_eq!(observed(&s), (None, None));
+    assert_eq!(s.run_level_usage_summaries, 0);
+    assert_eq!(db.global_summary().unwrap().total_requests, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn api_durations_of_one_stream_are_complete_only_once() {
+    let a = run(55);
+    let head = [started(&a, "t")];
+    let time = |uuid: &str, session: &str, api: u64| {
+        format!(
+            r#"{{"type":"result","uuid":"{uuid}","session_id":"{session}","written_at":"2026-12-03T12:00:05.000Z","duration_api_ms":{api}}}"#
+        )
+    };
+    // Upstream does not say whether two summaries of one session state
+    // disjoint durations or one running total.
+    let one = project(&[
+        &head,
+        &requests(log(&a, None, &[&time("R1", "S", 10), &time("R2", "S", 17)])),
+    ]);
+    assert_eq!(one.observed_run_api_duration_ms, Some(17));
+    assert_eq!(one.run_api_duration_ms, None);
+    // Two sessions are two streams.
+    let two = project(&[
+        &head,
+        &requests(log(&a, None, &[&time("R1", "S", 10)])),
+        &requests(log(&a, None, &[&time("R2", "T", 17)])),
+    ]);
+    assert_eq!(two.observed_run_api_duration_ms, Some(27));
+    assert_eq!(two.run_api_duration_ms, Some(27));
+}
+
+#[test]
+fn a_summary_without_tokens_changes_no_request_count() {
+    let a = run(56);
+    let head = [started(&a, "t")];
+    let request = log(
+        &a,
+        Some("s"),
+        &[
+            r#"{"event_id":"Q","message_id":"Q","model":"claude","uncached_input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"includes_subagents":false,"is_cumulative":false,"started_at_ms":1,"ended_at_ms":5}"#,
+        ],
+    );
+    let summarize = |batches: &[&[EventEnvelope]]| {
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        for batch in batches {
+            db.ingest_events(batch).unwrap();
+        }
+        let task = db.task_summary("t").unwrap();
+        let global = db.global_summary().unwrap();
+        (
+            task.single_model_requests,
+            task.run_level_usage_summaries,
+            task.cumulative_turn_snapshots,
+            task.request_count_known,
+            task.request_latency_known,
+            task.effort_distribution.clone(),
+            global.total_requests,
+            global.model_effort_requests.clone(),
+            exact(&task),
+        )
+    };
+    let alone = summarize(&[&head, &request]);
+    // A summary that states only its times, and an empty usage beside them.
+    for line in [
+        r#"{"type":"result","uuid":"R1","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_api_ms":4}"#,
+        r#"{"type":"result","uuid":"R2","session_id":"S","usage":{},"duration_ms":10}"#,
+    ] {
+        let summary = requests(log(&a, None, &[line]));
+        assert_eq!(summarize(&[&head, &request, &summary]), alone, "{line}");
+    }
+}
+
+#[test]
+fn summary_records_state_exactly_what_their_identity_names() {
+    use agent_run_tracker::rules::record_violations;
+    let a = run(57);
+    let line = result_line("R2", 5, Some((11, 1)))
+        .replace(r#""written_at""#, r#""duration_ms":5000,"written_at""#);
+    let records = requests(log(&a, None, &[&line]));
+    for record in &records {
+        assert!(
+            record_violations(record).is_empty(),
+            "{}",
+            record.ingest_event_id
+        );
+    }
+    let codes = |record: &EventEnvelope| -> Vec<&'static str> {
+        record_violations(record)
+            .into_iter()
+            .map(|v| v.code)
+            .collect()
+    };
+    let edited = |part: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let record = records
+            .iter()
+            .find(|r| r.ingest_event_id.contains(part))
+            .unwrap();
+        let mut value = serde_json::to_value(record).unwrap();
+        change(&mut value);
+        serde_json::from_value::<EventEnvelope>(value).unwrap()
+    };
+    // A turn that also states a cost, a time record with tokens, and a turn
+    // or time record that also claims a message.
+    let turn_with_cost = edited(":turn:", &|v| v["cost_usd"] = 1.0.into());
+    let time_with_tokens = edited(":time:", &|v| v["usage"]["output_tokens"] = 13.into());
+    let turn_with_message = edited(":turn:", &|v| v["native_message_id"] = "MX".into());
+    let time_with_message = edited(":time:", &|v| v["native_message_id"] = "MX".into());
+    // No summary record states an input total, whatever its identity names.
+    let time_with_input = edited(":time:", &|v| v["usage"]["input_tokens"] = 13.into());
+    let turn_with_input = edited(":turn:", &|v| v["usage"]["input_tokens"] = 13.into());
+    for (label, record, code) in [
+        ("turn with cost", &turn_with_cost, "invalid_unit_record"),
+        ("time with tokens", &time_with_tokens, "invalid_unit_record"),
+        (
+            "turn with message",
+            &turn_with_message,
+            "invalid_unit_record",
+        ),
+        (
+            "time with message",
+            &time_with_message,
+            "invalid_unit_record",
+        ),
+        (
+            "time with input total",
+            &time_with_input,
+            "invalid_unit_record",
+        ),
+        (
+            "turn with input total",
+            &turn_with_input,
+            "invalid_unit_record",
+        ),
+    ] {
+        assert!(
+            codes(record).contains(&code),
+            "{label}: {:?}",
+            codes(record)
+        );
+    }
+    let root = temp("summary-shape");
+    append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
+    for record in [turn_with_message, time_with_message] {
+        let err = append(&root, "demo", &a, &[record]).unwrap_err();
+        assert!(err.contains("invalid_unit_record"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stream summary of session `session` written at `second`, with any of
+/// its fields: the turn and the API duration.
+#[derive(Default)]
+struct Summary<'a> {
+    uuid: &'a str,
+    session: Option<&'a str>,
+    second: u32,
+    turn: Option<(u64, u64)>,
+    api: Option<u64>,
+}
+
+impl Summary<'_> {
+    fn line(&self) -> String {
+        let mut fields = vec![
+            format!(r#""type":"result","uuid":"{}""#, self.uuid),
+            format!(r#""written_at":"2026-12-03T12:00:{:02}.000Z""#, self.second),
+        ];
+        if let Some(session) = self.session {
+            fields.push(format!(r#""session_id":"{session}""#));
+        }
+        if let Some((input, output)) = self.turn {
+            fields.push(format!(
+                r#""usage":{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output}}}"#
+            ));
+        }
+        if let Some(api) = self.api {
+            fields.push(format!(r#""duration_api_ms":{api}"#));
+        }
+        format!("{{{}}}", fields.join(","))
+    }
+}
+
+#[test]
+fn the_messages_of_a_turn_count_when_its_summary_states_no_turn_usage() {
+    let a = run(64);
+    let head = [started(&a, "t")];
+    let message = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M1","model":"claude","usage":{"input_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
+    for (label, summary, complete) in [
+        (
+            "times only",
+            Summary {
+                uuid: "R",
+                session: Some("S"),
+                second: 5,
+                api: Some(17),
+                ..Summary::default()
+            },
+            false,
+        ),
+        (
+            "the turn",
+            Summary {
+                uuid: "R",
+                session: Some("S"),
+                second: 5,
+                turn: Some((7, 3)),
+                ..Summary::default()
+            },
+            true,
+        ),
+    ] {
+        let s = project(&[&head, &requests(log(&a, None, &[message, &summary.line()]))]);
+        assert_eq!(observed(&s), (Some(7), Some(3)), "{label}");
+        let expected = if complete {
+            (Some(7), Some(3))
+        } else {
+            (None, None)
+        };
+        assert_eq!(exact(&s), expected, "{label}");
+    }
+}
+
+#[test]
+fn the_messages_of_subagents_count_beside_the_turn() {
+    let a = run(67);
+    let head = [started(&a, "t")];
+    let top = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M1","model":"claude","usage":{"input_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
+    let sub = r#"{"type":"assistant","uuid":"U2","session_id":"S","parent_tool_use_id":"toolu_1","message":{"id":"M2","model":"claude","usage":{"input_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
+    let summary = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 5,
+        turn: Some((7, 3)),
+        ..Summary::default()
+    }
+    .line();
+    let records = requests(log(&a, None, &[top, sub, &summary]));
+    // The turn, its time, and the subagent's message, which the turn does
+    // not count; the top-level message is inside the turn.
+    assert_eq!(records.len(), 3);
+    let s = project(&[&head, &records]);
+    // The subagent may have used more than it streamed.
+    assert_eq!(observed(&s), (Some(11), Some(4)));
+    assert_eq!(exact(&s), (None, None));
+}
+
+#[test]
+fn api_durations_of_one_stream_never_add_up_across_runs() {
+    let (first, second) = (run(65), run(66));
+    let head = [started(&first, "t"), started(&second, "t")];
+    let summary = |uuid, session, api| {
+        Summary {
+            uuid,
+            session,
+            second: 5,
+            api: Some(api),
+            ..Summary::default()
+        }
+        .line()
+    };
+    // One session in two Runs, and in two sessions.
+    for (sessions, expected) in [
+        ((Some("S"), Some("S")), (15, None)),
+        ((None, Some("S")), (15, None)),
+        ((Some("S"), Some("T")), (25, Some(25))),
+    ] {
+        let s = project(&[
+            &head,
+            &requests(log(&first, None, &[&summary("R1", sessions.0, 10)])),
+            &requests(log(&second, None, &[&summary("R2", sessions.1, 15)])),
+        ]);
+        assert_eq!(
+            s.observed_run_api_duration_ms,
+            Some(expected.0),
+            "{sessions:?}"
+        );
+        assert_eq!(s.run_api_duration_ms, expected.1, "{sessions:?}");
+    }
+}
+
+#[test]
+fn a_conversation_reset_starts_a_session_of_its_own() {
+    let a = run(68);
+    let head = [started(&a, "t")];
+    let turn = |uuid, session, second, usage| {
+        Summary {
+            uuid,
+            session: Some(session),
+            second,
+            turn: Some(usage),
+            ..Summary::default()
+        }
+        .line()
+    };
+    let before = [turn("P0", "P", 1, (2, 0)), turn("P1", "P", 2, (3, 1))];
+    let reset = r#"{"type":"conversation_reset","uuid":"X","session_id":"P","new_conversation_id":"C","trigger":"clear"}"#.to_owned();
+    let after = [turn("C0", "C", 3, (0, 0)), turn("C1", "C", 4, (7, 2))];
+    let lines: Vec<&str> = before
+        .iter()
+        .chain(std::iter::once(&reset))
+        .chain(after.iter())
+        .map(String::as_str)
+        .collect();
+    let whole = project(&[&head, &requests(log(&a, None, &lines))]);
+    let parts = project(&[
+        &head,
+        &requests(log(&a, None, &[&before[0], &before[1]])),
+        &requests(log(&a, None, &[&after[0], &after[1]])),
+    ]);
+    for (label, s) in [("whole", &whole), ("parts", &parts)] {
+        assert_eq!(observed(s), (Some(12), Some(3)), "{label}");
+        assert_eq!(exact(s), (Some(12), Some(3)), "{label}");
+    }
+    // Two sessions without a reset between them are still two logs.
+    let text: String = before
+        .iter()
+        .chain(after.iter())
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err = parse_claude_code_jsonl(&a, "prod", None, true, &text).unwrap_err();
+    assert!(err.contains("multiple_source_anchors"), "{err}");
+}
+
+#[test]
+fn rounding_never_raises_a_proven_cost() {
+    let a = run(69);
+    let head = [started(&a, "t")];
+    // Two readings of one counter whose start is known: rounded to the
+    // nearest billionth, their difference exceeds what they state.
+    let reading = |id: &str, at: i64, cost: f64| {
+        format!(
+            r#"{{"event_id":"{id}","session_id":"S","model":"claude","output_tokens":0,"is_cumulative":true,"start_time_unix_nano":"1","started_at_ms":{at},"ended_at_ms":{at},"estimated_cost_usd":{cost}}}"#
+        )
+    };
+    let s = project(&[
+        &head,
+        &log(
+            &a,
+            None,
+            &[
+                &reading("R1", 1000, 0.008_512_340_4),
+                &reading("R2", 2000, 0.009_512_340_6),
+            ],
+        ),
+    ]);
+    let observed = s.observed_estimated_cost_usd.unwrap();
+    assert!(observed <= 0.009_512_340_6, "{observed}");
+    assert!(observed >= 0.009_512_338, "{observed}");
+}

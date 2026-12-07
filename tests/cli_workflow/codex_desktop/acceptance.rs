@@ -369,7 +369,10 @@ fn request_metadata_merges_across_order_and_updates_without_counting_twice() {
     let older_path = test.root.join("older.sqlite");
     rusqlite::Connection::open(&older_path)
         .unwrap()
-        .execute_batch("ALTER TABLE requests DROP COLUMN metadata_revision")
+        // A cache of an earlier format carries an earlier version.
+        .execute_batch(
+            "ALTER TABLE requests DROP COLUMN metadata_revision; PRAGMA user_version = 4",
+        )
         .unwrap();
     let published = fs::read(&test.run).unwrap();
     test.write(&format!("{context}\n{before}\n{after}"));
@@ -556,7 +559,14 @@ fn task_coverage_preserves_observations_across_runs_and_rebuild_orders() {
                     if has_tool {
                         // Use a separate private source for the tool Run.
                         fs::write(test.root.join("tool.jsonl"), search(0, "first")).unwrap();
-                        test.json(&["ingest", "codex", "--file", "tool.jsonl"]);
+                        test.json(&[
+                            "ingest",
+                            "codex",
+                            "--file",
+                            "tool.jsonl",
+                            "--source-anchor",
+                            "tool-session",
+                        ]);
                     }
                     test.json(&[
                         "run",

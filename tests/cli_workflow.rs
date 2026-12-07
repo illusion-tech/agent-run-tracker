@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agent_run_tracker::identity::{ArtCliEvent, ExecutionDigest, PublicAnchor, RecordKey};
 use agent_run_tracker::schema::{
-    Completeness, CounterStreamKey, EffortTriple, EventEnvelope, EventPayload, MetricMode,
-    MetricScope, NormalizedUsage, Provenance, RunRole, RunStatus, SCHEMA_VERSION,
+    Completeness, CounterStreamKey, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope,
+    EventPayload, MetricMode, MetricScope, NormalizedUsage, Provenance, RunRole, RunStatus,
 };
-use agent_run_tracker::store::{TelemetryDb, append_event_to_run_file};
+use agent_run_tracker::store::TelemetryDb;
 use serde_json::Value;
 
 #[path = "cli_workflow/active_run.rs"]
@@ -17,10 +18,22 @@ mod active_run;
 mod codex_desktop;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
+#[path = "cli_workflow/schema_v2.rs"]
+mod schema_v2;
 #[path = "cli_workflow/validate.rs"]
 mod validate;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Place a transcript in Antigravity's `brain/<conversation-id>/` layout.
+fn antigravity_transcript(root: &Path, conversation: &str) -> PathBuf {
+    let logs = root
+        .join("brain")
+        .join(conversation)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    logs.join("transcript_full.jsonl")
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -44,6 +57,20 @@ fn run_art(cwd: &Path, config_path: &Path, args: &[&str]) -> std::process::Outpu
         .args(args)
         .output()
         .expect("spawn art binary")
+}
+
+/// An empty Git repository in `dir`, in Git's on-disk layout, without
+/// starting a Git process.
+fn init_empty_repo(dir: &Path) {
+    let git = dir.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(
+        git.join("HEAD"),
+        "ref: refs/heads/main
+",
+    )
+    .unwrap();
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
@@ -148,6 +175,8 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     fs::write(
         &codex_log,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_main"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"high","usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":300,"reasoning_output_tokens":50}}"#,
             "\n",
             r#"{"timestamp":1712000012000,"type":"item.completed","item":{"id":"tc_1","type":"command_execution","name":"cargo_test","status":"completed","duration_ms":1200}}"#,
@@ -163,6 +192,8 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
             "ingest",
             "inspect",
             "codex",
+            "--execution-id",
+            "exec-codex_log",
             "--file",
             codex_log.to_str().unwrap(),
         ],
@@ -186,6 +217,8 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-codex_log",
             "--file",
             codex_log.to_str().unwrap(),
         ],
@@ -354,7 +387,7 @@ fn validate_returns_exit_code_2_on_redaction_violation() {
     fs::create_dir_all(&run_dir).unwrap();
 
     // Write an unredacted JSONL line with a secret-like token and billed_actual directly to disk.
-    let bad_event = r#"{"schema_version":1,"ingest_event_id":"bad:1","native_event_id":null,"run_id":"run_01k6z8f7q2w9x4m3n5p6q7r8s9","recorded_at_ms":1712000000000,"event_type":"run_ended","status":"failed","ended_at_ms":1712000005000,"run_wall_time_ms":5000,"cost_usd":1.23,"cost_basis":"billed_actual","provenance":{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"leaked sk-1234567890abcdefghij","adapter_version":"0.2.0"}}"#;
+    let bad_event = r#"{"schema_version":2,"ingest_event_id":"bad:1","native_event_id":null,"run_id":"run_01k6z8f7q2w9x4m3n5p6q7r8s9","recorded_at_ms":1712000000000,"event_type":"run_ended","status":"failed","ended_at_ms":1712000005000,"run_wall_time_ms":5000,"cost_usd":1.23,"cost_basis":"billed_actual","provenance":{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"leaked sk-1234567890abcdefghij","adapter_version":"0.2.0"}}"#;
     fs::write(
         run_dir.join("run_01k6z8f7q2w9x4m3n5p6q7r8s9.jsonl"),
         format!("{bad_event}\n"),
@@ -381,10 +414,16 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
     let db_path = tmp.join("persisted.sqlite");
     let data_repo = tmp.join("data-repo");
     let run_id = "run_01k6z8f7q2w9x4m3n5p6q7r8s9";
+    let cli_key = |event| RecordKey::ArtCli {
+        run: run_id.to_owned(),
+        event,
+    };
+    let anchor = PublicAnchor::derive("codex_cli_jsonl", "thread_persist");
+    let execution = ExecutionDigest::derive("codex_cli_jsonl", "exec_persist");
 
     let started = EventEnvelope {
-        schema_version: SCHEMA_VERSION,
-        ingest_event_id: "persist:start".to_string(),
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: cli_key(ArtCliEvent::RunStarted).encode(),
         native_event_id: None,
         run_id: run_id.to_string(),
         recorded_at_ms: Some(1_000),
@@ -401,6 +440,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             provenance: Provenance {
                 source: "art_cli".to_string(),
                 producer_instance_id: run_id.to_string(),
+                source_anchor: None,
                 metric_mode: MetricMode::Delta,
                 scope: MetricScope::RunSelf,
                 completeness: Completeness::Complete,
@@ -413,14 +453,19 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
     let make_cumulative_req = |idx: u32, ts_ms: i64, inp: u64, outp: u64| {
         let mut dims = BTreeMap::new();
         dims.insert("model".to_string(), "openai/gpt-5.4".to_string());
+        let key = RecordKey::CodexCli {
+            anchor: anchor.clone(),
+            execution: execution.clone(),
+            ordinal: u64::from(idx),
+        };
         EventEnvelope {
-            schema_version: SCHEMA_VERSION,
-            ingest_event_id: format!("persist:req:{idx}"),
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
             native_event_id: None,
             run_id: run_id.to_string(),
             recorded_at_ms: Some(ts_ms),
             payload: EventPayload::RequestCompleted {
-                request_id: format!("{run_id}:req_{idx}"),
+                request_id: key.entity(run_id),
                 native_message_id: None,
                 model_id: "openai/gpt-5.4".to_string(),
                 raw_model_id: "gpt-5.4".to_string(),
@@ -433,6 +478,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
                 started_at_ms: Some(ts_ms - 500),
                 ended_at_ms: Some(ts_ms),
                 request_latency_ms: Some(500),
+                run_duration_ms: None,
                 run_api_duration_ms: None,
                 usage: NormalizedUsage {
                     input_tokens: Some(inp),
@@ -440,22 +486,24 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
                     cache_read_input_tokens: Some(0),
                     cache_write_input_tokens: Some(0),
                     reasoning_output_tokens: Some(0),
+                    uncached_input_tokens: None,
                 },
                 raw_usage: None,
                 cost_usd: None,
                 cost_basis: None,
                 counter_stream: Some(Box::new(CounterStreamKey {
-                    source: "codex".to_string(),
-                    producer_instance_id: "proc_1".to_string(),
+                    source: "codex_cli_jsonl".to_string(),
+                    source_anchor: anchor.to_string(),
                     scope: "session_total".to_string(),
-                    owner_id: "sess_persist".to_string(),
+                    owner_id: anchor.to_string(),
                     metric_name: "token.usage".to_string(),
                     dimensions_canonical: dims,
                     counter_start_time: "1000".to_string(),
                 })),
                 provenance: Provenance {
-                    source: "codex".to_string(),
+                    source: "codex_cli_jsonl".to_string(),
                     producer_instance_id: "proc_1".to_string(),
+                    source_anchor: Some(anchor.to_string()),
                     metric_mode: MetricMode::CumulativeSnapshot,
                     scope: MetricScope::SessionTotal,
                     completeness: Completeness::Complete,
@@ -469,8 +517,8 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
     let req1 = make_cumulative_req(1, 2_000, 1_000, 200);
     let req2 = make_cumulative_req(2, 3_000, 1_600, 450);
     let ended = EventEnvelope {
-        schema_version: SCHEMA_VERSION,
-        ingest_event_id: "persist:end".to_string(),
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: cli_key(ArtCliEvent::RunEnded).encode(),
         native_event_id: None,
         run_id: run_id.to_string(),
         recorded_at_ms: Some(4_000),
@@ -486,6 +534,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             provenance: Provenance {
                 source: "art_cli".to_string(),
                 producer_instance_id: run_id.to_string(),
+                source_anchor: None,
                 metric_mode: MetricMode::Delta,
                 scope: MetricScope::RunSelf,
                 completeness: Completeness::Complete,
@@ -562,6 +611,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     fs::write(
         &log_120,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_120"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -572,6 +623,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     fs::write(
         &log_165,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_165"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000020000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":165,"cached_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -611,6 +664,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_120",
             "--file",
             log_120.to_str().unwrap(),
         ],
@@ -660,6 +715,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--file",
             log_165.to_str().unwrap(),
         ],
@@ -689,6 +746,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_120",
             "--run",
             &run_1,
             "--year-month",
@@ -704,7 +763,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     let lines_after = fs::read_to_string(&run_1_file).unwrap().lines().count();
     assert_eq!(lines_before, lines_after);
 
-    // Re-import Run 2's log with explicit --producer-id twice: second call skips duplicate.
+    // Re-import Run 2's log with an explicit --producer-id: the producer is
+    // provenance only, so the upstream records are duplicates both times.
     let out = run_art(
         &git_repo,
         &config_path,
@@ -712,6 +772,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--run",
             &run_2,
             "--year-month",
@@ -724,7 +786,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     );
     assert!(out.status.success());
     let exp_1: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(exp_1["events_written"], 1);
+    assert_eq!(exp_1["events_written"], 0);
+    assert_eq!(exp_1["events_skipped_duplicate"], 1);
 
     let out = run_art(
         &git_repo,
@@ -733,6 +796,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--run",
             &run_2,
             "--year-month",
@@ -768,8 +833,8 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 2);
-    // 120 (run 1) + 165 (run 2 default) + 165 (run 2 explicit-proc-2) = 450
-    assert_eq!(task_json["input_tokens"], 450);
+    // 120 (run 1) + 165 (run 2); the explicit producer re-import adds nothing.
+    assert_eq!(task_json["input_tokens"], 285);
 }
 
 #[test]
@@ -810,6 +875,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     fs::write(
         &log_120,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_120"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -820,6 +887,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     fs::write(
         &log_165,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_165"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000020000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":165,"cached_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -860,6 +929,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_120",
             "--file",
             log_120.to_str().unwrap(),
         ],
@@ -878,6 +949,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--file",
             log_165.to_str().unwrap(),
         ],
@@ -903,7 +976,10 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     let bytes_after_two = fs::read(&run_file).unwrap();
 
     // 2. Re-importing either log with default flags reuses persisted producer_id and is a byte-exact no-op.
-    for (log_path, expected_prod) in [(&log_120, &prod_a), (&log_165, &prod_b)] {
+    for (log_path, expected_prod, execution) in [
+        (&log_120, &prod_a, "exec-log_120"),
+        (&log_165, &prod_b, "exec-log_165"),
+    ] {
         let out = run_art(
             &git_repo,
             &config_path,
@@ -911,6 +987,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
                 "--json",
                 "ingest",
                 "codex",
+                "--execution-id",
+                execution,
                 "--run",
                 &run_id,
                 "--year-month",
@@ -944,7 +1022,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     assert_eq!(task_json["total_runs"], 1);
     assert_eq!(task_json["input_tokens"], 285);
 
-    // 4. Conflict detection: reusing prod_a with DIFFERENT content (log_165) must fail with exit code 2!
+    // 4. The producer never enters identity: reusing prod_a for log_165 replays
+    //    log_165's own records as duplicates.
     let out = run_art(
         &git_repo,
         &config_path,
@@ -952,6 +1031,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--run",
             &run_id,
             "--year-month",
@@ -962,19 +1043,18 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
             log_165.to_str().unwrap(),
         ],
     );
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "expected exit code 2 on ingest_event_id content conflict, got {:?}, stderr={}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{out:?}");
+    let reused: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reused["events_written"], 0);
+    assert_eq!(reused["events_skipped_duplicate"], 1);
     assert_eq!(fs::read(&run_file).unwrap(), bytes_after_two);
 
     // 5. Overwriting log_120 in place with different content and re-importing must also fail with exit code 2!
     fs::write(
         &log_120,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_120"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":999,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -987,6 +1067,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
             "--json",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_120",
             "--run",
             &run_id,
             "--year-month",
@@ -1060,6 +1142,8 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
     fs::write(
         &log_165,
         concat!(
+            r#"{"type":"thread.started","thread_id":"th_165"}"#,
+            "\n",
             r#"{"timestamp_ms":1712000020000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":165,"cached_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}"#,
             "\n"
         ),
@@ -1082,6 +1166,8 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
             "demo",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--file",
             log_165.to_str().unwrap(),
         ],
@@ -1113,6 +1199,8 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
             "demo",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--file",
             log_165.to_str().unwrap(),
         ],
@@ -1138,6 +1226,8 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
             "demo",
             "ingest",
             "codex",
+            "--execution-id",
+            "exec-log_165",
             "--file",
             log_165.to_str().unwrap(),
         ],
@@ -1227,7 +1317,7 @@ fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
     let config_path = root.join("art-config.json");
     let db_path = root.join("telemetry.db");
 
-    let transcript_path = root.join("transcript_full.jsonl");
+    let transcript_path = antigravity_transcript(&root, "conv-main");
     let transcript = concat!(
         r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T02:39:30Z","content":"<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Medium).\n</USER_SETTINGS_CHANGE>"}"#,
         "\n",
@@ -1417,7 +1507,7 @@ fn antigravity_growing_transcript_incremental_ingest_matches_full_ingest() {
     let step4_gen = r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:40Z","content":"Created At: 2026-12-04T11:39:40+09:00\nCompleted At: 2026-12-04T11:39:40+09:00\nOK"}"#;
     let step5_gen = r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T02:39:40Z","content":"Created At: 2026-12-04T11:39:40+09:00\nCompleted At: 2026-12-04T11:39:45+09:00\nCommand exited with code 0."}"#;
 
-    let growing_path = root.join("growing.jsonl");
+    let growing_path = antigravity_transcript(&root, "conv-growing");
 
     // Start Run A (incremental growing)
     let out = run_art(
@@ -1617,8 +1707,8 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
     let config_path = root.join("art-config.json");
     let db_path = root.join("telemetry.db");
 
-    let file_a = root.join("part_a.jsonl");
-    let file_b = root.join("part_b.jsonl");
+    let file_a = antigravity_transcript(&root, "conv-a");
+    let file_b = antigravity_transcript(&root, "conv-b");
     fs::write(
         &file_a,
         concat!(
@@ -1703,7 +1793,7 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
     assert!(out.status.success());
 
     // Run 2：缺失 input_tokens 但有 cache_read_tokens=500 -> 必须降级为 partial / uncertain_coverage
-    let file_missing = root.join("missing_input.jsonl");
+    let file_missing = antigravity_transcript(&root, "conv-missing");
     fs::write(
         &file_missing,
         concat!(
@@ -1839,4 +1929,123 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
     assert_eq!(missing_json["output_tokens"], 100);
     assert_eq!(missing_json["complete_runs"], 0);
     assert_eq!(missing_json["uncertain_coverage"], true);
+}
+
+/// The conversation directory anchors a transcript however the path is spelled,
+/// and an explicit anchor can only agree with it.
+#[test]
+fn antigravity_anchor_comes_from_the_resolved_conversation_directory() {
+    let root = temp_dir("antigravity-anchor");
+    let config = root.join("config.json");
+    let transcript = antigravity_transcript(&root, "conv-a");
+    let line = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":10,"output_tokens":2}"#;
+    fs::write(&transcript, format!("{line}\n")).unwrap();
+    let logs = transcript.parent().unwrap();
+    let inspect = |cwd: &Path, file: &str, extra: &[&str]| {
+        let mut args = vec!["--json", "ingest", "inspect", "antigravity", "--file", file];
+        args.extend_from_slice(extra);
+        run_art(cwd, &config, &args)
+    };
+    let absolute = inspect(&root, transcript.to_str().unwrap(), &[]);
+    assert!(absolute.status.success(), "{absolute:?}");
+    let relative = inspect(logs, "transcript_full.jsonl", &[]);
+    assert!(relative.status.success(), "{relative:?}");
+    let events = |out: &std::process::Output| -> Value {
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["events"].clone()
+    };
+    assert_eq!(events(&absolute), events(&relative));
+    let matching = inspect(
+        logs,
+        "transcript_full.jsonl",
+        &["--source-anchor", "conv-a"],
+    );
+    assert!(matching.status.success(), "{matching:?}");
+
+    let mismatch = inspect(
+        &root,
+        transcript.to_str().unwrap(),
+        &["--source-anchor", "conv-b"],
+    );
+    assert_eq!(mismatch.status.code(), Some(2), "{mismatch:?}");
+    let err: Value = serde_json::from_slice(&mismatch.stderr).unwrap();
+    assert_eq!(err["kind"], "validation");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap()
+            .contains("source_anchor_mismatch")
+    );
+
+    // A copy outside the layout needs, and accepts, an explicit anchor.
+    let copy = root.join("copy.jsonl");
+    fs::copy(&transcript, &copy).unwrap();
+    let missing = inspect(&root, "copy.jsonl", &[]);
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    let explicit = inspect(&root, "copy.jsonl", &["--source-anchor", "conv-b"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+
+    // An unreadable file is a runtime error before any anchor check.
+    let absent = logs.join("transcript.jsonl");
+    let absent = inspect(
+        &root,
+        absent.to_str().unwrap(),
+        &["--source-anchor", "conv-b"],
+    );
+    assert_eq!(absent.status.code(), Some(1), "{absent:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn append_event_to_run_file(
+    root: &std::path::Path,
+    repo: &str,
+    month: &str,
+    event: &agent_run_tracker::schema::EventEnvelope,
+) -> Result<std::path::PathBuf, String> {
+    agent_run_tracker::write::DataRepo::new(root)
+        .append(
+            agent_run_tracker::write::RunRef {
+                repo,
+                month,
+                run_id: &event.run_id,
+            },
+            std::slice::from_ref(event),
+        )
+        .map(|report| report.path)
+        .map_err(String::from)
+}
+
+#[test]
+fn a_db_path_that_is_not_an_art_cache_keeps_its_bytes() {
+    let root = temp_dir("db-not-cache");
+    let git_repo = root.join("work-repo");
+    fs::create_dir_all(&git_repo).unwrap();
+    init_empty_repo(&git_repo);
+    let data_repo = root.join("data-repo");
+    fs::create_dir_all(data_repo.join("data/v1/repos/demo")).unwrap();
+    let config_path = root.join("art-config.json");
+    // A Run file passed as the cache by mistake.
+    let mistaken = root.join("run.jsonl");
+    let bytes = br#"{"schema_version":2,"ingest_event_id":"x"}
+"#;
+    fs::write(&mistaken, bytes).unwrap();
+    for command in [&["sync", "rebuild"][..], &["report", "task", "t"][..]] {
+        let mut args = vec![
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+        ];
+        args.extend_from_slice(command);
+        args.extend(["--db", mistaken.to_str().unwrap()]);
+        let out = run_art(&git_repo, &config_path, &args);
+        assert!(!out.status.success(), "{command:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("不是 ART 创建的"),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(&mistaken).unwrap(), bytes, "{command:?}");
+    }
+    let _ = fs::remove_dir_all(&root);
 }

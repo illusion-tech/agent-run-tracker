@@ -4,7 +4,7 @@
 //! 活动运行指针保存在 `.git/` 内部，天然不被 Git 跟踪，且多个 Git worktree 并行运行
 //! 多个 Agent 时彼此隔离、互不串号。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
@@ -304,26 +304,6 @@ pub fn resolve_or_prepare_producer_id(
     let ulid_part = generate_run_id()?;
     let suffix = ulid_part.strip_prefix("run_").unwrap_or(&ulid_part);
     Ok((format!("prod_{suffix}"), true))
-}
-
-/// Find private Desktop source associations across Runs, including those
-/// created by versions that only recorded the default Codex producer.
-///
-/// # Errors
-/// Returns an error if the source path or private registry cannot be read.
-pub fn codex_source_producers(source_file: &Path) -> Result<BTreeSet<String>, String> {
-    let source_path = canonical_source_file(source_file)?;
-    let source_path = source_path.to_string_lossy();
-    let registry = load_producer_registry(&producer_registry_path()?)?;
-    Ok(registry
-        .into_iter()
-        .filter_map(|(key, producer)| {
-            let mut parts = key.splitn(3, '|');
-            let (_, adapter, path) = (parts.next()?, parts.next()?, parts.next()?);
-            (path == source_path && (adapter == "codex" || adapter.starts_with("codex-desktop:")))
-                .then_some(producer)
-        })
-        .collect())
 }
 
 /// 将新分配的 `producer_instance_id` 持久化到本地 `producers.json`（单写者锁 + 同目录原子替换），供后续重导沿用。
