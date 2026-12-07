@@ -14,7 +14,7 @@
 //!   消息，同一消息在其 Run 内只计一次。
 //! - 仅将 `assistant` 内容块中的 `tool_use`（匹配 `user` 的 `tool_result`）计为真实工具调用，
 //!   跳过 `thinking`、`text`、`system/init`、`rate_limit_event` 等非工具事件，绝不泄露本地路径或正文。
-//! - 显式区分 `scope = RunSelf`（本轮顶层循环）与 `scope = RunTree`（子 Agent 的用量）。
+//! - 显式区分 `scope = RunSelf`（本轮顶层循环）与 `scope = RunTree`（含子 Agent 的用量）。
 //! - 身份取自原生事件 `uuid`、`message.id` 与 `tool_use` ID；缺少原生 ID 的记录以源锚点
 //!   （上游 `session_id` 或显式 `--source-anchor`）加逻辑记录序号标识，不含 producer 与字节偏移。
 
@@ -274,6 +274,12 @@ fn claude_usage(
 /// - the last streamed usage of each message: of a subagent, which `usage`
 ///   does not count, and of the top-level loop, which proves field by field
 ///   a lower bound of `usage`;
+/// - `model_usage_since_last_result` states each model's usage and cost
+///   since the previous summary of the process, subagents included;
+/// - `modelUsage` and `total_cost_usd` are running totals of the call,
+///   subagents included, carried over when a session resumes; they are
+///   published as cumulative readings beside any delta, each under a fact
+///   of its own;
 /// - the timestamp, `duration_ms` and `duration_api_ms` are kept as stated.
 struct SummaryRecord {
     part: SummaryPart,
@@ -283,6 +289,7 @@ struct SummaryRecord {
     model: Option<String>,
     usage: NormalizedUsage,
     raw_usage: Value,
+    cost_usd: Option<f64>,
     ended_at_ms: Option<i64>,
     duration_ms: Option<u64>,
     api_duration_ms: Option<u64>,
@@ -296,6 +303,7 @@ impl SummaryRecord {
             model: None,
             usage: NormalizedUsage::default(),
             raw_usage: Value::Null,
+            cost_usd: None,
             ended_at_ms: None,
             duration_ms: None,
             api_duration_ms: None,
@@ -313,6 +321,7 @@ impl SummaryRecord {
                 (F::CacheWrite, u.cache_write_input_tokens.is_some()),
                 (F::Output, u.output_tokens.is_some()),
                 (F::Reasoning, u.reasoning_output_tokens.is_some()),
+                (F::Cost, self.cost_usd.is_some()),
                 (F::Timestamp, self.ended_at_ms.is_some()),
                 (F::Duration, self.duration_ms.is_some()),
                 (F::ApiDuration, self.api_duration_ms.is_some()),
@@ -335,6 +344,18 @@ impl SummaryRecord {
     }
 }
 
+/// The token usage a `modelUsage` entry states.
+fn model_entry_usage(entry: &Value) -> (NormalizedUsage, Value) {
+    let field = |name: &str| entry.get(name).and_then(Value::as_u64);
+    claude_usage(
+        field("inputTokens"),
+        field("cacheReadInputTokens"),
+        field("cacheCreationInputTokens"),
+        field("outputTokens"),
+        field("thinkingTokens"),
+    )
+}
+
 /// The records of one stream summary, each stating only what upstream
 /// discloses: one record per fact it states. A summary that discloses no
 /// token field publishes no token record.
@@ -355,6 +376,39 @@ fn summary_records(obj: &Value, ts_ms: Option<i64>) -> Vec<SummaryRecord> {
         if turn.has_tokens() {
             out.push(turn);
         }
+    }
+    // Per model: the delta since the previous summary, and the running
+    // totals, each a fact of its own.
+    for (name, part, at) in [
+        (
+            "model_usage_since_last_result",
+            SummaryPart::Model as fn(String) -> SummaryPart,
+            None,
+        ),
+        ("modelUsage", SummaryPart::ModelTotal, ts_ms),
+    ] {
+        let Some(models) = obj.get(name).and_then(Value::as_object) else {
+            continue;
+        };
+        let mut entries: Vec<(&String, &Value)> = models.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (model, entry) in entries {
+            let mut record =
+                SummaryRecord::new(part(model.clone())).with_usage(model_entry_usage(entry));
+            record.cost_usd = entry.get("costUSD").and_then(Value::as_f64);
+            if !record.has_tokens() && record.cost_usd.is_none() {
+                continue;
+            }
+            // A reading is ordered by when it was written.
+            record.ended_at_ms = at;
+            out.push(record);
+        }
+    }
+    if let Some(cost) = obj.get("total_cost_usd").and_then(Value::as_f64) {
+        let mut record = SummaryRecord::new(SummaryPart::CostTotal);
+        record.cost_usd = Some(cost);
+        record.ended_at_ms = ts_ms;
+        out.push(record);
     }
     let mut time = SummaryRecord::new(SummaryPart::Time);
     time.ended_at_ms = ts_ms;
@@ -698,11 +752,48 @@ fn parse_stream_json_events(
                 for record in records {
                     record.usage.validate_subset_invariants()?;
                     let fields = record.disclosed();
-                    let model_id = record.model.clone().unwrap_or_else(|| "unknown".to_owned());
+                    let cumulative = record.part.is_cumulative();
+                    let counter_stream = if cumulative {
+                        let mut dims = BTreeMap::new();
+                        let metric = match &record.part {
+                            SummaryPart::ModelTotal(model) => {
+                                dims.insert("model".to_owned(), model.clone());
+                                "claude_code.result.model_usage"
+                            }
+                            _ => "claude_code.result.total_cost",
+                        };
+                        let owner = anchor.clone()?.to_string();
+                        Some(Box::new(CounterStreamKey {
+                            source: STREAM_JSON_SOURCE_NAME.to_string(),
+                            source_anchor: owner.clone(),
+                            scope: "run_tree".to_string(),
+                            owner_id: owner,
+                            metric_name: metric.to_string(),
+                            dimensions_canonical: dims,
+                            counter_start_time: "0".to_string(),
+                        }))
+                    } else {
+                        None
+                    };
+                    let model_id = match &record.part {
+                        SummaryPart::Model(model) | SummaryPart::ModelTotal(model) => model.clone(),
+                        _ => record.model.clone().unwrap_or_else(|| "unknown".to_owned()),
+                    };
                     let scope = match record.part {
                         SummaryPart::Turn => MetricScope::RunSelf,
                         SummaryPart::Message(_) if !record.subagent => MetricScope::RunSelf,
                         _ => MetricScope::RunTree,
+                    };
+                    // A cumulative reading of a summary never states where
+                    // its counter started: a resumed session carries the
+                    // totals of earlier processes.
+                    let (completeness, gap_reason) = if cumulative {
+                        (
+                            Completeness::Partial,
+                            Some("unknown_initial_baseline".to_string()),
+                        )
+                    } else {
+                        (Completeness::Complete, None)
                     };
                     let key = RecordKey::ClaudeStream(ClaudeRecord::Summary {
                         locator: located.clone(),
@@ -730,17 +821,21 @@ fn parse_stream_json_events(
                             usage: record.usage,
                             raw_usage: (!record.raw_usage.is_null())
                                 .then(|| Box::new(record.raw_usage)),
-                            cost_usd: None,
-                            cost_basis: None,
-                            counter_stream: None,
+                            cost_usd: record.cost_usd,
+                            cost_basis: record.cost_usd.map(|_| CostBasis::SdkEstimated),
+                            counter_stream,
                             provenance: Provenance {
                                 source: STREAM_JSON_SOURCE_NAME.to_string(),
                                 producer_instance_id: producer_instance_id.to_string(),
                                 source_anchor: public_anchor.clone(),
-                                metric_mode: MetricMode::Delta,
+                                metric_mode: if cumulative {
+                                    MetricMode::CumulativeSnapshot
+                                } else {
+                                    MetricMode::Delta
+                                },
                                 scope,
-                                completeness: Completeness::Complete,
-                                gap_reason: None,
+                                completeness,
+                                gap_reason,
                                 adapter_version: ADAPTER_VERSION.to_string(),
                             },
                         },

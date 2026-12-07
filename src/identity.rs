@@ -34,12 +34,18 @@ pub enum TreeRecords {
     /// They summarize usage that `run_self` records of the same anchor also
     /// report, so they replace those records in the tree usage.
     Summary,
+    /// They summarize the `run_self` records of the same observation unit
+    /// only: the per-model usage of a stream-json `result` includes the
+    /// usage of its turn's top-level loop, and no other record, such as the
+    /// finalized snapshots of a turn that reported no result.
+    Unit,
 }
 
 impl TreeRecords {
     pub fn of(source: &str) -> Self {
         match source {
             CLAUDE_OTEL => Self::Summary,
+            CLAUDE_STREAM => Self::Unit,
             _ => Self::Disjoint,
         }
     }
@@ -265,6 +271,14 @@ pub enum SummaryPart {
     /// not count, as `run_tree`; a top-level message, which the turn counts,
     /// as `run_self`.
     Message(String),
+    /// The token usage and estimated cost of one model since the previous
+    /// summary of the process, subagents included, as a delta.
+    Model(String),
+    /// The running totals of one model over the call, subagents included,
+    /// as a cumulative reading.
+    ModelTotal(String),
+    /// The estimated cost of the whole call, as a cumulative reading.
+    CostTotal,
     /// When the unit was written, how long it took and its API duration.
     Time,
 }
@@ -275,14 +289,27 @@ impl SummaryPart {
         use SummaryField as F;
         match self {
             Self::Turn | Self::Message(_) => SummaryField::TOKENS.contains(&field),
+            Self::Model(_) => SummaryField::TOKENS.contains(&field) || field == F::Cost,
+            Self::ModelTotal(_) => {
+                SummaryField::TOKENS.contains(&field) || matches!(field, F::Cost | F::Timestamp)
+            }
+            Self::CostTotal => matches!(field, F::Cost | F::Timestamp),
             Self::Time => matches!(field, F::Timestamp | F::Duration | F::ApiDuration),
         }
+    }
+
+    /// Whether records of this part are cumulative readings of a counter.
+    pub fn is_cumulative(&self) -> bool {
+        matches!(self, Self::ModelTotal(_) | Self::CostTotal)
     }
 
     fn segments(&self) -> Vec<String> {
         match self {
             Self::Turn => vec!["turn".into()],
             Self::Message(id) => vec!["message".into(), escape(id)],
+            Self::Model(model) => vec!["model".into(), escape(model)],
+            Self::ModelTotal(model) => vec!["model_total".into(), escape(model)],
+            Self::CostTotal => vec!["cost_total".into()],
             Self::Time => vec!["time".into()],
         }
     }
@@ -741,6 +768,11 @@ fn decode_claude(
             [] => return Ok(ClaudeRecord::Event { locator }),
             ["turn", fields] if stream => (SummaryPart::Turn, fields),
             ["message", id, fields] if stream => (SummaryPart::Message(unescape(id)?), fields),
+            ["model", model, fields] if stream => (SummaryPart::Model(unescape(model)?), fields),
+            ["model_total", model, fields] if stream => {
+                (SummaryPart::ModelTotal(unescape(model)?), fields)
+            }
+            ["cost_total", fields] if stream => (SummaryPart::CostTotal, fields),
             ["time", fields] if stream => (SummaryPart::Time, fields),
             _ => return Err(grammar(value, "Claude 记录")),
         };
@@ -885,16 +917,21 @@ mod tests {
             },
             RecordKey::ClaudeStream(ClaudeRecord::Summary {
                 locator: Locator::Native("E:anchor%".into()),
-                part: SummaryPart::Turn,
-                fields: Disclosed::of([SummaryField::Uncached, SummaryField::Output]),
+                part: SummaryPart::Model("claude:x".into()),
+                fields: Disclosed::of([SummaryField::Uncached, SummaryField::Cost]),
             }),
             RecordKey::ClaudeStream(ClaudeRecord::Summary {
                 locator: Locator::Ordinal {
                     anchor: anchor(),
                     ordinal: 3,
                 },
-                part: SummaryPart::Time,
-                fields: Disclosed::of([SummaryField::Timestamp]),
+                part: SummaryPart::CostTotal,
+                fields: Disclosed::of([SummaryField::Cost]),
+            }),
+            RecordKey::ClaudeStream(ClaudeRecord::Summary {
+                locator: Locator::Native("E".into()),
+                part: SummaryPart::ModelTotal("m".into()),
+                fields: Disclosed::of([SummaryField::Output, SummaryField::Timestamp]),
             }),
             RecordKey::ClaudeStream(ClaudeRecord::Summary {
                 locator: Locator::Native("E".into()),

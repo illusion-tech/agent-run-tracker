@@ -43,19 +43,19 @@ fn exact(s: &TaskSummary) -> (Option<u64>, Option<u64>) {
 }
 
 const FIRST: &str = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M1","model":"claude","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}}"#;
-const RESULT: &str = r#"{"type":"result","uuid":"R1","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}"#;
+const RESULT: &str = r#"{"type":"result","uuid":"R1","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2},"model_usage_since_last_result":{"claude":{"inputTokens":10,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"outputTokens":2}}}"#;
 const TAIL: &str = r#"{"type":"assistant","uuid":"U2","session_id":"S","message":{"id":"M2","model":"claude","usage":{"input_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
 const CHILD: &str = r#"{"type":"assistant","uuid":"C1","session_id":"S2","message":{"id":"MC","model":"claude","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
 
 #[test]
-fn the_turn_of_a_result_and_a_child_add_up() {
+fn a_tree_record_never_lowers_what_its_children_prove() {
     let (parent, child) = (run(1), run(2));
     let parent_log = log(&parent, None, &[FIRST, RESULT, TAIL]);
     let child_log = log(&child, None, &[CHILD]);
     let root = started(&parent, "t");
     let under = started_under(&child, Some(&parent), "t");
 
-    // No child: the turn and the message after it.
+    // No child: the tree records are the only description.
     let alone = project(&[std::slice::from_ref(&root), &parent_log]);
     assert_eq!(observed(&alone), (Some(14), Some(5)));
     assert_eq!(exact(&alone), (Some(14), Some(5)));
@@ -65,13 +65,17 @@ fn the_turn_of_a_result_and_a_child_add_up() {
     assert_eq!(observed(&silent), (Some(14), Some(5)));
     assert_eq!(exact(&silent), (Some(14), Some(5)));
 
-    // The turn counts only the parent's own loop, so a child with usage
-    // adds beside it.
+    // A child with usage may or may not be inside the tree records: the
+    // observed value keeps the larger lower bound, the complete one is
+    // unknown. The tree record of the result states no more than its own
+    // turn, so the child adds beside it.
     let both = project(&[&[root, under], &parent_log, &child_log]);
     assert_eq!(observed(&both), (Some(15), Some(6)));
-    assert_eq!(exact(&both), (Some(15), Some(6)));
+    assert_eq!(exact(&both), (None, None));
     assert!(
-        !has(&both, "partial_subtree_coverage"),
+        both.coverage_warnings
+            .iter()
+            .any(|w| w.contains("partial_subtree_coverage")),
         "{:?}",
         both.coverage_warnings
     );
@@ -177,8 +181,8 @@ fn a_session_seen_only_in_a_later_turn_changes_no_report() {
     append(&grown, "demo", &a, &parse(&prefix, false)).unwrap();
     let report = append(&grown, "demo", &a, &parse(&whole, true)).unwrap();
     assert_eq!(
-        report.written, 4,
-        "the evidence of the turn, its message and the times, and the tail"
+        report.written, 5,
+        "the evidence of the turn, its message, the model and the times, and the tail"
     );
     assert_eq!(
         append(&grown, "demo", &a, &parse(&whole, true))
@@ -536,20 +540,23 @@ fn a_record_that_states_no_tokens_never_hides_a_run_summary() {
     let summary = [ended(&a, 5000, false, (7, 2))];
     let alone = project(&[&head, &summary]);
     assert_eq!(exact(&alone), (Some(7), Some(2)));
-    // A summary that states only its times, ended before the Run.
-    let times = requests(log(
+    // A summary that states only its cost, ended before the Run.
+    let cost = requests(log(
         &a,
         None,
         &[
-            r#"{"type":"result","uuid":"R5","session_id":"S","written_at":"2026-12-03T12:00:01.000Z","duration_ms":10,"duration_api_ms":4}"#,
+            r#"{"type":"result","uuid":"R5","session_id":"S","written_at":"2026-12-03T12:00:01.000Z","duration_ms":10,"total_cost_usd":2}"#,
         ],
     ));
     for (label, s) in [
-        ("times after", project(&[&head, &summary, &times])),
-        ("times before", project(&[&head, &times, &summary])),
+        ("cost after", project(&[&head, &summary, &cost])),
+        ("cost before", project(&[&head, &cost, &summary])),
     ] {
         assert_eq!(exact(&s), (Some(7), Some(2)), "{label}");
-        assert_eq!(s.observed_estimated_cost_usd, None, "{label}");
+        // A running total of a call whose start is unknown proves no cost
+        // of its own beyond zero.
+        assert_eq!(s.observed_estimated_cost_usd, Some(0.0), "{label}");
+        assert_eq!(s.estimated_cost_usd, None, "{label}");
     }
     // Records that state more than the summary contradict it.
     let more = record(&a, Some("s"), "O", false, (10, 2), 4000);
@@ -960,22 +967,9 @@ fn each_metric_is_covered_by_its_own_evidence() {
             r#"{"event_id":"P","message_id":"P","model":"claude","uncached_input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"includes_subagents":false,"is_cumulative":false,"ended_at_ms":100,"estimated_cost_usd":0.5}"#,
         ],
     );
-    // The child's request states its cost; its summary states its API
-    // duration.
-    let mut child_result = log(
-        &child,
-        Some("c"),
-        &[
-            r#"{"event_id":"C","message_id":"C","model":"claude","uncached_input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"includes_subagents":false,"is_cumulative":false,"ended_at_ms":100,"estimated_cost_usd":2}"#,
-        ],
-    );
-    child_result.extend(requests(log(
-        &child,
-        None,
-        &[
-            r#"{"type":"result","uuid":"CR","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_api_ms":17}"#,
-        ],
-    )));
+    let child_line = result_line("CR", 5, Some((5, 1)), &[("m", 5, 1, 2.0)])
+        .replace(r#""written_at""#, r#""duration_api_ms":17,"written_at""#);
+    let child_result = requests(log(&child, None, &[&child_line]));
     let metrics = |s: &TaskSummary| {
         (
             observed(s),
@@ -1004,6 +998,40 @@ fn each_metric_is_covered_by_its_own_evidence() {
         (Some(2.5), None)
     );
 
+    // A tree cost of the parent may cover the child's cost, with or without
+    // the parent's tokens: the two are alternatives, never $3.
+    let (parent, child) = (run(46), run(47));
+    let head = [
+        started(&parent, "t"),
+        started_under(&child, Some(&parent), "t"),
+    ];
+    let cost_of = |run: &str, uuid: &str, entry: &str| {
+        requests(log(
+            run,
+            None,
+            &[&format!(
+                r#"{{"type":"result","uuid":"{uuid}","session_id":"S","model_usage_since_last_result":{{"m":{{{entry}}}}}}}"#
+            )],
+        ))
+    };
+    let parent_cost = cost_of(&parent, "PR", r#""costUSD":2"#);
+    let parent_tokens = cost_of(
+        &parent,
+        "PR",
+        r#""inputTokens":7,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"outputTokens":2,"costUSD":2"#,
+    );
+    let child_cost = cost_of(&child, "CC", r#""costUSD":1"#);
+    for s in [
+        project(&[&head, &parent_cost, &child_cost]),
+        project(&[&head, &parent_cost, &parent_tokens, &child_cost]),
+    ] {
+        assert_eq!(s.observed_estimated_cost_usd, Some(2.0));
+        assert_eq!(s.estimated_cost_usd, None);
+    }
+    // Alone, the parent's tree cost is complete.
+    let alone = project(&[&head, &parent_cost]);
+    assert_eq!(alone.estimated_cost_usd, Some(2.0));
+
     // In one session, a tree record that states no cost leaves the cost of
     // the request it may include as a lower bound.
     let a = run(48);
@@ -1026,9 +1054,15 @@ fn each_metric_is_covered_by_its_own_evidence() {
     }
 }
 
-/// A stream summary of Claude Code with the usage of the turn's top-level
-/// loop.
-fn result_line(uuid: &str, second: u32, turn: Option<(u64, u64)>) -> String {
+/// A stream summary of the current Claude Code: the turn's top-level loop,
+/// and per model the usage and cost since the previous summary, subagents
+/// included.
+fn result_line(
+    uuid: &str,
+    second: u32,
+    turn: Option<(u64, u64)>,
+    models: &[(&str, u64, u64, f64)],
+) -> String {
     let mut fields = vec![
         format!(r#""type":"result","uuid":"{uuid}","session_id":"S""#),
         format!(r#""written_at":"2026-12-03T12:00:{second:02}.000Z""#),
@@ -1038,7 +1072,116 @@ fn result_line(uuid: &str, second: u32, turn: Option<(u64, u64)>) -> String {
             r#""usage":{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output}}}"#
         ));
     }
+    if !models.is_empty() {
+        let entries: Vec<String> = models
+            .iter()
+            .map(|(model, input, output, cost)| {
+                format!(
+                    r#""{model}":{{"inputTokens":{input},"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"outputTokens":{output},"costUSD":{cost}}}"#
+                )
+            })
+            .collect();
+        fields.push(format!(
+            r#""model_usage_since_last_result":{{{}}}"#,
+            entries.join(",")
+        ));
+    }
     format!("{{{}}}", fields.join(","))
+}
+
+/// The same summary as an older Claude Code writes it: only running totals.
+fn cumulative_line(
+    uuid: &str,
+    second: u32,
+    turn: Option<(u64, u64)>,
+    models: &[(&str, u64, u64, f64)],
+) -> String {
+    result_line(uuid, second, turn, models).replace("model_usage_since_last_result", "modelUsage")
+}
+
+#[test]
+fn a_turn_is_inside_the_model_usage_of_its_result() {
+    let a = run(50);
+    let head = [started(&a, "t")];
+    // The top-level loop used 5/1; with its subagents, the call used 12/2.
+    let line = result_line("R1", 5, Some((5, 1)), &[("m", 12, 2, 3.0)]);
+    let records = requests(log(&a, None, &[&line]));
+    let root = temp("turn-in-model");
+    append(&root, "demo", &a, &head).unwrap();
+    append(&root, "demo", &a, &records).unwrap();
+    for (label, s) in [
+        ("projected", project(&[&head, &records])),
+        ("loaded", load(&root)),
+    ] {
+        assert_eq!(exact(&s), (Some(12), Some(2)), "{label}");
+        assert_eq!(s.estimated_cost_usd, Some(3.0), "{label}");
+        assert_eq!(s.observed_estimated_cost_usd, Some(3.0), "{label}");
+        assert!(!has(&s, "conflict"), "{label}: {:?}", s.coverage_warnings);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Without the delta, the running totals of the call are readings of a
+    // counter whose start is unknown: they prove the turn and no more.
+    let older = requests(log(
+        &a,
+        None,
+        &[&cumulative_line(
+            "R1",
+            5,
+            Some((5, 1)),
+            &[("m", 12, 2, 3.0)],
+        )],
+    ));
+    let root = temp("turn-in-total");
+    append(&root, "demo", &a, &head).unwrap();
+    append(&root, "demo", &a, &older).unwrap();
+    for (label, s) in [
+        ("projected", project(&[&head, &older])),
+        ("loaded", load(&root)),
+    ] {
+        assert_eq!(exact(&s), (None, None), "{label}");
+        assert_eq!(observed(&s), (Some(5), Some(1)), "{label}");
+        assert_eq!(s.estimated_cost_usd, None, "{label}");
+        assert_eq!(s.observed_estimated_cost_usd, Some(0.0), "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn running_totals_of_one_session_count_once() {
+    let a = run(51);
+    let head = [started(&a, "t")];
+    // Two summaries of one session: the totals grow from 5/1 and $1 to
+    // 12/2 and $3.
+    let totals = requests(log(
+        &a,
+        None,
+        &[
+            &cumulative_line("R1", 1, None, &[("m", 5, 1, 1.0)]),
+            &cumulative_line("R2", 2, None, &[("m", 12, 2, 3.0)]),
+        ],
+    ));
+    let s = project(&[&head, &totals]);
+    // The growth between them is proven; the first total may include usage
+    // of an earlier process.
+    assert_eq!(exact(&s), (None, None));
+    assert_eq!(observed(&s), (Some(7), Some(1)));
+    assert_eq!(s.estimated_cost_usd, None);
+    let cost = s.observed_estimated_cost_usd.unwrap();
+    assert!((cost - 2.0).abs() < 1e-8 && cost <= 2.0, "{cost}");
+
+    // The deltas of the current Claude Code add up exactly.
+    let deltas = requests(log(
+        &a,
+        None,
+        &[
+            &result_line("R1", 1, None, &[("m", 5, 1, 1.0)]),
+            &result_line("R2", 2, None, &[("m", 7, 1, 2.0)]),
+        ],
+    ));
+    let s = project(&[&head, &deltas]);
+    assert_eq!(exact(&s), (Some(12), Some(2)));
+    assert_eq!(s.estimated_cost_usd, Some(3.0));
 }
 
 #[test]
@@ -1050,18 +1193,17 @@ fn disclosures_of_one_fact_merge_field_by_field() {
             &a,
             None,
             &[&format!(
-                r#"{{"type":"result","uuid":"R1","session_id":"S","usage":{{{entry}}}}}"#
+                r#"{{"type":"result","uuid":"R1","session_id":"S","model_usage_since_last_result":{{"m":{{{entry}}}}}}}"#
             )],
         ))
     };
-    // The cache reads first, the uncached input later, and an explicit zero
-    // output last.
-    let cached = copy(r#""cache_read_input_tokens":3"#);
-    let input = copy(r#""input_tokens":5"#);
-    let output = copy(r#""output_tokens":0"#);
+    // The cost first, the input later, and an explicit zero output last.
+    let cost = copy(r#""costUSD":2"#);
+    let input = copy(r#""inputTokens":5"#);
+    let output = copy(r#""outputTokens":0"#);
     for (label, order) in [
-        ("cache reads first", vec![&cached, &input, &output]),
-        ("output first", vec![&output, &input, &cached]),
+        ("cost first", vec![&cost, &input, &output]),
+        ("output first", vec![&output, &input, &cost]),
     ] {
         let root = temp("fact-fields");
         append(&root, "demo", &a, &head).unwrap();
@@ -1076,7 +1218,8 @@ fn disclosures_of_one_fact_merge_field_by_field() {
                 project(&batches)
             }),
         ] {
-            assert_eq!(s.observed_input_tokens, Some(8), "{label} {how}");
+            assert_eq!(s.estimated_cost_usd, Some(2.0), "{label} {how}");
+            assert_eq!(s.observed_input_tokens, Some(5), "{label} {how}");
             assert_eq!(s.output_tokens, Some(0), "{label} {how}");
             assert!(
                 !has(&s, "conflict"),
@@ -1087,14 +1230,15 @@ fn disclosures_of_one_fact_merge_field_by_field() {
         let _ = std::fs::remove_dir_all(&root);
     }
     // A copy that states another input conflicts on that field only.
-    let other = copy(r#""input_tokens":6,"output_tokens":0"#);
+    let other = copy(r#""inputTokens":6,"outputTokens":0"#);
     let root = temp("fact-conflict");
     append(&root, "demo", &a, &head).unwrap();
     append(&root, "demo", &a, &input).unwrap();
     let err = append(&root, "demo", &a, &other).unwrap_err();
     assert!(err.contains("fact_disclosure_conflict"), "{err}");
-    let s = project(&[&head, &input, &other]);
+    let s = project(&[&head, &input, &other, &cost]);
     assert_eq!(s.observed_input_tokens, Some(6));
+    assert_eq!(s.estimated_cost_usd, Some(2.0));
     assert!(
         has(&s, "fact_disclosure_conflict"),
         "{:?}",
@@ -1107,10 +1251,10 @@ fn disclosures_of_one_fact_merge_field_by_field() {
 fn copies_that_state_more_or_fewer_times_describe_the_same_facts() {
     let a = run(53);
     let head = [started(&a, "t")];
-    // Both copies state the time and the duration; the second also states
-    // the API duration and the usage.
-    let brief = r#"{"type":"result","uuid":"R4","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000}"#;
-    let full = r#"{"type":"result","uuid":"R4","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":17,"usage":{"input_tokens":11,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}"#;
+    // Both copies state the time, the duration and the cost; the second
+    // also states the API duration and the usage.
+    let brief = r#"{"type":"result","uuid":"R4","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"model_usage_since_last_result":{"m":{"costUSD":2}}}"#;
+    let full = r#"{"type":"result","uuid":"R4","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":17,"usage":{"input_tokens":11,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1},"model_usage_since_last_result":{"m":{"inputTokens":11,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"outputTokens":1,"costUSD":2}}}"#;
     let copy = |line: &str| requests(log(&a, None, &[line]));
     for (label, copies) in [
         ("brief first", vec![copy(brief), copy(full)]),
@@ -1122,6 +1266,7 @@ fn copies_that_state_more_or_fewer_times_describe_the_same_facts() {
     ] {
         let check = |s: &TaskSummary, how: &str| {
             assert_eq!(exact(s), (Some(11), Some(1)), "{label} {how}");
+            assert_eq!(s.estimated_cost_usd, Some(2.0), "{label} {how}");
             assert_eq!(s.run_api_duration_ms, Some(17), "{label} {how}");
             assert!(
                 !has(s, "missing_timestamp"),
@@ -1231,10 +1376,11 @@ fn a_summary_without_tokens_changes_no_request_count() {
         )
     };
     let alone = summarize(&[&head, &request]);
-    // A summary that states only its times, and an empty usage beside them.
+    // A model entry that states only its cost, and an empty usage beside
+    // the cost of the call.
     for line in [
-        r#"{"type":"result","uuid":"R1","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_api_ms":4}"#,
-        r#"{"type":"result","uuid":"R2","session_id":"S","usage":{},"duration_ms":10}"#,
+        r#"{"type":"result","uuid":"R1","session_id":"S","modelUsage":{"m":{"costUSD":2}}}"#,
+        r#"{"type":"result","uuid":"R2","session_id":"S","usage":{},"total_cost_usd":2}"#,
     ] {
         let summary = requests(log(&a, None, &[line]));
         assert_eq!(summarize(&[&head, &request, &summary]), alone, "{line}");
@@ -1245,7 +1391,7 @@ fn a_summary_without_tokens_changes_no_request_count() {
 fn summary_records_state_exactly_what_their_identity_names() {
     use agent_run_tracker::rules::record_violations;
     let a = run(57);
-    let line = result_line("R2", 5, Some((11, 1)))
+    let line = result_line("R2", 5, Some((11, 1)), &[("a", 11, 1, 2.0)])
         .replace(r#""written_at""#, r#""duration_ms":5000,"written_at""#);
     let records = requests(log(&a, None, &[&line]));
     for record in &records {
@@ -1270,21 +1416,22 @@ fn summary_records_state_exactly_what_their_identity_names() {
         change(&mut value);
         serde_json::from_value::<EventEnvelope>(value).unwrap()
     };
-    // A turn that also states a cost, a time record with tokens, and a turn
-    // or time record that also claims a message.
+    // A turn that also states a cost, a time record with tokens, a model or
+    // time record that also claims a message, and a negative cost.
     let turn_with_cost = edited(":turn:", &|v| v["cost_usd"] = 1.0.into());
     let time_with_tokens = edited(":time:", &|v| v["usage"]["output_tokens"] = 13.into());
-    let turn_with_message = edited(":turn:", &|v| v["native_message_id"] = "MX".into());
+    let model_with_message = edited(":model:", &|v| v["native_message_id"] = "MX".into());
     let time_with_message = edited(":time:", &|v| v["native_message_id"] = "MX".into());
     // No summary record states an input total, whatever its identity names.
     let time_with_input = edited(":time:", &|v| v["usage"]["input_tokens"] = 13.into());
     let turn_with_input = edited(":turn:", &|v| v["usage"]["input_tokens"] = 13.into());
+    let negative = edited(":model:", &|v| v["cost_usd"] = (-1.0).into());
     for (label, record, code) in [
         ("turn with cost", &turn_with_cost, "invalid_unit_record"),
         ("time with tokens", &time_with_tokens, "invalid_unit_record"),
         (
-            "turn with message",
-            &turn_with_message,
+            "model with message",
+            &model_with_message,
             "invalid_unit_record",
         ),
         (
@@ -1302,6 +1449,7 @@ fn summary_records_state_exactly_what_their_identity_names() {
             &turn_with_input,
             "invalid_unit_record",
         ),
+        ("negative cost", &negative, "invalid_cost"),
     ] {
         assert!(
             codes(record).contains(&code),
@@ -1311,7 +1459,7 @@ fn summary_records_state_exactly_what_their_identity_names() {
     }
     let root = temp("summary-shape");
     append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
-    for record in [turn_with_message, time_with_message] {
+    for record in [model_with_message, time_with_message] {
         let err = append(&root, "demo", &a, &[record]).unwrap_err();
         assert!(err.contains("invalid_unit_record"), "{err}");
     }
@@ -1319,13 +1467,17 @@ fn summary_records_state_exactly_what_their_identity_names() {
 }
 
 /// A stream summary of session `session` written at `second`, with any of
-/// its fields: the turn and the API duration.
+/// its fields: the turn, per-model deltas, per-model running totals, the
+/// running total cost and the API duration.
 #[derive(Default)]
 struct Summary<'a> {
     uuid: &'a str,
     session: Option<&'a str>,
     second: u32,
     turn: Option<(u64, u64)>,
+    deltas: Option<&'a str>,
+    totals: Option<&'a str>,
+    total_cost: Option<f64>,
     api: Option<u64>,
 }
 
@@ -1343,10 +1495,236 @@ impl Summary<'_> {
                 r#""usage":{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output}}}"#
             ));
         }
+        if let Some(deltas) = self.deltas {
+            fields.push(format!(r#""model_usage_since_last_result":{deltas}"#));
+        }
+        if let Some(totals) = self.totals {
+            fields.push(format!(r#""modelUsage":{totals}"#));
+        }
+        if let Some(cost) = self.total_cost {
+            fields.push(format!(r#""total_cost_usd":{cost}"#));
+        }
         if let Some(api) = self.api {
             fields.push(format!(r#""duration_api_ms":{api}"#));
         }
         format!("{{{}}}", fields.join(","))
+    }
+}
+
+/// One model entry: tokens and an optional price.
+fn model(input: u64, output: u64, cost: Option<f64>) -> String {
+    let cost = cost
+        .map(|c| format!(r#","costUSD":{c}"#))
+        .unwrap_or_default();
+    format!(
+        r#"{{"m":{{"inputTokens":{input},"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"outputTokens":{output}{cost}}}}}"#
+    )
+}
+
+fn near(value: Option<f64>, expected: f64) -> bool {
+    value.is_some_and(|v| v <= expected + 1e-12 && v > expected - 1e-8)
+}
+
+#[test]
+fn running_totals_and_deltas_of_one_result_are_facts_of_their_own() {
+    let a = run(61);
+    let head = [started(&a, "t")];
+    let totals = model(12, 2, Some(3.0));
+    let deltas = model(7, 1, Some(2.0));
+    let brief = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 5,
+        totals: Some(&totals),
+        ..Summary::default()
+    };
+    let full = Summary {
+        deltas: Some(&deltas),
+        ..brief
+    };
+    let copy = |s: &Summary| requests(log(&a, None, &[&s.line()]));
+    for (label, copies) in [
+        ("brief first", vec![copy(&brief), copy(&full)]),
+        ("full first", vec![copy(&full), copy(&brief)]),
+        ("replayed", vec![copy(&brief), copy(&full), copy(&brief)]),
+    ] {
+        let root = temp("totals-and-deltas");
+        append(&root, "demo", &a, &head).unwrap();
+        for batch in &copies {
+            append(&root, "demo", &a, batch).unwrap_or_else(|err| panic!("{label}: {err}"));
+        }
+        let batches: Vec<&[EventEnvelope]> = std::iter::once(&head[..])
+            .chain(copies.iter().map(Vec::as_slice))
+            .collect();
+        for (how, s) in [
+            ("written", load(&root)),
+            ("batches", project(&batches)),
+            ("together", project(&[&head, &copies.concat()])),
+        ] {
+            // The delta states the turn's models; the running total of a
+            // call whose start is unknown proves no more.
+            assert_eq!(exact(&s), (Some(7), Some(1)), "{label} {how}");
+            assert_eq!(s.estimated_cost_usd, Some(2.0), "{label} {how}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// The summaries of one session whose running totals grow from zero to
+/// 5/1, $1 and to 12/2, $3.
+fn growing<'a>(zero: &'a str, first: &'a str, second: &'a str) -> [Summary<'a>; 3] {
+    [
+        Summary {
+            uuid: "R0",
+            session: Some("S"),
+            second: 1,
+            totals: Some(zero),
+            total_cost: Some(0.0),
+            ..Summary::default()
+        },
+        Summary {
+            uuid: "R1",
+            session: Some("S"),
+            second: 2,
+            totals: Some(first),
+            total_cost: Some(1.0),
+            ..Summary::default()
+        },
+        Summary {
+            uuid: "R2",
+            session: Some("S"),
+            second: 3,
+            totals: Some(second),
+            total_cost: Some(3.0),
+            ..Summary::default()
+        },
+    ]
+}
+
+#[test]
+fn a_running_total_and_the_turns_it_spans_never_add_up() {
+    let a = run(62);
+    let head = [started(&a, "t")];
+    let (zero, first, second) = (
+        model(0, 0, Some(0.0)),
+        model(5, 1, Some(1.0)),
+        model(12, 2, Some(3.0)),
+    );
+    let delta = model(5, 1, Some(1.0));
+    let report = |summaries: &[Summary]| {
+        let lines: Vec<String> = summaries.iter().map(Summary::line).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        project(&[&head, &requests(log(&a, None, &lines))])
+    };
+    let check = |s: &TaskSummary, label: &str| {
+        assert_eq!(observed(s), (Some(12), Some(2)), "{label}");
+        assert_eq!(exact(s), (None, None), "{label}");
+        assert!(near(s.observed_estimated_cost_usd, 3.0), "{label}: {s:?}");
+    };
+    // Running totals alone, and with the middle summary's delta.
+    let [r0, r1, r2] = growing(&zero, &first, &second);
+    check(&report(&[r0, r1, r2]), "totals");
+    let [r0, r1, r2] = growing(&zero, &first, &second);
+    let r1 = Summary {
+        deltas: Some(&delta),
+        ..r1
+    };
+    check(&report(&[r0, r1, r2]), "with the middle delta");
+    // A middle turn that states only its own usage, inside the last total.
+    let [r0, r1, r2] = growing(&zero, &first, &second);
+    let bare = Summary {
+        turn: Some((5, 1)),
+        totals: None,
+        total_cost: None,
+        ..r1
+    };
+    let last = Summary {
+        turn: Some((7, 1)),
+        ..r2
+    };
+    let s = report(&[r0, bare, last]);
+    assert_eq!(observed(&s), (Some(12), Some(2)));
+    assert_eq!(exact(&s), (None, None));
+    // The same, with the middle total.
+    let [r0, r1, r2] = growing(&zero, &first, &second);
+    let middle = Summary {
+        turn: Some((5, 1)),
+        ..r1
+    };
+    let last = Summary {
+        turn: Some((7, 1)),
+        ..r2
+    };
+    let s = report(&[r0, middle, last]);
+    assert_eq!(observed(&s), (Some(12), Some(2)));
+}
+
+#[test]
+fn the_total_cost_and_the_model_costs_of_a_call_are_alternatives() {
+    let a = run(63);
+    let head = [started(&a, "t")];
+    let (one, three) = (model(5, 1, Some(1.0)), model(12, 2, Some(3.0)));
+    let full = |uuid, second, entry, cost| Summary {
+        uuid,
+        session: Some("S"),
+        second,
+        totals: Some(entry),
+        total_cost: Some(cost),
+        ..Summary::default()
+    };
+    let brief = |uuid, second, cost| Summary {
+        uuid,
+        session: Some("S"),
+        second,
+        total_cost: Some(cost),
+        ..Summary::default()
+    };
+    let parse = |summaries: &[Summary]| {
+        let lines: Vec<String> = summaries.iter().map(Summary::line).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        requests(log(&a, None, &lines))
+    };
+    let empty = "{}".to_owned();
+    let unpriced = model(12, 2, None);
+    for (label, batches) in [
+        (
+            "full",
+            vec![parse(&[
+                full("R1", 1, &one, 1.0),
+                full("R2", 2, &three, 3.0),
+            ])],
+        ),
+        (
+            "brief",
+            vec![parse(&[brief("R1", 1, 1.0), brief("R2", 2, 3.0)])],
+        ),
+        (
+            "full and brief copies",
+            vec![
+                parse(&[full("R1", 1, &one, 1.0), full("R2", 2, &three, 3.0)]),
+                parse(&[brief("R1", 1, 1.0), brief("R2", 2, 3.0)]),
+            ],
+        ),
+        (
+            "empty model totals",
+            vec![parse(&[
+                full("R1", 1, &empty, 1.0),
+                full("R2", 2, &empty, 3.0),
+            ])],
+        ),
+        (
+            "unpriced model totals",
+            vec![parse(&[
+                full("R1", 1, &unpriced, 1.0),
+                full("R2", 2, &unpriced, 3.0),
+            ])],
+        ),
+    ] {
+        let mut all: Vec<&[EventEnvelope]> = vec![&head];
+        all.extend(batches.iter().map(Vec::as_slice));
+        let s = project(&all);
+        assert!(near(s.observed_estimated_cost_usd, 2.0), "{label}: {s:?}");
+        assert_eq!(s.estimated_cost_usd, None, "{label}");
     }
 }
 
@@ -1355,6 +1733,7 @@ fn the_messages_of_a_turn_count_when_its_summary_states_no_turn_usage() {
     let a = run(64);
     let head = [started(&a, "t")];
     let message = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M1","model":"claude","usage":{"input_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
+    let first_total = model(7, 3, None);
     for (label, summary, complete) in [
         (
             "times only",
@@ -1363,6 +1742,17 @@ fn the_messages_of_a_turn_count_when_its_summary_states_no_turn_usage() {
                 session: Some("S"),
                 second: 5,
                 api: Some(17),
+                ..Summary::default()
+            },
+            false,
+        ),
+        (
+            "a first running total",
+            Summary {
+                uuid: "R",
+                session: Some("S"),
+                second: 5,
+                totals: Some(&first_total),
                 ..Summary::default()
             },
             false,
@@ -1449,22 +1839,56 @@ fn api_durations_of_one_stream_never_add_up_across_runs() {
 }
 
 #[test]
+fn a_model_without_a_price_leaves_the_cost_incomplete() {
+    let a = run(67);
+    let head = [started(&a, "t")];
+    for (b_cost, expected) in [("", None), (r#","costUSD":0"#, Some(2.0))] {
+        let deltas = format!(
+            r#"{{"a":{{"inputTokens":4,"outputTokens":1,"costUSD":2}},"b":{{"inputTokens":7,"outputTokens":1{b_cost}}}}}"#
+        );
+        let line = Summary {
+            uuid: "R",
+            session: Some("S"),
+            second: 5,
+            deltas: Some(&deltas),
+            ..Summary::default()
+        }
+        .line();
+        let s = project(&[&head, &requests(log(&a, None, &[&line]))]);
+        assert_eq!(s.observed_estimated_cost_usd, Some(2.0), "{b_cost}");
+        assert_eq!(s.estimated_cost_usd, expected, "{b_cost}");
+    }
+}
+
+#[test]
 fn a_conversation_reset_starts_a_session_of_its_own() {
     let a = run(68);
     let head = [started(&a, "t")];
-    let turn = |uuid, session, second, usage| {
+    let (zero, five, seven) = (
+        model(0, 0, Some(0.0)),
+        model(5, 1, Some(1.0)),
+        model(7, 2, Some(3.0)),
+    );
+    let reading = |uuid, session, second, entry, cost| {
         Summary {
             uuid,
             session: Some(session),
             second,
-            turn: Some(usage),
+            totals: Some(entry),
+            total_cost: Some(cost),
             ..Summary::default()
         }
         .line()
     };
-    let before = [turn("P0", "P", 1, (2, 0)), turn("P1", "P", 2, (3, 1))];
+    let before = [
+        reading("P0", "P", 1, &zero, 0.0),
+        reading("P1", "P", 2, &five, 1.0),
+    ];
     let reset = r#"{"type":"conversation_reset","uuid":"X","session_id":"P","new_conversation_id":"C","trigger":"clear"}"#.to_owned();
-    let after = [turn("C0", "C", 3, (0, 0)), turn("C1", "C", 4, (7, 2))];
+    let after = [
+        reading("C0", "C", 3, &zero, 0.0),
+        reading("C1", "C", 4, &seven, 3.0),
+    ];
     let lines: Vec<&str> = before
         .iter()
         .chain(std::iter::once(&reset))
@@ -1479,7 +1903,7 @@ fn a_conversation_reset_starts_a_session_of_its_own() {
     ]);
     for (label, s) in [("whole", &whole), ("parts", &parts)] {
         assert_eq!(observed(s), (Some(12), Some(3)), "{label}");
-        assert_eq!(exact(s), (Some(12), Some(3)), "{label}");
+        assert!(near(s.observed_estimated_cost_usd, 4.0), "{label}: {s:?}");
     }
     // Two sessions without a reset between them are still two logs.
     let text: String = before
@@ -1495,27 +1919,30 @@ fn a_conversation_reset_starts_a_session_of_its_own() {
 fn rounding_never_raises_a_proven_cost() {
     let a = run(69);
     let head = [started(&a, "t")];
-    // Two readings of one counter whose start is known: rounded to the
-    // nearest billionth, their difference exceeds what they state.
-    let reading = |id: &str, at: i64, cost: f64| {
-        format!(
-            r#"{{"event_id":"{id}","session_id":"S","model":"claude","output_tokens":0,"is_cumulative":true,"start_time_unix_nano":"1","started_at_ms":{at},"ended_at_ms":{at},"estimated_cost_usd":{cost}}}"#
-        )
+    let reading = |uuid, second, cost| {
+        Summary {
+            uuid,
+            session: Some("S"),
+            second,
+            total_cost: Some(cost),
+            ..Summary::default()
+        }
+        .line()
     };
     let s = project(&[
         &head,
-        &log(
+        &requests(log(
             &a,
             None,
             &[
-                &reading("R1", 1000, 0.008_512_340_4),
-                &reading("R2", 2000, 0.009_512_340_6),
+                &reading("R1", 1, 0.008_512_340_4),
+                &reading("R2", 2, 0.009_512_340_6),
             ],
-        ),
+        )),
     ]);
     let observed = s.observed_estimated_cost_usd.unwrap();
-    assert!(observed <= 0.009_512_340_6, "{observed}");
-    assert!(observed >= 0.009_512_338, "{observed}");
+    assert!(observed <= 0.001_000_000_2, "{observed}");
+    assert!(observed >= 0.000_999_998, "{observed}");
 }
 
 /// A Claude Code message of session `S` with 7 input and 3 output.

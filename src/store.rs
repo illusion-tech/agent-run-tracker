@@ -517,8 +517,11 @@ impl TelemetryDb {
                     FROM desktop_usage WHERE has_summary;
                 CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
                     WITH gaps AS (
+                        -- Running totals of stream summaries never enter the
+                        -- usage of a Run, so their unknown baseline is no gap.
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
                         FROM projected_requests p WHERE completeness != 'complete'
+                          AND NOT (p.role = 'summary' AND p.metric_mode = 'cumulative_snapshot')
                           -- An unfinished message whose turn a summary of the
                           -- same Run reports has its result.
                           AND NOT (p.role = 'request' AND p.native_message_id IS NOT NULL
@@ -2209,15 +2212,16 @@ impl TelemetryDb {
                 } else {
                     summary_part(&r.run_id, &request_id)
                 };
-                // A summary row that discloses no token field is no token
-                // evidence.
+                // A summary row that discloses no token field, such as a
+                // cumulative reading of cost alone, is no token evidence.
                 let states_tokens = usage.lower.iter().any(Option::is_some);
                 let usage =
                     (part != Part::Facts && (role == "request" || states_tokens)).then_some(usage);
                 // Usage whose cost no record states leaves the estimate
-                // incomplete.
+                // incomplete; a turn or a message is priced by its models.
                 let cost = match (cost_exact, lo_cost_usd) {
-                    (None, None) => usage.is_some().then_some(Cost::UNPRICED),
+                    (None, None) => (usage.is_some() && matches!(part, Part::Record | Part::Model))
+                        .then_some(Cost::UNPRICED),
                     (exact, lo) => Some(Cost::stated(lo.or(exact).unwrap_or(0.0), exact)),
                 };
                 // The API duration belongs to the stream of its source and
@@ -2244,7 +2248,9 @@ impl TelemetryDb {
                             observed_request_latency_count += 1;
                         }
                     }
-                    if missing_baseline {
+                    // Running totals of stream summaries never enter the
+                    // usage of a Run, so their baseline leaves none unknown.
+                    if missing_baseline && !matches!(part, Part::ModelTotal | Part::CostTotal) {
                         run_has_missing_baseline.insert(r.run_id.as_str());
                     }
                     if !desktop_summary && role == "request" {
@@ -2584,6 +2590,9 @@ fn summary_part(run_id: &str, request_id: &str) -> Part {
         None => Part::Record,
         Some(SummaryPart::Turn) => Part::Turn,
         Some(SummaryPart::Message(_)) => Part::Message,
+        Some(SummaryPart::Model(_)) => Part::Model,
+        Some(SummaryPart::ModelTotal(_)) => Part::ModelTotal,
+        Some(SummaryPart::CostTotal) => Part::CostTotal,
         Some(SummaryPart::Time) => Part::Facts,
     }
 }
@@ -2661,7 +2670,7 @@ impl RequestFact {
     /// different values leave the field unknown, with
     /// `fact_disclosure_conflict`. The time fact then dates every row of the
     /// unit: its timestamp is their end, and `missing_timestamp` holds when
-    /// no disclosure states it. The turn and each message become a `summary`
+    /// no disclosure states it. The turn and each model become a `summary`
     /// row: usage, but no request. A summary that states only its times
     /// becomes a `unit_facts` row, which carries its API duration.
     fn reconcile(unit: &str, facts: Vec<(String, String, Self)>) -> Vec<Self> {

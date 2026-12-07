@@ -22,10 +22,12 @@
 //!   record of the other kind only bounds that hold however they are placed
 //!   remain.
 //! - **Stream summaries.** The facts of one Claude Code `result` describe
-//!   one unit: its turn usage is its own usage, its top-level messages prove
-//!   a lower bound of it field by field, and the messages of its subagents,
-//!   which the turn does not count, prove only a lower bound of the whole
-//!   unit.
+//!   one unit: the per-model deltas include the turn and the messages of
+//!   the unit, so they are complete for it; without them, its turn usage is
+//!   its own usage, its top-level messages prove a lower bound of it field
+//!   by field, and the messages of its subagents, which the turn does not
+//!   count, prove only a lower bound of the whole unit. Running totals are
+//!   evidence of another grain (see [`Cumulative`]).
 //! - **Runs.** Without tree records, a Run is its own usage plus its
 //!   children. With tree records and no usage recorded below it, it is its
 //!   tree usage. With usage recorded below, the two are alternatives, with
@@ -156,6 +158,9 @@ pub(crate) enum Part {
     /// The facts of a Claude Code stream summary.
     Turn,
     Message,
+    Model,
+    ModelTotal,
+    CostTotal,
     /// The times of a unit, or anything else that states no usage.
     Facts,
 }
@@ -314,13 +319,19 @@ impl Records {
 #[derive(Clone, Copy)]
 struct View<M> {
     of: fn(&Records) -> Option<M>,
+    /// The running totals of a unit state this measure.
+    totals: fn(&UnitFacts) -> bool,
 }
 
 const TOKENS: View<Bounds> = View {
     of: Records::tokens,
+    totals: |unit| unit.token_totals,
 };
 
-const COST: View<Cost> = View { of: Records::cost };
+const COST: View<Cost> = View {
+    of: Records::cost,
+    totals: |unit| unit.cost_totals,
+};
 
 /// The facts of one stream summary unit.
 #[derive(Clone, Default)]
@@ -335,6 +346,10 @@ struct UnitFacts {
     /// The unit is located by ordinal: another copy may name the same
     /// summary by its UUID.
     ordinal: bool,
+    models: Records,
+    /// The unit states running totals of tokens, or of cost.
+    token_totals: bool,
+    cost_totals: bool,
 }
 
 /// One upstream message from all its copies: each copy proves what it
@@ -441,15 +456,41 @@ impl UnitFacts {
     }
 
     /// The usage of the whole unit, when it states more than its own. The
-    /// turn leaves out subagents, and the messages they streamed may miss
-    /// some of their usage, so they prove only that the unit used more than
-    /// its own usage.
+    /// per-model deltas include the turn and every message of the unit, so
+    /// they are complete for it; without them, running totals or messages
+    /// of subagents prove only that the unit used more than its own usage.
     fn whole<M: Measure>(&self, view: View<M>) -> Option<M> {
-        let sub = (view.of)(&self.sub_messages)?;
-        let beside = self.own(view).map_or(sub, |own| own.plus(&sub));
-        let messages = (view.of)(&self.top_messages).map_or(sub, |top| top.plus(&sub));
-        Some(beside.at_least(&messages).unknown())
+        let own = self.own(view);
+        let sub = (view.of)(&self.sub_messages);
+        let messages = add((view.of)(&self.top_messages), sub);
+        let beside = add(own, sub);
+        let raise = |value: M| {
+            let value = beside.map_or(value, |b| value.at_least(&b));
+            messages.map_or(value, |m| value.at_least(&m))
+        };
+        if let Some(models) = (view.of)(&self.models) {
+            Some(raise(models))
+        } else if (view.totals)(self) || sub.is_some() {
+            Some(raise(beside.unwrap_or_else(M::evidence)).unknown())
+        } else {
+            None
+        }
     }
+}
+
+/// The running totals of the stream summaries of one session, over the
+/// whole Task: shares of upstream counters. A share of a running total may
+/// span several summaries, so it is never added to the usage of a unit;
+/// the shares of one counter are disjoint, so their sum is a lower bound of
+/// the session, and the counters of different models add up. The total cost
+/// and the per-model costs describe the same cost, so they are
+/// alternatives.
+#[derive(Default)]
+pub(crate) struct Cumulative {
+    tokens: Bounds,
+    model_cost: f64,
+    total_cost: f64,
+    priced: bool,
 }
 
 /// A usage summary on `run_ended`.
@@ -481,6 +522,8 @@ pub(crate) struct RunUsage {
     /// Records of stream messages whose turn ended without a summary in
     /// their copy, until [`RunUsage::settle`] weighs them.
     unfinished: Vec<Row>,
+    /// Running totals, per `(source, anchor)`.
+    cumulative: BTreeMap<(String, Option<String>), Cumulative>,
     summary: Option<RunSummary>,
     api: Vec<(ApiReading, bool)>,
     /// Stream summary units, by unit, and whether one of their rows states
@@ -562,7 +605,32 @@ impl RunUsage {
                     .or_default()
                     .push(row);
             }
-            Part::Turn | Part::Message => {
+            Part::ModelTotal | Part::CostTotal => {
+                let totals = self
+                    .cumulative
+                    .entry((row.source.clone(), row.anchor.clone()))
+                    .or_default();
+                if let Some(usage) = row.usage {
+                    totals.tokens = totals.tokens.add(&usage);
+                }
+                let priced = row.cost.filter(|c| c.priced);
+                if let Some(cost) = priced {
+                    totals.priced = true;
+                    if row.part == Part::CostTotal {
+                        totals.total_cost += cost.lo;
+                    } else {
+                        totals.model_cost += cost.lo;
+                    }
+                }
+                let unit = self
+                    .units
+                    .entry((row.source.clone(), row.unit.clone()))
+                    .or_default();
+                unit.note(&row);
+                unit.token_totals |= row.usage.is_some();
+                unit.cost_totals |= priced.is_some();
+            }
+            Part::Turn | Part::Message | Part::Model => {
                 let unit = self
                     .units
                     .entry((row.source.clone(), row.unit.clone()))
@@ -570,8 +638,9 @@ impl RunUsage {
                 unit.note(&row);
                 let records = match (row.part, row.tree) {
                     (Part::Turn, _) => &mut unit.turn,
-                    (_, false) => &mut unit.top_messages,
-                    (_, true) => &mut unit.sub_messages,
+                    (Part::Message, false) => &mut unit.top_messages,
+                    (Part::Message, true) => &mut unit.sub_messages,
+                    _ => &mut unit.models,
                 };
                 records.push(row.usage, row.cost);
                 records.shares.extend(row.cost_share);
@@ -585,7 +654,7 @@ impl RunUsage {
         let records = match TreeRecords::of(&row.source) {
             TreeRecords::Disjoint if row.tree => &mut self.tree,
             TreeRecords::Disjoint => &mut self.own,
-            TreeRecords::Summary => {
+            _ => {
                 let (own, tree) = self.summarized.entry((row.source, row.anchor)).or_default();
                 if row.tree { tree } else { own }
             }
@@ -1337,10 +1406,50 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         }
     }
 
-    let tokens = roots
+    let mut tokens = roots
         .iter()
         .fold(None, |acc, r| add(acc, subtree[r].tokens));
-    let cost = roots.iter().fold(None, |acc, r| add(acc, subtree[r].cost));
+    let mut cost = roots.iter().fold(None, |acc, r| add(acc, subtree[r].cost));
+
+    // Running totals of stream summaries prove a lower bound of the Task:
+    // each session at least what its counters grew.
+    let mut sessions: BTreeMap<&(String, Option<String>), Cumulative> = BTreeMap::new();
+    for records in order.iter().map(|id| usage_of(id)) {
+        for (key, totals) in &records.cumulative {
+            let session = sessions.entry(key).or_default();
+            session.tokens = session.tokens.add(&totals.tokens);
+            session.model_cost += totals.model_cost;
+            session.total_cost += totals.total_cost;
+            session.priced |= totals.priced;
+        }
+    }
+    if !sessions.is_empty() {
+        let proven = sessions
+            .values()
+            .fold(Bounds::zero(), |acc, s| acc.add(&s.tokens));
+        let mut raised = tokens.map_or(proven.unknown(), |t| t.at_least(&proven));
+        let mut conflicts = raised.withdraw_contradicted(Semantics::ANY);
+        tokens = Some(raised);
+        if sessions.values().any(|s| s.priced) {
+            let proven: f64 = sessions
+                .values()
+                .map(|s| s.model_cost.max(s.total_cost))
+                .sum();
+            let mut raised = cost.unwrap_or_else(Cost::evidence);
+            raised.lo = raised.lo.max(proven);
+            raised.priced = true;
+            if withdraw_cost(&mut raised) {
+                conflicts.push("estimated_cost_usd");
+            }
+            cost = Some(raised);
+        }
+        if !conflicts.is_empty() {
+            warnings.push(format!(
+                "coverage_bounds_conflict: 任务的完整值低于累计读数已证明的下界（{}），这些字段的完整值未知",
+                conflicts.join(", ")
+            ));
+        }
+    }
 
     let (api, truncated) = api_duration(&order, &tree_children, usage, &missing);
     if truncated {
