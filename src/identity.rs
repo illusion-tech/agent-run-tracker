@@ -262,8 +262,8 @@ pub enum SummaryPart {
     Turn,
     /// The last streamed usage of one assistant message of the turn, by
     /// its native message ID: a message of a subagent, which the turn does
-    /// not count, as `run_tree`; a top-level message only when the summary
-    /// states no turn usage.
+    /// not count, as `run_tree`; a top-level message, which the turn counts,
+    /// as `run_self`.
     Message(String),
     /// When the unit was written, how long it took and its API duration.
     Time,
@@ -809,19 +809,35 @@ fn unit_claim(id: &str) -> Option<Claim> {
 pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     let mut out = vec![Claim::Record(event.ingest_event_id.clone())];
     out.extend(unit_claim(&event.ingest_event_id));
-    if let EventPayload::RequestCompleted {
-        native_message_id: Some(message),
-        provenance,
-        ..
-    } = &event.payload
+    if let EventPayload::RequestCompleted { provenance, .. } = &event.payload
         && provenance.metric_mode == MetricMode::Delta
+        && let Some(message) = upstream_message(event)
     {
         out.push(Claim::Message {
             source: provenance.source.clone(),
-            message: message.clone(),
+            message,
         });
     }
     out
+}
+
+/// The upstream message a delta record states: the one it names, or the one
+/// a message fact of a stream summary describes. The two forms of one
+/// message share it, however the turn of the message ended.
+pub fn upstream_message(event: &EventEnvelope) -> Option<String> {
+    let EventPayload::RequestCompleted {
+        native_message_id, ..
+    } = &event.payload
+    else {
+        return None;
+    };
+    native_message_id.clone().or_else(|| {
+        let key = RecordKey::decode(&event.ingest_event_id).ok()?;
+        match key.summary()? {
+            (SummaryPart::Message(message), _) => Some(message.clone()),
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]

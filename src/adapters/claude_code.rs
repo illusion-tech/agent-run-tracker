@@ -8,9 +8,10 @@
 //! - Claude Code 的 `input_tokens` 排除缓存读取与缓存创建：适配器只记录三个输入分项，
 //!   输入总量由投影按来源语义推出。
 //! - `stream-json` 中同一 `message.id` 会因 thinking/text/tool_use 多块重复出现，流式中间块
-//!   的用量只是部分值。`result` 事件按字段契约发布其事实（`docs/adapters.md` 1.2 节），流式
-//!   快照只在这一轮的用量未计入时作为消息事实发布；没有 `result` 事件时，`--finalize` 按
-//!   `message.id` 保留最后一次快照并降级为 `completeness = Partial`。
+//!   的用量只是部分值。`result` 事件按字段契约发布其事实（`docs/adapters.md` 1.2 节），每条
+//!   消息的最后一次快照都作为消息事实发布；没有 `result` 事件时（会话重置处或 `--finalize`），
+//!   按 `message.id` 保留最后一次快照并降级为 `completeness = Partial`。两种形态领取同一条上游
+//!   消息，同一消息在其 Run 内只计一次。
 //! - 仅将 `assistant` 内容块中的 `tool_use`（匹配 `user` 的 `tool_result`）计为真实工具调用，
 //!   跳过 `thinking`、`text`、`system/init`、`rate_limit_event` 等非工具事件，绝不泄露本地路径或正文。
 //! - 显式区分 `scope = RunSelf`（本轮顶层循环）与 `scope = RunTree`（子 Agent 的用量）。
@@ -270,8 +271,9 @@ fn claude_usage(
 /// Claude Code (adapters section 1.2):
 ///
 /// - `usage` counts only the turn's top-level agent loop, as a delta;
-/// - the last streamed usage of each message of a subagent, which `usage`
-///   does not count, and of each top-level message when `usage` is absent;
+/// - the last streamed usage of each message: of a subagent, which `usage`
+///   does not count, and of the top-level loop, which proves field by field
+///   a lower bound of `usage`;
 /// - the timestamp, `duration_ms` and `duration_api_ms` are kept as stated.
 struct SummaryRecord {
     part: SummaryPart,
@@ -680,24 +682,19 @@ fn parse_stream_json_events(
                     RunStatus::Succeeded
                 };
                 let mut records = summary_records(obj, ts_ms);
-                // The turn's usage leaves out subagents: the messages they
-                // streamed are what the summary proves of them. Without the
-                // turn's usage, the top-level messages are what it proves of
-                // the turn.
-                let has_turn = records.iter().any(|r| r.part == SummaryPart::Turn);
-                records.extend(
-                    snapshots
-                        .into_iter()
-                        .filter(|msg| msg.is_subagent || !has_turn)
-                        .map(|msg| {
-                            let mut record =
-                                SummaryRecord::new(SummaryPart::Message(msg.message_id))
-                                    .with_usage((msg.usage, msg.raw_usage));
-                            record.subagent = msg.is_subagent;
-                            record.model = Some(msg.model);
-                            record
-                        }),
-                );
+                // Every message the turn streamed is a fact of the summary,
+                // under the identity of its upstream message whichever way
+                // its turn ends. The turn's usage leaves out subagents: the
+                // messages they streamed are what the summary proves of
+                // them. A top-level message proves, field by field, what the
+                // turn's usage may leave undisclosed.
+                records.extend(snapshots.into_iter().map(|msg| {
+                    let mut record = SummaryRecord::new(SummaryPart::Message(msg.message_id))
+                        .with_usage((msg.usage, msg.raw_usage));
+                    record.subagent = msg.is_subagent;
+                    record.model = Some(msg.model);
+                    record
+                }));
                 for record in records {
                     record.usage.validate_subset_invariants()?;
                     let fields = record.disclosed();

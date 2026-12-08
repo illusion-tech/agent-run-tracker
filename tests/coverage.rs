@@ -2,6 +2,7 @@
 mod support;
 
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+use agent_run_tracker::identity::upstream_message;
 use agent_run_tracker::schema::{EventEnvelope, EventPayload};
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
 use support::{append, run, started, started_under, temp};
@@ -176,8 +177,8 @@ fn a_session_seen_only_in_a_later_turn_changes_no_report() {
     append(&grown, "demo", &a, &parse(&prefix, false)).unwrap();
     let report = append(&grown, "demo", &a, &parse(&whole, true)).unwrap();
     assert_eq!(
-        report.written, 3,
-        "the evidence of the turn and the times, and the tail"
+        report.written, 4,
+        "the evidence of the turn, its message and the times, and the tail"
     );
     assert_eq!(
         append(&grown, "demo", &a, &parse(&whole, true))
@@ -1404,9 +1405,9 @@ fn the_messages_of_subagents_count_beside_the_turn() {
     }
     .line();
     let records = requests(log(&a, None, &[top, sub, &summary]));
-    // The turn, its time, and the subagent's message, which the turn does
-    // not count; the top-level message is inside the turn.
-    assert_eq!(records.len(), 3);
+    // The turn, its time, and both messages: the subagent's, which the turn
+    // does not count, and the top-level one, which it does.
+    assert_eq!(records.len(), 4);
     let s = project(&[&head, &records]);
     // The subagent may have used more than it streamed.
     assert_eq!(observed(&s), (Some(11), Some(4)));
@@ -1515,4 +1516,189 @@ fn rounding_never_raises_a_proven_cost() {
     let observed = s.observed_estimated_cost_usd.unwrap();
     assert!(observed <= 0.009_512_340_6, "{observed}");
     assert!(observed >= 0.009_512_338, "{observed}");
+}
+
+/// A Claude Code message of session `S` with 7 input and 3 output.
+const MESSAGE_7_3: &str = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"msg1","model":"claude","usage":{"input_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
+
+#[test]
+fn one_message_counts_once_however_its_turn_ends() {
+    let (a, b) = (run(70), run(71));
+    let head = [started(&a, "t"), started(&b, "t")];
+    let reset = r#"{"type":"conversation_reset","session_id":"S","new_conversation_id":"S2"}"#;
+    let timed = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 5,
+        api: Some(17),
+        ..Summary::default()
+    }
+    .line();
+    let with_turn = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 5,
+        turn: Some((7, 3)),
+        ..Summary::default()
+    }
+    .line();
+    for (label, result) in [("times only", &timed), ("turn", &with_turn)] {
+        let by_reset = |run: &str| requests(log(run, None, &[MESSAGE_7_3, reset]));
+        let by_result = |run: &str| requests(log(run, None, &[MESSAGE_7_3, result]));
+        for (order, reset_first) in [("reset first", true), ("result first", false)] {
+            let pair = |run: &str| {
+                if reset_first {
+                    [by_reset(run), by_result(run)]
+                } else {
+                    [by_result(run), by_reset(run)]
+                }
+            };
+            let batches = pair(&a);
+            let s = project(&[&head, &batches[0], &batches[1]]);
+            assert_eq!(observed(&s), (Some(7), Some(3)), "{label}, {order}");
+            let root = temp(&format!("one-message-{label}-{order}"));
+            append(&root, "demo", &a, &head[..1]).unwrap();
+            for batch in &batches {
+                append(&root, "demo", &a, batch).unwrap();
+            }
+            assert_eq!(
+                observed(&load(&root)),
+                (Some(7), Some(3)),
+                "{label}, {order}"
+            );
+            // Another Run cannot claim the same message, in either form.
+            append(&root, "demo", &b, &head[1..]).unwrap();
+            for batch in pair(&b) {
+                let message: Vec<EventEnvelope> = batch
+                    .into_iter()
+                    .filter(|e| upstream_message(e).as_deref() == Some("msg1"))
+                    .collect();
+                assert_eq!(message.len(), 1, "{label}, {order}");
+                let err = append(&root, "demo", &b, &message).unwrap_err();
+                assert!(err.contains("msg1"), "{label}, {order}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_summary_that_states_some_turn_fields_keeps_the_rest_of_its_messages() {
+    let a = run(72);
+    let head = [started(&a, "t")];
+    let output_only = r#"{"type":"result","uuid":"R","session_id":"S","written_at":"2026-12-03T12:00:05.000Z","usage":{"output_tokens":3}}"#;
+    let s = project(&[&head, &requests(log(&a, None, &[MESSAGE_7_3, output_only]))]);
+    assert_eq!(observed(&s), (Some(7), Some(3)));
+    assert_eq!(exact(&s), (None, Some(3)));
+}
+
+#[test]
+fn a_run_summary_never_covers_a_record_that_may_follow_it() {
+    let a = run(73);
+    let head = [started(&a, "t")];
+    for tree in [false, true] {
+        // The request ended after the summary.
+        let late = record(&a, Some("s"), "L", false, (10, 2), 200);
+        // Only its start is known, and it is after the summary.
+        let mut started_late = record(&a, Some("s"), "L", false, (10, 2), 200);
+        if let EventPayload::RequestCompleted {
+            started_at_ms,
+            ended_at_ms,
+            ..
+        } = &mut started_late[0].payload
+        {
+            *started_at_ms = Some(199);
+            *ended_at_ms = None;
+        }
+        started_late[0].recorded_at_ms = None;
+        for (label, own) in [("ended", &late), ("started", &started_late)] {
+            let s = project(&[&head, own, &[ended(&a, 100, tree, (10, 2))]]);
+            let label = format!("tree {tree}, {label}");
+            assert_eq!(observed(&s), (Some(10), Some(2)), "{label}");
+            assert_eq!(exact(&s), (None, None), "{label}");
+            assert!(has(&s, "run_summary_unresolved"), "{label}");
+        }
+        // A request that ended before the summary is inside it.
+        let early = record(&a, Some("s"), "E", false, (4, 1), 50);
+        let s = project(&[&head, &early, &[ended(&a, 100, tree, (10, 2))]]);
+        assert_eq!(exact(&s), (Some(10), Some(2)), "tree {tree}, early");
+    }
+}
+
+/// A summary stating API duration `api` in session `session`.
+fn api_line(uuid: &str, session: &str, api: u64) -> String {
+    Summary {
+        uuid,
+        session: Some(session),
+        second: 5,
+        api: Some(api),
+        ..Summary::default()
+    }
+    .line()
+}
+
+#[test]
+fn api_durations_of_independent_trees_add_up() {
+    let runs: Vec<String> = (74..78).map(run).collect();
+    let [pa, ca, pb, cb] = [&runs[0], &runs[1], &runs[2], &runs[3]];
+    let head = [
+        started(pa, "t"),
+        started_under(ca, Some(pa), "t"),
+        started(pb, "t"),
+        started_under(cb, Some(pb), "t"),
+    ];
+    let at = |run: &str, uuid: &str, session: &str, api| {
+        requests(log(run, None, &[&api_line(uuid, session, api)]))
+    };
+    for (a_parent, a_child) in [(100, 10), (10, 100)] {
+        let base = [
+            at(pa, "R1", "S1", a_parent),
+            at(ca, "R2", "S2", a_child),
+            at(cb, "R3", "S3", 100),
+        ];
+        let s = project(&[&head, &base[0], &base[1], &base[2]]);
+        assert_eq!(s.observed_run_api_duration_ms, Some(200), "{a_parent}");
+        assert_eq!(s.run_api_duration_ms, None, "{a_parent}");
+        // A zero over the other tree lowers nothing.
+        let zero = at(pb, "R4", "S4", 0);
+        let s = project(&[&head, &base[0], &base[1], &base[2], &zero]);
+        assert_eq!(s.observed_run_api_duration_ms, Some(200), "{a_parent}");
+    }
+}
+
+/// `run_ended` of `run` declaring that response records are missing.
+fn ended_missing(run: &str) -> EventEnvelope {
+    let mut event = ended(run, 3000, false, (0, 0));
+    if let EventPayload::RunEnded {
+        usage_summary,
+        provenance,
+        ..
+    } = &mut event.payload
+    {
+        *usage_summary = None;
+        provenance.completeness = agent_run_tracker::schema::Completeness::Partial;
+        provenance.gap_reason = Some("missing_response_records".to_owned());
+    }
+    event
+}
+
+#[test]
+fn a_run_with_missing_records_leaves_api_durations_unknown() {
+    let (a, b) = (run(78), run(79));
+    let head = [started(&a, "t"), started(&b, "t")];
+    let first = requests(log(&a, None, &[&api_line("R1", "SA", 17)]));
+    let second = requests(log(&b, None, &[&api_line("R2", "SB", 11)]));
+    let missing = [ended_missing(&b)];
+    let s = project(&[&head, &first, &missing]);
+    assert_eq!(
+        (s.observed_run_api_duration_ms, s.run_api_duration_ms),
+        (Some(17), None)
+    );
+    let s = project(&[&head, &first, &second, &missing]);
+    assert_eq!(
+        (s.observed_run_api_duration_ms, s.run_api_duration_ms),
+        (Some(28), None)
+    );
+    // With every Run complete, the same durations are exact.
+    let s = project(&[&head, &first, &second]);
+    assert_eq!(s.run_api_duration_ms, Some(28));
 }

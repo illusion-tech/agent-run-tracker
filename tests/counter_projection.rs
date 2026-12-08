@@ -535,20 +535,25 @@ fn a_finalized_tail_after_an_earlier_result_counts_once() {
     // The whole file at once.
     let once = temp("finalize-once");
     append(&once, &[started(&a, "a")]);
-    assert_eq!(append(&once, &parse(&whole, true)), 2);
+    assert_eq!(append(&once, &parse(&whole, true)), 3);
     // The prefix first, then the grown file, then a replay.
     let grown = temp("finalize-grown");
     append(&grown, &[started(&a, "a")]);
-    assert_eq!(append(&grown, &parse(&prefix, false)), 1);
+    assert_eq!(append(&grown, &parse(&prefix, false)), 2);
     assert_eq!(append(&grown, &parse(&whole, true)), 1);
     assert_eq!(append(&grown, &parse(&whole, true)), 0);
     let usage: Vec<_> = observed(&once)
         .into_iter()
         .map(|(_, i, o)| (i, o))
         .collect();
-    // The earlier turn once, and the observed tail once.
-    assert_eq!(usage.len(), 2);
-    assert!(usage.contains(&(Some(10), Some(2))) && usage.contains(&(Some(4), Some(3))));
+    // The earlier turn and its message, each once, and the observed tail
+    // once.
+    assert_eq!(usage.len(), 3);
+    assert_eq!(
+        usage.iter().filter(|u| **u == (Some(10), Some(2))).count(),
+        2
+    );
+    assert!(usage.contains(&(Some(4), Some(3))));
     assert_eq!(observed(&grown), observed(&once));
     assert!(parse(&whole, true).iter().any(|ev| matches!(
         &ev.payload,
