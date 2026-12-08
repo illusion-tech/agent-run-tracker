@@ -23,6 +23,18 @@ pub const ANTIGRAVITY: &str = "antigravity_transcript";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
+/// The upstream family of the Claude Code sources.
+pub const CLAUDE_FAMILY: &str = "claude_code";
+
+/// The upstream family a source reports for: sources of one family report
+/// the same upstream messages under the same native IDs, so their message
+/// claims are one claim. Every other source is a family of its own.
+pub fn family(source: &str) -> &str {
+    match source {
+        CLAUDE_STREAM | CLAUDE_OTEL => CLAUDE_FAMILY,
+        other => other,
+    }
+}
 
 /// How the `run_tree` usage records of a source relate to its `run_self`
 /// usage records. Reports build the tree usage of a Run from it
@@ -836,8 +848,9 @@ fn decode_claude(
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Claim {
     Record(String),
+    /// An upstream message, named within its family ([`family`]).
     Message {
-        source: String,
+        family: String,
         message: String,
     },
     /// An observation unit, named by the identity of its total record.
@@ -849,7 +862,7 @@ impl Claim {
     pub fn key(&self) -> String {
         match self {
             Self::Record(id) => format!("id:{id}"),
-            Self::Message { source, message } => format!("msg:{source}:{}", escape(message)),
+            Self::Message { family, message } => format!("msg:{family}:{}", escape(message)),
             Self::Unit(id) => format!("unit:{id}"),
         }
     }
@@ -883,7 +896,7 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
         && let Some(message) = upstream_message(event)
     {
         out.push(Claim::Message {
-            source: provenance.source.clone(),
+            family: family(&provenance.source).to_owned(),
             message,
         });
     }

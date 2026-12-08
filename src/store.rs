@@ -17,7 +17,7 @@ use crate::coverage::{
     ApiReading, Cost, CostShare, Part, Row as CoverageRow, RunNode, RunUsage, cover,
 };
 use crate::dedup::tool_time_stats;
-use crate::identity::{Claim, DesktopRecord, RecordKey, SummaryPart};
+use crate::identity::{Claim, DesktopRecord, RecordKey, SummaryPart, family};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
@@ -224,7 +224,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 16;
+const CACHE_SCHEMA_VERSION: u32 = 17;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -546,7 +546,9 @@ impl TelemetryDb {
                           AND NOT (p.role = 'request' AND p.native_message_id IS NOT NULL
                               AND EXISTS (SELECT 1 FROM projected_requests s
                                   WHERE s.run_id = p.run_id AND s.role = 'summary'
-                                    AND s.source = p.source
+                                    AND (s.source = p.source OR (
+                                        s.source IN ('claude_code_stream_json', 'claude_code_otel')
+                                        AND p.source IN ('claude_code_stream_json', 'claude_code_otel')))
                                     AND s.native_message_id = p.native_message_id))
                         UNION
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
@@ -2258,7 +2260,7 @@ impl TelemetryDb {
             let described: HashSet<(String, String)> = rows
                 .iter()
                 .filter(|item| item.13 == "summary")
-                .filter_map(|item| Some((item.0.clone(), item.1.clone()?)))
+                .filter_map(|item| Some((family(&item.0).to_owned(), item.1.clone()?)))
                 .collect();
             let mut unfinished: HashMap<(String, String), Bounds> = HashMap::new();
             let mut superseded: HashSet<usize> = HashSet::new();
@@ -2266,7 +2268,7 @@ impl TelemetryDb {
                 let Some(message) = item.1.clone().filter(|_| item.13 == "request") else {
                     continue;
                 };
-                let key = (item.0.clone(), message);
+                let key = (family(&item.0).to_owned(), message);
                 if described.contains(&key) {
                     let bounds = unfinished.entry(key).or_default();
                     *bounds = bounds.at_least(&item.10);
@@ -2276,7 +2278,8 @@ impl TelemetryDb {
             for item in &mut rows {
                 if item.13 == "summary"
                     && let Some(message) = &item.1
-                    && let Some(raised) = unfinished.get(&(item.0.clone(), message.clone()))
+                    && let Some(raised) =
+                        unfinished.get(&(family(&item.0).to_owned(), message.clone()))
                 {
                     item.10 = item.10.at_least(raised).close(Semantics::of(&item.0)).0;
                 }
@@ -2698,8 +2701,9 @@ fn summary_part(run_id: &str, request_id: &str) -> Part {
 /// An observation unit of a delta record, as the projection keys it.
 #[derive(Clone)]
 enum Unit {
-    /// One upstream message of one source.
-    Message { source: String, message: String },
+    /// One upstream message of one family of sources: records of the
+    /// message from every source of the family merge into one request.
+    Message { family: String, message: String },
     /// A stream summary: the disclosures of its facts.
     Summary { unit: String, fact: String },
 }
@@ -2713,7 +2717,7 @@ impl Unit {
         } = &event.payload
         {
             return Some(Self::Message {
-                source: provenance.source.clone(),
+                family: crate::identity::family(&provenance.source).to_owned(),
                 message: message.clone(),
             });
         }
@@ -2726,8 +2730,8 @@ impl Unit {
 
     fn key(&self) -> String {
         match self {
-            Self::Message { source, message } => Claim::Message {
-                source: source.clone(),
+            Self::Message { family, message } => Claim::Message {
+                family: family.clone(),
                 message: message.clone(),
             }
             .key(),
@@ -2744,6 +2748,16 @@ impl Unit {
 }
 
 impl RequestFact {
+    /// How final the usage of a message record is: a stream-json message
+    /// whose turn ended without a `result` states its last streamed
+    /// snapshot, a lower bound of the message; every other record states
+    /// the message as it ended.
+    fn rank(&self) -> u8 {
+        let snapshot = self.source == crate::identity::CLAUDE_STREAM
+            && self.gaps().iter().any(|gap| gap == "missing_result_event");
+        u8::from(!snapshot)
+    }
+
     fn gaps(&self) -> Vec<String> {
         self.gap_reason
             .iter()
@@ -2900,7 +2914,18 @@ impl RequestFact {
     /// with two different exact values, or an exact value below a proven
     /// bound, has no exact value, with `message_field_conflict`. The merged
     /// request takes the smallest identity of the group.
-    fn merge(facts: Vec<Self>) -> Option<Self> {
+    fn merge(mut facts: Vec<Self>) -> Option<Self> {
+        // A snapshot only bounds a message that a terminal record states:
+        // beside one, its values are lower bounds and no exact values.
+        let top = facts.iter().map(Self::rank).max()?;
+        for fact in &mut facts {
+            if fact.rank() < top {
+                for i in 0..FIELDS {
+                    fact.bounds.lower[i] = fact.bounds.lower[i].max(fact.bounds.exact[i]);
+                    fact.bounds.exact[i] = None;
+                }
+            }
+        }
         let mut facts = facts.into_iter();
         let mut merged = facts.next()?;
         let mut bounds = merged.bounds;

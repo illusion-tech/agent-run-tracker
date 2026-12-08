@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 5;
+const CATALOG_VERSION: u32 = 6;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -793,6 +793,14 @@ mod tests {
             crate::adapters::claude_code::parse_claude_code_jsonl(&run, "prod", None, false, log)
                 .unwrap();
         let reading = serde_json::to_value(&events[0]).unwrap();
+        let delta = r#"{"event_id":"second","message_id":"M","session_id":"S","model":"claude","ended_at_ms":100,"uncached_input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"is_cumulative":false}"#;
+        let message = serde_json::to_value(
+            &crate::adapters::claude_code::parse_claude_code_jsonl(
+                &run, "prod", None, false, delta,
+            )
+            .unwrap()[0],
+        )
+        .unwrap();
         let edited = |change: &dyn Fn(&mut serde_json::Value)| {
             let mut value = reading.clone();
             change(&mut value);
@@ -810,6 +818,7 @@ mod tests {
                     v.as_object_mut().unwrap().remove("counter_stream");
                 }),
             ),
+            ("message", message.to_string()),
             ("identity only", r#"{"ingest_event_id":"X"}"#.to_owned()),
             ("not JSON", "{".to_owned()),
         ];
@@ -818,7 +827,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            5,
+            6,
             vec![
                 (
                     "reading",
@@ -831,6 +840,10 @@ mod tests {
                 (
                     "no stream key",
                     r#"claims=[id:claude_code_otel:id:first] anchors=[claude_code_otel/src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb] streams=[suspect] unclassified=false"#,
+                ),
+                (
+                    "message",
+                    "claims=[id:claude_code_otel:id:second msg:claude_code:M] anchors=[claude_code_otel/src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb] streams=[] unclassified=false",
                 ),
                 (
                     "identity only",
