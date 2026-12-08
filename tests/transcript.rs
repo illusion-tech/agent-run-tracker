@@ -318,10 +318,26 @@ fn the_format_is_recognized_by_its_envelope() {
             .is_some_and(|g| g.contains("missing_request_start"))
     );
 
-    // A stream-json log stays stream-json.
+    // A stream-json log is no transcript, and fails before writes.
     let stream = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M","model":"claude","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
-    let events = parse_claude_code_jsonl(&id, "prod", None, true, &format!("{stream}\n")).unwrap();
-    assert_eq!(source(&events), "claude_code_stream_json");
+    let err = parse_claude_code_jsonl(
+        &id,
+        "prod",
+        None,
+        true,
+        &format!(
+            "{stream}
+"
+        ),
+    )
+    .unwrap_err();
+    assert!(err.contains("unsupported_claude_code_log"), "{err}");
+    // A transcript that has only begun is read as one.
+    assert!(
+        parse(&id, &[api_request("A1", 0)], false)
+            .unwrap()
+            .is_empty()
+    );
 
     // A mixture fails before writes.
     let text = format!(
@@ -464,4 +480,66 @@ fn an_auxiliary_record_is_no_end_of_a_message() {
     let lines = [head[0].clone(), head[1].clone(), history];
     assert!(requests(&parse(&id, &lines, false).unwrap()).is_empty());
     assert_eq!(requests(&parse(&id, &lines, true).unwrap()).len(), 1);
+}
+
+/// The tool record that the version before the transcript adapter wrote when
+/// it read the transcript below as stream-json; `RUN` names its Run.
+const PREVIOUS_VERSION_RECORD: &str = r#"{"schema_version":2,"ingest_event_id":"claude_code_stream_json:tool:T","native_event_id":"T","run_id":"RUN","recorded_at_ms":1796724003000,"event_type":"tool_call_completed","tool_call_id":"RUN:claude_code_stream_json:tool:T","native_item_id":"T","request_id":null,"parent_tool_call_id":null,"tool_name":"Read","tool_category":"claude_tool","status":"succeeded","attempt_count":1,"started_at_ms":1796724002000,"ended_at_ms":1796724003000,"provenance":{"source":"claude_code_stream_json","producer_instance_id":"prod_01m9bbkfmsapkmv03m9f32320w","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"claude-code-0.4"}}"#;
+
+#[test]
+fn a_run_written_by_the_previous_version_is_collected_again() {
+    let id = run(1);
+    let root = temp("retired");
+    append(&root, "demo", &id, &[started(&id, "t")]).unwrap();
+    let file = support::run_file(&root, "demo", &id);
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str(&PREVIOUS_VERSION_RECORD.replace("RUN", &id));
+    text.push('\n');
+    std::fs::write(&file, &text).unwrap();
+    let transcript = [
+        api_request("A1", 0),
+        block("U1", "M", 2, Some("tool_use"), 9, Some("T")),
+        result("U2", "T", 3),
+        prompt("U3", 4),
+    ];
+    let events = parse(&id, &transcript, false).unwrap();
+
+    // Appending, validating and projecting each name the record and ask for
+    // the Run to be collected again.
+    let err = append(&root, "demo", &id, &events).unwrap_err();
+    assert!(
+        err.contains("retired_source") && err.contains("重新采集"),
+        "{err}"
+    );
+    let report = agent_run_tracker::validate::validate_data_repo(&root).unwrap();
+    assert!(
+        format!("{:?}", report.errors).contains("retired_source"),
+        "{:?}",
+        report.errors
+    );
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let err = db
+        .load_repo_dir(&support::repo_dir(&root, "demo"))
+        .unwrap_err();
+    assert!(err.contains("retired_source"), "{err}");
+
+    // Without the lines of the retired source, the transcript collects into
+    // the same Run: one request, one tool of 1,000 ms and 9 output tokens.
+    let kept: String = text
+        .lines()
+        .filter(|line| !line.contains(r#""ingest_event_id":"claude_code_stream_json:"#))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&file, kept).unwrap();
+    append(&root, "demo", &id, &events).unwrap();
+    let report = agent_run_tracker::validate::validate_data_repo(&root).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&support::repo_dir(&root, "demo")).unwrap();
+    let summary = db.task_summary("t").unwrap();
+    assert_eq!(request_count(&summary), 1);
+    assert_eq!(summary.tool_logical_calls, 1);
+    assert_eq!(summary.tool_cumulative_time_ms, 1000);
+    assert_eq!(summary.observed_output_tokens, Some(9));
+    let _ = std::fs::remove_dir_all(&root);
 }

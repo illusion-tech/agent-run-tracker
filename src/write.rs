@@ -241,6 +241,19 @@ impl OpenRun {
                     event.schema_version
                 )));
             }
+            // A record of a source ART no longer reads blocks every append,
+            // as a record of an earlier contract does.
+            if identity::is_retired(&event.ingest_event_id) {
+                let err = RecordKey::decode(&event.ingest_event_id)
+                    .err()
+                    .map(|err| err.to_string())
+                    .unwrap_or_default();
+                return Err(WriteError::Validation(format!(
+                    "{} 第 {} 行: {err} (retired_source)",
+                    path.display(),
+                    idx + 1
+                )));
+            }
             known.insert(event.ingest_event_id.clone(), records.len());
             records.push(event);
         }

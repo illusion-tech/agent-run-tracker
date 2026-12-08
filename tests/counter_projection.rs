@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
@@ -57,16 +56,18 @@ fn started(run: &str, task: &str) -> EventEnvelope {
     }
 }
 
-/// One cumulative OTel reading of session S.
+/// One cumulative Codex reading of thread S, as execution `id` reports it;
+/// without `at` it states no time, without `input` no input.
 fn reading(run: &str, id: &str, at: Option<i64>, input: Option<u64>, output: u64) -> EventEnvelope {
-    let at = at.map_or(String::new(), |ms| format!(r#","ended_at_ms":{ms}"#));
-    let input = input.map_or(String::new(), |n| {
-        format!(r#","uncached_input_tokens":{n},"cache_read_input_tokens":0,"cache_creation_input_tokens":0"#)
-    });
-    let line = format!(
-        r#"{{"event_id":"{id}","session_id":"S","model":"claude","output_tokens":{output},"is_cumulative":true,"start_time_unix_nano":"1"{at}{input}}}"#
+    let at = at.map_or(String::new(), |ms| format!(r#""timestamp_ms":{ms},"#));
+    let input = input.map_or(String::new(), |n| format!(r#""input_tokens":{n},"#));
+    let log = format!(
+        "{}
+{{{at}\"type\":\"turn.completed\",\"model\":\"m\",\"usage\":{{{input}\"output_tokens\":{output}}}}}
+",
+        r#"{"type":"thread.started","thread_id":"S"}"#
     );
-    parse_claude_code_jsonl(run, "prod", None, false, &line)
+    parse_codex_jsonl(run, Some(id), "prod", None, "1", &log)
         .unwrap()
         .remove(0)
 }
@@ -255,206 +256,6 @@ fn library_writes_reject_old_versions_and_foreign_claims() {
 }
 
 #[test]
-fn later_anchor_evidence_is_kept_whatever_came_first() {
-    let (a, _) = runs();
-    let line = |session: Option<&str>| {
-        let session = session.map_or(String::new(), |s| format!(r#","session_id":"{s}""#));
-        let log = format!(
-            r#"{{"event_id":"E","model":"claude","uncached_input_tokens":1,"output_tokens":1{session}}}"#
-        );
-        parse_claude_code_jsonl(&a, "prod", None, false, &log).unwrap()
-    };
-    for order in [[None, Some("S"), Some("T")], [Some("S"), None, Some("T")]] {
-        let root = temp("evidence");
-        let mut results = order.iter().map(|session| {
-            append_events_to_run_file(&root, "demo", "2026-12", &a, &line(*session))
-        });
-        assert!(results.next().unwrap().is_ok());
-        assert!(results.next().unwrap().is_ok());
-        let err = results.next().unwrap().unwrap_err();
-        assert!(err.contains("source_anchor_mismatch"), "{order:?}: {err}");
-        let report = agent_run_tracker::validate::validate_data_repo(&root).unwrap();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-#[test]
-fn a_result_alone_describes_the_same_record_as_the_full_log() {
-    let (a, _) = runs();
-    let init =
-        r#"{"type":"system","subtype":"init","session_id":"S","timestamp":"2026-12-01T00:00:00Z"}"#;
-    let result = r#"{"type":"result","uuid":"E","session_id":"S","duration_ms":10,"usage":{"input_tokens":3,"output_tokens":1}}"#;
-    let full =
-        parse_claude_code_jsonl(&a, "prod", None, false, &format!("{init}\n{result}\n")).unwrap();
-    let alone = parse_claude_code_jsonl(&a, "prod", None, false, result).unwrap();
-    assert!(full[0].same_record(&alone[0]));
-}
-
-/// One cumulative OTel reading of session S that discloses only the given
-/// input categories: (uncached, cache read, cache write).
-fn categories(
-    run: &str,
-    id: &str,
-    at: i64,
-    [uncached, read, write]: [Option<u64>; 3],
-) -> EventEnvelope {
-    let mut fields = String::new();
-    for (name, value) in [
-        ("uncached_input_tokens", uncached),
-        ("cache_read_input_tokens", read),
-        ("cache_creation_input_tokens", write),
-    ] {
-        if let Some(value) = value {
-            fields.push_str(&format!(r#","{name}":{value}"#));
-        }
-    }
-    let line = format!(
-        r#"{{"event_id":"{id}","session_id":"S","model":"claude","output_tokens":0,"is_cumulative":true,"start_time_unix_nano":"1","ended_at_ms":{at}{fields}}}"#
-    );
-    parse_claude_code_jsonl(run, "prod", None, false, &line)
-        .unwrap()
-        .remove(0)
-}
-
-/// Observed and exact input of tasks `a` and `b`.
-fn inputs(events: &[EventEnvelope]) -> [(Option<u64>, Option<u64>); 2] {
-    let (a, b) = runs();
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[started(&a, "a"), started(&b, "b")])
-        .unwrap();
-    db.ingest_events(events).unwrap();
-    ["a", "b"].map(|task| {
-        let s = db.task_summary(task).unwrap();
-        (s.observed_input_tokens, s.input_tokens)
-    })
-}
-
-#[test]
-fn an_input_total_is_derived_after_attribution() {
-    let (a, b) = runs();
-    let first = [Some(10), None, None];
-    let later = [Some(10), Some(5), Some(0)];
-    // One Run sees both readings: every category is attributed, so the
-    // partition proves the total.
-    let same = [
-        categories(&a, "A1", 100, first),
-        categories(&a, "A2", 200, later),
-    ];
-    assert_eq!(inputs(&same)[0], (Some(15), Some(15)));
-    // Two Runs: the later reading discloses cache categories that the
-    // earlier one omitted, so Run B's first cache growth is a range. The
-    // shares never prove more than the counter reached.
-    let split = [
-        categories(&a, "A1", 100, first),
-        categories(&b, "B1", 200, later),
-    ];
-    let [(a_lower, a_exact), (b_lower, b_exact)] = inputs(&split);
-    assert_eq!((a_lower, a_exact), (Some(10), None));
-    assert_eq!(b_exact, None);
-    assert!(a_lower.unwrap() + b_lower.unwrap_or(0) <= 15);
-    // A later disclosure of zero is exact: the earlier reading omitted
-    // categories that had not grown, so both shares are exact.
-    let zero = [
-        categories(&a, "A1", 100, first),
-        categories(&b, "B1", 200, [Some(10), Some(0), Some(0)]),
-    ];
-    assert_eq!(inputs(&zero), [(Some(10), Some(10)), (Some(0), Some(0))]);
-    // A reading of another Run that omits a category between two
-    // disclosures of it may have seen that growth.
-    let between = [
-        categories(&a, "A1", 100, [Some(10), Some(0), Some(0)]),
-        categories(&b, "B1", 150, [Some(10), None, Some(0)]),
-        categories(&a, "A2", 200, [Some(10), Some(5), Some(0)]),
-    ];
-    assert_eq!(inputs(&between), [(Some(10), None), (Some(0), None)]);
-    // After the window it saw nothing of that growth.
-    let after = [
-        categories(&a, "A1", 100, [Some(10), Some(0), Some(0)]),
-        categories(&a, "A2", 200, [Some(10), Some(5), Some(0)]),
-        categories(&b, "B1", 250, [Some(10), Some(5), Some(0)]),
-    ];
-    assert_eq!(inputs(&after), [(Some(15), Some(15)), (Some(0), Some(0))]);
-}
-
-#[test]
-fn derived_input_shares_never_exceed_the_counter() {
-    let (a, b) = runs();
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let mut next = |n: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed % n
-    };
-    for case in 0..150 {
-        let mut totals = [0u64; 3];
-        let mut events = Vec::new();
-        for i in 0..1 + next(5) {
-            for total in &mut totals {
-                *total += next(4);
-            }
-            let disclosed = next(8);
-            let shown = std::array::from_fn(|k| (disclosed >> k & 1 == 1).then_some(totals[k]));
-            let run = if next(2) == 0 { &a } else { &b };
-            events.push(categories(
-                run,
-                &format!("R{i}"),
-                100 * (i as i64 + 1),
-                shown,
-            ));
-        }
-        let reached: u64 = totals.iter().sum();
-        let proven: u64 = inputs(&events)
-            .iter()
-            .map(|(lower, _)| lower.unwrap_or(0))
-            .sum();
-        assert!(proven <= reached, "case {case}: {proven} > {reached}");
-    }
-}
-
-#[test]
-fn cumulative_otel_readings_of_one_message_are_separate_observations() {
-    let (a, _) = runs();
-    let reading = |output: u64, at: i64| {
-        format!(
-            r#"{{"message_id":"M","session_id":"S","model":"claude","ended_at_ms":{at},"output_tokens":{output},"is_cumulative":true,"start_time_unix_nano":"1"}}"#
-        )
-    };
-    let log = format!("{}\n{}\n", reading(3, 100), reading(5, 200));
-    let events = parse_claude_code_jsonl(&a, "prod", None, false, &log).unwrap();
-    assert_eq!(events.len(), 2);
-    assert_ne!(events[0].ingest_event_id, events[1].ingest_event_id);
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[started(&a, "a")]).unwrap();
-    db.ingest_events(&events).unwrap();
-    assert_eq!(
-        db.task_summary("a").unwrap().observed_output_tokens,
-        Some(5)
-    );
-}
-
-#[test]
-fn one_upstream_message_belongs_to_one_run() {
-    let (a, b) = runs();
-    let root = temp("message");
-    let delta = |run: &str, id: &str| {
-        let log = format!(
-            r#"{{"event_id":"{id}","message_id":"M","session_id":"S","model":"claude","uncached_input_tokens":3,"output_tokens":2}}"#
-        );
-        parse_claude_code_jsonl(run, "prod", None, false, &log).unwrap()
-    };
-    // Parallel tool records of one message stay within one Run.
-    let mut both = delta(&a, "e1");
-    both.extend(delta(&a, "e2"));
-    append_events_to_run_file(&root, "demo", "2026-12", &a, &both).unwrap();
-    let err =
-        append_events_to_run_file(&root, "demo", "2026-12", &b, &delta(&b, "e3")).unwrap_err();
-    assert!(err.contains("record_owned_by_other_run"), "{err}");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
 fn a_failed_batch_projects_nothing_and_can_be_retried() {
     let (a, _) = runs();
     let dir = temp("atomic");
@@ -487,142 +288,6 @@ fn a_failed_batch_projects_nothing_and_can_be_retried() {
     assert_eq!(retried.observed_output_tokens, Some(7));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_finalized_tail_after_an_earlier_result_counts_once() {
-    let (a, _) = runs();
-    let first = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M1","model":"claude","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}}"#;
-    let result = r#"{"type":"result","uuid":"R1","session_id":"S","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}"#;
-    let tail = r#"{"type":"assistant","uuid":"U2","session_id":"S","message":{"id":"M2","model":"claude","usage":{"input_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
-    let prefix = format!(
-        "{first}
-{result}
-"
-    );
-    let whole = format!(
-        "{prefix}{tail}
-"
-    );
-    let parse =
-        |log: &str, finalize| parse_claude_code_jsonl(&a, "prod", None, finalize, log).unwrap();
-    // Requests in the Run file: identity, uncached input and output (Claude Code discloses no input total).
-    let observed = |root: &std::path::Path| {
-        let file = root.join(format!("data/v1/repos/demo/runs/2026-12/{a}.jsonl"));
-        let mut requests: Vec<(String, Option<u64>, Option<u64>)> = std::fs::read_to_string(file)
-            .unwrap()
-            .lines()
-            .filter_map(|line| {
-                let event: EventEnvelope = serde_json::from_str(line).unwrap();
-                match event.payload {
-                    EventPayload::RequestCompleted { usage, .. } => Some((
-                        event.ingest_event_id,
-                        usage.uncached_input_tokens,
-                        usage.output_tokens,
-                    )),
-                    _ => None,
-                }
-            })
-            .collect();
-        requests.sort();
-        requests
-    };
-    let append = |root: &std::path::Path, events: &[EventEnvelope]| {
-        append_events_to_run_file(root, "demo", "2026-12", &a, events)
-            .unwrap()
-            .written
-    };
-    // The whole file at once.
-    let once = temp("finalize-once");
-    append(&once, &[started(&a, "a")]);
-    assert_eq!(append(&once, &parse(&whole, true)), 3);
-    // The prefix first, then the grown file, then a replay.
-    let grown = temp("finalize-grown");
-    append(&grown, &[started(&a, "a")]);
-    assert_eq!(append(&grown, &parse(&prefix, false)), 2);
-    assert_eq!(append(&grown, &parse(&whole, true)), 1);
-    assert_eq!(append(&grown, &parse(&whole, true)), 0);
-    let usage: Vec<_> = observed(&once)
-        .into_iter()
-        .map(|(_, i, o)| (i, o))
-        .collect();
-    // The earlier turn and its message, each once, and the observed tail
-    // once.
-    assert_eq!(usage.len(), 3);
-    assert_eq!(
-        usage.iter().filter(|u| **u == (Some(10), Some(2))).count(),
-        2
-    );
-    assert!(usage.contains(&(Some(4), Some(3))));
-    assert_eq!(observed(&grown), observed(&once));
-    assert!(parse(&whole, true).iter().any(|ev| matches!(
-        &ev.payload,
-        EventPayload::RequestCompleted { provenance, .. }
-            if provenance.completeness == Completeness::Partial
-    )));
-    // The task report keeps both turns, whichever way they were imported:
-    // 14 input and 5 output observed, with the tail still partial.
-    let mut batch = TelemetryDb::open_in_memory().unwrap();
-    batch.ingest_events(&[started(&a, "a")]).unwrap();
-    batch.ingest_events(&parse(&prefix, false)).unwrap();
-    batch.ingest_events(&parse(&whole, true)).unwrap();
-    let mut reports = vec![("batches", batch.task_summary("a").unwrap())];
-    for (label, root) in [("whole file", &once), ("grown file", &grown)] {
-        let mut db = TelemetryDb::open_in_memory().unwrap();
-        db.load_repo_dir(&root.join("data/v1/repos/demo")).unwrap();
-        reports.push((label, db.task_summary("a").unwrap()));
-    }
-    for (label, summary) in &reports {
-        assert_eq!(summary.observed_input_tokens, Some(14), "{label}");
-        assert_eq!(summary.observed_output_tokens, Some(5), "{label}");
-        assert!(summary.uncertain_coverage, "{label}");
-        assert!(
-            summary
-                .coverage_warnings
-                .iter()
-                .any(|w| w.contains("missing_result_event")),
-            "{label}: {:?}",
-            summary.coverage_warnings
-        );
-        assert_eq!(summary.input_tokens, Some(14), "{label}");
-        assert_eq!(summary.output_tokens, Some(5), "{label}");
-    }
-    let _ = std::fs::remove_dir_all(&once);
-    let _ = std::fs::remove_dir_all(&grown);
-}
-
-#[test]
-fn a_cumulative_reading_does_not_hide_a_request_of_the_same_message() {
-    let (a, _) = runs();
-    let cumulative = parse_claude_code_jsonl(
-        &a,
-        "prod",
-        None,
-        false,
-        r#"{"message_id":"M","session_id":"S","model":"claude","ended_at_ms":100,"output_tokens":5,"is_cumulative":true,"start_time_unix_nano":"1"}"#,
-    )
-    .unwrap();
-    let request = parse_claude_code_jsonl(
-        &a,
-        "prod",
-        None,
-        false,
-        r#"{"event_id":"e1","message_id":"M","session_id":"S","model":"claude","uncached_input_tokens":3,"output_tokens":2}"#,
-    )
-    .unwrap();
-    for batches in [
-        [cumulative.clone(), request.clone()],
-        [request.clone(), cumulative.clone()],
-    ] {
-        let mut db = TelemetryDb::open_in_memory().unwrap();
-        db.ingest_events(&[started(&a, "a")]).unwrap();
-        for batch in batches {
-            db.ingest_events(&batch).unwrap();
-        }
-        let summary = db.task_summary("a").unwrap();
-        assert_eq!(summary.observed_input_tokens, Some(3));
-        assert_eq!(summary.observed_output_tokens, Some(7));
-    }
 }
 
 #[test]
@@ -673,7 +338,7 @@ fn append_events_to_run_file(
         .map_err(String::from)
 }
 
-/// A cumulative OTel reading of session S that marks a missing initial
+/// A cumulative Codex reading of thread S that marks a missing initial
 /// baseline.
 fn reading_without_baseline(
     run: &str,
@@ -682,10 +347,13 @@ fn reading_without_baseline(
     input: u64,
     output: u64,
 ) -> EventEnvelope {
-    let line = format!(
-        r#"{{"event_id":"{id}","session_id":"S","model":"claude","ended_at_ms":{at},"uncached_input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output},"is_cumulative":true,"start_time_unix_nano":"1","missing_initial_baseline":true}}"#
+    let log = format!(
+        "{}
+{{\"timestamp_ms\":{at},\"type\":\"turn.completed\",\"model\":\"m\",\"missing_initial_baseline\":true,\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output}}}}}
+",
+        r#"{"type":"thread.started","thread_id":"S"}"#
     );
-    parse_claude_code_jsonl(run, "prod", None, false, &line)
+    parse_codex_jsonl(run, Some(id), "prod", None, "1", &log)
         .unwrap()
         .remove(0)
 }

@@ -13,43 +13,25 @@
 use std::fmt;
 
 use crate::run_id::validate_run_id;
-use crate::schema::{CounterStreamKey, EventEnvelope, EventPayload, MetricMode};
+use crate::schema::{EventEnvelope, EventPayload, MetricMode};
 
 pub const CODEX_CLI: &str = "codex_cli_jsonl";
 pub const CODEX_DESKTOP: &str = "codex_desktop_jsonl";
-pub const CLAUDE_STREAM: &str = "claude_code_stream_json";
-pub const CLAUDE_OTEL: &str = "claude_code_otel";
 pub const CLAUDE_TRANSCRIPT: &str = "claude_code_transcript";
 pub const ANTIGRAVITY: &str = "antigravity_transcript";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
+/// Sources that ART no longer reads: Claude Code stream-json and flat OTel
+/// records. A Run that holds them is collected again from its session
+/// transcript (`docs/adapters.md` section 1.2).
+pub const RETIRED_SOURCES: [&str; 2] = ["claude_code_stream_json", "claude_code_otel"];
 
-/// How the `run_tree` usage records of a source relate to its `run_self`
-/// usage records. Reports build the tree usage of a Run from it
-/// (`coverage.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TreeRecords {
-    /// They report disjoint usage, so they add up.
-    Disjoint,
-    /// They summarize usage that `run_self` records of the same anchor also
-    /// report, so they replace those records in the tree usage.
-    Summary,
-    /// They summarize the `run_self` records of the same observation unit
-    /// only: the per-model usage of a stream-json `result` includes the
-    /// usage of its turn's top-level loop, and no other record, such as the
-    /// finalized snapshots of a turn that reported no result.
-    Unit,
-}
-
-impl TreeRecords {
-    pub fn of(source: &str) -> Self {
-        match source {
-            CLAUDE_OTEL => Self::Summary,
-            CLAUDE_STREAM => Self::Unit,
-            _ => Self::Disjoint,
-        }
-    }
+/// Whether `ingest_event_id` names a record of a retired source.
+pub fn is_retired(ingest_event_id: &str) -> bool {
+    ingest_event_id
+        .split_once(':')
+        .is_some_and(|(source, _)| RETIRED_SOURCES.contains(&source))
 }
 
 /// Why a value is not a record identity.
@@ -138,227 +120,6 @@ impl ExecutionDigest {
     }
 }
 
-/// A record located by a native ID, or by its anchor and logical ordinal.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Locator {
-    Native(String),
-    Ordinal { anchor: PublicAnchor, ordinal: u64 },
-}
-
-impl Locator {
-    fn segments(&self) -> Vec<String> {
-        match self {
-            Self::Native(id) => vec!["id".into(), escape(id)],
-            Self::Ordinal { anchor, ordinal } => {
-                vec![anchor.to_string(), "rec".into(), ordinal.to_string()]
-            }
-        }
-    }
-}
-
-/// A field that a record of a Claude Code stream summary may disclose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum SummaryField {
-    Uncached,
-    CacheRead,
-    CacheWrite,
-    Output,
-    Reasoning,
-    Cost,
-    /// When the summary was written: the end of the unit.
-    Timestamp,
-    /// How long the unit took, as upstream reports it.
-    Duration,
-    ApiDuration,
-}
-
-impl SummaryField {
-    /// Every field, in the canonical order of the identity encoding.
-    pub const ALL: [Self; 9] = [
-        Self::Uncached,
-        Self::CacheRead,
-        Self::CacheWrite,
-        Self::Output,
-        Self::Reasoning,
-        Self::Cost,
-        Self::Timestamp,
-        Self::Duration,
-        Self::ApiDuration,
-    ];
-    /// The token fields.
-    pub const TOKENS: [Self; 5] = [
-        Self::Uncached,
-        Self::CacheRead,
-        Self::CacheWrite,
-        Self::Output,
-        Self::Reasoning,
-    ];
-
-    const fn letter(self) -> char {
-        match self {
-            Self::Uncached => 'u',
-            Self::CacheRead => 'r',
-            Self::CacheWrite => 'w',
-            Self::Output => 'o',
-            Self::Reasoning => 't',
-            Self::Cost => 'c',
-            Self::Timestamp => 's',
-            Self::Duration => 'd',
-            Self::ApiDuration => 'a',
-        }
-    }
-
-    const fn bit(self) -> u16 {
-        1 << self as u16
-    }
-}
-
-/// The set of fields a record discloses. It is part of the identity, so two
-/// copies of a summary that disclose different fields of one fact are two
-/// records, merged field by field, while a replay of the same disclosure is
-/// the same record.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Disclosed(u16);
-
-impl Disclosed {
-    pub fn of(fields: impl IntoIterator<Item = SummaryField>) -> Self {
-        Self(fields.into_iter().fold(0, |acc, f| acc | f.bit()))
-    }
-
-    pub const fn contains(self, field: SummaryField) -> bool {
-        self.0 & field.bit() != 0
-    }
-
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub fn fields(self) -> impl Iterator<Item = SummaryField> {
-        SummaryField::ALL
-            .into_iter()
-            .filter(move |&f| self.contains(f))
-    }
-
-    fn encode(self) -> String {
-        self.fields().map(SummaryField::letter).collect()
-    }
-
-    fn parse(segment: &str) -> Result<Self, IdentityError> {
-        let fields: Vec<SummaryField> = segment
-            .chars()
-            .map(|c| {
-                SummaryField::ALL
-                    .into_iter()
-                    .find(|f| f.letter() == c)
-                    .ok_or_else(|| invalid(format_args!("`{segment}` 含未知字段")))
-            })
-            .collect::<Result<_, _>>()?;
-        let set = Self::of(fields);
-        if set.is_empty() || set.encode() != segment {
-            return Err(invalid(format_args!("字段集 `{segment}` 不是规范编码")));
-        }
-        Ok(set)
-    }
-}
-
-/// What a record of a Claude Code stream summary (`result`) describes.
-/// Each part is one fact of the summary, disclosed by any number of copies.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum SummaryPart {
-    /// The token usage of the turn's top-level agent loop, as a delta.
-    Turn,
-    /// The last streamed usage of one assistant message of the turn, by
-    /// its native message ID: a message of a subagent, which the turn does
-    /// not count, as `run_tree`; a top-level message, which the turn counts,
-    /// as `run_self`.
-    Message(String),
-    /// The token usage and estimated cost of one model since the previous
-    /// summary of the process, subagents included, as a delta.
-    Model(String),
-    /// The running totals of one model over the call, subagents included,
-    /// as a cumulative reading.
-    ModelTotal(String),
-    /// The estimated cost of the whole call, as a cumulative reading.
-    CostTotal,
-    /// When the unit was written, how long it took and its API duration.
-    Time,
-}
-
-impl SummaryPart {
-    /// Whether a record of this part may disclose `field`.
-    pub fn allows(&self, field: SummaryField) -> bool {
-        use SummaryField as F;
-        match self {
-            Self::Turn | Self::Message(_) => SummaryField::TOKENS.contains(&field),
-            Self::Model(_) => SummaryField::TOKENS.contains(&field) || field == F::Cost,
-            Self::ModelTotal(_) => {
-                SummaryField::TOKENS.contains(&field) || matches!(field, F::Cost | F::Timestamp)
-            }
-            Self::CostTotal => matches!(field, F::Cost | F::Timestamp),
-            Self::Time => matches!(field, F::Timestamp | F::Duration | F::ApiDuration),
-        }
-    }
-
-    /// Whether records of this part are cumulative readings of a counter.
-    pub fn is_cumulative(&self) -> bool {
-        matches!(self, Self::ModelTotal(_) | Self::CostTotal)
-    }
-
-    /// The canonical counter stream that a record of this part reads in the
-    /// session `anchor`: the running totals of one model, or the total cost
-    /// of the call. The adapter writes it and the rule set checks it with
-    /// this one function. `None` for a part that is no cumulative reading.
-    pub fn counter_stream(&self, anchor: &str) -> Option<CounterStreamKey> {
-        let mut dims = std::collections::BTreeMap::new();
-        let metric = match self {
-            Self::ModelTotal(model) => {
-                dims.insert("model".to_owned(), model.clone());
-                "claude_code.result.model_usage"
-            }
-            Self::CostTotal => "claude_code.result.total_cost",
-            _ => return None,
-        };
-        Some(CounterStreamKey {
-            source: CLAUDE_STREAM.to_owned(),
-            source_anchor: anchor.to_owned(),
-            scope: "run_tree".to_owned(),
-            owner_id: anchor.to_owned(),
-            metric_name: metric.to_owned(),
-            dimensions_canonical: dims,
-            counter_start_time: "0".to_owned(),
-        })
-    }
-
-    fn segments(&self) -> Vec<String> {
-        match self {
-            Self::Turn => vec!["turn".into()],
-            Self::Message(id) => vec!["message".into(), escape(id)],
-            Self::Model(model) => vec!["model".into(), escape(model)],
-            Self::ModelTotal(model) => vec!["model_total".into(), escape(model)],
-            Self::CostTotal => vec!["cost_total".into()],
-            Self::Time => vec!["time".into()],
-        }
-    }
-}
-
-/// A Claude Code record. OTel records never carry a model or a tool.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ClaudeRecord {
-    /// An upstream event.
-    Event { locator: Locator },
-    /// A disclosure of one part of a stream summary (`result`): the part it
-    /// describes and the fields it states.
-    Summary {
-        locator: Locator,
-        part: SummaryPart,
-        fields: Disclosed,
-    },
-    /// A per-request delta known only by its upstream message.
-    Message(String),
-    /// A tool call, by its native `tool_use` ID.
-    Tool(String),
-}
-
 /// A record of a Claude Code session transcript, by native ID.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TranscriptRecord {
@@ -425,8 +186,6 @@ pub enum RecordKey {
         anchor: PublicAnchor,
         record: DesktopRecord,
     },
-    ClaudeStream(ClaudeRecord),
-    ClaudeOtel(ClaudeRecord),
     ClaudeTranscript(TranscriptRecord),
     Antigravity {
         anchor: PublicAnchor,
@@ -493,8 +252,6 @@ impl RecordKey {
         match self {
             Self::CodexCli { .. } => CODEX_CLI,
             Self::CodexDesktop { .. } => CODEX_DESKTOP,
-            Self::ClaudeStream(_) => CLAUDE_STREAM,
-            Self::ClaudeOtel(_) => CLAUDE_OTEL,
             Self::ClaudeTranscript(_) => CLAUDE_TRANSCRIPT,
             Self::Antigravity { .. } => ANTIGRAVITY,
             Self::ArtCli { .. } => ART_CLI,
@@ -508,16 +265,6 @@ impl RecordKey {
             Self::CodexCli { anchor, .. }
             | Self::CodexDesktop { anchor, .. }
             | Self::Antigravity { anchor, .. } => Some(anchor),
-            Self::ClaudeStream(record) | Self::ClaudeOtel(record) => match record {
-                ClaudeRecord::Event {
-                    locator: Locator::Ordinal { anchor, .. },
-                }
-                | ClaudeRecord::Summary {
-                    locator: Locator::Ordinal { anchor, .. },
-                    ..
-                } => Some(anchor),
-                _ => None,
-            },
             Self::ClaudeTranscript(_) | Self::ArtCli { .. } | Self::AnchorEvidence(_) => None,
         }
     }
@@ -565,21 +312,6 @@ impl RecordKey {
                 }
                 out
             }
-            Self::ClaudeStream(record) | Self::ClaudeOtel(record) => match record {
-                ClaudeRecord::Event { locator } => locator.segments(),
-                ClaudeRecord::Summary {
-                    locator,
-                    part,
-                    fields,
-                } => {
-                    let mut out = locator.segments();
-                    out.extend(part.segments());
-                    out.push(fields.encode());
-                    out
-                }
-                ClaudeRecord::Message(id) => vec!["msg".into(), escape(id)],
-                ClaudeRecord::Tool(id) => vec!["tool".into(), escape(id)],
-            },
             Self::ClaudeTranscript(record) => match record {
                 TranscriptRecord::Message(id) => vec!["msg".into(), escape(id)],
                 TranscriptRecord::Attempt(id) => vec!["attempt".into(), escape(id)],
@@ -676,8 +408,6 @@ impl RecordKey {
                     record,
                 }
             }
-            CLAUDE_STREAM => Self::ClaudeStream(decode_claude(value, &segments, true)?),
-            CLAUDE_OTEL => Self::ClaudeOtel(decode_claude(value, &segments, false)?),
             CLAUDE_TRANSCRIPT => Self::ClaudeTranscript(match segments.as_slice() {
                 ["msg", id] => TranscriptRecord::Message(unescape(id)?),
                 ["attempt", id] => TranscriptRecord::Attempt(unescape(id)?),
@@ -727,6 +457,11 @@ impl RecordKey {
                 }
                 _ => return Err(grammar(value, "<run>:run_started|run_ended|commit:<oid>")),
             },
+            retired if RETIRED_SOURCES.contains(&retired) => {
+                return Err(IdentityError(format!(
+                    "来源 `{retired}` 已不再读取：Claude Code 只从会话转录导入；请从该 Run 文件删除 `ingest_event_id` 以 `{retired}:` 开头的行，再从原始会话转录重新采集该 Run"
+                )));
+            }
             other => return Err(invalid(format_args!("未知来源 `{other}`"))),
         };
         if key.encode() != value {
@@ -750,54 +485,6 @@ impl RecordKey {
         }
     }
 
-    /// The observation unit this record discloses together with others, if
-    /// any: every record of one Claude Code stream summary, named by the
-    /// summary's locator.
-    pub fn unit(&self) -> Option<Self> {
-        match self {
-            Self::ClaudeStream(ClaudeRecord::Summary { locator, .. }) => {
-                Some(Self::ClaudeStream(ClaudeRecord::Event {
-                    locator: locator.clone(),
-                }))
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether this is a stream summary unit located by its ordinal in an
-    /// anchored log, because upstream gave the summary no UUID. Another copy
-    /// may name the same summary by its UUID.
-    pub fn is_ordinal_unit(&self) -> bool {
-        matches!(
-            self,
-            Self::ClaudeStream(ClaudeRecord::Event {
-                locator: Locator::Ordinal { .. }
-            })
-        )
-    }
-
-    /// The summary part and disclosed fields of a stream summary record.
-    pub fn summary(&self) -> Option<(&SummaryPart, Disclosed)> {
-        match self {
-            Self::ClaudeStream(ClaudeRecord::Summary { part, fields, .. }) => Some((part, *fields)),
-            _ => None,
-        }
-    }
-
-    /// The fact a stream summary record discloses: its identity without the
-    /// disclosed fields. Every disclosure of one fact is merged field by
-    /// field.
-    pub fn fact(&self) -> Option<String> {
-        match self {
-            Self::ClaudeStream(ClaudeRecord::Summary { locator, part, .. }) => {
-                let mut segments = locator.segments();
-                segments.extend(part.segments());
-                Some(segments.join(":"))
-            }
-            _ => None,
-        }
-    }
-
     /// The request or tool entity ID of this record in `run_id`.
     pub fn entity(&self, run_id: &str) -> String {
         format!("{run_id}:{}", self.described().encode())
@@ -808,65 +495,12 @@ fn grammar(value: &str, expected: &str) -> IdentityError {
     invalid(format_args!("`{value}` 不符合格式 {expected}"))
 }
 
-fn decode_claude(
-    value: &str,
-    segments: &[&str],
-    stream: bool,
-) -> Result<ClaudeRecord, IdentityError> {
-    let summary = |locator: Locator, rest: &[&str]| -> Result<ClaudeRecord, IdentityError> {
-        let (part, fields) = match rest {
-            [] => return Ok(ClaudeRecord::Event { locator }),
-            ["turn", fields] if stream => (SummaryPart::Turn, fields),
-            ["message", id, fields] if stream => (SummaryPart::Message(unescape(id)?), fields),
-            ["model", model, fields] if stream => (SummaryPart::Model(unescape(model)?), fields),
-            ["model_total", model, fields] if stream => {
-                (SummaryPart::ModelTotal(unescape(model)?), fields)
-            }
-            ["cost_total", fields] if stream => (SummaryPart::CostTotal, fields),
-            ["time", fields] if stream => (SummaryPart::Time, fields),
-            _ => return Err(grammar(value, "Claude 记录")),
-        };
-        let fields = Disclosed::parse(fields)?;
-        if let Some(field) = fields.fields().find(|&f| !part.allows(f)) {
-            return Err(invalid(format_args!("`{value}` 的部分不能披露 {field:?}")));
-        }
-        Ok(ClaudeRecord::Summary {
-            locator,
-            part,
-            fields,
-        })
-    };
-    Ok(match segments {
-        ["id", id, rest @ ..] => summary(Locator::Native(unescape(id)?), rest)?,
-        ["msg", id] => ClaudeRecord::Message(unescape(id)?),
-        ["tool", id] if stream => ClaudeRecord::Tool(unescape(id)?),
-        [anchor, "rec", ordinal, rest @ ..] => summary(
-            Locator::Ordinal {
-                anchor: PublicAnchor::parse(anchor)?,
-                ordinal: number(ordinal)?,
-            },
-            rest,
-        )?,
-        _ => {
-            return Err(grammar(
-                value,
-                "id:<id> | msg:<id> | tool:<id> | <anchor>:rec:<n>",
-            ));
-        }
-    })
-}
-
 /// A claim a record makes in the whole data repository. A claim belongs to
 /// at most one Run file.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Claim {
     Record(String),
-    Message {
-        source: String,
-        message: String,
-    },
-    /// An observation unit, named by the identity of its total record.
-    Unit(String),
+    Message { source: String, message: String },
 }
 
 impl Claim {
@@ -875,34 +509,24 @@ impl Claim {
         match self {
             Self::Record(id) => format!("id:{id}"),
             Self::Message { source, message } => format!("msg:{source}:{}", escape(message)),
-            Self::Unit(id) => format!("unit:{id}"),
         }
     }
 
     /// The record or message named in diagnostics.
     pub fn describe(&self) -> &str {
         match self {
-            Self::Record(id) | Self::Unit(id) => id,
+            Self::Record(id) => id,
             Self::Message { message, .. } => message,
         }
     }
 }
 
-/// The observation unit claim of a record identity, if it has a unit.
-fn unit_claim(id: &str) -> Option<Claim> {
-    RecordKey::decode(id)
-        .ok()
-        .and_then(|key| key.unit())
-        .map(|unit| Claim::Unit(unit.encode()))
-}
-
-/// The claims of one record: its identity, its observation unit, and for a
-/// per-request delta that names its upstream message, that message.
+/// The claims of one record: its identity, and for a per-request delta that
+/// names its upstream message, that message.
 /// Cumulative readings make no message claim, because one message may report
 /// several readings.
 pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     let mut out = vec![Claim::Record(event.ingest_event_id.clone())];
-    out.extend(unit_claim(&event.ingest_event_id));
     if let EventPayload::RequestCompleted { provenance, .. } = &event.payload
         && provenance.metric_mode == MetricMode::Delta
         && let Some(message) = upstream_message(event)
@@ -915,9 +539,7 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     out
 }
 
-/// The upstream message a delta record states: the one it names, or the one
-/// a message fact of a stream summary describes. The two forms of one
-/// message share it, however the turn of the message ended.
+/// The upstream message a delta record names.
 pub fn upstream_message(event: &EventEnvelope) -> Option<String> {
     let EventPayload::RequestCompleted {
         native_message_id, ..
@@ -925,13 +547,7 @@ pub fn upstream_message(event: &EventEnvelope) -> Option<String> {
     else {
         return None;
     };
-    native_message_id.clone().or_else(|| {
-        let key = RecordKey::decode(&event.ingest_event_id).ok()?;
-        match key.summary()? {
-            (SummaryPart::Message(message), _) => Some(message.clone()),
-            _ => None,
-        }
-    })
+    native_message_id.clone()
 }
 
 #[cfg(test)]
@@ -965,44 +581,9 @@ mod tests {
                     revision: 2,
                 },
             },
-            RecordKey::ClaudeStream(ClaudeRecord::Summary {
-                locator: Locator::Native("E:anchor%".into()),
-                part: SummaryPart::Model("claude:x".into()),
-                fields: Disclosed::of([SummaryField::Uncached, SummaryField::Cost]),
-            }),
-            RecordKey::ClaudeStream(ClaudeRecord::Summary {
-                locator: Locator::Ordinal {
-                    anchor: anchor(),
-                    ordinal: 3,
-                },
-                part: SummaryPart::CostTotal,
-                fields: Disclosed::of([SummaryField::Cost]),
-            }),
-            RecordKey::ClaudeStream(ClaudeRecord::Summary {
-                locator: Locator::Native("E".into()),
-                part: SummaryPart::ModelTotal("m".into()),
-                fields: Disclosed::of([SummaryField::Output, SummaryField::Timestamp]),
-            }),
-            RecordKey::ClaudeStream(ClaudeRecord::Summary {
-                locator: Locator::Native("E".into()),
-                part: SummaryPart::Message("msg:1".into()),
-                fields: Disclosed::of([SummaryField::Output]),
-            }),
-            RecordKey::ClaudeStream(ClaudeRecord::Summary {
-                locator: Locator::Native("E".into()),
-                part: SummaryPart::Time,
-                fields: Disclosed::of([SummaryField::Timestamp, SummaryField::ApiDuration]),
-            }),
-            RecordKey::ClaudeStream(ClaudeRecord::Summary {
-                locator: Locator::Native("E".into()),
-                part: SummaryPart::Turn,
-                fields: Disclosed::of(SummaryField::TOKENS),
-            }),
-            RecordKey::ClaudeStream(ClaudeRecord::Event {
-                locator: Locator::Native("E".into()),
-            }),
-            RecordKey::ClaudeOtel(ClaudeRecord::Message("m".into())),
-            RecordKey::ClaudeStream(ClaudeRecord::Tool("toolu_1".into())),
+            RecordKey::ClaudeTranscript(TranscriptRecord::Message("msg:1%".into())),
+            RecordKey::ClaudeTranscript(TranscriptRecord::Attempt("req_1".into())),
+            RecordKey::ClaudeTranscript(TranscriptRecord::Tool("toolu_1".into())),
             RecordKey::Antigravity {
                 anchor: anchor(),
                 step: 4,
@@ -1028,12 +609,8 @@ mod tests {
 
     #[test]
     fn evidence_never_shares_a_key_with_a_native_record() {
-        let record = RecordKey::ClaudeOtel(ClaudeRecord::Event {
-            locator: Locator::Native("E".into()),
-        });
-        let native = RecordKey::ClaudeOtel(ClaudeRecord::Event {
-            locator: Locator::Native("E:anchor".into()),
-        });
+        let record = RecordKey::ClaudeTranscript(TranscriptRecord::Message("E".into()));
+        let native = RecordKey::ClaudeTranscript(TranscriptRecord::Message("E:anchor".into()));
         assert_ne!(
             RecordKey::AnchorEvidence(Box::new(record)).encode(),
             native.encode()
@@ -1048,17 +625,21 @@ mod tests {
             format!("{CODEX_CLI}:{a}:{}:rec:01", exe.as_str()),
             format!("{CODEX_CLI}:{a}:unhashed-execution:rec:1"),
             format!("{a}:{}:rec:1", exe.as_str()),
-            format!("{CLAUDE_OTEL}:id:E:anchor"),
-            format!("{CLAUDE_OTEL}:id:E%3a"),
-            format!("{CLAUDE_OTEL}:tool:t"),
-            format!("{CLAUDE_STREAM}:id:E:turn:ou"),
-            format!("{CLAUDE_STREAM}:id:E:turn:uc"),
-            format!("{CLAUDE_STREAM}:id:E:time:"),
-            format!("{CLAUDE_OTEL}:id:E:turn:u"),
-            format!("{ANCHOR_EVIDENCE}:{ANCHOR_EVIDENCE}:{CLAUDE_OTEL}:id:E"),
+            format!("{CLAUDE_TRANSCRIPT}:msg:E:anchor"),
+            format!("{CLAUDE_TRANSCRIPT}:msg:E%3a"),
+            format!("{CLAUDE_TRANSCRIPT}:id:E"),
+            format!("{ANCHOR_EVIDENCE}:{ANCHOR_EVIDENCE}:{CLAUDE_TRANSCRIPT}:msg:E"),
             format!("{ART_CLI}:not-a-run:run_started"),
         ] {
             assert!(RecordKey::decode(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_retired_source_asks_for_collection_again() {
+        for retired in RETIRED_SOURCES {
+            let err = RecordKey::decode(&format!("{retired}:msg:M")).unwrap_err();
+            assert!(err.to_string().contains("重新采集"), "{err}");
         }
     }
 

@@ -1,6 +1,5 @@
 //! JSONL 事实源写入与本地派生 SQLite（`telemetry.db`）幂等归并查询。
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,11 +12,9 @@ use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage, desktop_req
 use crate::cache_file;
 use crate::catalog::{StreamView, is_damaged};
 use crate::counter::{Reading, attribute};
-use crate::coverage::{
-    ApiReading, Cost, CostShare, Part, Row as CoverageRow, RunNode, RunUsage, cover,
-};
+use crate::coverage::{ApiReading, Cost, CostShare, Row as CoverageRow, RunNode, RunUsage, cover};
 use crate::dedup::tool_time_stats;
-use crate::identity::{Claim, DesktopRecord, RecordKey, SummaryPart};
+use crate::identity::{DesktopRecord, RecordKey};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
@@ -140,14 +137,14 @@ pub struct TaskSummary {
     pub estimated_cost_usd: Option<f64>,
     /// 已观测的估算成本下界；没有任何金额证据时为空，明确披露为零时为 0。
     pub observed_estimated_cost_usd: Option<f64>,
-    /// 完整的运行级 API 耗时（如 Claude Code `result.duration_api_ms`），与单次请求延迟严格分离；
+    /// 完整的运行级 API 耗时，与单次请求延迟严格分离；
     /// 同一条流有多个读数而上游未说明其关系时为空。
     pub run_api_duration_ms: Option<u64>,
     /// 已观测的运行级 API 耗时下界：每条流取最大的读数，各流相加。
     pub observed_run_api_duration_ms: Option<u64>,
     /// 观测到的逐请求模型调用记录数（仅统计逐请求事件，不把整轮累计快照或运行级汇总算作单次请求）。
     pub single_model_requests: usize,
-    /// 运行级按模型汇总记录数（如 Claude Code `result.modelUsage`，不含逐请求证据）。
+    /// 运行级用量汇总记录数（如 Codex Desktop 的运行用量，不含逐请求证据）。
     pub run_level_usage_summaries: usize,
     /// 累计轮次快照数（`metric_mode = cumulative_snapshot`）。
     pub cumulative_turn_snapshots: usize,
@@ -216,15 +213,12 @@ pub struct TelemetryDb {
     conn: Connection,
     /// Counter streams whose observations changed since the last recompute.
     dirty_streams: HashSet<String>,
-    /// Observation units whose facts changed since their requests were last
-    /// merged, by Run and unit key: each is merged once per batch.
-    dirty_units: RefCell<BTreeMap<(String, String), Unit>>,
     /// Rebuilds recompute every stream once, after all files are loaded.
     defer_recompute: bool,
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 17;
+const CACHE_SCHEMA_VERSION: u32 = 18;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -235,8 +229,6 @@ const DERIVED_TABLES: &[&str] = &[
     "ingested_events",
     "projection_state",
     "counter_observations",
-    "unit_facts",
-    "context_unit_times",
     "anchor_evidence",
     "runs",
     "requests",
@@ -259,7 +251,6 @@ impl TelemetryDb {
             let db = Self {
                 conn: Connection::open(path)?,
                 dirty_streams: HashSet::new(),
-                dirty_units: RefCell::default(),
                 defer_recompute: false,
             };
             Ok(db.init_schema()?.then_some(db))
@@ -289,7 +280,6 @@ impl TelemetryDb {
         let db = Self {
             conn,
             dirty_streams: HashSet::new(),
-            dirty_units: RefCell::default(),
             defer_recompute: false,
         };
         db.init_schema()
@@ -359,37 +349,10 @@ impl TelemetryDb {
                     -- A cumulative estimated cost, attributed like a token
                     -- field.
                     cost_usd REAL,
-                    -- The observation unit of a reading of a stream summary:
-                    -- a reading that states no time of its own is ordered by
-                    -- the time its unit discloses.
-                    unit TEXT,
                     share_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS counter_observations_by_stream
                     ON counter_observations (stream_key_json);
-                -- Readings that still wait for the time of their unit: a
-                -- time fact looks up only these.
-                CREATE INDEX IF NOT EXISTS counter_observations_untimed
-                    ON counter_observations (run_id, unit) WHERE order_ms IS NULL;
-                CREATE TABLE IF NOT EXISTS unit_facts (
-                    ingest_event_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL,
-                    unit TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    fact_json TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS unit_facts_by_unit
-                    ON unit_facts (run_id, unit);
-                -- The times of units that hold counter readings of another
-                -- business repository, which order those readings only.
-                CREATE TABLE IF NOT EXISTS context_unit_times (
-                    ingest_event_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL,
-                    unit TEXT NOT NULL,
-                    ended_at_ms INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS context_unit_times_by_unit
-                    ON context_unit_times (run_id, unit);
                 CREATE TABLE IF NOT EXISTS anchor_evidence (
                     run_id TEXT NOT NULL,
                     record_id TEXT NOT NULL,
@@ -455,15 +418,7 @@ impl TelemetryDb {
                     uncached_input_tokens INTEGER,
                     lo_uncached_input_tokens INTEGER,
                     ended_at_ms INTEGER,
-                    metadata_revision INTEGER NOT NULL DEFAULT 0,
-                    -- `request` for an upstream request; `summary` for a fact
-                    -- of a stream summary, which states usage but is no
-                    -- request; `unit_facts` for a summary that states only
-                    -- its times or cost.
-                    role TEXT NOT NULL DEFAULT 'request',
-                    -- The observation unit of a summary row: rows of one
-                    -- unit state its times once.
-                    unit TEXT
+                    metadata_revision INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS tool_calls (
                     tool_call_id TEXT PRIMARY KEY,
@@ -517,7 +472,7 @@ impl TelemetryDb {
                            r.cache_write_input_tokens, r.output_tokens, r.reasoning_output_tokens,
                            r.source_anchor, r.lo_input_tokens, r.lo_cache_read_input_tokens,
                            r.lo_cache_write_input_tokens, r.lo_output_tokens,
-                           r.lo_reasoning_output_tokens, r.ended_at_ms, r.role, r.unit,
+                           r.lo_reasoning_output_tokens, r.ended_at_ms,
                            r.lo_cost_usd, r.cost_share_nanos, r.cost_share_after,
                            r.uncached_input_tokens, r.lo_uncached_input_tokens
                     FROM requests r
@@ -533,22 +488,12 @@ impl TelemetryDb {
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens,
                            source_anchor, input_tokens, cache_read_input_tokens,
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens, NULL,
-                           'request', NULL, NULL, NULL, NULL, NULL, NULL
+                           NULL, NULL, NULL, NULL, NULL
                     FROM desktop_usage WHERE has_summary;
                 CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
                     WITH gaps AS (
-                        -- Running totals of stream summaries never enter the
-                        -- usage of a Run, so their unknown baseline is no gap.
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
-                        FROM projected_requests p WHERE completeness != 'complete'
-                          AND NOT (p.role = 'summary' AND p.metric_mode = 'cumulative_snapshot')
-                          -- An unfinished message whose turn a summary of the
-                          -- same Run reports has its result.
-                          AND NOT (p.role = 'request' AND p.native_message_id IS NOT NULL
-                              AND EXISTS (SELECT 1 FROM projected_requests s
-                                  WHERE s.run_id = p.run_id AND s.role = 'summary'
-                                    AND s.source = p.source
-                                    AND s.native_message_id = p.native_message_id))
+                        FROM projected_requests WHERE completeness != 'complete'
                         UNION
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
@@ -625,8 +570,8 @@ impl TelemetryDb {
                     ingest_event_id, stream_key_json, request_id, run_id, order_ms, fresh,
                     completeness, gap_reason, input_tokens, cache_read_input_tokens,
                     cache_write_input_tokens, output_tokens, reasoning_output_tokens,
-                    uncached_input_tokens, cost_usd, unit
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    uncached_input_tokens, cost_usd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 ON CONFLICT(ingest_event_id) DO UPDATE SET request_id = excluded.request_id
                 WHERE counter_observations.request_id IS NULL AND excluded.request_id IS NOT NULL",
                 params![
@@ -645,7 +590,6 @@ impl TelemetryDb {
                     usage.reasoning_output_tokens.map(|v| v as i64),
                     usage.uncached_input_tokens.map(|v| v as i64),
                     cost_usd,
-                    Unit::of(event).map(|unit| unit.key()),
                 ],
             )
             .map_err(|err| format!("记录累计快照失败: {err}"))?;
@@ -658,27 +602,6 @@ impl TelemetryDb {
     /// Recompute the net usage of every Run in the changed counter streams.
     /// The result depends only on the set of observations, never on the order
     /// or batches in which they arrived.
-    /// Mark dirty the counter streams with a reading of `unit` that states
-    /// no time of its own.
-    fn reorder_unit_readings(&mut self, run_id: &str, unit: &str) -> Result<(), String> {
-        let read_error = |err: rusqlite::Error| format!("读取累计快照失败: {err}");
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT DISTINCT stream_key_json FROM counter_observations
-                 WHERE run_id = ?1 AND unit = ?2 AND order_ms IS NULL",
-            )
-            .map_err(read_error)?;
-        let streams: Vec<String> = stmt
-            .query_map(params![run_id, unit], |row| row.get(0))
-            .map_err(read_error)?
-            .collect::<Result<_, _>>()
-            .map_err(read_error)?;
-        drop(stmt);
-        self.dirty_streams.extend(streams);
-        Ok(())
-    }
-
     fn recompute_dirty_streams(&mut self) -> Result<(), String> {
         let streams: Vec<String> = self.dirty_streams.drain().collect();
         for key_json in streams {
@@ -706,19 +629,11 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT ingest_event_id, request_id, run_id,
-                        COALESCE(order_ms, (
-                            SELECT MAX(json_extract(u.fact_json, '$.ended_at_ms'))
-                            FROM unit_facts u WHERE u.run_id = c.run_id AND u.unit = c.unit
-                        ), (
-                            SELECT MAX(x.ended_at_ms) FROM context_unit_times x
-                            WHERE x.run_id = c.run_id AND x.unit = c.unit
-                        )),
-                        fresh, completeness,
+                "SELECT ingest_event_id, request_id, run_id, order_ms, fresh, completeness,
                         gap_reason, input_tokens, cache_read_input_tokens,
                         cache_write_input_tokens, output_tokens, reasoning_output_tokens,
                         share_json, uncached_input_tokens, cost_usd
-                 FROM counter_observations c WHERE stream_key_json = ?1",
+                 FROM counter_observations WHERE stream_key_json = ?1",
             )
             .map_err(read_error)?;
         let rows: Vec<Row> = stmt
@@ -960,7 +875,6 @@ impl TelemetryDb {
         apply: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
         let dirty = self.dirty_streams.clone();
-        let dirty_units = self.dirty_units.borrow().clone();
         let outermost = self.conn.is_autocommit();
         let (begin, commit) = if outermost {
             ("BEGIN IMMEDIATE", "COMMIT")
@@ -978,7 +892,6 @@ impl TelemetryDb {
         });
         if let Err(err) = result {
             self.dirty_streams = dirty;
-            *self.dirty_units.borrow_mut() = dirty_units;
             let rollback = if outermost {
                 // A failed COMMIT leaves the transaction open.
                 if self.conn.is_autocommit() {
@@ -1021,7 +934,6 @@ impl TelemetryDb {
             inserted += 1;
             self.apply_event(event)?;
         }
-        self.flush_units()?;
         if !self.defer_recompute {
             self.recompute_dirty_streams()?;
         }
@@ -1143,12 +1055,7 @@ impl TelemetryDb {
                 let fact = RequestFact {
                     request_id: request_id.clone(),
                     run_id: event.run_id.clone(),
-                    // A message fact of a stream summary names the upstream
-                    // message it describes, as the record of an unfinished
-                    // turn does.
-                    native_message_id: native_message_id
-                        .clone()
-                        .or_else(|| crate::identity::upstream_message(event)),
+                    native_message_id: native_message_id.clone(),
                     source: provenance.source.clone(),
                     source_anchor,
                     model_id: model_id.clone(),
@@ -1169,34 +1076,10 @@ impl TelemetryDb {
                     bounds: Bounds::disclosed(usage),
                     metadata_revision: desktop_request_identity(event)
                         .map_or(0, |(_, revision)| revision),
-                    // A record of a stream summary states usage, but it is
-                    // no request.
-                    role: if RecordKey::decode(&event.ingest_event_id)
-                        .is_ok_and(|key| key.summary().is_some())
-                    {
-                        "summary".to_owned()
-                    } else {
-                        request_role()
-                    },
-                    unit: RecordKey::decode(&event.ingest_event_id)
-                        .ok()
-                        .and_then(|key| key.unit())
-                        .map(|unit| unit.encode()),
                 };
-                match (metric, Unit::of(event)) {
-                    // The delta records of one observation unit state one
-                    // upstream usage: they merge, whatever order they
-                    // arrive in.
-                    (Metric::Delta, Some(unit)) => {
-                        self.observe_unit(event, &unit, &fact)?;
-                        // A time that arrives in another copy of the unit
-                        // orders the readings of the unit that state none.
-                        if fact.ended_at_ms.is_some() {
-                            self.reorder_unit_readings(&event.run_id, &unit.key())?;
-                        }
-                    }
-                    (Metric::Delta, None) => self.upsert_request(&fact)?,
-                    (Metric::Cumulative(key), _) => {
+                match metric {
+                    Metric::Delta => self.upsert_request(&fact)?,
+                    Metric::Cumulative(key) => {
                         // The share is recomputed from every reading of the
                         // stream once the batch is applied.
                         self.observe_counter(event, key, Some(request_id))?;
@@ -1334,6 +1217,14 @@ impl TelemetryDb {
     /// Insert a request, or apply a later metadata revision of it.
     fn upsert_request(&self, fact: &RequestFact) -> Result<(), String> {
         let mut fact = fact.clone();
+        // A transcript message without a terminal record had not ended: its
+        // values are only observed, lower bounds and no exact values.
+        if fact.is_snapshot() {
+            for i in 0..FIELDS {
+                fact.bounds.lower[i] = fact.bounds.lower[i].max(fact.bounds.exact[i]);
+                fact.bounds.exact[i] = None;
+            }
+        }
         let (bounds, conflicts) = fact.bounds.close(Semantics::of(&fact.source));
         if !conflicts.is_empty() {
             // The record states fields that contradict each other.
@@ -1354,10 +1245,10 @@ impl TelemetryDb {
                     output_tokens, reasoning_output_tokens,
                     lo_input_tokens, lo_cache_read_input_tokens, lo_cache_write_input_tokens,
                     lo_output_tokens, lo_reasoning_output_tokens, metadata_revision, ended_at_ms,
-                    role, unit, lo_cost_usd, uncached_input_tokens, lo_uncached_input_tokens
+                    lo_cost_usd, uncached_input_tokens, lo_uncached_input_tokens
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                          ?30, ?31, ?32)
+                          ?30)
                 ON CONFLICT(request_id) DO UPDATE SET
                     model_id = excluded.model_id,
                     effective_effort = excluded.effective_effort,
@@ -1393,8 +1284,6 @@ impl TelemetryDb {
                     sql(lower.reasoning_output_tokens),
                     fact.metadata_revision,
                     fact.ended_at_ms,
-                    fact.role,
-                    fact.unit,
                     fact.lo_cost_usd,
                     sql(usage.uncached_input_tokens),
                     sql(lower.uncached_input_tokens),
@@ -1416,8 +1305,7 @@ impl TelemetryDb {
             .map_err(|err| format!("读取锚点佐证失败: {err}"))
     }
 
-    /// Give a record written without an anchor the anchor of its evidence:
-    /// its request, and the facts and requests of its observation unit.
+    /// Give a record written without an anchor the anchor of its evidence.
     fn apply_anchor_evidence(
         &self,
         run_id: &str,
@@ -1440,116 +1328,6 @@ impl TelemetryDb {
                     params![run_id, key.entity(run_id), anchor],
                 )
                 .map_err(error)?;
-        }
-        self.conn
-            .execute(
-                "UPDATE unit_facts SET fact_json = json_set(fact_json, '$.source_anchor', ?3)
-                 WHERE run_id = ?1 AND ingest_event_id = ?2
-                   AND json_extract(fact_json, '$.source_anchor') IS NULL",
-                params![run_id, record_id, anchor],
-            )
-            .map_err(error)?;
-        self.conn
-            .execute(
-                "UPDATE requests SET source_anchor = ?3
-                 WHERE run_id = ?1 AND source_anchor IS NULL AND request_id IN (
-                     SELECT json_extract(fact_json, '$.request_id') FROM unit_facts
-                     WHERE run_id = ?1 AND unit IN (
-                         SELECT unit FROM unit_facts WHERE run_id = ?1 AND ingest_event_id = ?2
-                     )
-                 )",
-                params![run_id, record_id, anchor],
-            )
-            .map_err(error)?;
-        Ok(())
-    }
-
-    /// Record one fact of an observation unit. Its requests are merged from
-    /// all its facts when the batch ends ([`Self::flush_units`]), so a unit
-    /// of many facts is read once, not once per fact.
-    fn observe_unit(
-        &self,
-        event: &EventEnvelope,
-        unit: &Unit,
-        fact: &RequestFact,
-    ) -> Result<(), String> {
-        let fact_json =
-            serde_json::to_string(fact).map_err(|err| format!("序列化请求事实失败: {err}"))?;
-        let key = unit.key();
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO unit_facts (ingest_event_id, run_id, unit, role, fact_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    event.ingest_event_id,
-                    event.run_id,
-                    key,
-                    unit.role(),
-                    fact_json
-                ],
-            )
-            .map_err(|err| format!("记录观测单元事实失败: {err}"))?;
-        self.dirty_units
-            .borrow_mut()
-            .entry((event.run_id.clone(), key))
-            .or_insert_with(|| unit.clone());
-        Ok(())
-    }
-
-    /// Replace the requests of every changed observation unit with the
-    /// reconciliation of all its facts.
-    fn flush_units(&self) -> Result<(), String> {
-        let units = std::mem::take(&mut *self.dirty_units.borrow_mut());
-        for ((run_id, key), unit) in units {
-            self.merge_unit(&run_id, &key, &unit)?;
-        }
-        Ok(())
-    }
-
-    fn merge_unit(&self, run_id: &str, key: &str, unit: &Unit) -> Result<(), String> {
-        let read_error = |err: rusqlite::Error| format!("读取观测单元事实失败: {err}");
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT ingest_event_id, role, fact_json FROM unit_facts
-                 WHERE run_id = ?1 AND unit = ?2 ORDER BY ingest_event_id",
-            )
-            .map_err(read_error)?;
-        let facts: Vec<(String, String, RequestFact)> = stmt
-            .query_map(params![run_id, key], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(read_error)?
-            .map(|row| {
-                let (id, role, json) = row.map_err(read_error)?;
-                serde_json::from_str(&json)
-                    .map(|fact| (id, role, fact))
-                    .map_err(|err| format!("解析观测单元事实失败: {err}"))
-            })
-            .collect::<Result<_, String>>()?;
-        let mut delete = self
-            .conn
-            .prepare_cached("DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2")
-            .map_err(|err| format!("更新观测单元请求失败: {err}"))?;
-        for (_, _, fact) in &facts {
-            delete
-                .execute(params![fact.request_id, run_id])
-                .map_err(|err| format!("更新观测单元请求失败: {err}"))?;
-        }
-        let rows = match unit {
-            Unit::Message { .. } => {
-                RequestFact::merge(facts.into_iter().map(|(_, _, f)| f).collect())
-                    .into_iter()
-                    .collect()
-            }
-            Unit::Summary { unit, .. } => RequestFact::reconcile(unit, facts),
-        };
-        for row in &rows {
-            self.upsert_request(row)?;
         }
         Ok(())
     }
@@ -1590,8 +1368,6 @@ impl TelemetryDb {
                 Ok(true)
             }
             DesktopRecord::Coverage { ordinal, .. } => {
-                // The position may be a unit of this batch not merged yet.
-                self.flush_units()?;
                 let position = key(DesktopRecord::Position(ordinal)).entity(run);
                 let confirmation = key(DesktopRecord::CoverageConfirmed {
                     ordinal,
@@ -1724,11 +1500,6 @@ impl TelemetryDb {
         let text = fs::read_to_string(file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
         let mut invalid = Vec::new();
-        // A reading that states no time of its own is ordered by the time
-        // its unit states in another record of the same file, as it is in
-        // the repository that owns it.
-        let mut timed: Vec<(usize, EventEnvelope, String, i64)> = Vec::new();
-        let mut units: HashSet<(String, String)> = HashSet::new();
         for (idx, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -1737,17 +1508,6 @@ impl TelemetryDb {
             let ev: EventEnvelope = serde_json::from_str(line).map_err(|err| {
                 format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
             })?;
-            let unit = Unit::of(&ev).map(|unit| unit.key());
-            if let (
-                Some(unit),
-                EventPayload::RequestCompleted {
-                    ended_at_ms: Some(at),
-                    ..
-                },
-            ) = (&unit, &ev.payload)
-            {
-                timed.push((idx, ev.clone(), unit.clone(), *at));
-            }
             // Only readings of these streams matter, and a cumulative record
             // of no known stream may be one of them.
             let class = crate::rules::counter_class(&ev);
@@ -1772,9 +1532,6 @@ impl TelemetryDb {
                     },
                 ) => {
                     self.observe_counter(&ev, key, None)?;
-                    if let Some(unit) = unit {
-                        units.insert((ev.run_id.clone(), unit));
-                    }
                 }
                 _ => invalid.push(format!(
                     "{} 第 {} 行的累计记录没有有效的计数流键",
@@ -1782,23 +1539,6 @@ impl TelemetryDb {
                     idx + 1
                 )),
             }
-        }
-        for (idx, ev, unit, at) in timed {
-            let key = (ev.run_id.clone(), unit);
-            if !units.contains(&key) {
-                continue;
-            }
-            if let Err(err) = admit(&ev, file, idx + 1) {
-                invalid.push(err);
-                continue;
-            }
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO context_unit_times (ingest_event_id, run_id, unit, ended_at_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![ev.ingest_event_id, key.0, key.1, at],
-                )
-                .map_err(|err| format!("记录上下文单元时间失败: {err}"))?;
         }
         Ok(invalid)
     }
@@ -1819,7 +1559,6 @@ impl TelemetryDb {
                 .map_err(|err| format!("清空投影失败: {err}"))?;
         }
         self.dirty_streams.clear();
-        self.dirty_units.borrow_mut().clear();
         let (repos, key) = repo_location(repo_data_dir)?;
         let repo_data_dir = repos.join(&key);
         if !repo_data_dir
@@ -1996,7 +1735,7 @@ impl TelemetryDb {
             .conn
             .prepare(
                 "SELECT model_id, COALESCE(effective_effort, 'unspecified'), COUNT(1)
-                 FROM requests WHERE NOT (source = ?1 AND scope = 'run_self') AND role = 'request'
+                 FROM requests WHERE NOT (source = ?1 AND scope = 'run_self')
                  GROUP BY model_id, COALESCE(effective_effort, 'unspecified')",
             )
             .map_err(|err| format!("查询模型档位分布失败: {err}"))?;
@@ -2175,8 +1914,8 @@ impl TelemetryDb {
                             output_tokens, reasoning_output_tokens, gap_reason,
                             lo_input_tokens, lo_cache_read_input_tokens,
                             lo_cache_write_input_tokens, lo_output_tokens,
-                            lo_reasoning_output_tokens, source_anchor, ended_at_ms, role,
-                            unit, request_id, lo_cost_usd, cost_share_nanos,
+                            lo_reasoning_output_tokens, source_anchor, ended_at_ms,
+                            request_id, lo_cost_usd, cost_share_nanos,
                             cost_share_after, uncached_input_tokens,
                             lo_uncached_input_tokens
                      FROM projected_requests WHERE run_id = ?1",
@@ -2197,7 +1936,7 @@ impl TelemetryDb {
                         row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
                     let cost_exact: Option<f64> = row.get(9)?;
                     let observed = NormalizedUsage {
-                        uncached_input_tokens: row.get::<_, Option<i64>>(29)?.map(|v| v as u64),
+                        uncached_input_tokens: row.get::<_, Option<i64>>(27)?.map(|v| v as u64),
                         input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
@@ -2205,7 +1944,7 @@ impl TelemetryDb {
                         reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
                     };
                     let lower = NormalizedUsage {
-                        uncached_input_tokens: row.get::<_, Option<i64>>(30)?.map(|v| v as u64),
+                        uncached_input_tokens: row.get::<_, Option<i64>>(28)?.map(|v| v as u64),
                         input_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(18)?.map(|v| v as u64),
@@ -2227,16 +1966,14 @@ impl TelemetryDb {
                         exact: usage::fields(&exact),
                         lower: usage::fields(&lower),
                     };
-                    let role: String = row.get(23)?;
-                    let unit: Option<String> = row.get(24)?;
-                    let request_id: String = row.get(25)?;
-                    let lo_cost_usd: Option<f64> = row.get(26)?;
+                    let request_id: String = row.get(23)?;
+                    let lo_cost_usd: Option<f64> = row.get(24)?;
                     let share = row
-                        .get::<_, Option<i64>>(27)?
+                        .get::<_, Option<i64>>(25)?
                         .map(|nanos| -> rusqlite::Result<CostShare> {
                             Ok(CostShare {
                                 id: request_id.clone(),
-                                after: row.get(28)?,
+                                after: row.get(26)?,
                                 nanos: nanos as u64,
                             })
                         })
@@ -2255,49 +1992,14 @@ impl TelemetryDb {
                         usage,
                         anchor,
                         ended_at_ms,
-                        role,
-                        unit,
                         request_id,
                     ))
                 })
                 .map_err(|err| format!("查询 requests 失败: {err}"))?;
-            let mut rows = rows
+            let rows = rows
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("读取 requests 失败: {err}"))?;
-            // One upstream message is counted once in its Run. A message fact
-            // of a summary describes its usage with its unit; the record of
-            // the same message from a turn that ended without a result still
-            // counts as the observed request, but its usage only adds the
-            // fields it discloses to what the fact proves, merged field by
-            // field and closed again under the semantics of the source.
-            let described: HashSet<(String, String)> = rows
-                .iter()
-                .filter(|item| item.13 == "summary")
-                .filter_map(|item| Some((item.0.clone(), item.1.clone()?)))
-                .collect();
-            let mut unfinished: HashMap<(String, String), Bounds> = HashMap::new();
-            let mut superseded: HashSet<usize> = HashSet::new();
-            for (idx, item) in rows.iter().enumerate() {
-                let Some(message) = item.1.clone().filter(|_| item.13 == "request") else {
-                    continue;
-                };
-                let key = (item.0.clone(), message);
-                if described.contains(&key) {
-                    let bounds = unfinished.entry(key).or_default();
-                    *bounds = bounds.at_least(&item.10);
-                    superseded.insert(idx);
-                }
-            }
-            for item in &mut rows {
-                if item.13 == "summary"
-                    && let Some(message) = &item.1
-                    && let Some(raised) = unfinished.get(&(item.0.clone(), message.clone()))
-                {
-                    item.10 = item.10.at_least(raised).close(Semantics::of(&item.0)).0;
-                }
-            }
-            for (idx, item) in rows.into_iter().enumerate() {
-                let superseded = superseded.contains(&idx);
+            for item in rows {
                 let (
                     source,
                     native_message_id,
@@ -2312,36 +2014,20 @@ impl TelemetryDb {
                     usage,
                     anchor,
                     ended_at_ms,
-                    role,
-                    unit,
                     request_id,
                 ) = item;
-                let part = if role == "unit_facts" {
-                    Part::Facts
-                } else {
-                    summary_part(&r.run_id, &request_id)
-                };
-                // A summary row that discloses no token field, such as a
-                // cumulative reading of cost alone, is no token evidence. A
-                // per-model delta is: the model was used, and the tokens it
-                // leaves undisclosed are unknown.
-                let states_tokens = usage.lower.iter().any(Option::is_some);
-                let usage = (part != Part::Facts
-                    && (role == "request" || states_tokens || part == Part::Model))
-                    .then_some(usage);
+                let usage = Some(usage);
                 // Usage whose cost no record states leaves the estimate
-                // incomplete; a turn or a message is priced by its models.
+                // incomplete.
                 let cost = match (cost_exact, lo_cost_usd) {
-                    (None, None) => (usage.is_some() && matches!(part, Part::Record | Part::Model))
-                        .then_some(Cost::UNPRICED),
+                    (None, None) => Some(Cost::UNPRICED),
                     (exact, lo) => Some(Cost::stated(lo.or(exact).unwrap_or(0.0), exact)),
                 };
                 // The API duration belongs to the stream of its source and
-                // anchor; the rows of one unit state it once.
-                let unit = unit.unwrap_or_else(|| request_id.clone());
+                // anchor.
                 let api = run_api_duration_ms.map(|ms| ApiReading {
                     stream: anchor.as_ref().map(|a| format!("{source}\u{1f}{a}")),
-                    unit: unit.clone(),
+                    unit: request_id.clone(),
                     ms,
                 });
                 if usage.is_some() {
@@ -2350,7 +2036,6 @@ impl TelemetryDb {
                     // A transcript attempt names no message, yet it is one
                     // request attempt, not a summary of the tree.
                     let is_run_level_summary = desktop_summary
-                        || role == "summary"
                         || (scope == "run_tree"
                             && native_message_id.is_none()
                             && source != crate::identity::CLAUDE_TRANSCRIPT);
@@ -2364,47 +2049,25 @@ impl TelemetryDb {
                             observed_request_latency_count += 1;
                         }
                     }
-                    // Running totals of stream summaries never enter the
-                    // usage of a Run, so their baseline leaves none unknown.
-                    if missing_baseline && !matches!(part, Part::ModelTotal | Part::CostTotal) {
+                    if missing_baseline {
                         run_has_missing_baseline.insert(r.run_id.as_str());
                     }
-                    if !desktop_summary && role == "request" {
+                    if !desktop_summary {
                         *effort_distribution
                             .entry(format!("{model_id}[{effort}]"))
                             .or_insert(0) += 1;
                     }
                 }
-                // A message fact of the same Run states the usage of a
-                // superseded record; the record stays an observed request.
-                let (usage, cost) = if superseded {
-                    (None, None)
-                } else {
-                    (usage, cost)
-                };
-                // A message fact names its message, and so does the record
-                // of a stream message whose turn ended without a summary in
-                // its copy: another copy's summary may count it.
-                let message = (part == Part::Message
-                    || (role == "request" && source == crate::identity::CLAUDE_STREAM))
-                    .then_some(native_message_id)
-                    .flatten();
                 per_run_usage
                     .entry(r.run_id.as_str())
                     .or_default()
                     .push(CoverageRow {
-                        source,
-                        anchor,
-                        unit,
-                        part,
                         tree: scope == "run_tree",
                         usage,
                         cost,
-                        message,
                         api,
                         ended_at_ms,
                         cost_share,
-                        model: matches!(part, Part::Model | Part::ModelTotal).then_some(model_id),
                     });
             }
             // A usage summary on `run_ended` states the usage of the Run, or
@@ -2440,9 +2103,6 @@ impl TelemetryDb {
                 missing_usage: r.missing_usage,
             })
             .collect();
-        for usage in per_run_usage.values_mut() {
-            usage.settle();
-        }
         let coverage = cover(&nodes, &per_run_usage);
         let mut coverage_warnings = coverage.warnings;
         coverage_warnings.extend(summary_conflicts);
@@ -2683,83 +2343,6 @@ struct RequestFact {
     /// The usage it discloses; closed once, when the request is projected.
     bounds: Bounds,
     metadata_revision: i64,
-    /// `request`, `summary` or `unit_facts` (the `role` column).
-    #[serde(default = "request_role")]
-    role: String,
-    /// The observation unit of a summary row.
-    #[serde(default)]
-    unit: Option<String>,
-}
-
-fn request_role() -> String {
-    "request".to_owned()
-}
-
-/// What a projected row of `run_id` is to coverage, from the identity in its
-/// request ID.
-fn summary_part(run_id: &str, request_id: &str) -> Part {
-    let part = request_id
-        .strip_prefix(run_id)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .and_then(|id| RecordKey::decode(id).ok())
-        .and_then(|key| key.summary().map(|(part, _)| part.clone()));
-    match part {
-        None => Part::Record,
-        Some(SummaryPart::Turn) => Part::Turn,
-        Some(SummaryPart::Message(_)) => Part::Message,
-        Some(SummaryPart::Model(_)) => Part::Model,
-        Some(SummaryPart::ModelTotal(_)) => Part::ModelTotal,
-        Some(SummaryPart::CostTotal) => Part::CostTotal,
-        Some(SummaryPart::Time) => Part::Facts,
-    }
-}
-
-/// An observation unit of a delta record, as the projection keys it.
-#[derive(Clone)]
-enum Unit {
-    /// One upstream message of one source.
-    Message { source: String, message: String },
-    /// A stream summary: the disclosures of its facts.
-    Summary { unit: String, fact: String },
-}
-
-impl Unit {
-    fn of(event: &EventEnvelope) -> Option<Self> {
-        if let EventPayload::RequestCompleted {
-            native_message_id: Some(message),
-            provenance,
-            ..
-        } = &event.payload
-        {
-            return Some(Self::Message {
-                source: provenance.source.clone(),
-                message: message.clone(),
-            });
-        }
-        let key = RecordKey::decode(&event.ingest_event_id).ok()?;
-        Some(Self::Summary {
-            unit: key.unit()?.encode(),
-            fact: key.fact()?,
-        })
-    }
-
-    fn key(&self) -> String {
-        match self {
-            Self::Message { source, message } => Claim::Message {
-                source: source.clone(),
-                message: message.clone(),
-            }
-            .key(),
-            Self::Summary { unit, .. } => Claim::Unit(unit.clone()).key(),
-        }
-    }
-
-    fn role(&self) -> &str {
-        match self {
-            Self::Message { .. } => "message",
-            Self::Summary { fact, .. } => fact,
-        }
-    }
 }
 
 impl RequestFact {
@@ -2785,207 +2368,6 @@ impl RequestFact {
         gaps.dedup();
         self.completeness = "partial".to_owned();
         self.gap_reason = Some(gaps.join(","));
-    }
-
-    /// The rows of one stream summary, from the disclosures of its facts.
-    ///
-    /// Every disclosure of one fact is merged field by field first: a field
-    /// that one disclosure states is taken from it, equal values agree, and
-    /// different values leave the field unknown, with
-    /// `fact_disclosure_conflict`. The time fact then dates every row of the
-    /// unit: its timestamp is their end, and `missing_timestamp` holds when
-    /// no disclosure states it. The turn and each model become a `summary`
-    /// row: usage, but no request. A summary that states only its times
-    /// becomes a `unit_facts` row, which carries its API duration.
-    fn reconcile(unit: &str, facts: Vec<(String, String, Self)>) -> Vec<Self> {
-        let mut by_fact: BTreeMap<String, (Option<SummaryPart>, Vec<Self>)> = BTreeMap::new();
-        for (id, fact, record) in facts {
-            let part = RecordKey::decode(&id)
-                .ok()
-                .and_then(|key| key.summary().map(|(part, _)| part.clone()));
-            let entry = by_fact.entry(fact).or_insert((part, Vec::new()));
-            entry.1.push(record);
-        }
-        let mut time: Option<Self> = None;
-        let mut rows: Vec<Self> = Vec::new();
-        for (_, (part, records)) in by_fact {
-            let Some(merged) = Self::merge_disclosures(records) else {
-                continue;
-            };
-            match part {
-                Some(SummaryPart::Time) => time = Some(merged),
-                _ => rows.push(merged),
-            }
-        }
-        let ended_at_ms = time.as_ref().and_then(|t| t.ended_at_ms);
-        let api = time.as_ref().and_then(|t| t.run_api_duration_ms);
-        if rows.is_empty() {
-            let Some(mut facts_row) = time.clone() else {
-                return Vec::new();
-            };
-            "unit_facts".clone_into(&mut facts_row.role);
-            facts_row.bounds = Bounds::default();
-            rows.push(facts_row);
-        }
-        for row in &mut rows {
-            if row.role != "unit_facts" {
-                "summary".clone_into(&mut row.role);
-            }
-            row.unit = Some(unit.to_owned());
-            row.ended_at_ms = ended_at_ms;
-            row.run_api_duration_ms = api;
-            if let Some(time) = &time {
-                for gap in time.gaps() {
-                    row.mark(&gap);
-                }
-            }
-            if ended_at_ms.is_none() {
-                row.mark("missing_timestamp");
-            }
-        }
-        rows
-    }
-
-    /// Merge the disclosures of one fact of a stream summary. The merged
-    /// row takes the smallest identity of the disclosures.
-    fn merge_disclosures(mut records: Vec<Self>) -> Option<Self> {
-        records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
-        let mut records = records.into_iter();
-        let mut merged = records.next()?;
-        fn same<T: PartialEq + Copy>(into: &mut Option<T>, from: Option<T>, conflict: &mut bool) {
-            match (*into, from) {
-                (None, from) => *into = from,
-                (Some(a), Some(b)) if a != b => {
-                    *into = None;
-                    *conflict = true;
-                }
-                _ => {}
-            }
-        }
-        // A field that two disclosures state differently stays unknown.
-        let mut token_conflict = [false; FIELDS];
-        let mut cost_conflict = false;
-        let mut time_conflict = [false; 3];
-        for record in records {
-            for i in 0..FIELDS {
-                if token_conflict[i] {
-                    continue;
-                }
-                same(
-                    &mut merged.bounds.exact[i],
-                    record.bounds.exact[i],
-                    &mut token_conflict[i],
-                );
-                merged.bounds.lower[i] = merged.bounds.lower[i].max(record.bounds.lower[i]);
-            }
-            match (merged.cost_usd, record.cost_usd) {
-                (None, from) if !cost_conflict => merged.cost_usd = from,
-                (Some(a), Some(b)) if !crate::observation_unit::costs_agree(a, b) => {
-                    merged.cost_usd = None;
-                    cost_conflict = true;
-                }
-                _ => {}
-            }
-            if !time_conflict[0] {
-                same(
-                    &mut merged.ended_at_ms,
-                    record.ended_at_ms,
-                    &mut time_conflict[0],
-                );
-            }
-            for (k, into, from) in [
-                (1, &mut merged.run_duration_ms, record.run_duration_ms),
-                (
-                    2,
-                    &mut merged.run_api_duration_ms,
-                    record.run_api_duration_ms,
-                ),
-            ] {
-                if !time_conflict[k] {
-                    same(into, from, &mut time_conflict[k]);
-                }
-            }
-            merged.source_anchor = merged.source_anchor.or(record.source_anchor.clone());
-        }
-        for (i, c) in token_conflict.iter().enumerate() {
-            if *c {
-                merged.bounds.exact[i] = None;
-            }
-        }
-        merged.lo_cost_usd = merged.cost_usd;
-        if token_conflict.contains(&true) || cost_conflict || time_conflict.contains(&true) {
-            merged.mark("fact_disclosure_conflict");
-        }
-        Some(merged)
-    }
-
-    /// Merge the facts of one message, given in identity order. A field that
-    /// one fact proves exactly is taken from it, equal values agree, and
-    /// lower bounds keep the larger one; the merge is then closed under the
-    /// semantics of the source, so complementary categories add up. A field
-    /// with two different exact values, or an exact value below a proven
-    /// bound, has no exact value, with `message_field_conflict`. The merged
-    /// request takes the smallest identity of the group.
-    fn merge(mut facts: Vec<Self>) -> Option<Self> {
-        // A transcript message without a terminal record had not ended: its
-        // values are only observed, lower bounds and no exact values.
-        for fact in &mut facts {
-            if fact.is_snapshot() {
-                for i in 0..FIELDS {
-                    fact.bounds.lower[i] = fact.bounds.lower[i].max(fact.bounds.exact[i]);
-                    fact.bounds.exact[i] = None;
-                }
-            }
-        }
-        let mut facts = facts.into_iter();
-        let mut merged = facts.next()?;
-        let mut bounds = merged.bounds;
-        let mut conflicted = [false; FIELDS];
-        let mut complete = merged.completeness == "complete";
-        let mut gaps = merged.gaps();
-        for fact in facts {
-            for i in 0..FIELDS {
-                match (bounds.exact[i], fact.bounds.exact[i]) {
-                    (None, from) => bounds.exact[i] = from,
-                    (Some(a), Some(b)) if a != b => conflicted[i] = true,
-                    _ => {}
-                }
-                bounds.lower[i] = bounds.lower[i].max(fact.bounds.lower[i]);
-            }
-            merged.source_anchor = merged.source_anchor.or(fact.source_anchor.clone());
-            merged.effort = merged.effort.or(fact.effort.clone());
-            merged.request_latency_ms = merged.request_latency_ms.or(fact.request_latency_ms);
-            merged.run_api_duration_ms = merged.run_api_duration_ms.or(fact.run_api_duration_ms);
-            merged.cost_usd = merged.cost_usd.or(fact.cost_usd);
-            merged.lo_cost_usd = merged.lo_cost_usd.or(fact.lo_cost_usd);
-            merged.ended_at_ms = merged.ended_at_ms.max(fact.ended_at_ms);
-            if merged.model_id == "unknown" {
-                merged.model_id.clone_from(&fact.model_id);
-            }
-            complete |= fact.completeness == "complete";
-            gaps.extend(fact.gaps());
-        }
-        for (exact, conflict) in bounds.exact.iter_mut().zip(conflicted) {
-            if conflict {
-                *exact = None;
-            }
-        }
-        let (bounds, more) = bounds.close(Semantics::of(&merged.source));
-        merged.bounds = bounds;
-        let conflict = conflicted.contains(&true) || !more.is_empty();
-        gaps.sort();
-        gaps.dedup();
-        merged.gap_reason = (!gaps.is_empty()).then(|| gaps.join(","));
-        if complete && !conflict {
-            merged.completeness = "complete".to_owned();
-            merged.gap_reason = None;
-        } else {
-            merged.completeness = "partial".to_owned();
-            if conflict {
-                merged.mark("message_field_conflict");
-            }
-        }
-        Some(merged)
     }
 }
 

@@ -153,34 +153,20 @@ responses that a shorter prefix already identified. A log without a session ID
 needs `--source-anchor`. Session metadata, account details, messages, call arguments and result
 bodies are excluded. Source parse errors omit the raw input and filename.
 
-### 1.2 Claude Code (`src/adapters/claude_code.rs`, `adapter_version = "claude-code-0.4"`)
+### 1.2 Claude Code (`src/adapters/claude_code.rs`)
 
-Parses flat OTel / SDK records (`claude_code_otel`) and CLI stream JSONL
-(`claude_code_stream_json`). The latter can include a final `result`
-summary for the run tree. Keep summaries separate from individual requests.
+Claude Code is imported only from its session transcript, described
+below. `art ingest claude-code` reads a file as a transcript when one of
+its records carries the transcript envelope, or when none of its records is
+foreign to the transcript (a transcript that holds only `api-request`
+records so far is still one). Any other file, such as a stream-json or
+OTel export, fails before writes with `unsupported_claude_code_log`. ART
+reads neither stream-json nor OTel records; Claude Code telemetry export is
+designed separately.
 
-- **Input categories**: Claude Code reports input in three disjoint categories and never an input total. The adapter records only what upstream discloses: `uncached_input_tokens`, `cache_read_input_tokens` and `cache_write_input_tokens`, with `input_tokens` absent. The projection derives the input total under the partition semantics of the source, after a counter has attributed each category (architecture sections 3.2 and 6.3), so a derived total is never attributed as if it had been disclosed.
-- **Parallel tool-call deduplication**: Preserves `native_message_id` from `message_id` so the storage layer deduplicates token usage across parallel tool calls sharing one assistant message.
-- **Subagent scope isolation**: Maps `includes_subagents = true` to `scope = run_tree` and `false` to `scope = run_self`. In stream JSONL, a `result` and the snapshots of other turns report disjoint usage, so they add up into the tree usage of the Run. A flat OTel `run_tree` record summarizes usage that `run_self` records of the same anchor also report, so it replaces them in the tree usage of that anchor. `TelemetryDb::task_summary` weighs tree usage against own usage plus child Runs field by field (architecture section 3.2).
-- **Summary facts**: a stream-json `result` publishes one record per fact it states, each disclosing only what upstream states (architecture section 6.2). Its identity names the fact and the disclosed fields, so copies of one `result` that state more or fewer fields describe the same facts and merge field by field:
-
-  | Upstream field | Upstream meaning | Record |
-  | --- | --- | --- |
-  | `usage` | token usage of the turn's top-level agent loop | turn record `<locator>:turn:<fields>`, `run_self`, delta; only when it states a token field |
-  | `model_usage_since_last_result` | per model token usage and cost since the previous `result` of the process, subagents included | one model record per model, `<locator>:model:<model>:<fields>`, `run_tree`, delta |
-  | `modelUsage` | per model running totals of the call, subagents included; restored on resume, reset by `/clear` | one cumulative reading per model, `<locator>:model_total:<model>:<fields>`, metric `claude_code.result.model_usage`, partial with `unknown_initial_baseline` |
-  | `total_cost_usd` | running total cost of the call, subagents included | cumulative reading `<locator>:cost_total:<fields>`, metric `claude_code.result.total_cost` |
-  | timestamp, `duration_ms`, `duration_api_ms` | when the `result` was written, how long the call took, its API duration | time record `<locator>:time:<fields>`, `run_tree`; `duration_ms` is `run_duration_ms`, never a request latency |
-  | the assistant messages of the turn | their last streamed usage | one message record per message, `<locator>:message:<id>:<fields>`: a message of a subagent, which `usage` does not count, `run_tree`; a top-level message, which `usage` counts, `run_self` |
-
-  Deltas and running totals are published side by side as distinct facts. A cumulative reading is owned by the anchor and ordered by when its `result` was written, as any copy of the `result` discloses it, so a running total read by several `result`s of one session counts once. A model record and a model running total state the model their identity names, and a running total reads the counter of that model; the rule set rejects any other (`invalid_unit_record`). The per-model deltas include the turn's usage and its messages and no other record (`identity::TreeRecords::Unit`), so a turn, its messages and its models never count twice, while the finalized snapshots of another turn without a `result` add beside them. Without per-model deltas, a top-level message proves, field by field, a lower bound of the turn, so a field that `usage` leaves undisclosed keeps what the messages streamed. All facts of one `result` share an observation unit claim, and each message record also claims its upstream message: a turn that ends without a `result` (at a conversation reset, or by `--finalize`) publishes the same message under its native ID, so one message is counted once in its Run, and another Run cannot claim it.
-- **Conversation reset**: a `conversation_reset` line that names `new_conversation_id` ends one upstream session and starts the one it names. Each part of the stream is parsed as a log of its own session, and the session that was reset is finalized at the reset; an explicit `--source-anchor` applies to the first part. Lines of different sessions without a reset between them remain one log of several sessions and are rejected (`multiple_source_anchors`).
-- Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
-- **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind. An OTel event and a stream-json result with the same native ID therefore never share an entity key; records of one message or tool call still share one claim and merge into one request or tool call (architecture section 6.2).
-- **Streaming and `--finalize`**: stream-json assistant snapshots change while a message streams, and a `tool_use` may still receive its result. Both wait for a `result` event. A terminal `result`, successful or not, ends the turn: tool calls still open then become partial records. A `result` is dated by its own evidence only, never by `system.init`, so a copy holding only the `result` is the same record as in the full log. Pass `--finalize` only after the log stops growing: the last snapshot of each message then becomes a partial request, and an open tool becomes a partial record under the same identity as its closed form.
-- **Optional session evidence**: a record with a native ID needs no anchor. Its anchor is corroboration only: a replay with and without it is the same record, while two different anchors or different usage conflict. When a replay supplies the anchor of a record first written without one, the writer appends a `source_anchor_evidence` record, so a later, different anchor still conflicts.
-- An OTel delta with `message_id` but no `event_id` is keyed by the message, so a trimmed copy of the log finds the same record. Cumulative readings are never keyed by the message, because one message may report several readings.
-- A per-request delta that names a message claims it in the whole data repo: two Runs never hold the same message.
+- **Input categories**: Claude Code reports input in three disjoint categories and never an input total. The adapter records only what upstream discloses: `uncached_input_tokens`, `cache_read_input_tokens` and `cache_write_input_tokens`, with `input_tokens` absent. The projection derives the input total under the partition semantics of the source (architecture sections 3.2 and 6.3), so a derived total is never attributed as if it had been disclosed.
+- **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind.
+- **Retired sources**: earlier versions also wrote records of the sources `claude_code_stream_json` and `claude_code_otel`; a transcript could be read as stream-json. These records are no longer read. Appending to a Run file that holds one, validating it or projecting it fails with `retired_source`, naming the record. The diagnostic asks to delete from that Run file the lines whose `ingest_event_id` starts with the retired source and to collect the Run again from its original session transcript; the Run keeps its lifecycle records. As with `unsupported_schema_version`, records of an earlier contract are not converted.
 
 ### Claude Code session transcript
 
@@ -261,24 +247,22 @@ declares.
   and `request_latency_ms` is the difference. Without that record the
   start and latency stay `null`, and the request is partial with
   `gap_reason = "missing_request_start"`; a file without any `api-request`
-  is imported the same way. `missing_result_event` never applies to this
-  source.
+  is imported the same way.
 - **Subagents**: records with `isSidechain = true` belong to a subagent that
   has no session of its own, so they are `run_tree` records of the Run they
-  are imported into, as subagent messages are in the stream-json source.
+  are imported into.
   The session file and each subagent file are imported separately; records
   are keyed by native IDs, so they never collide.
 - **Claims**: the source claims its own messages, as every source does
-  (architecture section 6.2). A file read earlier as stream-json is imported
-  again from its original transcript, not merged with the earlier records.
+  (architecture section 6.2). Records that an earlier version wrote from
+  the same file as stream-json are retired (section 1.2), never merged.
 - **Coverage**: the transcript does not record every API call of the
   process, so the usage it yields for a Run is a lower bound. A Run with
   transcript requests has the coverage gap `transcript_unrecorded_calls`:
   each request keeps its exact usage and latency, while the Run's exact
   totals and its request count stay unknown.
-- **Ranges**: identities do not depend on record positions, so a range
-  only selects records. The range options are those of the stream-json
-  source.
+- **Ranges**: range import is not offered yet. Identities do not depend on
+  record positions, so a range would only select records.
 
 Acceptance for the adapter:
 
@@ -303,7 +287,8 @@ Acceptance for the adapter:
   `api-request`, and a request that succeeds after a retry give a `failed`
   attempt, an `incomplete` attempt and one succeeded request.
 - A transcript with and without `api-request` records is read as a
-  transcript, a stream-json log as stream-json, and a file mixing both,
+  transcript, a stream-json log fails with `unsupported_claude_code_log`,
+  and a file mixing both,
   even one `user` or `assistant` record without the envelope or one record
   with a `uuid` and no `sessionId`, fails before writes. A file history
   entry after the last block of a message is accepted and publishes
@@ -316,6 +301,13 @@ Acceptance for the adapter:
   whether imported whole, replayed while growing or rebuilt.
 - A subagent attempt that no message answers is a request attempt, not a
   usage summary of the tree.
+- A Run that the version before this adapter wrote from a transcript of one
+  request, one tool of 1,000 ms and 9 output tokens holds a
+  `claude_code_stream_json` record. After the upgrade, appending to it,
+  validating it and rebuilding fail with `retired_source`; once the lines of
+  that source are deleted and the transcript is collected again into the
+  same Run, it reports one request, one tool of 1,000 ms and 9 observed
+  output tokens.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
@@ -340,24 +332,18 @@ entries marked "new" and the summary and revision kinds are still targets.
 | --- | --- | --- | --- | --- |
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
-| `claude_code_stream_json` | Native `session_id` | Event `uuid`; summaries by `uuid` and model; tools by `tool_use` ID | None (delta records) | Event positions (new) |
 | `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | Event positions (new) |
-| `claude_code_otel` | Session attribute | `event_id`, else `message_id`, else logical record ordinal | Anchor and `start_time_unix_nano`, else `"0"` | Event positions (new) |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 
-- The facts of a Claude Code `result` become Run usage summaries, not
-  request records.
 - Codex Desktop metadata refinements become revisions of the response record.
 - Without an anchor in the log, `--source-anchor` is required.
-- An identity that names a native ID binds it. A Claude Code event located
-  by `uuid` or `event_id` carries the same value in `native_event_id`, and
-  an event that carries a `native_event_id` is located by it; an OTel
-  record keyed by its message carries no `native_event_id`. A record keyed
-  by `message_id` carries the same `native_message_id`. A record is located
-  by logical ordinal only when the upstream log gives it no native event ID.
+- An identity that names a native ID binds it. A transcript request keyed
+  by `message.id` carries the same `native_message_id`; a tool keyed by its
+  `tool_use` ID carries it in `native_event_id`. A record is located by
+  logical ordinal only when the upstream log gives it no native event ID.
 - A cumulative counter's `owner_id` is its source anchor.
-- Within one source anchor, each piece of upstream usage has one record: a
-  turn's `result` and its finalized snapshots never both enter a Run.
+- `claude_code_stream_json` and `claude_code_otel` are retired sources
+  (section 1.2): their records fail with `retired_source`.
 
 ## 2. Adding a New Harness Adapter
 

@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 5;
+const CATALOG_VERSION: u32 = 6;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -788,9 +788,16 @@ mod tests {
         // this table changes, raise CATALOG_VERSION and record the new table
         // under it, so catalogs of the old rule are rebuilt.
         let run = crate::run_id::encode_run_id(1_800_000_000_001, [1; 10]).unwrap();
-        let log = r#"{"event_id":"first","session_id":"S","model":"claude","ended_at_ms":100,"uncached_input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1,"is_cumulative":true,"start_time_unix_nano":"1"}"#;
+        let log = concat!(
+            r#"{"type":"thread.started","thread_id":"th"}"#,
+            "
+",
+            r#"{"timestamp_ms":100,"type":"turn.completed","model":"m","effort":"low","usage":{"input_tokens":10,"output_tokens":1}}"#,
+            "
+",
+        );
         let events =
-            crate::adapters::claude_code::parse_claude_code_jsonl(&run, "prod", None, false, log)
+            crate::adapters::codex::parse_codex_jsonl(&run, Some("e1"), "prod", None, "0", log)
                 .unwrap();
         let reading = serde_json::to_value(&events[0]).unwrap();
         let edited = |change: &dyn Fn(&mut serde_json::Value)| {
@@ -818,19 +825,19 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            5,
+            6,
             vec![
                 (
                     "reading",
-                    r#"claims=[id:claude_code_otel:id:first] anchors=[claude_code_otel/src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb] streams=[{"source":"claude_code_otel","source_anchor":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","scope":"run_self","owner_id":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","metric_name":"claude_code.token.usage","dimensions_canonical":{"model":"claude"},"counter_start_time":"1"}] unclassified=false"#,
+                    r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[{"source":"codex_cli_jsonl","source_anchor":"src_a69b32d57f1a6e9ead31b3687f1504e0","scope":"session_total","owner_id":"src_a69b32d57f1a6e9ead31b3687f1504e0","metric_name":"turn.completed.usage","dimensions_canonical":{},"counter_start_time":"0"}] unclassified=false"#,
                 ),
                 (
                     "forged owner",
-                    r#"claims=[id:claude_code_otel:id:first] anchors=[claude_code_otel/src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb] streams=[suspect] unclassified=false"#,
+                    r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[suspect] unclassified=false"#,
                 ),
                 (
                     "no stream key",
-                    r#"claims=[id:claude_code_otel:id:first] anchors=[claude_code_otel/src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb] streams=[suspect] unclassified=false"#,
+                    r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[suspect] unclassified=false"#,
                 ),
                 (
                     "identity only",

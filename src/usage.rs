@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{CLAUDE_OTEL, CLAUDE_STREAM, CLAUDE_TRANSCRIPT};
+use crate::identity::CLAUDE_TRANSCRIPT;
 use crate::schema::NormalizedUsage;
 
 pub const INPUT: usize = 0;
@@ -89,7 +89,7 @@ impl Semantics {
 
     pub fn of(source: &str) -> Self {
         match source {
-            CLAUDE_OTEL | CLAUDE_STREAM | CLAUDE_TRANSCRIPT => Self {
+            CLAUDE_TRANSCRIPT => Self {
                 input: Input::Partition,
             },
             _ => Self::ANY,

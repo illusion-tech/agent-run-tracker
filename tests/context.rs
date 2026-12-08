@@ -47,12 +47,11 @@ fn a_context_reading_that_breaks_the_rules_is_not_used_as_a_baseline() {
         (valid.input_tokens, valid.output_tokens),
         (Some(5), Some(1))
     );
-    // The reading claims a native event other than the one its identity
-    // names.
+    // The reading names a counter owned by another session than its own.
     edit(
         &run_file(&root, "other", &a),
-        r#""native_event_id":"first""#,
-        r#""native_event_id":"forged""#,
+        r#""owner_id":""#,
+        r#""owner_id":"forged"#,
     );
     let s = report(&root);
     assert_eq!((s.input_tokens, s.output_tokens), (None, None));
@@ -297,7 +296,7 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (5, 0));
+    assert_eq!((version, earlier), (6, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }
@@ -315,11 +314,14 @@ fn locating_context_scales_with_streams_and_files() {
         // One reading of each of `size` sessions, each from its own log.
         let mut events = vec![started(&b, "b")];
         for i in 0..size {
-            let line = format!(
-                "{{\"event_id\":\"r{i}\",\"session_id\":\"S{i}\",\"model\":\"claude\",\"ended_at_ms\":{at},\"uncached_input_tokens\":{i},\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1,\"is_cumulative\":true,\"start_time_unix_nano\":\"1\"}}",
-                at = 100 + i
-            );
-            events.extend(support::claude(&b, &line));
+            events.push(support::thread_reading(
+                &b,
+                &format!("S{i}"),
+                &format!("r{i}"),
+                100 + i as i64,
+                i,
+                1,
+            ));
         }
         append(&root, "demo", &b, &events).unwrap();
         // `size` unrelated Run files, each with a reading of a stream of its
@@ -328,11 +330,15 @@ fn locating_context_scales_with_streams_and_files() {
             let other = encode_run_id(1_900_000_000_000 + i, [7; 10]).unwrap();
             let file = run_file(&root, "other", &other);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            let line = format!(
-                "{{\"event_id\":\"o{i}\",\"session_id\":\"O{i}\",\"model\":\"claude\",\"ended_at_ms\":100,\"uncached_input_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1,\"is_cumulative\":true,\"start_time_unix_nano\":\"1\"}}"
-            );
             let mut events = vec![started(&other, "o")];
-            events.extend(support::claude(&other, &line));
+            events.push(support::thread_reading(
+                &other,
+                &format!("O{i}"),
+                &format!("o{i}"),
+                100,
+                1,
+                1,
+            ));
             let text: String = events
                 .iter()
                 .map(|event| {

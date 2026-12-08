@@ -214,20 +214,30 @@ fn a_cumulative_counter_spans_runs_and_worktrees() {
     let env = Env::new("v2-counter");
     let (run_a, month_a, _) = env.run("demo", "demo");
     let (run_b, month_b, _) = env.run("demo", "demo");
-    let snapshot = |id: &str, input: u64| {
+    let snapshot = |input: u64| {
         format!(
-            r#"{{"event_id":"{id}","session_id":"S","model":"claude","started_at_ms":1000,"ended_at_ms":2000,"uncached_input_tokens":{input},"output_tokens":1,"is_cumulative":true,"start_time_unix_nano":"1"}}"#
+            "{}
+{{\"timestamp_ms\":2000,\"type\":\"turn.completed\",\"model\":\"m\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":1}}}}
+",
+            r#"{"type":"thread.started","thread_id":"S"}"#
         )
     };
-    let first = env.write("a.jsonl", &snapshot("E1", 10));
-    let second = env.write("b.jsonl", &snapshot("E2", 15));
+    let first = env.write("a.jsonl", &snapshot(10));
+    let second = env.write("b.jsonl", &snapshot(15));
     let import = |cwd: &Path, run: &str, month: &str, file: &str| {
+        let execution = if file.ends_with("a.jsonl") {
+            "E1"
+        } else {
+            "E2"
+        };
         env.art_in(
             cwd,
             "demo",
             &[
                 "ingest",
-                "claude-code",
+                "codex",
+                "--execution-id",
+                execution,
                 "--producer-id",
                 "prod_x",
                 "--run",
@@ -324,22 +334,27 @@ fn a_counter_continued_in_another_repo_counts_once() {
     let env = Env::new("v2-counter-repos");
     let (run_a, month_a, _) = env.run("demo", "alpha");
     let (run_b, month_b, _) = env.run("demo2", "beta");
-    let snapshot = |id: &str, at: u64, input: u64| {
+    let snapshot = |at: u64, input: u64| {
         format!(
-            r#"{{"event_id":"{id}","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":{at},"uncached_input_tokens":{input},"output_tokens":1,"is_cumulative":true,"start_time_unix_nano":"1"}}"#
+            "{}
+{{\"timestamp_ms\":{at},\"type\":\"turn.completed\",\"model\":\"m\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":1}}}}
+",
+            r#"{"type":"thread.started","thread_id":"S"}"#
         )
     };
-    let first = env.write("a.jsonl", &snapshot("E1", 100, 10));
-    let second = env.write("b.jsonl", &snapshot("E2", 200, 15));
-    for (repo, run, month, file) in [
-        ("demo", &run_a, &month_a, &first),
-        ("demo2", &run_b, &month_b, &second),
+    let first = env.write("a.jsonl", &snapshot(100, 10));
+    let second = env.write("b.jsonl", &snapshot(200, 15));
+    for (repo, run, month, file, execution) in [
+        ("demo", &run_a, &month_a, &first, "E1"),
+        ("demo2", &run_b, &month_b, &second, "E2"),
     ] {
         env.json(
             repo,
             &[
                 "ingest",
-                "claude-code",
+                "codex",
+                "--execution-id",
+                execution,
                 "--run",
                 run,
                 "--year-month",
