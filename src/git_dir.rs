@@ -7,14 +7,22 @@
 //! a `.git` directory is the Git directory, and a `.git` file names it with
 //! a `gitdir:` line, relative to the file, as linked worktrees and
 //! submodules do. A directory inside Git metadata, or a bare repository, is
-//! not a worktree and is refused. A Git directory must hold `HEAD`.
+//! not a worktree and is refused. A relative start is resolved against the
+//! working directory of the process first.
+//!
+//! A Git directory is recognised as Git recognises one: `HEAD` holds a
+//! symbolic ref under `refs/` or an object name, and `objects` and `refs`
+//! are directories of its common directory. Paths keep the meaning the file
+//! system gives them: `..` is never removed by hand, since it may follow a
+//! symbolic link.
 //!
 //! Everything else asks `git rev-parse`, which applies Git's full rules:
 //!
 //! - an environment variable that changes discovery is set
 //!   ([`DISCOVERY_ENV`]);
-//! - the configuration of the found repository sets `core.bare` or
-//!   `core.worktree`, or includes other files that might;
+//! - the nearest `.git` is not a Git directory as above;
+//! - the configuration of the found repository sets `core.worktree`, sets
+//!   `core.bare` to anything but false, or includes other files that might;
 //! - the walk would cross a file system boundary, where Git stops.
 //!
 //! [`head_oid`] reads the commit that `HEAD` names from the files ref
@@ -26,7 +34,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Environment variables that change how Git finds a repository.
@@ -82,12 +90,14 @@ pub fn worktree_git_dir(cwd: &Path) -> Result<PathBuf, String> {
 /// # Errors
 /// As [`worktree_git_dir`].
 pub fn worktree_git_dir_in(cwd: &Path, env: &DiscoveryEnv) -> Result<PathBuf, String> {
+    let cwd =
+        std::path::absolute(cwd).map_err(|err| format!("无法解析目录 {}: {err}", cwd.display()))?;
     if env.is_default()
-        && let Some(dir) = in_process(cwd)?
+        && let Some(dir) = in_process(&cwd)?
     {
         return Ok(dir);
     }
-    ask_git(cwd, env)
+    ask_git(&cwd, env)
 }
 
 /// Discovery by the default rules, or `None` when the found repository
@@ -99,20 +109,23 @@ fn in_process(cwd: &Path) -> Result<Option<PathBuf>, String> {
         }
         let dot_git = dir.join(".git");
         let git_dir = match fs::metadata(&dot_git) {
-            Ok(meta) if meta.is_dir() => checked(dot_git)?,
-            Ok(_) => checked(linked(&dot_git)?)?,
+            Ok(meta) if meta.is_dir() => dot_git,
+            Ok(_) => linked(&dot_git)?,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(format!("检查 {} 失败: {err}", dot_git.display())),
         };
-        let simple = same_file_system(cwd, dir) && !configures_worktree(&git_dir);
+        // Git walks past a `.git` that is not a Git directory, or refuses a
+        // `.git` file that names none; either way, Git decides.
+        let simple =
+            is_git_dir(&git_dir) && same_file_system(cwd, dir) && !configures_worktree(&git_dir);
         return Ok(simple.then_some(git_dir));
     }
     Err("当前目录不是 Git 仓库（无法定位 worktree 活动运行指针）".into())
 }
 
-/// Whether the configuration of `git_dir` sets `core.bare` or
-/// `core.worktree`, or includes other files that might. An unreadable
-/// configuration counts as one that does.
+/// Whether the configuration of `git_dir` sets `core.worktree`, sets
+/// `core.bare` to anything but false, or includes other files that might.
+/// An unreadable configuration counts as one that does.
 fn configures_worktree(git_dir: &Path) -> bool {
     let common = common_dir(git_dir).unwrap_or_else(|| git_dir.to_path_buf());
     [common.join("config"), git_dir.join("config.worktree")]
@@ -123,12 +136,16 @@ fn configures_worktree(git_dir: &Path) -> bool {
         })
 }
 
-/// Whether a Git configuration text sets `core.bare` or `core.worktree`,
-/// or includes other files.
+/// Whether a Git configuration text sets `core.worktree`, sets `core.bare`
+/// to anything but false, or includes other files. A continued line counts
+/// as one that does.
 fn sets_worktree(text: &str) -> bool {
     let mut section = String::new();
     for line in text.lines() {
         let line = line.trim();
+        if line.ends_with('\\') {
+            return true;
+        }
         if let Some(header) = line.strip_prefix('[') {
             let name = header.split([']', ' ', '"', '.']).next().unwrap_or("");
             section = name.to_ascii_lowercase();
@@ -149,13 +166,23 @@ fn sets_worktree(text: &str) -> bool {
     false
 }
 
+/// Whether a `core` entry sets the worktree: `worktree` at all, `bare` to
+/// anything Git does not read as false. A `bare` without a value is true.
 fn is_worktree_key(line: &str) -> bool {
-    let key = line
-        .split(['=', ' ', '\t', ';', '#'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    key == "bare" || key == "worktree"
+    let entry = line.split([';', '#']).next().unwrap_or("");
+    let (key, value) = match entry.split_once('=') {
+        Some((key, value)) => (key.trim(), Some(value.trim().trim_matches('"'))),
+        None => (entry.trim(), None),
+    };
+    match key.to_ascii_lowercase().as_str() {
+        "worktree" => true,
+        "bare" => !value.is_some_and(|value| {
+            ["false", "no", "off", "0"]
+                .iter()
+                .any(|falsy| value.eq_ignore_ascii_case(falsy))
+        }),
+        _ => false,
+    }
 }
 
 /// Whether `a` and `b` are on one file system. Git does not cross a file
@@ -205,7 +232,9 @@ fn ask_git(cwd: &Path, env: &DiscoveryEnv) -> Result<PathBuf, String> {
     if lines.next().is_some() {
         return Err("无法确定 Git 工作树目录".into());
     }
-    Ok(normalize(&cwd.join(dir)))
+    // Joined, not tidied: `..` in what Git reports may follow a symbolic
+    // link.
+    Ok(cwd.join(dir))
 }
 
 /// The Git directory that a `.git` file names.
@@ -226,13 +255,32 @@ fn linked(file: &Path) -> Result<PathBuf, String> {
 /// The common directory of a linked worktree's Git directory, if it has one.
 fn common_dir(git_dir: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(git_dir.join("commondir")).ok()?;
-    Some(normalize(&git_dir.join(text.trim())))
+    Some(git_dir.join(text.trim()))
 }
 
-/// Whether `dir` is itself a Git directory: Git metadata or a bare
-/// repository.
+/// Whether `dir` is a Git directory as Git recognises one: `HEAD` holds a
+/// symbolic ref under `refs/` or an object name, and `objects` and `refs`
+/// are directories of its common directory.
 fn is_git_dir(dir: &Path) -> bool {
-    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+    let head = fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
+    let head = head.trim_end();
+    let valid_head = head
+        .strip_prefix("ref:")
+        .map_or_else(|| is_hex(head), |name| name.trim().starts_with("refs/"));
+    let common = if dir.join("commondir").exists() {
+        match common_dir(dir) {
+            Some(common) => common,
+            None => return false,
+        }
+    } else {
+        dir.to_path_buf()
+    };
+    valid_head && common.join("objects").is_dir() && common.join("refs").is_dir()
+}
+
+/// Whether `value` is a full object name in hex, of either case.
+fn is_hex(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A ref layout that [`head_oid`] does not read.
@@ -246,7 +294,7 @@ pub struct Unsupported;
 /// whose content it cannot read.
 pub fn head_oid(git_dir: &Path) -> Result<Option<String>, Unsupported> {
     let common = match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(text) => normalize(&git_dir.join(text.trim())),
+        Ok(text) => git_dir.join(text.trim()),
         Err(err) if err.kind() == ErrorKind::NotFound => git_dir.to_path_buf(),
         Err(_) => return Err(Unsupported),
     };
@@ -319,32 +367,6 @@ fn is_oid(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn checked(dir: PathBuf) -> Result<PathBuf, String> {
-    let dir = normalize(&dir);
-    if dir.join("HEAD").is_file() {
-        Ok(dir)
-    } else {
-        Err(format!("{} 不是有效的 Git 目录", dir.display()))
-    }
-}
-
-/// Drop `.` components and resolve `..` lexically, as Git reports paths.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
-            {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,11 +395,43 @@ mod tests {
 
         let linked_dir = main.join(".git/worktrees/other");
         fs::create_dir_all(&linked_dir).unwrap();
-        fs::write(linked_dir.join("HEAD"), "0000\n").unwrap();
+        fs::write(linked_dir.join("HEAD"), format!("{}\n", "0".repeat(40))).unwrap();
+        fs::write(linked_dir.join("commondir"), "../..\n").unwrap();
         let other = root.join("other");
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join(".git"), "gitdir: ../main/.git/worktrees/other\n").unwrap();
-        assert_eq!(worktree_git_dir(&other).unwrap(), linked_dir);
+        assert!(same(&worktree_git_dir(&other).unwrap(), &linked_dir));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_relative_start_is_resolved_against_the_working_directory() {
+        let here = env::current_dir().unwrap();
+        // Tests run in the package directory; outside a checkout there is
+        // nothing to compare.
+        let Ok(found) = worktree_git_dir(&here.join("src")) else {
+            return;
+        };
+        for start in [".", "src", "./src/adapters"] {
+            assert!(same(&worktree_git_dir(Path::new(start)).unwrap(), &found));
+        }
+    }
+
+    #[test]
+    fn a_dot_git_that_is_not_a_git_directory_is_left_to_git() {
+        let root = temp("partial");
+        let tree = root.join("tree");
+        git_dir(&tree.join(".git"));
+        let partial = tree.join("partial");
+        fs::create_dir_all(partial.join(".git")).unwrap();
+        fs::write(partial.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(in_process(&partial).unwrap(), None);
+        // A complete nested repository is found in process.
+        git_dir(&partial.join(".git"));
+        assert_eq!(in_process(&partial).unwrap(), Some(partial.join(".git")));
+        // A HEAD that names no ref is not.
+        fs::write(partial.join(".git/HEAD"), "main\n").unwrap();
+        assert_eq!(in_process(&partial).unwrap(), None);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -449,11 +503,14 @@ mod tests {
 	filemode = false
 "
         ));
-        assert!(sets_worktree(
-            "[core]
-	bare = false
-"
+        // What `git init` writes.
+        assert!(!sets_worktree(
+            "[core]\n\tbare = false\n\tlogallrefupdates = true\n"
         ));
+        assert!(!sets_worktree("[core] bare = No ; a comment\n"));
+        assert!(sets_worktree("[core]\n\tbare\n"));
+        assert!(sets_worktree("[core]\n\tbare = false\n\tbare = true\n"));
+        assert!(sets_worktree("[core]\n\tbare = \\\n\ttrue\n"));
         assert!(sets_worktree(
             "[Core]
   worktree=../w
@@ -519,6 +576,14 @@ mod tests {
         let found = worktree_git_dir_in(&linked_tree, &none).unwrap();
         assert!(same(&found, &main.join(".git/worktrees/linked")));
         assert!(same(&found, &ask_git(&linked_tree, &none).unwrap()));
+        // What `git init`, `git clone` and `git worktree add` write, with
+        // `core.bare = false`, is read in process: no Git is started.
+        assert!(git(&root, &["clone", "-q", "main", "cloned"]));
+        for tree in [main.join("sub"), linked_tree.clone(), root.join("cloned")] {
+            let git_dir = in_process(&tree).unwrap().expect("found in process");
+            assert!(same(&git_dir, &ask_git(&tree, &none).unwrap()));
+            assert!(head_oid(&git_dir).unwrap().is_some());
+        }
 
         // GIT_DIR names another repository.
         let other = root.join("other");
@@ -551,6 +616,36 @@ mod tests {
         assert!(git(&bare, &["init", "-q"]));
         assert!(git(&bare, &["config", "core.bare", "true"]));
         assert!(worktree_git_dir_in(&bare, &none).is_err());
+
+        // A `.git` with only HEAD is not a repository: Git walks on to the
+        // worktree around it.
+        let partial = main.join("partial");
+        fs::create_dir_all(partial.join(".git")).unwrap();
+        fs::write(partial.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let found = worktree_git_dir_in(&partial, &none).unwrap();
+        assert!(same(&found, &main.join(".git")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `..` after a symbolic link leaves the directory the link names, as
+    /// Git and the file system read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_dir_through_a_symbolic_link_keeps_its_meaning() {
+        let root = temp("symlink");
+        let (a, b) = (root.join("a"), root.join("b"));
+        for tree in [&a, &b] {
+            fs::create_dir_all(tree.join("inner")).unwrap();
+            if !git(tree, &["init", "-q"]) {
+                return;
+            }
+        }
+        std::os::unix::fs::symlink(b.join("inner"), a.join("link")).unwrap();
+        let named = a.join("link/../.git");
+        let env = DiscoveryEnv::of(&[("GIT_DIR", named.to_str().unwrap())]);
+        let found = worktree_git_dir_in(&a, &env).unwrap();
+        assert!(same(&found, &b.join(".git")));
+        assert!(!same(&found, &a.join(".git")));
         let _ = fs::remove_dir_all(&root);
     }
 

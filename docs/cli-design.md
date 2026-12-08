@@ -130,10 +130,12 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 `art run start` finds the Git directory of the current worktree, as
 `git rev-parse --is-inside-work-tree --git-dir` does, and writes
 `<git-dir>/art/active-run.json`. Bare repositories and Git metadata
-directories are rejected before any write. The common layout is found in
-process; when a discovery variable such as `GIT_DIR` is set, the repository
-configures `core.bare` or `core.worktree`, or the walk would cross a file
-system boundary, Git itself is asked (`src/git_dir.rs`).
+directories are rejected before any write. The layouts that `git init`,
+`git clone` and `git worktree add` create are found in process. Git itself
+is asked (`src/git_dir.rs`) when a discovery variable such as `GIT_DIR` is
+set, the nearest `.git` is not a Git directory by Git's test, the repository
+sets `core.worktree`, sets `core.bare` to anything but false, or includes
+other configuration, or the walk would cross a file system boundary.
 
 - Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
 - Start creates the data root if needed, resolves links and `..`, and uses the resulting canonical path for both the JSONL and the pointer. Changing a link or removing the original working directory cannot redirect the active run. An optional `--data-repo` must still resolve to the saved directory.
