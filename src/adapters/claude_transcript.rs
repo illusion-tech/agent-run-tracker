@@ -38,12 +38,14 @@ pub fn has_envelope(record: &Value) -> bool {
 }
 
 /// Whether a record belongs to another Claude Code format: a `user` or
-/// `assistant` record without the transcript envelope, a stream-json record,
-/// which names `session_id` or is a `result` or `system/init`, or a flat OTel
-/// record, which has no `type`.
+/// `assistant` record without the transcript envelope, a record with a
+/// `uuid` but no `sessionId`, which no transcript record is, a stream-json
+/// record, which names `session_id` or is a `result` or `system/init`, or a
+/// flat OTel record, which has no `type`.
 pub fn is_foreign(record: &Value) -> bool {
     let kind = record.get("type").and_then(Value::as_str);
     (matches!(kind, Some("user" | "assistant")) && !has_envelope(record))
+        || (record.get("uuid").is_some() && record.get("sessionId").is_none())
         || kind.is_none()
         || record.get("session_id").is_some()
         || kind == Some("result")
@@ -295,27 +297,33 @@ pub fn parse(
         }
     }
 
-    // Whether a record that is neither a block nor a tool result of the
-    // message follows its last block.
+    // Whether a transcript record that is neither a block nor a tool result
+    // of the message follows its last block.
     let followed = |message: &Message| -> bool {
         let Some(&last) = message.positions.last() else {
             return false;
         };
-        // Every record after the last block is another record; only the
-        // results of its own tools may still belong to the message.
-        records.iter().skip(last + 1).any(|record| {
-            let own_results = record.get("type").and_then(Value::as_str) == Some("user") && {
-                let blocks = content(record);
-                !blocks.is_empty()
-                    && blocks.iter().all(|b| {
-                        b.get("type").and_then(Value::as_str) == Some("tool_result")
-                            && b.get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|id| message.tools.contains(id))
-                    })
-            };
-            !own_results
-        })
+        // Every transcript record after the last block is another record;
+        // only the results of its own tools may still belong to the message.
+        // A record without `sessionId`, such as a file history snapshot, is
+        // no evidence that the message ended.
+        records
+            .iter()
+            .skip(last + 1)
+            .filter(|record| record.get("sessionId").is_some())
+            .any(|record| {
+                let own_results = record.get("type").and_then(Value::as_str) == Some("user") && {
+                    let blocks = content(record);
+                    !blocks.is_empty()
+                        && blocks.iter().all(|b| {
+                            b.get("type").and_then(Value::as_str) == Some("tool_result")
+                                && b.get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| message.tools.contains(id))
+                        })
+                };
+                !own_results
+            })
     };
 
     let ctx = Context {
@@ -327,11 +335,13 @@ pub fn parse(
         .filter_map(|m| m.request_ref.as_deref())
         .collect();
     let mut out: Vec<(usize, EventEnvelope)> = Vec::new();
+    let mut published: HashSet<&str> = HashSet::new();
     for (id, message) in &messages {
         let complete = message.terminal.is_some() && followed(message);
         if !(complete || finalize) {
             continue;
         }
+        published.insert(id.as_str());
         let attempt = message.request_ref.as_deref().and_then(|r| attempts.get(r));
         out.push((message.positions[0], ctx.request(id, message, attempt)));
     }
@@ -342,8 +352,10 @@ pub fn parse(
             }
         }
     }
+    // A tool is published with the request of its message, never before it,
+    // so a written tool always has its request.
     for (id, tool) in &tools {
-        if tool.result.is_some() || finalize {
+        if finalize || (tool.result.is_some() && published.contains(tool.message.as_str())) {
             out.push((tool.position, ctx.tool(id, tool)));
         }
     }

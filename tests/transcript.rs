@@ -398,3 +398,70 @@ fn an_unanswered_subagent_attempt_is_no_summary() {
     assert_eq!(summary.run_level_usage_summaries, 0);
     assert_eq!(request_count(&summary), 2);
 }
+
+#[test]
+fn a_tool_is_published_with_its_request() {
+    let id = run(1);
+    let whole = [
+        api_request("A1", 0),
+        block("U1", "M", 2, Some("tool_use"), 9, Some("T")),
+        result("U2", "T", 3),
+        prompt("U3", 4),
+    ];
+    let root = started(&id, "t");
+    // Every cut, and the SQLite projection of it: a tool is never written
+    // before its request, so a written tool always proves the transcript.
+    for end in 0..=whole.len() {
+        let events = parse(&id, &whole[..end], false).unwrap();
+        let published: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::RequestCompleted { request_id, .. } => Some(request_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tools: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::ToolCallCompleted { request_id, .. } => Some(
+                    request_id
+                        .as_deref()
+                        .expect("a transcript tool names its request"),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert!(tools.iter().all(|t| published.contains(t)), "cut {end}");
+        // Cut after the tool result: the message still waits, and so does
+        // its tool.
+        assert_eq!(tools.len(), usize::from(end == whole.len()), "cut {end}");
+        let summary = project(&[std::slice::from_ref(&root), &events]);
+        assert_eq!(summary.tool_logical_calls, tools.len(), "cut {end}");
+        if !tools.is_empty() {
+            assert!(!summary.request_count_known, "cut {end}");
+        }
+    }
+}
+
+#[test]
+fn an_auxiliary_record_is_no_end_of_a_message() {
+    let id = run(1);
+    let head = [
+        api_request("A1", 0),
+        block("U1", "M", 1, Some("end_turn"), 1, None),
+    ];
+    // A stream-json record trimmed of its session: it has a `uuid` and no
+    // `sessionId`, which no transcript record has.
+    let stream = json!({"type": "rate_limit_event", "uuid": "u4", "written_at": at(2)});
+    for finalize in [false, true] {
+        let lines = [head[0].clone(), head[1].clone(), stream.clone()];
+        let err = parse(&id, &lines, finalize).unwrap_err();
+        assert!(err.contains("mixed_transcript_records"), "{err}");
+    }
+    // A transcript record without a session, such as a file history entry,
+    // is accepted but proves nothing about the message.
+    let history = json!({"type": "file-history-delta", "messageId": "U9", "timestamp": at(2)});
+    let lines = [head[0].clone(), head[1].clone(), history];
+    assert!(requests(&parse(&id, &lines, false).unwrap()).is_empty());
+    assert_eq!(requests(&parse(&id, &lines, true).unwrap()).len(), 1);
+}

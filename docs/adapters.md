@@ -195,7 +195,11 @@ source `claude_code_transcript`, version `claude-code-transcript-0.1`, by
 its envelope: `user` and `assistant` records that carry `sessionId`, `uuid`
 and `parentUuid`. Whether `api-request` records are present plays no part.
 A file that mixes this envelope with stream-json or OTel records fails
-before writes.
+before writes with `mixed_transcript_records`, judged record by record:
+every transcript record that has a `uuid` also has `sessionId`, so a record
+with a `uuid` and no `sessionId` is foreign, as is a `user` or `assistant`
+record without the envelope. A record that has neither, such as a file
+history entry, belongs to the transcript.
 
 ART serves LaneFlow and supports the engines LaneFlow runs, not every
 release: the supported range starts at Claude Code engine 2.1.335. A file
@@ -229,7 +233,7 @@ declares.
 | `assistant` records sharing one `message.id` | One request, keyed by `message.id`, which is also `native_message_id`. Each record holds one content block and is dated when that block finished streaming. Usage and `stop_reason` come from the records of the message; the four input and output categories map as in the stream-json source. |
 | `api-request` | Optional. When present, the start of the request whose messages name it in `requestRef`, and `requested_effort` from `params.output_config.effort`. |
 | `assistant.effort` | `configured_effort`. `perTurnEffort` stays unmapped until its meaning is known, and `reported_effort` stays `null`. |
-| `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. A tool may start, and its result may be written, before the later blocks of its message. |
+| `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. A tool may start, and its result may be written, before the later blocks of its message. It is published with that request once its result exists, never before it, so a written tool always has its request; with `--finalize`, a tool without a result is published with status `unknown`. |
 | `api-request` that no message names | An attempt with unknown usage and status `incomplete`, published with `--finalize`. Only evidence that names the attempt makes it `failed` or `cancelled`; a later attempt for the same turn, or a `system` record with `subtype = api_error` before it, names no attempt and proves no outcome. |
 | `assistant` with `isApiErrorMessage` or model `<synthetic>` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
 | `cost-state` | Not imported. It holds running totals of the process since `startTime`, restarts on resume, and also counts calls the transcript does not record. |
@@ -239,8 +243,9 @@ declares.
   its last terminal record. A record without `stop_reason` is a snapshot,
   and its usage is only a lower bound.
 - **Completion**: a message is complete once it has a terminal record and a
-  record that is not one of its blocks or one of its tool results follows
-  its last block; only then is its request published. With `--finalize`,
+  record that carries `sessionId` and is not one of its blocks or one of
+  its tool results follows its last block; a record without `sessionId`
+  proves nothing about the message; only then is its request published. With `--finalize`,
   the file has stopped growing, so every message not yet published is
   published: a message with a terminal record as when a later record had
   followed it, with the usage of its last terminal record and the end of
@@ -299,8 +304,13 @@ Acceptance for the adapter:
   attempt, an `incomplete` attempt and one succeeded request.
 - A transcript with and without `api-request` records is read as a
   transcript, a stream-json log as stream-json, and a file mixing both,
-  even one `user` or `assistant` record without the envelope, fails before
-  writes.
+  even one `user` or `assistant` record without the envelope or one record
+  with a `uuid` and no `sessionId`, fails before writes. A file history
+  entry after the last block of a message is accepted and publishes
+  nothing for it without `--finalize`.
+- At every cut of a message with a tool, including one right after its
+  tool result, a written tool has its request, and a Run with a written
+  tool reports its request count as unknown, in SQLite as in the log.
 - A Run known only from one transcript request reports that request's
   usage as observed, while its exact totals and request count stay unknown,
   whether imported whole, replayed while growing or rebuilt.
