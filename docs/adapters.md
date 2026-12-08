@@ -199,6 +199,12 @@ transcript records with stream-json or OTel records fails before writes.
 The anchor is `sessionId`; only its digest is published. A subagent file
 keeps the session ID of its parent, so it has the same anchor.
 
+Every record names the Claude Code engine that wrote it in `version`, and
+`entrypoint = "claude-desktop"` marks the Desktop entry. The engine updates
+apart from the Desktop app, whose own version the transcript never records.
+For `anthropic/claude-code/desktop`, `harness_version` is therefore the
+engine version from `version`, never the Desktop app version.
+
 | Native evidence | Stored data |
 | --- | --- |
 | `assistant` records sharing one `message.id` | One request, keyed by `message.id`, which is also `native_message_id`. Every record of the message carries the same usage and a non-null `stop_reason`, so the message is complete as soon as it appears and needs neither a `result` nor `--finalize`. The four input and output categories map as in the stream-json source. |
