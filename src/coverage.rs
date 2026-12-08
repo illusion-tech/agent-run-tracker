@@ -193,9 +193,11 @@ pub(crate) struct Row {
     /// `None` when the row has no cost to state.
     pub cost: Option<Cost>,
     pub api: Option<ApiReading>,
-    /// The latest time the record is known to have reached: its end, or
-    /// else its start.
+    /// When the record is known to have ended by; `None` when nothing
+    /// bounds its end from above.
     pub ended_at_ms: Option<i64>,
+    /// The upstream message a message fact of a stream summary describes.
+    pub message: Option<String>,
     /// The exact cost share of a counter that the row holds.
     pub cost_share: Option<CostShare>,
 }
@@ -217,21 +219,40 @@ pub(crate) struct CostShare {
 /// lower bounds, in USD: each chain gives up one billionth in all, instead
 /// of one per share.
 fn chained(shares: &[CostShare]) -> f64 {
-    let by_id: HashMap<&str, &CostShare> = shares.iter().map(|s| (s.id.as_str(), s)).collect();
+    let index: HashMap<&str, usize> = shares
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (s.id.as_str(), k))
+        .collect();
     // Each share has at most one predecessor and one successor, so the
-    // chains are paths, each named by its first share.
-    let mut chains: HashMap<&str, (u64, u64)> = HashMap::new();
-    for share in shares {
-        let mut head = share;
-        let mut steps = 0;
-        while let Some(prev) = head.after.as_deref().and_then(|id| by_id.get(id)) {
-            head = prev;
-            steps += 1;
-            if steps > shares.len() {
-                break;
+    // chains are paths. The head of each share is found once: a walk stops
+    // at the first share whose head is known and fills in the path.
+    let mut head: Vec<Option<usize>> = vec![None; shares.len()];
+    let mut on_path = vec![false; shares.len()];
+    let mut path = Vec::new();
+    for start in 0..shares.len() {
+        let mut at = start;
+        let found = loop {
+            if let Some(known) = head[at] {
+                break known;
             }
+            path.push(at);
+            on_path[at] = true;
+            match shares[at].after.as_deref().and_then(|id| index.get(id)) {
+                // A cycle cannot arise from distinct values; stop at a
+                // repeat all the same.
+                Some(&prev) if !on_path[prev] => at = prev,
+                _ => break at,
+            }
+        };
+        for step in path.drain(..) {
+            head[step] = Some(found);
+            on_path[step] = false;
         }
-        let chain = chains.entry(head.id.as_str()).or_default();
+    }
+    let mut chains: HashMap<usize, (u64, u64)> = HashMap::new();
+    for (k, share) in shares.iter().enumerate() {
+        let chain = chains.entry(head[k].unwrap_or(k)).or_default();
         chain.0 += share.nanos;
         chain.1 += share.nanos.saturating_sub(1);
     }
@@ -251,7 +272,7 @@ fn add<M: Measure>(a: Option<M>, b: Option<M>) -> Option<M> {
 }
 
 /// Records of one kind.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Records {
     usage: Vec<Bounds>,
     cost: Option<Cost>,
@@ -293,14 +314,52 @@ const TOKENS: View<Bounds> = View {
 const COST: View<Cost> = View { of: Records::cost };
 
 /// The facts of one stream summary unit.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct UnitFacts {
     turn: Records,
     top_messages: Records,
     sub_messages: Records,
 }
 
+/// One upstream message from all its copies: each copy proves what it
+/// discloses, field by field, closed under the semantics of its source.
+fn merge(source: &str, rows: Vec<Row>) -> Row {
+    let mut rows = rows.into_iter();
+    let mut merged = rows.next().expect("a message has a copy");
+    for row in rows {
+        merged.usage = match (merged.usage, row.usage) {
+            (Some(a), Some(b)) => Some(a.at_least(&b).close(Semantics::of(source)).0),
+            (a, b) => a.or(b),
+        };
+        merged.cost = match (merged.cost, row.cost) {
+            (Some(a), Some(b)) => Some(Measure::at_least(a, &b)),
+            (a, b) => a.or(b),
+        };
+        merged.tree &= row.tree;
+        if merged.cost_share.is_none() {
+            merged.cost_share = row.cost_share;
+        }
+    }
+    merged
+}
+
+/// The sum of the proven lower bounds of all fields.
+fn floor_sum(bounds: Option<Bounds>) -> u64 {
+    bounds.map_or(0, |b| b.lower.iter().flatten().sum())
+}
+
 impl UnitFacts {
+    /// Record a message fact of the unit.
+    fn message(&mut self, row: &Row) {
+        let records = if row.tree {
+            &mut self.sub_messages
+        } else {
+            &mut self.top_messages
+        };
+        records.push(row.usage, row.cost);
+        records.shares.extend(row.cost_share.clone());
+    }
+
     /// The own usage of the unit: its turn, or what its top-level messages
     /// prove of it.
     fn own<M: Measure>(&self, view: View<M>) -> Option<M> {
@@ -344,6 +403,9 @@ pub(crate) struct RunUsage {
     summarized: BTreeMap<(String, Option<String>), (Records, Records)>,
     /// Stream summary units, per `(source, unit)`.
     units: BTreeMap<(String, String), UnitFacts>,
+    /// Message facts per upstream message, until [`RunUsage::settle`] gives
+    /// each message to one unit.
+    messages: BTreeMap<(String, String), Vec<Row>>,
     summary: Option<RunSummary>,
     api: Vec<(ApiReading, bool)>,
     /// When the own records with usage happened.
@@ -352,8 +414,8 @@ pub(crate) struct RunUsage {
     all_times: Times,
 }
 
-/// When some records happened, as far as they say: the latest time each one
-/// is known to have reached, and whether any says nothing.
+/// When some records ended, as far as they say: the latest time by which
+/// each one is known to have ended, and whether any leaves its end open.
 #[derive(Default)]
 struct Times {
     latest: Option<i64>,
@@ -368,8 +430,9 @@ impl Times {
         }
     }
 
-    /// Whether some of the records may have happened after `at`: one
-    /// reached a later time, or one says nothing of its time.
+    /// Whether some of the records may have happened after `at`: one ended
+    /// only by a later time, or one leaves its end open, however early it
+    /// started.
     fn may_follow(&self, at: Option<i64>) -> bool {
         self.untimed
             || match (self.latest, at) {
@@ -390,8 +453,8 @@ struct Described<M> {
 
 impl RunUsage {
     /// Record one projected row.
-    pub fn push(&mut self, row: Row) {
-        if let Some(api) = row.api {
+    pub fn push(&mut self, mut row: Row) {
+        if let Some(api) = row.api.take() {
             self.api.push((api, row.tree));
         }
         if row.usage.is_some() {
@@ -402,6 +465,16 @@ impl RunUsage {
         }
         match row.part {
             Part::Facts => {}
+            Part::Message if row.message.is_some() => {
+                self.units
+                    .entry((row.source.clone(), row.unit.clone()))
+                    .or_default();
+                let message = row.message.clone().unwrap_or_default();
+                self.messages
+                    .entry((row.source.clone(), message))
+                    .or_default()
+                    .push(row);
+            }
             Part::Turn | Part::Message => {
                 let unit = self.units.entry((row.source, row.unit)).or_default();
                 let records = match (row.part, row.tree) {
@@ -426,6 +499,43 @@ impl RunUsage {
                 records.shares.extend(row.cost_share);
             }
         }
+    }
+
+    /// Give each upstream message to one unit. Copies of a stream may tell
+    /// different units that a message was theirs, as when a copy misses the
+    /// summary that ended its turn; the message is still one usage. It goes
+    /// to the unit where it raises the proven usage least: one whose turn
+    /// already counts it, if any.
+    pub fn settle(&mut self) {
+        let messages = std::mem::take(&mut self.messages);
+        for ((source, _), rows) in messages {
+            let units: BTreeSet<String> = rows.iter().map(|row| row.unit.clone()).collect();
+            let mut row = merge(&source, rows);
+            if units.len() > 1 {
+                let raise = |unit: &UnitFacts| {
+                    let value =
+                        |u: &UnitFacts| floor_sum(u.whole(TOKENS).or_else(|| u.own(TOKENS)));
+                    let mut with = unit.clone();
+                    with.message(&row);
+                    value(&with).saturating_sub(value(unit))
+                };
+                if let Some(chosen) = units.iter().min_by_key(|unit| {
+                    self.units
+                        .get(&(source.clone(), (*unit).clone()))
+                        .map_or(0, raise)
+                }) {
+                    row.unit.clone_from(chosen);
+                }
+            }
+            self.place(&source, row);
+        }
+    }
+
+    fn place(&mut self, source: &str, row: Row) {
+        self.units
+            .entry((source.to_owned(), row.unit.clone()))
+            .or_default()
+            .message(&row);
     }
 
     /// The usage summary of the Run, as of its end.
@@ -602,15 +712,71 @@ impl<'a> Spans<'a> {
 /// an anchor may belong to any stream.
 ///
 /// A `run_tree` duration of a Run with durations below it may include
-/// them: either it or what lies below counts, whichever proves more, chosen
-/// for each such Run on its own, children before parents. A Run that
-/// declares missing usage records leaves the total unknown.
+/// them: either it or what lies below counts. Any such choice proves a
+/// lower bound; the report takes the largest of three: each Run choosing
+/// what proves more within its own tree, children before parents, every
+/// Run counting what lies below, and every Run counting its own duration.
+/// The first misses a stream that another tree states too, which the
+/// second keeps. A Run that declares missing usage records leaves the total
+/// unknown.
 fn api_duration(
     order: &[&str],
     tree_children: &HashMap<&str, Vec<&str>>,
     usage: &HashMap<&str, RunUsage>,
     missing: &HashSet<&str>,
 ) -> Option<ApiDuration> {
+    let mut any = false;
+    let mut covering = false;
+    let mut lo = 0;
+    for choose in [Choice::Larger, Choice::Below, Choice::Tree] {
+        let (proven, seen, covers) = api_choice(order, tree_children, usage, choose);
+        lo = lo.max(proven);
+        any |= seen;
+        covering |= covers;
+    }
+    if !any {
+        return None;
+    }
+    // Exact only when nothing may overlap and nothing may be missing.
+    let mut units: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut unplaced = false;
+    for &id in order {
+        for (reading, _) in usage.get(id).map_or(&[][..], |u| u.api.as_slice()) {
+            match &reading.stream {
+                Some(stream) => {
+                    units.entry(stream).or_default().insert(&reading.unit);
+                }
+                None => unplaced = true,
+            }
+        }
+    }
+    let exact = !covering
+        && !unplaced
+        && missing.is_empty()
+        && units.values().all(|units| units.len() == 1);
+    Some(ApiDuration {
+        lo,
+        exact: exact.then_some(lo),
+    })
+}
+
+/// Which side a Run whose `run_tree` duration may include the durations
+/// below it counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Larger,
+    Below,
+    Tree,
+}
+
+/// The API duration that one way of choosing proves, whether any Run states
+/// one, and whether any Run had a choice to make.
+fn api_choice(
+    order: &[&str],
+    tree_children: &HashMap<&str, Vec<&str>>,
+    usage: &HashMap<&str, RunUsage>,
+    choose: Choice,
+) -> (u64, bool, bool) {
     let mut any = false;
     let mut covering = false;
     let mut below: HashMap<&str, (bool, Spans<'_>)> = HashMap::new();
@@ -644,40 +810,22 @@ fn api_duration(
                     tree.add(reading);
                 }
             }
-            if tree.lo() > spans.lo() {
+            let tree_wins = match choose {
+                Choice::Larger => tree.lo() > spans.lo(),
+                Choice::Below => false,
+                Choice::Tree => true,
+            };
+            if tree_wins {
                 spans = tree;
             }
         }
         any |= !readings.is_empty();
         below.insert(id, (held || !readings.is_empty(), spans));
     }
-    if !any {
-        return None;
-    }
     let total = below
         .into_values()
         .fold(Spans::default(), |acc, (_, spans)| acc.merge(spans));
-    // Exact only when nothing may overlap and nothing may be missing.
-    let mut units: HashMap<&str, HashSet<&str>> = HashMap::new();
-    let mut unplaced = false;
-    for &id in order {
-        for (reading, _) in usage.get(id).map_or(&[][..], |u| u.api.as_slice()) {
-            match &reading.stream {
-                Some(stream) => {
-                    units.entry(stream).or_default().insert(&reading.unit);
-                }
-                None => unplaced = true,
-            }
-        }
-    }
-    let exact = !covering
-        && !unplaced
-        && missing.is_empty()
-        && units.values().all(|units| units.len() == 1);
-    Some(ApiDuration {
-        lo: total.lo(),
-        exact: exact.then_some(total.lo()),
-    })
+    (total.lo(), any, covering)
 }
 
 /// One Run of a Task as coverage sees it.
@@ -888,6 +1036,25 @@ mod tests {
     use crate::identity::CLAUDE_OTEL;
     use crate::usage::{OUTPUT, REASONING};
 
+    #[test]
+    fn a_long_chain_is_joined_in_one_pass() {
+        let n = 200_000usize;
+        // Listed from the tail, so that every share walks to the head unless
+        // the heads found are kept.
+        let shares: Vec<CostShare> = (0..n)
+            .rev()
+            .map(|k| CostShare {
+                id: k.to_string(),
+                after: k.checked_sub(1).map(|p| p.to_string()),
+                nanos: 2,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let kept = chained(&shares);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!((kept - (n - 1) as f64 / 1e9).abs() < 1e-12, "{kept}");
+    }
+
     fn row(tree: bool, usage: Bounds) -> Row {
         Row {
             source: CLAUDE_OTEL.to_owned(),
@@ -899,6 +1066,7 @@ mod tests {
             cost: None,
             api: None,
             ended_at_ms: None,
+            message: None,
             cost_share: None,
         }
     }

@@ -220,7 +220,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 14;
+const CACHE_SCHEMA_VERSION: u32 = 15;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -425,6 +425,10 @@ impl TelemetryDb {
                     lo_cache_write_input_tokens INTEGER,
                     lo_output_tokens INTEGER,
                     lo_reasoning_output_tokens INTEGER,
+                    -- Uncached input as disclosed, so that the categories of
+                    -- one message disclosed apart can be merged.
+                    uncached_input_tokens INTEGER,
+                    lo_uncached_input_tokens INTEGER,
                     ended_at_ms INTEGER,
                     metadata_revision INTEGER NOT NULL DEFAULT 0,
                     -- `request` for an upstream request; `summary` for a fact
@@ -488,7 +492,8 @@ impl TelemetryDb {
                            r.source_anchor, r.lo_input_tokens, r.lo_cache_read_input_tokens,
                            r.lo_cache_write_input_tokens, r.lo_output_tokens,
                            r.lo_reasoning_output_tokens, r.ended_at_ms, r.role, r.unit,
-                           r.lo_cost_usd, r.cost_share_nanos, r.cost_share_after
+                           r.lo_cost_usd, r.cost_share_nanos, r.cost_share_after,
+                           r.uncached_input_tokens, r.lo_uncached_input_tokens
                     FROM requests r
                     WHERE NOT (r.source = 'codex_desktop_jsonl' AND r.scope = 'run_self' AND EXISTS (
                         SELECT 1 FROM desktop_usage d WHERE d.run_id = r.run_id
@@ -502,7 +507,7 @@ impl TelemetryDb {
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens,
                            source_anchor, input_tokens, cache_read_input_tokens,
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens, NULL,
-                           'request', NULL, NULL, NULL, NULL
+                           'request', NULL, NULL, NULL, NULL, NULL, NULL
                     FROM desktop_usage WHERE has_summary;
                 CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
                     WITH gaps AS (
@@ -716,9 +721,20 @@ impl TelemetryDb {
                 .and_then(|b| b.exact_value())
                 .filter(|&nanos| nanos > 0)
         };
+        // Only the error of one actual reading cancels: a share continues a
+        // chain only from a value that a single reading states, since two
+        // readings that round to one value are different readings, and the
+        // growth between them is no one's share of the chain.
+        let mut readings_of: HashMap<u64, usize> = HashMap::new();
+        for row in &rows {
+            if let Some(value) = row.cost.output_tokens {
+                *readings_of.entry(value).or_default() += 1;
+            }
+        }
         let holders: HashMap<u64, usize> = (0..rows.len())
             .filter(|&idx| exact_cost(idx).is_some())
             .filter_map(|idx| Some((rows[idx].cost.output_tokens?, idx)))
+            .filter(|(value, _)| readings_of.get(value) == Some(&1))
             .collect();
         let after = |idx: usize| -> Option<&str> {
             let start = rows[idx].cost.output_tokens? - exact_cost(idx)?;
@@ -1027,7 +1043,6 @@ impl TelemetryDb {
                 cost_usd,
                 counter_stream,
                 provenance,
-                started_at_ms,
                 ended_at_ms,
                 ..
             } => {
@@ -1069,10 +1084,10 @@ impl TelemetryDb {
                     run_duration_ms: *run_duration_ms,
                     cost_usd: *cost_usd,
                     lo_cost_usd: *cost_usd,
-                    // The latest time the request is known to have reached:
-                    // its end, else when it was written, and never before
-                    // its start.
-                    ended_at_ms: ended_at_ms.or(event.recorded_at_ms).max(*started_at_ms),
+                    // When the request is known to have ended by: its end,
+                    // else when it was written. A start alone bounds the
+                    // end from below only, so it leaves the end unknown.
+                    ended_at_ms: ended_at_ms.or(event.recorded_at_ms),
                     bounds: Bounds::disclosed(usage),
                     metadata_revision: desktop_request_identity(event)
                         .map_or(0, |(_, revision)| revision),
@@ -1252,10 +1267,10 @@ impl TelemetryDb {
                     output_tokens, reasoning_output_tokens,
                     lo_input_tokens, lo_cache_read_input_tokens, lo_cache_write_input_tokens,
                     lo_output_tokens, lo_reasoning_output_tokens, metadata_revision, ended_at_ms,
-                    role, unit, lo_cost_usd
+                    role, unit, lo_cost_usd, uncached_input_tokens, lo_uncached_input_tokens
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                          ?30)
+                          ?30, ?31, ?32)
                 ON CONFLICT(request_id) DO UPDATE SET
                     model_id = excluded.model_id,
                     effective_effort = excluded.effective_effort,
@@ -1294,6 +1309,8 @@ impl TelemetryDb {
                     fact.role,
                     fact.unit,
                     fact.lo_cost_usd,
+                    sql(usage.uncached_input_tokens),
+                    sql(lower.uncached_input_tokens),
                 ],
             )
             .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
@@ -2007,7 +2024,8 @@ impl TelemetryDb {
                             lo_cache_write_input_tokens, lo_output_tokens,
                             lo_reasoning_output_tokens, source_anchor, ended_at_ms, role,
                             unit, request_id, lo_cost_usd, cost_share_nanos,
-                            cost_share_after
+                            cost_share_after, uncached_input_tokens,
+                            lo_uncached_input_tokens
                      FROM projected_requests WHERE run_id = ?1",
                 )
                 .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
@@ -2026,7 +2044,7 @@ impl TelemetryDb {
                         row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
                     let cost_exact: Option<f64> = row.get(9)?;
                     let observed = NormalizedUsage {
-                        uncached_input_tokens: None,
+                        uncached_input_tokens: row.get::<_, Option<i64>>(29)?.map(|v| v as u64),
                         input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
@@ -2034,7 +2052,7 @@ impl TelemetryDb {
                         reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
                     };
                     let lower = NormalizedUsage {
-                        uncached_input_tokens: None,
+                        uncached_input_tokens: row.get::<_, Option<i64>>(30)?.map(|v| v as u64),
                         input_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(18)?.map(|v| v as u64),
@@ -2094,36 +2112,39 @@ impl TelemetryDb {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("读取 requests 失败: {err}"))?;
             // One upstream message is counted once in its Run. A message fact
-            // of a summary describes it with its unit; the record of the same
-            // message from a turn that ended without a result only raises
-            // what the fact proves.
+            // of a summary describes its usage with its unit; the record of
+            // the same message from a turn that ended without a result still
+            // counts as the observed request, but its usage only adds the
+            // fields it discloses to what the fact proves, merged field by
+            // field and closed again under the semantics of the source.
             let described: HashSet<(String, String)> = rows
                 .iter()
                 .filter(|item| item.13 == "summary")
                 .filter_map(|item| Some((item.0.clone(), item.1.clone()?)))
                 .collect();
             let mut unfinished: HashMap<(String, String), Bounds> = HashMap::new();
-            rows.retain(|item| {
+            let mut superseded: HashSet<usize> = HashSet::new();
+            for (idx, item) in rows.iter().enumerate() {
                 let Some(message) = item.1.clone().filter(|_| item.13 == "request") else {
-                    return true;
+                    continue;
                 };
                 let key = (item.0.clone(), message);
-                if !described.contains(&key) {
-                    return true;
+                if described.contains(&key) {
+                    let bounds = unfinished.entry(key).or_default();
+                    *bounds = bounds.at_least(&item.10);
+                    superseded.insert(idx);
                 }
-                let bounds = unfinished.entry(key).or_default();
-                *bounds = bounds.at_least(&item.10);
-                false
-            });
+            }
             for item in &mut rows {
                 if item.13 == "summary"
                     && let Some(message) = &item.1
                     && let Some(raised) = unfinished.get(&(item.0.clone(), message.clone()))
                 {
-                    item.10 = item.10.at_least(raised);
+                    item.10 = item.10.at_least(raised).close(Semantics::of(&item.0)).0;
                 }
             }
-            for item in rows {
+            for (idx, item) in rows.into_iter().enumerate() {
+                let superseded = superseded.contains(&idx);
                 let (
                     source,
                     native_message_id,
@@ -2191,6 +2212,16 @@ impl TelemetryDb {
                             .or_insert(0) += 1;
                     }
                 }
+                // A message fact of the same Run states the usage of a
+                // superseded record; the record stays an observed request.
+                let (usage, cost) = if superseded {
+                    (None, None)
+                } else {
+                    (usage, cost)
+                };
+                let message = (part == Part::Message)
+                    .then_some(native_message_id)
+                    .flatten();
                 per_run_usage
                     .entry(r.run_id.as_str())
                     .or_default()
@@ -2202,6 +2233,7 @@ impl TelemetryDb {
                         tree: scope == "run_tree",
                         usage,
                         cost,
+                        message,
                         api,
                         ended_at_ms,
                         cost_share,
@@ -2240,6 +2272,9 @@ impl TelemetryDb {
                 missing_usage: r.missing_usage,
             })
             .collect();
+        for usage in per_run_usage.values_mut() {
+            usage.settle();
+        }
         let coverage = cover(&nodes, &per_run_usage);
         let mut coverage_warnings = coverage.warnings;
         coverage_warnings.extend(summary_conflicts);
