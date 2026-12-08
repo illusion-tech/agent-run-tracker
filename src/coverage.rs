@@ -379,16 +379,20 @@ impl UnitFacts {
             }
     }
 
-    /// Whether `message` may belong to this unit: its turn counts every
-    /// top-level message, so an exact field of the turn bounds them.
+    /// Whether `message` may belong to this unit beside the messages it
+    /// holds: its turn counts every top-level message, so an exact field of
+    /// the turn bounds them.
     fn admits(&self, message: &Row) -> bool {
-        if message.tree {
-            return true;
-        }
+        message.tree || self.fits(message.usage)
+    }
+
+    /// Whether top-level messages of `usage` fit beside those the unit
+    /// holds, within the exact fields of its turn.
+    fn fits(&self, usage: Option<Bounds>) -> bool {
         let Some(turn) = (TOKENS.of)(&self.turn) else {
             return true;
         };
-        let Some(need) = add((TOKENS.of)(&self.top_messages), message.usage) else {
+        let Some(need) = add((TOKENS.of)(&self.top_messages), usage) else {
             return true;
         };
         (0..turn.exact.len()).all(|i| match (turn.exact[i], need.lower[i]) {
@@ -474,6 +478,9 @@ pub(crate) struct RunUsage {
     /// Top-level messages that more than one unit may hold, in ways that
     /// change what the units prove; see [`RunUsage::settle`].
     ambiguous: Records,
+    /// Records of stream messages whose turn ended without a summary in
+    /// their copy, until [`RunUsage::settle`] weighs them.
+    unfinished: Vec<Row>,
     summary: Option<RunSummary>,
     api: Vec<(ApiReading, bool)>,
     /// Stream summary units, by unit, and whether one of their rows states
@@ -541,6 +548,9 @@ impl RunUsage {
         }
         match row.part {
             Part::Facts => {}
+            Part::Record if row.message.is_some() && !row.tree && row.usage.is_some() => {
+                self.unfinished.push(row);
+            }
             Part::Message if row.message.is_some() => {
                 self.units
                     .entry((row.source.clone(), row.unit.clone()))
@@ -566,31 +576,40 @@ impl RunUsage {
                 records.push(row.usage, row.cost);
                 records.shares.extend(row.cost_share);
             }
-            Part::Record => {
-                let records = match TreeRecords::of(&row.source) {
-                    TreeRecords::Disjoint if row.tree => &mut self.tree,
-                    TreeRecords::Disjoint => &mut self.own,
-                    TreeRecords::Summary => {
-                        let (own, tree) =
-                            self.summarized.entry((row.source, row.anchor)).or_default();
-                        if row.tree { tree } else { own }
-                    }
-                };
-                records.push(row.usage, row.cost);
-                records.shares.extend(row.cost_share);
-            }
+            Part::Record => self.record(row),
         }
+    }
+
+    /// Add a record to the records of its kind.
+    fn record(&mut self, row: Row) {
+        let records = match TreeRecords::of(&row.source) {
+            TreeRecords::Disjoint if row.tree => &mut self.tree,
+            TreeRecords::Disjoint => &mut self.own,
+            TreeRecords::Summary => {
+                let (own, tree) = self.summarized.entry((row.source, row.anchor)).or_default();
+                if row.tree { tree } else { own }
+            }
+        };
+        records.push(row.usage, row.cost);
+        records.shares.extend(row.cost_share);
     }
 
     /// Give each upstream message to the units that may hold it. Copies of
     /// a stream may tell different units that a message was theirs, as when
     /// a copy misses the summary that ended its turn; the message is still
-    /// one usage, so its copies merge first. A unit whose exact turn could
-    /// not count it beside the messages it holds cannot hold it, which may
-    /// leave one candidate. A subagent message adds to the whole of
-    /// whichever unit holds it, so any candidate proves the same. Top-level
-    /// messages that every candidate's turn absorbs change nothing wherever
-    /// they go. The others stay ambiguous: no placement is chosen for them,
+    /// one usage, so its copies merge first. A subagent message adds to the
+    /// whole of whichever unit holds it, so any candidate proves the same.
+    ///
+    /// A top-level message may belong to a unit that a copy names only if
+    /// the unit's exact turn can count it. The messages that only one unit
+    /// may hold go to it together when they fit its turn together; when
+    /// they do not, some copy gave the unit a message of another turn, so
+    /// none of them is trusted there and the unit takes no more. A message
+    /// that no named unit may hold, like a message whose turn ended without
+    /// a summary in its copy, may belong to the turn of any summary of its
+    /// session that can still count it, or to a summary that no copy holds.
+    /// Top-level messages that every candidate's turn absorbs change
+    /// nothing wherever they go. For the others no placement is chosen,
     /// and coverage counts only what every placement proves.
     pub fn settle(&mut self) {
         let messages = std::mem::take(&mut self.messages);
@@ -598,40 +617,89 @@ impl RunUsage {
         for ((source, _), rows) in messages {
             let units: BTreeSet<String> = rows.iter().map(|row| row.unit.clone()).collect();
             let row = merge(&source, rows);
-            if units.len() == 1 || row.tree {
+            if row.tree {
                 self.place(&source, row);
             } else {
                 pending.push((source, row, units.into_iter().collect()));
             }
         }
-        // Rule out candidates until no placement changes another.
+        let mut closed: BTreeSet<(String, String)> = BTreeSet::new();
         loop {
-            let mut placed = false;
+            // Rule out units that cannot count a message beside what they
+            // hold, or that hold a message of another turn.
             let mut rest = Vec::new();
-            for (source, mut row, candidates) in std::mem::take(&mut pending) {
+            for (source, row, candidates) in std::mem::take(&mut pending) {
                 let admitted: Vec<String> = candidates
-                    .iter()
+                    .into_iter()
                     .filter(|unit| {
-                        self.units
-                            .get(&(source.clone(), (*unit).clone()))
-                            .is_none_or(|facts| facts.admits(&row))
+                        let key = (source.clone(), unit.clone());
+                        !closed.contains(&key)
+                            && self.units.get(&key).is_none_or(|facts| facts.admits(&row))
                     })
-                    .cloned()
                     .collect();
-                match admitted.as_slice() {
-                    // Evidence that rules out every unit leaves them all.
-                    [] => rest.push((source, row, candidates)),
-                    [only] => {
-                        row.unit.clone_from(only);
-                        self.place(&source, row);
-                        placed = true;
-                    }
-                    _ => rest.push((source, row, admitted)),
+                if admitted.is_empty() {
+                    self.unfinished.push(row);
+                } else {
+                    rest.push((source, row, admitted));
                 }
             }
             pending = rest;
-            if !placed {
+            // The messages that only one unit may hold, per unit.
+            let mut forced: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+            for (index, (source, _, candidates)) in pending.iter().enumerate() {
+                if let [only] = candidates.as_slice() {
+                    forced
+                        .entry((source.clone(), only.clone()))
+                        .or_default()
+                        .push(index);
+                }
+            }
+            if forced.is_empty() {
                 break;
+            }
+            let mut taken: BTreeSet<usize> = BTreeSet::new();
+            for (key, indices) in forced {
+                let demand = indices
+                    .iter()
+                    .fold(None, |acc, &index| add(acc, pending[index].1.usage));
+                let fits = self.units.get(&key).is_none_or(|facts| facts.fits(demand));
+                for &index in &indices {
+                    taken.insert(index);
+                    let row = pending[index].1.clone();
+                    if fits {
+                        let mut row = row;
+                        row.unit.clone_from(&key.1);
+                        self.place(&key.0, row);
+                    } else {
+                        self.unfinished.push(row);
+                    }
+                }
+                if !fits {
+                    closed.insert(key);
+                }
+            }
+            pending = pending
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !taken.contains(index))
+                .map(|(_, item)| item)
+                .collect();
+        }
+        // A message of no trusted unit may be counted by the turn of any
+        // summary of its session that can still count it, or by none.
+        for row in std::mem::take(&mut self.unfinished) {
+            let may_hold = self.units.iter().any(|(key, facts)| {
+                key.0 == row.source
+                    && facts.anchor == row.anchor
+                    && !closed.contains(key)
+                    && facts.admits(&row)
+            }) || self.units.iter().any(|(key, facts)| {
+                key.0 == row.source && facts.anchor == row.anchor && closed.contains(key)
+            });
+            if may_hold {
+                self.ambiguous.push(row.usage, row.cost);
+            } else {
+                self.record(row);
             }
         }
         // What may still come to each unit.
@@ -659,12 +727,12 @@ impl RunUsage {
     }
 
     fn place(&mut self, source: &str, row: Row) {
-        let unit = self
-            .units
+        // The unit's own rows say when it was written; a message placed
+        // in it may come from a copy that gave it to another unit.
+        self.units
             .entry((source.to_owned(), row.unit.clone()))
-            .or_default();
-        unit.note(&row);
-        unit.message(&row);
+            .or_default()
+            .message(&row);
     }
 
     /// The usage summary of the Run, as of its end.
