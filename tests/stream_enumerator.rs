@@ -3,8 +3,11 @@
 //!
 //! A scenario builds the usage of up to three Runs in a chain or a fork,
 //! each one session: turns of top-level messages, which the turn's `result`
-//! counts, and subagent messages, which it does not. Every `result` states
-//! its turn and, mostly, an API duration. The full log of each Run is the
+//! counts, and subagent messages, which it does not. Every message uses one
+//! of two models with a price per token. Every `result` states its turn
+//! and, mostly, an API duration; some also state the per-model deltas of
+//! the turn (subagents included), the running totals of each model of the
+//! session, with or without prices, or the running total cost. The full log of each Run is the
 //! truth. What the report sees is a few copies of each log: the full log,
 //! a prefix, a subsequence that drops lines, or a log whose results lose
 //! their UUIDs (only where lines keep their positions, since a result
@@ -13,14 +16,18 @@
 //!
 //! The usage is one legal interpretation of every set of copies, so:
 //!
-//! - an observed token field never exceeds the true total;
-//! - an exact token field equals the true total;
+//! - an observed token field or cost never exceeds the true total;
+//! - an exact token field or cost equals the true total;
 //! - the observed API duration never exceeds the sum over sessions of the
 //!   largest duration each states, which holds whether a session's
 //!   durations are increments or running totals, and an exact one equals
 //!   it;
-//! - importing each full log once, with no subagent messages, gives exact
-//!   tokens: the ambiguity rules never cost precision a single copy has.
+//! - importing each full log once, with no subagent messages and no running
+//!   totals without deltas, gives exact tokens: the ambiguity rules never
+//!   cost precision a single copy has;
+//! - a first reading of zero in another session of a parent Run never
+//!   lowers what is observed: it may hold the usage of the Runs below, but
+//!   never erases what they prove.
 //!
 //! `STREAM_ENUMERATOR_CASES` sets the number of scenarios (300 by default).
 mod support;
@@ -33,11 +40,20 @@ use support::{run, started_under};
 /// Uncached input, cache reads, cache writes, output.
 type Usage = [u64; 4];
 
+const MODELS: [&str; 2] = ["a", "b"];
+/// USD per token of each model: binary fractions, so sums are exact.
+const PRICES: [f64; 2] = [0.25, 0.5];
+
+fn price(model: usize, usage: &Usage) -> f64 {
+    usage.iter().sum::<u64>() as f64 * PRICES[model]
+}
+
 #[derive(Clone, Debug)]
 struct Message {
     id: String,
     usage: Usage,
     subagent: bool,
+    model: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +62,14 @@ struct Turn {
     uuid: String,
     second: u32,
     api: Option<u64>,
+    /// The result states the per-model deltas of the turn.
+    deltas: bool,
+    /// The result states the running totals of each model so far.
+    totals: bool,
+    /// The result states the running total cost.
+    total_cost: bool,
+    /// Its deltas and running totals state prices.
+    priced: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -54,11 +78,23 @@ struct Log {
     turns: Vec<Turn>,
 }
 
-/// One line of a log, and the result UUID it carries, if it is a result.
+/// What a result states: its turn, the usage of its top-level messages,
+/// and per model the usage of the turn and of the session so far, with
+/// the running total cost.
+#[derive(Clone, Debug)]
+struct Stated {
+    turn: Turn,
+    usage: Usage,
+    deltas: [Option<Usage>; 2],
+    totals: [Option<Usage>; 2],
+    cost: f64,
+}
+
+/// One line of a log: a message or a result.
 #[derive(Clone, Debug)]
 struct Line {
     message: Option<Message>,
-    result: Option<(Turn, Usage)>,
+    result: Option<Stated>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,10 +135,47 @@ fn usage_json(u: &Usage) -> String {
     )
 }
 
+fn add_usage(acc: &mut Option<Usage>, u: &Usage) {
+    let acc = acc.get_or_insert([0; 4]);
+    for i in 0..4 {
+        acc[i] += u[i];
+    }
+}
+
+fn model_json(name: &str, u: &Usage, cost: Option<f64>) -> String {
+    let cost = cost
+        .map(|c| format!(r#","costUSD":{c}"#))
+        .unwrap_or_default();
+    format!(
+        r#""{name}":{{"inputTokens":{},"cacheReadInputTokens":{},"cacheCreationInputTokens":{},"outputTokens":{}{cost}}}"#,
+        u[0], u[1], u[2], u[3]
+    )
+}
+
+fn models_json(models: &[Option<Usage>; 2], priced: bool) -> String {
+    let entries: Vec<String> = models
+        .iter()
+        .enumerate()
+        .filter_map(|(k, u)| {
+            u.as_ref()
+                .map(|u| model_json(MODELS[k], u, priced.then(|| price(k, u))))
+        })
+        .collect();
+    format!("{{{}}}", entries.join(","))
+}
+
 impl Log {
     fn lines(&self) -> Vec<Line> {
         let mut lines = Vec::new();
+        let mut totals: [Option<Usage>; 2] = [None, None];
+        let mut cost = 0.0;
         for turn in &self.turns {
+            let mut deltas: [Option<Usage>; 2] = [None, None];
+            for m in &turn.messages {
+                add_usage(&mut deltas[m.model], &m.usage);
+                add_usage(&mut totals[m.model], &m.usage);
+                cost += price(m.model, &m.usage);
+            }
             for message in &turn.messages {
                 lines.push(Line {
                     message: Some(message.clone()),
@@ -117,7 +190,13 @@ impl Log {
                 .collect();
             lines.push(Line {
                 message: None,
-                result: Some((turn.clone(), sum(&counted))),
+                result: Some(Stated {
+                    turn: turn.clone(),
+                    usage: sum(&counted),
+                    deltas,
+                    totals,
+                    cost,
+                }),
             });
         }
         lines
@@ -132,15 +211,17 @@ impl Log {
                 ""
             };
             return format!(
-                r#"{{"type":"assistant","uuid":"U{id}","session_id":"{session}"{parent},"message":{{"id":"{id}","model":"claude","usage":{{{usage}}}}}}}"#,
+                r#"{{"type":"assistant","uuid":"U{id}","session_id":"{session}"{parent},"message":{{"id":"{id}","model":"{model}","usage":{{{usage}}}}}}}"#,
                 id = m.id,
+                model = MODELS[m.model],
                 usage = usage_json(&m.usage),
             );
         }
-        let (turn, usage) = line
+        let stated = line
             .result
             .as_ref()
             .expect("a line is a message or a result");
+        let (turn, usage) = (&stated.turn, &stated.usage);
         let uuid = if named {
             format!(r#""uuid":"{}","#, turn.uuid)
         } else {
@@ -150,8 +231,24 @@ impl Log {
             .api
             .map(|ms| format!(r#","duration_api_ms":{ms}"#))
             .unwrap_or_default();
+        let mut extra = String::new();
+        if turn.deltas {
+            extra += &format!(
+                r#","model_usage_since_last_result":{}"#,
+                models_json(&stated.deltas, turn.priced)
+            );
+        }
+        if turn.totals {
+            extra += &format!(
+                r#","modelUsage":{}"#,
+                models_json(&stated.totals, turn.priced)
+            );
+        }
+        if turn.total_cost {
+            extra += &format!(r#","total_cost_usd":{}"#, stated.cost);
+        }
         format!(
-            r#"{{"type":"result",{uuid}"session_id":"{session}","written_at":"2026-12-03T12:{:02}:{:02}.000Z","usage":{{{}}}{api}}}"#,
+            r#"{{"type":"result",{uuid}"session_id":"{session}","written_at":"2026-12-03T12:{:02}:{:02}.000Z","usage":{{{}}}{api}{extra}}}"#,
             turn.second / 60,
             turn.second % 60,
             usage_json(usage),
@@ -202,6 +299,15 @@ impl Scenario {
         (total[0] + total[1] + total[2], total[3])
     }
 
+    fn truth_cost(&self) -> f64 {
+        self.logs
+            .iter()
+            .flat_map(|log| log.turns.iter())
+            .flat_map(|turn| turn.messages.iter())
+            .map(|m| price(m.model, &m.usage))
+            .sum()
+    }
+
     /// The sum over sessions of the largest API duration each states.
     fn api_floor(&self) -> Option<u64> {
         let mut any = false;
@@ -215,6 +321,11 @@ impl Scenario {
     }
 
     fn report(&self, imports: &[(usize, Copy)]) -> TaskSummary {
+        self.report_with(imports, &[])
+    }
+
+    /// The report, with `extra` lines imported into the given Runs last.
+    fn report_with(&self, imports: &[(usize, Copy)], extra: &[(usize, String)]) -> TaskSummary {
         let runs: Vec<String> = (0..self.logs.len()).map(|i| run(120 + i as u8)).collect();
         let head: Vec<EventEnvelope> = self
             .parents
@@ -224,8 +335,12 @@ impl Scenario {
             .collect();
         let mut db = TelemetryDb::open_in_memory().unwrap();
         db.ingest_events(&head).unwrap();
-        for (run_index, copy) in imports {
-            let text = self.logs[*run_index].copy(copy);
+        let texts = imports
+            .iter()
+            .map(|(r, copy)| (*r, self.logs[*r].copy(copy)))
+            .chain(extra.iter().map(|(r, line)| (*r, format!("{line}\n"))));
+        for (run_index, text) in texts {
+            let run_index = &run_index;
             if text.is_empty() {
                 continue;
             }
@@ -244,7 +359,44 @@ impl Scenario {
 fn deviations(scenario: &Scenario) -> Vec<String> {
     let mut found = Vec::new();
     let (input, output) = scenario.truth();
+    let truth_cost = scenario.truth_cost();
     let s = scenario.report(&scenario.imports);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.max(1.0);
+    if let Some(o) = s.observed_estimated_cost_usd
+        && o > truth_cost
+        && !close(o, truth_cost)
+    {
+        found.push(format!("cost: observed {o} above {truth_cost}"));
+    }
+    if let Some(e) = s.estimated_cost_usd
+        && scenario.complete
+        && !close(e, truth_cost)
+    {
+        found.push(format!("cost: exact {e} is not {truth_cost}"));
+    }
+    // A first reading of zero in another session of a parent Run.
+    if let Some(parent) = scenario.parents.iter().flatten().next() {
+        let zero = r#"{"type":"result","uuid":"Z0","session_id":"Z","written_at":"2026-12-03T12:00:00.500Z","modelUsage":{"a":{"inputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"outputTokens":0}}}"#;
+        let z = scenario.report_with(&scenario.imports, &[(*parent, zero.to_owned())]);
+        let lower =
+            |before: Option<u64>, after: Option<u64>| before.unwrap_or(0) > after.unwrap_or(0);
+        if lower(s.observed_input_tokens, z.observed_input_tokens)
+            || lower(s.observed_output_tokens, z.observed_output_tokens)
+        {
+            found.push(format!(
+                "zero reading: observed {:?} lowered to {:?}",
+                observed_pair(&s),
+                observed_pair(&z)
+            ));
+        }
+        let (before, after) = (
+            s.observed_estimated_cost_usd.unwrap_or(0.0),
+            z.observed_estimated_cost_usd.unwrap_or(0.0),
+        );
+        if after < before && !close(after, before) {
+            found.push(format!("zero reading: cost {before} lowered to {after}"));
+        }
+    }
     for (name, observed, exact, truth) in [
         ("input", s.observed_input_tokens, s.input_tokens, input),
         ("output", s.observed_output_tokens, s.output_tokens, output),
@@ -273,7 +425,13 @@ fn deviations(scenario: &Scenario) -> Vec<String> {
     let plain = scenario.logs.iter().all(|log| {
         log.turns
             .iter()
-            .all(|t| t.messages.iter().all(|m| !m.subagent))
+            .all(|t| (t.deltas || !t.totals) && t.messages.iter().all(|m| !m.subagent))
+    }) && scenario.parents.iter().flatten().all(|&p| {
+        // What a parent states of its tree may hold the Runs below it.
+        scenario.logs[p]
+            .turns
+            .iter()
+            .all(|t| !t.deltas && !t.totals)
     });
     if plain {
         let once: Vec<(usize, Copy)> = (0..scenario.logs.len()).map(|i| (i, Copy::Full)).collect();
@@ -287,6 +445,10 @@ fn deviations(scenario: &Scenario) -> Vec<String> {
         }
     }
     found
+}
+
+fn observed_pair(s: &TaskSummary) -> (Option<u64>, Option<u64>) {
+    (s.observed_input_tokens, s.observed_output_tokens)
 }
 
 fn generate(next: &mut impl FnMut(u64) -> u64) -> Scenario {
@@ -304,6 +466,7 @@ fn generate(next: &mut impl FnMut(u64) -> u64) -> Scenario {
                             id: format!("m{r}_{t}_{m}"),
                             usage: [next(6), next(3), next(3), next(5)],
                             subagent: next(5) == 0,
+                            model: next(2) as usize,
                         })
                         .collect();
                     second += 1 + next(2) as u32;
@@ -312,6 +475,10 @@ fn generate(next: &mut impl FnMut(u64) -> u64) -> Scenario {
                         uuid: format!("R{r}_{t}"),
                         second,
                         api: (next(5) > 0).then(|| next(20)),
+                        deltas: next(3) > 0,
+                        totals: next(2) == 0,
+                        total_cost: next(3) == 0,
+                        priced: next(4) > 0,
                     }
                 })
                 .collect();
@@ -374,17 +541,20 @@ fn replayed_copies_never_overstate_what_their_logs_used() {
         seed % n.max(1)
     };
     let mut failures = Vec::new();
+    let mut summaries = Vec::new();
     for case in 0..cases {
         let scenario = generate(&mut next);
         let found = deviations(&scenario);
         if !found.is_empty() {
+            summaries.push(format!("case {case}: {found:?}"));
             failures.push(format!("case {case}: {found:?}\n{scenario:#?}"));
         }
     }
     assert!(
         failures.is_empty(),
-        "{} of {cases} cases deviate; first:\n{}",
+        "{} of {cases} cases deviate:\n{}\nfirst:\n{}",
         failures.len(),
+        summaries.join("\n"),
         failures[0]
     );
 }

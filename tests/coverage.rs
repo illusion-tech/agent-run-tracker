@@ -2773,7 +2773,7 @@ fn a_reading_between_two_others_never_lowers_a_cost() {
         let lines: Vec<String> = costs
             .iter()
             .enumerate()
-            .map(|(k, c)| reading(["R0", "R1", "R2"][k], k as u32 + 1, *c))
+            .map(|(k, c)| reading(["R0", "R1", "R2", "R3"][k], k as u32 + 1, *c))
             .collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         project(&[&head, &requests(log(&a, None, &lines))]).observed_estimated_cost_usd
@@ -2784,6 +2784,8 @@ fn a_reading_between_two_others_never_lowers_a_cost() {
         |value: Option<f64>, expected: f64| value.is_some_and(|v| (v - expected).abs() < 1e-15);
     assert!(close(cost(&[0.0, 2.0]), 1.999_999_999));
     assert!(close(cost(&[0.0, 1.0, 2.0]), 1.999_999_999));
+    // Equal readings of one session, too.
+    assert!(close(cost(&[0.0, 1.0, 1.0, 2.0]), 1.999_999_999));
     assert!(close(
         cost(&[0.0, 0.000_000_001, 0.000_000_002]),
         0.000_000_001
@@ -2980,4 +2982,264 @@ fn a_time_looks_up_only_the_readings_that_wait_for_it() {
             .any(|step| step.contains("counter_observations_untimed")),
         "{plan:?}"
     );
+}
+
+#[test]
+fn a_zero_reading_of_a_parent_never_erases_what_its_child_proves() {
+    let (p, c) = (run(110), run(111));
+    let head = [started(&p, "t"), started_under(&c, Some(&p), "t")];
+    let zero = models(&[("m", Some((0, 0)), Some(0.0))]);
+    let grown = models(&[("m", Some((10, 2)), Some(2.0))]);
+    let partial = models(&[("m", Some((7, 1)), Some(1.0))]);
+    let line = |uuid, session, second, deltas, totals| {
+        Summary {
+            uuid,
+            session: Some(session),
+            second,
+            deltas,
+            totals,
+            ..Summary::default()
+        }
+        .line()
+    };
+    let child = requests(log(
+        &c,
+        None,
+        &[
+            &line("C0", "C", 1, None, Some(&zero)),
+            &line("C1", "C", 2, Some(&partial), None),
+            &line("C2", "C", 3, None, Some(&grown)),
+        ],
+    ));
+    let before = project(&[&head, &child]);
+    assert_eq!(observed(&before), (Some(10), Some(2)));
+    assert!(near(before.observed_estimated_cost_usd, 2.0), "{before:?}");
+    assert_eq!(before.estimated_cost_usd, None);
+    // A first reading of the parent in another session, without a price.
+    let unpriced = models(&[("m", Some((0, 0)), None)]);
+    let parent = requests(log(&p, None, &[&line("P0", "Z", 1, None, Some(&unpriced))]));
+    let after = project(&[&head, &child, &parent]);
+    assert_eq!(observed(&after), (Some(10), Some(2)), "{after:?}");
+    assert!(near(after.observed_estimated_cost_usd, 2.0), "{after:?}");
+    assert_eq!(after.estimated_cost_usd, None);
+    assert_eq!(exact(&after), (None, None));
+}
+
+#[test]
+fn a_parent_that_states_only_its_cost_may_hold_its_child() {
+    let (p, c) = (run(112), run(113));
+    let head = [started(&p, "t"), started_under(&c, Some(&p), "t")];
+    let child_deltas = models(&[("m", Some((7, 1)), Some(1.0))]);
+    let child = requests(log(
+        &c,
+        None,
+        &[&Summary {
+            uuid: "C1",
+            session: Some("C"),
+            second: 2,
+            deltas: Some(&child_deltas),
+            ..Summary::default()
+        }
+        .line()],
+    ));
+    let total = |uuid, second, cost| {
+        Summary {
+            uuid,
+            session: Some("P"),
+            second,
+            total_cost: Some(cost),
+            ..Summary::default()
+        }
+        .line()
+    };
+    let (zero, two) = (
+        models(&[("m", None, Some(0.0))]),
+        models(&[("m", None, Some(2.0))]),
+    );
+    let model_total = |uuid, second, totals| {
+        Summary {
+            uuid,
+            session: Some("P"),
+            second,
+            totals: Some(totals),
+            ..Summary::default()
+        }
+        .line()
+    };
+    for (label, opening, closing) in [
+        ("total", total("P0", 1, 0.0), total("P2", 3, 2.0)),
+        (
+            "model",
+            model_total("P0", 1, &zero),
+            model_total("P2", 3, &two),
+        ),
+    ] {
+        let parent = requests(log(&p, None, &[&opening, &closing]));
+        let s = project(&[&head, &child, &parent]);
+        assert_eq!(observed(&s), (Some(7), Some(1)), "{label}");
+        assert!(near(s.observed_estimated_cost_usd, 2.0), "{label}: {s:?}");
+        assert_eq!(s.estimated_cost_usd, None, "{label}");
+    }
+}
+
+#[test]
+fn a_delta_of_one_model_never_fills_the_gap_of_another() {
+    let a = run(114);
+    let head = [started(&a, "t")];
+    let zero = models(&[("B", Some((0, 0)), Some(0.0))]);
+    let grown = models(&[("B", Some((5, 0)), Some(1.0))]);
+    let partial = models(&[("B", Some((3, 0)), Some(0.5))]);
+    let other = models(&[("A", Some((2, 0)), Some(0.5))]);
+    let line = |uuid, session, second, deltas, totals| {
+        Summary {
+            uuid,
+            session,
+            second,
+            deltas,
+            totals,
+            ..Summary::default()
+        }
+        .line()
+    };
+    let named = requests(log(
+        &a,
+        None,
+        &[
+            &line("R0", Some("S"), 1, None, Some(&zero)),
+            &line("R1", Some("S"), 2, Some(&partial), None),
+            &line("R2", Some("S"), 3, None, Some(&grown)),
+        ],
+    ));
+    for session in [None, Some("S"), Some("T")] {
+        let floating = requests(log(
+            &a,
+            None,
+            &[&line("RA", session, 4, Some(&other), None)],
+        ));
+        let s = project(&[&head, &named, &floating]);
+        assert_eq!(observed(&s), (Some(7), Some(0)), "{session:?}: {s:?}");
+        assert_eq!(exact(&s).0, None, "{session:?}");
+        assert!(
+            near(s.observed_estimated_cost_usd, 1.5),
+            "{session:?}: {s:?}"
+        );
+        assert_eq!(s.estimated_cost_usd, None, "{session:?}");
+    }
+}
+
+#[test]
+fn a_model_whose_counter_proves_unpriced_usage_leaves_the_cost_incomplete() {
+    let a = run(115);
+    let head = [started(&a, "t")];
+    let line = |uuid, second, deltas, totals| {
+        Summary {
+            uuid,
+            session: Some("S"),
+            second,
+            deltas,
+            totals,
+            ..Summary::default()
+        }
+        .line()
+    };
+    let zero = models(&[("B", Some((0, 0)), None)]);
+    let priced = models(&[("A", Some((4, 1)), Some(2.0))]);
+    let grown = models(&[("B", Some((7, 1)), None)]);
+    let lines = [
+        line("R1", 1, None, Some(&zero)),
+        line("R2", 2, Some(&priced), None),
+        line("R3", 3, None, Some(&grown)),
+    ];
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let s = project(&[&head, &requests(log(&a, None, &lines))]);
+    assert_eq!(observed(&s), (Some(11), Some(2)));
+    assert!(near(s.observed_estimated_cost_usd, 2.0), "{s:?}");
+    assert_eq!(s.estimated_cost_usd, None);
+    // A zero reading of a model without a price changes nothing.
+    let still = line("R3", 3, None, Some(&zero));
+    let s = project(&[
+        &head,
+        &requests(log(&a, None, &[lines[0], lines[1], &still])),
+    ]);
+    assert_eq!(s.estimated_cost_usd, Some(2.0));
+}
+
+#[test]
+fn a_subagent_message_that_per_model_deltas_count_is_never_added_again() {
+    let a = run(116);
+    let head = [started(&a, "t")];
+    let sub = r#"{"type":"assistant","uuid":"Usub","session_id":"S","parent_tool_use_id":"toolu_1","message":{"id":"sub","model":"m","usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#;
+    let top = r#"{"type":"assistant","uuid":"Utop","session_id":"S","message":{"id":"top","model":"m","usage":{"input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":4}}}"#;
+    // The deltas count the turn and the subagent message: 8/7.
+    let deltas = models(&[("m", Some((8, 7)), Some(1.0))]);
+    let ended = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 2,
+        turn: Some((5, 4)),
+        deltas: Some(&deltas),
+        ..Summary::default()
+    }
+    .line();
+    // One copy ends before the result; another drops the subagent message.
+    let cut = requests(log(&a, None, &[sub, top]));
+    let rest = requests(log(&a, None, &[top, &ended]));
+    let s = project(&[&head, &cut, &rest]);
+    assert_eq!(observed(&s), (Some(8), Some(7)), "{s:?}");
+    assert!(
+        matches!(exact(&s), (None | Some(8), None | Some(7))),
+        "{s:?}"
+    );
+    let full = requests(log(&a, None, &[sub, top, &ended]));
+    let s = project(&[&head, &full]);
+    assert_eq!(exact(&s), (Some(8), Some(7)), "{s:?}");
+}
+
+#[test]
+fn a_copy_that_drops_a_result_never_moves_a_subagent_message_out_of_its_deltas() {
+    let a = run(117);
+    let head = [started(&a, "t")];
+    let line = |id: &str, sub: bool, input: u64, output: u64| {
+        let parent = if sub {
+            r#","parent_tool_use_id":"toolu_1""#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"type":"assistant","uuid":"U{id}","session_id":"S"{parent},"message":{{"id":"{id}","model":"m","usage":{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output}}}}}}}"#
+        )
+    };
+    let (sub, first, second) = (
+        line("s", true, 6, 2),
+        line("t", false, 2, 3),
+        line("u", false, 3, 3),
+    );
+    // The first turn's deltas count its subagent message: 8/5.
+    let deltas = models(&[("m", Some((8, 5)), Some(1.0))]);
+    let r0 = Summary {
+        uuid: "R0",
+        session: Some("S"),
+        second: 1,
+        turn: Some((2, 3)),
+        deltas: Some(&deltas),
+        ..Summary::default()
+    }
+    .line();
+    let r1 = Summary {
+        uuid: "R1",
+        session: Some("S"),
+        second: 2,
+        turn: Some((3, 3)),
+        ..Summary::default()
+    }
+    .line();
+    // One copy drops the first turn's message and result, so it names the
+    // second result for the subagent message.
+    let dropped = requests(log(&a, None, &[&sub, &second, &r1]));
+    let kept = requests(log(&a, None, &[&first, &r0]));
+    let s = project(&[&head, &dropped, &kept]);
+    assert_eq!(observed(&s), (Some(11), Some(8)), "{s:?}");
+    let full = requests(log(&a, None, &[&sub, &first, &r0, &second, &r1]));
+    let s = project(&[&head, &full]);
+    assert_eq!(observed(&s), (Some(11), Some(8)), "{s:?}");
 }
