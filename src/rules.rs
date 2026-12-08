@@ -16,8 +16,7 @@ use crate::adapters::codex::{
     desktop_request_identity, desktop_request_with_metadata, validate_desktop_usage_history,
 };
 use crate::identity::{
-    ArtCliEvent, Claim, ClaudeRecord, DesktopRecord, Locator, PublicAnchor, RecordKey, SummaryPart,
-    TranscriptRecord,
+    ArtCliEvent, Claim, DesktopRecord, PublicAnchor, RecordKey, TranscriptRecord, is_retired,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -72,7 +71,6 @@ const RECORD_RULES: &[RecordRule] = &[
     record_kind,
     usage_invariants,
     cost_estimate,
-    summary_record_shape,
     attempt_count,
     desktop_usage_shape,
 ];
@@ -99,7 +97,14 @@ fn violations_of(event: &EventEnvelope, rules: &[RecordRule]) -> Vec<Violation> 
     let key = match RecordKey::decode(&event.ingest_event_id) {
         Ok(key) => Some(key),
         Err(err) => {
-            out.push(Violation::new("invalid_identity", err.to_string()));
+            // A record of a source ART no longer reads asks for the Run to be
+            // collected again, as a record of an earlier contract does.
+            let code = if is_retired(&event.ingest_event_id) {
+                "retired_source"
+            } else {
+                "invalid_identity"
+            };
+            out.push(Violation::new(code, err.to_string()));
             None
         }
     };
@@ -291,41 +296,16 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
         _ => None,
     };
     let native = event.native_event_id.as_deref();
-    let (record, otel) = match key {
-        RecordKey::ClaudeStream(record) => (record, false),
-        RecordKey::ClaudeOtel(record) => (record, true),
-        RecordKey::ClaudeTranscript(record) => {
-            // A message is named by its message ID; an attempt and a tool by
-            // their native event IDs.
-            let bound = match record {
-                TranscriptRecord::Message(id) => {
-                    message_id == Some(id.as_str()) && native.is_none()
-                }
-                TranscriptRecord::Attempt(id) | TranscriptRecord::Tool(id) => {
-                    native == Some(id.as_str()) && message_id.is_none()
-                }
-            };
-            if !bound {
-                out.push(Violation::new(
-                    "native_identity_mismatch",
-                    format!(
-                        "记录身份 `{}` 与 native_event_id / native_message_id 不一致",
-                        event.ingest_event_id
-                    ),
-                ));
-            }
-            return;
-        }
-        _ => return,
+    let RecordKey::ClaudeTranscript(record) = key else {
+        return;
     };
+    // A message is named by its message ID; an attempt and a tool by their
+    // native event IDs.
     let bound = match record {
-        ClaudeRecord::Event { locator } | ClaudeRecord::Summary { locator, .. } => match locator {
-            Locator::Native(id) => native == Some(id.as_str()),
-            // Ordinals locate only records without a native event ID.
-            Locator::Ordinal { .. } => native.is_none(),
-        },
-        ClaudeRecord::Tool(id) => native == Some(id.as_str()),
-        ClaudeRecord::Message(id) => message_id == Some(id.as_str()) && (!otel || native.is_none()),
+        TranscriptRecord::Message(id) => message_id == Some(id.as_str()) && native.is_none(),
+        TranscriptRecord::Attempt(id) | TranscriptRecord::Tool(id) => {
+            native == Some(id.as_str()) && message_id.is_none()
+        }
     };
     if !bound {
         out.push(Violation::new(
@@ -389,12 +369,6 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
                 EventPayload::RequestCompleted { .. } | EventPayload::ToolCallCompleted { .. }
             ),
         },
-        RecordKey::ClaudeStream(ClaudeRecord::Tool(_)) => {
-            matches!(payload, EventPayload::ToolCallCompleted { .. })
-        }
-        RecordKey::ClaudeStream(_) | RecordKey::ClaudeOtel(_) => {
-            matches!(payload, EventPayload::RequestCompleted { .. })
-        }
         RecordKey::ClaudeTranscript(TranscriptRecord::Tool(_)) => {
             matches!(payload, EventPayload::ToolCallCompleted { .. })
         }
@@ -453,106 +427,6 @@ fn cost_estimate(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Vio
     }
 }
 
-/// A record of a stream summary states exactly the fields its identity
-/// names, in the form of its part, so no value of it is accepted and then
-/// dropped, and it is never also a per-message record.
-fn summary_record_shape(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Violation>) {
-    let Some((part, fields)) = key.and_then(RecordKey::summary) else {
-        return;
-    };
-    let EventPayload::RequestCompleted {
-        native_message_id,
-        started_at_ms,
-        ended_at_ms,
-        provenance,
-        usage,
-        model_id,
-        counter_stream,
-        ..
-    } = &event.payload
-    else {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "摘要记录必须是请求记录",
-        ));
-        return;
-    };
-    // A per-model fact names its model in its identity: the record states
-    // the same model, and a running total reads the counter of that model.
-    let named = match part {
-        SummaryPart::Model(model) | SummaryPart::ModelTotal(model) => Some(model),
-        _ => None,
-    };
-    if named.is_some_and(|model| model != model_id) {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "按模型的摘要记录声明的模型必须与其身份中的模型一致",
-        ));
-    }
-    // A running total reads exactly the canonical counter of its part in
-    // its session; any other summary record reads no counter.
-    let expected = event
-        .source_anchor()
-        .and_then(|anchor| part.counter_stream(anchor));
-    let fits = match &expected {
-        Some(key) => counter_stream.as_deref() == Some(key),
-        None => !part.is_cumulative() && counter_stream.is_none(),
-    };
-    if !fits {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "累计摘要记录的计数流键必须与其部分和会话决定的规范键完全一致，其他摘要记录不得带计数流",
-        ));
-    }
-    let stated = crate::observation_unit::disclosed(event)
-        .into_iter()
-        .map(|(field, _)| field);
-    if crate::identity::Disclosed::of(stated) != fields {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "摘要记录陈述的字段必须与身份中的字段集一致",
-        ));
-    }
-    // Claude Code never states an input total, so no summary record can
-    // disclose one; its identity could not name it.
-    if usage.input_tokens.is_some() {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "摘要记录不得披露输入总量 input_tokens，Claude Code 只披露输入分项",
-        ));
-    }
-    if native_message_id.is_some() {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "摘要记录属于其摘要的观测单元，不得携带 native_message_id",
-        ));
-    }
-    if started_at_ms.is_some() || event.recorded_at_ms != *ended_at_ms {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "摘要记录只陈述写入时间，开始时间由投影从时长推出",
-        ));
-    }
-    let cumulative = provenance.metric_mode == MetricMode::CumulativeSnapshot;
-    let shape = match part {
-        SummaryPart::Turn => provenance.scope == MetricScope::RunSelf,
-        SummaryPart::Message(_) => matches!(
-            provenance.scope,
-            MetricScope::RunSelf | MetricScope::RunTree
-        ),
-        SummaryPart::Model(_)
-        | SummaryPart::ModelTotal(_)
-        | SummaryPart::CostTotal
-        | SummaryPart::Time => provenance.scope == MetricScope::RunTree,
-    } && cumulative == part.is_cumulative();
-    if !shape {
-        out.push(Violation::new(
-            "invalid_unit_record",
-            "摘要记录的统计范围或计量方式与其部分不符",
-        ));
-    }
-}
-
 fn attempt_count(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {
     if let EventPayload::ToolCallCompleted { attempt_count, .. } = &event.payload
         && *attempt_count == 0
@@ -604,21 +478,7 @@ pub struct RunChecker {
     desktop_requests: HashMap<String, EventEnvelope>,
     desktop_revisions: Vec<EventEnvelope>,
     evidence: Vec<(usize, EventEnvelope)>,
-    facts: HashMap<String, FactRecords>,
     violations: Vec<(usize, Violation)>,
-}
-
-/// The usage records of one observation unit in a Run.
-#[derive(Default)]
-struct FactRecords {
-    /// The line of the first disclosure.
-    first: usize,
-    disclosures: Vec<
-        Vec<(
-            crate::identity::SummaryField,
-            crate::observation_unit::FactValue,
-        )>,
-    >,
 }
 
 impl RunChecker {
@@ -629,7 +489,6 @@ impl RunChecker {
             desktop_requests: HashMap::new(),
             desktop_revisions: Vec::new(),
             evidence: Vec::new(),
-            facts: HashMap::new(),
             violations: Vec::new(),
         }
     }
@@ -679,18 +538,6 @@ impl RunChecker {
                 ));
             }
         }
-        if let Ok(key) = RecordKey::decode(&event.ingest_event_id)
-            && let Some(fact) = key.fact()
-        {
-            self.facts
-                .entry(fact)
-                .or_insert_with(|| FactRecords {
-                    first: line,
-                    disclosures: Vec::new(),
-                })
-                .disclosures
-                .push(crate::observation_unit::disclosed(event));
-        }
         match &event.payload {
             EventPayload::DesktopUsage { .. } => self.desktop_revisions.push(event.clone()),
             EventPayload::SourceAnchorEvidence { .. } => self.evidence.push((line, event.clone())),
@@ -730,24 +577,6 @@ impl RunChecker {
                         ));
                     }
                 }
-            }
-        }
-        let mut facts: Vec<_> = std::mem::take(&mut self.facts).into_iter().collect();
-        facts.sort_by(|a, b| a.0.cmp(&b.0));
-        for (fact, records) in facts {
-            let merged =
-                crate::observation_unit::merge(records.disclosures.iter().map(Vec::as_slice));
-            if !merged.conflicts.is_empty() {
-                self.violations.push((
-                    records.first,
-                    Violation::new(
-                        "fact_disclosure_conflict",
-                        format!(
-                            "摘要事实 `{fact}` 的副本对同一字段披露了不同的值: {:?}",
-                            merged.conflicts
-                        ),
-                    ),
-                ));
             }
         }
         if let Err(err) = validate_desktop_usage_history(&self.desktop_revisions) {

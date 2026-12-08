@@ -1,5 +1,7 @@
 //! LaneFlow #1683 终审验收集成测试（覆盖 4 项门槛全部正反例）。
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -578,18 +580,36 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
     let child_id = encode_run_id(1_712_000_031_000, [5u8; 10]).unwrap();
     let grandchild_id = encode_run_id(1_712_000_032_000, [6u8; 10]).unwrap();
 
-    // Parent 上报 run_tree = 100（已含 Child 与 Grandchild）；Child 无明细；Grandchild 上报 run_self = 30（含两条共享 message_id 的并行工具调用）
-    let parent_log = r#"{"event_id":"p1","message_id":"msg_parent","model":"anthropic/claude-opus-4-6","effort":"high","started_at_ms":1000,"ended_at_ms":5000,"uncached_input_tokens":60,"cache_read_input_tokens":30,"cache_creation_input_tokens":10,"output_tokens":40,"includes_subagents":true,"is_cumulative":false}"#;
-    let grandchild_log = concat!(
-        r#"{"event_id":"g1","message_id":"msg_gc_shared","model":"anthropic/claude-sonnet-4-6","effort":"medium","started_at_ms":2000,"ended_at_ms":3000,"uncached_input_tokens":20,"cache_read_input_tokens":10,"cache_creation_input_tokens":0,"output_tokens":12,"includes_subagents":false,"is_cumulative":false}"#,
-        "\n",
-        r#"{"event_id":"g2","message_id":"msg_gc_shared","model":"anthropic/claude-sonnet-4-6","effort":"medium","started_at_ms":2000,"ended_at_ms":3000,"uncached_input_tokens":20,"cache_read_input_tokens":10,"cache_creation_input_tokens":0,"output_tokens":12,"includes_subagents":false,"is_cumulative":false}"#,
-        "\n"
-    );
+    // Parent 的子代理上报 run_tree = 100（可能已含 Child 与 Grandchild）；Child 无明细；
+    // Grandchild 上报 run_self = 30（同一消息写成两个内容块，只计一次）。
+    let categories = |uncached: u64, read: u64, write: u64, output: u64| {
+        serde_json::json!({
+            "input_tokens": uncached, "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write, "output_tokens": output,
+        })
+    };
+    let parent_log = support::Message {
+        session: "sess-parent",
+        sidechain: true,
+        usage: Some(categories(60, 30, 10, 40)),
+        ..support::message("msg_parent", 0, 0, 0)
+    }
+    .lines();
+    let grandchild = support::Message {
+        session: "sess-gc",
+        usage: Some(categories(20, 10, 0, 12)),
+        ..support::message("msg_gc_shared", 10, 0, 0)
+    }
+    .lines();
+    let mut lines: Vec<String> = grandchild.lines().map(str::to_owned).collect();
+    let second_block = lines[1].replace("msg_gc_shared-a", "msg_gc_shared-b");
+    lines.insert(2, second_block);
+    let grandchild_log: String = lines.iter().map(|l| format!("{l}\n")).collect();
 
-    let parent_evs = parse_claude_code_jsonl(&parent_id, "prod_p", None, true, parent_log).unwrap();
+    let parent_evs =
+        parse_claude_code_jsonl(&parent_id, "prod_p", None, true, &parent_log).unwrap();
     let grandchild_evs =
-        parse_claude_code_jsonl(&grandchild_id, "prod_gc", None, true, grandchild_log).unwrap();
+        parse_claude_code_jsonl(&grandchild_id, "prod_gc", None, true, &grandchild_log).unwrap();
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
@@ -649,7 +669,7 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
         .ingest_events(&[make_run_ended(&grandchild_id, Completeness::Complete)])
         .unwrap();
     let s_gc = db_gc.task_summary("task#gc-only").unwrap();
-    assert_eq!(s_gc.input_tokens, Some(30));
+    assert_eq!(s_gc.observed_input_tokens, Some(30));
     assert_eq!(s_gc.single_model_requests, 1);
 }
 
@@ -807,27 +827,34 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     let codex_val = serde_json::to_value(&codex_evs[0]).unwrap();
     agent_run_tracker::redaction::check_raw_public_event_json(&codex_val).unwrap();
 
-    // 2. Claude Code stream-json（带 UTF-8 BOM、system/init 含本地路径、共享 message.id 的 thinking+text+tool_use、user tool_result、result.modelUsage）
+    // 2. Claude Code 会话转录（带 UTF-8 BOM、记录含本地路径、同一 message.id 的 thinking 与
+    //    tool_use 两个内容块、user tool_result）
     let cc_run = encode_run_id(1_712_000_060_000, [9u8; 10]).unwrap();
-    let cc_stream = concat!(
-        "\u{feff}",
-        r#"{"type":"system","subtype":"init","cwd":"C:\\Users\\alice\\secret","original_cwd":"C:\\Users\\alice\\secret","model":"claude-opus-5-5","written_at":"2026-12-03T12:00:00.000Z"}"#,
-        "\n",
-        r#"{"type":"assistant","uuid":"u1","timestamp":"2026-12-03T12:00:01.000Z","parent_tool_use_id":null,"message":{"id":"msg_shared_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"thinking","thinking":"secret"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":80,"cache_read_input_tokens":120,"output_tokens":6}}}"#,
-        "\n",
-        r#"{"type":"assistant","uuid":"u2","timestamp":"2026-12-03T12:00:02.000Z","parent_tool_use_id":null,"message":{"id":"msg_shared_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"C:\\Users\\alice\\secret\\a.rs"}},{"type":"text","text":"OK"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":80,"cache_read_input_tokens":120,"output_tokens":6}}}"#,
-        "\n",
-        r#"{"type":"user","uuid":"u3","timestamp":"2026-12-03T12:00:02.500Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"secret file body"}]}}"#,
-        "\n",
-        r#"{"type":"rate_limit_event","uuid":"u4","written_at":"2026-12-03T12:00:03.000Z"}"#,
-        "\n",
-        r#"{"type":"result","subtype":"success","uuid":"u5","session_id":"sess-native-1","written_at":"2026-12-03T12:00:05.000Z","duration_ms":5000,"duration_api_ms":3200,"num_turns":1,"is_error":false,"total_cost_usd":0.05,"modelUsage":{"claude-opus-5-5":{"inputTokens":2,"outputTokens":68,"cacheReadInputTokens":120,"cacheCreationInputTokens":80,"thinkingTokens":64,"costUSD":0.05}},"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":2,"outputTokens":68,"cacheReadInputTokens":120,"cacheCreationInputTokens":80,"thinkingTokens":64,"costUSD":0.05}}}"#,
-        "\n"
-    );
-    let cc_evs = parse_claude_code_jsonl(&cc_run, "prod_cc", None, true, cc_stream).unwrap();
-    // 1 条真实 tool_use/tool_result + result 的分模型增量、分模型累计、总成本累计与时间记录，
-    // 以及 result 未披露 usage 时的 1 条消息事实（同一观测单元，分模型增量已包含它，不重复计数）。
-    assert_eq!(cc_evs.len(), 6);
+    let envelope = r#""sessionId":"sess-native-1","parentUuid":null,"version":"2.1.335","entrypoint":"cli","cwd":"C:\\Users\\alice\\secret""#;
+    let usage = r#""usage":{"input_tokens":2,"cache_creation_input_tokens":80,"cache_read_input_tokens":120,"output_tokens":68,"output_tokens_details":{"thinking_tokens":64}}"#;
+    let cc_transcript = [
+        format!(
+            "\u{feff}{}",
+            r#"{"type":"api-request","sessionId":"sess-native-1","id":"req_1","timestamp":"2026-12-03T12:00:00.000Z","version":"2.1.335","params":{"model":"claude-opus-5-5","output_config":{"effort":"high"}}}"#
+        ),
+        format!(
+            r#"{{"type":"assistant","uuid":"u1",{envelope},"timestamp":"2026-12-03T12:00:01.000Z","requestRef":"req_1","message":{{"id":"msg_shared_1","model":"claude-opus-5-5","stop_reason":"tool_use","content":[{{"type":"thinking","thinking":"secret"}}],{usage}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"assistant","uuid":"u2",{envelope},"timestamp":"2026-12-03T12:00:02.000Z","requestRef":"req_1","message":{{"id":"msg_shared_1","model":"claude-opus-5-5","stop_reason":"tool_use","content":[{{"type":"tool_use","id":"toolu_1","name":"Read","input":{{"file_path":"C:\\Users\\alice\\secret\\a.rs"}}}}],{usage}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u3",{envelope},"timestamp":"2026-12-03T12:00:02.500Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"secret file body"}}]}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u4",{envelope},"timestamp":"2026-12-03T12:00:05.000Z","message":{{"role":"user","content":"secret prompt"}}}}"#
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    let cc_evs = parse_claude_code_jsonl(&cc_run, "prod_cc", None, true, &cc_transcript).unwrap();
+    // 1 个请求（两个内容块同属一条消息）与 1 次工具调用。
+    assert_eq!(cc_evs.len(), 2);
     for ev in &cc_evs {
         let raw = serde_json::to_string(ev).unwrap();
         assert!(!raw.contains("alice"), "本地路径绝不能泄露");
@@ -840,133 +867,19 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     db.ingest_events(&[make_run_started(
         &cc_run,
         None,
-        "task#cc-stream",
+        "task#cc-transcript",
         "anthropic/claude-code/cli",
     )])
     .unwrap();
     db.ingest_events(&cc_evs).unwrap();
     db.ingest_events(&[make_run_ended(&cc_run, Completeness::Complete)])
         .unwrap();
-    let summary = db.task_summary("task#cc-stream").unwrap();
-    assert_eq!(summary.input_tokens, Some(202));
-    assert_eq!(summary.cache_read_input_tokens, Some(120));
-    assert_eq!(summary.cache_write_input_tokens, Some(80));
-    assert_eq!(summary.output_tokens, Some(68));
-    assert_eq!(summary.reasoning_output_tokens, Some(64));
+    let summary = db.task_summary("task#cc-transcript").unwrap();
+    assert_eq!(summary.observed_input_tokens, Some(202));
+    assert_eq!(summary.observed_output_tokens, Some(68));
+    assert_eq!(summary.single_model_requests, 1);
     assert_eq!(summary.tool_logical_calls, 1);
-    assert_eq!(summary.single_model_requests, 0);
-    // 分模型增量、分模型累计与消息事实
-    assert_eq!(summary.run_level_usage_summaries, 3);
+    // 转录不记录所有调用：请求数与精确合计未知。
     assert!(!summary.request_count_known);
-    assert!(!summary.request_latency_known);
-    assert_eq!(summary.run_api_duration_ms, Some(3200));
-    assert!((summary.estimated_cost_usd.unwrap() - 0.05).abs() < 1e-9);
-    assert!(
-        summary
-            .coverage_warnings
-            .iter()
-            .any(|w| w.contains("观测到 0 条逐请求记录，实际请求数与单次延迟未知"))
-    );
-    assert_eq!(summary.complete_runs, 1);
-}
-
-/// 门槛 3D：多请求、同一模型的 Claude Code Run 仅含运行级 `result.modelUsage` 汇总时：
-/// - 保留完整 token 与估算成本汇总；
-/// - 绝不把运行级汇总计作 `single_model_requests = 1` 或把 `duration_api_ms` 填入 `request_latency_ms`；
-/// - 报告「观测到 0 条逐请求记录，实际请求数与单次延迟未知」，并将运行级 API 耗时单列为 `run_api_duration_ms`。
-#[test]
-fn gate3_claude_code_multi_request_same_model_run_summary_not_single_request() {
-    let cc_run = encode_run_id(1_712_000_070_000, [10u8; 10]).unwrap();
-    // 模拟一次包含 3 轮工具循环（3 个不同 message.id，均使用同一模型 claude-opus-5-5）的 Claude Code Run，
-    // 最终由 result.modelUsage 汇总全部 token、估算成本与运行级 duration_api_ms。
-    let multi_turn_stream = concat!(
-        r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","written_at":"2026-12-03T12:10:00.000Z"}"#,
-        "\n",
-        r#"{"type":"assistant","uuid":"m1","timestamp":"2026-12-03T12:10:01.000Z","parent_tool_use_id":null,"message":{"id":"msg_turn_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"a.rs"}}],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":500,"output_tokens":30}}}"#,
-        "\n",
-        r#"{"type":"user","uuid":"u1","timestamp":"2026-12-03T12:10:01.400Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","is_error":false,"content":"ok"}]}}"#,
-        "\n",
-        r#"{"type":"assistant","uuid":"m2","timestamp":"2026-12-03T12:10:03.000Z","parent_tool_use_id":null,"message":{"id":"msg_turn_2","model":"claude-opus-5-5","role":"assistant","content":[{"type":"tool_use","id":"tu_2","name":"Grep","input":{"pattern":"foo"}}],"usage":{"input_tokens":15,"cache_creation_input_tokens":50,"cache_read_input_tokens":800,"output_tokens":45}}}"#,
-        "\n",
-        r#"{"type":"user","uuid":"u2","timestamp":"2026-12-03T12:10:03.500Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_2","is_error":false,"content":"matched"}]}}"#,
-        "\n",
-        r#"{"type":"assistant","uuid":"m3","timestamp":"2026-12-03T12:10:06.000Z","parent_tool_use_id":null,"message":{"id":"msg_turn_3","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":1200,"output_tokens":60}}}"#,
-        "\n",
-        r#"{"type":"result","subtype":"success","uuid":"res_multi_1","session_id":"sess-multi-1","written_at":"2026-12-03T12:10:08.000Z","duration_ms":8000,"duration_api_ms":6782,"num_turns":3,"is_error":false,"total_cost_usd":0.1845,"modelUsage":{"claude-opus-5-5":{"inputTokens":45,"outputTokens":135,"cacheReadInputTokens":2500,"cacheCreationInputTokens":150,"thinkingTokens":90,"costUSD":0.1845}},"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":45,"outputTokens":135,"cacheReadInputTokens":2500,"cacheCreationInputTokens":150,"thinkingTokens":90,"costUSD":0.1845}}}"#,
-        "\n"
-    );
-
-    let evs =
-        parse_claude_code_jsonl(&cc_run, "prod_multi", None, true, multi_turn_stream).unwrap();
-    // 2 条真实工具调用 + 运行级汇总的分模型增量、分模型累计、总成本累计与时间记录，
-    // 以及 3 条消息事实（同一观测单元）
-    assert_eq!(evs.len(), 9);
-
-    // 运行级汇总的记录绝不填入 request_latency_ms；成本由分模型记录陈述，
-    // run_api_duration_ms = 6782 由时间记录陈述。
-    let unit_record = |part: &str| {
-        evs.iter()
-            .find(|ev| ev.ingest_event_id.contains(&format!(":{part}:")))
-            .unwrap_or_else(|| panic!("应产出摘要{part}记录"))
-    };
-    for ev in &evs {
-        if let EventPayload::RequestCompleted {
-            request_latency_ms, ..
-        } = &ev.payload
-        {
-            assert_eq!(
-                *request_latency_ms, None,
-                "运行级汇总绝不得填入单次请求延迟"
-            );
-        }
-    }
-    if let EventPayload::RequestCompleted { cost_usd, .. } = &unit_record("model").payload {
-        assert!((cost_usd.unwrap() - 0.1845).abs() < 1e-9);
-    }
-    if let EventPayload::RequestCompleted {
-        run_api_duration_ms,
-        ..
-    } = &unit_record("time").payload
-    {
-        assert_eq!(*run_api_duration_ms, Some(6782));
-    }
-    for ev in &evs {
-        let raw_val = serde_json::to_value(ev).unwrap();
-        agent_run_tracker::redaction::check_raw_public_event_json(&raw_val).unwrap();
-    }
-
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[make_run_started(
-        &cc_run,
-        None,
-        "task#cc-multi-req",
-        "anthropic/claude-code/cli",
-    )])
-    .unwrap();
-    db.ingest_events(&evs).unwrap();
-    db.ingest_events(&[make_run_ended(&cc_run, Completeness::Complete)])
-        .unwrap();
-
-    let s = db.task_summary("task#cc-multi-req").unwrap();
-    // 保留完整 token 与估算成本汇总：45 + 2500 + 150 = 2695
-    assert_eq!(s.input_tokens, Some(2695));
-    assert_eq!(s.cache_read_input_tokens, Some(2500));
-    assert_eq!(s.cache_write_input_tokens, Some(150));
-    assert_eq!(s.output_tokens, Some(135));
-    assert_eq!(s.reasoning_output_tokens, Some(90));
-    assert_eq!(s.total_tokens, Some(2830));
-    assert!((s.estimated_cost_usd.unwrap() - 0.1845).abs() < 1e-9);
-    // 多请求同模型汇总绝不被算成 single_model_requests = 1
-    assert_eq!(s.single_model_requests, 0);
-    // 分模型增量、分模型累计与 3 条消息事实都是汇总的事实，不是请求
-    assert_eq!(s.run_level_usage_summaries, 5);
-    assert!(!s.request_count_known);
-    assert!(!s.request_latency_known);
-    assert_eq!(s.run_api_duration_ms, Some(6782));
-    assert_eq!(s.tool_logical_calls, 2);
-    assert!(
-        s.coverage_warnings
-            .iter()
-            .any(|w| w.contains("观测到 0 条逐请求记录，实际请求数与单次延迟未知"))
-    );
+    assert_eq!(summary.input_tokens, None);
 }

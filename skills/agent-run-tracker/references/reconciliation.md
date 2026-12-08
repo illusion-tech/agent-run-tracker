@@ -138,10 +138,12 @@ Only import after the preview passes the checks in the ingestion guide.
 art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --execution-id "$exec"
 ```
 
-For a **Claude Code export**, use the same commands with `claude-code` and
-without `--execution-id`. Add `--finalize` to both only if the original
-import used it, or the stream log has stopped growing without a final
-`result`.
+For a **Claude Code session transcript**, use the same commands with
+`claude-code` and without `--execution-id`. Add `--finalize` to both only if
+the original import used it, or the transcript has stopped growing. A Run
+that fails with `retired_source` holds records an earlier version wrote from
+stream-json or OTel: delete those lines from its Run file, as the diagnostic
+says, and import its original transcript again.
 
 ```sh
 art --json ingest inspect claude-code --file "$log" --run "$run"

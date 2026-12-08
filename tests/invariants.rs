@@ -10,11 +10,13 @@ use agent_run_tracker::adapters::antigravity::{
     parse_antigravity_jsonl_with_filter,
 };
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+
+mod support;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::counter::{Reading, attribute};
 use agent_run_tracker::dedup::tool_time_stats;
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
-use agent_run_tracker::identity::{ArtCliEvent, ClaudeRecord, RecordKey};
+use agent_run_tracker::identity::{ArtCliEvent, RecordKey, TranscriptRecord};
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
@@ -173,28 +175,55 @@ fn codex_jsonl_reimport_and_item_lifecycle_are_idempotent() {
     assert_eq!(summary.tool_active_time_ms, 1000);
 }
 
-/// 验收 3：Claude Code OTel 补齐 input_tokens 包含关系、并行工具共享 native_message_id 去重、
-/// 父级 run_tree 与子级 run_self 严禁重复叠加。
+/// 验收 3：Claude Code 会话转录补齐 input_tokens 包含关系、同一消息的多个内容块只计一次、
+/// 父级子代理（run_tree）与子 Run 的用量严禁重复叠加。
 #[test]
-fn claude_code_normalizes_input_dedups_parallel_messages_and_parent_child_scopes() {
+fn claude_code_normalizes_input_dedups_message_blocks_and_parent_child_scopes() {
     let parent_run = encode_run_id(1_700_000_000_200, [2; 10]).unwrap();
     let child_run = encode_run_id(1_700_000_000_250, [3; 10]).unwrap();
     let task_id = "gh:illusion-tech/laneflow#1683-claude";
+    let categories = |uncached: u64, read: u64, write: u64, output: u64| {
+        serde_json::json!({
+            "input_tokens": uncached, "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write, "output_tokens": output,
+        })
+    };
 
-    // 父 Run：两条事件共享同一 message_id "msg_parallel"（并行工具），加上一条 includes_subagents=true 的 run_tree 汇总
-    // 同一会话：只有锚点证明 run_tree 汇总与 run_self 明细属于同一会话时，汇总才能给出完整值。
-    let parent_log = "\
-{\"event_id\":\"e1\",\"session_id\":\"sess-parent\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
-{\"event_id\":\"e2\",\"session_id\":\"sess-parent\",\"message_id\":\"msg_parallel\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":2000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500,\"output_tokens\":600,\"includes_subagents\":false}\n\
-{\"event_id\":\"e3\",\"session_id\":\"sess-parent\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"high\",\"started_at_ms\":1000,\"ended_at_ms\":5000,\"uncached_input_tokens\":2000,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":500,\"output_tokens\":1000,\"includes_subagents\":true}\n";
-
-    // 子 Run：自身明细（input = 1000 + 1000 + 0 = 2000, output = 400）
-    let child_log = "\
-{\"event_id\":\"c1\",\"session_id\":\"sess-child\",\"message_id\":\"msg_child\",\"model\":\"anthropic/claude-opus-5-5\",\"effort\":\"medium\",\"started_at_ms\":2200,\"ended_at_ms\":4000,\"uncached_input_tokens\":1000,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":0,\"output_tokens\":400,\"includes_subagents\":false}\n";
-
+    // 父 Run：顶层消息 msg_parallel 写成两个内容块（并行工具），另有一条子代理消息。
+    let top = support::Message {
+        usage: Some(categories(1000, 4000, 500, 600)),
+        ..support::message("msg_parallel", 0, 0, 0)
+    }
+    .lines();
+    let mut lines: Vec<String> = top.lines().map(str::to_owned).collect();
+    let second_block = lines[1].replace("msg_parallel-a", "msg_parallel-b");
+    lines.insert(2, second_block);
+    let top: String = lines
+        .iter()
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect();
+    let sub = support::Message {
+        sidechain: true,
+        usage: Some(categories(1000, 1000, 0, 400)),
+        ..support::message("msg_sub", 10, 0, 0)
+    }
+    .lines();
     let parent_events =
-        parse_claude_code_jsonl(&parent_run, "cc-1", None, true, parent_log).unwrap();
-    let child_events = parse_claude_code_jsonl(&child_run, "cc-1", None, true, child_log).unwrap();
+        parse_claude_code_jsonl(&parent_run, "cc-1", None, true, &format!("{top}{sub}")).unwrap();
+
+    // 子 Run：自身消息（input = 1000 + 1000 + 0 = 2000, output = 400）
+    let child = support::Message {
+        session: "sess-child",
+        usage: Some(categories(1000, 1000, 0, 400)),
+        ..support::message("msg_child", 20, 0, 0)
+    }
+    .lines();
+    let child_events = parse_claude_code_jsonl(&child_run, "cc-1", None, true, &child).unwrap();
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
@@ -218,11 +247,10 @@ fn claude_code_normalizes_input_dedups_parallel_messages_and_parent_child_scopes
     db.ingest_events(&child_events).unwrap();
 
     let summary = db.task_summary(task_id).unwrap();
-    // 父 run_self（共享 msg_parallel 只计一次）：input = 1000+4000+500 = 5500, output = 600
-    // 子 run_self：input = 1000+1000 = 2000, output = 400
-    // 父 run_tree（e3）不得与子明细叠加：父自身加子为 7500/1000，e3 也是 7500/1000，
-    // 已观测值取两者中较大的下界，绝不是 13000。e3 可能包含父自身与子明细的任意部分，
-    // 不比较时间就不能证明完整值，完整值未知。
+    // 父 run_self（msg_parallel 的两个内容块只计一次）：input = 1000+4000+500 = 5500, output = 600
+    // 父子代理（run_tree）：2000/400，父的树用量为 7500/1000；子 run_self：2000/400。
+    // 父的树用量不得与子明细叠加：父自身加子也是 7500/1000，已观测值取两者中较大的下界，
+    // 绝不是 9500。子代理可能就是子 Run 的任意部分，完整值未知。
     assert_eq!(summary.observed_input_tokens, Some(7500));
     assert_eq!(summary.observed_output_tokens, Some(1000));
     assert_eq!(summary.input_tokens, None);
@@ -560,7 +588,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
 
     // 合规写入数据仓目录，跑 validate，然后重建两遍 SQLite 断言结果一致
     let data_root = temp_dir("data-repo");
-    let tool_key = RecordKey::ClaudeStream(ClaudeRecord::Tool("toolu_1".into()));
+    let tool_key = RecordKey::ClaudeTranscript(TranscriptRecord::Tool("toolu_1".into()));
     append_event_to_run_file(
         &data_root,
         "laneflow",
@@ -590,7 +618,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
                 started_at_ms: Some(1500),
                 ended_at_ms: Some(3000),
                 provenance: sample_provenance(
-                    "claude_code_stream_json",
+                    "claude_code_transcript",
                     MetricMode::Delta,
                     MetricScope::RunSelf,
                 ),

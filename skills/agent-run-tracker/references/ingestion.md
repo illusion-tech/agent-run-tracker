@@ -9,7 +9,7 @@ Keep `$log` private. Match the export format as well as the harness name.
 | --- | --- | --- |
 | `codex` | Codex CLI event JSONL with `turn.completed` and item events | The adapter treats usage as cumulative. Confirm the stream starts with this run. A later snapshot may include earlier tasks. |
 | `codex` | Codex Desktop native session JSONL | Keep the whole file private. Select this Run by inclusive ordinal bounds. The prefix supplies context and the cumulative baseline. |
-| `claude-code` | Claude Code OTel, Agent SDK or stream JSONL | Check that request records and any final `modelUsage` cover this run. Do not add parent totals to child totals. |
+| `claude-code` | Claude Code session transcript (`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files | Import the session file and each subagent file separately. The transcript misses some API calls, so totals stay lower bounds. |
 | `antigravity` | Antigravity transcript JSONL | Select request groups using the step or timestamp bounds recorded for this run. |
 
 A desktop session file need not match a CLI export. The `v0.2.1` release
@@ -29,7 +29,7 @@ output. Only its digest is published. Inspect first.
 art --json ingest inspect codex --file "$log" --execution-id "$exec"
 ```
 
-For a Claude Code export, inspect without an execution ID.
+For a Claude Code session transcript, inspect without an execution ID.
 
 ```sh
 art --json ingest inspect claude-code --file "$log"
@@ -37,9 +37,9 @@ art --json ingest inspect claude-code --file "$log"
 
 Require exit code 0, `ok: true`, no `redaction_violations` and plausible
 `events`, `requests` and `tools`. An empty parse does not establish coverage.
-A Claude Code stream log without a final `result` publishes its streamed
-messages and open tools only with `--finalize`; add it to both commands only
-after the log stops growing. Recheck `art --json run status` and import the
+A growing Claude Code transcript publishes its last message and open tools
+only with `--finalize`; add it to both commands only after the session has
+stopped writing to the file. Recheck `art --json run status` and import the
 same source with the same options.
 
 ```sh

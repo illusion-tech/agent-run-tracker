@@ -348,7 +348,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
-    /// 导入 Claude Code OTel / Agent SDK JSONL 导出并幂等追加到对应 Run 文件。
+    /// 导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 `~/.claude/projects/<项目>/<会话>.jsonl`）并幂等追加到对应 Run 文件。
     ClaudeCode {
         #[arg(long)]
         file: PathBuf,
@@ -357,10 +357,10 @@ enum IngestCommand {
         /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。
+        /// 上游会话 ID。须与转录中的 `sessionId` 一致；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 仅用于已停止增长的 `stream-json` 日志或会话转录。`stream-json` 没有 `result` 时发布最后的 assistant 快照，并记录未闭合的工具；会话转录发布所有未发布的消息与无回复的请求尝试。
+        /// 仅用于已停止增长的会话转录：发布所有未发布的消息与无回复的请求尝试。
         #[arg(long)]
         finalize: bool,
         #[arg(long)]
@@ -434,7 +434,7 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `<= until_ms` 的请求组。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止增长的 Codex Desktop、Claude Code `stream-json`、会话转录或 Antigravity 日志，与导入时一致。
+        /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录或 Antigravity 日志，与导入时一致。
         #[arg(long, default_value_t = false)]
         finalize: bool,
     },

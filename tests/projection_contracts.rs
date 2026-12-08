@@ -1,12 +1,11 @@
-//! Projection contracts: one request per upstream message whatever the order,
-//! batches or cache reopening; a failed commit leaves nothing behind; and one
-//! known native event never stands behind two record identities.
+//! Projection contracts: a failed commit leaves nothing behind, one known
+//! native message never stands behind two record identities, and disclosed
+//! categories prove their totals.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
-use agent_run_tracker::identity::{ClaudeRecord, Locator, RecordKey};
+use agent_run_tracker::identity::{RecordKey, TranscriptRecord};
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -63,13 +62,6 @@ fn started(run: &str) -> EventEnvelope {
     }
 }
 
-/// One OTel delta of message M with the given native event ID.
-fn delta(run: &str, line: &str) -> EventEnvelope {
-    parse_claude_code_jsonl(run, "prod", None, false, line)
-        .unwrap()
-        .remove(0)
-}
-
 fn append(root: &Path, run_id: &str, events: &[EventEnvelope]) -> Result<usize, String> {
     DataRepo::new(root)
         .append(
@@ -96,134 +88,11 @@ fn usage(summary: &TaskSummary) -> (Option<u64>, Option<u64>) {
 }
 
 #[test]
-fn deltas_of_one_message_merge_field_by_field() {
-    let a = run();
-    // E1 discloses the input only; E2 discloses input and output.
-    let e1 = delta(
-        &a,
-        r#"{"event_id":"E1","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":11,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}"#,
-    );
-    let e2 = delta(
-        &a,
-        r#"{"event_id":"E2","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":11,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}"#,
-    );
-    let dir = temp("merge");
-    for (label, batches, reopen) in [
-        ("once", vec![vec![e1.clone(), e2.clone()]], false),
-        ("reversed", vec![vec![e2.clone(), e1.clone()]], false),
-        ("batches", vec![vec![e1.clone()], vec![e2.clone()]], false),
-        (
-            "reversed batches",
-            vec![vec![e2.clone()], vec![e1.clone()]],
-            false,
-        ),
-        ("reopened", vec![vec![e1.clone()], vec![e2.clone()]], true),
-        (
-            "reversed reopened",
-            vec![vec![e2.clone()], vec![e1.clone()]],
-            true,
-        ),
-    ] {
-        let path = dir.join(format!("{}.sqlite", label.replace(' ', "-")));
-        let mut db = TelemetryDb::open(&path).unwrap();
-        db.ingest_events(&[started(&a)]).unwrap();
-        for batch in batches {
-            if reopen {
-                db = TelemetryDb::open(&path).unwrap();
-            }
-            db.ingest_events(&batch).unwrap();
-        }
-        let summary = db.task_summary("t").unwrap();
-        assert_eq!(summary.single_model_requests, 1, "{label}");
-        assert_eq!(usage(&summary), (Some(11), Some(2)), "{label}");
-        assert_eq!(summary.input_tokens, Some(11), "{label}");
-        assert_eq!(summary.output_tokens, Some(2), "{label}");
-    }
-    // Different disclosed values of one field leave that field unknown; the
-    // larger disclosed value stays its observed lower bound.
-    let e3 = delta(
-        &a,
-        r#"{"event_id":"E3","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":11,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}"#,
-    );
-    for order in [[e2.clone(), e3.clone()], [e3, e2]] {
-        let mut db = TelemetryDb::open_in_memory().unwrap();
-        db.ingest_events(&[started(&a)]).unwrap();
-        db.ingest_events(&order).unwrap();
-        let summary = db.task_summary("t").unwrap();
-        assert_eq!(summary.single_model_requests, 1);
-        assert_eq!(usage(&summary), (Some(11), Some(3)));
-        assert_eq!(summary.output_tokens, None);
-        assert!(summary.uncertain_coverage);
-        assert!(
-            summary
-                .coverage_warnings
-                .iter()
-                .any(|w| w.contains("message_field_conflict")),
-            "{:?}",
-            summary.coverage_warnings
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn complementary_input_categories_of_one_message_add_up() {
-    let a = run();
-    // E1 discloses the uncached input only; E2 the cache reads and output.
-    let e1 = delta(
-        &a,
-        r#"{"event_id":"E1","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":11}"#,
-    );
-    let e2 = delta(
-        &a,
-        r#"{"event_id":"E2","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"cache_read_input_tokens":2,"output_tokens":2}"#,
-    );
-    let dir = temp("categories");
-    for (label, batches, reopen) in [
-        ("once", vec![vec![e1.clone(), e2.clone()]], false),
-        ("reversed", vec![vec![e2.clone(), e1.clone()]], false),
-        (
-            "reversed reopened",
-            vec![vec![e2.clone()], vec![e1.clone()]],
-            true,
-        ),
-    ] {
-        let path = dir.join(format!("{}.sqlite", label.replace(' ', "-")));
-        let mut db = TelemetryDb::open(&path).unwrap();
-        db.ingest_events(&[started(&a)]).unwrap();
-        for batch in batches {
-            if reopen {
-                db = TelemetryDb::open(&path).unwrap();
-            }
-            db.ingest_events(&batch).unwrap();
-        }
-        let summary = db.task_summary("t").unwrap();
-        assert_eq!(summary.single_model_requests, 1, "{label}");
-        // At least 13 input tokens are proven; the cache writes are unknown.
-        assert_eq!(usage(&summary), (Some(13), Some(2)), "{label}");
-        assert_eq!(summary.input_tokens, None, "{label}");
-        assert_eq!(summary.cache_read_input_tokens, Some(2), "{label}");
-        assert!(
-            !summary
-                .coverage_warnings
-                .iter()
-                .any(|w| w.contains("message_field_conflict")),
-            "{label}: {:?}",
-            summary.coverage_warnings
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_failed_commit_rolls_back_and_the_same_connection_can_retry() {
     let a = run();
     let dir = temp("commit");
     let path = dir.join("cache.sqlite");
-    let record = delta(
-        &a,
-        r#"{"event_id":"E1","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":11,"output_tokens":1}"#,
-    );
+    let record = support::message("M", 0, 11, 1).request(&a);
     let batch = [started(&a), record];
     let mut db = TelemetryDb::open(&path).unwrap();
     {
@@ -249,22 +118,23 @@ fn a_failed_commit_rolls_back_and_the_same_connection_can_retry() {
 }
 
 #[test]
-fn a_known_native_event_binds_its_record_identity() {
+fn a_known_native_message_binds_its_record_identity() {
     let a = run();
-    let genuine = delta(
-        &a,
-        r#"{"event_id":"E","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":11,"output_tokens":1}"#,
-    );
-    // Another identity that claims the same known native event.
+    let genuine = support::message("M", 0, 11, 1).request(&a);
+    // Another identity that claims the same known native message.
     let mut forged = genuine.clone();
-    let key = RecordKey::ClaudeOtel(ClaudeRecord::Event {
-        locator: Locator::Native("Q".to_owned()),
-    });
+    let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message("Q".to_owned()));
     forged.ingest_event_id = key.encode();
-    if let EventPayload::RequestCompleted { request_id, .. } = &mut forged.payload {
-        *request_id = key.entity(&a);
-    }
-    assert_eq!(forged.native_event_id.as_deref(), Some("E"));
+    let EventPayload::RequestCompleted {
+        request_id,
+        native_message_id,
+        ..
+    } = &mut forged.payload
+    else {
+        unreachable!()
+    };
+    *request_id = key.entity(&a);
+    assert_eq!(native_message_id.as_deref(), Some("M"));
 
     let root = temp("native");
     assert_eq!(
@@ -498,61 +368,31 @@ fn a_failed_load_leaves_no_state_behind_on_its_connection() {
 #[test]
 fn disclosed_categories_prove_their_totals_in_the_projection() {
     let a = run();
-    let report = |line: &str| {
+    let report = |usage: serde_json::Value| {
+        let mut message = support::message("M", 0, 0, 0);
+        message.usage = Some(usage);
         let mut db = TelemetryDb::open_in_memory().unwrap();
-        db.ingest_events(&[started(&a), delta(&a, line)]).unwrap();
+        db.ingest_events(&[started(&a), message.request(&a)])
+            .unwrap();
         db.task_summary("t").unwrap()
     };
+    // A transcript Run never reports exact totals (its calls are not all
+    // recorded), so only the observed values show what the categories prove.
     // Claude Code partitions input: 2 cache reads and 3 cache writes prove
     // at least 5 input, though uncached input is not disclosed.
-    let s = report(
-        r#"{"event_id":"E1","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"cache_read_input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":1}"#,
+    let s = report(serde_json::json!({
+        "cache_read_input_tokens": 2, "cache_creation_input_tokens": 3, "output_tokens": 1,
+    }));
+    assert_eq!(s.observed_input_tokens, Some(5));
+    // Reasoning output is part of output, and the input categories add up.
+    let s = report(serde_json::json!({
+        "input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+        "output_tokens_details": {"thinking_tokens": 4},
+    }));
+    assert_eq!(
+        (s.observed_input_tokens, s.observed_output_tokens),
+        (Some(1), Some(4))
     );
-    assert_eq!((s.observed_input_tokens, s.input_tokens), (Some(5), None));
-    // Reasoning output is part of output.
-    let s = report(
-        r#"{"event_id":"E1","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_output_tokens":4}"#,
-    );
-    assert_eq!((s.observed_output_tokens, s.output_tokens), (Some(4), None));
-    assert_eq!(s.input_tokens, Some(1));
-}
-
-#[test]
-fn a_conflicting_category_is_never_derived_back_from_a_total() {
-    let a = run();
-    // E1 discloses every input category of M; E2 a different cache read.
-    let e1 = delta(
-        &a,
-        r#"{"event_id":"E1","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"uncached_input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":0,"output_tokens":2}"#,
-    );
-    let e2 = delta(
-        &a,
-        r#"{"event_id":"E2","message_id":"M","session_id":"S","model":"claude","started_at_ms":1,"ended_at_ms":2,"cache_read_input_tokens":2}"#,
-    );
-    for order in [[e1.clone(), e2.clone()], [e2, e1]] {
-        for batches in [
-            vec![order.to_vec()],
-            order.iter().map(|e| vec![e.clone()]).collect(),
-        ] {
-            let mut db = TelemetryDb::open_in_memory().unwrap();
-            db.ingest_events(&[started(&a)]).unwrap();
-            for batch in &batches {
-                db.ingest_events(batch).unwrap();
-            }
-            let s = db.task_summary("t").unwrap();
-            assert_eq!(s.single_model_requests, 1);
-            assert_eq!((s.cache_read_input_tokens, s.input_tokens), (None, None));
-            assert_eq!(s.observed_input_tokens, Some(15));
-            assert_eq!(s.output_tokens, Some(2));
-            assert!(
-                s.coverage_warnings
-                    .iter()
-                    .any(|w| w.contains("message_field_conflict")),
-                "{:?}",
-                s.coverage_warnings
-            );
-        }
-    }
 }
 
 /// `run_ended` of `run` with a usage summary.

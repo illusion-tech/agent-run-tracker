@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -68,21 +69,107 @@ pub fn started_under(run: &str, parent: Option<&str>, task: &str) -> EventEnvelo
     }
 }
 
-/// Parse a Claude Code log of `run` without finalizing it.
-pub fn claude(run: &str, log: &str) -> Vec<EventEnvelope> {
-    parse_claude_code_jsonl(run, "prod", None, false, log).unwrap()
+/// Parse a Claude Code session transcript of `run`.
+pub fn claude(run: &str, log: &str, finalize: bool) -> Vec<EventEnvelope> {
+    parse_claude_code_jsonl(run, "prod", None, finalize, log).unwrap()
 }
 
-/// One cumulative OTel reading of session S that discloses every input
-/// category.
+/// One message of a session transcript: an `api-request` at `at` seconds, a
+/// terminal block of message `message` one second later, then a prompt.
+/// `session` names the session; a `sidechain` message is a subagent's.
+pub struct Message<'a> {
+    pub session: &'a str,
+    pub message: &'a str,
+    pub at: u32,
+    pub input: u64,
+    pub output: u64,
+    pub sidechain: bool,
+    /// The `message.usage` it states in place of `input` and `output`.
+    pub usage: Option<serde_json::Value>,
+}
+
+impl Message<'_> {
+    /// The transcript lines of the message.
+    pub fn lines(&self) -> String {
+        let time =
+            |second: u32| format!("2026-12-08T10:{:02}:{:02}.000Z", second / 60, second % 60);
+        let request = format!("{}-req", self.message);
+        let api = serde_json::json!({
+            "type": "api-request", "sessionId": self.session, "id": request,
+            "timestamp": time(self.at), "version": "2.1.335",
+            "isSidechain": self.sidechain,
+            "params": {"model": "claude", "output_config": {"effort": "medium"}},
+        });
+        let block = serde_json::json!({
+            "type": "assistant", "sessionId": self.session,
+            "uuid": format!("{}-a", self.message), "parentUuid": null,
+            "timestamp": time(self.at + 1), "version": "2.1.335",
+            "entrypoint": "cli", "isSidechain": self.sidechain, "requestRef": request,
+            "message": {
+                "id": self.message, "model": "claude", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "x"}],
+                "usage": self.usage.clone().unwrap_or_else(|| serde_json::json!({
+                    "input_tokens": self.input, "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0, "output_tokens": self.output,
+                })),
+            },
+        });
+        let prompt = serde_json::json!({
+            "type": "user", "sessionId": self.session,
+            "uuid": format!("{}-u", self.message), "parentUuid": null,
+            "timestamp": time(self.at + 2), "version": "2.1.335", "entrypoint": "cli",
+            "message": {"content": "next"},
+        });
+        format!(
+            "{api}
+{block}
+{prompt}
+"
+        )
+    }
+
+    /// The request record of the message in `run`.
+    pub fn request(&self, run: &str) -> EventEnvelope {
+        claude(run, &self.lines(), false).remove(0)
+    }
+}
+
+/// A top-level message of session S.
+pub fn message(id: &str, at: u32, input: u64, output: u64) -> Message<'_> {
+    Message {
+        session: "S",
+        message: id,
+        at,
+        input,
+        output,
+        sidechain: false,
+        usage: None,
+    }
+}
+
+/// One cumulative Codex reading of thread S: its running totals at `at`,
+/// as execution `id` reports them.
 pub fn reading(run: &str, id: &str, at: i64, input: u64, output: u64) -> EventEnvelope {
-    claude(
-        run,
-        &format!(
-            r#"{{"event_id":"{id}","session_id":"S","model":"claude","ended_at_ms":{at},"uncached_input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":{output},"is_cumulative":true,"start_time_unix_nano":"1"}}"#
-        ),
-    )
-    .remove(0)
+    thread_reading(run, "S", id, at, input, output)
+}
+
+/// One cumulative Codex reading of `thread`.
+pub fn thread_reading(
+    run: &str,
+    thread: &str,
+    id: &str,
+    at: i64,
+    input: u64,
+    output: u64,
+) -> EventEnvelope {
+    let log = format!(
+        "{{\"type\":\"thread.started\",\"thread_id\":\"{thread}\"}}
+{{\"timestamp_ms\":{at},\"type\":\"turn.completed\",\"model\":\"m\",\"effort\":\"low\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output}}}}}
+",
+    );
+    parse_codex_jsonl(run, Some(id), "prod", None, "1", &log)
+        .unwrap()
+        .remove(0)
 }
 
 /// Append `events` to a Run of business repository `repo`.

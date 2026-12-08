@@ -18,14 +18,14 @@ src/
 ├── adapters/
 │   ├── codex.rs       # Codex format detection and CLI event mapping
 │   ├── codex/         # Desktop event mapping and token accounting
-│   ├── claude_code.rs # Claude Code OTel/SDK and stream JSONL
+│   ├── claude_code.rs # Claude Code entry: recognizes a session transcript
+│   ├── claude_transcript.rs # Claude Code session transcript mapping
 │   └── antigravity.rs # Antigravity transcript JSONL
 ├── git_sync.rs        # Deterministic two-step PR -> main SHA backfill (supports SHA-1 & SHA-256)
 ├── git_dir.rs         # Git directory and HEAD discovery, asking Git outside the default rules
 ├── write.rs           # The data-repo write transaction: locks, staging, claims, append
 ├── catalog.rs         # Rebuildable local catalog of Run files, claims and anchors
 ├── store.rs           # SQLite projection: atomic batch application, rebuild and queries
-├── observation_unit.rs # Records that disclose one upstream usage together
 ├── coverage.rs        # How the usage records of a Task add up in reports
 ├── cache_file.rs      # Ownership of the local SQLite caches
 ├── cache_layouts.rs   # Earlier cache layouts, generated from the Git history of ART
@@ -72,29 +72,23 @@ private source. Only the selected deltas enter JSONL. SQLite can rebuild them
 without the private session prefix. The temporary `run_coverage` view combines
 run declarations with distinct request and tool gaps for all reports.
 
-- **Observation units**: Records that disclose one upstream usage together form an **observation unit** and count once (section 6.2, Claims). The delta records of one source that name the same upstream message are one unit; the facts of one Claude Code stream summary are another. The projection reconciles each unit whatever the record order.
-- **Own usage and tree usage**: Each Run states two kinds of usage. Its **own usage** comes from its `run_self` records. Its **tree usage** comes from its `run_tree` records together with the `run_self` records that they do not already summarize. A source whose `run_tree` records summarize the `run_self` records of the same anchor, such as flat Claude Code OTel records, declares this once in `identity::TreeRecords`; a stream-json summary is narrower: its per-model usage includes the usage of its own turn and no other record, so its tree records summarize only the own records of the same observation unit, which describe one moment; for any other source, `run_tree` and `run_self` records report disjoint usage and add up, as the `result` of an earlier Claude Code turn and the finalized snapshots of a later turn do. A tree record may cover some descendants and miss others, so own usage plus the children and tree usage are alternatives, never parts (`coverage.rs`):
+- **Own usage and tree usage**: Each Run states two kinds of usage. Its **own usage** comes from its `run_self` records. Its **tree usage** comes from its `run_tree` records together with its `run_self` records: in every source the two report disjoint usage and add up. A tree record may cover some descendants and miss others, so own usage plus the children and tree usage are alternatives, never parts (`coverage.rs`):
   - **Alternatives, not time.** Coverage proves an exact value only where it holds whatever the records describe; it never compares the times of records to decide what a summary covers. When several descriptions may describe the same usage, they are **alternatives**: the observed value is, per field, the largest lower bound among them, which every legal interpretation exceeds, and the complete value is known only when one description is complete on its own. More records therefore never raise an observed value beyond what every interpretation proves, and a summary of zero changes nothing. What time could prove beyond this is left to a later model of the evidence.
-  - **Sessions.** For a source whose tree records summarize the own records of the same anchor, each anchor is decided on its own: a session with only own records or only tree records is what they state; a session with both is unresolved, its observed value the larger of the two, with `session_summary_unresolved`. Sessions are disjoint and add up, so one session's summary never masks a gap inside another, and an anchored session without tree records adds beside the others.
-  - **Records without an anchor** cannot be placed in a session. Only an own record and a tree record can describe the same usage: distinct tree records never overlap, nor do distinct own records. Beside a record of the other kind, only bounds that hold however it is placed remain: the sum of all own records, the sum of all tree records and the anchored sessions; no field is exact, with `session_summary_unresolved`. Tree records alone add up whatever sessions they name.
-  - **Stream summaries.** The facts of one Claude Code `result` describe one unit (section 6.2). Its per-model deltas include its turn and every message of the unit, so they are complete for it; without them, its turn is its own usage and its top-level messages prove, field by field, a lower bound of it, while running totals or messages of subagents prove only that the unit used more. A running total is never added to a unit: it may span several summaries. Over the whole Task, running totals are reconciled with the deltas of their own session and model before anything adds up: each model of a session used at least what its counter grew and what its per-model deltas state; the models of a session add up, the units of a session add up, and the session used at least both sums; the total cost and the per-model costs of a call are alternatives. Sessions are disjoint and add up, so the deltas of one session never hide what another session's counters prove. A unit or a counter that names no session may belong to any session of its source, or to one no record names: it never adds to a named session. The named sessions add up without it, all units add up because each is a unit of its own, and the sessionless counters prove at least their own growth; the largest of these holds for every placement. A sessionless unit of one model fills, wherever it goes, at most the gap between that model's counter and its deltas in the session it joins, and a gap in a counter of the total cost may take the cost of any model, so what such units state beyond all those gaps adds to the named sessions too; units that state no model may fill any gap and add nothing there. An exact value holds only where each session's own deltas explain its counters, model by model: a sessionless unit may belong to the session or to another, so it never fills the gap, the deltas of one model never fill the gap of another, and units that state no model may be usage of any. A model whose counter proves usage beyond its deltas, while no reading of that model or of the session's total cost states a price, leaves the cost incomplete. A Run whose records state its tree for a metric may already count every Run below it, so for that metric either it or the Runs below it take part in this reconciliation, never both; each such choice holds, so the bound is the largest that any combination proves, and an exact value contradicted under any combination is withdrawn. Only Runs below which units or counters lie have such a choice; beyond a fixed number of combinations the first ones are kept, which always include the one that takes every such Run, with `coverage_choice_truncated`, and the exact values are then unknown. The report's lower bounds are raised to what the sessions prove, and an exact value is withdrawn where a session's counters prove more than its deltas state, or the value lies below what the sessions prove, with `coverage_bounds_conflict`.
-  - **One upstream message, one usage.** Copies of a stream can give one message to different units, as when one copy misses the `result` that ended its turn, or names a `result` by its UUID where another gives it an ordinal identity. Within a Run every copy of a message is merged into one usage first: the disclosed categories of all copies are merged field by field and then closed, so categories disclosed apart add up as they would in one record. The candidates of a message are the units that its copies name. It may belong to a candidate only if the unit can count it beside the messages it holds: the unit's exact turn bounds its top-level messages, and its exact per-model deltas, which include the turn and every message, bound all of them. A subagent message adds beside every unit without per-model deltas alike, so among such candidates any proves the same; a unit with per-model deltas counts it without holding it, and a copy that drops the `result` of a turn names a later one for its messages, so every such unit of its session written no later than a unit a copy names is a candidate too. A subagent message that such a unit may hold and that not every candidate's deltas absorb is counted only in ways that hold for every placement, like an ambiguous top-level message. The messages that only one unit may hold go to it together, when they fit its turn together; when they do not, some copy gave the unit a message of another turn, so none of them is trusted there and the unit takes no more. A message that no named unit may hold, like the record of a message whose turn ended without a `result` in its copy, may belong to the turn of any `result` of its session that can still count it, or to a `result` that no copy holds. Top-level messages that every candidate's exact turn absorbs change nothing wherever they go. For every other message no placement is chosen: each unit is counted without it, and the report keeps only what every placement proves, field by field the larger of the units' sum and the sum of all messages, with no exact value. A message that no `result` of its session can count is a request of its own.
-  - **A summary with and without its UUID.** A `result` located by its ordinal and one located by its UUID in the same session may be one summary, when one copy of the log shows the UUID and another does not, unless their times tell them apart. Summaries of either kind are distinct among themselves, so each side of such contested summaries proves its sum, the larger one holds and neither is exact; summaries that nothing contests add up. A record of the message from a turn without a `result` stays an observed request with its model and effort, but its usage is counted only through the message.
   - **Runs.** Without tree records, a Run is its own usage plus its children. With tree records and no usage recorded below it, it is its tree usage. With usage recorded below, the tree records may cover any part of it, or none: the two are alternatives, with `partial_subtree_coverage`. A tree record therefore never lowers what the children prove.
   - **Run summaries.** A `run_ended` usage summary states the usage of the Run (`run_self`) or of its tree (`run_tree`) as of the end of the Run. A summary stands for a record only when the record is known to have happened by then: its end is no later than the summary. A start alone proves only that a record began, never that it ended, so a record that states only its start may have happened later; a late start is enough to show that it did. A `run_self` summary stands for the own records of the Run; an own record that may have happened later leaves it unresolved, with `run_summary_unresolved`. A `run_tree` summary stands for the whole tree when no usage is recorded below and no record of the Run may have happened later; otherwise it is one more alternative, with `run_summary_unresolved`.
   - A Run that declares missing usage records leaves every field of its tree unknown.
   - Every Run is checked against the constraints that hold for every source. An exact value below a proven lower bound, which tree records and child records of different sources can produce together, is withdrawn, with `coverage_bounds_conflict`.
-  - **Each metric by its own evidence.** Tokens and cost follow the same rules, each by its own records: a record that states no cost neither covers nor hides a cost, so a token summary never erases the cost of a child. A unit that states only its cost adds that cost but no request.
-  - **Cost and API duration are ranges.** A cost is a proven lower bound, with an exact value only when every cost is exact. Usage whose cost no record states, such as a model of a summary without a price, leaves the estimate incomplete; usage of a turn or a message is priced by the models of its unit, so a unit with usage and no priced model leaves it incomplete too. A model of a summary that states its price but not its tokens leaves its tokens unknown. API durations of one stream (one source and anchor) are not assumed to add up: upstream states them per summary without saying whether each is an increment or a running total. Over the whole Task, a stream proves the largest duration it states, wherever its summaries are, and is exact only when it states one in one unit; distinct streams add up. A duration without an anchor may belong to any stream, and a `run_tree` duration may include the durations below its Run, so both are counted only in ways that hold for every placement, and leave the value incomplete: for each Run whose `run_tree` duration has durations below it, either it or what lies below counts. Every combination of these choices holds for every placement, with each stream counted once over the whole Task by its largest duration, and the observed value is the largest that any combination proves, so a duration added anywhere never lowers it. The search keeps, for each Run tree, only the outcomes that no other outcome of that tree covers, folding streams that no reading outside the tree shares into their sum. Beyond a fixed number of outcomes per tree it keeps the largest and warns with `coverage_choice_truncated`; the value is then still a lower bound, but may lie below what some combination proves. A Run that declares missing usage records leaves the API duration incomplete too, and so does a stream summary that states no API duration at all; one that states zero does not. The report states both values (`observed_estimated_cost_usd` and `estimated_cost_usd`, `observed_run_api_duration_ms` and `run_api_duration_ms`); a value is `null` without evidence and `0` only when upstream states zero.
+  - **Each metric by its own evidence.** Tokens and cost follow the same rules, each by its own records: a record that states no cost neither covers nor hides a cost, so a token summary never erases the cost of a child.
+  - **Cost and API duration are ranges.** A cost is a proven lower bound, with an exact value only when every cost is exact. Usage whose cost no record states leaves the estimate incomplete. API durations of one stream (one source and anchor) are not assumed to add up: upstream states them per record without saying whether each is an increment or a running total. Over the whole Task, a stream proves the largest duration it states, wherever its records are, and is exact only when it states one in one record; distinct streams add up. A duration without an anchor may belong to any stream, and a `run_tree` duration may include the durations below its Run, so both are counted only in ways that hold for every placement, and leave the value incomplete: for each Run whose `run_tree` duration has durations below it, either it or what lies below counts. Every combination of these choices holds for every placement, with each stream counted once over the whole Task by its largest duration, and the observed value is the largest that any combination proves, so a duration added anywhere never lowers it. The search keeps, for each Run tree, only the outcomes that no other outcome of that tree covers, folding streams that no reading outside the tree shares into their sum. Beyond a fixed number of outcomes per tree it keeps the largest and warns with `coverage_choice_truncated`; the value is then still a lower bound, but may lie below what some combination proves. A Run that declares missing usage records leaves the API duration incomplete too. The report states both values (`observed_estimated_cost_usd` and `estimated_cost_usd`, `observed_run_api_duration_ms` and `run_api_duration_ms`); a value is `null` without evidence and `0` only when upstream states zero.
 - **Unknown vs. zero**: Missing token fields remain `None` (`null` / `n/a`), never coerced to `0`.
 - **Usage bounds**: Each token field is a range: an exact value when the evidence proves it, and always a proven lower bound (`usage::Bounds`). Records hold only what upstream discloses; adapters never derive a field. How fields constrain each other depends on the source, which declares it once (`usage::Semantics::of`):
   - **Partition** (Claude Code): input is exactly uncached input plus cache reads plus cache writes, whether or not a record discloses all three. Three exact categories force the total, the total and two exact categories force the third, and the known categories add up to a lower bound of the total.
   - **Subsets** (Codex, Antigravity): cache reads and cache writes are parts of input that may overlap, so only the larger one bounds the total.
   - In every source reasoning output is part of output.
 
-  `Bounds::close` is the one place that applies these constraints. It raises lower bounds along them, derives the exact values they force, and withdraws any exact value smaller than its proven lower bound, recording the field as a conflict. A closed range therefore never states an exact value below what is proven. Records are merged, reconciled and attributed on disclosed fields first, and closed afterwards, so complementary categories from two records of one unit add up, and a counter attributes each category, never a derived total (section 6.3).
-- **One order at every level.** Usage is merged and closed in four levels, each on the result of the one before: a record keeps what it discloses; an evidence unit (the delta records of one message, an observation unit, or a counter share) merges disclosed values and detects conflicts on them before it is closed once; a session decides its tree records against its own records; a Run adds its sessions and weighs them against its children. Every level keeps the closed range, lower bounds included, not only the conflicts it finds. A `run_ended` usage summary is stored with all six disclosed fields, its source and the end of its Run, used whenever any field is disclosed, and closed like a request.
-- **Evidence never lowers a bound.** More records, an anchor for a record that had none, or a record that states only a cost never lower an observed value; they can only withdraw exact values. A record that states only the cost of its unit is no evidence about tokens.
+  `Bounds::close` is the one place that applies these constraints. It raises lower bounds along them, derives the exact values they force, and withdraws any exact value smaller than its proven lower bound, recording the field as a conflict. A closed range therefore never states an exact value below what is proven. Records are merged, reconciled and attributed on disclosed fields first, and closed afterwards, so a counter attributes each category, never a derived total (section 6.3).
+- **One order at every level.** Usage is merged and closed in four levels, each on the result of the one before: a record keeps what it discloses; a counter share merges disclosed values and detects conflicts on them before it is closed once; a session decides its tree records against its own records; a Run adds its sessions and weighs them against its children. Every level keeps the closed range, lower bounds included, not only the conflicts it finds. A `run_ended` usage summary is stored with all six disclosed fields, its source and the end of its Run, used whenever any field is disclosed, and closed like a request.
+- **Evidence never lowers a bound.** More records, an anchor for a record that had none, or a record that states only a cost never lower an observed value; they can only withdraw exact values. A record that states only a cost is no evidence about tokens.
 - **Report fields**: Every field is decided on its own: a report field is complete when every amount of that field is exact, whatever the other fields; its observed value adds the lower bounds. Cost and API duration follow the same rule.
 
 ### 3.3 Tool Time Accounting
@@ -216,10 +210,7 @@ identity by one function:
 - for a per-request delta that names its upstream message, that message.
   Parallel tool records of one message share it within one Run, and two
   Runs never share it. Cumulative readings make no message claim, because
-  one message may report several readings;
-- for a record of a Claude Code stream summary, its observation unit, named
-  by the locator of the summary. Every fact of one summary shares the claim
-  within one Run, and two Runs never share it.
+  one message may report several readings.
 
 A message claim names the source and the message: each source claims its
 own records, and one upstream log is imported through one source.
@@ -229,71 +220,16 @@ claims against the other Run files. `art validate` checks the same claims
 across the whole data repo, so two Run files merged from different worktrees
 that claim one message fail validation.
 
-The projection treats the delta records of one message claim as one request.
-It merges them field by field: a field that only one record discloses is
-taken from it, equal values agree, and different values leave the field
-unknown with `message_field_conflict`; the larger disclosed value stays its
-lower bound. The merge is then closed under the semantics of the source
-(section 3.2). The merged request is identified by
-the smallest record identity of the group, so line order, batches and
-reopening never change it.
+Each source publishes one record per upstream message, so a message claim
+belongs to one record.
 
 A transcript message without a terminal record, one that states
 `stop_reason`, is a snapshot: even alone, its values are lower bounds and no
 exact values (adapters section 1.2).
 
-A stream summary states a few **facts** once: the token usage of its
-turn, the usage and cost of each model since the previous summary, the
-running totals of each model and of the cost of the call, and its times. Each record of a summary publishes one fact, and its identity names
-the fact and the fields it discloses (`identity::SummaryPart`,
-`identity::Disclosed`), for example `<locator>:turn:urwo` or
-`<locator>:time:sda`. Copies of one summary that disclose more or fewer
-fields of a fact are therefore distinct records of the same fact, never
-conflicting contents under one identity. The adapter contract decides which
-facts a summary publishes (adapters section 1.2):
-
-- **turn**: the token usage of the turn's top-level agent loop, `run_self`;
-- **message**: the last streamed usage of one assistant message of the
-  turn, by its native message ID: a message of a subagent, which the turn
-  does not count, `run_tree`; a top-level message, which the turn counts,
-  `run_self`. A message record claims its upstream message, as the record
-  of the same message from a turn that ended without a summary does, so one
-  message is counted once in its Run and belongs to one Run only;
-- **model**: the token usage and cost of one model since the previous
-  summary, subagents included, as a delta, `run_tree`;
-- **model total**: the running totals of one model over the call, as a
-  cumulative reading of a counter (section 6.3), `run_tree`;
-- **cost total**: the running total cost of the call, as a cumulative
-  reading, `run_tree`;
-- **time**: when the summary was written, how long the unit took
-  (`run_duration_ms`) and its API duration, `run_tree`.
-
-A delta and a running total are distinct facts, so a copy that states one
-and a copy that states both never conflict, and each kind of evidence is
-kept whole: deltas for the units that state them, running totals for the
-counters of their session (section 3.2).
-
-The projection merges every disclosure of one fact field by field, with the
-same function that the rule set uses (`observation_unit::merge`): a field
-that one disclosure states is taken from it, equal values agree, and costs
-agree within rounding. Different values of one field leave it unknown, with
-`fact_disclosure_conflict`, and the writer and `art validate` reject them
-with the same code. The merged fact takes the smallest identity of its
-disclosures. The time fact dates every row of its unit: its timestamp is
-their end, and `missing_timestamp` holds only when no disclosure states it.
-
-Each projected row has a role. A `request` row is an upstream request.
-Every other fact becomes a `summary` row: usage, but no request, so it
-counts toward no request count, latency or model statistics. A running
-total states no gap of its Run: it never enters the usage of a unit, so
-its unknown baseline leaves no Run incomplete. A unit whose
-facts state only its times becomes one `unit_facts` row, which carries its
-API duration and nothing else. A summary row that discloses no token field,
-such as a cumulative reading of cost alone, is no token evidence.
-
-Costs agree when they differ by at most one millionth of a dollar, or one
-billionth of the amount when that is larger, since upstream reports them as
-floating-point sums of per-model estimates (`observation_unit::costs_agree`).
+Each projected row is an upstream request or a Run usage summary
+(section 6.5); a summary counts toward no request count, latency or model
+statistics.
 
 #### Anchor evidence
 
@@ -306,10 +242,8 @@ name an existing record of its Run with the same source, and to agree with
 any anchor that the record carries.
 
 The projection gives such a record the anchor of its evidence, whichever
-arrives first, together with the other records of its observation unit. A
-record imported without an anchor and imported again with one therefore
-joins the records of that anchor, and a summary of that anchor never counts
-it twice.
+arrives first. A record imported without an anchor and imported again with
+one therefore joins the records of that anchor.
 
 #### Rules
 
@@ -322,28 +256,20 @@ Invariants on records form one rule set, shared by the writer and
   such as an anchor on Desktop usage revisions, and:
   - **cost estimate**: a stated cost is finite and non-negative
     (`invalid_cost`);
-  - **summary record shape**: a record of a stream summary discloses
-    exactly the fields that its identity names, and only fields its fact
-    may state (`invalid_unit_record`); no record of it states an input
-    total, which Claude Code never discloses. It names no message, states
-    no start time, and is recorded when it ended; its scope and metric mode
-    are those of its fact;
   - **counter shape**: a cumulative snapshot carries a counter stream key and
     a delta does not; the key's source equals the provenance source, and its
-    `owner_id` equals its anchor (section 6.3). A running total of a Claude
-    Code `result` carries exactly the canonical key of its fact in its
-    session: metric, dimensions, scope, owner and start included. The
-    adapter writes it and the rule set checks it with one function
-    (`identity::SummaryPart::counter_stream`);
+    `owner_id` equals its anchor (section 6.3);
+  - **retired sources**: a record of a source ART no longer reads, such as
+    `claude_code_stream_json` or `claude_code_otel`, asks for its Run to be
+    collected again (`retired_source`, section 6.7);
   - **native binding**: an identity that names a native event ID or message
     ID agrees with the record's `native_event_id` or `native_message_id`, and
     a record of a source that identifies records by native event ID uses
     that ID whenever the record carries one. Locating a record by ordinal is
     allowed only when the upstream log gives it no native ID.
 - **Data-repo rules** check records against each other: claim uniqueness,
-  evidence targets, revision order, conflicting content under one identity,
-  and **fact agreement**: disclosures of one summary fact state no field
-  differently (`fact_disclosure_conflict`).
+  evidence targets, revision order and conflicting content under one
+  identity.
 
 Every rule runs independently and reports a stable code, so one violation
 never hides another. A batch that the writer accepts therefore passes
@@ -444,11 +370,10 @@ readings is then that Run's too, so the errors of the readings inside
 cancel. Readings of different Runs that round to the same nanodollar are
 distinct boundaries, and the growth between them may belong to another
 Task. The chains are found in one
-pass over the shares. A reading that states no time of its own is ordered by
-the time its observation unit discloses in another copy. The projection
+pass over the shares. The projection
 closes each share under the semantics
-of the source afterwards (section 3.2), so the input total of a Claude Code
-share follows from its attributed categories. The proven lower bounds of all
+of the source afterwards (section 3.2), so an input total that the semantics
+force follows from its attributed categories. The proven lower bounds of all
 shares never add up to more than the counter reached.
 
 A report's full value counts a field only when every share of that field is
@@ -523,9 +448,7 @@ database write lock when it begins, not when it commits. Any failure,
 including a failure of the final commit, rolls the batch back and restores
 the set of streams awaiting recomputation, so a retry on the same
 connection or after reopening equals one successful import into a new
-database. The facts of an observation unit are recorded as they arrive and
-merged into its rows once, when the batch ends, so the work for a unit
-grows with its facts, not with their square.
+database.
 
 Loading a business repo replaces the projection with the one its current
 files define, in one transaction: the projection is a function of the files
@@ -539,10 +462,8 @@ The event model separates three kinds of usage record.
 
 - **Request record**: one upstream request.
 - **Run usage summary**: usage that an upstream source reports for a whole
-  Run, a Run tree or one turn, such as the facts of a Claude Code `result`:
-  its turn usage, the messages it streamed and its per-model usage. The facts of one summary form one
-  observation unit and count once (section 6.2). The
-  report weighs own usage against tree usage following section 3.2.
+  Run or a Run tree, such as a `run_ended` usage summary. The report weighs
+  own usage against tree usage following section 3.2.
 - **Revision**: a record that supersedes earlier records of the same
   identity. It carries `revision_of` (the record identity) and a monotonic
   `revision` number taken from upstream evidence. The projection uses the
@@ -559,9 +480,7 @@ one log map to disjoint record identities, so importing them into one or
 several Runs never double-counts.
 
 Within one source and source anchor, an adapter describes each piece of
-upstream usage by one record only. A Claude Code turn, for example, is
-published either as its `result` or, with `--finalize`, as the snapshots
-of a turn without a result, never as both.
+upstream usage by one record only.
 
 ### 6.7 Schema Version and Existing Data
 
@@ -572,11 +491,12 @@ is listed in the v2 release notes and is not converted. No v1 compatibility
 rules remain in the core layer.
 
 The v2 record shape is fixed only when v2 is released. Records written by a
-preview build before that, such as a Claude Code `result` whose total
-uses the identities `<locator>:unit:cost` or `<locator>:unit:time`, or
-whose total carries the cost or the times of its unit, may break a rule of
-the released rule set (`invalid_unit_record`). They are not converted either: such a Run
-is collected again from its upstream log, like a v1 Run.
+preview build before that are not converted either. Records of the retired
+sources `claude_code_stream_json` and `claude_code_otel` fail with
+`retired_source`: appending to their Run file, `art validate` and the
+projection name the record. Deleting the lines of the retired source from
+the Run file and collecting the Run again from its original session
+transcript restores it with its lifecycle records (adapters section 1.2).
 
 ### 6.8 Local State: Ingest Lock and Catalog
 
@@ -657,10 +577,7 @@ checks the whole data repo without the catalog.
 - Two independent logs count separately, even with the same session and model.
 - Rebuild results are independent of line order, batch boundaries and
   database reopening.
-- Replaying copies of Claude Code stream logs, whole, as prefixes, with
-  lines dropped or with results that lose their UUIDs, in any order, never
-  reports more tokens or cost than the logs used, and an exact value equals
-  it when every line is in some copy, whatever per-model deltas, running
-  totals with or without prices and running total costs the results state;
-  a first reading of zero in another session of a parent Run never lowers
-  what is observed (`tests/stream_enumerator.rs`).
+- A Run that the version before the session transcript adapter wrote from
+  a transcript fails with `retired_source` after the upgrade and, once its
+  retired lines are deleted and the transcript collected again, reports
+  each request and tool once (`tests/transcript.rs`).
