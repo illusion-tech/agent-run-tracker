@@ -5,8 +5,9 @@
 //! and every CLI command looks it up. In process, discovery covers the
 //! common case: the nearest ancestor that holds `.git` is the worktree top;
 //! a `.git` directory is the Git directory, and a `.git` file names it with
-//! a `gitdir:` line, relative to the file, as linked worktrees and
-//! submodules do. A directory inside Git metadata, or a bare repository, is
+//! a `gitdir: ` line, relative to the file, as linked worktrees and
+//! submodules do. As Git reads such a file, and `commondir`, only the line
+//! terminators at its end are removed: spaces belong to the path. A directory inside Git metadata, or a bare repository, is
 //! not a worktree and is refused. A relative start is resolved against the
 //! working directory of the process first.
 //!
@@ -25,6 +26,9 @@
 //! - the nearest `.git` is not a Git directory as above;
 //! - the configuration of the found repository sets `core.worktree`, sets
 //!   `core.bare` to anything but false, or includes other files that might;
+//! - it declares a repository format version above 1, or an extension other
+//!   than the object format, which only the Git on `PATH` can say it
+//!   supports;
 //! - the walk would cross a file system boundary, where Git stops.
 //!
 //! [`head_oid`] reads the commit that `HEAD` names from the files ref
@@ -137,7 +141,8 @@ fn in_process(cwd: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 /// Whether the configuration of `git_dir` sets `core.worktree`, sets
-/// `core.bare` to anything but false, or includes other files that might.
+/// `core.bare` to anything but false, includes other files that might, or
+/// declares a repository format that the Git on `PATH` may not support.
 /// An unreadable configuration counts as one that does.
 fn configures_worktree(git_dir: &Path) -> bool {
     let common = common_dir(git_dir).unwrap_or_else(|| git_dir.to_path_buf());
@@ -150,8 +155,11 @@ fn configures_worktree(git_dir: &Path) -> bool {
 }
 
 /// Whether a Git configuration text sets `core.worktree`, sets `core.bare`
-/// to anything but false, or includes other files. A continued line counts
-/// as one that does.
+/// to anything but false, includes other files, or declares a repository
+/// format beyond what discovery reads by itself: a format version above 1
+/// or any extension but the object format. Whether the Git on `PATH`
+/// supports such a format only Git can say, so Git decides. A continued
+/// line counts as one that does.
 fn sets_worktree(text: &str) -> bool {
     // Git skips a UTF-8 byte order mark at the start of a configuration.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -169,33 +177,42 @@ fn sets_worktree(text: &str) -> bool {
             }
             // A key may follow the header on the same line.
             let rest = header.split_once(']').map_or("", |(_, rest)| rest.trim());
-            if section == "core" && is_worktree_key(rest) {
+            if needs_git(&section, rest) {
                 return true;
             }
             continue;
         }
-        if section == "core" && is_worktree_key(line) {
+        if needs_git(&section, line) {
             return true;
         }
     }
     false
 }
 
-/// Whether a `core` entry sets the worktree: `worktree` at all, `bare` to
-/// anything Git does not read as false. A `bare` without a value is true.
-fn is_worktree_key(line: &str) -> bool {
+/// Whether an entry of `section` leaves discovery to Git: in `core`,
+/// `worktree` at all, `bare` with anything Git does not read as false (a
+/// `bare` without a value is true), or a `repositoryformatversion` other
+/// than 0 or 1; in `extensions`, any key but `objectformat` with a value
+/// that discovery reads, `sha1` or `sha256`.
+fn needs_git(section: &str, line: &str) -> bool {
     let entry = line.split([';', '#']).next().unwrap_or("");
     let (key, value) = match entry.split_once('=') {
         Some((key, value)) => (key.trim(), Some(value.trim().trim_matches('"'))),
         None => (entry.trim(), None),
     };
-    match key.to_ascii_lowercase().as_str() {
-        "worktree" => true,
-        "bare" => !value.is_some_and(|value| {
-            ["false", "no", "off", "0"]
-                .iter()
-                .any(|falsy| value.eq_ignore_ascii_case(falsy))
-        }),
+    if key.is_empty() {
+        return false;
+    }
+    let key = key.to_ascii_lowercase();
+    let is = |value: Option<&str>, names: &[&str]| {
+        value.is_some_and(|value| names.iter().any(|name| value.eq_ignore_ascii_case(name)))
+    };
+    match (section, key.as_str()) {
+        ("core", "worktree") => true,
+        ("core", "bare") => !is(value, &["false", "no", "off", "0"]),
+        ("core", "repositoryformatversion") => !is(value, &["0", "1"]),
+        ("extensions", "objectformat") => !is(value, &["sha1", "sha256"]),
+        ("extensions", _) => true,
         _ => false,
     }
 }
@@ -256,11 +273,10 @@ fn ask_git(cwd: &Path, env: &DiscoveryEnv) -> Result<PathBuf, String> {
 fn linked(file: &Path) -> Result<PathBuf, String> {
     let text =
         fs::read_to_string(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-    let target = text
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("gitdir:"))
-        .map(str::trim)
+    // As Git reads it: the fixed prefix, then the path up to the line end,
+    // whose spaces are part of it.
+    let target = git_file_value(&text)
+        .strip_prefix("gitdir: ")
         .filter(|target| !target.is_empty())
         .ok_or_else(|| format!("{} 不是有效的 gitdir 文件", file.display()))?;
     let base = file.parent().unwrap_or(Path::new(""));
@@ -270,7 +286,13 @@ fn linked(file: &Path) -> Result<PathBuf, String> {
 /// The common directory of a linked worktree's Git directory, if it has one.
 fn common_dir(git_dir: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(git_dir.join("commondir")).ok()?;
-    Some(git_dir.join(text.trim()))
+    Some(git_dir.join(git_file_value(&text)))
+}
+
+/// The value of a file that Git writes with one path: everything but the
+/// line terminators at its end. Git keeps any other byte, spaces included.
+fn git_file_value(text: &str) -> &str {
+    text.trim_end_matches(['\n', '\r'])
 }
 
 /// Whether `dir` is a Git directory as Git recognises one: `HEAD` holds a
@@ -309,7 +331,7 @@ pub struct Unsupported;
 /// whose content it cannot read.
 pub fn head_oid(git_dir: &Path) -> Result<Option<String>, Unsupported> {
     let common = match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(text) => git_dir.join(text.trim()),
+        Ok(text) => git_dir.join(git_file_value(&text)),
         Err(err) if err.kind() == ErrorKind::NotFound => git_dir.to_path_buf(),
         Err(_) => return Err(Unsupported),
     };
@@ -555,6 +577,41 @@ mod tests {
 	path = other
 "
         ));
+        // Repository formats that discovery reads by itself, and those only
+        // the Git on PATH can judge.
+        assert!(!sets_worktree(
+            "[core]
+	repositoryformatversion = 1
+[extensions]
+	objectFormat = sha256
+"
+        ));
+        assert!(sets_worktree(
+            "[core]
+	repositoryformatversion = 2
+"
+        ));
+        assert!(sets_worktree(
+            "[core]
+	repositoryformatversion = 1
+[extensions]
+	relativeWorktrees = true
+"
+        ));
+        assert!(sets_worktree(
+            "[extensions]
+	worktreeConfig = true
+"
+        ));
+        assert!(sets_worktree(
+            "[extensions]
+	objectformat = sha512
+"
+        ));
+        assert!(sets_worktree(
+            "[extensions] partialclone = origin
+"
+        ));
         assert!(!sets_worktree(
             "[remote \"origin\"]
 	worktree = x
@@ -580,6 +637,50 @@ mod tests {
 
     fn same(a: &Path, b: &Path) -> bool {
         fs::canonicalize(a).unwrap() == fs::canonicalize(b).unwrap()
+    }
+
+    /// A required extension that the Git on PATH does not support makes it
+    /// refuse the repository; discovery refuses it too.
+    #[test]
+    fn a_repository_format_git_refuses_is_refused() {
+        let root = temp("extension");
+        if !git(&root, &["init", "-q"]) {
+            return;
+        }
+        if !git(&root, &["config", "core.repositoryformatversion", "1"])
+            || !git(&root, &["config", "extensions.artUnknownExtension", "true"])
+        {
+            return;
+        }
+        assert!(!git(&root, &["rev-parse", "--git-dir"]));
+        let none = DiscoveryEnv::default();
+        assert!(worktree_git_dir_in(&root, &none).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A Git directory whose name ends in a space is the one Git names, not
+    /// its neighbour without the space.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_dir_path_keeps_its_trailing_space() {
+        let root = temp("trailing-space");
+        let mut heads = Vec::new();
+        for (name, meta) in [("one", "metadata"), ("two", "metadata ")] {
+            let tree = root.join(name);
+            fs::create_dir_all(&tree).unwrap();
+            let separate = format!("--separate-git-dir={}", root.join(meta).display());
+            if !git(&tree, &["init", "-q", &separate])
+                || !git(&tree, &["commit", "-q", "--allow-empty", "-m", name])
+            {
+                return;
+            }
+            let none = DiscoveryEnv::default();
+            let found = worktree_git_dir_in(&tree, &none).unwrap();
+            assert_eq!(found.file_name(), Some(std::ffi::OsStr::new(meta)));
+            heads.push(head_oid(&found).unwrap().unwrap());
+        }
+        assert_ne!(heads[0], heads[1]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

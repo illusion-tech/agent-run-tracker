@@ -1187,3 +1187,66 @@ fn switching_data_branches_mid_ingest_cannot_recreate_a_missing_run() {
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
     assert!(!w.pointer().exists());
 }
+
+/// Two worktrees whose Git directories differ only by a trailing space each
+/// start their own Run, at their own HEAD, by in-process discovery.
+#[cfg(unix)]
+#[test]
+fn a_git_dir_whose_name_ends_in_a_space_keeps_its_own_run() {
+    let w = Workspace::new("trailing-space");
+    let mut trees = Vec::new();
+    for (name, meta) in [("one", "metadata"), ("two", "metadata ")] {
+        let tree = w.root.join(name);
+        fs::create_dir(&tree).unwrap();
+        let separate = format!("--separate-git-dir={}", w.root.join(meta).display());
+        run_git(
+            &tree,
+            &["init", "-q", "--template=", "-b", "main", &separate],
+        );
+        run_git(
+            &tree,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                name,
+            ],
+        );
+        let head = run_git(&tree, &["rev-parse", "HEAD"]);
+        trees.push((tree, w.root.join(meta), head));
+    }
+    let (tree, meta, head) = &trees[1];
+    // Without discovery variables, so that discovery runs in process.
+    let out = Command::new(art_bin())
+        .current_dir(tree)
+        .env("ART_CONFIG", w.root.join("config.json"))
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .args(["--json", "--repo", "demo", "--data-repo"])
+        .arg(&w.data)
+        .args([
+            "run",
+            "start",
+            "--harness",
+            "demo/test/cli",
+            "--task",
+            "two",
+            "--year-month",
+            MONTH,
+        ])
+        .output()
+        .unwrap();
+    let run = success(out);
+    let id = run["run_id"].as_str().unwrap();
+    assert!(meta.join("art/active-run.json").exists());
+    assert!(!trees[0].1.join("art").exists());
+    let record = fs::read_to_string(w.runs().join(format!("{id}.jsonl"))).unwrap();
+    assert!(record.contains(head.as_str()), "{record}");
+    assert!(!record.contains(trees[0].2.as_str()), "{record}");
+}
