@@ -184,13 +184,13 @@ summary for the run tree. Keep summaries separate from individual requests.
 
 ### Claude Code session transcript
 
-This source is a target; the current adapter still reads these files as
-`claude_code_stream_json` and leaves effort, latency and tool requests
-unknown. The contract below fixes what the adapter must produce.
+`src/adapters/claude_transcript.rs`, `adapter_version =
+"claude-code-transcript-0.1"`. It is the only Claude Code source LaneFlow
+uses: Desktop and the interactive CLI both write it.
 
 Claude Code writes one session transcript per session, plus one file per
 subagent under the session's `subagents/` directory. Desktop and the CLI
-write the same format. `art ingest claude-code` will recognize it as the
+write the same format. `art ingest claude-code` recognizes it as the
 source `claude_code_transcript`, version `claude-code-transcript-0.1`, by
 its envelope: `user` and `assistant` records that carry `sessionId`, `uuid`
 and `parentUuid`. Whether `api-request` records are present plays no part.
@@ -205,7 +205,14 @@ messages while they streamed and could leave usage short of the final
 count, which this contract does not model.
 
 The anchor is `sessionId`; only its digest is published. A subagent file
-keeps the session ID of its parent, so it has the same anchor.
+keeps the session ID of its parent, so it has the same anchor. A file may
+hold records of several sessions: a session derived from another, such as
+a fork, copies the records of its parent into its own file and appends its
+own. Each record belongs to the session it names, and an explicit
+`--source-anchor` must agree with every session the file names. Copied
+records keep their native IDs, so they are the same claims as in the
+parent's file: a Run of the derived session that is not the parent's Run
+needs a range that leaves the copied records out.
 
 Every record names the Claude Code engine that wrote it in `version`, and
 `entrypoint` names the entry, such as `claude-desktop` or `cli`. The engine
@@ -224,7 +231,7 @@ declares.
 | `assistant.effort` | `configured_effort`. `perTurnEffort` stays unmapped until its meaning is known, and `reported_effort` stays `null`. |
 | `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. A tool may start, and its result may be written, before the later blocks of its message. |
 | `api-request` that no message names | An attempt with unknown usage and status `incomplete`, published with `--finalize`. Only evidence that names the attempt makes it `failed` or `cancelled`; a later attempt for the same turn, or a `system` record with `subtype = api_error` before it, names no attempt and proves no outcome. |
-| `assistant` with `isApiErrorMessage` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
+| `assistant` with `isApiErrorMessage` or model `<synthetic>` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
 | `cost-state` | Not imported. It holds running totals of the process since `startTime`, restarts on resume, and also counts calls the transcript does not record. |
 
 - **Terminal evidence**: a record of the message that states a non-null
@@ -256,12 +263,14 @@ declares.
   are imported into, as subagent messages are in the stream-json source.
   The session file and each subagent file are imported separately; records
   are keyed by native IDs, so they never collide.
-- **Claims**: a message and a tool call have one logical identity across the
-  Claude Code sources (architecture section 6.2), so the same message or
-  tool imported from a transcript and from stream-json or OTel is one
-  request or one tool call.
+- **Claims**: the source claims its own messages, as every source does
+  (architecture section 6.2). A file read earlier as stream-json is imported
+  again from its original transcript, not merged with the earlier records.
 - **Coverage**: the transcript does not record every API call of the
-  process, so the usage it yields for a Run is a lower bound.
+  process, so the usage it yields for a Run is a lower bound. A Run with
+  transcript requests has the coverage gap `transcript_unrecorded_calls`:
+  each request keeps its exact usage and latency, while the Run's exact
+  totals and its request count stay unknown.
 - **Ranges**: identities do not depend on record positions, so a range
   only selects records. The range options are those of the stream-json
   source.
@@ -289,17 +298,14 @@ Acceptance for the adapter:
   `api-request`, and a request that succeeds after a retry give a `failed`
   attempt, an `incomplete` attempt and one succeeded request.
 - A transcript with and without `api-request` records is read as a
-  transcript, a stream-json log as stream-json, and a file mixing both
-  fails before writes.
-- A message and its tool call imported from stream-json and from a
-  transcript, in either order and after a rebuild, give one request, one
-  tool call that points to it and one usage; the transcript adds effort,
-  latency and the tool's request. Another Run that claims the same message
-  is rejected.
-- A message that a transcript holds only as a finalized snapshot of 6
-  output tokens and that OTel reports as 186 gives 186 in either order and after a
-  rebuild; the snapshot alone gives an observed 6 with the complete output
-  unknown.
+  transcript, a stream-json log as stream-json, and a file mixing both,
+  even one `user` or `assistant` record without the envelope, fails before
+  writes.
+- A Run known only from one transcript request reports that request's
+  usage as observed, while its exact totals and request count stay unknown,
+  whether imported whole, replayed while growing or rebuilt.
+- A subagent attempt that no message answers is a request attempt, not a
+  usage summary of the tree.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
@@ -325,7 +331,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
 | `claude_code_stream_json` | Native `session_id` | Event `uuid`; summaries by `uuid` and model; tools by `tool_use` ID | None (delta records) | Event positions (new) |
-| `claude_code_transcript` (new) | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | Event positions (new) |
+| `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | Event positions (new) |
 | `claude_code_otel` | Session attribute | `event_id`, else `message_id`, else logical record ordinal | Anchor and `start_time_unix_nano`, else `"0"` | Event positions (new) |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 

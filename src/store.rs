@@ -224,7 +224,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 16;
+const CACHE_SCHEMA_VERSION: u32 = 17;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -476,7 +476,8 @@ impl TelemetryDb {
                     started_at_ms INTEGER,
                     ended_at_ms INTEGER,
                     completeness TEXT NOT NULL,
-                    gap_reason TEXT
+                    gap_reason TEXT,
+                    request_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS desktop_usage (
                     run_id TEXT NOT NULL,
@@ -551,6 +552,12 @@ impl TelemetryDb {
                         UNION
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
+                        UNION
+                        -- A session transcript does not record every API call
+                        -- of the process: its requests are exact, the usage of
+                        -- the Run is only a lower bound.
+                        SELECT DISTINCT run_id, 'transcript_unrecorded_calls'
+                        FROM projected_requests WHERE source = 'claude_code_transcript'
                     ), grouped AS (
                         SELECT run_id, group_concat(reason, ',' ORDER BY reason) AS reasons
                         FROM gaps GROUP BY run_id
@@ -1249,6 +1256,7 @@ impl TelemetryDb {
             }
             EventPayload::ToolCallCompleted {
                 tool_call_id,
+                request_id,
                 parent_tool_call_id,
                 tool_name,
                 tool_category,
@@ -1264,8 +1272,8 @@ impl TelemetryDb {
                         "INSERT OR IGNORE INTO tool_calls (
                             tool_call_id, run_id, parent_tool_call_id, tool_name, tool_category,
                             status, attempt_count, started_at_ms, ended_at_ms,
-                            completeness, gap_reason
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                            completeness, gap_reason, request_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                         params![
                             tool_call_id,
                             event.run_id,
@@ -1278,6 +1286,7 @@ impl TelemetryDb {
                             ended_at_ms,
                             completeness_str(provenance.completeness),
                             provenance.gap_reason,
+                            request_id,
                         ],
                     )
                     .map_err(|err| format!("写入 tool_call_completed 失败: {err}"))?;
@@ -2120,15 +2129,21 @@ impl TelemetryDb {
         let runs: Vec<RunRow> = stmt
             .query_map(params![task_id], |row| {
                 let declared_gap: Option<String> = row.get(10)?;
+                let coverage_reason: Option<String> = row.get(5)?;
                 let summary: Option<String> = row.get(9)?;
+                // A Run whose usage comes from a source that misses API calls
+                // has a usage gap of its own, as a declared one does.
+                let unrecorded = coverage_reason
+                    .as_deref()
+                    .is_some_and(|r| r.split(',').any(|g| g == "transcript_unrecorded_calls"));
                 Ok(RunRow {
                     run_id: row.get(0)?,
                     parent_run_id: row.get(1)?,
                     role: row.get(2)?,
                     status: row.get(3)?,
                     completeness: row.get(4)?,
-                    gap_reason: row.get(5)?,
-                    missing_usage: has_declared_usage_gap(declared_gap.as_deref()),
+                    gap_reason: coverage_reason,
+                    missing_usage: has_declared_usage_gap(declared_gap.as_deref()) || unrecorded,
                     wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
                     summary_scope: row.get(7)?,
                     summary_source: row.get(8)?,
@@ -2332,9 +2347,13 @@ impl TelemetryDb {
                 if usage.is_some() {
                     let is_cumulative = metric_mode == "cumulative_snapshot";
                     let desktop_summary = source == DESKTOP_SOURCE && scope == "run_self";
+                    // A transcript attempt names no message, yet it is one
+                    // request attempt, not a summary of the tree.
                     let is_run_level_summary = desktop_summary
                         || role == "summary"
-                        || (scope == "run_tree" && native_message_id.is_none());
+                        || (scope == "run_tree"
+                            && native_message_id.is_none()
+                            && source != crate::identity::CLAUDE_TRANSCRIPT);
                     if is_run_level_summary {
                         run_level_usage_summaries += 1;
                     } else if is_cumulative {
@@ -2744,6 +2763,13 @@ impl Unit {
 }
 
 impl RequestFact {
+    /// Whether the record states a transcript message that had not ended
+    /// (adapters section 1.2): its usage is a lower bound.
+    fn is_snapshot(&self) -> bool {
+        self.source == crate::identity::CLAUDE_TRANSCRIPT
+            && self.gaps().iter().any(|g| g == "missing_terminal_record")
+    }
+
     fn gaps(&self) -> Vec<String> {
         self.gap_reason
             .iter()
@@ -2900,7 +2926,17 @@ impl RequestFact {
     /// with two different exact values, or an exact value below a proven
     /// bound, has no exact value, with `message_field_conflict`. The merged
     /// request takes the smallest identity of the group.
-    fn merge(facts: Vec<Self>) -> Option<Self> {
+    fn merge(mut facts: Vec<Self>) -> Option<Self> {
+        // A transcript message without a terminal record had not ended: its
+        // values are only observed, lower bounds and no exact values.
+        for fact in &mut facts {
+            if fact.is_snapshot() {
+                for i in 0..FIELDS {
+                    fact.bounds.lower[i] = fact.bounds.lower[i].max(fact.bounds.exact[i]);
+                    fact.bounds.exact[i] = None;
+                }
+            }
+        }
         let mut facts = facts.into_iter();
         let mut merged = facts.next()?;
         let mut bounds = merged.bounds;

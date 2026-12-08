@@ -451,6 +451,20 @@ pub fn parse_claude_code_jsonl(
         parsed_lines.push((current_offset, val));
     }
 
+    // A session transcript also carries `type`: recognize it by its
+    // envelope first.
+    if parsed_lines
+        .iter()
+        .any(|(_, record)| super::claude_transcript::has_envelope(record))
+    {
+        return super::claude_transcript::parse(
+            run_id,
+            producer_instance_id,
+            source_anchor,
+            finalize,
+            &parsed_lines,
+        );
+    }
     if !is_stream_json {
         let anchor = resolve_anchor(SOURCE_NAME, source_anchor, None, &parsed_lines)?;
         return parse_flat_otel_records(run_id, producer_instance_id, &anchor, &parsed_lines);

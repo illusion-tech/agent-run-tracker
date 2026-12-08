@@ -19,6 +19,7 @@ pub const CODEX_CLI: &str = "codex_cli_jsonl";
 pub const CODEX_DESKTOP: &str = "codex_desktop_jsonl";
 pub const CLAUDE_STREAM: &str = "claude_code_stream_json";
 pub const CLAUDE_OTEL: &str = "claude_code_otel";
+pub const CLAUDE_TRANSCRIPT: &str = "claude_code_transcript";
 pub const ANTIGRAVITY: &str = "antigravity_transcript";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
@@ -358,6 +359,17 @@ pub enum ClaudeRecord {
     Tool(String),
 }
 
+/// A record of a Claude Code session transcript, by native ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TranscriptRecord {
+    /// A request, by its upstream message.
+    Message(String),
+    /// A request attempt that no message answered, by its `api-request` ID.
+    Attempt(String),
+    /// A tool call, by its native `tool_use` ID.
+    Tool(String),
+}
+
 /// A Codex Desktop record at a native ordinal position.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DesktopRecord {
@@ -415,6 +427,7 @@ pub enum RecordKey {
     },
     ClaudeStream(ClaudeRecord),
     ClaudeOtel(ClaudeRecord),
+    ClaudeTranscript(TranscriptRecord),
     Antigravity {
         anchor: PublicAnchor,
         step: u64,
@@ -482,6 +495,7 @@ impl RecordKey {
             Self::CodexDesktop { .. } => CODEX_DESKTOP,
             Self::ClaudeStream(_) => CLAUDE_STREAM,
             Self::ClaudeOtel(_) => CLAUDE_OTEL,
+            Self::ClaudeTranscript(_) => CLAUDE_TRANSCRIPT,
             Self::Antigravity { .. } => ANTIGRAVITY,
             Self::ArtCli { .. } => ART_CLI,
             Self::AnchorEvidence(_) => ANCHOR_EVIDENCE,
@@ -504,7 +518,7 @@ impl RecordKey {
                 } => Some(anchor),
                 _ => None,
             },
-            Self::ArtCli { .. } | Self::AnchorEvidence(_) => None,
+            Self::ClaudeTranscript(_) | Self::ArtCli { .. } | Self::AnchorEvidence(_) => None,
         }
     }
 
@@ -565,6 +579,11 @@ impl RecordKey {
                 }
                 ClaudeRecord::Message(id) => vec!["msg".into(), escape(id)],
                 ClaudeRecord::Tool(id) => vec!["tool".into(), escape(id)],
+            },
+            Self::ClaudeTranscript(record) => match record {
+                TranscriptRecord::Message(id) => vec!["msg".into(), escape(id)],
+                TranscriptRecord::Attempt(id) => vec!["attempt".into(), escape(id)],
+                TranscriptRecord::Tool(id) => vec!["tool".into(), escape(id)],
             },
             Self::Antigravity { anchor, step, part } => {
                 let mut out = vec![anchor.to_string(), "step".into(), step.to_string()];
@@ -659,6 +678,12 @@ impl RecordKey {
             }
             CLAUDE_STREAM => Self::ClaudeStream(decode_claude(value, &segments, true)?),
             CLAUDE_OTEL => Self::ClaudeOtel(decode_claude(value, &segments, false)?),
+            CLAUDE_TRANSCRIPT => Self::ClaudeTranscript(match segments.as_slice() {
+                ["msg", id] => TranscriptRecord::Message(unescape(id)?),
+                ["attempt", id] => TranscriptRecord::Attempt(unescape(id)?),
+                ["tool", id] => TranscriptRecord::Tool(unescape(id)?),
+                _ => return Err(grammar(value, "msg:<id> | attempt:<id> | tool:<id>")),
+            }),
             ANTIGRAVITY => match segments.as_slice() {
                 [anchor, "step", step] => Self::Antigravity {
                     anchor: PublicAnchor::parse(anchor)?,

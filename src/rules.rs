@@ -17,6 +17,7 @@ use crate::adapters::codex::{
 };
 use crate::identity::{
     ArtCliEvent, Claim, ClaudeRecord, DesktopRecord, Locator, PublicAnchor, RecordKey, SummaryPart,
+    TranscriptRecord,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -293,6 +294,28 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
     let (record, otel) = match key {
         RecordKey::ClaudeStream(record) => (record, false),
         RecordKey::ClaudeOtel(record) => (record, true),
+        RecordKey::ClaudeTranscript(record) => {
+            // A message is named by its message ID; an attempt and a tool by
+            // their native event IDs.
+            let bound = match record {
+                TranscriptRecord::Message(id) => {
+                    message_id == Some(id.as_str()) && native.is_none()
+                }
+                TranscriptRecord::Attempt(id) | TranscriptRecord::Tool(id) => {
+                    native == Some(id.as_str()) && message_id.is_none()
+                }
+            };
+            if !bound {
+                out.push(Violation::new(
+                    "native_identity_mismatch",
+                    format!(
+                        "记录身份 `{}` 与 native_event_id / native_message_id 不一致",
+                        event.ingest_event_id
+                    ),
+                ));
+            }
+            return;
+        }
         _ => return,
     };
     let bound = match record {
@@ -370,6 +393,12 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             matches!(payload, EventPayload::ToolCallCompleted { .. })
         }
         RecordKey::ClaudeStream(_) | RecordKey::ClaudeOtel(_) => {
+            matches!(payload, EventPayload::RequestCompleted { .. })
+        }
+        RecordKey::ClaudeTranscript(TranscriptRecord::Tool(_)) => {
+            matches!(payload, EventPayload::ToolCallCompleted { .. })
+        }
+        RecordKey::ClaudeTranscript(_) => {
             matches!(payload, EventPayload::RequestCompleted { .. })
         }
         RecordKey::CodexCli { .. } | RecordKey::Antigravity { .. } => matches!(
