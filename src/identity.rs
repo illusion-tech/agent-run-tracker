@@ -687,6 +687,18 @@ impl RecordKey {
         }
     }
 
+    /// Whether this is a stream summary unit located by its ordinal in an
+    /// anchored log, because upstream gave the summary no UUID. Another copy
+    /// may name the same summary by its UUID.
+    pub fn is_ordinal_unit(&self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeStream(ClaudeRecord::Event {
+                locator: Locator::Ordinal { .. }
+            })
+        )
+    }
+
     /// The summary part and disclosed fields of a stream summary record.
     pub fn summary(&self) -> Option<(&SummaryPart, Disclosed)> {
         match self {
