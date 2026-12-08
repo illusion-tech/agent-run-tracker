@@ -571,8 +571,14 @@ fn floor(bounds: Option<Bounds>) -> Bounds {
 /// what its deltas state, and the models add up, as do the units. The
 /// session used at least both sums. Returns that lower bound for tokens and
 /// cost, and the token fields and whether the cost whose exact value in the
-/// deltas lies below it.
-fn reconcile(deltas: &Deltas, totals: &Cumulative) -> (Bounds, f64, Vec<&'static str>, bool) {
+/// deltas lies below it. The deltas of `floating` units, which name no
+/// session and may belong to this one, prove nothing of it, but an exact
+/// value is withdrawn only when even they could not make up the difference.
+fn reconcile(
+    deltas: &Deltas,
+    floating: Option<&Deltas>,
+    totals: &Cumulative,
+) -> (Bounds, f64, Vec<&'static str>, bool) {
     let models: BTreeSet<&String> = deltas.models.keys().chain(totals.models.keys()).collect();
     let mut tokens = Bounds::zero().unknown();
     let mut model_cost = 0.0;
@@ -587,7 +593,8 @@ fn reconcile(deltas: &Deltas, totals: &Cumulative) -> (Bounds, f64, Vec<&'static
         model_cost += delta_cost.map_or(0.0, |c| c.lo).max(grown_cost);
     }
     let proven = floor(deltas.tokens).at_least(&tokens);
-    let mut check = deltas.tokens.unwrap_or_default().at_least(&proven);
+    let stated = add(deltas.tokens, floating.and_then(|f| f.tokens));
+    let mut check = stated.unwrap_or_default().at_least(&proven);
     let fields = if deltas.tokens.is_some() {
         check.withdraw_contradicted(Semantics::ANY)
     } else {
@@ -598,7 +605,8 @@ fn reconcile(deltas: &Deltas, totals: &Cumulative) -> (Bounds, f64, Vec<&'static
         .map_or(0.0, |c| c.lo)
         .max(model_cost)
         .max(totals.total_cost());
-    let mut cost_check = deltas.cost.unwrap_or_else(Cost::evidence);
+    let mut cost_check =
+        add(deltas.cost, floating.and_then(|f| f.cost)).unwrap_or_else(Cost::evidence);
     cost_check.lo = cost_check.lo.max(proven_cost);
     let cost_conflict = totals.priced && withdraw_cost(&mut cost_check);
     (proven, proven_cost, fields, cost_conflict)
@@ -1540,8 +1548,12 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     // They are reconciled with the deltas of their own session and model
     // first, so the deltas of one session never hide what another session's
     // counters prove; sessions are disjoint and add up.
+    // A Run below one whose records state its tree may be counted there
+    // already, so its units and counters prove nothing beside it; the
+    // Runs whose tree no ancestor states are disjoint.
     let mut sessions: BTreeMap<(String, Option<String>), (Deltas, Cumulative)> = BTreeMap::new();
-    for records in order.iter().map(|id| usage_of(id)) {
+    let open = order.iter().filter(|id| !covered.contains(**id));
+    for records in open.map(|id| usage_of(id)) {
         for (key, totals) in &records.cumulative {
             sessions.entry(key.clone()).or_default().1.merge(totals);
         }
@@ -1563,15 +1575,35 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     let mut cost_withdrawn = false;
     let mut priced = false;
     let mut counted = false;
-    for (deltas, totals) in sessions.values() {
+    // Units and counters that name no session may belong to any session of
+    // their source, or to one no other record names. The named sessions add
+    // up without them; every unit is disjoint from every other, so all
+    // deltas add up too; the sessionless counters prove at least their own
+    // growth. Each holds for every placement, so the largest is proven.
+    let mut all_deltas = Bounds::zero().unknown();
+    let mut all_delta_cost = 0.0;
+    let mut sessionless = Bounds::zero().unknown();
+    let mut sessionless_cost = 0.0f64;
+    for ((source, anchor), (deltas, totals)) in &sessions {
         counted |= !totals.models.is_empty() || totals.priced;
         priced |= totals.priced;
-        let (tokens, cost, fields, cost_conflict) = reconcile(deltas, totals);
+        all_deltas = all_deltas.add(&floor(deltas.tokens));
+        all_delta_cost += deltas.cost.map_or(0.0, |c| c.lo);
+        if anchor.is_none() {
+            let (tokens, cost, _, _) = reconcile(&Deltas::default(), None, totals);
+            sessionless = sessionless.add(&tokens);
+            sessionless_cost += cost;
+            continue;
+        }
+        let floating = sessions.get(&(source.clone(), None)).map(|(d, _)| d);
+        let (tokens, cost, fields, cost_conflict) = reconcile(deltas, floating, totals);
         proven = proven.add(&tokens);
         proven_cost += cost;
         withdrawn.extend(fields);
         cost_withdrawn |= cost_conflict;
     }
+    let proven = proven.at_least(&all_deltas).at_least(&sessionless);
+    let proven_cost = proven_cost.max(all_delta_cost).max(sessionless_cost);
     if counted {
         let mut raised = tokens.map_or(proven.unknown(), |t| t.at_least(&proven));
         for name in &withdrawn {

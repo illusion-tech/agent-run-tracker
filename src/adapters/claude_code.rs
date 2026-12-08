@@ -754,24 +754,8 @@ fn parse_stream_json_events(
                     let fields = record.disclosed();
                     let cumulative = record.part.is_cumulative();
                     let counter_stream = if cumulative {
-                        let mut dims = BTreeMap::new();
-                        let metric = match &record.part {
-                            SummaryPart::ModelTotal(model) => {
-                                dims.insert("model".to_owned(), model.clone());
-                                "claude_code.result.model_usage"
-                            }
-                            _ => "claude_code.result.total_cost",
-                        };
                         let owner = anchor.clone()?.to_string();
-                        Some(Box::new(CounterStreamKey {
-                            source: STREAM_JSON_SOURCE_NAME.to_string(),
-                            source_anchor: owner.clone(),
-                            scope: "run_tree".to_string(),
-                            owner_id: owner,
-                            metric_name: metric.to_string(),
-                            dimensions_canonical: dims,
-                            counter_start_time: "0".to_string(),
-                        }))
+                        record.part.counter_stream(&owner).map(Box::new)
                     } else {
                         None
                     };
