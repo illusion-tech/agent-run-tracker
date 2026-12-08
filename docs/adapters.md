@@ -176,69 +176,93 @@ summary for the run tree. Keep summaries separate from individual requests.
   Deltas and running totals are published side by side as distinct facts. A cumulative reading is owned by the anchor and ordered by when its `result` was written, as any copy of the `result` discloses it, so a running total read by several `result`s of one session counts once. A model record and a model running total state the model their identity names, and a running total reads the counter of that model; the rule set rejects any other (`invalid_unit_record`). The per-model deltas include the turn's usage and its messages and no other record (`identity::TreeRecords::Unit`), so a turn, its messages and its models never count twice, while the finalized snapshots of another turn without a `result` add beside them. Without per-model deltas, a top-level message proves, field by field, a lower bound of the turn, so a field that `usage` leaves undisclosed keeps what the messages streamed. All facts of one `result` share an observation unit claim, and each message record also claims its upstream message: a turn that ends without a `result` (at a conversation reset, or by `--finalize`) publishes the same message under its native ID, so one message is counted once in its Run, and another Run cannot claim it.
 - **Conversation reset**: a `conversation_reset` line that names `new_conversation_id` ends one upstream session and starts the one it names. Each part of the stream is parsed as a log of its own session, and the session that was reset is finalized at the reset; an explicit `--source-anchor` applies to the first part. Lines of different sessions without a reset between them remain one log of several sessions and are rejected (`multiple_source_anchors`).
 - Reported SDK estimates use `cost_basis = sdk_estimated`. Actual bills must stay private.
-- **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind. An OTel event and a stream-json result with the same native ID therefore never share a request.
+- **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind. An OTel event and a stream-json result with the same native ID therefore never share an entity key; records of one message or tool call still share one claim and merge into one request or tool call (architecture section 6.2).
 - **Streaming and `--finalize`**: stream-json assistant snapshots change while a message streams, and a `tool_use` may still receive its result. Both wait for a `result` event. A terminal `result`, successful or not, ends the turn: tool calls still open then become partial records. A `result` is dated by its own evidence only, never by `system.init`, so a copy holding only the `result` is the same record as in the full log. Pass `--finalize` only after the log stops growing: the last snapshot of each message then becomes a partial request, and an open tool becomes a partial record under the same identity as its closed form.
 - **Optional session evidence**: a record with a native ID needs no anchor. Its anchor is corroboration only: a replay with and without it is the same record, while two different anchors or different usage conflict. When a replay supplies the anchor of a record first written without one, the writer appends a `source_anchor_evidence` record, so a later, different anchor still conflicts.
 - An OTel delta with `message_id` but no `event_id` is keyed by the message, so a trimmed copy of the log finds the same record. Cumulative readings are never keyed by the message, because one message may report several readings.
 - A per-request delta that names a message claims it in the whole data repo: two Runs never hold the same message.
 
-### Claude Code Desktop transcript
+### Claude Code session transcript
 
 This source is a target; the current adapter still reads these files as
 `claude_code_stream_json` and leaves effort, latency and tool requests
 unknown. The contract below fixes what the adapter must produce.
 
-`art ingest claude-code` will also recognize the session transcript that
-`anthropic/claude-code/desktop` writes for each session, one JSONL file per
-session plus one file per subagent under the session's `subagents/`
-directory. The source is `claude_code_transcript`, version
-`claude-code-transcript-0.1`. A transcript is recognized by records that
-carry `sessionId` together with `api-request` records. A file that mixes
-transcript records with stream-json or OTel records fails before writes.
+Claude Code writes one session transcript per session, plus one file per
+subagent under the session's `subagents/` directory. Desktop and the CLI
+write the same format. `art ingest claude-code` will recognize it as the
+source `claude_code_transcript`, version `claude-code-transcript-0.1`, by
+its envelope: `user` and `assistant` records that carry `sessionId`, `uuid`
+and `parentUuid`. Whether `api-request` records are present plays no part:
+engines up to 2.1.299 write none. A file that mixes this envelope with
+stream-json or OTel records fails before writes.
 
 The anchor is `sessionId`; only its digest is published. A subagent file
 keeps the session ID of its parent, so it has the same anchor.
 
 Every record names the Claude Code engine that wrote it in `version`, and
-`entrypoint = "claude-desktop"` marks the Desktop entry. The engine updates
-apart from the Desktop app, whose own version the transcript never records.
-For `anthropic/claude-code/desktop`, `harness_version` is therefore the
-engine version from `version`, never the Desktop app version.
+`entrypoint` names the entry, such as `claude-desktop` or `cli`. The engine
+updates apart from the Desktop app, whose own version the transcript never
+records. For `anthropic/claude-code/desktop`, `harness_version` is therefore
+the engine version from `version`, never the Desktop app version.
 
 | Native evidence | Stored data |
 | --- | --- |
-| `assistant` records sharing one `message.id` | One request, keyed by `message.id`, which is also `native_message_id`. Every record of the message carries the same usage and a non-null `stop_reason`, so the message is complete as soon as it appears and needs neither a `result` nor `--finalize`. The four input and output categories map as in the stream-json source. |
-| `api-request` | The start of the request whose messages name it in `requestRef`. `requested_effort` is `params.output_config.effort`. |
+| `assistant` records sharing one `message.id` | One request, keyed by `message.id`, which is also `native_message_id`. Each record holds one content block and is dated when that block finished streaming. Usage and `stop_reason` come from the records of the message; the four input and output categories map as in the stream-json source. |
+| `api-request` | Optional. When present, the start of the request whose messages name it in `requestRef`, and `requested_effort` from `params.output_config.effort`. |
 | `assistant.effort` | `configured_effort`. `perTurnEffort` stays unmapped until its meaning is known, and `reported_effort` stays `null`. |
-| `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. |
-| `api-request` that no message names | A failed request with unknown usage. While the log grows its response may still arrive, so it is published only with `--finalize`. |
-| `system` with `subtype = api_error` | The reason of the failure that follows; never a record of its own. |
+| `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. A tool may start, and its result may be written, before the later blocks of its message. |
+| `api-request` that no message names | An attempt with unknown usage and status `incomplete`, published with `--finalize`. Only evidence that names the attempt makes it `failed` or `cancelled`; a later attempt for the same turn, or a `system` record with `subtype = api_error` before it, names no attempt and proves no outcome. |
 | `assistant` with `isApiErrorMessage` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
 | `cost-state` | Not imported. It holds running totals of the process since `startTime`, restarts on resume, and also counts calls the transcript does not record. |
 
-- **Time**: a request starts at the timestamp of its `api-request` and ends
-  at the last record of its message, and `request_latency_ms` is the
-  difference. Both are the times the records were written. A message whose
-  `api-request` is missing keeps the start and latency `null` and is partial
-  with `gap_reason = "missing_request_start"`. `missing_result_event` never
-  applies to this source.
-- **Unfinished messages**: a message with a record whose `stop_reason` is
-  null waits for `--finalize`, then becomes a partial request with its last
-  usage. This guards against a harness version that writes messages while
-  they stream.
+- **Completion**: a message is complete once a record that is not one of
+  its blocks or one of its tool results follows its last block, or with
+  `--finalize`; only then is its request published. The request is
+  therefore the same however the log is cut, whether the engine writes the
+  blocks of a message together or one by one. Engine 2.1.335 writes them
+  together after the message ends, but that is observed behavior, not a
+  guarantee. A complete message whose records state no `stop_reason` is
+  partial.
+- **Time**: a request ends when its last block finished streaming, the
+  latest timestamp among its records; that is the end this metric
+  measures, not the end of the response. It starts at its `api-request`,
+  and `request_latency_ms` is the difference. Without that record the
+  start and latency stay `null`, and the request is partial with
+  `gap_reason = "missing_request_start"`; a file without any `api-request`
+  is imported the same way. `missing_result_event` never applies to this
+  source.
 - **Subagents**: records with `isSidechain = true` belong to a subagent that
   has no session of its own, so they are `run_tree` records of the Run they
   are imported into, as subagent messages are in the stream-json source.
   The session file and each subagent file are imported separately; records
   are keyed by native IDs, so they never collide.
-- **Claims**: a request claims its message in the whole data repo, as in the
-  stream-json source. The same message imported from a transcript and from
-  stream-json counts once.
+- **Claims**: a message and a tool call have one logical identity across the
+  Claude Code sources (architecture section 6.2), so the same message or
+  tool imported from a transcript and from stream-json or OTel is one
+  request or one tool call.
 - **Coverage**: the transcript does not record every API call of the
   process, so the usage it yields for a Run is a lower bound.
 - **Ranges**: identities do not depend on record positions, so a range
   only selects records. The range options are those of the stream-json
   source.
+
+Acceptance for the adapter:
+
+- One message with two blocks gives the same request count, tokens, end
+  and latency when the log is imported whole, cut after the first block
+  and then imported whole, and rebuilt into SQLite.
+- An attempt with evidence that names its failure, an attempt with only its
+  `api-request`, and a request that succeeds after a retry give a `failed`
+  attempt, an `incomplete` attempt and one succeeded request.
+- A transcript with and without `api-request` records is read as a
+  transcript, a stream-json log as stream-json, and a file mixing both
+  fails before writes.
+- A message and its tool call imported from stream-json and from a
+  transcript, in either order and after a rebuild, give one request, one
+  tool call that points to it and one usage; the transcript adds effort,
+  latency and the tool's request. Another Run that claims the same message
+  is rejected.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
@@ -264,7 +288,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
 | `claude_code_stream_json` | Native `session_id` | Event `uuid`; summaries by `uuid` and model; tools by `tool_use` ID | None (delta records) | Event positions (new) |
-| `claude_code_transcript` (new) | `sessionId` | Requests by `message.id`; failed requests by `api-request` ID; tools by `tool_use` ID | None (delta records) | Event positions (new) |
+| `claude_code_transcript` (new) | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | Event positions (new) |
 | `claude_code_otel` | Session attribute | `event_id`, else `message_id`, else logical record ordinal | Anchor and `start_time_unix_nano`, else `"0"` | Event positions (new) |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 
