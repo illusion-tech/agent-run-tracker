@@ -135,7 +135,11 @@ directories are rejected before any write. The layouts that `git init`,
 is asked (`src/git_dir.rs`) when a discovery variable such as `GIT_DIR` or
 `GIT_OBJECT_DIRECTORY` is set, the start passes through a symbolic link, the nearest `.git` is not a Git directory by Git's test, the repository
 sets `core.worktree`, sets `core.bare` to anything but false, or includes
-other configuration, or the walk would cross a file system boundary.
+other configuration, declares a repository format version above 1 or an
+extension other than `objectformat` (whether the Git on `PATH` supports it
+is for Git to say), or the walk would cross a file system boundary. A `.git`
+file and `commondir` are read as Git reads them: only the line terminators
+at the end are removed, so a path keeps its trailing spaces.
 
 - Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
 - Start creates the data root if needed, resolves links and `..`, and uses the resulting canonical path for both the JSONL and the pointer. Changing a link or removing the original working directory cannot redirect the active run. An optional `--data-repo` must still resolve to the saved directory.
