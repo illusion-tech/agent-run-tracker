@@ -44,7 +44,7 @@ fails before writes.
 | Native evidence | Stored data |
 | --- | --- |
 | `turn_context` | Configured effort and the fallback model for the matching turn. Requested and reported effort and request latency remain `null`. |
-| `token_usage_record` | One request delta per distinct response. Prefer its explicit model. A bare `gpt-*` model gains the `openai/` prefix in `model_id`. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
+| `token_usage_record` | One request delta per distinct response. Prefer its explicit model, recorded as written in `raw_model_id`. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
 | `event_msg` with `type = token_count` | A cumulative reading of `info.total_token_usage`. The part attributable to the admitted intervals contributes to the Run usage projection. |
 | `response_item` | `function_call` and `custom_tool_call` pair with their corresponding outputs by `call_id`, even out of order. The call position selects the tool. Its result may arrive beyond the upper bound. |
 | `response_item` with `type = web_search_call` | A search is associated with its native item ID when present. A record without an ID is counted by position. The search action stays private. Its start time is unknown. |
@@ -336,7 +336,7 @@ Acceptance for the adapter:
 Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` or `transcript.jsonl`).
 
 - **Input token normalization**: `PLANNER_RESPONSE.input_tokens` represents uncached fresh input tokens (excluding `cache_read_tokens`). The adapter computes `input_tokens = uncached_input + cache_read_tokens + cache_write_tokens` only when `uncached_input` is present (never promoting `cache_read_tokens` into a complete `input_tokens` total when `input_tokens` is missing), preserves `None` for unsplit fields (`cache_write_input_tokens`, `reasoning_output_tokens`), and marks `completeness = partial` (`gap_reason = "missing_usage"`) whenever either `input_tokens` or `output_tokens` is unknown.
-- **Model & effort normalization**: Splits known effort suffixes (e.g., `gemini-4-neon-medium` -> `model_id = "google/gemini-4-neon"`, `requested_effort = "medium"`) and tracks `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>` blocks (outside `<USER_REQUEST>`) in `USER_INPUT` for `configured_effort` while preserving decimal version numbers (e.g., `Gemini 2.5 Pro (High)`); `reported_effort` remains `None`.
+- **Model & effort**: Keeps `PLANNER_RESPONSE.model` as written in `raw_model_id` and takes `requested_effort` from a known effort suffix (e.g., `gemini-4-neon-medium` gives `requested_effort = "medium"`; reports name the model `google/gemini-4-neon`, architecture section 3.4). Tracks `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>` blocks (outside `<USER_REQUEST>`) in `USER_INPUT` for `configured_effort` while preserving decimal version numbers (e.g., `Gemini 2.5 Pro (High)`); `reported_effort` remains `None`.
 - **Second-level approximate request latency**: For `PLANNER_RESPONSE` turns with `tool_calls`, derives `ended_at_ms` and `request_latency_ms` from the earliest paired `GENERIC` step start timestamp. Final text-only turns without `tool_calls` leave `ended_at_ms` / `request_latency_ms` as `None` and mark `completeness = partial` (`gap_reason = "missing_response_end_timestamp"`).
 - **In-flight tail deferral & `--finalize`**: While a transcript is still growing, a trailing `PLANNER_RESPONSE` with missing `GENERIC` tool results is deferred rather than written as an immutable `dangling_tool` (preventing content conflicts or tool double-counting on subsequent re-imports). Pass `--finalize` only when the session has ended/aborted and no further log lines will be appended.
 - **Tool calls & `ui_status`**: Pairs `PLANNER_RESPONSE.tool_calls` positionally with following `GENERIC` steps, extracts `Created At` / `Completed At` timestamps and exit status while discarding all content/args, and retains UI status tools (`update_focus`, `update_steps`) under `tool_category = "ui_status"`.
@@ -379,13 +379,14 @@ Use the following checklist when implementing another adapter.
    - If the upstream format provides a genuinely globally unique event ID, use it.
    - Otherwise, anchor `ingest_event_id` to `(SOURCE_NAME, source_anchor, logical_record_ordinal)` using `AnchorResolver`. The anchor is the upstream conversation, thread or session ID, or `--source-anchor`. Never use a path, producer, byte offset or random value.
 3. **Derive entity primary keys from the record key**: `request_id` and `tool_call_id` are `RecordKey::entity(run_id)`, that is `{run_id}:` plus the key the record describes. Build keys with `identity::RecordKey`; never format them by hand, because free-text segments are escaped and numbers are canonical (architecture section 6.2).
-4. **Normalize token subsets**:
+4. **Keep the model name as upstream wrote it** in `raw_model_id`. Never add a provider or rewrite the name: reports derive the canonical model (architecture section 3.4), and the harness does not decide the provider.
+5. **Normalize token subsets**:
    - Enforce `cache_read_input_tokens <= input_tokens`, `cache_write_input_tokens <= input_tokens`, and `reasoning_output_tokens <= output_tokens`.
    - Never substitute `0` for unknown/missing metrics—leave them `None`.
-5. **Declare accurate `MetricMode` and `MetricScope`**:
+6. **Declare accurate `MetricMode` and `MetricScope`**:
    - Use `MetricMode::Delta` for per-request deltas and `MetricMode::CumulativeSnapshot` (with a complete `CounterStreamKey`) for running totals.
    - Distinguish `MetricScope::RunSelf` vs. `MetricScope::RunTree` if the harness spawns subagents.
-6. **Strip all sensitive content at parse time**: Never emit prompts, message text, tool arguments, stdout/stderr, absolute paths, secrets, or `billed_actual` costs—`check_public_redaction` will reject them.
-7. **Wire into CLI & Tests**:
+7. **Strip all sensitive content at parse time**: Never emit prompts, message text, tool arguments, stdout/stderr, absolute paths, secrets, or `billed_actual` costs—`check_public_redaction` will reject them.
+8. **Wire into CLI & Tests**:
    - Add the variant to `IngestCommand` and `CliAdapterKind` in `src/main.rs` (supporting both `art ingest <harness>` and `art ingest inspect <harness>`).
    - Add invariant tests in `tests/invariants.rs` covering idempotent re-import, token subset invariants, and redaction compliance.

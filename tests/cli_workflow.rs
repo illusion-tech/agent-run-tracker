@@ -467,7 +467,6 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             payload: EventPayload::RequestCompleted {
                 request_id: key.entity(run_id),
                 native_message_id: None,
-                model_id: "openai/gpt-5.4".to_string(),
                 raw_model_id: "gpt-5.4".to_string(),
                 effort: EffortTriple {
                     configured_effort: None,

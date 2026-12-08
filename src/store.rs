@@ -1,6 +1,6 @@
 //! JSONL 事实源写入与本地派生 SQLite（`telemetry.db`）幂等归并查询。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -152,7 +152,12 @@ pub struct TaskSummary {
     pub request_count_known: bool,
     /// 单次模型请求延迟是否已知（仅有运行级 API 耗时时为 `false`）。
     pub request_latency_known: bool,
+    /// Requests by canonical model ID and effective effort, as
+    /// `model[effort]` (`model::canonical`).
     pub effort_distribution: BTreeMap<String, usize>,
+    /// Model IDs of the requests that the model registry does not hold, in
+    /// order.
+    pub unregistered_models: Vec<String>,
     pub tool_logical_calls: usize,
     pub tool_total_attempts: u64,
     pub tool_cumulative_time_ms: u64,
@@ -174,6 +179,9 @@ pub struct GlobalSummary {
     pub total_requests: usize,
     pub total_tool_calls: usize,
     pub model_effort_requests: BTreeMap<String, usize>,
+    /// Model IDs of the requests that the model registry does not hold
+    /// (`model::canonical`), in order.
+    pub unregistered_models: Vec<String>,
 }
 
 /// 缺口与未解析提交诊断视图（`art report doctor`）。
@@ -218,7 +226,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 18;
+const CACHE_SCHEMA_VERSION: u32 = 19;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -238,6 +246,14 @@ const DERIVED_TABLES: &[&str] = &[
     "commit_links",
     "retired_records",
 ];
+
+/// Remember a model that the registry does not hold. A record that states
+/// no model is no unregistered model.
+fn note_unregistered(found: &mut BTreeSet<String>, model: &crate::model::ModelId) {
+    if !model.registered && model.id != crate::model::UNKNOWN {
+        found.insert(model.id.clone());
+    }
+}
 
 /// Drop every table, index, view and trigger of a cache, leaving an empty
 /// schema.
@@ -409,7 +425,10 @@ impl TelemetryDb {
                     native_message_id TEXT,
                     source TEXT NOT NULL DEFAULT '',
                     source_anchor TEXT,
-                    model_id TEXT NOT NULL,
+                    -- The model name as upstream wrote it: reports derive
+                    -- the canonical ID (`model::canonical`), so a change of
+                    -- those rules needs no rebuild.
+                    raw_model_id TEXT NOT NULL,
                     effective_effort TEXT,
                     scope TEXT NOT NULL,
                     metric_mode TEXT NOT NULL,
@@ -490,7 +509,7 @@ impl TelemetryDb {
                     PRIMARY KEY (run_id, original_oid)
                 );
                 CREATE TEMP VIEW IF NOT EXISTS projected_requests AS
-                    SELECT r.request_id, r.run_id, r.native_message_id, r.source, r.model_id,
+                    SELECT r.request_id, r.run_id, r.native_message_id, r.source, r.raw_model_id,
                            r.effective_effort, r.scope, r.metric_mode, r.completeness,
                            r.gap_reason, r.missing_initial_baseline, r.request_latency_ms,
                            r.run_api_duration_ms, r.cost_usd, r.input_tokens, r.cache_read_input_tokens,
@@ -1063,7 +1082,7 @@ impl TelemetryDb {
             EventPayload::RequestCompleted {
                 request_id,
                 native_message_id,
-                model_id,
+                raw_model_id,
                 effort,
                 request_latency_ms,
                 run_api_duration_ms,
@@ -1097,7 +1116,7 @@ impl TelemetryDb {
                     native_message_id: native_message_id.clone(),
                     source: provenance.source.clone(),
                     source_anchor,
-                    model_id: model_id.clone(),
+                    raw_model_id: raw_model_id.clone(),
                     effort: effort.effective().map(|(val, _)| val.to_owned()),
                     scope: scope_str(provenance.scope).to_owned(),
                     metric_mode: metric_mode_str(provenance.metric_mode).to_owned(),
@@ -1277,7 +1296,7 @@ impl TelemetryDb {
         self.conn
             .execute(
                 "INSERT INTO requests (
-                    request_id, run_id, native_message_id, source, source_anchor, model_id,
+                    request_id, run_id, native_message_id, source, source_anchor, raw_model_id,
                     effective_effort, scope, metric_mode, completeness, gap_reason,
                     missing_initial_baseline, request_latency_ms, run_api_duration_ms, cost_usd,
                     input_tokens, cache_read_input_tokens, cache_write_input_tokens,
@@ -1289,7 +1308,7 @@ impl TelemetryDb {
                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
                           ?30)
                 ON CONFLICT(request_id) DO UPDATE SET
-                    model_id = excluded.model_id,
+                    raw_model_id = excluded.raw_model_id,
                     effective_effort = excluded.effective_effort,
                     completeness = excluded.completeness,
                     gap_reason = excluded.gap_reason,
@@ -1301,7 +1320,7 @@ impl TelemetryDb {
                     fact.native_message_id,
                     fact.source,
                     fact.source_anchor,
-                    fact.model_id,
+                    fact.raw_model_id,
                     fact.effort,
                     fact.scope,
                     fact.metric_mode,
@@ -1773,9 +1792,9 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT model_id, COALESCE(effective_effort, 'unspecified'), COUNT(1)
+                "SELECT source, raw_model_id, COALESCE(effective_effort, 'unspecified'), COUNT(1)
                  FROM requests WHERE NOT (source = ?1 AND scope = 'run_self')
-                 GROUP BY model_id, COALESCE(effective_effort, 'unspecified')",
+                 GROUP BY source, raw_model_id, COALESCE(effective_effort, 'unspecified')",
             )
             .map_err(|err| format!("查询模型档位分布失败: {err}"))?;
         let rows = stmt
@@ -1783,13 +1802,20 @@ impl TelemetryDb {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? as usize,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? as usize,
                 ))
             })
             .map_err(|err| format!("读取模型档位分布失败: {err}"))?;
+        let mut unregistered_models = BTreeSet::new();
         for item in rows {
-            let (model, eff, count) = item.map_err(|err| format!("解析档位分布失败: {err}"))?;
-            model_effort_requests.insert(format!("{model}[{eff}]"), count);
+            let (source, raw, eff, count) =
+                item.map_err(|err| format!("解析档位分布失败: {err}"))?;
+            let model = crate::model::canonical(&source, &raw);
+            note_unregistered(&mut unregistered_models, &model);
+            *model_effort_requests
+                .entry(format!("{}[{eff}]", model.id))
+                .or_insert(0) += count;
         }
 
         Ok(GlobalSummary {
@@ -1801,6 +1827,7 @@ impl TelemetryDb {
             total_requests: model_effort_requests.values().sum(),
             total_tool_calls: total_tool_calls as usize,
             model_effort_requests,
+            unregistered_models: unregistered_models.into_iter().collect(),
         })
     }
 
@@ -1937,6 +1964,7 @@ impl TelemetryDb {
 
         let mut per_run_usage: HashMap<&str, RunUsage> = HashMap::new();
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
+        let mut unregistered_models: BTreeSet<String> = BTreeSet::new();
         let mut single_model_requests = 0usize;
         let mut run_level_usage_summaries = 0usize;
         let mut cumulative_turn_snapshots = 0usize;
@@ -1949,7 +1977,7 @@ impl TelemetryDb {
                 .conn
                 .prepare(
                     "SELECT source, native_message_id, scope, metric_mode, missing_initial_baseline,
-                            model_id, COALESCE(effective_effort, 'unspecified'),
+                            raw_model_id, COALESCE(effective_effort, 'unspecified'),
                             request_latency_ms, run_api_duration_ms, cost_usd,
                             input_tokens, cache_read_input_tokens, cache_write_input_tokens,
                             output_tokens, reasoning_output_tokens, gap_reason,
@@ -1969,7 +1997,7 @@ impl TelemetryDb {
                     let scope: String = row.get(2)?;
                     let metric_mode: String = row.get(3)?;
                     let missing_baseline: bool = row.get::<_, i64>(4)? != 0;
-                    let model_id: String = row.get(5)?;
+                    let raw_model_id: String = row.get(5)?;
                     let effort: String = row.get(6)?;
                     let request_latency_ms: Option<u64> =
                         row.get::<_, Option<i64>>(7)?.map(|v| v as u64);
@@ -2025,7 +2053,7 @@ impl TelemetryDb {
                         scope,
                         metric_mode,
                         missing_baseline,
-                        model_id,
+                        raw_model_id,
                         effort,
                         request_latency_ms,
                         run_api_duration_ms,
@@ -2047,7 +2075,7 @@ impl TelemetryDb {
                     scope,
                     metric_mode,
                     missing_baseline,
-                    model_id,
+                    raw_model_id,
                     effort,
                     request_latency_ms,
                     run_api_duration_ms,
@@ -2094,8 +2122,10 @@ impl TelemetryDb {
                         run_has_missing_baseline.insert(r.run_id.as_str());
                     }
                     if !desktop_summary {
+                        let model = crate::model::canonical(&source, &raw_model_id);
+                        note_unregistered(&mut unregistered_models, &model);
                         *effort_distribution
-                            .entry(format!("{model_id}[{effort}]"))
+                            .entry(format!("{}[{effort}]", model.id))
                             .or_insert(0) += 1;
                     }
                 }
@@ -2312,6 +2342,7 @@ impl TelemetryDb {
             request_count_known,
             request_latency_known,
             effort_distribution,
+            unregistered_models: unregistered_models.into_iter().collect(),
             tool_logical_calls,
             tool_total_attempts,
             tool_cumulative_time_ms,
@@ -2383,7 +2414,7 @@ struct RequestFact {
     native_message_id: Option<String>,
     source: String,
     source_anchor: Option<String>,
-    model_id: String,
+    raw_model_id: String,
     effort: Option<String>,
     scope: String,
     metric_mode: String,

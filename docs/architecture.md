@@ -31,6 +31,7 @@ src/
 ├── cache_layouts.rs   # Earlier cache layouts, generated from the Git history of ART
 ├── counter.rs         # Pure attribution of cumulative counter growth to readings
 ├── layout.rs          # Data-repo layout, business repos and section directories
+├── model.rs           # Canonical model IDs of reports, from the model registry
 ├── fs_atomic.rs       # Atomic file replacement and the operating-system ingest lock
 └── validate.rs        # Full data-repository validator over the shared rule set
 ```
@@ -96,6 +97,45 @@ run declarations with distinct request and tool gaps for all reports.
 Tool executions report two distinct durations:
 - **`tool_cumulative_time_ms`**: Sum of `(ended_at_ms - started_at_ms)` across all tool calls.
 - **`tool_active_time_ms`**: Union of overlapping `[started_at_ms, ended_at_ms]` intervals so parallel tool calls do not inflate active wall time.
+
+### 3.4 Model IDs (`model.rs`)
+
+A request record keeps the model name as upstream wrote it, in
+`raw_model_id`, and nothing derived from it. Records are compared on what
+they hold (section 6.2), so a derived name in a record would make a
+re-import conflict with an earlier one whenever the rules or the registry
+change. Reports derive the model instead, each time they are built, and
+the projection cache stores the upstream name, so a change of the rules
+needs no rebuild.
+
+The provider is a property of the model, not of the harness: Claude Code,
+Codex and Antigravity can all reach models of other providers. A report
+names each request by `model::canonical(source, raw_model_id)`, which
+compares names in ASCII lowercase and takes, in order:
+
+1. the ID that the model registry holds under that name, in the registry's
+   spelling;
+2. the target of a registered alias, such as `claude-opus-5.5`;
+3. a name that already names its provider, as it is;
+4. the one registered ID whose model part is the name, such as
+   `anthropic/claude-opus-5-5` for `claude-opus-5-5`;
+5. when only one registered provider uses the name's leading family token
+   (`claude`, `gpt`, `kimi`), that provider and the name, unregistered;
+6. else the name itself, unregistered.
+
+Only Antigravity appends an effort level to a model name
+(`gemini-4-neon-medium`); for its records the suffix is removed first, and
+the adapter records it as `requested_effort`. A record that states no model
+is `unknown`. Report keys are `model[effort]`, and `unregistered_models`
+lists the models that the registry does not hold, such as a harness's own
+name for an internal call (`codex-auto-review`); whether such a model is
+acceptable is the consumer's decision.
+
+The registry is `data/model-registry.json`: canonical IDs taken from
+models.dev (MIT), local registrations and aliases, each with its source. It
+is the file that LaneFlow keeps in `xtask/data/model-registry.json`, copied
+unchanged; refresh it by copying LaneFlow's file. A registry change changes
+reports only, never records.
 
 ## 4. Redaction Gate (`redaction.rs`)
 

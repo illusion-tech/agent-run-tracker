@@ -10,8 +10,8 @@
 //!   保证 `cache_read_input_tokens <= input_tokens` 与 `cache_write_input_tokens <= input_tokens`。
 //! - `cache_write_input_tokens` 与 `reasoning_output_tokens` 在当前转录格式中未拆分时严格保留 `None`，
 //!   绝不填 `0`。
-//! - `model_id` 与 `effort` 归一化：从 `PLANNER_RESPONSE.model`（如 `gemini-4-neon-medium`）
-//!   拆出 `requested_effort` 并将基础模型名规范化为 `provider/model`（如 `google/gemini-4-neon`）；
+//! - 模型与 `effort`：`raw_model_id` 保留 `PLANNER_RESPONSE.model` 原文（如 `gemini-4-neon-medium`），
+//!   从其档位后缀取 `requested_effort`；规范模型 ID 由报告按 [`crate::model::canonical`] 推导。
 //!   同时追踪 `USER_INPUT` 中 `<USER_SETTINGS_CHANGE>` 的 `Model Selection` 以填充 `configured_effort`。
 //! - `request_latency_ms` 采用秒级近似：对包含 `tool_calls` 的 `PLANNER_RESPONSE`，以紧随其后的首个
 //!   `GENERIC` 工具步骤的开始时间作为响应结束时刻；无工具调用的末轮无结束时间戳，保留 `None`
@@ -38,8 +38,6 @@ use crate::schema::{
 
 pub const SOURCE_NAME: &str = ANTIGRAVITY;
 pub const ADAPTER_VERSION: &str = "antigravity-transcript-0.2";
-
-const KNOWN_EFFORT_SUFFIXES: &[&str] = &["minimal", "medium", "xhigh", "high", "low"];
 
 /// 长会话按 `PLANNER_RESPONSE` 请求步骤切分导入范围与尾部最终化策略的可选配置。
 ///
@@ -343,7 +341,9 @@ pub fn parse_antigravity_jsonl_with_filter(
                     .clone()
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| "unknown".to_string());
-                let (model_id, requested_effort) = normalize_model_and_effort(&raw_model_id);
+                let requested_effort = crate::model::split_antigravity_effort(&raw_model_id)
+                    .1
+                    .map(str::to_owned);
 
                 // 仅当基本未缓存输入分量 `input_tokens` 已知时，才可构造完整输入总量；
                 // 若 `input_tokens` 缺失，绝不将 `cache_read_tokens` 子集充当完整总量。
@@ -428,7 +428,6 @@ pub fn parse_antigravity_jsonl_with_filter(
                         // Antigravity 转录无跨文件全局原生消息 ID，保持 None 以依赖
                         // (run_id, request_id) / ingest_event_id 独立身份，避免多来源同 step_index 碰撞。
                         native_message_id: None,
-                        model_id,
                         raw_model_id,
                         effort: EffortTriple {
                             configured_effort: active_configured_effort.clone(),
@@ -579,52 +578,6 @@ pub fn parse_antigravity_jsonl_with_filter(
     Ok(events)
 }
 
-/// 将 Antigravity 原生模型字符串拆分为规范 `model_id` 与 `requested_effort`。
-///
-/// 示例：
-/// - `gemini-4-neon-medium` -> `("google/gemini-4-neon", Some("medium"))`
-/// - `google/gemini-4-neon-high` -> `("google/gemini-4-neon", Some("high"))`
-/// - `gemini-4-neon` -> `("google/gemini-4-neon", None)`
-/// - `claude-sonnet-4-5-high` -> `("anthropic/claude-sonnet-4-5", Some("high"))`
-pub fn normalize_model_and_effort(raw_model: &str) -> (String, Option<String>) {
-    let trimmed = raw_model.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
-        return ("unknown".to_string(), None);
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    let mut base = lower.as_str();
-    let mut effort: Option<String> = None;
-
-    for &suffix in KNOWN_EFFORT_SUFFIXES {
-        if let Some(stripped) = base.strip_suffix(suffix).and_then(|s| s.strip_suffix('-'))
-            && !stripped.is_empty()
-        {
-            base = stripped;
-            effort = Some(suffix.to_string());
-            break;
-        }
-    }
-
-    let canonical = if base.contains('/') {
-        base.to_string()
-    } else if base.starts_with("gemini-") || base.starts_with("gemma-") {
-        format!("google/{base}")
-    } else if base.starts_with("claude-") {
-        format!("anthropic/{base}")
-    } else if base.starts_with("gpt-")
-        || base.starts_with("o1")
-        || base.starts_with("o3")
-        || base.starts_with("o4")
-    {
-        format!("openai/{base}")
-    } else {
-        base.to_string()
-    };
-
-    (canonical, effort)
-}
-
 /// 仅从 `USER_INPUT.content` 明确的系统 `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>`
 /// 块中提取 `Model Selection` 的显式 effort 档位（跳过 `<USER_REQUEST>...</USER_REQUEST>` 正文）。
 ///
@@ -675,7 +628,7 @@ fn extract_configured_effort_change(content: &str) -> Option<Option<String>> {
                 let after = &target[open + 1..];
                 let close = after.find(')')?;
                 let candidate = after[..close].trim().to_ascii_lowercase();
-                if KNOWN_EFFORT_SUFFIXES.contains(&candidate.as_str()) {
+                if crate::model::ANTIGRAVITY_EFFORT_SUFFIXES.contains(&candidate.as_str()) {
                     Some(candidate)
                 } else {
                     None

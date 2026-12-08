@@ -327,8 +327,8 @@ baseline and pending-tool rules.
 
 ### Reporting & Diagnostics (`art report`)
 
-- `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution, logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown.
-- `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution. `total_tasks` counts distinct nonempty task IDs across runs and synced PRs.
+- `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution keyed by canonical model ID with `unregistered_models` (architecture section 3.4), logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown.
+- `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution, keyed by canonical model ID, with `unregistered_models`. `total_tasks` counts distinct nonempty task IDs across runs and synced PRs.
 - `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) and PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task).
 
 A partial request or logical tool call makes the Run's effective coverage

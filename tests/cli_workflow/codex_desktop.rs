@@ -145,7 +145,7 @@ fn desktop_response_and_its_snapshot_count_once_on_import_and_rebuild() {
         .iter()
         .find(|ev| ev["event_type"] == "request_completed")
         .unwrap();
-    assert_eq!(request["model_id"], "demo");
+    assert_eq!(request["raw_model_id"], "demo");
     assert_eq!(request["effort"]["configured_effort"], "high");
     assert!(request["effort"]["requested_effort"].is_null());
     assert!(request["effort"]["reported_effort"].is_null());
@@ -2444,7 +2444,7 @@ fn desktop_metadata_revision_is_written_once_across_producers() {
             .collect::<Vec<_>>()
     };
     assert_eq!(requests().len(), 2, "{revised}");
-    assert_eq!(requests()[1]["model_id"], "demo");
+    assert_eq!(requests()[1]["raw_model_id"], "demo");
     let again = test.json(&options(IMPORT, &["--producer-id", "machine-c"]));
     assert_eq!(requests().len(), 2, "{again}");
     test.json(&["run", "end", "--status", "succeeded"]);
