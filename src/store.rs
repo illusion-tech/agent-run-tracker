@@ -224,7 +224,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 15;
+const CACHE_SCHEMA_VERSION: u32 = 16;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -236,6 +236,7 @@ const DERIVED_TABLES: &[&str] = &[
     "projection_state",
     "counter_observations",
     "unit_facts",
+    "context_unit_times",
     "anchor_evidence",
     "runs",
     "requests",
@@ -366,6 +367,10 @@ impl TelemetryDb {
                 );
                 CREATE INDEX IF NOT EXISTS counter_observations_by_stream
                     ON counter_observations (stream_key_json);
+                -- Readings that still wait for the time of their unit: a
+                -- time fact looks up only these.
+                CREATE INDEX IF NOT EXISTS counter_observations_untimed
+                    ON counter_observations (run_id, unit) WHERE order_ms IS NULL;
                 CREATE TABLE IF NOT EXISTS unit_facts (
                     ingest_event_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
@@ -375,6 +380,16 @@ impl TelemetryDb {
                 );
                 CREATE INDEX IF NOT EXISTS unit_facts_by_unit
                     ON unit_facts (run_id, unit);
+                -- The times of units that hold counter readings of another
+                -- business repository, which order those readings only.
+                CREATE TABLE IF NOT EXISTS context_unit_times (
+                    ingest_event_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    unit TEXT NOT NULL,
+                    ended_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS context_unit_times_by_unit
+                    ON context_unit_times (run_id, unit);
                 CREATE TABLE IF NOT EXISTS anchor_evidence (
                     run_id TEXT NOT NULL,
                     record_id TEXT NOT NULL,
@@ -688,6 +703,9 @@ impl TelemetryDb {
                         COALESCE(order_ms, (
                             SELECT MAX(json_extract(u.fact_json, '$.ended_at_ms'))
                             FROM unit_facts u WHERE u.run_id = c.run_id AND u.unit = c.unit
+                        ), (
+                            SELECT MAX(x.ended_at_ms) FROM context_unit_times x
+                            WHERE x.run_id = c.run_id AND x.unit = c.unit
                         )),
                         fresh, completeness,
                         gap_reason, input_tokens, cache_read_input_tokens,
@@ -1697,6 +1715,11 @@ impl TelemetryDb {
         let text = fs::read_to_string(file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
         let mut invalid = Vec::new();
+        // A reading that states no time of its own is ordered by the time
+        // its unit states in another record of the same file, as it is in
+        // the repository that owns it.
+        let mut timed: Vec<(usize, EventEnvelope, String, i64)> = Vec::new();
+        let mut units: HashSet<(String, String)> = HashSet::new();
         for (idx, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -1705,6 +1728,17 @@ impl TelemetryDb {
             let ev: EventEnvelope = serde_json::from_str(line).map_err(|err| {
                 format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
             })?;
+            let unit = Unit::of(&ev).map(|unit| unit.key());
+            if let (
+                Some(unit),
+                EventPayload::RequestCompleted {
+                    ended_at_ms: Some(at),
+                    ..
+                },
+            ) = (&unit, &ev.payload)
+            {
+                timed.push((idx, ev.clone(), unit.clone(), *at));
+            }
             // Only readings of these streams matter, and a cumulative record
             // of no known stream may be one of them.
             let class = crate::rules::counter_class(&ev);
@@ -1727,13 +1761,35 @@ impl TelemetryDb {
                         counter_stream: Some(key),
                         ..
                     },
-                ) => self.observe_counter(&ev, key, None)?,
+                ) => {
+                    self.observe_counter(&ev, key, None)?;
+                    if let Some(unit) = unit {
+                        units.insert((ev.run_id.clone(), unit));
+                    }
+                }
                 _ => invalid.push(format!(
                     "{} 第 {} 行的累计记录没有有效的计数流键",
                     file.display(),
                     idx + 1
                 )),
             }
+        }
+        for (idx, ev, unit, at) in timed {
+            let key = (ev.run_id.clone(), unit);
+            if !units.contains(&key) {
+                continue;
+            }
+            if let Err(err) = admit(&ev, file, idx + 1) {
+                invalid.push(err);
+                continue;
+            }
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO context_unit_times (ingest_event_id, run_id, unit, ended_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![ev.ingest_event_id, key.0, key.1, at],
+                )
+                .map_err(|err| format!("记录上下文单元时间失败: {err}"))?;
         }
         Ok(invalid)
     }

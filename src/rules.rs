@@ -460,19 +460,19 @@ fn summary_record_shape(event: &EventEnvelope, key: Option<&RecordKey>, out: &mu
             "按模型的摘要记录声明的模型必须与其身份中的模型一致",
         ));
     }
-    let counter_model = counter_stream
-        .as_deref()
-        .map(|key| key.dimensions_canonical.get("model"));
-    let counter_fits = match (part, counter_model) {
-        (SummaryPart::ModelTotal(model), Some(Some(dim))) => dim == model,
-        (SummaryPart::ModelTotal(_), _) => false,
-        (_, Some(Some(_))) => false,
-        _ => true,
+    // A running total reads exactly the canonical counter of its part in
+    // its session; any other summary record reads no counter.
+    let expected = event
+        .source_anchor()
+        .and_then(|anchor| part.counter_stream(anchor));
+    let fits = match &expected {
+        Some(key) => counter_stream.as_deref() == Some(key),
+        None => !part.is_cumulative() && counter_stream.is_none(),
     };
-    if !counter_fits {
+    if !fits {
         out.push(Violation::new(
             "invalid_unit_record",
-            "模型累计记录的计数流维度必须与其身份中的模型一致，其他摘要记录不得带模型维度",
+            "累计摘要记录的计数流键必须与其部分和会话决定的规范键完全一致，其他摘要记录不得带计数流",
         ));
     }
     let stated = crate::observation_unit::disclosed(event)

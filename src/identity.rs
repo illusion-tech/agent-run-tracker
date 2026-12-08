@@ -13,7 +13,7 @@
 use std::fmt;
 
 use crate::run_id::validate_run_id;
-use crate::schema::{EventEnvelope, EventPayload, MetricMode};
+use crate::schema::{CounterStreamKey, EventEnvelope, EventPayload, MetricMode};
 
 pub const CODEX_CLI: &str = "codex_cli_jsonl";
 pub const CODEX_DESKTOP: &str = "codex_desktop_jsonl";
@@ -301,6 +301,31 @@ impl SummaryPart {
     /// Whether records of this part are cumulative readings of a counter.
     pub fn is_cumulative(&self) -> bool {
         matches!(self, Self::ModelTotal(_) | Self::CostTotal)
+    }
+
+    /// The canonical counter stream that a record of this part reads in the
+    /// session `anchor`: the running totals of one model, or the total cost
+    /// of the call. The adapter writes it and the rule set checks it with
+    /// this one function. `None` for a part that is no cumulative reading.
+    pub fn counter_stream(&self, anchor: &str) -> Option<CounterStreamKey> {
+        let mut dims = std::collections::BTreeMap::new();
+        let metric = match self {
+            Self::ModelTotal(model) => {
+                dims.insert("model".to_owned(), model.clone());
+                "claude_code.result.model_usage"
+            }
+            Self::CostTotal => "claude_code.result.total_cost",
+            _ => return None,
+        };
+        Some(CounterStreamKey {
+            source: CLAUDE_STREAM.to_owned(),
+            source_anchor: anchor.to_owned(),
+            scope: "run_tree".to_owned(),
+            owner_id: anchor.to_owned(),
+            metric_name: metric.to_owned(),
+            dimensions_canonical: dims,
+            counter_start_time: "0".to_owned(),
+        })
     }
 
     fn segments(&self) -> Vec<String> {

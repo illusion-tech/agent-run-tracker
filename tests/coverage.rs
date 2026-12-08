@@ -2665,13 +2665,37 @@ fn a_running_total_reads_the_counter_of_the_model_it_names() {
     let records = requests(log(&a, None, &[&summary]));
     let is_b = |e: &EventEnvelope| e.ingest_event_id.contains("model_total:B");
     type Edit = fn(&mut EventPayload);
-    let edits: [(&str, Edit); 2] = [
-        ("counter of another model", |payload| {
-            if let EventPayload::RequestCompleted { counter_stream, .. } = payload {
-                let key = counter_stream.as_mut().unwrap();
-                key.dimensions_canonical
-                    .insert("model".to_owned(), "A".to_owned());
+    fn key(payload: &mut EventPayload) -> &mut agent_run_tracker::schema::CounterStreamKey {
+        match payload {
+            EventPayload::RequestCompleted { counter_stream, .. } => {
+                counter_stream.as_mut().unwrap()
             }
+            _ => unreachable!(),
+        }
+    }
+    let edits: [(&str, Edit); 8] = [
+        ("counter of another model", |payload| {
+            key(payload)
+                .dimensions_canonical
+                .insert("model".to_owned(), "A".to_owned());
+        }),
+        ("metric of the total cost", |payload| {
+            "claude_code.result.total_cost".clone_into(&mut key(payload).metric_name);
+        }),
+        ("another source", |payload| {
+            "claude_code_otel".clone_into(&mut key(payload).source);
+        }),
+        ("another anchor", |payload| {
+            "other".clone_into(&mut key(payload).source_anchor);
+        }),
+        ("another owner", |payload| {
+            "other".clone_into(&mut key(payload).owner_id);
+        }),
+        ("another scope", |payload| {
+            "run_self".clone_into(&mut key(payload).scope);
+        }),
+        ("a stated start", |payload| {
+            "1".clone_into(&mut key(payload).counter_start_time);
         }),
         ("record of another model", |payload| {
             if let EventPayload::RequestCompleted { model_id, .. } = payload {
@@ -2764,4 +2788,196 @@ fn a_reading_between_two_others_never_lowers_a_cost() {
         cost(&[0.0, 0.000_000_001, 0.000_000_002]),
         0.000_000_001
     ));
+}
+
+#[test]
+fn an_unrelated_zero_reading_never_adds_a_child_its_parent_covers() {
+    let (p, c, r) = (run(100), run(101), run(102));
+    let head = [
+        started(&p, "t"),
+        started_under(&c, Some(&p), "t"),
+        started(&r, "t"),
+    ];
+    let line = |uuid, session, deltas: Option<&str>, total_cost| {
+        Summary {
+            uuid,
+            session: Some(session),
+            second: 5,
+            deltas,
+            total_cost,
+            ..Summary::default()
+        }
+        .line()
+    };
+    let parent_deltas = models(&[("m", Some((10, 2)), Some(2.0))]);
+    let child_deltas = models(&[("m", Some((7, 1)), Some(1.0))]);
+    for child_session in ["P", "C"] {
+        let parent = requests(log(
+            &p,
+            None,
+            &[&line("RP", "P", Some(&parent_deltas), None)],
+        ));
+        let child = requests(log(
+            &c,
+            None,
+            &[&line("RC", child_session, Some(&child_deltas), None)],
+        ));
+        let before = project(&[&head, &parent, &child]);
+        assert_eq!(observed(&before), (Some(10), Some(2)), "{child_session}");
+        let zero = requests(log(&r, None, &[&line("RZ", "Z", None, Some(0.0))]));
+        let after = project(&[&head, &parent, &child, &zero]);
+        assert_eq!(observed(&after), (Some(10), Some(2)), "{child_session}");
+        assert!(near(after.observed_estimated_cost_usd, 2.0), "{after:?}");
+    }
+}
+
+#[test]
+fn deltas_without_a_session_never_add_to_a_named_running_total() {
+    let a = run(103);
+    let head = [started(&a, "t")];
+    let zero = models(&[("m", Some((0, 0)), Some(0.0))]);
+    let grown = models(&[("m", Some((10, 2)), Some(2.0))]);
+    let line = |uuid, session, second, deltas, totals| {
+        Summary {
+            uuid,
+            session,
+            second,
+            deltas,
+            totals,
+            ..Summary::default()
+        }
+        .line()
+    };
+    let opening = line("R0", Some("S"), 1, None, Some(&zero));
+    let closing = line("R2", Some("S"), 3, None, Some(&grown));
+    let task = |session| {
+        let middle = line("R1", session, 2, Some(&grown), None);
+        project(&[
+            &head,
+            &requests(log(&a, None, &[&opening, &closing])),
+            &requests(log(&a, None, &[&middle])),
+        ])
+    };
+    let unnamed = task(None);
+    assert_eq!(observed(&unnamed), (Some(10), Some(2)));
+    assert!(
+        near(unnamed.observed_estimated_cost_usd, 2.0),
+        "{unnamed:?}"
+    );
+    let named = task(Some("S"));
+    assert_eq!(observed(&named), (Some(10), Some(2)));
+    let other = task(Some("T"));
+    assert_eq!(observed(&other), (Some(20), Some(4)));
+}
+
+#[test]
+fn a_cache_of_the_previous_layout_is_rebuilt_in_place() {
+    let a = run(104);
+    let head = [started(&a, "t")];
+    let line = |uuid, second, turn| {
+        Summary {
+            uuid,
+            session: Some("S"),
+            second,
+            turn: Some(turn),
+            api: Some(17),
+            ..Summary::default()
+        }
+        .line()
+    };
+    let batch = requests(log(
+        &a,
+        None,
+        &[&line("R1", 1, (7, 3)), &line("R2", 2, (5, 1))],
+    ));
+    let dir = temp("previous-layout");
+    let path = dir.join("art.sqlite");
+    {
+        let mut db = TelemetryDb::open(&path).unwrap();
+        db.ingest_events(&head).unwrap();
+        db.ingest_events(&batch).unwrap();
+    }
+    // The previous layout had no unit column for counter readings.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX counter_observations_untimed;
+             ALTER TABLE counter_observations DROP COLUMN unit;
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+    let mut db = TelemetryDb::open(&path).unwrap();
+    db.ingest_events(&head).unwrap();
+    db.ingest_events(&batch).unwrap();
+    let s = db.task_summary("t").unwrap();
+    assert_eq!(observed(&s), (Some(12), Some(4)));
+}
+
+#[test]
+fn a_time_in_another_copy_orders_a_reading_of_another_repository() {
+    let (a, b) = (run(105), run(106));
+    let zero = models(&[("m", Some((0, 0)), Some(0.0))]);
+    let ten = models(&[("m", Some((10, 2)), Some(2.0))]);
+    let at = |uuid: &str, second: u32, totals: &str, cost: f64, timed: bool| {
+        let time = if timed {
+            format!(r#""written_at":"2026-12-03T12:00:{second:02}.000Z","#)
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{{"type":"result","uuid":"{uuid}",{time}"session_id":"S","modelUsage":{totals},"total_cost_usd":{cost}}}"#
+        )
+    };
+    let time_only =
+        r#"{"type":"result","uuid":"U3","session_id":"S","written_at":"2026-12-03T12:00:03.000Z"}"#;
+    let local = requests(log(
+        &a,
+        None,
+        &[
+            &at("U1", 1, &zero, 0.0, true),
+            &at("U2", 2, &ten, 2.0, true),
+        ],
+    ));
+    let together = requests(log(&b, None, &[&at("U3", 3, &ten, 2.0, true)]));
+    let untimed = requests(log(&b, None, &[&at("U3", 3, &ten, 2.0, false)]));
+    let time = requests(log(&b, None, &[time_only]));
+    for (label, batches) in [
+        ("together", vec![&together]),
+        ("split", vec![&untimed, &time]),
+        ("time first", vec![&time, &untimed]),
+    ] {
+        let root = temp(&format!("context-time-{label}"));
+        append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
+        append(&root, "demo", &a, &local).unwrap();
+        append(&root, "other", &b, &[started(&b, "u")]).unwrap();
+        for batch in batches {
+            append(&root, "other", &b, batch).unwrap();
+        }
+        let s = load(&root);
+        assert_eq!(observed(&s), (Some(10), Some(2)), "{label}");
+        assert!(near(s.observed_estimated_cost_usd, 2.0), "{label}: {s:?}");
+    }
+}
+
+#[test]
+fn a_time_looks_up_only_the_readings_that_wait_for_it() {
+    let dir = temp("untimed-index");
+    let path = dir.join("art.sqlite");
+    drop(TelemetryDb::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT DISTINCT stream_key_json FROM counter_observations
+             WHERE run_id = ?1 AND unit = ?2 AND order_ms IS NULL",
+        )
+        .unwrap()
+        .query_map(["r", "u"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("counter_observations_untimed")),
+        "{plan:?}"
+    );
 }
