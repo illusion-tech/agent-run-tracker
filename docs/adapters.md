@@ -156,17 +156,25 @@ bodies are excluded. Source parse errors omit the raw input and filename.
 ### 1.2 Claude Code (`src/adapters/claude_code.rs`)
 
 Claude Code is imported only from its session transcript, described
-below. `art ingest claude-code` reads a file as a transcript when one of
-its records carries the transcript envelope, or when none of its records is
-foreign to the transcript (a transcript that holds only `api-request`
-records so far is still one). Any other file, such as a stream-json or
-OTel export, fails before writes with `unsupported_claude_code_log`. ART
-reads neither stream-json nor OTel records; Claude Code telemetry export is
-designed separately.
+below. `art ingest claude-code` and `art ingest inspect claude-code` read a
+file as a transcript only when every record belongs to the transcript
+(below). A file with a record of another format, such as a stream-json or
+OTel export or a log of another harness, fails before writes with
+`unsupported_claude_code_log`, or with `mixed_transcript_records` when
+transcript records that name their session are in it too; the diagnostic
+names the offset and `type` of the first such record. ART reads neither
+stream-json nor OTel records; Claude Code telemetry export is designed
+separately.
 
 - **Input categories**: Claude Code reports input in three disjoint categories and never an input total. The adapter records only what upstream discloses: `uncached_input_tokens`, `cache_read_input_tokens` and `cache_write_input_tokens`, with `input_tokens` absent. The projection derives the input total under the partition semantics of the source (architecture sections 3.2 and 6.3), so a derived total is never attributed as if it had been disclosed.
 - **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind.
-- **Retired sources**: earlier versions also wrote records of the sources `claude_code_stream_json` and `claude_code_otel`; a transcript could be read as stream-json. These records are no longer read. Appending to a Run file that holds one, validating it or projecting it fails with `retired_source`, naming the record. The diagnostic asks to delete from that Run file the lines whose `ingest_event_id` starts with the retired source and to collect the Run again from its original session transcript; the Run keeps its lifecycle records. As with `unsupported_schema_version`, records of an earlier contract are not converted.
+- **Retired sources**: earlier versions also wrote records of the sources `claude_code_stream_json` and `claude_code_otel`; a transcript could be read as stream-json. ART no longer writes or reads them, and never converts them. A retired record is one whose `ingest_event_id` names a retired source, or anchor evidence for such a record. It stays in its Run file, is never read as usage and declares that its Run's usage is missing:
+  - the writer refuses a new retired record (`retired_source`), while a Run file that holds some accepts appends as any other;
+  - `art validate` applies to it only the rules every line obeys (event version, redaction, Run, unique identity), and lists it as a notice, not an error;
+  - it claims only its own identity, joins no anchor and is no counter reading, so it never changes a report of its own or of another business repository;
+  - its Run has the coverage gap `retired_source`: it is no complete Run, its tree's exact totals are unknown, and the report warns with the number of such records and their source.
+
+  Nothing needs to be deleted. Importing the original session transcript and its subagent files into the same Run restores the observed usage, and the retired records keep counting for nothing. A Run whose transcript is lost or written by an engine older than 2.1.335 stays as it is: its usage is reported as unknown, never as a complete zero.
 
 ### Claude Code session transcript
 
@@ -177,20 +185,25 @@ uses: Desktop and the interactive CLI both write it.
 Claude Code writes one session transcript per session, plus one file per
 subagent under the session's `subagents/` directory. Desktop and the CLI
 write the same format. `art ingest claude-code` recognizes it as the
-source `claude_code_transcript`, version `claude-code-transcript-0.1`, by
-its envelope: `user` and `assistant` records that carry `sessionId`, `uuid`
-and `parentUuid`. Whether `api-request` records are present plays no part.
-A file that mixes this envelope with stream-json or OTel records fails
-before writes with `mixed_transcript_records`, judged record by record:
-every transcript record that has a `uuid` also has `sessionId`, so a record
-with a `uuid` and no `sessionId` is foreign, as is a `user` or `assistant`
-record without the envelope. A record that has neither, such as a file
-history entry, belongs to the transcript.
+source `claude_code_transcript`, version `claude-code-transcript-0.1`,
+judged record by record. A record belongs to the transcript when it has a
+`type`, names no `session_id` and carries `sessionId`; a `user` or
+`assistant` record also carries `uuid` and `parentUuid`. The file history
+entries (`file-history-snapshot`, `file-history-delta`) are the only
+transcript records without `sessionId`, and they carry no `uuid`. Every
+other record is foreign (section 1.2). Supported engines write no other
+record without `sessionId`; a record type that a later engine adds without
+it fails with a diagnostic naming its type rather than being read
+silently. A file that holds only file history entries so far is a
+transcript and publishes nothing yet. Whether `api-request` records are
+present plays no part.
 
 ART serves LaneFlow and supports the engines LaneFlow runs, not every
 release: the supported range starts at Claude Code engine 2.1.335. A file
-whose `user` or `assistant` records name an older engine in `version` fails
-before writes with `unsupported_engine_version`. Older engines wrote
+with any record that names an older engine in `version`, whatever its
+type, fails before writes with `unsupported_engine_version`: an
+`api-request` alone is enough to publish an attempt. A record that names no
+engine is held to nothing. Older engines wrote
 messages while they streamed and could leave usage short of the final
 count, which this contract does not model.
 
@@ -216,7 +229,7 @@ declares.
 
 | Native evidence | Stored data |
 | --- | --- |
-| `assistant` records sharing one `message.id` | One request, keyed by `message.id`, which is also `native_message_id`. Each record holds one content block and is dated when that block finished streaming. Usage and `stop_reason` come from the records of the message; the four input and output categories map as in the stream-json source. |
+| `assistant` records sharing one `message.id` | One request, keyed by `message.id`, which is also `native_message_id`. Each record holds one content block and is dated when that block finished streaming. Usage and `stop_reason` come from the records of the message; upstream `usage.input_tokens` is uncached input only and maps to `uncached_input_tokens`, `cache_creation_input_tokens` maps to `cache_write_input_tokens`, and `cache_read_input_tokens` and `output_tokens` keep their names (section 1.2, input categories). |
 | `api-request` | Optional. When present, the start of the request whose messages name it in `requestRef`, and `requested_effort` from `params.output_config.effort`. |
 | `assistant.effort` | `configured_effort`. `perTurnEffort` stays unmapped until its meaning is known, and `reported_effort` stays `null`. |
 | `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. A tool may start, and its result may be written, before the later blocks of its message. It is published with that request once its result exists, never before it, so a written tool always has its request; with `--finalize`, a tool without a result is published with status `unknown`. |
@@ -282,17 +295,21 @@ Acceptance for the adapter:
   message publishes, with `--finalize`, one partial request that keeps the
   observed usage as a lower bound.
 - A transcript file that names an engine older than 2.1.335 fails before
-  writes with `unsupported_engine_version`.
+  writes with `unsupported_engine_version`, also when an `api-request` is
+  its only record, with or without `--finalize`; the same record of 2.1.335
+  gives one unanswered attempt with `--finalize`.
 - An attempt with evidence that names its failure, an attempt with only its
   `api-request`, and a request that succeeds after a retry give a `failed`
   attempt, an `incomplete` attempt and one succeeded request.
 - A transcript with and without `api-request` records is read as a
-  transcript, a stream-json log fails with `unsupported_claude_code_log`,
-  and a file mixing both,
-  even one `user` or `assistant` record without the envelope or one record
-  with a `uuid` and no `sessionId`, fails before writes. A file history
-  entry after the last block of a message is accepted and publishes
-  nothing for it without `--finalize`.
+  transcript. A stream-json log and a Codex CLI, Codex Desktop or
+  Antigravity log fail with `unsupported_claude_code_log`, in preview and
+  import alike; appended to a transcript, each fails with
+  `mixed_transcript_records`, as does one `user` or `assistant` record
+  without the envelope or one record with a `uuid` and no `sessionId`. A
+  file of file history entries only publishes nothing, and a file history
+  entry after the last block of a message is accepted and publishes nothing
+  for it without `--finalize`.
 - At every cut of a message with a tool, including one right after its
   tool result, a written tool has its request, and a Run with a written
   tool reports its request count as unknown, in SQLite as in the log.
@@ -301,13 +318,18 @@ Acceptance for the adapter:
   whether imported whole, replayed while growing or rebuilt.
 - A subagent attempt that no message answers is a request attempt, not a
   usage summary of the tree.
-- A Run that the version before this adapter wrote from a transcript of one
-  request, one tool of 1,000 ms and 9 output tokens holds a
-  `claude_code_stream_json` record. After the upgrade, appending to it,
-  validating it and rebuilding fail with `retired_source`; once the lines of
-  that source are deleted and the transcript is collected again into the
-  same Run, it reports one request, one tool of 1,000 ms and 9 observed
-  output tokens.
+- Runs that the version before this adapter wrote, active and ended,
+  replayed from its actual output (`tests/retired.rs`): one from a
+  transcript of one request, one tool of 1,000 ms and 9 output tokens,
+  which holds a `claude_code_stream_json` tool record, and one of OTel
+  records with their anchor evidence and a cumulative reading. After the
+  upgrade each passes `art validate` with a `retired_source` notice and
+  reports no usage, no complete Run and the `retired_source` warning, in a
+  load and in batches alike. Importing the transcript into the same Run
+  writes two records and reports one request, one tool of 1,000 ms and 9
+  observed output tokens; a replay skips both. A transcript of 2.1.334
+  fails and leaves the Run file and its report unchanged. A retired reading
+  in another business repository, whatever its shape, changes no report.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
@@ -343,7 +365,8 @@ entries marked "new" and the summary and revision kinds are still targets.
   logical ordinal only when the upstream log gives it no native event ID.
 - A cumulative counter's `owner_id` is its source anchor.
 - `claude_code_stream_json` and `claude_code_otel` are retired sources
-  (section 1.2): their records fail with `retired_source`.
+  (section 1.2): their records are no usage and mark their Run's usage as
+  missing.
 
 ## 2. Adding a New Harness Adapter
 

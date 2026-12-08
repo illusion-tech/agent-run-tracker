@@ -236,7 +236,28 @@ const DERIVED_TABLES: &[&str] = &[
     "desktop_usage",
     "pr_reviews",
     "commit_links",
+    "retired_records",
 ];
+
+/// Drop every table, index, view and trigger of a cache, leaving an empty
+/// schema.
+pub(crate) fn drop_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let objects: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT type, name FROM sqlite_master
+             WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (kind, name) in objects {
+        let name = name.replace('"', "\"\"");
+        conn.execute_batch(&format!(
+            "DROP {} IF EXISTS \"{name}\";",
+            kind.to_uppercase()
+        ))?;
+    }
+    Ok(())
+}
 
 impl TelemetryDb {
     /// Open a projection cache. A damaged or foreign SQLite file is removed
@@ -308,13 +329,9 @@ impl TelemetryDb {
             {
                 return Ok(false);
             }
-            self.conn.execute_batch(
-                "DROP TABLE IF EXISTS counter_stream_baselines; DROP TABLE IF EXISTS message_facts;",
-            )?;
-            for table in DERIVED_TABLES {
-                self.conn
-                    .execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
-            }
+            // The cache is derived: an earlier layout leaves nothing behind,
+            // whatever tables, indexes, views or triggers it had.
+            drop_schema(&self.conn)?;
             cache_file::mark(&self.conn, cache_file::PROJECTION)?;
             self.conn
                 .pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
@@ -325,6 +342,14 @@ impl TelemetryDb {
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY
                 );
+                -- Records of retired sources: never usage, only a usage gap
+                -- of their Run.
+                CREATE TABLE IF NOT EXISTS retired_records (
+                    ingest_event_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    source TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_retired_records_run ON retired_records(run_id);
                 -- Facts about the projection itself that change its output,
                 -- kept here so that they commit and roll back with it.
                 CREATE TABLE IF NOT EXISTS projection_state (
@@ -503,6 +528,10 @@ impl TelemetryDb {
                         -- the Run is only a lower bound.
                         SELECT DISTINCT run_id, 'transcript_unrecorded_calls'
                         FROM projected_requests WHERE source = 'claude_code_transcript'
+                        UNION
+                        -- Records of a retired source are usage that ART no
+                        -- longer reads.
+                        SELECT DISTINCT run_id, 'retired_source' FROM retired_records
                     ), grouped AS (
                         SELECT run_id, group_concat(reason, ',' ORDER BY reason) AS reasons
                         FROM gaps GROUP BY run_id
@@ -941,6 +970,16 @@ impl TelemetryDb {
     }
 
     fn apply_event(&mut self, event: &EventEnvelope) -> Result<(), String> {
+        if let Some(source) = crate::identity::retired_source(&event.ingest_event_id) {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO retired_records (ingest_event_id, run_id, source)
+                     VALUES (?1, ?2, ?3)",
+                    params![event.ingest_event_id, event.run_id, source],
+                )
+                .map_err(|err| format!("写入退役记录失败: {err}"))?;
+            return Ok(());
+        }
         match &event.payload {
             EventPayload::RunStarted {
                 parent_run_id,
@@ -1870,11 +1909,13 @@ impl TelemetryDb {
                 let declared_gap: Option<String> = row.get(10)?;
                 let coverage_reason: Option<String> = row.get(5)?;
                 let summary: Option<String> = row.get(9)?;
-                // A Run whose usage comes from a source that misses API calls
-                // has a usage gap of its own, as a declared one does.
-                let unrecorded = coverage_reason
-                    .as_deref()
-                    .is_some_and(|r| r.split(',').any(|g| g == "transcript_unrecorded_calls"));
+                // A Run whose usage comes from a source that misses API calls,
+                // or that holds records of a retired source, has a usage gap
+                // of its own, as a declared one does.
+                let unrecorded = coverage_reason.as_deref().is_some_and(|r| {
+                    r.split(',')
+                        .any(|g| g == "transcript_unrecorded_calls" || g == "retired_source")
+                });
                 Ok(RunRow {
                     run_id: row.get(0)?,
                     parent_run_id: row.get(1)?,
@@ -2198,6 +2239,25 @@ impl TelemetryDb {
                 if let Some(reason) = &r.gap_reason {
                     coverage_warnings.push(format!("run `{}`: {reason}", r.run_id));
                 }
+            }
+            let mut retired = self
+                .conn
+                .prepare_cached(
+                    "SELECT source, COUNT(1) FROM retired_records WHERE run_id = ?1
+                     GROUP BY source ORDER BY source",
+                )
+                .map_err(|err| format!("读取退役记录失败: {err}"))?;
+            let found = retired
+                .query_map(params![r.run_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .map_err(|err| format!("读取退役记录失败: {err}"))?;
+            for (source, count) in found {
+                coverage_warnings.push(format!(
+                    "retired_source: run `{}` 有 {count} 条已退役来源 `{source}` 的记录，不计入用量，该 Run 及其所在树的完整值未知；可从原始会话转录重新采集该 Run",
+                    r.run_id
+                ));
             }
 
             run_list.push(RunListRow {

@@ -76,7 +76,7 @@ run declarations with distinct request and tool gaps for all reports.
   - **Alternatives, not time.** Coverage proves an exact value only where it holds whatever the records describe; it never compares the times of records to decide what a summary covers. When several descriptions may describe the same usage, they are **alternatives**: the observed value is, per field, the largest lower bound among them, which every legal interpretation exceeds, and the complete value is known only when one description is complete on its own. More records therefore never raise an observed value beyond what every interpretation proves, and a summary of zero changes nothing. What time could prove beyond this is left to a later model of the evidence.
   - **Runs.** Without tree records, a Run is its own usage plus its children. With tree records and no usage recorded below it, it is its tree usage. With usage recorded below, the tree records may cover any part of it, or none: the two are alternatives, with `partial_subtree_coverage`. A tree record therefore never lowers what the children prove.
   - **Run summaries.** A `run_ended` usage summary states the usage of the Run (`run_self`) or of its tree (`run_tree`) as of the end of the Run. A summary stands for a record only when the record is known to have happened by then: its end is no later than the summary. A start alone proves only that a record began, never that it ended, so a record that states only its start may have happened later; a late start is enough to show that it did. A `run_self` summary stands for the own records of the Run; an own record that may have happened later leaves it unresolved, with `run_summary_unresolved`. A `run_tree` summary stands for the whole tree when no usage is recorded below and no record of the Run may have happened later; otherwise it is one more alternative, with `run_summary_unresolved`.
-  - A Run that declares missing usage records leaves every field of its tree unknown.
+  - A Run that declares missing usage records, or holds records of a retired source (section 6.7), leaves every field of its tree unknown.
   - Every Run is checked against the constraints that hold for every source. An exact value below a proven lower bound, which tree records and child records of different sources can produce together, is withdrawn, with `coverage_bounds_conflict`.
   - **Each metric by its own evidence.** Tokens and cost follow the same rules, each by its own records: a record that states no cost neither covers nor hides a cost, so a token summary never erases the cost of a child.
   - **Cost and API duration are ranges.** A cost is a proven lower bound, with an exact value only when every cost is exact. Usage whose cost no record states leaves the estimate incomplete. API durations of one stream (one source and anchor) are not assumed to add up: upstream states them per record without saying whether each is an increment or a running total. Over the whole Task, a stream proves the largest duration it states, wherever its records are, and is exact only when it states one in one record; distinct streams add up. A duration without an anchor may belong to any stream, and a `run_tree` duration may include the durations below its Run, so both are counted only in ways that hold for every placement, and leave the value incomplete: for each Run whose `run_tree` duration has durations below it, either it or what lies below counts. Every combination of these choices holds for every placement, with each stream counted once over the whole Task by its largest duration, and the observed value is the largest that any combination proves, so a duration added anywhere never lowers it. The search keeps, for each Run tree, only the outcomes that no other outcome of that tree covers, folding streams that no reading outside the tree shares into their sum. Beyond a fixed number of outcomes per tree it keeps the largest and warns with `coverage_choice_truncated`; the value is then still a lower bound, but may lie below what some combination proves. A Run that declares missing usage records leaves the API duration incomplete too. The report states both values (`observed_estimated_cost_usd` and `estimated_cost_usd`, `observed_run_api_duration_ms` and `run_api_duration_ms`); a value is `null` without evidence and `0` only when upstream states zero.
@@ -260,8 +260,9 @@ Invariants on records form one rule set, shared by the writer and
     a delta does not; the key's source equals the provenance source, and its
     `owner_id` equals its anchor (section 6.3);
   - **retired sources**: a record of a source ART no longer reads, such as
-    `claude_code_stream_json` or `claude_code_otel`, asks for its Run to be
-    collected again (`retired_source`, section 6.7);
+    `claude_code_stream_json` or `claude_code_otel`, or anchor evidence for
+    one, obeys only the rules every line obeys; the writer refuses new ones
+    (`retired_source`, section 6.7);
   - **native binding**: an identity that names a native event ID or message
     ID agrees with the record's `native_event_id` or `native_message_id`, and
     a record of a source that identifies records by native event ID uses
@@ -492,11 +493,15 @@ rules remain in the core layer.
 
 The v2 record shape is fixed only when v2 is released. Records written by a
 preview build before that are not converted either. Records of the retired
-sources `claude_code_stream_json` and `claude_code_otel` fail with
-`retired_source`: appending to their Run file, `art validate` and the
-projection name the record. Deleting the lines of the retired source from
-the Run file and collecting the Run again from its original session
-transcript restores it with its lifecycle records (adapters section 1.2).
+sources `claude_code_stream_json` and `claude_code_otel` stay in their Run
+files and are never read as usage: they claim only their own identity,
+join no anchor and are no counter reading, so no report of any business
+repository reads them. Each marks its Run with the usage gap
+`retired_source`, so the Run is no complete Run and its tree's exact
+totals are unknown; `art validate` lists them as notices. The writer
+writes no new one. Collecting the Run again from its original session
+transcript restores the observed usage beside them, and nothing is
+deleted (adapters section 1.2).
 
 ### 6.8 Local State: Ingest Lock and Catalog
 
@@ -558,7 +563,9 @@ itself through its own `.gitignore`, and nothing in it is published.
   `sqlite_` in any case, are the only ones left out of the comparison. The statements and table sets come from the
   Git history of ART (`cache_layouts.rs`). The CLI never deletes a `--db` path
   itself: opening applies this rule, and a load replaces the projection in
-  one transaction.
+  one transaction. A cache of ours with another layout version is emptied
+  of every table, index, view and trigger before the current layout is
+  created, so nothing of an earlier layout remains.
 
 **Trust boundary.** The catalog defends against concurrent writers and
 ordinary repository operations, not against a local user who forges file
@@ -577,7 +584,7 @@ checks the whole data repo without the catalog.
 - Two independent logs count separately, even with the same session and model.
 - Rebuild results are independent of line order, batch boundaries and
   database reopening.
-- A Run that the version before the session transcript adapter wrote from
-  a transcript fails with `retired_source` after the upgrade and, once its
-  retired lines are deleted and the transcript collected again, reports
-  each request and tool once (`tests/transcript.rs`).
+- A Run that the version before the session transcript adapter wrote
+  reports its usage as missing after the upgrade and, once the transcript
+  is collected again into it, each request and tool once; a retired record
+  in another business repository changes no report (`tests/retired.rs`).

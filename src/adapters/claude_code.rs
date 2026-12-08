@@ -2,8 +2,9 @@
 //!
 //! Claude Code is read from its session transcript only, which Desktop and
 //! the interactive CLI both write ([`super::claude_transcript`]). Any other
-//! nonempty log, such as `claude -p --output-format=stream-json` output or
-//! flat OTel records, fails before writes (`docs/adapters.md` section 1.2).
+//! log, such as `claude -p --output-format=stream-json` output, flat OTel
+//! records or a log of another harness, fails before writes
+//! (`docs/adapters.md` section 1.2).
 
 use serde_json::Value;
 
@@ -37,20 +38,29 @@ pub fn parse_claude_code_jsonl(
     if lines.is_empty() {
         return Ok(Vec::new());
     }
-    // A transcript that has just started may hold no `user` or `assistant`
-    // record yet, only records such as `api-request`; any record of another
-    // format makes the log something else.
-    let transcript = lines
+    // Every record must belong to the transcript. A log with a record of
+    // another format is another log, unless transcript records that name
+    // their session show it to be a transcript with foreign records mixed
+    // in. A transcript that has just started may hold file history entries
+    // only, and publishes nothing yet.
+    let foreign = lines
         .iter()
-        .any(|(_, record)| super::claude_transcript::has_envelope(record))
-        || !lines
-            .iter()
-            .any(|(_, record)| super::claude_transcript::is_foreign(record));
-    if !transcript {
-        return Err(
-            "不是 Claude Code 会话转录：art 只读取会话转录，不读取 stream-json 或 OTel 记录 (unsupported_claude_code_log)"
-                .into(),
-        );
+        .find(|(_, record)| !super::claude_transcript::is_transcript_record(record));
+    if let Some((at, record)) = foreign {
+        let transcript = lines.iter().any(|(_, record)| {
+            super::claude_transcript::is_transcript_record(record)
+                && super::claude_transcript::names_session(record)
+        });
+        let kind = super::claude_transcript::kind_of(record);
+        return Err(if transcript {
+            format!(
+                "Claude Code 会话转录中混有其他格式的记录：偏移 {at} 的记录（type {kind}）不属于会话转录 (mixed_transcript_records)"
+            )
+        } else {
+            format!(
+                "不是 Claude Code 会话转录：偏移 {at} 的记录（type {kind}）不属于会话转录；art 只读取 Claude Code 会话转录 (unsupported_claude_code_log)"
+            )
+        });
     }
     super::claude_transcript::parse(
         run_id,

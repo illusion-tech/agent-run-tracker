@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 6;
+const CATALOG_VERSION: u32 = 7;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -313,11 +313,7 @@ impl Catalog {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error("读取"))?;
         if owner != cache_file::Ownership::Ours || version != CATALOG_VERSION {
-            conn.execute_batch(
-                "DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS claims;
-                 DROP TABLE IF EXISTS anchors; DROP TABLE IF EXISTS streams;",
-            )
-            .map_err(db_error("重置"))?;
+            crate::store::drop_schema(&conn).map_err(db_error("重置"))?;
             cache_file::mark(&conn, cache_file::CATALOG).map_err(db_error("写入"))?;
             conn.pragma_update(None, "user_version", CATALOG_VERSION)
                 .map_err(db_error("写入"))?;
@@ -677,8 +673,11 @@ impl Indexed {
             };
             out.claims
                 .extend(crate::identity::claims(&event).iter().map(Claim::key));
+            // A record of a retired source is never read as usage, so its
+            // anchor joins nothing.
             if let Some(provenance) = event.payload.provenance()
                 && let Some(anchor) = &provenance.source_anchor
+                && crate::identity::retired_source(&event.ingest_event_id).is_none()
             {
                 out.anchors
                     .insert((provenance.source.clone(), anchor.clone()));
@@ -817,6 +816,14 @@ mod tests {
                     v.as_object_mut().unwrap().remove("counter_stream");
                 }),
             ),
+            (
+                "retired reading",
+                edited(&|v| {
+                    v["ingest_event_id"] = "claude_code_otel:id:e1".into();
+                    v["provenance"]["source"] = "claude_code_otel".into();
+                    v["counter_stream"]["source"] = "claude_code_otel".into();
+                }),
+            ),
             ("identity only", r#"{"ingest_event_id":"X"}"#.to_owned()),
             ("not JSON", "{".to_owned()),
         ];
@@ -825,7 +832,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            6,
+            7,
             vec![
                 (
                     "reading",
@@ -838,6 +845,10 @@ mod tests {
                 (
                     "no stream key",
                     r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[suspect] unclassified=false"#,
+                ),
+                (
+                    "retired reading",
+                    "claims=[id:claude_code_otel:id:e1] anchors=[] streams=[] unclassified=false",
                 ),
                 (
                     "identity only",

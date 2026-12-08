@@ -482,64 +482,70 @@ fn an_auxiliary_record_is_no_end_of_a_message() {
     assert_eq!(requests(&parse(&id, &lines, true).unwrap()).len(), 1);
 }
 
-/// The tool record that the version before the transcript adapter wrote when
-/// it read the transcript below as stream-json; `RUN` names its Run.
-const PREVIOUS_VERSION_RECORD: &str = r#"{"schema_version":2,"ingest_event_id":"claude_code_stream_json:tool:T","native_event_id":"T","run_id":"RUN","recorded_at_ms":1796724003000,"event_type":"tool_call_completed","tool_call_id":"RUN:claude_code_stream_json:tool:T","native_item_id":"T","request_id":null,"parent_tool_call_id":null,"tool_name":"Read","tool_category":"claude_tool","status":"succeeded","attempt_count":1,"started_at_ms":1796724002000,"ended_at_ms":1796724003000,"provenance":{"source":"claude_code_stream_json","producer_instance_id":"prod_01m9bbkfmsapkmv03m9f32320w","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"claude-code-0.4"}}"#;
+/// Logs of other harnesses: Codex CLI, Codex Desktop and Antigravity.
+const FOREIGN_LOGS: [&str; 3] = [
+    concat!(
+        r#"{"type":"thread.started","thread_id":"th"}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":20}}"#,
+        "\n",
+    ),
+    concat!(
+        r#"{"timestamp":"2026-12-08T10:00:00.000Z","type":"session_meta","payload":{"id":"S"}}"#,
+        "\n",
+    ),
+    concat!(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"m","input_tokens":1000,"output_tokens":100}"#,
+        "\n",
+    ),
+];
 
 #[test]
-fn a_run_written_by_the_previous_version_is_collected_again() {
+fn a_log_of_another_harness_is_no_transcript() {
     let id = run(1);
-    let root = temp("retired");
-    append(&root, "demo", &id, &[started(&id, "t")]).unwrap();
-    let file = support::run_file(&root, "demo", &id);
-    let mut text = std::fs::read_to_string(&file).unwrap();
-    text.push_str(&PREVIOUS_VERSION_RECORD.replace("RUN", &id));
-    text.push('\n');
-    std::fs::write(&file, &text).unwrap();
-    let transcript = [
+    let transcript: String = [
         api_request("A1", 0),
-        block("U1", "M", 2, Some("tool_use"), 9, Some("T")),
-        result("U2", "T", 3),
-        prompt("U3", 4),
-    ];
-    let events = parse(&id, &transcript, false).unwrap();
+        block("U1", "M", 2, Some("end_turn"), 9, None),
+        prompt("U2", 4),
+    ]
+    .iter()
+    .map(|l| format!("{l}\n"))
+    .collect();
+    for log in FOREIGN_LOGS {
+        for finalize in [false, true] {
+            let err = parse_claude_code_jsonl(&id, "prod", None, finalize, log).unwrap_err();
+            assert!(err.contains("unsupported_claude_code_log"), "{err}");
+            // After transcript records, the log mixes two formats.
+            let mixed = format!("{transcript}{log}");
+            let err = parse_claude_code_jsonl(&id, "prod", None, finalize, &mixed).unwrap_err();
+            assert!(err.contains("mixed_transcript_records"), "{err}");
+        }
+    }
+    // A transcript that holds only file history entries so far is one, and
+    // publishes nothing yet.
+    let history = json!({"type": "file-history-snapshot", "messageId": "U0", "snapshot": {}});
+    for finalize in [false, true] {
+        assert!(
+            parse(&id, std::slice::from_ref(&history), finalize)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
 
-    // Appending, validating and projecting each name the record and ask for
-    // the Run to be collected again.
-    let err = append(&root, "demo", &id, &events).unwrap_err();
-    assert!(
-        err.contains("retired_source") && err.contains("重新采集"),
-        "{err}"
-    );
-    let report = agent_run_tracker::validate::validate_data_repo(&root).unwrap();
-    assert!(
-        format!("{:?}", report.errors).contains("retired_source"),
-        "{:?}",
-        report.errors
-    );
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    let err = db
-        .load_repo_dir(&support::repo_dir(&root, "demo"))
-        .unwrap_err();
-    assert!(err.contains("retired_source"), "{err}");
-
-    // Without the lines of the retired source, the transcript collects into
-    // the same Run: one request, one tool of 1,000 ms and 9 output tokens.
-    let kept: String = text
-        .lines()
-        .filter(|line| !line.contains(r#""ingest_event_id":"claude_code_stream_json:"#))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    std::fs::write(&file, kept).unwrap();
-    append(&root, "demo", &id, &events).unwrap();
-    let report = agent_run_tracker::validate::validate_data_repo(&root).unwrap();
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.load_repo_dir(&support::repo_dir(&root, "demo")).unwrap();
-    let summary = db.task_summary("t").unwrap();
-    assert_eq!(request_count(&summary), 1);
-    assert_eq!(summary.tool_logical_calls, 1);
-    assert_eq!(summary.tool_cumulative_time_ms, 1000);
-    assert_eq!(summary.observed_output_tokens, Some(9));
-    let _ = std::fs::remove_dir_all(&root);
+#[test]
+fn every_record_that_names_an_engine_is_held_to_the_supported_range() {
+    let id = run(1);
+    for finalize in [false, true] {
+        let mut attempt = api_request("A1", 0);
+        attempt["version"] = json!("2.1.334");
+        let err = parse(&id, &[attempt.clone()], finalize).unwrap_err();
+        assert!(err.contains("unsupported_engine_version"), "{err}");
+        attempt["version"] = json!(VERSION);
+        let events = parse(&id, &[attempt.clone()], finalize).unwrap();
+        assert_eq!(requests(&events).len(), usize::from(finalize));
+        // A record that names no engine is held to nothing.
+        attempt.as_object_mut().unwrap().remove("version");
+        assert!(parse(&id, &[attempt], finalize).is_ok());
+    }
 }
