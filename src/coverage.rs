@@ -196,6 +196,50 @@ pub(crate) struct Row {
     /// The latest time the record is known to have reached: its end, or
     /// else its start.
     pub ended_at_ms: Option<i64>,
+    /// The exact cost share of a counter that the row holds.
+    pub cost_share: Option<CostShare>,
+}
+
+/// An exact cost share of a counter, in whole billionths of a dollar: the
+/// request that holds it, and the request whose share ends where this one
+/// starts. On its own, a share gives up one billionth of its lower bound for
+/// the rounding of its two readings; in a chain of shares that end where
+/// the next starts, the readings inside cancel, so the chain gives up one
+/// billionth in all.
+#[derive(Clone, Debug)]
+pub(crate) struct CostShare {
+    pub id: String,
+    pub after: Option<String>,
+    pub nanos: u64,
+}
+
+/// What the chains among `shares` need not give up of the sum of their own
+/// lower bounds, in USD: each chain gives up one billionth in all, instead
+/// of one per share.
+fn chained(shares: &[CostShare]) -> f64 {
+    let by_id: HashMap<&str, &CostShare> = shares.iter().map(|s| (s.id.as_str(), s)).collect();
+    // Each share has at most one predecessor and one successor, so the
+    // chains are paths, each named by its first share.
+    let mut chains: HashMap<&str, (u64, u64)> = HashMap::new();
+    for share in shares {
+        let mut head = share;
+        let mut steps = 0;
+        while let Some(prev) = head.after.as_deref().and_then(|id| by_id.get(id)) {
+            head = prev;
+            steps += 1;
+            if steps > shares.len() {
+                break;
+            }
+        }
+        let chain = chains.entry(head.id.as_str()).or_default();
+        chain.0 += share.nanos;
+        chain.1 += share.nanos.saturating_sub(1);
+    }
+    let nanos: u64 = chains
+        .values()
+        .map(|&(sum, given)| sum.saturating_sub(1).saturating_sub(given))
+        .sum();
+    nanos as f64 / 1e9
 }
 
 /// Sum two optional measures: `None` is no evidence.
@@ -211,6 +255,7 @@ fn add<M: Measure>(a: Option<M>, b: Option<M>) -> Option<M> {
 struct Records {
     usage: Vec<Bounds>,
     cost: Option<Cost>,
+    shares: Vec<CostShare>,
 }
 
 impl Records {
@@ -225,7 +270,13 @@ impl Records {
     }
 
     fn cost(&self) -> Option<Cost> {
-        self.cost
+        self.cost.map(|mut cost| {
+            cost.lo += chained(&self.shares);
+            if let Some(exact) = cost.exact {
+                cost.lo = cost.lo.min(exact);
+            }
+            cost
+        })
     }
 }
 
@@ -359,6 +410,7 @@ impl RunUsage {
                     (_, true) => &mut unit.sub_messages,
                 };
                 records.push(row.usage, row.cost);
+                records.shares.extend(row.cost_share);
             }
             Part::Record => {
                 let records = match TreeRecords::of(&row.source) {
@@ -371,6 +423,7 @@ impl RunUsage {
                     }
                 };
                 records.push(row.usage, row.cost);
+                records.shares.extend(row.cost_share);
             }
         }
     }
@@ -846,6 +899,7 @@ mod tests {
             cost: None,
             api: None,
             ended_at_ms: None,
+            cost_share: None,
         }
     }
 

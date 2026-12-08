@@ -1702,3 +1702,71 @@ fn a_run_with_missing_records_leaves_api_durations_unknown() {
     let s = project(&[&head, &first, &second]);
     assert_eq!(s.run_api_duration_ms, Some(28));
 }
+
+/// An OTel reading of the cumulative cost of session `S`, from a known start.
+fn cost_reading(id: &str, at: i64, cost: f64) -> String {
+    format!(
+        r#"{{"event_id":"{id}","session_id":"S","model":"claude","output_tokens":0,"is_cumulative":true,"start_time_unix_nano":"1","started_at_ms":{at},"ended_at_ms":{at},"estimated_cost_usd":{cost}}}"#
+    )
+}
+
+#[test]
+fn a_chain_of_cost_shares_gives_up_one_billionth_in_all() {
+    let (a, b) = (run(88), run(89));
+    let head = [started(&a, "t"), started(&b, "t")];
+    let ids = ["R0", "R1", "R2", "R3"];
+    let lines = |costs: &[f64]| -> Vec<String> {
+        costs
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| cost_reading(ids[k], 1000 * (k as i64 + 1), c))
+            .collect()
+    };
+    let whole = |run: &str, costs: &[f64]| {
+        let lines = lines(costs);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        log(run, None, &lines)
+    };
+    let observed = |costs: &[f64]| {
+        project(&[&head, &whole(&a, costs)])
+            .observed_estimated_cost_usd
+            .unwrap()
+    };
+    let close = |value: f64, expected: f64| (value - expected).abs() < 1e-15;
+    // An intermediate reading lowers nothing.
+    for costs in [&[0.0, 2e-9][..], &[0.0, 1e-9, 2e-9]] {
+        assert!(
+            close(observed(costs), 1e-9),
+            "{costs:?}: {}",
+            observed(costs)
+        );
+    }
+    for costs in [&[0.0, 2.0][..], &[0.0, 1.0, 2.0]] {
+        assert!(close(observed(costs), 1.999_999_999), "{costs:?}");
+    }
+    // Explicit zeros and readings across half a billionth never go below
+    // zero or above what the readings prove.
+    for costs in [&[0.0, 0.0][..], &[0.0, 0.6e-9], &[0.0, 0.6e-9, 1.4e-9]] {
+        let value = observed(costs);
+        assert!(
+            (0.0..=*costs.last().unwrap()).contains(&value),
+            "{costs:?}: {value}"
+        );
+    }
+    // Batches and a replay agree with the whole log.
+    let costs = [0.0, 1.0, 2.0, 3.0];
+    let all = whole(&a, &costs);
+    let batches: Vec<&[EventEnvelope]> = all.chunks(1).collect();
+    let mut batched = vec![&head[..]];
+    batched.extend(batches.iter().copied());
+    batched.push(&all);
+    let s = project(&batched);
+    assert!(close(s.observed_estimated_cost_usd.unwrap(), 2.999_999_999));
+    // A share whose predecessor belongs to another Run starts a chain of its
+    // own: each chain gives up its billionth, and none exceeds the readings.
+    let lines = lines(&[0.0, 1e-9, 2e-9]);
+    let in_a: Vec<&str> = vec![&lines[0], &lines[2]];
+    let s = project(&[&head, &log(&a, None, &in_a), &log(&b, None, &[&lines[1]])]);
+    let value = s.observed_estimated_cost_usd.unwrap();
+    assert!((0.0..=2e-9).contains(&value), "{value}");
+}
