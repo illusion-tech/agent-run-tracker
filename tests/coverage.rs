@@ -1770,3 +1770,168 @@ fn a_chain_of_cost_shares_gives_up_one_billionth_in_all() {
     let value = s.observed_estimated_cost_usd.unwrap();
     assert!((0.0..=2e-9).contains(&value), "{value}");
 }
+
+/// A task summary and the global summary of one database.
+fn both(batches: &[&[EventEnvelope]]) -> (TaskSummary, agent_run_tracker::store::GlobalSummary) {
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    for batch in batches {
+        db.ingest_events(batch).unwrap();
+    }
+    (db.task_summary("t").unwrap(), db.global_summary().unwrap())
+}
+
+#[test]
+fn a_superseded_message_record_stays_an_observed_request() {
+    let a = run(90);
+    let head = [started(&a, "t")];
+    let reset = r#"{"type":"conversation_reset","session_id":"S","new_conversation_id":"S2"}"#;
+    let timed = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 5,
+        api: Some(17),
+        ..Summary::default()
+    }
+    .line();
+    let by_reset = requests(log(&a, None, &[MESSAGE_7_3, reset]));
+    let by_result = requests(log(&a, None, &[MESSAGE_7_3, &timed]));
+    for (label, batches) in [
+        ("reset first", [&by_reset, &by_result]),
+        ("result first", [&by_result, &by_reset]),
+    ] {
+        let (task, global) = both(&[&head, batches[0], batches[1]]);
+        assert_eq!(observed(&task), (Some(7), Some(3)), "{label}");
+        assert_eq!(task.single_model_requests, 1, "{label}");
+        assert_eq!(
+            task.effort_distribution.values().sum::<usize>(),
+            1,
+            "{label}"
+        );
+        assert_eq!(global.total_requests, 1, "{label}");
+    }
+}
+
+#[test]
+fn fields_of_one_message_disclosed_apart_add_up() {
+    let a = run(91);
+    let head = [started(&a, "t")];
+    let uncached = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"msg1","model":"claude","usage":{"input_tokens":7}}}"#;
+    let cached = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"msg1","model":"claude","usage":{"cache_read_input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":3}}}"#;
+    let reset = r#"{"type":"conversation_reset","session_id":"S","new_conversation_id":"S2"}"#;
+    let timed = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 5,
+        api: Some(17),
+        ..Summary::default()
+    }
+    .line();
+    let by_reset = requests(log(&a, None, &[uncached, reset]));
+    let by_result = requests(log(&a, None, &[cached, &timed]));
+    for batches in [[&by_reset, &by_result], [&by_result, &by_reset]] {
+        let s = project(&[&head, batches[0], batches[1]]);
+        assert_eq!(observed(&s), (Some(12), Some(3)));
+    }
+}
+
+#[test]
+fn a_message_that_two_copies_give_to_different_summaries_counts_once() {
+    let a = run(92);
+    let head = [started(&a, "t")];
+    // One copy names the summary by its UUID, the other has none.
+    let timed = |uuid: Option<&str>| {
+        let uuid = uuid
+            .map(|u| format!(r#""uuid":"{u}","#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"result",{uuid}"session_id":"S","written_at":"2026-12-03T12:00:05.000Z","duration_api_ms":17}}"#
+        )
+    };
+    let named = requests(log(&a, None, &[MESSAGE_7_3, &timed(Some("R"))]));
+    let unnamed = requests(log(&a, None, &[MESSAGE_7_3, &timed(None)]));
+    for batches in [[&named, &unnamed], [&unnamed, &named]] {
+        let s = project(&[&head, batches[0], batches[1]]);
+        assert_eq!(observed(&s), (Some(7), Some(3)));
+    }
+    // A copy that misses the middle summary gives the first message to the
+    // last summary.
+    let m2 = r#"{"type":"assistant","uuid":"U2","session_id":"S","message":{"id":"msg2","model":"claude","usage":{"input_tokens":11,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":4}}}"#;
+    let turn = |uuid, second, usage| {
+        Summary {
+            uuid,
+            session: Some("S"),
+            second,
+            turn: Some(usage),
+            ..Summary::default()
+        }
+        .line()
+    };
+    let (r1, r2) = (turn("R1", 1, (7, 3)), turn("R2", 2, (11, 4)));
+    let full = requests(log(&a, None, &[MESSAGE_7_3, &r1, m2, &r2]));
+    let short = requests(log(&a, None, &[MESSAGE_7_3, &r2]));
+    for batches in [[&full, &short], [&short, &full]] {
+        let s = project(&[&head, batches[0], batches[1]]);
+        assert_eq!(observed(&s), (Some(18), Some(7)));
+    }
+}
+
+#[test]
+fn a_start_alone_never_places_a_record_before_a_run_summary() {
+    let a = run(93);
+    let head = [started(&a, "t")];
+    for tree in [false, true] {
+        let mut early = record(&a, Some("s"), "E", false, (4, 1), 90);
+        if let EventPayload::RequestCompleted {
+            started_at_ms,
+            ended_at_ms,
+            ..
+        } = &mut early[0].payload
+        {
+            *started_at_ms = Some(50);
+            *ended_at_ms = None;
+        }
+        early[0].recorded_at_ms = None;
+        let s = project(&[&head, &early, &[ended(&a, 100, tree, (10, 2))]]);
+        assert_eq!(observed(&s), (Some(10), Some(2)), "tree {tree}");
+        assert_eq!(exact(&s), (None, None), "tree {tree}");
+    }
+}
+
+#[test]
+fn a_reading_over_one_tree_never_hides_a_stream_of_another() {
+    let runs: Vec<String> = (94..97).map(run).collect();
+    let [pa, ca, b] = [&runs[0], &runs[1], &runs[2]];
+    let head = [
+        started(pa, "t"),
+        started_under(ca, Some(pa), "t"),
+        started(b, "t"),
+    ];
+    let at = |run: &str, uuid: &str, session: &str, api| {
+        requests(log(run, None, &[&api_line(uuid, session, api)]))
+    };
+    let child = at(ca, "R1", "S2", 9);
+    let other = at(b, "R2", "S1", 10);
+    let s = project(&[&head, &child, &other]);
+    assert_eq!(s.observed_run_api_duration_ms, Some(19));
+    let parent = at(pa, "R3", "S1", 10);
+    let s = project(&[&head, &child, &other, &parent]);
+    assert_eq!(s.observed_run_api_duration_ms, Some(19));
+}
+
+#[test]
+fn readings_that_round_alike_never_join_a_chain() {
+    let (a, b) = (run(97), run(98));
+    let head = [started(&a, "t"), started(&b, "u")];
+    let lines: Vec<String> = [0.0, 1.51e-9, 2.49e-9, 3.51e-9]
+        .iter()
+        .enumerate()
+        .map(|(k, &c)| cost_reading(["R0", "R1", "R2", "R3"][k], 1000 * (k as i64 + 1), c))
+        .collect();
+    let s = project(&[
+        &head,
+        &log(&a, None, &[&lines[0], &lines[1], &lines[3]]),
+        &log(&b, None, &[&lines[2]]),
+    ]);
+    let value = s.observed_estimated_cost_usd.unwrap();
+    assert!(value <= 2.53e-9, "{value}");
+}
