@@ -437,6 +437,8 @@ fn summary_record_shape(event: &EventEnvelope, key: Option<&RecordKey>, out: &mu
         ended_at_ms,
         provenance,
         usage,
+        model_id,
+        counter_stream,
         ..
     } = &event.payload
     else {
@@ -446,6 +448,33 @@ fn summary_record_shape(event: &EventEnvelope, key: Option<&RecordKey>, out: &mu
         ));
         return;
     };
+    // A per-model fact names its model in its identity: the record states
+    // the same model, and a running total reads the counter of that model.
+    let named = match part {
+        SummaryPart::Model(model) | SummaryPart::ModelTotal(model) => Some(model),
+        _ => None,
+    };
+    if named.is_some_and(|model| model != model_id) {
+        out.push(Violation::new(
+            "invalid_unit_record",
+            "按模型的摘要记录声明的模型必须与其身份中的模型一致",
+        ));
+    }
+    let counter_model = counter_stream
+        .as_deref()
+        .map(|key| key.dimensions_canonical.get("model"));
+    let counter_fits = match (part, counter_model) {
+        (SummaryPart::ModelTotal(model), Some(Some(dim))) => dim == model,
+        (SummaryPart::ModelTotal(_), _) => false,
+        (_, Some(Some(_))) => false,
+        _ => true,
+    };
+    if !counter_fits {
+        out.push(Violation::new(
+            "invalid_unit_record",
+            "模型累计记录的计数流维度必须与其身份中的模型一致，其他摘要记录不得带模型维度",
+        ));
+    }
     let stated = crate::observation_unit::disclosed(event)
         .into_iter()
         .map(|(field, _)| field);
