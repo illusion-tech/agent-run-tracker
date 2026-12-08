@@ -193,9 +193,16 @@ subagent under the session's `subagents/` directory. Desktop and the CLI
 write the same format. `art ingest claude-code` will recognize it as the
 source `claude_code_transcript`, version `claude-code-transcript-0.1`, by
 its envelope: `user` and `assistant` records that carry `sessionId`, `uuid`
-and `parentUuid`. Whether `api-request` records are present plays no part:
-engines up to 2.1.299 write none. A file that mixes this envelope with
-stream-json or OTel records fails before writes.
+and `parentUuid`. Whether `api-request` records are present plays no part.
+A file that mixes this envelope with stream-json or OTel records fails
+before writes.
+
+ART serves LaneFlow and supports the engines LaneFlow runs, not every
+release: the supported range starts at Claude Code engine 2.1.335. A file
+whose `user` or `assistant` records name an older engine in `version` fails
+before writes with `unsupported_engine_version`. Older engines wrote
+messages while they streamed and could leave usage short of the final
+count, which this contract does not model.
 
 The anchor is `sessionId`; only its digest is published. A subagent file
 keeps the session ID of its parent, so it has the same anchor.
@@ -205,6 +212,10 @@ Every record names the Claude Code engine that wrote it in `version`, and
 updates apart from the Desktop app, whose own version the transcript never
 records. For `anthropic/claude-code/desktop`, `harness_version` is therefore
 the engine version from `version`, never the Desktop app version.
+`entrypoint` follows the environment that launched the engine: a CLI run
+started from a Desktop terminal also writes `claude-desktop`. It therefore
+never decides the harness; `harness_id` is the one `art run start`
+declares.
 
 | Native evidence | Stored data |
 | --- | --- |
@@ -216,14 +227,19 @@ the engine version from `version`, never the Desktop app version.
 | `assistant` with `isApiErrorMessage` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
 | `cost-state` | Not imported. It holds running totals of the process since `startTime`, restarts on resume, and also counts calls the transcript does not record. |
 
-- **Completion**: a message is complete once a record that is not one of
-  its blocks or one of its tool results follows its last block, or with
-  `--finalize`; only then is its request published. The request is
-  therefore the same however the log is cut, whether the engine writes the
-  blocks of a message together or one by one. Engine 2.1.335 writes them
-  together after the message ends, but that is observed behavior, not a
-  guarantee. A complete message whose records state no `stop_reason` is
-  partial.
+- **Terminal evidence**: a record of the message that states a non-null
+  `stop_reason` is terminal, and the usage of the message is the usage of
+  its last terminal record. A record without `stop_reason` is a snapshot,
+  and its usage is only a lower bound.
+- **Completion**: a message is complete once it has a terminal record and a
+  record that is not one of its blocks or one of its tool results follows
+  its last block; only then is its request published. With `--finalize`, a
+  message without a terminal record becomes a partial request whose usage
+  is the lower bound of its last snapshot. The request is therefore the same
+  however the log is cut, whether the engine writes the blocks of a message
+  together or one by one. Supported engines write them together after the
+  message ends, every block terminal and with the same usage, but that is
+  observed behavior, not a guarantee.
 - **Time**: a request ends when its last block finished streaming, the
   latest timestamp among its records; that is the end this metric
   measures, not the end of the response. It starts at its `api-request`,
@@ -252,6 +268,12 @@ Acceptance for the adapter:
 - One message with two blocks gives the same request count, tokens, end
   and latency when the log is imported whole, cut after the first block
   and then imported whole, and rebuilt into SQLite.
+- A message whose first block is a snapshot, followed by another record and
+  then its terminal block, publishes nothing when the log is cut before the
+  terminal block, and one request with the terminal usage and end once the
+  rest arrives, the same as a whole import and a rebuild.
+- A transcript file that names an engine older than 2.1.335 fails before
+  writes with `unsupported_engine_version`.
 - An attempt with evidence that names its failure, an attempt with only its
   `api-request`, and a request that succeeds after a retry give a `failed`
   attempt, an `incomplete` attempt and one succeeded request.
@@ -263,6 +285,10 @@ Acceptance for the adapter:
   tool call that points to it and one usage; the transcript adds effort,
   latency and the tool's request. Another Run that claims the same message
   is rejected.
+- A message that a transcript holds only as a finalized snapshot of 6
+  output tokens and that OTel reports as 186 gives 186 in either order and after a
+  rebuild; the snapshot alone gives an observed 6 with the complete output
+  unknown.
 
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 

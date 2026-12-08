@@ -247,11 +247,15 @@ reopening never change it.
 Across the Claude Code sources, a field is disclosed only where its source
 observes it: a request start only where the source records the start, as
 `api-request` does in a transcript, never where an adapter copied the end
-into it. Where a transcript record and a record of another Claude Code
-source state one field differently, the transcript value holds, because the
-transcript states the message after it ended, while stream-json states its
-last streamed snapshot and, before the transcript source existed, read
-transcripts under the wrong grammar. The tool records of one tool claim
+into it. A value is either terminal, stated once the message ended, or a
+snapshot, which is only a lower bound: a transcript message is terminal
+only with a record that states `stop_reason` (adapters section 1.2). Where
+a terminal transcript value and a value of another Claude Code source
+differ, the transcript value holds, because stream-json states the last
+streamed snapshot and, before the transcript source existed, read
+transcripts under the wrong grammar. A snapshot value never overrides a
+terminal one from any source: it only raises the lower bound, and two
+terminal values that still differ follow the conflict rule above. The tool records of one tool claim
 merge the same way into one tool call, which points to the request of its
 message, whichever record of the message is kept.
 
