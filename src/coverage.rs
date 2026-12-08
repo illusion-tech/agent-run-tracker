@@ -44,7 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::identity::TreeRecords;
+use crate::identity::{RecordKey, TreeRecords};
 use crate::usage::{Bounds, Semantics};
 
 /// An estimated cost in USD: at least `lo`, and `exact` when the evidence
@@ -271,6 +271,15 @@ fn add<M: Measure>(a: Option<M>, b: Option<M>) -> Option<M> {
     }
 }
 
+/// The larger of two alternative descriptions of the same usage: each
+/// lower bound holds, the exact value of neither does.
+fn larger<M: Measure>(a: Option<M>, b: Option<M>) -> Option<M> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.at_least(&b).unknown()),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Records of one kind.
 #[derive(Clone, Default)]
 struct Records {
@@ -319,6 +328,13 @@ struct UnitFacts {
     turn: Records,
     top_messages: Records,
     sub_messages: Records,
+    /// The session of the unit.
+    anchor: Option<String>,
+    /// When the unit was written, if a row states it.
+    at: Option<i64>,
+    /// The unit is located by ordinal: another copy may name the same
+    /// summary by its UUID.
+    ordinal: bool,
 }
 
 /// One upstream message from all its copies: each copy proves what it
@@ -343,12 +359,61 @@ fn merge(source: &str, rows: Vec<Row>) -> Row {
     merged
 }
 
-/// The sum of the proven lower bounds of all fields.
-fn floor_sum(bounds: Option<Bounds>) -> u64 {
-    bounds.map_or(0, |b| b.lower.iter().flatten().sum())
-}
-
 impl UnitFacts {
+    /// Note what a row of the unit says of the unit itself.
+    fn note(&mut self, row: &Row) {
+        if self.anchor.is_none() {
+            self.anchor.clone_from(&row.anchor);
+        }
+        self.at = self.at.max(row.ended_at_ms);
+        self.ordinal |= RecordKey::decode(&row.unit).is_ok_and(|key| key.is_ordinal_unit());
+    }
+
+    /// Whether this unit and `other`, one located by ordinal and one by
+    /// UUID, may be one summary: their times do not tell them apart.
+    fn may_be(&self, other: &Self) -> bool {
+        self.ordinal != other.ordinal
+            && match (self.at, other.at) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
+    /// Whether `message` may belong to this unit: its turn counts every
+    /// top-level message, so an exact field of the turn bounds them.
+    fn admits(&self, message: &Row) -> bool {
+        if message.tree {
+            return true;
+        }
+        let Some(turn) = (TOKENS.of)(&self.turn) else {
+            return true;
+        };
+        let Some(need) = add((TOKENS.of)(&self.top_messages), message.usage) else {
+            return true;
+        };
+        (0..turn.exact.len()).all(|i| match (turn.exact[i], need.lower[i]) {
+            (Some(exact), Some(lower)) => lower <= exact,
+            _ => true,
+        })
+    }
+
+    /// Whether top-level messages that need `demand` beside those the unit
+    /// holds change nothing of it: its turn states every field they do,
+    /// and states at least as much.
+    fn absorbs(&self, demand: Option<Bounds>) -> bool {
+        let Some(turn) = (TOKENS.of)(&self.turn) else {
+            return false;
+        };
+        let Some(need) = add((TOKENS.of)(&self.top_messages), demand) else {
+            return true;
+        };
+        (0..turn.exact.len()).all(|i| match (need.lower[i], turn.exact[i]) {
+            (Some(lower), Some(exact)) => lower <= exact,
+            (Some(lower), None) => lower == 0,
+            (None, _) => true,
+        })
+    }
+
     /// Record a message fact of the unit.
     fn message(&mut self, row: &Row) {
         let records = if row.tree {
@@ -406,6 +471,9 @@ pub(crate) struct RunUsage {
     /// Message facts per upstream message, until [`RunUsage::settle`] gives
     /// each message to one unit.
     messages: BTreeMap<(String, String), Vec<Row>>,
+    /// Top-level messages that more than one unit may hold, in ways that
+    /// change what the units prove; see [`RunUsage::settle`].
+    ambiguous: Records,
     summary: Option<RunSummary>,
     api: Vec<(ApiReading, bool)>,
     /// Stream summary units, by unit, and whether one of their rows states
@@ -476,7 +544,8 @@ impl RunUsage {
             Part::Message if row.message.is_some() => {
                 self.units
                     .entry((row.source.clone(), row.unit.clone()))
-                    .or_default();
+                    .or_default()
+                    .note(&row);
                 let message = row.message.clone().unwrap_or_default();
                 self.messages
                     .entry((row.source.clone(), message))
@@ -484,7 +553,11 @@ impl RunUsage {
                     .push(row);
             }
             Part::Turn | Part::Message => {
-                let unit = self.units.entry((row.source, row.unit)).or_default();
+                let unit = self
+                    .units
+                    .entry((row.source.clone(), row.unit.clone()))
+                    .or_default();
+                unit.note(&row);
                 let records = match (row.part, row.tree) {
                     (Part::Turn, _) => &mut unit.turn,
                     (_, false) => &mut unit.top_messages,
@@ -509,41 +582,89 @@ impl RunUsage {
         }
     }
 
-    /// Give each upstream message to one unit. Copies of a stream may tell
-    /// different units that a message was theirs, as when a copy misses the
-    /// summary that ended its turn; the message is still one usage. It goes
-    /// to the unit where it raises the proven usage least: one whose turn
-    /// already counts it, if any.
+    /// Give each upstream message to the units that may hold it. Copies of
+    /// a stream may tell different units that a message was theirs, as when
+    /// a copy misses the summary that ended its turn; the message is still
+    /// one usage, so its copies merge first. A unit whose exact turn could
+    /// not count it beside the messages it holds cannot hold it, which may
+    /// leave one candidate. A subagent message adds to the whole of
+    /// whichever unit holds it, so any candidate proves the same. Top-level
+    /// messages that every candidate's turn absorbs change nothing wherever
+    /// they go. The others stay ambiguous: no placement is chosen for them,
+    /// and coverage counts only what every placement proves.
     pub fn settle(&mut self) {
         let messages = std::mem::take(&mut self.messages);
+        let mut pending: Vec<(String, Row, Vec<String>)> = Vec::new();
         for ((source, _), rows) in messages {
             let units: BTreeSet<String> = rows.iter().map(|row| row.unit.clone()).collect();
-            let mut row = merge(&source, rows);
-            if units.len() > 1 {
-                let raise = |unit: &UnitFacts| {
-                    let value =
-                        |u: &UnitFacts| floor_sum(u.whole(TOKENS).or_else(|| u.own(TOKENS)));
-                    let mut with = unit.clone();
-                    with.message(&row);
-                    value(&with).saturating_sub(value(unit))
-                };
-                if let Some(chosen) = units.iter().min_by_key(|unit| {
-                    self.units
-                        .get(&(source.clone(), (*unit).clone()))
-                        .map_or(0, raise)
-                }) {
-                    row.unit.clone_from(chosen);
+            let row = merge(&source, rows);
+            if units.len() == 1 || row.tree {
+                self.place(&source, row);
+            } else {
+                pending.push((source, row, units.into_iter().collect()));
+            }
+        }
+        // Rule out candidates until no placement changes another.
+        loop {
+            let mut placed = false;
+            let mut rest = Vec::new();
+            for (source, mut row, candidates) in std::mem::take(&mut pending) {
+                let admitted: Vec<String> = candidates
+                    .iter()
+                    .filter(|unit| {
+                        self.units
+                            .get(&(source.clone(), (*unit).clone()))
+                            .is_none_or(|facts| facts.admits(&row))
+                    })
+                    .cloned()
+                    .collect();
+                match admitted.as_slice() {
+                    // Evidence that rules out every unit leaves them all.
+                    [] => rest.push((source, row, candidates)),
+                    [only] => {
+                        row.unit.clone_from(only);
+                        self.place(&source, row);
+                        placed = true;
+                    }
+                    _ => rest.push((source, row, admitted)),
                 }
             }
-            self.place(&source, row);
+            pending = rest;
+            if !placed {
+                break;
+            }
+        }
+        // What may still come to each unit.
+        let mut demand: BTreeMap<(String, String), Option<Bounds>> = BTreeMap::new();
+        for (source, row, candidates) in &pending {
+            for unit in candidates {
+                let entry = demand.entry((source.clone(), unit.clone())).or_default();
+                *entry = add(*entry, row.usage);
+            }
+        }
+        for (source, mut row, candidates) in pending {
+            let harmless = candidates.iter().all(|unit| {
+                let key = (source.clone(), unit.clone());
+                self.units
+                    .get(&key)
+                    .is_some_and(|facts| facts.absorbs(demand.get(&key).copied().flatten()))
+            });
+            if harmless {
+                row.unit.clone_from(&candidates[0]);
+                self.place(&source, row);
+            } else {
+                self.ambiguous.push(row.usage, row.cost);
+            }
         }
     }
 
     fn place(&mut self, source: &str, row: Row) {
-        self.units
+        let unit = self
+            .units
             .entry((source.to_owned(), row.unit.clone()))
-            .or_default()
-            .message(&row);
+            .or_default();
+        unit.note(&row);
+        unit.message(&row);
     }
 
     /// The usage summary of the Run, as of its end.
@@ -587,22 +708,78 @@ impl RunUsage {
             tree = add(tree, value);
             tree_described |= any_tree;
         }
-        for unit in self.units.values() {
-            let unit_own = unit.own(view);
-            own = add(own, unit_own);
-            match unit.whole(view) {
-                Some(whole) => {
-                    tree_described = true;
-                    tree = add(tree, Some(whole));
-                }
-                None => tree = add(tree, unit_own),
-            }
-        }
+        let (units_own, units_tree, units_whole) = self.units_usage(view);
+        own = add(own, units_own);
+        tree = add(tree, units_tree);
+        tree_described |= units_whole;
         Described {
             own,
             tree: tree_described.then_some(tree).flatten(),
             warnings,
         }
+    }
+
+    /// One measure of the stream summary units: their own usage, their
+    /// usage with what they state of subagents, and whether any states
+    /// more than its own.
+    ///
+    /// A unit located by ordinal and one located by UUID in the same
+    /// session may be one summary when their times do not tell them apart.
+    /// Units of either kind are distinct summaries among themselves, so
+    /// each side of such contested units proves its sum, and the larger
+    /// one holds; the units that nothing contests add up.
+    ///
+    /// Ambiguous messages prove, wherever they go, that all messages
+    /// together were used: each unit holds at least its messages.
+    fn units_usage<M: Measure>(&self, view: View<M>) -> (Option<M>, Option<M>, bool) {
+        let mut sessions: BTreeMap<(&str, Option<&str>), Vec<&UnitFacts>> = BTreeMap::new();
+        for ((source, _), unit) in &self.units {
+            sessions
+                .entry((source.as_str(), unit.anchor.as_deref()))
+                .or_default()
+                .push(unit);
+        }
+        let mut own = None;
+        let mut tree = None;
+        let mut whole_stated = false;
+        for units in sessions.values() {
+            // (own, tree) of the certain units, and of each contested side.
+            let mut sums: [(Option<M>, Option<M>); 3] = [(None, None), (None, None), (None, None)];
+            for unit in units {
+                let unit_own = unit.own(view);
+                let unit_tree = match unit.whole(view) {
+                    Some(whole) => {
+                        whole_stated = true;
+                        Some(whole)
+                    }
+                    None => unit_own,
+                };
+                let contested = units.iter().any(|other| unit.may_be(other));
+                let side = match (contested, unit.ordinal) {
+                    (false, _) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                };
+                sums[side].0 = add(sums[side].0, unit_own);
+                sums[side].1 = add(sums[side].1, unit_tree);
+            }
+            own = add(own, add(sums[0].0, larger(sums[1].0, sums[2].0)));
+            tree = add(tree, add(sums[0].1, larger(sums[1].1, sums[2].1)));
+        }
+        if let Some(ambiguous) = (view.of)(&self.ambiguous) {
+            let held = self
+                .units
+                .values()
+                .fold(None, |acc, unit| add(acc, (view.of)(&unit.top_messages)));
+            let messages = add(Some(ambiguous), held);
+            let subs = self
+                .units
+                .values()
+                .fold(None, |acc, unit| add(acc, (view.of)(&unit.sub_messages)));
+            own = larger(own, messages).map(M::unknown);
+            tree = larger(tree, add(messages, subs)).map(M::unknown);
+        }
+        (own, tree, whole_stated)
     }
 
     /// One measure of one source whose tree records summarize the
@@ -664,50 +841,187 @@ impl RunUsage {
     }
 }
 
-/// The API durations that a set of readings proves: the largest reading of
-/// each stream, the streams added up, and a reading without an anchor, which
-/// may belong to any stream, at most the largest of them all.
-#[derive(Default)]
-struct Spans<'a> {
-    streams: HashMap<&'a str, u64>,
-    anchored: u64,
-    unplaced: u64,
+/// The most outcomes one Run tree keeps while choosing which durations
+/// count; beyond it the search keeps the largest and says so.
+const CHOICE_LIMIT: usize = 256;
+
+/// What one way of choosing proves of the anchored API durations of a Run
+/// tree: streams whose readings all lie inside it, closed into their sum,
+/// and the largest reading of each stream that readings outside it share.
+#[derive(Clone, Default)]
+struct Outcome<'a> {
+    closed: u64,
+    open: BTreeMap<&'a str, u64>,
 }
 
-impl<'a> Spans<'a> {
-    fn add(&mut self, reading: &'a ApiReading) {
-        match &reading.stream {
-            Some(stream) => {
-                let largest = self.streams.entry(stream).or_default();
-                if reading.ms > *largest {
-                    self.anchored += reading.ms - *largest;
-                    *largest = reading.ms;
+impl<'a> Outcome<'a> {
+    fn add(&mut self, stream: &'a str, ms: u64) {
+        let largest = self.open.entry(stream).or_default();
+        *largest = (*largest).max(ms);
+    }
+
+    fn merge(&self, other: &Self) -> Self {
+        let mut merged = self.clone();
+        merged.closed += other.closed;
+        for (&stream, &ms) in &other.open {
+            merged.add(stream, ms);
+        }
+        merged
+    }
+
+    /// Whether this outcome proves at least what `other` does, whatever the
+    /// readings outside add.
+    fn covers(&self, other: &Self) -> bool {
+        self.closed >= other.closed
+            && other
+                .open
+                .iter()
+                .all(|(stream, &ms)| self.open.get(stream).is_some_and(|&mine| mine >= ms))
+    }
+
+    fn value(&self) -> u64 {
+        self.closed + self.open.values().sum::<u64>()
+    }
+}
+
+/// The outcomes that no other one covers, at most [`CHOICE_LIMIT`] of
+/// them. Returns whether any had to be dropped.
+fn prune(mut outcomes: Vec<Outcome<'_>>) -> (Vec<Outcome<'_>>, bool) {
+    outcomes.sort_by_key(|o| std::cmp::Reverse((o.value(), o.closed)));
+    let mut kept: Vec<Outcome<'_>> = Vec::new();
+    for outcome in outcomes {
+        if !kept.iter().any(|k| k.covers(&outcome)) {
+            kept.push(outcome);
+        }
+    }
+    let truncated = kept.len() > CHOICE_LIMIT;
+    kept.truncate(CHOICE_LIMIT);
+    (kept, truncated)
+}
+
+/// Every combination of one outcome of each side.
+fn product<'a>(a: &[Outcome<'a>], b: &[Outcome<'a>]) -> (Vec<Outcome<'a>>, bool) {
+    prune(
+        a.iter()
+            .flat_map(|x| b.iter().map(|y| x.merge(y)))
+            .collect(),
+    )
+}
+
+/// What the choices of a Task prove of its API durations.
+struct ApiChoices {
+    /// The largest anchored sum that any choice proves.
+    anchored: u64,
+    /// The largest duration without an anchor: some choice counts it.
+    unplaced: u64,
+    any: bool,
+    /// Some Run had a choice to make.
+    covering: bool,
+    /// The search dropped outcomes, so the bound may be lower than some
+    /// choice proves.
+    truncated: bool,
+}
+
+/// Search the choices of every Run whose `run_tree` duration may include
+/// the durations below it, children before parents. Each Run tree keeps
+/// the outcomes that no other covers, so the result is the largest that
+/// any combination of choices proves, unless [`CHOICE_LIMIT`] cuts it.
+fn api_choices(
+    order: &[&str],
+    tree_children: &HashMap<&str, Vec<&str>>,
+    usage: &HashMap<&str, RunUsage>,
+) -> ApiChoices {
+    let readings_of = |id: &str| usage.get(id).map_or(&[][..], |u| u.api.as_slice());
+    let mut total: HashMap<&str, usize> = HashMap::new();
+    let mut unplaced = 0;
+    let mut any = false;
+    for &id in order {
+        for (reading, _) in readings_of(id) {
+            any = true;
+            match &reading.stream {
+                Some(stream) => *total.entry(stream.as_str()).or_default() += 1,
+                None => unplaced = unplaced.max(reading.ms),
+            }
+        }
+    }
+    let mut covering = false;
+    let mut truncated = false;
+    // Per Run tree: its outcomes, how many readings of each open stream
+    // it holds, and whether it holds any reading.
+    type Tree<'a> = (Vec<Outcome<'a>>, HashMap<&'a str, usize>, bool);
+    let mut done: HashMap<&str, Tree<'_>> = HashMap::new();
+    for &id in order.iter().rev() {
+        let mut below = vec![Outcome::default()];
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut held = false;
+        for child in tree_children.get(id).into_iter().flatten() {
+            if let Some((outcomes, child_counts, child_held)) = done.remove(child) {
+                held |= child_held;
+                let (merged, cut) = product(&below, &outcomes);
+                below = merged;
+                truncated |= cut;
+                let (big, small) = if counts.len() >= child_counts.len() {
+                    (counts, child_counts)
+                } else {
+                    (child_counts, counts)
+                };
+                counts = big;
+                for (stream, n) in small {
+                    *counts.entry(stream).or_default() += n;
                 }
             }
-            None => self.unplaced = self.unplaced.max(reading.ms),
         }
-    }
-
-    fn lo(&self) -> u64 {
-        self.anchored.max(self.unplaced)
-    }
-
-    /// Both sets, merging the smaller into the larger.
-    fn merge(self, other: Self) -> Self {
-        let (mut big, small) = if self.streams.len() >= other.streams.len() {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        for (stream, ms) in small.streams {
-            let largest = big.streams.entry(stream).or_default();
-            if ms > *largest {
-                big.anchored += ms - *largest;
-                *largest = ms;
+        let readings = readings_of(id);
+        let covers = held && readings.iter().any(|(_, is_tree)| *is_tree);
+        let mut own = Outcome::default();
+        for (reading, is_tree) in readings {
+            let Some(stream) = reading.stream.as_deref() else {
+                continue;
+            };
+            *counts.entry(stream).or_default() += 1;
+            own.add(stream, reading.ms);
+            if !(covers && *is_tree) {
+                for outcome in &mut below {
+                    outcome.add(stream, reading.ms);
+                }
             }
         }
-        big.unplaced = big.unplaced.max(small.unplaced);
-        big
+        let mut outcomes = below;
+        if covers {
+            covering = true;
+            // Its own durations, whatever lies below.
+            outcomes.push(own);
+        }
+        // A stream with no reading outside this tree adds only its sum.
+        let closed: Vec<&str> = counts
+            .iter()
+            .filter(|(stream, n)| total.get(*stream) == Some(n))
+            .map(|(stream, _)| *stream)
+            .collect();
+        for stream in closed {
+            counts.remove(stream);
+            for outcome in &mut outcomes {
+                if let Some(ms) = outcome.open.remove(stream) {
+                    outcome.closed += ms;
+                }
+            }
+        }
+        let (outcomes, cut) = prune(outcomes);
+        truncated |= cut;
+        done.insert(id, (outcomes, counts, held || !readings.is_empty()));
+    }
+    let mut task = vec![Outcome::default()];
+    for (outcomes, _, _) in done.into_values() {
+        let (merged, cut) = product(&task, &outcomes);
+        task = merged;
+        truncated |= cut;
+    }
+    ApiChoices {
+        anchored: task.iter().map(Outcome::value).max().unwrap_or(0),
+        unplaced,
+        any,
+        covering,
+        truncated,
     }
 }
 
@@ -720,31 +1034,22 @@ impl<'a> Spans<'a> {
 /// an anchor may belong to any stream.
 ///
 /// A `run_tree` duration of a Run with durations below it may include
-/// them: either it or what lies below counts. Any such choice proves a
-/// lower bound; the report takes the largest of three: each Run choosing
-/// what proves more within its own tree, children before parents, every
-/// Run counting what lies below, and every Run counting its own duration.
-/// The first misses a stream that another tree states too, which the
-/// second keeps. A Run that declares missing usage records leaves the total
-/// unknown.
+/// them: either it or what lies below counts. Every combination of such
+/// choices proves a lower bound, and the report takes the largest
+/// ([`api_choices`]), so a duration added anywhere never lowers it. A Run
+/// that declares missing usage records leaves the total unknown. Returns
+/// also whether the search was cut short.
 fn api_duration(
     order: &[&str],
     tree_children: &HashMap<&str, Vec<&str>>,
     usage: &HashMap<&str, RunUsage>,
     missing: &HashSet<&str>,
-) -> Option<ApiDuration> {
-    let mut any = false;
-    let mut covering = false;
-    let mut lo = 0;
-    for choose in [Choice::Larger, Choice::Below, Choice::Tree] {
-        let (proven, seen, covers) = api_choice(order, tree_children, usage, choose);
-        lo = lo.max(proven);
-        any |= seen;
-        covering |= covers;
+) -> (Option<ApiDuration>, bool) {
+    let choices = api_choices(order, tree_children, usage);
+    if !choices.any {
+        return (None, false);
     }
-    if !any {
-        return None;
-    }
+    let lo = choices.anchored.max(choices.unplaced);
     // Exact only when nothing may overlap and nothing may be missing.
     let mut units: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut unplaced = false;
@@ -763,83 +1068,17 @@ fn api_duration(
             .get(id)
             .is_some_and(|u| u.api_units.values().any(|states| !states))
     });
-    let exact = !covering
+    let exact = !choices.covering
+        && !choices.truncated
         && !unplaced
         && !silent
         && missing.is_empty()
         && units.values().all(|units| units.len() == 1);
-    Some(ApiDuration {
+    let duration = ApiDuration {
         lo,
         exact: exact.then_some(lo),
-    })
-}
-
-/// Which side a Run whose `run_tree` duration may include the durations
-/// below it counts.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice {
-    Larger,
-    Below,
-    Tree,
-}
-
-/// The API duration that one way of choosing proves, whether any Run states
-/// one, and whether any Run had a choice to make.
-fn api_choice(
-    order: &[&str],
-    tree_children: &HashMap<&str, Vec<&str>>,
-    usage: &HashMap<&str, RunUsage>,
-    choose: Choice,
-) -> (u64, bool, bool) {
-    let mut any = false;
-    let mut covering = false;
-    let mut below: HashMap<&str, (bool, Spans<'_>)> = HashMap::new();
-    // Children before parents: what each Run tree proves, and whether it
-    // holds any reading.
-    for &id in order.iter().rev() {
-        let mut spans = Spans::default();
-        let mut held = false;
-        for child in tree_children.get(id).into_iter().flatten() {
-            if let Some((child_held, child_spans)) = below.remove(child) {
-                held |= child_held;
-                spans = spans.merge(child_spans);
-            }
-        }
-        let readings = usage.get(id).map_or(&[][..], |u| u.api.as_slice());
-        let mut tree = Spans::default();
-        let mut tree_held = false;
-        for (reading, is_tree) in readings {
-            if *is_tree && held {
-                tree.add(reading);
-                tree_held = true;
-            } else {
-                spans.add(reading);
-            }
-        }
-        if tree_held {
-            covering = true;
-            // The Run's own durations stand beside either choice.
-            for (reading, is_tree) in readings {
-                if !*is_tree {
-                    tree.add(reading);
-                }
-            }
-            let tree_wins = match choose {
-                Choice::Larger => tree.lo() > spans.lo(),
-                Choice::Below => false,
-                Choice::Tree => true,
-            };
-            if tree_wins {
-                spans = tree;
-            }
-        }
-        any |= !readings.is_empty();
-        below.insert(id, (held || !readings.is_empty(), spans));
-    }
-    let total = below
-        .into_values()
-        .fold(Spans::default(), |acc, (_, spans)| acc.merge(spans));
-    (total.lo(), any, covering)
+    };
+    (Some(duration), choices.truncated)
 }
 
 /// One Run of a Task as coverage sees it.
@@ -1035,11 +1274,17 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         .fold(None, |acc, r| add(acc, subtree[r].tokens));
     let cost = roots.iter().fold(None, |acc, r| add(acc, subtree[r].cost));
 
+    let (api, truncated) = api_duration(&order, &tree_children, usage, &missing);
+    if truncated {
+        warnings.push(
+            "coverage_choice_truncated: API 耗时的可选计法过多，只比较了其中一部分，观测值可能低于证据能证明的值，完整值未知".to_owned(),
+        );
+    }
     Coverage {
         totals: tokens.unwrap_or_default(),
         token_runs,
         cost: cost.filter(|c| c.priced),
-        api: api_duration(&order, &tree_children, usage, &missing),
+        api,
         warnings,
     }
 }
@@ -1116,6 +1361,62 @@ mod tests {
         );
     }
 
+    /// Readings never lower what the API durations prove: random Run
+    /// forests, streams and amounts, each reading added to all the others.
+    #[test]
+    fn an_api_reading_never_lowers_what_the_others_prove() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let none = HashSet::new();
+        for _ in 0..2000 {
+            let runs = 2 + next(5) as usize;
+            let ids: Vec<String> = (0..runs).map(|i| format!("r{i}")).collect();
+            let order: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+            for i in 1..runs {
+                if next(3) > 0 {
+                    let parent = next(i as u64) as usize;
+                    children.entry(order[parent]).or_default().push(order[i]);
+                }
+            }
+            let count = 1 + next(6) as usize;
+            let readings: Vec<(usize, String, u64, bool)> = (0..count)
+                .map(|_| {
+                    let run = next(runs as u64) as usize;
+                    let stream = format!("s{}", next(3));
+                    (run, stream, next(20), next(4) > 0)
+                })
+                .collect();
+            let usage_of = |n: usize| {
+                let mut usage: HashMap<&str, RunUsage> = HashMap::new();
+                for (k, (run, stream, ms, tree)) in readings[..n].iter().enumerate() {
+                    usage.entry(order[*run]).or_default().api.push((
+                        ApiReading {
+                            stream: Some(stream.clone()),
+                            unit: format!("u{k}"),
+                            ms: *ms,
+                        },
+                        *tree,
+                    ));
+                }
+                usage
+            };
+            let lo = |n: usize| {
+                api_duration(&order, &children, &usage_of(n), &none)
+                    .0
+                    .map_or(0, |d| d.lo)
+            };
+            for n in 1..count {
+                assert!(lo(n + 1) >= lo(n), "{readings:?} {children:?}");
+            }
+        }
+    }
+
     /// A Run tree holding API readings in some Runs: each `(index, ms)`.
     fn api_runs<'a>(ids: &'a [String], readings: &[(usize, u64)]) -> HashMap<&'a str, RunUsage> {
         let mut usage: HashMap<&str, RunUsage> = HashMap::new();
@@ -1142,18 +1443,18 @@ mod tests {
         let chain: HashMap<&str, Vec<&str>> =
             order.windows(2).map(|w| (w[0], vec![w[1]])).collect();
         let usage = api_runs(&ids, &[(n - 1, 17)]);
-        let found = api_duration(&order, &chain, &usage, &none).unwrap();
+        let found = api_duration(&order, &chain, &usage, &none).0.unwrap();
         assert_eq!((found.lo, found.exact), (17, Some(17)));
-        assert_eq!(api_duration(&order, &chain, &HashMap::new(), &none), None);
+        assert_eq!(api_duration(&order, &chain, &HashMap::new(), &none).0, None);
         // A reading over the leaf covers it.
         let usage = api_runs(&ids, &[(0, 5), (n - 1, 17)]);
-        let found = api_duration(&order, &chain, &usage, &none).unwrap();
+        let found = api_duration(&order, &chain, &usage, &none).0.unwrap();
         assert_eq!((found.lo, found.exact), (17, None));
         // A wide tree: a root over every other Run, each with a reading.
         let wide: HashMap<&str, Vec<&str>> = HashMap::from([(order[0], order[1..].to_vec())]);
         let readings: Vec<(usize, u64)> = (1..n).map(|i| (i, 1)).collect();
         let usage = api_runs(&ids, &readings);
-        let found = api_duration(&order, &wide, &usage, &none).unwrap();
+        let found = api_duration(&order, &wide, &usage, &none).0.unwrap();
         assert_eq!((found.lo, found.exact), (n as u64 - 1, Some(n as u64 - 1)));
     }
 }

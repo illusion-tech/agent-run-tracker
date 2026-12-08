@@ -1968,3 +1968,112 @@ fn a_summary_that_states_no_api_duration_leaves_it_incomplete() {
         assert_eq!(s.observed_run_api_duration_ms, Some(floor), "{label}");
     }
 }
+
+/// An assistant message `id` of session S with the given usage fields.
+fn message(id: &str, usage: &str) -> String {
+    format!(
+        r#"{{"type":"assistant","uuid":"U{id}","session_id":"S","message":{{"id":"{id}","model":"claude","usage":{{{usage}}}}}}}"#
+    )
+}
+
+/// A result of session S with the given turn usage fields; `None` leaves it
+/// without a UUID.
+fn result(uuid: Option<&str>, second: u32, usage: &str) -> String {
+    let uuid = uuid
+        .map(|u| format!(r#""uuid":"{u}","#))
+        .unwrap_or_default();
+    format!(
+        r#"{{"type":"result",{uuid}"session_id":"S","written_at":"2026-12-03T12:00:{second:02}.000Z","usage":{{{usage}}}}}"#
+    )
+}
+
+const USAGE_7_3: &str = r#""input_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3"#;
+
+#[test]
+fn a_replayed_part_of_a_log_never_raises_what_it_proves() {
+    let a = run(109);
+    let head = [started(&a, "t")];
+    let (aa, zz) = (message("AA", USAGE_7_3), message("ZZ", USAGE_7_3));
+    let (r2, r1) = (
+        result(Some("R2"), 2, USAGE_7_3),
+        result(Some("R1"), 4, USAGE_7_3),
+    );
+    let full = requests(log(&a, None, &[&aa, &r2, &zz, &r1]));
+    let part = requests(log(&a, None, &[&aa, &r1]));
+    let alone = project(&[&head, &full]);
+    assert_eq!(exact(&alone), (Some(14), Some(6)));
+    // R1's exact turn cannot count AA beside ZZ, so AA stays with R2.
+    for batches in [[&full, &part], [&part, &full]] {
+        let s = project(&[&head, batches[0], batches[1]]);
+        assert_eq!(observed(&s), (Some(14), Some(6)));
+        assert_eq!(exact(&s), (Some(14), Some(6)));
+    }
+    // One message, two turns that state different fields: only what both
+    // placements prove remains.
+    let m = message(
+        "M",
+        r#""input_tokens":8,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":8"#,
+    );
+    let t1 = result(Some("T1"), 2, r#""output_tokens":10"#);
+    let t2 = result(
+        Some("T2"),
+        4,
+        r#""input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0"#,
+    );
+    let full = requests(log(&a, None, &[&m, &t1, &t2]));
+    let part = requests(log(&a, None, &[&m, &t2]));
+    for batches in [[&full, &part], [&part, &full]] {
+        let s = project(&[&head, batches[0], batches[1]]);
+        assert_eq!(observed(&s), (Some(10), Some(10)));
+        assert_eq!(exact(&s), (None, None));
+    }
+}
+
+#[test]
+fn a_summary_with_and_without_its_uuid_may_be_one() {
+    let a = run(110);
+    let head = [started(&a, "t")];
+    let m = message("M", USAGE_7_3);
+    let named = requests(log(&a, None, &[&m, &result(Some("R"), 5, USAGE_7_3)]));
+    let unnamed = requests(log(&a, None, &[&m, &result(None, 5, USAGE_7_3)]));
+    for batch in [&named, &unnamed] {
+        let s = project(&[&head, batch]);
+        assert_eq!(exact(&s), (Some(7), Some(3)));
+    }
+    for batches in [[&named, &unnamed], [&unnamed, &named]] {
+        let s = project(&[&head, batches[0], batches[1]]);
+        assert_eq!(observed(&s), (Some(7), Some(3)));
+        assert_eq!(exact(&s), (None, None));
+    }
+    // Different times tell two summaries apart.
+    let later = requests(log(
+        &a,
+        None,
+        &[&message("N", USAGE_7_3), &result(None, 9, USAGE_7_3)],
+    ));
+    let s = project(&[&head, &named, &later]);
+    assert_eq!(exact(&s), (Some(14), Some(6)));
+}
+
+#[test]
+fn a_reading_in_one_tree_keeps_the_choice_another_tree_makes() {
+    let runs: Vec<String> = (111..115).map(run).collect();
+    let [pa, ca, pb, cb] = [&runs[0], &runs[1], &runs[2], &runs[3]];
+    let head = [
+        started(pa, "t"),
+        started_under(ca, Some(pa), "t"),
+        started(pb, "t"),
+        started_under(cb, Some(pb), "t"),
+    ];
+    let at = |run: &str, uuid: &str, session: &str, api| {
+        requests(log(run, None, &[&api_line(uuid, session, api)]))
+    };
+    let a_child = at(ca, "R1", "S", 4);
+    let b_parent = at(pb, "R2", "T", 4);
+    let b_child = at(cb, "R3", "S", 4);
+    let s = project(&[&head, &a_child, &b_parent, &b_child]);
+    assert_eq!(s.observed_run_api_duration_ms, Some(8));
+    let a_parent = at(pa, "R4", "S", 0);
+    let s = project(&[&head, &a_child, &b_parent, &b_child, &a_parent]);
+    assert_eq!(s.observed_run_api_duration_ms, Some(8));
+}
