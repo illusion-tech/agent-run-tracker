@@ -22,16 +22,27 @@ pub const ANTIGRAVITY: &str = "antigravity_transcript";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
-/// Sources that ART no longer reads: Claude Code stream-json and flat OTel
-/// records. A Run that holds them is collected again from its session
-/// transcript (`docs/adapters.md` section 1.2).
+/// Sources that ART no longer writes or reads: Claude Code stream-json and
+/// flat OTel records. Records of them that earlier versions wrote stay in
+/// their Run files, count as missing usage of their Run and are never read
+/// as usage (`docs/adapters.md` section 1.2).
 pub const RETIRED_SOURCES: [&str; 2] = ["claude_code_stream_json", "claude_code_otel"];
 
-/// Whether `ingest_event_id` names a record of a retired source.
-pub fn is_retired(ingest_event_id: &str) -> bool {
-    ingest_event_id
-        .split_once(':')
-        .is_some_and(|(source, _)| RETIRED_SOURCES.contains(&source))
+/// The retired source of a record, if it has one: the record belongs to
+/// that source, or is anchor evidence for a record of it.
+pub fn retired_source(ingest_event_id: &str) -> Option<&'static str> {
+    let mut id = ingest_event_id;
+    while let Some(rest) = id
+        .strip_prefix(ANCHOR_EVIDENCE)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        id = rest;
+    }
+    let source = id.split_once(':').map_or(id, |(source, _)| source);
+    RETIRED_SOURCES
+        .iter()
+        .copied()
+        .find(|retired| *retired == source)
 }
 
 /// Why a value is not a record identity.
@@ -459,7 +470,7 @@ impl RecordKey {
             },
             retired if RETIRED_SOURCES.contains(&retired) => {
                 return Err(IdentityError(format!(
-                    "来源 `{retired}` 已不再读取：Claude Code 只从会话转录导入；请从该 Run 文件删除 `ingest_event_id` 以 `{retired}:` 开头的行，再从原始会话转录重新采集该 Run"
+                    "来源 `{retired}` 已退役：ART 不再写入它的记录，Claude Code 只从会话转录导入"
                 )));
             }
             other => return Err(invalid(format_args!("未知来源 `{other}`"))),
@@ -527,6 +538,10 @@ impl Claim {
 /// several readings.
 pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     let mut out = vec![Claim::Record(event.ingest_event_id.clone())];
+    // A retired record is no usage: it claims its own line only.
+    if retired_source(&event.ingest_event_id).is_some() {
+        return out;
+    }
     if let EventPayload::RequestCompleted { provenance, .. } = &event.payload
         && provenance.metric_mode == MetricMode::Delta
         && let Some(message) = upstream_message(event)
@@ -636,10 +651,24 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_source_asks_for_collection_again() {
+    fn a_retired_source_names_its_records_and_their_evidence() {
         for retired in RETIRED_SOURCES {
             let err = RecordKey::decode(&format!("{retired}:msg:M")).unwrap_err();
-            assert!(err.to_string().contains("重新采集"), "{err}");
+            assert!(err.to_string().contains("已退役"), "{err}");
+            for id in [
+                format!("{retired}:id:e1"),
+                format!("{ANCHOR_EVIDENCE}:{retired}:id:e1"),
+                retired.to_owned(),
+            ] {
+                assert_eq!(retired_source(&id), Some(retired), "{id}");
+            }
+        }
+        for id in [
+            format!("{CLAUDE_TRANSCRIPT}:msg:M"),
+            format!("{ANCHOR_EVIDENCE}:{CLAUDE_TRANSCRIPT}:msg:M"),
+            "claude_code_otelx:id:e1".to_owned(),
+        ] {
+            assert_eq!(retired_source(&id), None, "{id}");
         }
     }
 

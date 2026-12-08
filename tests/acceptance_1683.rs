@@ -797,8 +797,8 @@ fn gate4_git_rebase_positive_and_negative_patch_id_attribution() {
     );
 }
 
-/// 门槛 3C：真实 CLI 输出形态（含 UTF-8 BOM、Codex error 项、Claude Code stream-json
-/// 共享 message.id 与 result.modelUsage、以及绝对路径零泄露）的合成脱敏回归。
+/// 门槛 3C：真实 CLI 输出形态（含 UTF-8 BOM、Codex error 项与 Claude Code 会话转录）
+/// 以及绝对路径零泄露的合成脱敏回归。
 #[test]
 fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     // 1. Codex CLI 原生 JSONL（带 UTF-8 BOM、error/agent_message 非工具项、无时间戳）

@@ -27,6 +27,9 @@ pub struct ValidationReport {
     pub files_checked: usize,
     pub events_checked: usize,
     pub errors: Vec<String>,
+    /// Findings that break no rule but change what a report can state, such
+    /// as records of a retired source.
+    pub notices: Vec<String>,
 }
 
 /// 校验数据仓目录下所有 `.jsonl`、PR `.json` 与 Task `.json` 文件的原始白名单、脱敏红线、Schema 与幂等键唯一性。
@@ -76,6 +79,8 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
         let mut run = RunChecker::new(&expected_run_id);
+        let mut retired: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -114,6 +119,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 }
             };
             report.events_checked += 1;
+            if let Some(source) = identity::retired_source(&event.ingest_event_id) {
+                *retired.entry(source).or_default() += 1;
+            }
             let mut found = record_violations(&event);
             found.extend(claims.insert(&identity::claims(&event), &file));
             run.push(line_no, &event);
@@ -136,6 +144,12 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             report
                 .errors
                 .push(format!("{}:{line_no}: {violation}", file.display()));
+        }
+        for (source, count) in retired {
+            report.notices.push(format!(
+                "{}: {count} 条记录属于已退役来源 `{source}`，不计入用量，该 Run 的用量记为缺失；可从原始会话转录重新采集该 Run (retired_source)",
+                file.display()
+            ));
         }
     }
 

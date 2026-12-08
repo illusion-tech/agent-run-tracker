@@ -16,7 +16,7 @@ use crate::adapters::codex::{
     desktop_request_identity, desktop_request_with_metadata, validate_desktop_usage_history,
 };
 use crate::identity::{
-    ArtCliEvent, Claim, DesktopRecord, PublicAnchor, RecordKey, TranscriptRecord, is_retired,
+    ArtCliEvent, Claim, DesktopRecord, PublicAnchor, RecordKey, TranscriptRecord, retired_source,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -94,17 +94,22 @@ pub(crate) fn projection_violations(event: &EventEnvelope) -> Vec<Violation> {
 
 fn violations_of(event: &EventEnvelope, rules: &[RecordRule]) -> Vec<Violation> {
     let mut out = Vec::new();
+    // A record of a retired source is never read as usage: only the rules
+    // that hold for every line apply to it. The writer refuses new ones.
+    if retired_source(&event.ingest_event_id).is_some() {
+        for rule in rules {
+            if std::ptr::fn_addr_eq(*rule, event_version as RecordRule)
+                || std::ptr::fn_addr_eq(*rule, redaction as RecordRule)
+            {
+                rule(event, None, &mut out);
+            }
+        }
+        return out;
+    }
     let key = match RecordKey::decode(&event.ingest_event_id) {
         Ok(key) => Some(key),
         Err(err) => {
-            // A record of a source ART no longer reads asks for the Run to be
-            // collected again, as a record of an earlier contract does.
-            let code = if is_retired(&event.ingest_event_id) {
-                "retired_source"
-            } else {
-                "invalid_identity"
-            };
-            out.push(Violation::new(code, err.to_string()));
+            out.push(Violation::new("invalid_identity", err.to_string()));
             None
         }
     };
@@ -249,7 +254,9 @@ pub(crate) fn counter_class(event: &EventEnvelope) -> CounterClass {
     else {
         return CounterClass::NotCounter;
     };
-    if provenance.metric_mode != MetricMode::CumulativeSnapshot {
+    if provenance.metric_mode != MetricMode::CumulativeSnapshot
+        || retired_source(&event.ingest_event_id).is_some()
+    {
         return CounterClass::NotCounter;
     }
     let mut broken = Vec::new();
@@ -513,6 +520,12 @@ impl RunChecker {
             Entry::Vacant(slot) => {
                 slot.insert(event.clone());
             }
+        }
+        // A retired record states nothing that other records depend on.
+        if retired_source(&event.ingest_event_id).is_some() {
+            self.violations
+                .extend(found.into_iter().map(|violation| (line, violation)));
+            return;
         }
         if let EventPayload::RequestCompleted {
             request_id,

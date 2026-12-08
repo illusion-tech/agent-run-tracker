@@ -37,19 +37,42 @@ pub fn has_envelope(record: &Value) -> bool {
         && record.get("parentUuid").is_some()
 }
 
-/// Whether a record belongs to another Claude Code format: a `user` or
-/// `assistant` record without the transcript envelope, a record with a
-/// `uuid` but no `sessionId`, which no transcript record is, a stream-json
-/// record, which names `session_id` or is a `result` or `system/init`, or a
-/// flat OTel record, which has no `type`.
-pub fn is_foreign(record: &Value) -> bool {
-    let kind = record.get("type").and_then(Value::as_str);
-    (matches!(kind, Some("user" | "assistant")) && !has_envelope(record))
-        || (record.get("uuid").is_some() && record.get("sessionId").is_none())
-        || kind.is_none()
-        || record.get("session_id").is_some()
-        || kind == Some("result")
-        || (kind == Some("system") && record.get("subtype").and_then(Value::as_str) == Some("init"))
+/// The transcript records that carry no `sessionId`: file history entries.
+const SESSIONLESS: [&str; 2] = ["file-history-snapshot", "file-history-delta"];
+
+/// Whether a record belongs to a session transcript. Every transcript
+/// record has a `type` and carries `sessionId`, except the file history
+/// entries, which carry neither `sessionId` nor `uuid`; a `user` or
+/// `assistant` record carries the whole envelope. No transcript record
+/// names `session_id`. Anything else, such as a stream-json, OTel, Codex or
+/// Antigravity record, belongs to another format.
+pub fn is_transcript_record(record: &Value) -> bool {
+    let Some(kind) = record.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if record.get("session_id").is_some() {
+        return false;
+    }
+    if matches!(kind, "user" | "assistant") {
+        return has_envelope(record);
+    }
+    names_session(record)
+        || (SESSIONLESS.contains(&kind)
+            && record.get("sessionId").is_none()
+            && record.get("uuid").is_none())
+}
+
+/// Whether a record names its session.
+pub fn names_session(record: &Value) -> bool {
+    record.get("sessionId").is_some_and(Value::is_string)
+}
+
+/// The `type` of a record, for diagnostics.
+pub fn kind_of(record: &Value) -> String {
+    record
+        .get("type")
+        .and_then(Value::as_str)
+        .map_or_else(|| "缺失".to_owned(), |kind| format!("`{kind}`"))
 }
 
 /// The engine version a record names, as three numbers.
@@ -166,15 +189,16 @@ pub fn parse(
     lines: &[(usize, Value)],
 ) -> Result<Vec<EventEnvelope>, String> {
     let records: Vec<&Value> = lines.iter().map(|(_, value)| value).collect();
-    if records.iter().any(|r| is_foreign(r)) {
-        return Err(
-            "Claude Code 会话转录不得与 stream-json 或 OTel 记录混在同一文件 (mixed_transcript_records)"
-                .into(),
-        );
+    if let Some((at, record)) = lines.iter().find(|(_, r)| !is_transcript_record(r)) {
+        return Err(format!(
+            "Claude Code 会话转录中混有其他格式的记录：偏移 {at} 的记录（type {}）不属于会话转录 (mixed_transcript_records)",
+            kind_of(record)
+        ));
     }
+    // Every record that names an engine version is checked, whatever its
+    // type: an `api-request` alone is enough to publish an attempt.
     for record in &records {
-        if has_envelope(record)
-            && let Some(version) = engine(record)
+        if let Some(version) = engine(record)
             && version < MIN_ENGINE
         {
             return Err(format!(

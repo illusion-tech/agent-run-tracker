@@ -296,7 +296,7 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (6, 0));
+    assert_eq!((version, earlier), (7, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }

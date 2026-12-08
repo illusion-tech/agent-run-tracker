@@ -241,19 +241,6 @@ impl OpenRun {
                     event.schema_version
                 )));
             }
-            // A record of a source ART no longer reads blocks every append,
-            // as a record of an earlier contract does.
-            if identity::is_retired(&event.ingest_event_id) {
-                let err = RecordKey::decode(&event.ingest_event_id)
-                    .err()
-                    .map(|err| err.to_string())
-                    .unwrap_or_default();
-                return Err(WriteError::Validation(format!(
-                    "{} 第 {} 行: {err} (retired_source)",
-                    path.display(),
-                    idx + 1
-                )));
-            }
             known.insert(event.ingest_event_id.clone(), records.len());
             records.push(event);
         }
@@ -353,6 +340,16 @@ impl<'r> RunTxn<'r> {
         let open = &self.run;
         for (idx, event) in events.iter().enumerate() {
             let mut violations = record_violations(event);
+            // Records of a retired source stay where earlier versions wrote
+            // them; no new one is written.
+            if let Some(source) = identity::retired_source(&event.ingest_event_id) {
+                violations.push(Violation {
+                    code: "retired_source",
+                    message: format!(
+                        "来源 `{source}` 已退役：ART 不再写入它的记录，Claude Code 只从会话转录导入"
+                    ),
+                });
+            }
             if event.run_id != open.run_id {
                 violations.push(Violation {
                     code: "run_id_mismatch",

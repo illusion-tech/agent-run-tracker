@@ -683,9 +683,13 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                             "files_checked": report.files_checked,
                             "events_checked": report.events_checked,
                             "errors": [],
+                            "notices": report.notices,
                         })
                     );
                 } else if !opts.quiet {
+                    for notice in &report.notices {
+                        eprintln!("注意: {notice}");
+                    }
                     println!(
                         "validate ok: files={}, events={}",
                         report.files_checked, report.events_checked
@@ -701,9 +705,13 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                             "files_checked": report.files_checked,
                             "events_checked": report.events_checked,
                             "errors": report.errors,
+                            "notices": report.notices,
                         })
                     );
                 } else {
+                    for notice in &report.notices {
+                        eprintln!("注意: {notice}");
+                    }
                     for err in &report.errors {
                         eprintln!("- {err}");
                     }

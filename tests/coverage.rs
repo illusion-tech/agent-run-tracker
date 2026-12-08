@@ -128,6 +128,21 @@ fn a_transcript_run_reports_its_requests_and_no_exact_totals() {
     assert_eq!(s.complete_runs, 0);
 }
 
+/// The tables, indexes, views and triggers of a cache, with their SQL.
+fn schema(path: &std::path::Path) -> Vec<(String, String, Option<String>)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        )
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 #[test]
 fn a_cache_of_the_previous_layout_is_rebuilt_in_place() {
     let a = run(6);
@@ -143,12 +158,20 @@ fn a_cache_of_the_previous_layout_is_rebuilt_in_place() {
         db.ingest_events(&head).unwrap();
         db.ingest_events(&batch).unwrap();
     }
-    // The previous layout kept the role and observation unit of each row.
+    let fresh = schema(&path);
+    // The previous layout kept the role and observation unit of each row,
+    // and the facts and times of each observation unit in tables of their
+    // own.
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
             "ALTER TABLE requests ADD COLUMN role TEXT NOT NULL DEFAULT 'request';
              ALTER TABLE requests ADD COLUMN unit TEXT;
+             CREATE TABLE unit_facts (unit TEXT PRIMARY KEY, run_id TEXT, api_duration_ms INTEGER);
+             CREATE INDEX idx_unit_facts_run ON unit_facts(run_id);
+             INSERT INTO unit_facts VALUES ('u1', 'r', 10), ('u2', 'r', 20);
+             CREATE TABLE context_unit_times (unit TEXT PRIMARY KEY, at_ms INTEGER);
+             INSERT INTO context_unit_times VALUES ('u1', 100);
              PRAGMA user_version = 17;",
         )
         .unwrap();
@@ -158,5 +181,8 @@ fn a_cache_of_the_previous_layout_is_rebuilt_in_place() {
     let s = db.task_summary("t").unwrap();
     assert_eq!(observed(&s), (Some(12), Some(4)));
     drop(db);
+    // Nothing of the previous layout remains: the schema is that of a new
+    // cache.
+    assert_eq!(schema(&path), fresh);
     let _ = std::fs::remove_dir_all(&dir);
 }

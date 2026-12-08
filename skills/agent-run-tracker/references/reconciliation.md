@@ -141,9 +141,12 @@ art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "
 For a **Claude Code session transcript**, use the same commands with
 `claude-code` and without `--execution-id`. Add `--finalize` to both only if
 the original import used it, or the transcript has stopped growing. A Run
-that fails with `retired_source` holds records an earlier version wrote from
-stream-json or OTel: delete those lines from its Run file, as the diagnostic
-says, and import its original transcript again.
+with a `retired_source` notice or warning holds records an earlier version
+wrote from stream-json or OTel. They count for nothing; do not delete them.
+Import the original session transcript and each subagent file into that
+Run to restore its observed usage. If the transcript is lost or written by
+an engine older than 2.1.335, leave the Run as it is: its usage stays
+unknown.
 
 ```sh
 art --json ingest inspect claude-code --file "$log" --run "$run"
