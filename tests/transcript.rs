@@ -1,0 +1,400 @@
+//! The Claude Code session transcript source (adapters section 1.2).
+mod support;
+
+use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+use agent_run_tracker::schema::{EventEnvelope, EventPayload, MetricScope, RunStatus};
+use agent_run_tracker::store::{TaskSummary, TelemetryDb};
+use serde_json::{Value, json};
+use support::{append, run, started, temp};
+
+const VERSION: &str = "2.1.335";
+
+fn at(second: u32) -> String {
+    format!("2026-12-08T10:00:{second:02}.000Z")
+}
+
+fn envelope(kind: &str, uuid: &str, second: u32) -> Value {
+    json!({
+        "type": kind, "sessionId": "S", "uuid": uuid, "parentUuid": null,
+        "timestamp": at(second), "version": VERSION, "entrypoint": "claude-desktop",
+    })
+}
+
+fn api_request(id: &str, second: u32) -> Value {
+    json!({
+        "type": "api-request", "sessionId": "S", "id": id, "timestamp": at(second),
+        "version": VERSION, "params": {"model": "claude", "output_config": {"effort": "medium"}},
+    })
+}
+
+/// One block of message `id`: `stop` `None` is a snapshot.
+fn block(
+    uuid: &str,
+    id: &str,
+    second: u32,
+    stop: Option<&str>,
+    output: u64,
+    tool: Option<&str>,
+) -> Value {
+    let mut record = envelope("assistant", uuid, second);
+    let content = match tool {
+        Some(tool) => json!([{"type": "tool_use", "id": tool, "name": "Read", "input": {}}]),
+        None => json!([{"type": "text", "text": "x"}]),
+    };
+    record["requestRef"] = json!("A1");
+    record["effort"] = json!("high");
+    record["message"] = json!({
+        "id": id, "model": "claude", "stop_reason": stop, "content": content,
+        "usage": {"input_tokens": 7, "cache_read_input_tokens": 0,
+                  "cache_creation_input_tokens": 0, "output_tokens": output},
+    });
+    record
+}
+
+fn result(uuid: &str, tool: &str, second: u32) -> Value {
+    let mut record = envelope("user", uuid, second);
+    record["message"] =
+        json!({"content": [{"type": "tool_result", "tool_use_id": tool, "content": "x"}]});
+    record
+}
+
+fn prompt(uuid: &str, second: u32) -> Value {
+    let mut record = envelope("user", uuid, second);
+    record["message"] = json!({"content": "next"});
+    record
+}
+
+fn parse(run: &str, lines: &[Value], finalize: bool) -> Result<Vec<EventEnvelope>, String> {
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    parse_claude_code_jsonl(run, "prod", None, finalize, &text)
+}
+
+fn requests(events: &[EventEnvelope]) -> Vec<&EventEnvelope> {
+    events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::RequestCompleted { .. }))
+        .collect()
+}
+
+/// (output tokens, end, latency, status) of a request record.
+fn facts(event: &EventEnvelope) -> (Option<u64>, Option<i64>, Option<u64>, RunStatus) {
+    let EventPayload::RequestCompleted {
+        usage,
+        ended_at_ms,
+        request_latency_ms,
+        status,
+        ..
+    } = &event.payload
+    else {
+        panic!("not a request")
+    };
+    (
+        usage.output_tokens,
+        *ended_at_ms,
+        *request_latency_ms,
+        *status,
+    )
+}
+
+fn project(batches: &[&[EventEnvelope]]) -> TaskSummary {
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    for batch in batches {
+        db.ingest_events(batch).unwrap();
+    }
+    db.task_summary("t").unwrap()
+}
+
+fn request_count(summary: &TaskSummary) -> usize {
+    summary.effort_distribution.values().sum()
+}
+
+fn ms(second: u32) -> i64 {
+    1_796_724_000_000 + i64::from(second) * 1000
+}
+
+#[test]
+fn a_message_is_the_same_however_the_log_is_cut() {
+    let id = run(1);
+    let whole = vec![
+        api_request("A1", 0),
+        block("U1", "M", 2, Some("tool_use"), 9, None),
+        block("U2", "M", 4, Some("tool_use"), 9, Some("T")),
+        result("U3", "T", 5),
+        prompt("U4", 6),
+    ];
+    // Cut after the first block: nothing follows it, so nothing is published.
+    let prefix = parse(&id, &whole[..2], false).unwrap();
+    assert!(requests(&prefix).is_empty());
+    let full = parse(&id, &whole, false).unwrap();
+    let only = requests(&full);
+    assert_eq!(only.len(), 1);
+    assert_eq!(
+        facts(only[0]),
+        (Some(9), Some(ms(4)), Some(4000), RunStatus::Succeeded)
+    );
+
+    let root = started(&id, "t");
+    let once = project(&[std::slice::from_ref(&root), &full]);
+    let twice = project(&[std::slice::from_ref(&root), &prefix, &full]);
+    for summary in [&once, &twice] {
+        transcript_only(summary);
+    }
+
+    // A rebuild from the data repo gives the same.
+    let dir = temp("transcript-rebuild");
+    append(&dir, "demo", &id, &[root]).unwrap();
+    append(&dir, "demo", &id, &prefix).unwrap();
+    append(&dir, "demo", &id, &full).unwrap();
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&support::repo_dir(&dir, "demo")).unwrap();
+    let rebuilt = db.task_summary("t").unwrap();
+    transcript_only(&rebuilt);
+}
+
+/// A Run known only from its transcript: one observed request with exact
+/// usage, while the transcript misses calls, so the Run's totals and its
+/// request count stay unknown.
+fn transcript_only(summary: &TaskSummary) {
+    assert_eq!(request_count(summary), 1);
+    assert_eq!(summary.observed_output_tokens, Some(9));
+    assert_eq!(summary.output_tokens, None);
+    assert!(!summary.request_count_known);
+    assert_eq!(summary.complete_runs, 0);
+}
+
+#[test]
+fn a_snapshot_waits_for_its_terminal_block() {
+    let id = run(1);
+    let whole = vec![
+        api_request("A1", 0),
+        block("U1", "M", 1, None, 20, Some("T1")),
+        json!({"type": "progress", "sessionId": "S", "timestamp": at(1)}),
+        result("U2", "T1", 1),
+        block("U3", "M", 2, Some("tool_use"), 167, Some("T2")),
+        result("U4", "T2", 3),
+        prompt("U5", 4),
+    ];
+    // Cut after the progress record: the message has no terminal record.
+    assert!(requests(&parse(&id, &whole[..3], false).unwrap()).is_empty());
+    let full = parse(&id, &whole, false).unwrap();
+    let only = requests(&full);
+    assert_eq!(only.len(), 1);
+    assert_eq!(facts(only[0]).0, Some(167));
+    assert_eq!(facts(only[0]).1, Some(ms(2)));
+}
+
+#[test]
+fn finalize_publishes_a_message_that_ends_the_file() {
+    let id = run(1);
+    let terminal = vec![
+        api_request("A1", 0),
+        block("U1", "M", 2, Some("end_turn"), 5, None),
+    ];
+    // Still growing: wait for a later record.
+    assert!(requests(&parse(&id, &terminal, false).unwrap()).is_empty());
+    // Stopped: publish with the terminal usage and the end of the last block.
+    let done = parse(&id, &terminal, true).unwrap();
+    let only = requests(&done);
+    assert_eq!(only.len(), 1);
+    assert_eq!(
+        facts(only[0]),
+        (Some(5), Some(ms(2)), Some(2000), RunStatus::Succeeded)
+    );
+
+    // Only a snapshot: a partial request whose usage is a lower bound.
+    let snapshot = vec![api_request("A1", 0), block("U1", "M", 2, None, 6, None)];
+    let done = parse(&id, &snapshot, true).unwrap();
+    let only = requests(&done);
+    assert_eq!(only.len(), 1);
+    let EventEnvelope {
+        payload: EventPayload::RequestCompleted { provenance, .. },
+        ..
+    } = only[0]
+    else {
+        unreachable!()
+    };
+    assert!(
+        provenance
+            .gap_reason
+            .as_deref()
+            .is_some_and(|g| g.contains("missing_terminal_record"))
+    );
+    let root = started(&id, "t");
+    let alone = project(&[std::slice::from_ref(&root), &done]);
+    assert_eq!(alone.observed_output_tokens, Some(6));
+    assert_eq!(alone.output_tokens, None);
+}
+
+#[test]
+fn an_unanswered_attempt_stays_incomplete() {
+    let id = run(1);
+    let mut retried = block("U1", "M", 4, Some("end_turn"), 5, None);
+    retried["requestRef"] = json!("A2");
+    let lines = vec![
+        api_request("A1", 0),
+        {
+            let mut error = json!({"type": "system", "subtype": "api_error", "sessionId": "S",
+                "uuid": "E1", "parentUuid": null, "timestamp": at(1), "retryAttempt": 1});
+            error["version"] = json!(VERSION);
+            error
+        },
+        api_request("A2", 2),
+        retried,
+        prompt("U2", 5),
+    ];
+    // While the log grows the attempt may still be answered.
+    let growing = parse(&id, &lines, false).unwrap();
+    assert_eq!(requests(&growing).len(), 1);
+    let done = parse(&id, &lines, true).unwrap();
+    let mut statuses: Vec<RunStatus> = requests(&done).iter().map(|e| facts(e).3).collect();
+    statuses.sort_by_key(|s| format!("{s:?}"));
+    assert_eq!(statuses, vec![RunStatus::Incomplete, RunStatus::Succeeded]);
+}
+
+#[test]
+fn an_api_error_message_is_no_request() {
+    let id = run(1);
+    let mut placeholder = block("U1", "S1", 1, Some("stop_sequence"), 0, None);
+    placeholder["isApiErrorMessage"] = json!(true);
+    placeholder["message"]["model"] = json!("<synthetic>");
+    placeholder.as_object_mut().unwrap().remove("requestRef");
+    let events = parse(&id, &[placeholder, prompt("U2", 2)], true).unwrap();
+    assert!(requests(&events).is_empty());
+
+    // A local placeholder names the synthetic model without the flag.
+    let mut local = block("U1", "S1", 1, Some("stop_sequence"), 0, None);
+    local["message"]["model"] = json!("<synthetic>");
+    local.as_object_mut().unwrap().remove("requestRef");
+    let events = parse(&id, &[local, prompt("U2", 2)], true).unwrap();
+    assert!(requests(&events).is_empty());
+}
+
+#[test]
+fn a_sidechain_message_is_tree_usage() {
+    let id = run(1);
+    let mut sub = block("U1", "M", 1, Some("end_turn"), 2, None);
+    sub["isSidechain"] = json!(true);
+    sub["agentId"] = json!("a1");
+    let events = parse(&id, &[api_request("A1", 0), sub], true).unwrap();
+    let EventPayload::RequestCompleted { provenance, .. } = &requests(&events)[0].payload else {
+        unreachable!()
+    };
+    assert_eq!(provenance.scope, MetricScope::RunTree);
+}
+
+#[test]
+fn the_format_is_recognized_by_its_envelope() {
+    let id = run(1);
+    let source = |events: &[EventEnvelope]| match &requests(events)[0].payload {
+        EventPayload::RequestCompleted { provenance, .. } => provenance.source.clone(),
+        _ => unreachable!(),
+    };
+    // With and without api-request records.
+    let with = parse(
+        &id,
+        &[
+            api_request("A1", 0),
+            block("U1", "M", 1, Some("end_turn"), 1, None),
+        ],
+        true,
+    )
+    .unwrap();
+    assert_eq!(source(&with), "claude_code_transcript");
+    let without = parse(&id, &[block("U1", "M", 1, Some("end_turn"), 1, None)], true).unwrap();
+    assert_eq!(source(&without), "claude_code_transcript");
+    let EventPayload::RequestCompleted {
+        request_latency_ms,
+        provenance,
+        ..
+    } = &requests(&without)[0].payload
+    else {
+        unreachable!()
+    };
+    assert_eq!(*request_latency_ms, None);
+    assert!(
+        provenance
+            .gap_reason
+            .as_deref()
+            .is_some_and(|g| g.contains("missing_request_start"))
+    );
+
+    // A stream-json log stays stream-json.
+    let stream = r#"{"type":"assistant","uuid":"U1","session_id":"S","message":{"id":"M","model":"claude","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
+    let events = parse_claude_code_jsonl(&id, "prod", None, true, &format!("{stream}\n")).unwrap();
+    assert_eq!(source(&events), "claude_code_stream_json");
+
+    // A mixture fails before writes.
+    let text = format!(
+        "{}\n{stream}\n",
+        block("U1", "M", 1, Some("end_turn"), 1, None)
+    );
+    let err = parse_claude_code_jsonl(&id, "prod", None, true, &text).unwrap_err();
+    assert!(err.contains("mixed_transcript_records"), "{err}");
+
+    // An older engine fails before writes.
+    let mut old = block("U1", "M", 1, Some("end_turn"), 1, None);
+    old["version"] = json!("2.1.334");
+    let err = parse(&id, &[old], true).unwrap_err();
+    assert!(err.contains("unsupported_engine_version"), "{err}");
+}
+
+#[test]
+fn a_file_of_two_sessions_anchors_each_record_by_its_own() {
+    let id = run(1);
+    let mut derived = block("V1", "N", 8, Some("end_turn"), 3, None);
+    derived["sessionId"] = json!("S2");
+    derived["requestRef"] = json!("B1");
+    let mut start = api_request("B1", 7);
+    start["sessionId"] = json!("S2");
+    let events = parse(
+        &id,
+        &[
+            api_request("A1", 0),
+            block("U1", "M", 1, Some("end_turn"), 1, None),
+            prompt("U2", 2),
+            start,
+            derived,
+        ],
+        true,
+    )
+    .unwrap();
+    let anchors: std::collections::BTreeSet<Option<String>> = requests(&events)
+        .iter()
+        .map(|e| match &e.payload {
+            EventPayload::RequestCompleted { provenance, .. } => provenance.source_anchor.clone(),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(anchors.len(), 2, "{anchors:?}");
+}
+
+#[test]
+fn a_stream_message_without_a_session_id_is_a_mixture() {
+    let id = run(1);
+    let stream = r#"{"type":"assistant","uuid":"X1","parent_tool_use_id":null,"message":{"id":"M2","model":"claude","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
+    let text = format!(
+        "{}
+{}
+{stream}
+",
+        api_request("A1", 0),
+        block("U1", "M", 1, Some("end_turn"), 1, None)
+    );
+    let err = parse_claude_code_jsonl(&id, "prod", None, true, &text).unwrap_err();
+    assert!(err.contains("mixed_transcript_records"), "{err}");
+}
+
+#[test]
+fn an_unanswered_subagent_attempt_is_no_summary() {
+    let id = run(1);
+    let mut sub = block("U1", "M", 2, Some("end_turn"), 2, None);
+    sub["isSidechain"] = json!(true);
+    let mut lost = api_request("A9", 3);
+    lost["isSidechain"] = json!(true);
+    let events = parse(&id, &[api_request("A1", 0), sub, lost], true).unwrap();
+    assert_eq!(requests(&events).len(), 2);
+    let root = started(&id, "t");
+    let summary = project(&[std::slice::from_ref(&root), &events]);
+    assert_eq!(summary.run_level_usage_summaries, 0);
+    assert_eq!(request_count(&summary), 2);
+}

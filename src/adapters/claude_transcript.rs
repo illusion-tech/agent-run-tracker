@@ -1,0 +1,536 @@
+//! Claude Code 会话转录适配器（`adapter_version = "claude-code-transcript-0.1"`）。
+//!
+//! 契约见 `docs/adapters.md` 的 Claude Code session transcript 一节：
+//! - 以带 `sessionId`、`uuid`、`parentUuid` 的 `user` / `assistant` 记录识别格式；
+//!   `api-request` 只补开始时间与请求档位。支持范围从引擎 2.1.335 起。
+//! - 请求以 `message.id` 定位。带 `stop_reason` 的记录为终态，用量取最后一条终态记录；
+//!   消息有终态记录且其最后一块之后出现不属于它的记录，才发布请求；`--finalize` 时发布
+//!   所有尚未发布的消息，无终态记录的发布为 partial。
+//! - 无回复的 `api-request` 在 `--finalize` 时记为 `incomplete` 的尝试；API 错误占位消息
+//!   不是请求；`cost-state` 不导入。
+//! - 只发布记录类型、身份、时间与数值，不发布正文、参数或路径。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde_json::Value;
+
+use super::{AnchorResolver, parse_rfc3339_to_epoch_ms};
+use crate::identity::{CLAUDE_TRANSCRIPT, PublicAnchor, RecordKey, TranscriptRecord};
+use crate::schema::{
+    Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
+};
+
+pub const SOURCE_NAME: &str = CLAUDE_TRANSCRIPT;
+pub const ADAPTER_VERSION: &str = "claude-code-transcript-0.1";
+/// The oldest Claude Code engine this source supports.
+pub const MIN_ENGINE: (u64, u64, u64) = (2, 1, 335);
+
+/// Whether a record has the transcript envelope: a `user` or `assistant`
+/// record that carries `sessionId`, `uuid` and `parentUuid`.
+pub fn has_envelope(record: &Value) -> bool {
+    matches!(
+        record.get("type").and_then(Value::as_str),
+        Some("user" | "assistant")
+    ) && record.get("sessionId").is_some_and(Value::is_string)
+        && record.get("uuid").is_some_and(Value::is_string)
+        && record.get("parentUuid").is_some()
+}
+
+/// Whether a record belongs to another Claude Code format: a `user` or
+/// `assistant` record without the transcript envelope, a stream-json record,
+/// which names `session_id` or is a `result` or `system/init`, or a flat OTel
+/// record, which has no `type`.
+pub fn is_foreign(record: &Value) -> bool {
+    let kind = record.get("type").and_then(Value::as_str);
+    (matches!(kind, Some("user" | "assistant")) && !has_envelope(record))
+        || kind.is_none()
+        || record.get("session_id").is_some()
+        || kind == Some("result")
+        || (kind == Some("system") && record.get("subtype").and_then(Value::as_str) == Some("init"))
+}
+
+/// The engine version a record names, as three numbers.
+fn engine(record: &Value) -> Option<(u64, u64, u64)> {
+    let text = record.get("version").and_then(Value::as_str)?;
+    let mut parts = text.split('.').map(|part| {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok()
+    });
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+fn timestamp(record: &Value) -> Option<i64> {
+    record
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_to_epoch_ms)
+}
+
+fn content(record: &Value) -> &[Value] {
+    record
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// What the records of one message state.
+#[derive(Default)]
+struct Message {
+    /// Positions of its records.
+    positions: Vec<usize>,
+    /// The usage of its last terminal record, and of its last record.
+    terminal: Option<(NormalizedUsage, Value)>,
+    last: Option<(NormalizedUsage, Value)>,
+    model: Option<String>,
+    request_ref: Option<String>,
+    configured_effort: Option<String>,
+    /// The latest timestamp among its records.
+    ended_at_ms: Option<i64>,
+    sidechain: bool,
+    tools: HashSet<String>,
+    anchor: Option<PublicAnchor>,
+}
+
+struct Attempt {
+    position: usize,
+    at_ms: Option<i64>,
+    requested_effort: Option<String>,
+    model: Option<String>,
+    sidechain: bool,
+    anchor: Option<PublicAnchor>,
+}
+
+struct Tool {
+    position: usize,
+    message: String,
+    name: String,
+    started_at_ms: Option<i64>,
+    sidechain: bool,
+    anchor: Option<PublicAnchor>,
+    /// The result: when it was written and whether it reports an error.
+    result: Option<(Option<i64>, bool)>,
+}
+
+fn usage_of(record: &Value) -> Option<(NormalizedUsage, Value)> {
+    let usage = record.get("message")?.get("usage")?.as_object()?;
+    let field = |name: &str| usage.get(name).and_then(Value::as_u64);
+    let uncached = field("input_tokens");
+    let cache_read = field("cache_read_input_tokens");
+    let cache_write = field("cache_creation_input_tokens");
+    let output = field("output_tokens");
+    let reasoning = usage
+        .get("output_tokens_details")
+        .and_then(|d| d.get("thinking_tokens"))
+        .and_then(Value::as_u64);
+    let normalized = NormalizedUsage {
+        input_tokens: None,
+        uncached_input_tokens: uncached,
+        cache_read_input_tokens: cache_read,
+        cache_write_input_tokens: cache_write,
+        output_tokens: output,
+        reasoning_output_tokens: reasoning,
+    };
+    let raw = serde_json::json!({
+        "uncached_input_tokens": uncached,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+        "output_tokens": output,
+        "reasoning_output_tokens": reasoning,
+    });
+    Some((normalized, raw))
+}
+
+fn text(record: &Value, path: &[&str]) -> Option<String> {
+    let mut value = record;
+    for key in path {
+        value = value.get(key)?;
+    }
+    value.as_str().map(ToOwned::to_owned)
+}
+
+/// Parse one session transcript, or one subagent file, of `run_id`.
+///
+/// # Errors
+/// Rejects a file that mixes formats, names an engine older than
+/// [`MIN_ENGINE`], or names several sessions, and usage that breaks the
+/// subset invariants.
+pub fn parse(
+    run_id: &str,
+    producer_instance_id: &str,
+    source_anchor: Option<&str>,
+    finalize: bool,
+    lines: &[(usize, Value)],
+) -> Result<Vec<EventEnvelope>, String> {
+    let records: Vec<&Value> = lines.iter().map(|(_, value)| value).collect();
+    if records.iter().any(|r| is_foreign(r)) {
+        return Err(
+            "Claude Code 会话转录不得与 stream-json 或 OTel 记录混在同一文件 (mixed_transcript_records)"
+                .into(),
+        );
+    }
+    for record in &records {
+        if has_envelope(record)
+            && let Some(version) = engine(record)
+            && version < MIN_ENGINE
+        {
+            return Err(format!(
+                "会话转录由 Claude Code 引擎 {}.{}.{} 写入，早于支持起点 {}.{}.{} (unsupported_engine_version)",
+                version.0, version.1, version.2, MIN_ENGINE.0, MIN_ENGINE.1, MIN_ENGINE.2
+            ));
+        }
+    }
+    // A file may hold records of several sessions, such as a fork that
+    // copies the records of its parent: each record belongs to the session
+    // it names. An explicit anchor applies to a file that names one session.
+    let mut anchors: HashMap<String, PublicAnchor> = HashMap::new();
+    for record in &records {
+        if let Some(session) = record.get("sessionId").and_then(Value::as_str)
+            && !anchors.contains_key(session)
+        {
+            let mut resolver = AnchorResolver::new(SOURCE_NAME, source_anchor);
+            resolver.observe(session)?;
+            anchors.insert(session.to_owned(), resolver.public()?);
+        }
+    }
+    let session_of = |record: &Value| -> Option<PublicAnchor> {
+        record
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .and_then(|s| anchors.get(s).cloned())
+    };
+
+    let mut messages: BTreeMap<String, Message> = BTreeMap::new();
+    let mut attempts: HashMap<String, Attempt> = HashMap::new();
+    let mut tools: HashMap<String, Tool> = HashMap::new();
+    for (position, record) in records.iter().enumerate() {
+        let sidechain = record
+            .get("isSidechain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match record.get("type").and_then(Value::as_str) {
+            Some("api-request") => {
+                if let Some(id) = record.get("id").and_then(Value::as_str) {
+                    attempts.entry(id.to_owned()).or_insert(Attempt {
+                        position,
+                        at_ms: timestamp(record),
+                        requested_effort: text(record, &["params", "output_config", "effort"]),
+                        model: text(record, &["params", "model"]),
+                        sidechain,
+                        anchor: session_of(record),
+                    });
+                }
+            }
+            Some("assistant") => {
+                // The harness wrote it in place of a response: no request.
+                if record.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+                    || text(record, &["message", "model"]).as_deref() == Some("<synthetic>")
+                {
+                    continue;
+                }
+                let Some(id) = text(record, &["message", "id"]) else {
+                    continue;
+                };
+                let at = timestamp(record);
+                let message = messages.entry(id.clone()).or_default();
+                message.positions.push(position);
+                if let Some(usage) = usage_of(record) {
+                    usage.0.validate_subset_invariants()?;
+                    let terminal = record
+                        .get("message")
+                        .and_then(|m| m.get("stop_reason"))
+                        .is_some_and(|s| !s.is_null());
+                    if terminal {
+                        message.terminal = Some(usage.clone());
+                    }
+                    message.last = Some(usage);
+                }
+                message.model = text(record, &["message", "model"]).or(message.model.take());
+                message.request_ref = text(record, &["requestRef"]).or(message.request_ref.take());
+                message.configured_effort =
+                    text(record, &["effort"]).or(message.configured_effort.take());
+                message.ended_at_ms = message.ended_at_ms.max(at);
+                message.sidechain |= sidechain;
+                if message.anchor.is_none() {
+                    message.anchor = session_of(record);
+                }
+                for block in content(record) {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && let Some(tool) = block.get("id").and_then(Value::as_str)
+                    {
+                        message.tools.insert(tool.to_owned());
+                        tools.entry(tool.to_owned()).or_insert(Tool {
+                            position,
+                            message: id.clone(),
+                            name: block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown_tool")
+                                .to_owned(),
+                            started_at_ms: at,
+                            sidechain,
+                            anchor: session_of(record),
+                            result: None,
+                        });
+                    }
+                }
+            }
+            Some("user") => {
+                for block in content(record) {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                        && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+                        && let Some(tool) = tools.get_mut(id)
+                        && tool.result.is_none()
+                    {
+                        let error = block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        tool.result = Some((timestamp(record), error));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Whether a record that is neither a block nor a tool result of the
+    // message follows its last block.
+    let followed = |message: &Message| -> bool {
+        let Some(&last) = message.positions.last() else {
+            return false;
+        };
+        // Every record after the last block is another record; only the
+        // results of its own tools may still belong to the message.
+        records.iter().skip(last + 1).any(|record| {
+            let own_results = record.get("type").and_then(Value::as_str) == Some("user") && {
+                let blocks = content(record);
+                !blocks.is_empty()
+                    && blocks.iter().all(|b| {
+                        b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && b.get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| message.tools.contains(id))
+                    })
+            };
+            !own_results
+        })
+    };
+
+    let ctx = Context {
+        run_id,
+        producer_instance_id,
+    };
+    let answered: HashSet<&str> = messages
+        .values()
+        .filter_map(|m| m.request_ref.as_deref())
+        .collect();
+    let mut out: Vec<(usize, EventEnvelope)> = Vec::new();
+    for (id, message) in &messages {
+        let complete = message.terminal.is_some() && followed(message);
+        if !(complete || finalize) {
+            continue;
+        }
+        let attempt = message.request_ref.as_deref().and_then(|r| attempts.get(r));
+        out.push((message.positions[0], ctx.request(id, message, attempt)));
+    }
+    if finalize {
+        for (id, attempt) in &attempts {
+            if !answered.contains(id.as_str()) {
+                out.push((attempt.position, ctx.attempt(id, attempt)));
+            }
+        }
+    }
+    for (id, tool) in &tools {
+        if tool.result.is_some() || finalize {
+            out.push((tool.position, ctx.tool(id, tool)));
+        }
+    }
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.ingest_event_id.cmp(&b.1.ingest_event_id))
+    });
+    Ok(out.into_iter().map(|(_, event)| event).collect())
+}
+
+struct Context<'a> {
+    run_id: &'a str,
+    producer_instance_id: &'a str,
+}
+
+impl Context<'_> {
+    fn provenance(
+        &self,
+        anchor: Option<&PublicAnchor>,
+        scope: MetricScope,
+        gaps: &[&str],
+    ) -> Provenance {
+        Provenance {
+            source: SOURCE_NAME.to_owned(),
+            producer_instance_id: self.producer_instance_id.to_owned(),
+            source_anchor: anchor.map(ToString::to_string),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness: if gaps.is_empty() {
+                Completeness::Complete
+            } else {
+                Completeness::Partial
+            },
+            gap_reason: (!gaps.is_empty()).then(|| gaps.join(",")),
+            adapter_version: ADAPTER_VERSION.to_owned(),
+        }
+    }
+
+    fn request(&self, id: &str, message: &Message, attempt: Option<&Attempt>) -> EventEnvelope {
+        let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message(id.to_owned()));
+        let mut gaps = Vec::new();
+        let (usage, raw) = match (&message.terminal, &message.last) {
+            (Some(terminal), _) => terminal.clone(),
+            (None, Some(last)) => {
+                gaps.push("missing_terminal_record");
+                last.clone()
+            }
+            (None, None) => {
+                gaps.push("missing_usage");
+                (NormalizedUsage::default(), Value::Null)
+            }
+        };
+        let started_at_ms = attempt.and_then(|a| a.at_ms);
+        if started_at_ms.is_none() {
+            gaps.push("missing_request_start");
+        }
+        if message.ended_at_ms.is_none() {
+            gaps.push("missing_timestamp");
+        }
+        let latency = match (started_at_ms, message.ended_at_ms) {
+            (Some(start), Some(end)) if end >= start => u64::try_from(end - start).ok(),
+            _ => None,
+        };
+        let model = message
+            .model
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned());
+        EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
+            native_event_id: None,
+            run_id: self.run_id.to_owned(),
+            recorded_at_ms: message.ended_at_ms,
+            payload: EventPayload::RequestCompleted {
+                request_id: key.entity(self.run_id),
+                native_message_id: Some(id.to_owned()),
+                model_id: model.clone(),
+                raw_model_id: model,
+                effort: EffortTriple {
+                    configured_effort: message.configured_effort.clone(),
+                    requested_effort: attempt.and_then(|a| a.requested_effort.clone()),
+                    reported_effort: None,
+                },
+                status: RunStatus::Succeeded,
+                started_at_ms,
+                ended_at_ms: message.ended_at_ms,
+                request_latency_ms: latency,
+                run_duration_ms: None,
+                run_api_duration_ms: None,
+                usage,
+                raw_usage: (!raw.is_null()).then(|| Box::new(raw)),
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: self.provenance(
+                    message.anchor.as_ref(),
+                    scope(message.sidechain),
+                    &gaps,
+                ),
+            },
+        }
+    }
+
+    fn attempt(&self, id: &str, attempt: &Attempt) -> EventEnvelope {
+        let key = RecordKey::ClaudeTranscript(TranscriptRecord::Attempt(id.to_owned()));
+        let model = attempt
+            .model
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let mut gaps = vec!["missing_response"];
+        if attempt.at_ms.is_none() {
+            gaps.push("missing_timestamp");
+        }
+        EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
+            native_event_id: Some(id.to_owned()),
+            run_id: self.run_id.to_owned(),
+            recorded_at_ms: attempt.at_ms,
+            payload: EventPayload::RequestCompleted {
+                request_id: key.entity(self.run_id),
+                native_message_id: None,
+                model_id: model.clone(),
+                raw_model_id: model,
+                effort: EffortTriple {
+                    configured_effort: None,
+                    requested_effort: attempt.requested_effort.clone(),
+                    reported_effort: None,
+                },
+                status: RunStatus::Incomplete,
+                started_at_ms: attempt.at_ms,
+                ended_at_ms: None,
+                request_latency_ms: None,
+                run_duration_ms: None,
+                run_api_duration_ms: None,
+                usage: NormalizedUsage::default(),
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: self.provenance(
+                    attempt.anchor.as_ref(),
+                    scope(attempt.sidechain),
+                    &gaps,
+                ),
+            },
+        }
+    }
+
+    fn tool(&self, id: &str, tool: &Tool) -> EventEnvelope {
+        let key = RecordKey::ClaudeTranscript(TranscriptRecord::Tool(id.to_owned()));
+        let request = RecordKey::ClaudeTranscript(TranscriptRecord::Message(tool.message.clone()));
+        let (status, ended_at_ms, mut gaps) = match tool.result {
+            Some((at, true)) => (ToolStatus::Failed, at, vec![]),
+            Some((at, false)) => (ToolStatus::Succeeded, at, vec![]),
+            None => (ToolStatus::Unknown, None, vec!["missing_tool_result"]),
+        };
+        if tool.result.is_some() && (tool.started_at_ms.is_none() || ended_at_ms.is_none()) {
+            gaps.push("missing_timestamp");
+        }
+        EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
+            native_event_id: Some(id.to_owned()),
+            run_id: self.run_id.to_owned(),
+            recorded_at_ms: ended_at_ms.or(tool.started_at_ms),
+            payload: EventPayload::ToolCallCompleted {
+                tool_call_id: key.entity(self.run_id),
+                native_item_id: Some(id.to_owned()),
+                request_id: Some(request.entity(self.run_id)),
+                parent_tool_call_id: None,
+                tool_name: tool.name.clone(),
+                tool_category: "claude_tool".to_owned(),
+                status,
+                attempt_count: 1,
+                started_at_ms: tool.started_at_ms,
+                ended_at_ms,
+                provenance: self.provenance(tool.anchor.as_ref(), scope(tool.sidechain), &gaps),
+            },
+        }
+    }
+}
+
+fn scope(sidechain: bool) -> MetricScope {
+    if sidechain {
+        MetricScope::RunTree
+    } else {
+        MetricScope::RunSelf
+    }
+}

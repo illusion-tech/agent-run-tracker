@@ -217,18 +217,12 @@ identity by one function:
   Parallel tool records of one message share it within one Run, and two
   Runs never share it. Cumulative readings make no message claim, because
   one message may report several readings;
-- for a tool record of a Claude Code source, its `tool_use` ID. Every tool
-  record of one call shares it within one Run, and two Runs never share it.
 - for a record of a Claude Code stream summary, its observation unit, named
   by the locator of the summary. Every fact of one summary shares the claim
   within one Run, and two Runs never share it.
 
-A message claim and a tool claim name the upstream family, not the source:
-the Claude Code sources (`claude_code_stream_json`, `claude_code_otel` and
-`claude_code_transcript`) share one family, because they report the same
-upstream messages and tool calls under the same native IDs. One message or
-tool call imported from several of these sources is therefore one claim,
-while each record keeps its own source and identity for provenance.
+A message claim names the source and the message: each source claims its
+own records, and one upstream log is imported through one source.
 
 A claim belongs to at most one Run file in the data repo. The writer checks
 claims against the other Run files. `art validate` checks the same claims
@@ -244,20 +238,9 @@ lower bound. The merge is then closed under the semantics of the source
 the smallest record identity of the group, so line order, batches and
 reopening never change it.
 
-Across the Claude Code sources, a field is disclosed only where its source
-observes it: a request start only where the source records the start, as
-`api-request` does in a transcript, never where an adapter copied the end
-into it. A value is either terminal, stated once the message ended, or a
-snapshot, which is only a lower bound: a transcript message is terminal
-only with a record that states `stop_reason` (adapters section 1.2). Where
-a terminal transcript value and a value of another Claude Code source
-differ, the transcript value holds, because stream-json states the last
-streamed snapshot and, before the transcript source existed, read
-transcripts under the wrong grammar. A snapshot value never overrides a
-terminal one from any source: it only raises the lower bound, and two
-terminal values that still differ follow the conflict rule above. The tool records of one tool claim
-merge the same way into one tool call, which points to the request of its
-message, whichever record of the message is kept.
+A transcript message without a terminal record, one that states
+`stop_reason`, is a snapshot: even alone, its values are lower bounds and no
+exact values (adapters section 1.2).
 
 A stream summary states a few **facts** once: the token usage of its
 turn, the usage and cost of each model since the previous summary, the
