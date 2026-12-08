@@ -12,7 +12,9 @@ use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage, desktop_req
 use crate::cache_file;
 use crate::catalog::{StreamView, is_damaged};
 use crate::counter::{Reading, attribute};
-use crate::coverage::{ApiReading, Cost, Part, Row as CoverageRow, RunNode, RunUsage, cover};
+use crate::coverage::{
+    ApiReading, Cost, CostShare, Part, Row as CoverageRow, RunNode, RunUsage, cover,
+};
 use crate::dedup::tool_time_stats;
 use crate::identity::{Claim, DesktopRecord, RecordKey, SummaryPart};
 use crate::layout::{
@@ -407,6 +409,12 @@ impl TelemetryDb {
                     -- holds the complete estimate when it is proven.
                     lo_cost_usd REAL,
                     cost_usd REAL,
+                    -- An exact cost share of a counter in whole billionths,
+                    -- and the request whose share ends where this one
+                    -- starts: a chain of such shares gives up one billionth
+                    -- in all.
+                    cost_share_nanos INTEGER,
+                    cost_share_after TEXT,
                     input_tokens INTEGER,
                     cache_read_input_tokens INTEGER,
                     cache_write_input_tokens INTEGER,
@@ -480,7 +488,7 @@ impl TelemetryDb {
                            r.source_anchor, r.lo_input_tokens, r.lo_cache_read_input_tokens,
                            r.lo_cache_write_input_tokens, r.lo_output_tokens,
                            r.lo_reasoning_output_tokens, r.ended_at_ms, r.role, r.unit,
-                           r.lo_cost_usd
+                           r.lo_cost_usd, r.cost_share_nanos, r.cost_share_after
                     FROM requests r
                     WHERE NOT (r.source = 'codex_desktop_jsonl' AND r.scope = 'run_self' AND EXISTS (
                         SELECT 1 FROM desktop_usage d WHERE d.run_id = r.run_id
@@ -494,7 +502,7 @@ impl TelemetryDb {
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens,
                            source_anchor, input_tokens, cache_read_input_tokens,
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens, NULL,
-                           'request', NULL, NULL
+                           'request', NULL, NULL, NULL, NULL
                     FROM desktop_usage WHERE has_summary;
                 CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
                     WITH gaps AS (
@@ -698,10 +706,32 @@ impl TelemetryDb {
             })
             .collect();
         let cost_shares = attribute(&cost_readings, unseen);
-        for ((row, share), cost_share) in rows
+        // Each reading is rounded to the nearest billionth, so an exact
+        // share can exceed what it states by up to one billionth, but the
+        // readings inside a chain of shares that end where the next starts
+        // cancel: the chain gives up one billionth in all. A share links to
+        // the request whose exact share ends at the value it starts from.
+        let exact_cost = |idx: usize| {
+            cost_shares[idx].fields[crate::usage::OUTPUT]
+                .and_then(|b| b.exact_value())
+                .filter(|&nanos| nanos > 0)
+        };
+        let holders: HashMap<u64, usize> = (0..rows.len())
+            .filter(|&idx| exact_cost(idx).is_some())
+            .filter_map(|idx| Some((rows[idx].cost.output_tokens?, idx)))
+            .collect();
+        let after = |idx: usize| -> Option<&str> {
+            let start = rows[idx].cost.output_tokens? - exact_cost(idx)?;
+            rows[*holders.get(&start)?].request_id.as_deref()
+        };
+        let chains: Vec<(Option<u64>, Option<&str>)> = (0..rows.len())
+            .map(|idx| (exact_cost(idx), after(idx)))
+            .collect();
+        for (((row, share), cost_share), (chain_nanos, chain_after)) in rows
             .iter()
             .zip(attribute(&readings, unseen))
-            .zip(cost_shares)
+            .zip(cost_shares.iter())
+            .zip(chains)
         {
             // Context readings set baselines; only this repository's Runs are reported.
             let Some(request_id) = &row.request_id else {
@@ -742,10 +772,10 @@ impl TelemetryDb {
             let exact = bounds.exact_usage();
             let lower = bounds.lower_usage();
             let missing_baseline = share.missing_initial_baseline;
-            // The cost share, back in USD. Each reading is rounded to the
-            // nearest billionth, so the difference of two can exceed what
-            // they state by up to one billionth: the lower bound gives it up,
-            // and never exceeds what the readings prove.
+            // The cost share, back in USD. On its own, a share gives up one
+            // billionth of its lower bound, so it never exceeds what the
+            // readings prove; coverage takes back what a chain need not give
+            // up.
             let cost = cost_share.fields[crate::usage::OUTPUT];
             let cost_exact = cost.and_then(|b| b.exact_value()).map(from_nanos);
             let cost_lo = cost.map(|b| from_nanos(b.lo.saturating_sub(1)));
@@ -765,6 +795,8 @@ impl TelemetryDb {
                 (!gaps.is_empty()).then(|| gaps.join(",")),
                 cost_exact,
                 cost_lo,
+                chain_nanos,
+                chain_after,
             ])
             .to_string();
             // Write back only the shares that changed.
@@ -781,7 +813,8 @@ impl TelemetryDb {
                         lo_input_tokens = ?10, lo_cache_read_input_tokens = ?11,
                         lo_cache_write_input_tokens = ?12, lo_output_tokens = ?13,
                         lo_reasoning_output_tokens = ?14,
-                        cost_usd = ?15, lo_cost_usd = ?16
+                        cost_usd = ?15, lo_cost_usd = ?16,
+                        cost_share_nanos = ?17, cost_share_after = ?18
                      WHERE request_id = ?1",
                     params![
                         request_id,
@@ -800,6 +833,8 @@ impl TelemetryDb {
                         sql(lower.reasoning_output_tokens),
                         cost_exact,
                         cost_lo,
+                        sql(chain_nanos),
+                        chain_after,
                     ],
                 )
                 .map_err(|err| format!("更新累计快照净增量失败: {err}"))?;
@@ -1971,7 +2006,8 @@ impl TelemetryDb {
                             lo_input_tokens, lo_cache_read_input_tokens,
                             lo_cache_write_input_tokens, lo_output_tokens,
                             lo_reasoning_output_tokens, source_anchor, ended_at_ms, role,
-                            unit, request_id, lo_cost_usd
+                            unit, request_id, lo_cost_usd, cost_share_nanos,
+                            cost_share_after
                      FROM projected_requests WHERE run_id = ?1",
                 )
                 .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
@@ -2024,6 +2060,16 @@ impl TelemetryDb {
                     let unit: Option<String> = row.get(24)?;
                     let request_id: String = row.get(25)?;
                     let lo_cost_usd: Option<f64> = row.get(26)?;
+                    let share = row
+                        .get::<_, Option<i64>>(27)?
+                        .map(|nanos| -> rusqlite::Result<CostShare> {
+                            Ok(CostShare {
+                                id: request_id.clone(),
+                                after: row.get(28)?,
+                                nanos: nanos as u64,
+                            })
+                        })
+                        .transpose()?;
                     Ok((
                         source,
                         native_message_id,
@@ -2034,7 +2080,7 @@ impl TelemetryDb {
                         effort,
                         request_latency_ms,
                         run_api_duration_ms,
-                        (cost_exact, lo_cost_usd),
+                        (cost_exact, lo_cost_usd, share),
                         usage,
                         anchor,
                         ended_at_ms,
@@ -2088,7 +2134,7 @@ impl TelemetryDb {
                     effort,
                     request_latency_ms,
                     run_api_duration_ms,
-                    (cost_exact, lo_cost_usd),
+                    (cost_exact, lo_cost_usd, cost_share),
                     usage,
                     anchor,
                     ended_at_ms,
@@ -2158,6 +2204,7 @@ impl TelemetryDb {
                         cost,
                         api,
                         ended_at_ms,
+                        cost_share,
                     });
             }
             // A usage summary on `run_ended` states the usage of the Run, or

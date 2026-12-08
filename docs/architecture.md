@@ -408,7 +408,10 @@ readings disclose, and a cost reading is attributed the same way in whole
 nanodollars. Each reading is rounded to the nearest nanodollar, so the
 difference of two can exceed what they state by up to one nanodollar: the
 lower bound of a cost share gives it up, so rounding never raises a lower
-bound. The projection closes each share under the semantics
+bound. In a chain of exact shares of one counter, each ending where the next
+starts, the readings inside cancel, so coverage lets the chain give up one
+nanodollar in all; a share whose predecessor belongs to another Run, or
+follows a reading that only sets a baseline, starts a chain of its own. The projection closes each share under the semantics
 of the source afterwards (section 3.2), so the input total of a Claude Code
 share follows from its attributed categories. The proven lower bounds of all
 shares never add up to more than the counter reached.
