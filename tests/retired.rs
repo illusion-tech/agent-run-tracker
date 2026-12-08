@@ -332,3 +332,47 @@ fn the_frozen_whitelist_adds_only_the_retired_model_id() {
         "{found:?}"
     );
 }
+
+/// The recovery of architecture section 6.7 for a Run that a preview build
+/// collected with `model_id`: deleting those request records and collecting
+/// the same transcript again restores a Run that validate accepts.
+#[test]
+fn a_preview_run_with_model_id_is_recovered_by_collecting_its_requests_again() {
+    let id = run(1);
+    let root = temp("preview-model-id");
+    let lines: Vec<String> = transcript(&id, "2.1.335")
+        .unwrap()
+        .iter()
+        .map(|event| {
+            let mut value = serde_json::to_value(event).unwrap();
+            if value["event_type"] == "request_completed" {
+                value["model_id"] = "anthropic/claude".into();
+            }
+            value.to_string()
+        })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    earlier_run(&root, "demo", &id, true, &lines);
+    let checked = validate_data_repo(&root).unwrap();
+    assert!(
+        checked.errors.iter().any(|e| e.contains("preview_record")),
+        "{:?}",
+        checked.errors
+    );
+    let file = run_file(&root, "demo", &id);
+    let kept: String = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains(r#""model_id""#))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&file, kept).unwrap();
+    let again = append(&root, "demo", &id, &transcript(&id, "2.1.335").unwrap()).unwrap();
+    assert_eq!((again.written, again.skipped_duplicates), (1, 1));
+    let checked = validate_data_repo(&root).unwrap();
+    assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+    let s = report(&root, "demo", "t");
+    assert_eq!(requests(&s), 1);
+    assert_eq!(s.observed_output_tokens, Some(9));
+    let _ = std::fs::remove_dir_all(&root);
+}
