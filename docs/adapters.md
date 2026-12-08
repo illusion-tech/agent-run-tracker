@@ -233,8 +233,11 @@ declares.
   and its usage is only a lower bound.
 - **Completion**: a message is complete once it has a terminal record and a
   record that is not one of its blocks or one of its tool results follows
-  its last block; only then is its request published. With `--finalize`, a
-  message without a terminal record becomes a partial request whose usage
+  its last block; only then is its request published. With `--finalize`,
+  the file has stopped growing, so every message not yet published is
+  published: a message with a terminal record as when a later record had
+  followed it, with the usage of its last terminal record and the end of
+  its last block; a message without one as a partial request whose usage
   is the lower bound of its last snapshot. The request is therefore the same
   however the log is cut, whether the engine writes the blocks of a message
   together or one by one. Supported engines write them together after the
@@ -270,8 +273,16 @@ Acceptance for the adapter:
   and then imported whole, and rebuilt into SQLite.
 - A message whose first block is a snapshot, followed by another record and
   then its terminal block, publishes nothing when the log is cut before the
-  terminal block, and one request with the terminal usage and end once the
-  rest arrives, the same as a whole import and a rebuild.
+  terminal block, and one request with the terminal usage and end once a
+  record outside the message follows or the whole file is imported with
+  `--finalize`, the same as a whole import and a rebuild.
+- When the last line of a file is a terminal block: while the file grows,
+  an import without `--finalize` publishes nothing for that message; once it
+  has stopped, an import with `--finalize` publishes one request with the
+  usage of the last terminal record and the end of the last block, its start
+  following the time rule. A stopped file that holds only snapshots of the
+  message publishes, with `--finalize`, one partial request that keeps the
+  observed usage as a lower bound.
 - A transcript file that names an engine older than 2.1.335 fails before
   writes with `unsupported_engine_version`.
 - An attempt with evidence that names its failure, an attempt with only its
