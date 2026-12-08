@@ -270,9 +270,10 @@ fn claude_finalize_publishes_the_turn_after_an_earlier_result() {
 {tail}
 "
     );
-    // The first turn is closed by its result; the second waits for its own.
+    // The first turn and its message are closed by its result; the second
+    // waits for its own.
     let growing = claude(false, &log);
-    assert_eq!(growing.len(), 1);
+    assert_eq!(growing.len(), 2);
     let finalized = claude(true, &log);
     let requests: Vec<_> = finalized
         .iter()
@@ -281,7 +282,7 @@ fn claude_finalize_publishes_the_turn_after_an_earlier_result() {
             _ => None,
         })
         .collect();
-    assert_eq!(requests, [Some(2), Some(6)]);
+    assert_eq!(requests, [Some(2), Some(2), Some(6)]);
     assert!(
         finalized
             .iter()

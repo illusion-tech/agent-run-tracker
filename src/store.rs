@@ -499,7 +499,14 @@ impl TelemetryDb {
                 CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
                     WITH gaps AS (
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
-                        FROM projected_requests WHERE completeness != 'complete'
+                        FROM projected_requests p WHERE completeness != 'complete'
+                          -- An unfinished message whose turn a summary of the
+                          -- same Run reports has its result.
+                          AND NOT (p.role = 'request' AND p.native_message_id IS NOT NULL
+                              AND EXISTS (SELECT 1 FROM projected_requests s
+                                  WHERE s.run_id = p.run_id AND s.role = 'summary'
+                                    AND s.source = p.source
+                                    AND s.native_message_id = p.native_message_id))
                         UNION
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
@@ -985,6 +992,7 @@ impl TelemetryDb {
                 cost_usd,
                 counter_stream,
                 provenance,
+                started_at_ms,
                 ended_at_ms,
                 ..
             } => {
@@ -1007,7 +1015,12 @@ impl TelemetryDb {
                 let fact = RequestFact {
                     request_id: request_id.clone(),
                     run_id: event.run_id.clone(),
-                    native_message_id: native_message_id.clone(),
+                    // A message fact of a stream summary names the upstream
+                    // message it describes, as the record of an unfinished
+                    // turn does.
+                    native_message_id: native_message_id
+                        .clone()
+                        .or_else(|| crate::identity::upstream_message(event)),
                     source: provenance.source.clone(),
                     source_anchor,
                     model_id: model_id.clone(),
@@ -1021,7 +1034,10 @@ impl TelemetryDb {
                     run_duration_ms: *run_duration_ms,
                     cost_usd: *cost_usd,
                     lo_cost_usd: *cost_usd,
-                    ended_at_ms: ended_at_ms.or(event.recorded_at_ms),
+                    // The latest time the request is known to have reached:
+                    // its end, else when it was written, and never before
+                    // its start.
+                    ended_at_ms: ended_at_ms.or(event.recorded_at_ms).max(*started_at_ms),
                     bounds: Bounds::disclosed(usage),
                     metadata_revision: desktop_request_identity(event)
                         .map_or(0, |(_, revision)| revision),
@@ -2028,9 +2044,39 @@ impl TelemetryDb {
                     ))
                 })
                 .map_err(|err| format!("查询 requests 失败: {err}"))?;
-            let rows = rows
+            let mut rows = rows
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("读取 requests 失败: {err}"))?;
+            // One upstream message is counted once in its Run. A message fact
+            // of a summary describes it with its unit; the record of the same
+            // message from a turn that ended without a result only raises
+            // what the fact proves.
+            let described: HashSet<(String, String)> = rows
+                .iter()
+                .filter(|item| item.13 == "summary")
+                .filter_map(|item| Some((item.0.clone(), item.1.clone()?)))
+                .collect();
+            let mut unfinished: HashMap<(String, String), Bounds> = HashMap::new();
+            rows.retain(|item| {
+                let Some(message) = item.1.clone().filter(|_| item.13 == "request") else {
+                    return true;
+                };
+                let key = (item.0.clone(), message);
+                if !described.contains(&key) {
+                    return true;
+                }
+                let bounds = unfinished.entry(key).or_default();
+                *bounds = bounds.at_least(&item.10);
+                false
+            });
+            for item in &mut rows {
+                if item.13 == "summary"
+                    && let Some(message) = &item.1
+                    && let Some(raised) = unfinished.get(&(item.0.clone(), message.clone()))
+                {
+                    item.10 = item.10.at_least(raised);
+                }
+            }
             for item in rows {
                 let (
                     source,

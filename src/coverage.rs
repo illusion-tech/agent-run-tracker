@@ -22,9 +22,10 @@
 //!   record of the other kind only bounds that hold however they are placed
 //!   remain.
 //! - **Stream summaries.** The facts of one Claude Code `result` describe
-//!   one unit: its turn usage is its own usage, and the messages of its
-//!   subagents, which the turn does not count, prove only a lower bound of
-//!   the whole unit.
+//!   one unit: its turn usage is its own usage, its top-level messages prove
+//!   a lower bound of it field by field, and the messages of its subagents,
+//!   which the turn does not count, prove only a lower bound of the whole
+//!   unit.
 //! - **Runs.** Without tree records, a Run is its own usage plus its
 //!   children. With tree records and no usage recorded below it, it is its
 //!   tree usage. With usage recorded below, the two are alternatives, with
@@ -192,6 +193,8 @@ pub(crate) struct Row {
     /// `None` when the row has no cost to state.
     pub cost: Option<Cost>,
     pub api: Option<ApiReading>,
+    /// The latest time the record is known to have reached: its end, or
+    /// else its start.
     pub ended_at_ms: Option<i64>,
 }
 
@@ -292,8 +295,38 @@ pub(crate) struct RunUsage {
     units: BTreeMap<(String, String), UnitFacts>,
     summary: Option<RunSummary>,
     api: Vec<(ApiReading, bool)>,
-    /// The latest known end of an own record.
-    own_end: Option<i64>,
+    /// When the own records with usage happened.
+    own_times: Times,
+    /// When any record of the Run with usage happened.
+    all_times: Times,
+}
+
+/// When some records happened, as far as they say: the latest time each one
+/// is known to have reached, and whether any says nothing.
+#[derive(Default)]
+struct Times {
+    latest: Option<i64>,
+    untimed: bool,
+}
+
+impl Times {
+    fn note(&mut self, at: Option<i64>) {
+        match at {
+            Some(at) => self.latest = self.latest.max(Some(at)),
+            None => self.untimed = true,
+        }
+    }
+
+    /// Whether some of the records may have happened after `at`: one
+    /// reached a later time, or one says nothing of its time.
+    fn may_follow(&self, at: Option<i64>) -> bool {
+        self.untimed
+            || match (self.latest, at) {
+                (Some(latest), Some(at)) => latest > at,
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+    }
 }
 
 /// One measure of one Run as its records state it.
@@ -310,8 +343,11 @@ impl RunUsage {
         if let Some(api) = row.api {
             self.api.push((api, row.tree));
         }
-        if !row.tree && row.usage.is_some() {
-            self.own_end = self.own_end.max(row.ended_at_ms);
+        if row.usage.is_some() {
+            self.all_times.note(row.ended_at_ms);
+            if !row.tree {
+                self.own_times.note(row.ended_at_ms);
+            }
         }
         match row.part {
             Part::Facts => {}
@@ -457,93 +493,137 @@ impl RunUsage {
     }
 }
 
+/// The API durations that a set of readings proves: the largest reading of
+/// each stream, the streams added up, and a reading without an anchor, which
+/// may belong to any stream, at most the largest of them all.
+#[derive(Default)]
+struct Spans<'a> {
+    streams: HashMap<&'a str, u64>,
+    anchored: u64,
+    unplaced: u64,
+}
+
+impl<'a> Spans<'a> {
+    fn add(&mut self, reading: &'a ApiReading) {
+        match &reading.stream {
+            Some(stream) => {
+                let largest = self.streams.entry(stream).or_default();
+                if reading.ms > *largest {
+                    self.anchored += reading.ms - *largest;
+                    *largest = reading.ms;
+                }
+            }
+            None => self.unplaced = self.unplaced.max(reading.ms),
+        }
+    }
+
+    fn lo(&self) -> u64 {
+        self.anchored.max(self.unplaced)
+    }
+
+    /// Both sets, merging the smaller into the larger.
+    fn merge(self, other: Self) -> Self {
+        let (mut big, small) = if self.streams.len() >= other.streams.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        for (stream, ms) in small.streams {
+            let largest = big.streams.entry(stream).or_default();
+            if ms > *largest {
+                big.anchored += ms - *largest;
+                *largest = ms;
+            }
+        }
+        big.unplaced = big.unplaced.max(small.unplaced);
+        big
+    }
+}
+
 /// Add up the API durations of a Task.
 ///
 /// Upstream does not say whether two summaries of one stream (one source
 /// and anchor) state disjoint durations or one running total, so a stream
 /// proves the largest it states, wherever its summaries are, and is
 /// complete only with one unit. Distinct streams add up. A duration without
-/// an anchor may belong to any stream. A `run_tree` duration of a Run may
-/// include the durations below it; both ways of counting are lower bounds.
+/// an anchor may belong to any stream.
+///
+/// A `run_tree` duration of a Run with durations below it may include
+/// them: either it or what lies below counts, whichever proves more, chosen
+/// for each such Run on its own, children before parents. A Run that
+/// declares missing usage records leaves the total unknown.
 fn api_duration(
-    runs: &[&str],
+    order: &[&str],
     tree_children: &HashMap<&str, Vec<&str>>,
     usage: &HashMap<&str, RunUsage>,
+    missing: &HashSet<&str>,
 ) -> Option<ApiDuration> {
-    let readings: Vec<(&str, &ApiReading, bool)> = runs
-        .iter()
-        .flat_map(|&id| {
-            usage
-                .get(id)
-                .into_iter()
-                .flat_map(move |u| u.api.iter().map(move |(a, tree)| (id, a, *tree)))
-        })
-        .collect();
-    if readings.is_empty() {
+    let mut any = false;
+    let mut covering = false;
+    let mut below: HashMap<&str, (bool, Spans<'_>)> = HashMap::new();
+    // Children before parents: what each Run tree proves, and whether it
+    // holds any reading.
+    for &id in order.iter().rev() {
+        let mut spans = Spans::default();
+        let mut held = false;
+        for child in tree_children.get(id).into_iter().flatten() {
+            if let Some((child_held, child_spans)) = below.remove(child) {
+                held |= child_held;
+                spans = spans.merge(child_spans);
+            }
+        }
+        let readings = usage.get(id).map_or(&[][..], |u| u.api.as_slice());
+        let mut tree = Spans::default();
+        let mut tree_held = false;
+        for (reading, is_tree) in readings {
+            if *is_tree && held {
+                tree.add(reading);
+                tree_held = true;
+            } else {
+                spans.add(reading);
+            }
+        }
+        if tree_held {
+            covering = true;
+            // The Run's own durations stand beside either choice.
+            for (reading, is_tree) in readings {
+                if !*is_tree {
+                    tree.add(reading);
+                }
+            }
+            if tree.lo() > spans.lo() {
+                spans = tree;
+            }
+        }
+        any |= !readings.is_empty();
+        below.insert(id, (held || !readings.is_empty(), spans));
+    }
+    if !any {
         return None;
     }
-    let mut descendants: HashMap<&str, HashSet<&str>> = HashMap::new();
-    fn below<'a>(
-        id: &'a str,
-        tree_children: &HashMap<&'a str, Vec<&'a str>>,
-        out: &mut HashSet<&'a str>,
-    ) {
-        for &child in tree_children.get(id).into_iter().flatten() {
-            if out.insert(child) {
-                below(child, tree_children, out);
-            }
-        }
-    }
-    for &id in runs {
-        let mut set = HashSet::new();
-        below(id, tree_children, &mut set);
-        descendants.insert(id, set);
-    }
-    let with_api: HashSet<&str> = readings.iter().map(|(id, _, _)| *id).collect();
-    // A tree duration of a Run with durations below it may include them.
-    let covering: HashSet<&str> = readings
-        .iter()
-        .filter(|(id, _, tree)| *tree && descendants[id].iter().any(|d| with_api.contains(d)))
-        .map(|(id, _, _)| *id)
-        .collect();
-    let covered: HashSet<&str> = covering
-        .iter()
-        .flat_map(|id| descendants[id].iter().copied())
-        .collect();
-    let sum = |keep: &dyn Fn(&(&str, &ApiReading, bool)) -> bool| -> (u64, bool) {
-        let mut streams: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
-        let mut unplaced = 0u64;
-        let mut any_unplaced = false;
-        for reading in readings.iter().filter(|r| keep(r)) {
-            let (_, api, _) = reading;
-            match &api.stream {
+    let total = below
+        .into_values()
+        .fold(Spans::default(), |acc, (_, spans)| acc.merge(spans));
+    // Exact only when nothing may overlap and nothing may be missing.
+    let mut units: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut unplaced = false;
+    for &id in order {
+        for (reading, _) in usage.get(id).map_or(&[][..], |u| u.api.as_slice()) {
+            match &reading.stream {
                 Some(stream) => {
-                    let ms = streams
-                        .entry(stream)
-                        .or_default()
-                        .entry(api.unit.as_str())
-                        .or_default();
-                    *ms = (*ms).max(api.ms);
+                    units.entry(stream).or_default().insert(&reading.unit);
                 }
-                None => {
-                    unplaced = unplaced.max(api.ms);
-                    any_unplaced = true;
-                }
+                None => unplaced = true,
             }
         }
-        let anchored: u64 = streams
-            .values()
-            .map(|units| units.values().copied().max().unwrap_or(0))
-            .sum();
-        let exact = !any_unplaced && streams.values().all(|units| units.len() == 1);
-        (anchored.max(unplaced), exact)
-    };
-    // Without the covering tree durations, or without what they may cover.
-    let (beside, exact) = sum(&|(id, _, tree)| !(*tree && covering.contains(id)));
-    let (over, _) = sum(&|(id, _, _)| !covered.contains(id));
+    }
+    let exact = !covering
+        && !unplaced
+        && missing.is_empty()
+        && units.values().all(|units| units.len() == 1);
     Some(ApiDuration {
-        lo: beside.max(over),
-        exact: (covering.is_empty() && exact).then_some(beside),
+        lo: total.lo(),
+        exact: exact.then_some(total.lo()),
     })
 }
 
@@ -666,15 +746,12 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         let tokens = records.describe(TOKENS, id);
         warnings.extend(tokens.warnings);
         // A `run_self` summary states the own usage of the Run as of its
-        // end: a record that ended later contradicts it.
+        // end: an own record that may have happened later may lie outside
+        // it.
         let mut own = tokens.own;
         if let Some(summary) = records.summary.filter(|s| !s.tree) {
             let mut stated = own.map_or(summary.usage, |o| summary.usage.at_least(&o));
-            if records
-                .own_end
-                .zip(summary.at)
-                .is_some_and(|(e, at)| e > at)
-            {
+            if records.own_times.may_follow(summary.at) {
                 stated = stated.unknown();
                 warnings.push(unresolved_summary(id));
             }
@@ -682,10 +759,11 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         }
         let mut value = weigh(id, own, tokens.tree, child_tokens, &mut warnings);
         // A `run_tree` summary states the whole tree as of the end of the
-        // Run; usage recorded below may outlast it.
+        // Run: usage recorded below, or a record of the Run that may have
+        // happened later, may outlast it.
         if let Some(summary) = records.summary.filter(|s| s.tree) {
             let mut stated = value.map_or(summary.usage, |v| summary.usage.at_least(&v));
-            if child_tokens.is_some() {
+            if child_tokens.is_some() || records.all_times.may_follow(summary.at) {
                 stated = stated.unknown();
                 warnings.push(unresolved_summary(id));
             }
@@ -746,7 +824,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         totals: tokens.unwrap_or_default(),
         token_runs,
         cost: cost.filter(|c| c.priced),
-        api: api_duration(&order, &tree_children, usage),
+        api: api_duration(&order, &tree_children, usage, &missing),
         warnings,
     }
 }
@@ -800,5 +878,46 @@ mod tests {
             "{:?}",
             coverage.warnings
         );
+    }
+
+    /// A Run tree holding API readings in some Runs: each `(index, ms)`.
+    fn api_runs<'a>(ids: &'a [String], readings: &[(usize, u64)]) -> HashMap<&'a str, RunUsage> {
+        let mut usage: HashMap<&str, RunUsage> = HashMap::new();
+        for &(index, ms) in readings {
+            usage.entry(ids[index].as_str()).or_default().api.push((
+                ApiReading {
+                    stream: Some(format!("s{index}")),
+                    unit: format!("u{index}"),
+                    ms,
+                },
+                true,
+            ));
+        }
+        usage
+    }
+
+    #[test]
+    fn api_durations_of_deep_and_wide_trees_take_linear_time() {
+        let n = 50_000;
+        let ids: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+        let none = HashSet::new();
+        // A chain, with one reading at its leaf and none at all.
+        let order: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let chain: HashMap<&str, Vec<&str>> =
+            order.windows(2).map(|w| (w[0], vec![w[1]])).collect();
+        let usage = api_runs(&ids, &[(n - 1, 17)]);
+        let found = api_duration(&order, &chain, &usage, &none).unwrap();
+        assert_eq!((found.lo, found.exact), (17, Some(17)));
+        assert_eq!(api_duration(&order, &chain, &HashMap::new(), &none), None);
+        // A reading over the leaf covers it.
+        let usage = api_runs(&ids, &[(0, 5), (n - 1, 17)]);
+        let found = api_duration(&order, &chain, &usage, &none).unwrap();
+        assert_eq!((found.lo, found.exact), (17, None));
+        // A wide tree: a root over every other Run, each with a reading.
+        let wide: HashMap<&str, Vec<&str>> = HashMap::from([(order[0], order[1..].to_vec())]);
+        let readings: Vec<(usize, u64)> = (1..n).map(|i| (i, 1)).collect();
+        let usage = api_runs(&ids, &readings);
+        let found = api_duration(&order, &wide, &usage, &none).unwrap();
+        assert_eq!((found.lo, found.exact), (n as u64 - 1, Some(n as u64 - 1)));
     }
 }
