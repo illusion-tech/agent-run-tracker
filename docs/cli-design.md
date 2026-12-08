@@ -132,8 +132,8 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 `<git-dir>/art/active-run.json`. Bare repositories and Git metadata
 directories are rejected before any write. The layouts that `git init`,
 `git clone` and `git worktree add` create are found in process. Git itself
-is asked (`src/git_dir.rs`) when a discovery variable such as `GIT_DIR` is
-set, the nearest `.git` is not a Git directory by Git's test, the repository
+is asked (`src/git_dir.rs`) when a discovery variable such as `GIT_DIR` or
+`GIT_OBJECT_DIRECTORY` is set, the start passes through a symbolic link, the nearest `.git` is not a Git directory by Git's test, the repository
 sets `core.worktree`, sets `core.bare` to anything but false, or includes
 other configuration, or the walk would cross a file system boundary.
 

@@ -20,6 +20,8 @@
 //!
 //! - an environment variable that changes discovery is set
 //!   ([`DISCOVERY_ENV`]);
+//! - the start passes through a symbolic link, so its spelling does not
+//!   show where Git walks;
 //! - the nearest `.git` is not a Git directory as above;
 //! - the configuration of the found repository sets `core.worktree`, sets
 //!   `core.bare` to anything but false, or includes other files that might;
@@ -38,12 +40,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Environment variables that change how Git finds a repository.
-pub const DISCOVERY_ENV: [&str; 5] = [
+/// `GIT_OBJECT_DIRECTORY` belongs here too: it decides whether a directory
+/// without `objects` is a repository.
+pub const DISCOVERY_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_OBJECT_DIRECTORY",
 ];
 
 /// The discovery variables that are set, with their values.
@@ -103,6 +108,14 @@ pub fn worktree_git_dir_in(cwd: &Path, env: &DiscoveryEnv) -> Result<PathBuf, St
 /// Discovery by the default rules, or `None` when the found repository
 /// needs Git's full rules.
 fn in_process(cwd: &Path) -> Result<Option<PathBuf>, String> {
+    // Git walks up from the directory a symbolic link names, which the
+    // spelling of the path does not show.
+    if cwd
+        .ancestors()
+        .any(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()))
+    {
+        return Ok(None);
+    }
     for dir in cwd.ancestors() {
         if dir.file_name().is_some_and(|name| name == ".git") || is_git_dir(dir) {
             return Err("请在 Git 工作树内操作活动运行，裸仓或 Git 元数据目录不可用".into());
@@ -140,6 +153,8 @@ fn configures_worktree(git_dir: &Path) -> bool {
 /// to anything but false, or includes other files. A continued line counts
 /// as one that does.
 fn sets_worktree(text: &str) -> bool {
+    // Git skips a UTF-8 byte order mark at the start of a configuration.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut section = String::new();
     for line in text.lines() {
         let line = line.trim();
@@ -339,10 +354,17 @@ fn read_ref(path: &Path) -> Result<Option<String>, Unsupported> {
 
 /// The commit of `name` in `packed-refs`, or `None` when it is not there.
 fn packed(common: &Path, name: &str) -> Result<Option<String>, Unsupported> {
-    let Some(text) = read_ref(&common.join("packed-refs"))? else {
-        return Ok(None);
+    use std::io::BufRead;
+    let file = match fs::File::open(common.join("packed-refs")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Unsupported),
     };
-    for line in text.lines() {
+    // Read line by line and stop at the ref: a large file is read only as
+    // far as the ref it holds.
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.map_err(|_| Unsupported)?;
+        let line = line.trim_end();
         if line.starts_with('#') || line.starts_with('^') {
             continue;
         }
@@ -508,6 +530,9 @@ mod tests {
             "[core]\n\tbare = false\n\tlogallrefupdates = true\n"
         ));
         assert!(!sets_worktree("[core] bare = No ; a comment\n"));
+        // A byte order mark does not hide the first section.
+        assert!(sets_worktree("\u{feff}[core]\n\tbare = true\n"));
+        assert!(sets_worktree("\u{feff}[core]\n\tworktree = ../w\n"));
         assert!(sets_worktree("[core]\n\tbare\n"));
         assert!(sets_worktree("[core]\n\tbare = false\n\tbare = true\n"));
         assert!(sets_worktree("[core]\n\tbare = \\\n\ttrue\n"));
@@ -624,6 +649,71 @@ mod tests {
         fs::write(partial.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let found = worktree_git_dir_in(&partial, &none).unwrap();
         assert!(same(&found, &main.join(".git")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shared_object_directory_is_left_to_git() {
+        let root = temp("objects");
+        let tree = root.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        if !git(&tree, &["init", "-q"]) {
+            return;
+        }
+        let shared = root.join("shared-objects");
+        fs::create_dir_all(&shared).unwrap();
+        let cache = tree.join("build-cache");
+        let made = Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&cache)
+            .env("GIT_OBJECT_DIRECTORY", &shared)
+            .env_remove("GIT_DIR")
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(made);
+        // Without its own objects, the bare repository is one only for Git
+        // with the shared object directory: discovery asks Git, which finds
+        // no worktree here.
+        assert!(DISCOVERY_ENV.contains(&"GIT_OBJECT_DIRECTORY"));
+        let env = DiscoveryEnv::of(&[("GIT_OBJECT_DIRECTORY", shared.to_str().unwrap())]);
+        assert!(worktree_git_dir_in(&cache, &env).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn head_is_read_from_the_start_of_a_large_packed_refs() {
+        let root = temp("packed");
+        let git = root.join(".git");
+        git_dir(&git);
+        let oid = "c".repeat(40);
+        let mut text =
+            format!("# pack-refs with: peeled fully-peeled sorted\n{oid} refs/heads/main\n");
+        for k in 0..50_000 {
+            text.push_str(&format!("{} refs/tags/t{k:06}\n", "d".repeat(40)));
+        }
+        fs::write(git.join("packed-refs"), text).unwrap();
+        assert_eq!(head_oid(&git), Ok(Some(oid)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Discovery from a path through a symbolic link starts where the link
+    /// leads, as Git does.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_through_a_symbolic_link_is_left_to_git() {
+        let root = temp("symlink-start");
+        let (a, b) = (root.join("a"), root.join("b"));
+        for tree in [&a, &b] {
+            fs::create_dir_all(tree).unwrap();
+            if !git(tree, &["init", "-q"]) {
+                return;
+            }
+        }
+        fs::create_dir_all(b.join("inner/leaf")).unwrap();
+        std::os::unix::fs::symlink(b.join("inner"), a.join("link")).unwrap();
+        let none = DiscoveryEnv::default();
+        let found = worktree_git_dir_in(&a.join("link/leaf"), &none).unwrap();
+        assert!(same(&found, &b.join(".git")));
         let _ = fs::remove_dir_all(&root);
     }
 
