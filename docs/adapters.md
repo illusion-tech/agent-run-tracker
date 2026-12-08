@@ -182,6 +182,58 @@ summary for the run tree. Keep summaries separate from individual requests.
 - An OTel delta with `message_id` but no `event_id` is keyed by the message, so a trimmed copy of the log finds the same record. Cumulative readings are never keyed by the message, because one message may report several readings.
 - A per-request delta that names a message claims it in the whole data repo: two Runs never hold the same message.
 
+### Claude Code Desktop transcript
+
+This source is a target; the current adapter still reads these files as
+`claude_code_stream_json` and leaves effort, latency and tool requests
+unknown. The contract below fixes what the adapter must produce.
+
+`art ingest claude-code` will also recognize the session transcript that
+`anthropic/claude-code/desktop` writes for each session, one JSONL file per
+session plus one file per subagent under the session's `subagents/`
+directory. The source is `claude_code_transcript`, version
+`claude-code-transcript-0.1`. A transcript is recognized by records that
+carry `sessionId` together with `api-request` records. A file that mixes
+transcript records with stream-json or OTel records fails before writes.
+
+The anchor is `sessionId`; only its digest is published. A subagent file
+keeps the session ID of its parent, so it has the same anchor.
+
+| Native evidence | Stored data |
+| --- | --- |
+| `assistant` records sharing one `message.id` | One request, keyed by `message.id`, which is also `native_message_id`. Every record of the message carries the same usage and a non-null `stop_reason`, so the message is complete as soon as it appears and needs neither a `result` nor `--finalize`. The four input and output categories map as in the stream-json source. |
+| `api-request` | The start of the request whose messages name it in `requestRef`. `requested_effort` is `params.output_config.effort`. |
+| `assistant.effort` | `configured_effort`. `perTurnEffort` stays unmapped until its meaning is known, and `reported_effort` stays `null`. |
+| `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. |
+| `api-request` that no message names | A failed request with unknown usage. While the log grows its response may still arrive, so it is published only with `--finalize`. |
+| `system` with `subtype = api_error` | The reason of the failure that follows; never a record of its own. |
+| `assistant` with `isApiErrorMessage` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
+| `cost-state` | Not imported. It holds running totals of the process since `startTime`, restarts on resume, and also counts calls the transcript does not record. |
+
+- **Time**: a request starts at the timestamp of its `api-request` and ends
+  at the last record of its message, and `request_latency_ms` is the
+  difference. Both are the times the records were written. A message whose
+  `api-request` is missing keeps the start and latency `null` and is partial
+  with `gap_reason = "missing_request_start"`. `missing_result_event` never
+  applies to this source.
+- **Unfinished messages**: a message with a record whose `stop_reason` is
+  null waits for `--finalize`, then becomes a partial request with its last
+  usage. This guards against a harness version that writes messages while
+  they stream.
+- **Subagents**: records with `isSidechain = true` belong to a subagent that
+  has no session of its own, so they are `run_tree` records of the Run they
+  are imported into, as subagent messages are in the stream-json source.
+  The session file and each subagent file are imported separately; records
+  are keyed by native IDs, so they never collide.
+- **Claims**: a request claims its message in the whole data repo, as in the
+  stream-json source. The same message imported from a transcript and from
+  stream-json counts once.
+- **Coverage**: the transcript does not record every API call of the
+  process, so the usage it yields for a Run is a lower bound.
+- **Ranges**: identities do not depend on record positions, so a range
+  only selects records. The range options are those of the stream-json
+  source.
+
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
 Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` or `transcript.jsonl`).
@@ -198,14 +250,15 @@ Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-dat
 
 This table applies the identity model in
 [architecture section 6](architecture.md#6-identity-and-write-model-schema-v2).
-Identities and counter streams follow it. The range import entries marked
-"new" and the summary and revision kinds are still targets.
+Identities and counter streams follow it. The sources and range import
+entries marked "new" and the summary and revision kinds are still targets.
 
 | Source | Source anchor | Record identity | Counter identity | Range import |
 | --- | --- | --- | --- | --- |
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
 | `claude_code_stream_json` | Native `session_id` | Event `uuid`; summaries by `uuid` and model; tools by `tool_use` ID | None (delta records) | Event positions (new) |
+| `claude_code_transcript` (new) | `sessionId` | Requests by `message.id`; failed requests by `api-request` ID; tools by `tool_use` ID | None (delta records) | Event positions (new) |
 | `claude_code_otel` | Session attribute | `event_id`, else `message_id`, else logical record ordinal | Anchor and `start_time_unix_nano`, else `"0"` | Event positions (new) |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 
