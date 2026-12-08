@@ -358,6 +358,10 @@ impl TelemetryDb {
                     -- A cumulative estimated cost, attributed like a token
                     -- field.
                     cost_usd REAL,
+                    -- The observation unit of a reading of a stream summary:
+                    -- a reading that states no time of its own is ordered by
+                    -- the time its unit discloses.
+                    unit TEXT,
                     share_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS counter_observations_by_stream
@@ -599,8 +603,8 @@ impl TelemetryDb {
                     ingest_event_id, stream_key_json, request_id, run_id, order_ms, fresh,
                     completeness, gap_reason, input_tokens, cache_read_input_tokens,
                     cache_write_input_tokens, output_tokens, reasoning_output_tokens,
-                    uncached_input_tokens, cost_usd
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    uncached_input_tokens, cost_usd, unit
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 ON CONFLICT(ingest_event_id) DO UPDATE SET request_id = excluded.request_id
                 WHERE counter_observations.request_id IS NULL AND excluded.request_id IS NOT NULL",
                 params![
@@ -619,6 +623,7 @@ impl TelemetryDb {
                     usage.reasoning_output_tokens.map(|v| v as i64),
                     usage.uncached_input_tokens.map(|v| v as i64),
                     cost_usd,
+                    Unit::of(event).map(|unit| unit.key()),
                 ],
             )
             .map_err(|err| format!("记录累计快照失败: {err}"))?;
@@ -631,6 +636,27 @@ impl TelemetryDb {
     /// Recompute the net usage of every Run in the changed counter streams.
     /// The result depends only on the set of observations, never on the order
     /// or batches in which they arrived.
+    /// Mark dirty the counter streams with a reading of `unit` that states
+    /// no time of its own.
+    fn reorder_unit_readings(&mut self, run_id: &str, unit: &str) -> Result<(), String> {
+        let read_error = |err: rusqlite::Error| format!("读取累计快照失败: {err}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT stream_key_json FROM counter_observations
+                 WHERE run_id = ?1 AND unit = ?2 AND order_ms IS NULL",
+            )
+            .map_err(read_error)?;
+        let streams: Vec<String> = stmt
+            .query_map(params![run_id, unit], |row| row.get(0))
+            .map_err(read_error)?
+            .collect::<Result<_, _>>()
+            .map_err(read_error)?;
+        drop(stmt);
+        self.dirty_streams.extend(streams);
+        Ok(())
+    }
+
     fn recompute_dirty_streams(&mut self) -> Result<(), String> {
         let streams: Vec<String> = self.dirty_streams.drain().collect();
         for key_json in streams {
@@ -658,11 +684,16 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT ingest_event_id, request_id, run_id, order_ms, fresh, completeness,
+                "SELECT ingest_event_id, request_id, run_id,
+                        COALESCE(order_ms, (
+                            SELECT MAX(json_extract(u.fact_json, '$.ended_at_ms'))
+                            FROM unit_facts u WHERE u.run_id = c.run_id AND u.unit = c.unit
+                        )),
+                        fresh, completeness,
                         gap_reason, input_tokens, cache_read_input_tokens,
                         cache_write_input_tokens, output_tokens, reasoning_output_tokens,
                         share_json, uncached_input_tokens, cost_usd
-                 FROM counter_observations WHERE stream_key_json = ?1",
+                 FROM counter_observations c WHERE stream_key_json = ?1",
             )
             .map_err(read_error)?;
         let rows: Vec<Row> = stmt
@@ -1131,7 +1162,14 @@ impl TelemetryDb {
                     // The delta records of one observation unit state one
                     // upstream usage: they merge, whatever order they
                     // arrive in.
-                    (Metric::Delta, Some(unit)) => self.observe_unit(event, &unit, &fact)?,
+                    (Metric::Delta, Some(unit)) => {
+                        self.observe_unit(event, &unit, &fact)?;
+                        // A time that arrives in another copy of the unit
+                        // orders the readings of the unit that state none.
+                        if fact.ended_at_ms.is_some() {
+                            self.reorder_unit_readings(&event.run_id, &unit.key())?;
+                        }
+                    }
                     (Metric::Delta, None) => self.upsert_request(&fact)?,
                     (Metric::Cumulative(key), _) => {
                         // The share is recomputed from every reading of the
@@ -2213,10 +2251,13 @@ impl TelemetryDb {
                     summary_part(&r.run_id, &request_id)
                 };
                 // A summary row that discloses no token field, such as a
-                // cumulative reading of cost alone, is no token evidence.
+                // cumulative reading of cost alone, is no token evidence. A
+                // per-model delta is: the model was used, and the tokens it
+                // leaves undisclosed are unknown.
                 let states_tokens = usage.lower.iter().any(Option::is_some);
-                let usage =
-                    (part != Part::Facts && (role == "request" || states_tokens)).then_some(usage);
+                let usage = (part != Part::Facts
+                    && (role == "request" || states_tokens || part == Part::Model))
+                    .then_some(usage);
                 // Usage whose cost no record states leaves the estimate
                 // incomplete; a turn or a message is priced by its models.
                 let cost = match (cost_exact, lo_cost_usd) {
@@ -2288,6 +2329,7 @@ impl TelemetryDb {
                         api,
                         ended_at_ms,
                         cost_share,
+                        model: matches!(part, Part::Model | Part::ModelTotal).then_some(model_id),
                     });
             }
             // A usage summary on `run_ended` states the usage of the Run, or

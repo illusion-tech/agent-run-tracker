@@ -2504,3 +2504,264 @@ fn a_reading_in_one_tree_keeps_the_choice_another_tree_makes() {
     let s = project(&[&head, &a_child, &b_parent, &b_child, &a_parent]);
     assert_eq!(s.observed_run_api_duration_ms, Some(8));
 }
+
+/// One model entry: its name, its input and output, and its price; `None`
+/// leaves them undisclosed.
+type Entry<'a> = (&'a str, Option<(u64, u64)>, Option<f64>);
+
+fn models(entries: &[Entry<'_>]) -> String {
+    let body: Vec<String> = entries
+        .iter()
+        .map(|(name, tokens, cost)| {
+            let mut fields = Vec::new();
+            if let Some((input, output)) = tokens {
+                fields.push(format!(
+                    r#""inputTokens":{input},"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"outputTokens":{output}"#
+                ));
+            }
+            if let Some(cost) = cost {
+                fields.push(format!(r#""costUSD":{cost}"#));
+            }
+            format!(r#""{name}":{{{}}}"#, fields.join(","))
+        })
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+#[test]
+fn the_deltas_of_one_session_never_hide_a_gap_of_another() {
+    let (t, s) = (run(80), run(81));
+    let head = [started(&t, "t"), started(&s, "t")];
+    let zero = models(&[("B", Some((0, 0)), Some(0.0))]);
+    let grown = models(&[("B", Some((5, 1)), Some(1.0))]);
+    let partial = models(&[("B", Some((3, 1)), Some(0.5))]);
+    let other = models(&[("A", Some((10, 2)), Some(2.0))]);
+    let both = models(&[
+        ("A", Some((10, 2)), Some(2.0)),
+        ("B", Some((3, 1)), Some(0.5)),
+    ]);
+    let line = |uuid, session, second, deltas, totals| {
+        Summary {
+            uuid,
+            session: Some(session),
+            second,
+            deltas,
+            totals,
+            ..Summary::default()
+        }
+        .line()
+    };
+    let session_t = |deltas| {
+        requests(log(
+            &t,
+            None,
+            &[
+                &line("T0", "T", 1, None, Some(&zero)),
+                &line("T1", "T", 2, Some(deltas), Some(&grown)),
+            ],
+        ))
+    };
+    // T alone: its counter proves more than its deltas state.
+    let alone = project(&[&head, &session_t(&partial)]);
+    assert_eq!(observed(&alone), (Some(5), Some(1)));
+    assert_eq!(exact(&alone).0, None);
+    // An independent session S adds beside T's gap.
+    let session_s = requests(log(&s, None, &[&line("S1", "S", 3, Some(&other), None)]));
+    let task = project(&[&head, &session_t(&partial), &session_s]);
+    assert_eq!(observed(&task), (Some(15), Some(3)));
+    assert_eq!(exact(&task), (None, None));
+    assert!(near(task.observed_estimated_cost_usd, 3.0), "{task:?}");
+    assert_eq!(task.estimated_cost_usd, None);
+    // Model A beside model B in T itself.
+    let task = project(&[&head, &session_t(&both)]);
+    assert_eq!(observed(&task), (Some(15), Some(3)));
+    assert_eq!(exact(&task), (None, None));
+    assert_eq!(task.estimated_cost_usd, None);
+}
+
+#[test]
+fn a_model_that_states_only_its_price_leaves_its_tokens_unknown() {
+    let a = run(82);
+    let head = [started(&a, "t")];
+    for (label, b_tokens, expected) in [
+        ("omitted", None, (None, None)),
+        ("zero", Some((0, 0)), (Some(4), Some(1))),
+        ("positive", Some((7, 2)), (Some(11), Some(3))),
+    ] {
+        let deltas = models(&[("A", Some((4, 1)), Some(2.0)), ("B", b_tokens, Some(2.0))]);
+        let summary = Summary {
+            uuid: "R",
+            session: Some("S"),
+            second: 5,
+            deltas: Some(&deltas),
+            ..Summary::default()
+        }
+        .line();
+        let s = project(&[&head, &requests(log(&a, None, &[&summary]))]);
+        let floor = b_tokens.map_or((4, 1), |(i, o)| (4 + i, 1 + o));
+        assert_eq!(observed(&s), (Some(floor.0), Some(floor.1)), "{label}");
+        assert_eq!(exact(&s), expected, "{label}");
+        assert_eq!(s.estimated_cost_usd, Some(4.0), "{label}");
+    }
+}
+
+#[test]
+fn a_time_in_another_copy_orders_a_running_total() {
+    let (a, b) = (run(83), run(84));
+    let head = [started(&a, "t"), started(&b, "t")];
+    let zero = models(&[("m", Some((0, 0)), Some(0.0))]);
+    let ten = models(&[("m", Some((10, 2)), Some(2.0))]);
+    let at = |uuid: &str, second: u32, totals: &str, cost: f64, timed: bool| {
+        let time = if timed {
+            format!(r#""written_at":"2026-12-03T12:00:{second:02}.000Z","#)
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{{"type":"result","uuid":"{uuid}",{time}"session_id":"S","modelUsage":{totals},"total_cost_usd":{cost}}}"#
+        )
+    };
+    let time_only =
+        r#"{"type":"result","uuid":"U2","session_id":"S","written_at":"2026-12-03T12:00:02.000Z"}"#;
+    let first = requests(log(&a, None, &[&at("U1", 1, &zero, 0.0, true)]));
+    let last = requests(log(&b, None, &[&at("U3", 3, &ten, 2.0, true)]));
+    let together = requests(log(&a, None, &[&at("U2", 2, &ten, 2.0, true)]));
+    let untimed = requests(log(&a, None, &[&at("U2", 2, &ten, 2.0, false)]));
+    let time = requests(log(&a, None, &[time_only]));
+    let check = |s: &TaskSummary, label: &str| {
+        assert_eq!(observed(s), (Some(10), Some(2)), "{label}");
+        assert!(near(s.observed_estimated_cost_usd, 2.0), "{label}: {s:?}");
+    };
+    check(&project(&[&head, &first, &together, &last]), "together");
+    check(&project(&[&head, &first, &untimed, &time, &last]), "split");
+    check(
+        &project(&[&head, &first, &time, &untimed, &last]),
+        "time first",
+    );
+    let root = temp("split-time");
+    append(&root, "demo", &a, &head[..1]).unwrap();
+    append(&root, "demo", &b, &head[1..]).unwrap();
+    for (run, batch) in [(&a, &first), (&a, &untimed), (&a, &time), (&b, &last)] {
+        append(&root, "demo", run, batch).unwrap();
+    }
+    check(&load(&root), "persisted");
+}
+
+#[test]
+fn a_running_total_reads_the_counter_of_the_model_it_names() {
+    let a = run(85);
+    let totals = models(&[
+        ("A", Some((10, 2)), Some(3.0)),
+        ("B", Some((7, 1)), Some(2.0)),
+    ]);
+    let summary = Summary {
+        uuid: "R",
+        session: Some("S"),
+        second: 5,
+        totals: Some(&totals),
+        ..Summary::default()
+    }
+    .line();
+    let records = requests(log(&a, None, &[&summary]));
+    let is_b = |e: &EventEnvelope| e.ingest_event_id.contains("model_total:B");
+    type Edit = fn(&mut EventPayload);
+    let edits: [(&str, Edit); 2] = [
+        ("counter of another model", |payload| {
+            if let EventPayload::RequestCompleted { counter_stream, .. } = payload {
+                let key = counter_stream.as_mut().unwrap();
+                key.dimensions_canonical
+                    .insert("model".to_owned(), "A".to_owned());
+            }
+        }),
+        ("record of another model", |payload| {
+            if let EventPayload::RequestCompleted { model_id, .. } = payload {
+                "A".clone_into(model_id);
+            }
+        }),
+    ];
+    for (label, edit) in edits {
+        let root = temp(&format!("model-counter-{label}"));
+        append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
+        let mut changed = records.clone();
+        for event in changed.iter_mut().filter(|e| is_b(e)) {
+            edit(&mut event.payload);
+        }
+        let err = append(&root, "demo", &a, &changed).unwrap_err();
+        assert!(err.contains("invalid_unit_record"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn an_unpriced_turn_beside_a_priced_one_leaves_the_cost_incomplete() {
+    let a = run(86);
+    let head = [started(&a, "t")];
+    let priced = models(&[("A", Some((4, 1)), Some(2.0))]);
+    let first = Summary {
+        uuid: "R1",
+        session: Some("S"),
+        second: 1,
+        deltas: Some(&priced),
+        ..Summary::default()
+    }
+    .line();
+    let bare = Summary {
+        uuid: "R2",
+        session: Some("S"),
+        second: 2,
+        turn: Some((7, 1)),
+        ..Summary::default()
+    }
+    .line();
+    let s = project(&[&head, &requests(log(&a, None, &[&first, &bare]))]);
+    assert!(near(s.observed_estimated_cost_usd, 2.0), "{s:?}");
+    assert_eq!(s.estimated_cost_usd, None);
+    for (price, total) in [(0.0, 2.0), (3.0, 5.0)] {
+        let deltas = models(&[("B", Some((7, 1)), Some(price))]);
+        let priced_turn = Summary {
+            uuid: "R2",
+            session: Some("S"),
+            second: 2,
+            turn: Some((7, 1)),
+            deltas: Some(&deltas),
+            ..Summary::default()
+        }
+        .line();
+        let s = project(&[&head, &requests(log(&a, None, &[&first, &priced_turn]))]);
+        assert_eq!(s.estimated_cost_usd, Some(total), "{price}");
+    }
+}
+
+#[test]
+fn a_reading_between_two_others_never_lowers_a_cost() {
+    let a = run(87);
+    let head = [started(&a, "t")];
+    let reading = |uuid, second, cost: f64| {
+        Summary {
+            uuid,
+            session: Some("S"),
+            second,
+            total_cost: Some(cost),
+            ..Summary::default()
+        }
+        .line()
+    };
+    let cost = |costs: &[f64]| {
+        let lines: Vec<String> = costs
+            .iter()
+            .enumerate()
+            .map(|(k, c)| reading(["R0", "R1", "R2"][k], k as u32 + 1, *c))
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        project(&[&head, &requests(log(&a, None, &lines))]).observed_estimated_cost_usd
+    };
+    // Running totals of one session: a chain of shares gives up one
+    // billionth in all, however many readings lie inside.
+    let close =
+        |value: Option<f64>, expected: f64| value.is_some_and(|v| (v - expected).abs() < 1e-15);
+    assert!(close(cost(&[0.0, 2.0]), 1.999_999_999));
+    assert!(close(cost(&[0.0, 1.0, 2.0]), 1.999_999_999));
+    assert!(close(
+        cost(&[0.0, 0.000_000_001, 0.000_000_002]),
+        0.000_000_001
+    ));
+}

@@ -205,6 +205,8 @@ pub(crate) struct Row {
     pub message: Option<String>,
     /// The exact cost share of a counter that the row holds.
     pub cost_share: Option<CostShare>,
+    /// The model of a per-model fact of a stream summary.
+    pub model: Option<String>,
 }
 
 /// An exact cost share of a counter, in whole billionths of a dollar: the
@@ -321,16 +323,27 @@ struct View<M> {
     of: fn(&Records) -> Option<M>,
     /// The running totals of a unit state this measure.
     totals: fn(&UnitFacts) -> bool,
+    /// What a unit states of the measure when none of its facts does.
+    unstated: fn(&UnitFacts) -> Option<M>,
 }
 
 const TOKENS: View<Bounds> = View {
     of: Records::tokens,
     totals: |unit| unit.token_totals,
+    unstated: |_| None,
 };
 
+/// A turn or a message is priced by the models of its unit: a unit with
+/// usage and no priced model leaves the estimate incomplete.
 const COST: View<Cost> = View {
     of: Records::cost,
     totals: |unit| unit.cost_totals,
+    unstated: |unit| {
+        let used = [&unit.turn, &unit.top_messages, &unit.sub_messages]
+            .iter()
+            .any(|records| records.tokens().is_some());
+        (used && unit.models.cost().is_none()).then_some(Cost::UNPRICED)
+    },
 };
 
 /// The facts of one stream summary unit.
@@ -347,6 +360,8 @@ struct UnitFacts {
     /// summary by its UUID.
     ordinal: bool,
     models: Records,
+    /// The per-model facts, per model.
+    per_model: BTreeMap<String, Records>,
     /// The unit states running totals of tokens, or of cost.
     token_totals: bool,
     cost_totals: bool,
@@ -455,6 +470,13 @@ impl UnitFacts {
         }
     }
 
+    /// The value of the unit: its whole usage, or else its own.
+    fn value<M: Measure>(&self, view: View<M>) -> Option<M> {
+        self.whole(view)
+            .or_else(|| self.own(view))
+            .or_else(|| (view.unstated)(self))
+    }
+
     /// The usage of the whole unit, when it states more than its own. The
     /// per-model deltas include the turn and every message of the unit, so
     /// they are complete for it; without them, running totals or messages
@@ -487,10 +509,99 @@ impl UnitFacts {
 /// alternatives.
 #[derive(Default)]
 pub(crate) struct Cumulative {
-    tokens: Bounds,
-    model_cost: f64,
+    /// What the counters of each model grew: tokens and cost.
+    models: BTreeMap<String, (Bounds, f64)>,
     total_cost: f64,
     priced: bool,
+    /// The exact cost shares of each model's counter, and of the total
+    /// cost, whose chains give up one billionth each.
+    model_shares: BTreeMap<String, Vec<CostShare>>,
+    total_shares: Vec<CostShare>,
+}
+
+impl Cumulative {
+    fn merge(&mut self, other: &Self) {
+        for (model, (tokens, cost)) in &other.models {
+            let mine = self
+                .models
+                .entry(model.clone())
+                .or_insert((Bounds::zero().unknown(), 0.0));
+            mine.0 = mine.0.add(tokens);
+            mine.1 += cost;
+        }
+        self.total_cost += other.total_cost;
+        self.priced |= other.priced;
+        for (model, shares) in &other.model_shares {
+            self.model_shares
+                .entry(model.clone())
+                .or_default()
+                .extend(shares.iter().cloned());
+        }
+        self.total_shares.extend(other.total_shares.iter().cloned());
+    }
+
+    /// The cost each model's counter grew, with what its chains of shares
+    /// need not give up.
+    fn model_cost(&self, model: &str) -> f64 {
+        self.models.get(model).map_or(0.0, |m| m.1)
+            + self.model_shares.get(model).map_or(0.0, |s| chained(s))
+    }
+
+    fn total_cost(&self) -> f64 {
+        self.total_cost + chained(&self.total_shares)
+    }
+}
+
+/// What the units of one session state, over the whole Task: their sum, and
+/// the sum of their per-model facts, per model.
+#[derive(Default)]
+struct Deltas {
+    tokens: Option<Bounds>,
+    cost: Option<Cost>,
+    models: BTreeMap<String, (Option<Bounds>, Option<Cost>)>,
+}
+
+/// The lower bound of a value, without its exact value.
+fn floor(bounds: Option<Bounds>) -> Bounds {
+    bounds.map_or_else(|| Bounds::zero().unknown(), Bounds::unknown)
+}
+
+/// Reconcile the running totals of one session with the deltas of its units,
+/// counter by counter: each model used at least what its counter grew and
+/// what its deltas state, and the models add up, as do the units. The
+/// session used at least both sums. Returns that lower bound for tokens and
+/// cost, and the token fields and whether the cost whose exact value in the
+/// deltas lies below it.
+fn reconcile(deltas: &Deltas, totals: &Cumulative) -> (Bounds, f64, Vec<&'static str>, bool) {
+    let models: BTreeSet<&String> = deltas.models.keys().chain(totals.models.keys()).collect();
+    let mut tokens = Bounds::zero().unknown();
+    let mut model_cost = 0.0;
+    for model in models {
+        let (delta_tokens, delta_cost) = deltas.models.get(model).cloned().unwrap_or_default();
+        let grown = totals
+            .models
+            .get(model)
+            .map_or_else(|| Bounds::zero().unknown(), |m| m.0);
+        let grown_cost = totals.model_cost(model);
+        tokens = tokens.add(&floor(delta_tokens).at_least(&grown));
+        model_cost += delta_cost.map_or(0.0, |c| c.lo).max(grown_cost);
+    }
+    let proven = floor(deltas.tokens).at_least(&tokens);
+    let mut check = deltas.tokens.unwrap_or_default().at_least(&proven);
+    let fields = if deltas.tokens.is_some() {
+        check.withdraw_contradicted(Semantics::ANY)
+    } else {
+        Vec::new()
+    };
+    let proven_cost = deltas
+        .cost
+        .map_or(0.0, |c| c.lo)
+        .max(model_cost)
+        .max(totals.total_cost());
+    let mut cost_check = deltas.cost.unwrap_or_else(Cost::evidence);
+    cost_check.lo = cost_check.lo.max(proven_cost);
+    let cost_conflict = totals.priced && withdraw_cost(&mut cost_check);
+    (proven, proven_cost, fields, cost_conflict)
 }
 
 /// A usage summary on `run_ended`.
@@ -610,17 +721,25 @@ impl RunUsage {
                     .cumulative
                     .entry((row.source.clone(), row.anchor.clone()))
                     .or_default();
-                if let Some(usage) = row.usage {
-                    totals.tokens = totals.tokens.add(&usage);
-                }
                 let priced = row.cost.filter(|c| c.priced);
-                if let Some(cost) = priced {
-                    totals.priced = true;
-                    if row.part == Part::CostTotal {
-                        totals.total_cost += cost.lo;
-                    } else {
-                        totals.model_cost += cost.lo;
+                totals.priced |= priced.is_some();
+                if row.part == Part::CostTotal {
+                    totals.total_cost += priced.map_or(0.0, |c| c.lo);
+                    totals.total_shares.extend(row.cost_share.clone());
+                } else {
+                    totals
+                        .model_shares
+                        .entry(row.model.clone().unwrap_or_default())
+                        .or_default()
+                        .extend(row.cost_share.clone());
+                    let model = totals
+                        .models
+                        .entry(row.model.clone().unwrap_or_default())
+                        .or_insert((Bounds::zero().unknown(), 0.0));
+                    if let Some(usage) = row.usage {
+                        model.0 = model.0.add(&usage);
                     }
+                    model.1 += priced.map_or(0.0, |c| c.lo);
                 }
                 let unit = self
                     .units
@@ -636,6 +755,12 @@ impl RunUsage {
                     .entry((row.source.clone(), row.unit.clone()))
                     .or_default();
                 unit.note(&row);
+                if row.part == Part::Model {
+                    unit.per_model
+                        .entry(row.model.clone().unwrap_or_default())
+                        .or_default()
+                        .push(row.usage, row.cost);
+                }
                 let records = match (row.part, row.tree) {
                     (Part::Turn, _) => &mut unit.turn,
                     (Part::Message, false) => &mut unit.top_messages,
@@ -883,7 +1008,7 @@ impl RunUsage {
             // (own, tree) of the certain units, and of each contested side.
             let mut sums: [(Option<M>, Option<M>); 3] = [(None, None), (None, None), (None, None)];
             for unit in units {
-                let unit_own = unit.own(view);
+                let unit_own = unit.own(view).or_else(|| (view.unstated)(unit));
                 let unit_tree = match unit.whole(view) {
                     Some(whole) => {
                         whole_stated = true;
@@ -1411,34 +1536,64 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         .fold(None, |acc, r| add(acc, subtree[r].tokens));
     let mut cost = roots.iter().fold(None, |acc, r| add(acc, subtree[r].cost));
 
-    // Running totals of stream summaries prove a lower bound of the Task:
-    // each session at least what its counters grew.
-    let mut sessions: BTreeMap<&(String, Option<String>), Cumulative> = BTreeMap::new();
+    // Running totals of stream summaries prove a lower bound of the Task.
+    // They are reconciled with the deltas of their own session and model
+    // first, so the deltas of one session never hide what another session's
+    // counters prove; sessions are disjoint and add up.
+    let mut sessions: BTreeMap<(String, Option<String>), (Deltas, Cumulative)> = BTreeMap::new();
     for records in order.iter().map(|id| usage_of(id)) {
         for (key, totals) in &records.cumulative {
-            let session = sessions.entry(key).or_default();
-            session.tokens = session.tokens.add(&totals.tokens);
-            session.model_cost += totals.model_cost;
-            session.total_cost += totals.total_cost;
-            session.priced |= totals.priced;
+            sessions.entry(key.clone()).or_default().1.merge(totals);
+        }
+        for ((source, _), unit) in &records.units {
+            let key = (source.clone(), unit.anchor.clone());
+            let deltas = &mut sessions.entry(key).or_default().0;
+            deltas.tokens = add(deltas.tokens, unit.value(TOKENS));
+            deltas.cost = add(deltas.cost, unit.value(COST));
+            for (model, facts) in &unit.per_model {
+                let entry = deltas.models.entry(model.clone()).or_default();
+                entry.0 = add(entry.0, facts.tokens());
+                entry.1 = add(entry.1, facts.cost());
+            }
         }
     }
-    if !sessions.is_empty() {
-        let proven = sessions
-            .values()
-            .fold(Bounds::zero(), |acc, s| acc.add(&s.tokens));
+    let mut proven = Bounds::zero().unknown();
+    let mut proven_cost = 0.0;
+    let mut withdrawn: BTreeSet<&'static str> = BTreeSet::new();
+    let mut cost_withdrawn = false;
+    let mut priced = false;
+    let mut counted = false;
+    for (deltas, totals) in sessions.values() {
+        counted |= !totals.models.is_empty() || totals.priced;
+        priced |= totals.priced;
+        let (tokens, cost, fields, cost_conflict) = reconcile(deltas, totals);
+        proven = proven.add(&tokens);
+        proven_cost += cost;
+        withdrawn.extend(fields);
+        cost_withdrawn |= cost_conflict;
+    }
+    if counted {
         let mut raised = tokens.map_or(proven.unknown(), |t| t.at_least(&proven));
-        let mut conflicts = raised.withdraw_contradicted(Semantics::ANY);
+        for name in &withdrawn {
+            if let Some(i) = crate::usage::FIELD_NAMES.iter().position(|n| n == name) {
+                raised.exact[i] = None;
+            }
+        }
+        let mut conflicts: Vec<&str> = withdrawn.iter().copied().collect();
+        for name in raised.withdraw_contradicted(Semantics::ANY) {
+            if !conflicts.contains(&name) {
+                conflicts.push(name);
+            }
+        }
         tokens = Some(raised);
-        if sessions.values().any(|s| s.priced) {
-            let proven: f64 = sessions
-                .values()
-                .map(|s| s.model_cost.max(s.total_cost))
-                .sum();
+        if priced {
             let mut raised = cost.unwrap_or_else(Cost::evidence);
-            raised.lo = raised.lo.max(proven);
+            raised.lo = raised.lo.max(proven_cost);
             raised.priced = true;
-            if withdraw_cost(&mut raised) {
+            if cost_withdrawn {
+                raised.exact = None;
+            }
+            if withdraw_cost(&mut raised) || cost_withdrawn {
                 conflicts.push("estimated_cost_usd");
             }
             cost = Some(raised);
@@ -1504,6 +1659,7 @@ mod tests {
             ended_at_ms: None,
             message: None,
             cost_share: None,
+            model: None,
         }
     }
 
