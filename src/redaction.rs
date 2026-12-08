@@ -63,7 +63,6 @@ const RUN_ENDED_KEYS: &[&str] = &[
 const REQUEST_COMPLETED_KEYS: &[&str] = &[
     "request_id",
     "native_message_id",
-    "model_id",
     "raw_model_id",
     "effort",
     "status",
@@ -174,6 +173,25 @@ const TASK_CLOSURE_KEYS: &[&str] = &[
 ];
 
 /// 对原始事件 JSON 执行脱敏扫描与显式字段白名单校验（必须在强类型反序列化之前调用）。
+/// The redaction scan of a record whose shape is frozen, such as a record of
+/// a retired source: forbidden keys, paths, secrets and private bills, but no
+/// field whitelist, which follows the current event shape.
+///
+/// # Errors
+/// Returns the violations found.
+pub fn check_raw_frozen_event_json(raw: &Value) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    scan_json_value(raw, "", &mut violations);
+    if raw.get("cost_basis").and_then(Value::as_str) == Some("billed_actual") {
+        violations.push("公开数据仓不得包含私人实付账单（cost_basis = billed_actual）".into());
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
 pub fn check_raw_public_event_json(raw: &Value) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
     scan_json_value(raw, "", &mut violations);

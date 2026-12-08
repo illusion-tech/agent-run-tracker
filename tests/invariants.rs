@@ -6,8 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_run_tracker::adapters::antigravity::{
-    AntigravityFilter, normalize_model_and_effort, parse_antigravity_jsonl,
-    parse_antigravity_jsonl_with_filter,
+    AntigravityFilter, parse_antigravity_jsonl, parse_antigravity_jsonl_with_filter,
 };
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 
@@ -16,7 +15,9 @@ use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::counter::{Reading, attribute};
 use agent_run_tracker::dedup::tool_time_stats;
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::identity::ANTIGRAVITY;
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey, TranscriptRecord};
+use agent_run_tracker::model;
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
@@ -560,7 +561,6 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
         payload: EventPayload::RequestCompleted {
             request_id: "r1".to_string(),
             native_message_id: None,
-            model_id: "openai/gpt-6-astra".to_string(),
             raw_model_id: "openai/gpt-6-astra".to_string(),
             effort: EffortTriple::default(),
             status: RunStatus::Succeeded,
@@ -655,24 +655,28 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
 /// 估算秒级请求延迟、保留 `ui_status` 工具、统计并发工具并集耗时并严格脱敏。
 #[test]
 fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_tools() {
-    assert_eq!(
-        normalize_model_and_effort("gemini-4-neon-medium"),
+    // The record keeps the model name as Antigravity wrote it; the report
+    // names the canonical model, without the effort suffix.
+    for (raw, id, effort) in [
         (
-            "google/gemini-4-neon".to_string(),
-            Some("medium".to_string())
-        )
-    );
-    assert_eq!(
-        normalize_model_and_effort("google/gemini-4-neon-high"),
-        ("google/gemini-4-neon".to_string(), Some("high".to_string()))
-    );
-    assert_eq!(
-        normalize_model_and_effort("claude-sonnet-4-5-xhigh"),
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon",
+            Some("medium"),
+        ),
         (
-            "anthropic/claude-sonnet-4-5".to_string(),
-            Some("xhigh".to_string())
-        )
-    );
+            "google/gemini-4-neon-high",
+            "google/gemini-4-neon",
+            Some("high"),
+        ),
+        (
+            "claude-sonnet-4-5-xhigh",
+            "anthropic/claude-sonnet-4-5",
+            Some("xhigh"),
+        ),
+    ] {
+        assert_eq!(model::canonical(ANTIGRAVITY, raw).id, id);
+        assert_eq!(model::split_antigravity_effort(raw).1, effort);
+    }
 
     let transcript = concat!(
         r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T02:39:30Z","content":"<USER_REQUEST>secret sk-123456 C:\\Users\\dev\\proj</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (Medium).\n</USER_SETTINGS_CHANGE>"}"#,
@@ -706,7 +710,6 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
     // 第 1 轮请求：带工具调用，秒级近似延迟 = 13_000ms，Complete
     match &events[0].payload {
         EventPayload::RequestCompleted {
-            model_id,
             raw_model_id,
             effort,
             request_latency_ms,
@@ -714,7 +717,6 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
             provenance,
             ..
         } => {
-            assert_eq!(model_id, "google/gemini-4-neon");
             assert_eq!(raw_model_id, "gemini-4-neon-medium");
             assert_eq!(effort.configured_effort.as_deref(), Some("medium"));
             assert_eq!(effort.requested_effort.as_deref(), Some("medium"));
@@ -876,12 +878,15 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
     assert_eq!(evs.len(), 2);
     match &evs[0].payload {
         EventPayload::RequestCompleted {
-            model_id,
+            raw_model_id,
             effort,
             native_message_id,
             ..
         } => {
-            assert_eq!(model_id, "google/gemini-2.5-pro");
+            assert_eq!(
+                model::canonical(ANTIGRAVITY, raw_model_id).id,
+                "google/gemini-2.5-pro"
+            );
             assert_eq!(effort.configured_effort.as_deref(), Some("high"));
             assert_eq!(effort.requested_effort, None);
             assert_eq!(effort.reported_effort, None);

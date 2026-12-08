@@ -82,14 +82,12 @@ pub(crate) fn desktop_request_with_metadata(
     let mut revised = previous.clone();
     let (
         EventPayload::RequestCompleted {
-            model_id,
             raw_model_id,
             effort,
             provenance,
             ..
         },
         EventPayload::RequestCompleted {
-            model_id: current_model,
             raw_model_id: current_raw,
             effort: current_effort,
             provenance: current_provenance,
@@ -99,7 +97,6 @@ pub(crate) fn desktop_request_with_metadata(
     else {
         return None;
     };
-    model_id.clone_from(current_model);
     raw_model_id.clone_from(current_raw);
     effort.clone_from(current_effort);
     provenance
@@ -532,7 +529,6 @@ fn read_jsonl(
                     payload: EventPayload::RequestCompleted {
                         request_id: key.entity(run_id),
                         native_message_id: None,
-                        model_id: raw_model.clone(),
                         raw_model_id: raw_model,
                         effort: EffortTriple {
                             configured_effort: parsed.effort.clone(),

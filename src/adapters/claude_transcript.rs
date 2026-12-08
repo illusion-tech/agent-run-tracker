@@ -456,7 +456,6 @@ impl Context<'_> {
             payload: EventPayload::RequestCompleted {
                 request_id: key.entity(self.run_id),
                 native_message_id: Some(id.to_owned()),
-                model_id: model.clone(),
                 raw_model_id: model,
                 effort: EffortTriple {
                     configured_effort: message.configured_effort.clone(),
@@ -502,7 +501,6 @@ impl Context<'_> {
             payload: EventPayload::RequestCompleted {
                 request_id: key.entity(self.run_id),
                 native_message_id: None,
-                model_id: model.clone(),
                 raw_model_id: model,
                 effort: EffortTriple {
                     configured_effort: None,

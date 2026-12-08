@@ -370,7 +370,9 @@ pub enum EventPayload {
         request_id: String,
         #[serde(default)]
         native_message_id: Option<String>,
-        model_id: String,
+        /// The model name as upstream wrote it. Reports derive the canonical
+        /// ID from it ([`crate::model::canonical`]); records hold nothing
+        /// derived from it.
         raw_model_id: String,
         effort: EffortTriple,
         status: RunStatus,

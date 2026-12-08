@@ -403,19 +403,16 @@ impl Diagnostics {
             let (_, current_revision) = desktop_request_identity(current).unwrap_or_default();
             let mut replayed = current.clone();
             replayed.ingest_event_id.clone_from(&old.ingest_event_id);
+            // Desktop names one model `gpt-…` in some records and
+            // `openai/gpt-…` in others; a replay keeps the earlier name.
             if let (
+                EventPayload::RequestCompleted { raw_model_id, .. },
                 EventPayload::RequestCompleted {
-                    model_id,
-                    raw_model_id,
-                    ..
-                },
-                EventPayload::RequestCompleted {
-                    model_id: old_model,
                     raw_model_id: old_raw,
                     ..
                 },
             ) = (&mut replayed.payload, &old.payload)
-                && model_id == old_model
+                && same_desktop_model(raw_model_id, old_raw)
             {
                 raw_model_id.clone_from(old_raw);
             }
@@ -607,4 +604,31 @@ fn check_published_measurements(
         }
     }
     Ok(())
+}
+
+/// Whether two Desktop model names name one model: equal, or `gpt-…` and
+/// the same name under `openai/`. The rule is fixed, never the registry's,
+/// so a replay matches its record whatever the registry holds.
+fn same_desktop_model(a: &str, b: &str) -> bool {
+    let bare = |name: &str| {
+        name.strip_prefix("openai/")
+            .filter(|rest| rest.starts_with("gpt-"))
+            .unwrap_or(name)
+            .to_owned()
+    };
+    a == b || (bare(a) == bare(b) && bare(a).starts_with("gpt-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_desktop_model;
+
+    #[test]
+    fn desktop_model_names_with_and_without_openai_are_one_model() {
+        assert!(same_desktop_model("gpt-6.2-sol", "openai/gpt-6.2-sol"));
+        assert!(same_desktop_model("openai/gpt-6.2-sol", "gpt-6.2-sol"));
+        assert!(same_desktop_model("demo", "demo"));
+        assert!(!same_desktop_model("gpt-6.2-sol", "gpt-6.2-astra"));
+        assert!(!same_desktop_model("demo", "openai/demo"));
+    }
 }

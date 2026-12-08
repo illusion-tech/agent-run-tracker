@@ -724,11 +724,6 @@ impl<'a> Rollout<'a> {
             EventPayload::RequestCompleted {
                 request_id: key.entity(self.run),
                 native_message_id: None,
-                model_id: if raw.starts_with("gpt-") {
-                    format!("openai/{raw}")
-                } else {
-                    raw.to_owned()
-                },
                 raw_model_id: raw.to_owned(),
                 effort: EffortTriple {
                     configured_effort: context.effort.clone(),

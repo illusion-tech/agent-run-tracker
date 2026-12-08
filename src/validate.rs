@@ -98,7 +98,19 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     continue;
                 }
             };
-            if let Err(violations) = check_raw_public_event_json(&raw_val) {
+            // A record of a retired source keeps the shape an earlier
+            // version wrote: only the redaction scan applies to it.
+            let frozen = raw_val
+                .get("ingest_event_id")
+                .and_then(Value::as_str)
+                .and_then(identity::retired_source)
+                .is_some();
+            let checked = if frozen {
+                crate::redaction::check_raw_frozen_event_json(&raw_val)
+            } else {
+                check_raw_public_event_json(&raw_val)
+            };
+            if let Err(violations) = checked {
                 for v in violations {
                     report.errors.push(format!(
                         "{}:{line_no}: 原始 JSON 脱敏/白名单违规: {v}",

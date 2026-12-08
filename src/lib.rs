@@ -13,6 +13,7 @@ pub mod git_dir;
 pub mod git_sync;
 pub mod identity;
 pub mod layout;
+pub mod model;
 pub mod redaction;
 pub mod rules;
 pub mod run_id;

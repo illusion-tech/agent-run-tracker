@@ -1832,6 +1832,9 @@ fn render_task_summary(s: &TaskSummary) {
             .collect();
         println!("Effort   : {}", dist.join(", "));
     }
+    if !s.unregistered_models.is_empty() {
+        println!("Unregistered models: {}", s.unregistered_models.join(", "));
+    }
     println!(
         "Tools    : calls={} (attempts={})  cumulative={}  active_union={}",
         s.tool_logical_calls,
@@ -1902,6 +1905,9 @@ fn render_global_summary(s: &GlobalSummary) {
         for (k, v) in &s.model_effort_requests {
             println!("  {k:<40} {v} reqs");
         }
+    }
+    if !s.unregistered_models.is_empty() {
+        println!("Unregistered models: {}", s.unregistered_models.join(", "));
     }
 }
 
