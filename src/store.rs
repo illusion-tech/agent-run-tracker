@@ -1,5 +1,6 @@
 //! JSONL 事实源写入与本地派生 SQLite（`telemetry.db`）幂等归并查询。
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -215,6 +216,9 @@ pub struct TelemetryDb {
     conn: Connection,
     /// Counter streams whose observations changed since the last recompute.
     dirty_streams: HashSet<String>,
+    /// Observation units whose facts changed since their requests were last
+    /// merged, by Run and unit key: each is merged once per batch.
+    dirty_units: RefCell<BTreeMap<(String, String), Unit>>,
     /// Rebuilds recompute every stream once, after all files are loaded.
     defer_recompute: bool,
 }
@@ -254,6 +258,7 @@ impl TelemetryDb {
             let db = Self {
                 conn: Connection::open(path)?,
                 dirty_streams: HashSet::new(),
+                dirty_units: RefCell::default(),
                 defer_recompute: false,
             };
             Ok(db.init_schema()?.then_some(db))
@@ -283,6 +288,7 @@ impl TelemetryDb {
         let db = Self {
             conn,
             dirty_streams: HashSet::new(),
+            dirty_units: RefCell::default(),
             defer_recompute: false,
         };
         db.init_schema()
@@ -721,20 +727,30 @@ impl TelemetryDb {
                 .and_then(|b| b.exact_value())
                 .filter(|&nanos| nanos > 0)
         };
-        // Only the error of one actual reading cancels: a share continues a
-        // chain only from a value that a single reading states, since two
-        // readings that round to one value are different readings, and the
-        // growth between them is no one's share of the chain.
-        let mut readings_of: HashMap<u64, usize> = HashMap::new();
+        // Only the errors of readings inside the chain cancel. A share
+        // continues the chain of the share that ends at the value it starts
+        // from only when every reading of that value belongs to the same
+        // Run: the growth between equal readings is then that Run's too.
+        // Readings of another Run that round to the same value are other
+        // boundaries, and the growth between them is no one's share of the
+        // chain.
+        let mut runs_of: HashMap<u64, HashSet<&str>> = HashMap::new();
         for row in &rows {
             if let Some(value) = row.cost.output_tokens {
-                *readings_of.entry(value).or_default() += 1;
+                runs_of
+                    .entry(value)
+                    .or_default()
+                    .insert(row.run_id.as_str());
             }
         }
         let holders: HashMap<u64, usize> = (0..rows.len())
             .filter(|&idx| exact_cost(idx).is_some())
             .filter_map(|idx| Some((rows[idx].cost.output_tokens?, idx)))
-            .filter(|(value, _)| readings_of.get(value) == Some(&1))
+            .filter(|(value, idx)| {
+                runs_of.get(value).is_some_and(|runs| {
+                    runs.len() == 1 && runs.contains(rows[*idx].run_id.as_str())
+                })
+            })
             .collect();
         let after = |idx: usize| -> Option<&str> {
             let start = rows[idx].cost.output_tokens? - exact_cost(idx)?;
@@ -885,6 +901,7 @@ impl TelemetryDb {
         apply: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
         let dirty = self.dirty_streams.clone();
+        let dirty_units = self.dirty_units.borrow().clone();
         let outermost = self.conn.is_autocommit();
         let (begin, commit) = if outermost {
             ("BEGIN IMMEDIATE", "COMMIT")
@@ -902,6 +919,7 @@ impl TelemetryDb {
         });
         if let Err(err) = result {
             self.dirty_streams = dirty;
+            *self.dirty_units.borrow_mut() = dirty_units;
             let rollback = if outermost {
                 // A failed COMMIT leaves the transaction open.
                 if self.conn.is_autocommit() {
@@ -944,6 +962,7 @@ impl TelemetryDb {
             inserted += 1;
             self.apply_event(event)?;
         }
+        self.flush_units()?;
         if !self.defer_recompute {
             self.recompute_dirty_streams()?;
         }
@@ -1377,8 +1396,9 @@ impl TelemetryDb {
         Ok(())
     }
 
-    /// Record one fact of an observation unit and replace the requests of
-    /// the unit with the reconciliation of all its facts.
+    /// Record one fact of an observation unit. Its requests are merged from
+    /// all its facts when the batch ends ([`Self::flush_units`]), so a unit
+    /// of many facts is read once, not once per fact.
     fn observe_unit(
         &self,
         event: &EventEnvelope,
@@ -1401,6 +1421,24 @@ impl TelemetryDb {
                 ],
             )
             .map_err(|err| format!("记录观测单元事实失败: {err}"))?;
+        self.dirty_units
+            .borrow_mut()
+            .entry((event.run_id.clone(), key))
+            .or_insert_with(|| unit.clone());
+        Ok(())
+    }
+
+    /// Replace the requests of every changed observation unit with the
+    /// reconciliation of all its facts.
+    fn flush_units(&self) -> Result<(), String> {
+        let units = std::mem::take(&mut *self.dirty_units.borrow_mut());
+        for ((run_id, key), unit) in units {
+            self.merge_unit(&run_id, &key, &unit)?;
+        }
+        Ok(())
+    }
+
+    fn merge_unit(&self, run_id: &str, key: &str, unit: &Unit) -> Result<(), String> {
         let read_error = |err: rusqlite::Error| format!("读取观测单元事实失败: {err}");
         let mut stmt = self
             .conn
@@ -1410,7 +1448,7 @@ impl TelemetryDb {
             )
             .map_err(read_error)?;
         let facts: Vec<(String, String, RequestFact)> = stmt
-            .query_map(params![event.run_id, key], |row| {
+            .query_map(params![run_id, key], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1431,7 +1469,7 @@ impl TelemetryDb {
             .map_err(|err| format!("更新观测单元请求失败: {err}"))?;
         for (_, _, fact) in &facts {
             delete
-                .execute(params![fact.request_id, event.run_id])
+                .execute(params![fact.request_id, run_id])
                 .map_err(|err| format!("更新观测单元请求失败: {err}"))?;
         }
         let rows = match unit {
@@ -1484,6 +1522,8 @@ impl TelemetryDb {
                 Ok(true)
             }
             DesktopRecord::Coverage { ordinal, .. } => {
+                // The position may be a unit of this batch not merged yet.
+                self.flush_units()?;
                 let position = key(DesktopRecord::Position(ordinal)).entity(run);
                 let confirmation = key(DesktopRecord::CoverageConfirmed {
                     ordinal,
@@ -1673,6 +1713,7 @@ impl TelemetryDb {
                 .map_err(|err| format!("清空投影失败: {err}"))?;
         }
         self.dirty_streams.clear();
+        self.dirty_units.borrow_mut().clear();
         let (repos, key) = repo_location(repo_data_dir)?;
         let repo_data_dir = repos.join(&key);
         if !repo_data_dir
@@ -2544,6 +2585,7 @@ fn summary_part(run_id: &str, request_id: &str) -> Part {
 }
 
 /// An observation unit of a delta record, as the projection keys it.
+#[derive(Clone)]
 enum Unit {
     /// One upstream message of one source.
     Message { source: String, message: String },

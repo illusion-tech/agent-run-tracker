@@ -408,6 +408,10 @@ pub(crate) struct RunUsage {
     messages: BTreeMap<(String, String), Vec<Row>>,
     summary: Option<RunSummary>,
     api: Vec<(ApiReading, bool)>,
+    /// Stream summary units, by unit, and whether one of their rows states
+    /// the API duration: a unit that states none leaves the API duration
+    /// of the Task incomplete, whereas an explicit zero does not.
+    api_units: BTreeMap<String, bool>,
     /// When the own records with usage happened.
     own_times: Times,
     /// When any record of the Run with usage happened.
@@ -454,6 +458,10 @@ struct Described<M> {
 impl RunUsage {
     /// Record one projected row.
     pub fn push(&mut self, mut row: Row) {
+        let states_api = row.api.is_some();
+        if row.part != Part::Record {
+            *self.api_units.entry(row.unit.clone()).or_default() |= states_api;
+        }
         if let Some(api) = row.api.take() {
             self.api.push((api, row.tree));
         }
@@ -750,8 +758,14 @@ fn api_duration(
             }
         }
     }
+    let silent = order.iter().any(|id| {
+        usage
+            .get(id)
+            .is_some_and(|u| u.api_units.values().any(|states| !states))
+    });
     let exact = !covering
         && !unplaced
+        && !silent
         && missing.is_empty()
         && units.values().all(|units| units.len() == 1);
     Some(ApiDuration {

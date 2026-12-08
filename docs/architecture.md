@@ -84,7 +84,7 @@ run declarations with distinct request and tool gaps for all reports.
   - A Run that declares missing usage records leaves every field of its tree unknown.
   - Every Run is checked against the constraints that hold for every source. An exact value below a proven lower bound, which tree records and child records of different sources can produce together, is withdrawn, with `coverage_bounds_conflict`.
   - **Each metric by its own evidence.** Tokens and cost follow the same rules, each by its own records: a record that states no cost neither covers nor hides a cost, so a token summary never erases the cost of a child.
-  - **Cost and API duration are ranges.** A cost is a proven lower bound, with an exact value only when every cost is exact. Usage whose cost no record states, such as the turn of a stream-json `result`, leaves the estimate incomplete. API durations of one stream (one source and anchor) are not assumed to add up: upstream states them per summary without saying whether each is an increment or a running total. Over the whole Task, a stream proves the largest duration it states, wherever its summaries are, and is exact only when it states one in one unit; distinct streams add up. A duration without an anchor may belong to any stream, and a `run_tree` duration may include the durations below its Run, so both are counted only in ways that hold for every placement, and leave the value incomplete: for each Run whose `run_tree` duration has durations below it, either it or what lies below counts. Several ways of counting hold for every placement: the largest duration of each stream over the whole Task, the durations below a Run instead of its own, or each Run tree on its own; the observed value is the largest of them, so a reading added to one tree never removes what two named streams of other trees already prove. A Run that declares missing usage records leaves the API duration incomplete too. The report states both values (`observed_estimated_cost_usd` and `estimated_cost_usd`, `observed_run_api_duration_ms` and `run_api_duration_ms`); a value is `null` without evidence and `0` only when upstream states zero.
+  - **Cost and API duration are ranges.** A cost is a proven lower bound, with an exact value only when every cost is exact. Usage whose cost no record states, such as the turn of a stream-json `result`, leaves the estimate incomplete. API durations of one stream (one source and anchor) are not assumed to add up: upstream states them per summary without saying whether each is an increment or a running total. Over the whole Task, a stream proves the largest duration it states, wherever its summaries are, and is exact only when it states one in one unit; distinct streams add up. A duration without an anchor may belong to any stream, and a `run_tree` duration may include the durations below its Run, so both are counted only in ways that hold for every placement, and leave the value incomplete: for each Run whose `run_tree` duration has durations below it, either it or what lies below counts. Several ways of counting hold for every placement: the largest duration of each stream over the whole Task, the durations below a Run instead of its own, or each Run tree on its own; the observed value is the largest of them, so a reading added to one tree never removes what two named streams of other trees already prove. A Run that declares missing usage records leaves the API duration incomplete too, and so does a stream summary that states no API duration at all; one that states zero does not. The report states both values (`observed_estimated_cost_usd` and `estimated_cost_usd`, `observed_run_api_duration_ms` and `run_api_duration_ms`); a value is `null` without evidence and `0` only when upstream states zero.
 - **Unknown vs. zero**: Missing token fields remain `None` (`null` / `n/a`), never coerced to `0`.
 - **Usage bounds**: Each token field is a range: an exact value when the evidence proves it, and always a proven lower bound (`usage::Bounds`). Records hold only what upstream discloses; adapters never derive a field. How fields constrain each other depends on the source, which declares it once (`usage::Semantics::of`):
   - **Partition** (Claude Code): input is exactly uncached input plus cache reads plus cache writes, whether or not a record discloses all three. Three exact categories force the total, the total and two exact categories force the third, and the known categories add up to a lower bound of the total.
@@ -413,10 +413,12 @@ bound. In a chain of exact shares of one counter, each ending where the next
 starts, the readings inside cancel, so coverage lets the chain give up one
 nanodollar in all; a share whose predecessor belongs to another Run, or
 follows a reading that only sets a baseline, starts a chain of its own. A
-share joins its predecessor only at a value that exactly one reading of the
-stream states, so that both shares end at the same actual reading: two
-readings that round to the same nanodollar are distinct boundaries, and the
-growth between them may belong to another Task. The chains are found in one
+share joins the share that ends at the value it starts from only when every
+reading of that value belongs to the same Run: the growth between equal
+readings is then that Run's too, so the errors of the readings inside
+cancel. Readings of different Runs that round to the same nanodollar are
+distinct boundaries, and the growth between them may belong to another
+Task. The chains are found in one
 pass over the shares. The projection closes each share under the semantics
 of the source afterwards (section 3.2), so the input total of a Claude Code
 share follows from its attributed categories. The proven lower bounds of all
@@ -491,7 +493,9 @@ database write lock when it begins, not when it commits. Any failure,
 including a failure of the final commit, rolls the batch back and restores
 the set of streams awaiting recomputation, so a retry on the same
 connection or after reopening equals one successful import into a new
-database.
+database. The facts of an observation unit are recorded as they arrive and
+merged into its rows once, when the batch ends, so the work for a unit
+grows with its facts, not with their square.
 
 Loading a business repo replaces the projection with the one its current
 files define, in one transaction: the projection is a function of the files
