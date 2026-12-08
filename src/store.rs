@@ -2260,7 +2260,11 @@ impl TelemetryDb {
                 } else {
                     (usage, cost)
                 };
-                let message = (part == Part::Message)
+                // A message fact names its message, and so does the record
+                // of a stream message whose turn ended without a summary in
+                // its copy: another copy's summary may count it.
+                let message = (part == Part::Message
+                    || (role == "request" && source == crate::identity::CLAUDE_STREAM))
                     .then_some(native_message_id)
                     .flatten();
                 per_run_usage
