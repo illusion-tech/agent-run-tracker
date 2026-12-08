@@ -2454,3 +2454,72 @@ fn desktop_metadata_revision_is_written_once_across_producers() {
     assert_eq!(report["single_model_requests"], 1);
     assert_eq!(report["input_tokens"], 12);
 }
+
+/// Desktop names one model `gpt-…` in some records and `openai/gpt-…` in
+/// others: records keep the name Desktop first wrote, a replay under the
+/// other name changes nothing, and reports name one canonical model.
+#[test]
+fn desktop_keeps_qualified_model_names_and_replays_either_spelling() {
+    for (first, second) in [
+        ("openai/gpt-6.2-sol", "gpt-6.2-sol"),
+        ("gpt-6.2-sol", "openai/gpt-6.2-sol"),
+    ] {
+        let test = Desktop::new();
+        let line = |model: &str| {
+            format!(
+                r#"{{"ordinal":0,"type":"turn_context","payload":{{"model":"{model}","effort":"high"}}}}
+{{"ordinal":1,"type":"token_usage_record","payload":{{"response_id":"r","model":"{model}","usage":{{"input_tokens":12,"output_tokens":3}}}}}}"#
+            )
+        };
+        test.write(&line(first));
+        let ingest = options(IMPORT, &["--finalize"]);
+        assert_eq!(test.json(&ingest)["events_written"], 2);
+        let before = fs::read(&test.run).unwrap();
+        test.write(&line(second));
+        let replay = test.json(&ingest);
+        assert_eq!(replay["events_written"], 0, "{first} then {second}");
+        assert_eq!(fs::read(&test.run).unwrap(), before);
+        let request = test
+            .events()
+            .into_iter()
+            .find(|ev| ev["event_type"] == "request_completed")
+            .unwrap();
+        assert_eq!(request["raw_model_id"], first);
+        test.json(&["run", "end", "--status", "succeeded"]);
+        test.json(&["validate"]);
+        let report = test.json(TASK);
+        assert_eq!(report["single_model_requests"], 1);
+        let text = report.to_string();
+        assert!(text.contains("openai/gpt-6.2-sol[high]"), "{text}");
+    }
+}
+
+/// A model of another provider reached through Desktop keeps its qualified
+/// name; the bare and qualified names report one canonical model.
+#[test]
+fn desktop_accepts_provider_qualified_names_of_any_provider() {
+    for (qualified, bare) in [
+        ("moonshotai/kimi-k3", "kimi-k3"),
+        ("anthropic/claude-opus-5-5", "claude-opus-5-5"),
+    ] {
+        let test = Desktop::new();
+        test.write(&format!(
+            r#"{{"ordinal":0,"type":"turn_context","payload":{{"model":"{bare}","effort":"low"}}}}
+{{"ordinal":1,"type":"token_usage_record","payload":{{"response_id":"a","model":"{qualified}","usage":{{"input_tokens":12,"output_tokens":3}}}}}}
+{{"ordinal":2,"type":"token_usage_record","payload":{{"response_id":"b","usage":{{"input_tokens":5,"output_tokens":1}}}}}}"#
+        ));
+        assert_eq!(test.json(&options(INSPECT, &["--finalize"]))["requests"], 2);
+        test.json(&options(IMPORT, &["--finalize"]));
+        let raw: Vec<Value> = test
+            .events()
+            .into_iter()
+            .filter(|ev| ev["event_type"] == "request_completed")
+            .map(|ev| ev["raw_model_id"].clone())
+            .collect();
+        assert_eq!(raw, [qualified, bare]);
+        test.json(&["run", "end", "--status", "succeeded"]);
+        test.json(&["validate"]);
+        let text = test.json(TASK).to_string();
+        assert!(text.contains(&format!("\"{qualified}[low]\":2")), "{text}");
+    }
+}

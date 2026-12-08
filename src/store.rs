@@ -1813,6 +1813,9 @@ impl TelemetryDb {
                 item.map_err(|err| format!("解析档位分布失败: {err}"))?;
             let model = crate::model::canonical(&source, &raw);
             note_unregistered(&mut unregistered_models, &model);
+            // An effort that the model name carries is the requested one,
+            // which outranks the configured effort the record states.
+            let eff = model.effort.unwrap_or(&eff);
             *model_effort_requests
                 .entry(format!("{}[{eff}]", model.id))
                 .or_insert(0) += count;
@@ -2124,6 +2127,10 @@ impl TelemetryDb {
                     if !desktop_summary {
                         let model = crate::model::canonical(&source, &raw_model_id);
                         note_unregistered(&mut unregistered_models, &model);
+                        // An effort that the model name carries is the
+                        // requested one, which outranks the configured
+                        // effort the record states.
+                        let effort = model.effort.unwrap_or(&effort);
                         *effort_distribution
                             .entry(format!("{}[{effort}]", model.id))
                             .or_insert(0) += 1;

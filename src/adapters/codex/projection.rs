@@ -412,7 +412,7 @@ impl Diagnostics {
                     ..
                 },
             ) = (&mut replayed.payload, &old.payload)
-                && same_desktop_model(raw_model_id, old_raw)
+                && super::desktop::same_desktop_model(raw_model_id, old_raw)
             {
                 raw_model_id.clone_from(old_raw);
             }
@@ -606,22 +606,9 @@ fn check_published_measurements(
     Ok(())
 }
 
-/// Whether two Desktop model names name one model: equal, or `gpt-…` and
-/// the same name under `openai/`. The rule is fixed, never the registry's,
-/// so a replay matches its record whatever the registry holds.
-fn same_desktop_model(a: &str, b: &str) -> bool {
-    let bare = |name: &str| {
-        name.strip_prefix("openai/")
-            .filter(|rest| rest.starts_with("gpt-"))
-            .unwrap_or(name)
-            .to_owned()
-    };
-    a == b || (bare(a) == bare(b) && bare(a).starts_with("gpt-"))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::same_desktop_model;
+    use crate::adapters::codex::desktop::same_desktop_model;
 
     #[test]
     fn desktop_model_names_with_and_without_openai_are_one_model() {

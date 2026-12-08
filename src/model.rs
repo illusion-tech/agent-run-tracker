@@ -34,6 +34,9 @@ pub struct ModelId {
     pub id: String,
     /// Whether the registry holds `id`.
     pub registered: bool,
+    /// The effort level that the name carried, for an Antigravity name
+    /// whose model, without its effort suffix, is what the evidence names.
+    pub effort: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -109,82 +112,110 @@ fn family(name: &str) -> &str {
     name.split(['-', '.', '_', ':', '@']).next().unwrap_or(name)
 }
 
-/// Split a known Antigravity effort suffix off a model name.
+/// Split a known Antigravity effort suffix off a model name, at its last
+/// `-`.
 pub fn split_antigravity_effort(raw: &str) -> (&str, Option<&'static str>) {
     let trimmed = raw.trim();
-    for &suffix in ANTIGRAVITY_EFFORT_SUFFIXES {
-        if trimmed.len() > suffix.len() + 1 {
-            let (base, tail) = trimmed.split_at(trimmed.len() - suffix.len());
-            if tail.eq_ignore_ascii_case(suffix)
-                && let Some(base) = base.strip_suffix('-')
-            {
-                return (base, Some(suffix));
-            }
-        }
+    if let Some((base, tail)) = trimmed.rsplit_once('-')
+        && !base.is_empty()
+        && let Some(&suffix) = ANTIGRAVITY_EFFORT_SUFFIXES
+            .iter()
+            .find(|suffix| tail.eq_ignore_ascii_case(suffix))
+    {
+        return (base, Some(suffix));
     }
     (trimmed, None)
+}
+
+/// The registered ID of a name: the ID itself, a registered alias, or the
+/// one registered ID whose model part is the name; compared in ASCII
+/// lowercase and given in the registry's spelling.
+fn registered(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let registry = registry();
+    if let Some(id) = registry.ids.get(&lower) {
+        return Some(id.clone());
+    }
+    if let Some(id) = registry.aliases.get(&lower)
+        && registry.ids.contains_key(&id.to_ascii_lowercase())
+    {
+        return Some(id.clone());
+    }
+    match registry.by_name.get(&lower).map(Vec::as_slice) {
+        Some([id]) if !lower.contains('/') => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// The model of a name: its registered ID, else the name as written,
+/// with the provider of its family when only one provider uses that family
+/// and no registered ID carries the name.
+fn resolve(name: &str) -> ModelId {
+    if let Some(id) = registered(name) {
+        return ModelId {
+            id,
+            registered: true,
+            effort: None,
+        };
+    }
+    let registry = registry();
+    let lower = name.to_ascii_lowercase();
+    let id = match registry.families.get(family(&lower)) {
+        Some(providers)
+            if !name.contains('/')
+                && providers.len() == 1
+                && !registry.by_name.contains_key(&lower) =>
+        {
+            let provider = providers.iter().next().expect("one provider");
+            format!("{provider}/{name}")
+        }
+        _ => name.to_owned(),
+    };
+    ModelId {
+        id,
+        registered: false,
+        effort: None,
+    }
 }
 
 /// The model that a report names for `raw`, written by `source`.
 ///
 /// In order: a name the registry holds; a registered alias; a name that
-/// already names its provider; a name that exactly one registered ID
-/// carries; the provider of the name's family when only one provider uses
-/// that family, unregistered; else the name itself, unregistered. Names
-/// are compared in ASCII lowercase; a registered model keeps the spelling
-/// of the registry.
+/// exactly one registered ID carries; then, unregistered, a name that names
+/// its provider, as written; the provider of the name's family when only
+/// one provider uses that family; else the name as written. Names are
+/// compared in ASCII lowercase; a registered model keeps the spelling of
+/// the registry, an unregistered one the spelling upstream wrote.
+///
+/// Only Antigravity appends an effort level to a model name. Its name is
+/// first looked up whole, since a registered model may itself end in such a
+/// word (`vispark/vision-medium`); only when it is not registered is a known
+/// suffix taken as the effort and the rest as the model.
 pub fn canonical(source: &str, raw: &str) -> ModelId {
-    let mut name = raw.trim();
-    if source == ANTIGRAVITY {
-        name = split_antigravity_effort(name).0;
-    }
+    let name = raw.trim();
     if name.is_empty() || name.eq_ignore_ascii_case(UNKNOWN) {
         return ModelId {
             id: UNKNOWN.to_owned(),
             registered: false,
+            effort: None,
         };
     }
-    let name = name.to_ascii_lowercase();
-    let registry = registry();
-    if let Some(id) = registry.ids.get(&name) {
+    if let Some(id) = registered(name) {
         return ModelId {
-            id: id.clone(),
+            id,
             registered: true,
+            effort: None,
         };
     }
-    if let Some(id) = registry.aliases.get(&name) {
-        return ModelId {
-            id: id.clone(),
-            registered: registry.ids.contains_key(&id.to_ascii_lowercase()),
-        };
-    }
-    if name.contains('/') {
-        return ModelId {
-            id: name,
-            registered: false,
-        };
-    }
-    if let Some([id]) = registry.by_name.get(&name).map(Vec::as_slice) {
-        return ModelId {
-            id: id.clone(),
-            registered: true,
-        };
-    }
-    let providers = registry.families.get(family(&name));
-    if let Some(providers) = providers
-        && providers.len() == 1
-        && !registry.by_name.contains_key(&name)
+    if source == ANTIGRAVITY
+        && let (base, Some(effort)) = split_antigravity_effort(name)
     {
-        let provider = providers.iter().next().expect("one provider");
         return ModelId {
-            id: format!("{provider}/{name}"),
-            registered: false,
+            effort: Some(effort),
+            ..resolve(base)
         };
     }
-    ModelId {
-        id: name,
-        registered: false,
-    }
+    resolve(name)
 }
 
 #[cfg(test)]
@@ -278,6 +309,78 @@ mod tests {
         assert_eq!(
             id("codex_cli_jsonl", "gemini-4-neon-medium"),
             ("google/gemini-4-neon-medium".into(), false)
+        );
+    }
+
+    fn effort(source: &str, raw: &str) -> (String, bool, Option<&'static str>) {
+        let model = canonical(source, raw);
+        (model.id, model.registered, model.effort)
+    }
+
+    #[test]
+    fn a_registered_name_is_never_split_for_an_effort() {
+        // `vispark/vision-medium` is a registered model, not `vision` at
+        // `medium`; whole and short, it carries no effort.
+        for raw in ["vispark/vision-medium", "vision-medium", "Vision-Medium"] {
+            assert_eq!(
+                effort(ANTIGRAVITY, raw),
+                ("vispark/vision-medium".into(), true, None),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            effort(ANTIGRAVITY, "vispark/vision-medium-high"),
+            ("vispark/vision-medium".into(), true, Some("high"))
+        );
+        assert_eq!(
+            effort(ANTIGRAVITY, "gemini-4-neon-medium"),
+            ("google/gemini-4-neon".into(), true, Some("medium"))
+        );
+        // An unregistered model keeps the Antigravity convention.
+        assert_eq!(
+            effort(ANTIGRAVITY, "gemini-9-low"),
+            ("google/gemini-9".into(), false, Some("low"))
+        );
+        // Other harnesses append no effort.
+        assert_eq!(
+            effort("codex_cli_jsonl", "gemini-9-low"),
+            ("google/gemini-9-low".into(), false, None)
+        );
+    }
+
+    #[test]
+    fn any_utf8_name_is_read_without_splitting_a_character() {
+        for source in [ANTIGRAVITY, "claude_code_transcript"] {
+            for raw in [
+                "通义千问",
+                "通义千问-高",
+                "通义-high",
+                "模型-medium",
+                "é-low",
+            ] {
+                let model = canonical(source, raw);
+                assert!(!model.id.is_empty(), "{raw}");
+            }
+        }
+        assert_eq!(
+            effort(ANTIGRAVITY, "通义-high"),
+            ("通义".into(), false, Some("high"))
+        );
+        assert_eq!(
+            effort(ANTIGRAVITY, "通义千问"),
+            ("通义千问".into(), false, None)
+        );
+    }
+
+    #[test]
+    fn an_unregistered_name_keeps_the_spelling_upstream_wrote() {
+        assert_eq!(
+            id("codex_cli_jsonl", "Qwen/Qwen2.5-Coder-7B-Instruct"),
+            ("Qwen/Qwen2.5-Coder-7B-Instruct".into(), false)
+        );
+        assert_eq!(
+            id("codex_cli_jsonl", "Claude-Opus-9"),
+            ("anthropic/Claude-Opus-9".into(), false)
         );
     }
 

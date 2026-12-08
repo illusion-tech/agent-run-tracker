@@ -89,3 +89,51 @@ fn reports_name_canonical_models_while_records_keep_upstream_names() {
     assert_eq!(found, expected);
     assert_eq!(global.unregistered_models, ["codex-auto-review"]);
 }
+
+/// A provider-qualified name, or one that is not ASCII, passes every
+/// adapter and the public checks unchanged, and reports one canonical model
+/// with its bare spelling.
+#[test]
+fn qualified_and_non_ascii_names_pass_every_adapter_unchanged() {
+    use agent_run_tracker::redaction::check_public_redaction;
+
+    let (claude_run, codex_run) = (run(1), run(2));
+    let events = [
+        request(&claude_run, "M1", 0, "moonshotai/kimi-k3"),
+        request(&claude_run, "M2", 10, "kimi-k3"),
+        request(&claude_run, "M3", 20, "通义千问"),
+        reading(&codex_run, "openai/gpt-6.2-sol"),
+    ];
+    let names: Vec<&str> = events.iter().map(raw_model).collect();
+    assert_eq!(
+        names,
+        [
+            "moonshotai/kimi-k3",
+            "kimi-k3",
+            "通义千问",
+            "openai/gpt-6.2-sol"
+        ]
+    );
+    for event in &events {
+        check_public_redaction(event).unwrap();
+    }
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[started(&claude_run, "t"), started(&codex_run, "t")])
+        .unwrap();
+    db.ingest_events(&events).unwrap();
+    let task = db.task_summary("t").unwrap();
+    let found: Vec<(&str, usize)> = task
+        .effort_distribution
+        .iter()
+        .map(|(key, count)| (key.as_str(), *count))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("moonshotai/kimi-k3[medium]", 2),
+            ("openai/gpt-6.2-sol[low]", 1),
+            ("通义千问[medium]", 1),
+        ]
+    );
+    assert_eq!(task.unregistered_models, ["通义千问"]);
+}
