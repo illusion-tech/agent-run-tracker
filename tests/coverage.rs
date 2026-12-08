@@ -1734,14 +1734,19 @@ fn a_chain_of_cost_shares_gives_up_one_billionth_in_all() {
     };
     let close = |value: f64, expected: f64| (value - expected).abs() < 1e-15;
     // An intermediate reading lowers nothing.
-    for costs in [&[0.0, 2e-9][..], &[0.0, 1e-9, 2e-9]] {
+    // Equal readings of the same Run, too.
+    for costs in [
+        &[0.0, 2e-9][..],
+        &[0.0, 1e-9, 2e-9],
+        &[0.0, 1e-9, 1e-9, 2e-9],
+    ] {
         assert!(
             close(observed(costs), 1e-9),
             "{costs:?}: {}",
             observed(costs)
         );
     }
-    for costs in [&[0.0, 2.0][..], &[0.0, 1.0, 2.0]] {
+    for costs in [&[0.0, 2.0][..], &[0.0, 1.0, 2.0], &[0.0, 1.0, 1.0, 2.0]] {
         assert!(close(observed(costs), 1.999_999_999), "{costs:?}");
     }
     // Explicit zeros and readings across half a billionth never go below
@@ -1934,4 +1939,32 @@ fn readings_that_round_alike_never_join_a_chain() {
     ]);
     let value = s.observed_estimated_cost_usd.unwrap();
     assert!(value <= 2.53e-9, "{value}");
+}
+
+#[test]
+fn a_summary_that_states_no_api_duration_leaves_it_incomplete() {
+    let (a, b) = (run(107), run(108));
+    let head = [started(&a, "t"), started(&b, "t")];
+    let line = |uuid, session, turn, api| {
+        Summary {
+            uuid,
+            session: Some(session),
+            turn: Some(turn),
+            api,
+            ..Summary::default()
+        }
+        .line()
+    };
+    let first = requests(log(&a, None, &[&line("A", "S", (7, 3), Some(17))]));
+    for (label, api, expected) in [
+        ("undisclosed", None, None),
+        ("zero", Some(0), Some(17)),
+        ("eleven", Some(11), Some(28)),
+    ] {
+        let second = requests(log(&b, None, &[&line("B", "T", (4, 1), api)]));
+        let s = project(&[&head, &first, &second]);
+        assert_eq!(s.run_api_duration_ms, expected, "{label}");
+        let floor = 17 + api.unwrap_or(0);
+        assert_eq!(s.observed_run_api_duration_ms, Some(floor), "{label}");
+    }
 }
