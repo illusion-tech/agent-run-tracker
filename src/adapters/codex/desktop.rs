@@ -346,7 +346,7 @@ impl<'a> Rollout<'a> {
         usage.validate_subset_invariants()?;
         let turn_id = response.turn_id.filter(|id| !id.is_empty());
         let metadata = ResponseMetadata {
-            model: response.model.map(normalized_model_label),
+            model: response.model,
             turn_context: turn_id
                 .as_ref()
                 .and_then(|id| self.contexts.get(id))
@@ -381,10 +381,9 @@ impl<'a> Rollout<'a> {
 
     fn request_event(&self, response: &ObservedResponse) -> Result<EventEnvelope, String> {
         let ordinal = response.at.ordinal;
-        let explicit_model = agreeing_metadata(
+        let explicit_model = agreeing_models(
             response.records.iter().filter_map(|r| r.model.as_deref()),
             ordinal,
-            "模型",
         )?;
         let explicit_turn = agreeing_metadata(
             response.records.iter().filter_map(|r| r.turn_id.as_deref()),
@@ -411,17 +410,12 @@ impl<'a> Rollout<'a> {
             ..Context::default()
         };
         if explicit_model.is_none() {
-            let models: Vec<_> = contexts()
-                .filter_map(|context| context.model.clone())
-                .map(normalized_model_label)
-                .collect();
-            context.model = agreeing_metadata(models.iter().map(String::as_str), ordinal, "模型")?
-                .map(str::to_owned)
-                .or_else(|| {
-                    fallback
-                        .and_then(|context| context.model.clone())
-                        .map(normalized_model_label)
-                });
+            context.model = agreeing_models(
+                contexts().filter_map(|context| context.model.as_deref()),
+                ordinal,
+            )?
+            .map(str::to_owned)
+            .or_else(|| fallback.and_then(|context| context.model.clone()));
         }
         let mut gaps = Vec::new();
         if !response.identified {
@@ -692,7 +686,7 @@ impl<'a> Rollout<'a> {
         let raw = response_model
             .or(context.model.as_deref())
             .unwrap_or("unknown");
-        label(raw.strip_prefix("openai/").unwrap_or(raw))?;
+        model_label(raw)?;
         if let Some(effort) = &context.effort {
             label(effort)?;
         }
@@ -886,11 +880,46 @@ impl<'a> Rollout<'a> {
     }
 }
 
-fn normalized_model_label(model: String) -> String {
-    match model.strip_prefix("openai/") {
-        Some(label) if label.starts_with("gpt-") => label.to_owned(),
-        _ => model,
+/// A model name is a safe label, or two safe labels joined by one `/`: a
+/// provider and its model, such as `moonshotai/kimi-k3`.
+fn model_label(value: &str) -> Result<(), String> {
+    match value.split_once('/') {
+        Some((provider, model)) if !model.contains('/') => {
+            label(provider)?;
+            label(model)
+        }
+        _ => label(value),
     }
+}
+
+/// Whether two Desktop model names name one model: equal, or `gpt-…` and
+/// the same name under `openai/`. The rule is fixed, never the registry's,
+/// so a replay matches its record whatever the registry holds. Records keep
+/// the name as Desktop first wrote it.
+pub(crate) fn same_desktop_model(a: &str, b: &str) -> bool {
+    let bare = |name: &str| {
+        name.strip_prefix("openai/")
+            .filter(|rest| rest.starts_with("gpt-"))
+            .unwrap_or(name)
+            .to_owned()
+    };
+    a == b || (bare(a) == bare(b) && bare(a).starts_with("gpt-"))
+}
+
+/// The model that the records of one response agree on: the first name, when
+/// every other names the same model.
+fn agreeing_models<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    ordinal: u64,
+) -> Result<Option<&'a str>, String> {
+    let mut values = values.into_iter();
+    let first = values.next();
+    if let Some(first) = first
+        && values.any(|value| !same_desktop_model(value, first))
+    {
+        return Err(format!("Codex Desktop 序号 {ordinal} 重复响应的模型冲突"));
+    }
+    Ok(first)
 }
 
 fn agreeing_metadata<'a>(

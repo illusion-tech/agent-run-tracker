@@ -675,7 +675,7 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
         ),
     ] {
         assert_eq!(model::canonical(ANTIGRAVITY, raw).id, id);
-        assert_eq!(model::split_antigravity_effort(raw).1, effort);
+        assert_eq!(model::canonical(ANTIGRAVITY, raw).effort, effort);
     }
 
     let transcript = concat!(
@@ -719,7 +719,8 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
         } => {
             assert_eq!(raw_model_id, "gemini-4-neon-medium");
             assert_eq!(effort.configured_effort.as_deref(), Some("medium"));
-            assert_eq!(effort.requested_effort.as_deref(), Some("medium"));
+            // The effort in the model name is derived at report time.
+            assert_eq!(effort.requested_effort, None);
             assert_eq!(effort.reported_effort, None);
             assert_eq!(*request_latency_ms, Some(13_000));
             assert_eq!(usage.input_tokens, Some(22_848));
@@ -817,7 +818,8 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
     match &filtered[0].payload {
         EventPayload::RequestCompleted { effort, .. } => {
             assert_eq!(effort.configured_effort.as_deref(), Some("medium"));
-            assert_eq!(effort.requested_effort.as_deref(), Some("medium"));
+            // The effort in the model name is derived at report time.
+            assert_eq!(effort.requested_effort, None);
         }
         other => panic!("expected RequestCompleted, got {other:?}"),
     }

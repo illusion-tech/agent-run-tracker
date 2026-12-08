@@ -288,3 +288,47 @@ fn a_retired_reading_in_another_business_repo_changes_no_report() {
     std::fs::rename(&saved, &state).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Retired records are read against the whitelist they were written under:
+/// today's keys and the `model_id` that request records carried. Any other
+/// key is still a whitelist error, and a current source's request record
+/// with `model_id` is preview data that must be collected again.
+#[test]
+fn the_frozen_whitelist_adds_only_the_retired_model_id() {
+    let errors = |lines: &[&str]| {
+        let id = run(1);
+        let root = temp("retired-whitelist");
+        earlier_run(&root, "demo", &id, true, lines);
+        let checked = validate_data_repo(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        checked.errors
+    };
+    assert!(errors(&[OTEL_DELTA, OTEL_READING]).is_empty());
+    for line in [STREAM_TOOL, OTEL_DELTA] {
+        let extra = line.replacen(r#""run_id""#, r#""extra_note":1,"run_id""#, 1);
+        let found = errors(&[&extra]);
+        assert!(
+            found
+                .iter()
+                .any(|e| e.contains("extra_note") && e.contains("不在公开事件白名单中")),
+            "{found:?}"
+        );
+    }
+    let mut request = serde_json::to_value(
+        transcript(&run(1), "2.1.335")
+            .unwrap()
+            .into_iter()
+            .find(|ev| matches!(ev.payload, EventPayload::RequestCompleted { .. }))
+            .unwrap(),
+    )
+    .unwrap();
+    request["model_id"] = "anthropic/claude".into();
+    let preview = request.to_string().replace(&run(1), "RUN");
+    let found = errors(&[&preview]);
+    assert!(
+        found
+            .iter()
+            .any(|e| e.contains("model_id") && e.contains("preview_record")),
+        "{found:?}"
+    );
+}

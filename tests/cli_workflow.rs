@@ -2048,3 +2048,115 @@ fn a_db_path_that_is_not_an_art_cache_keeps_its_bytes() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Antigravity model names reach the report whatever they are: a name that
+/// is not ASCII is read whole, a registered name that ends like an effort
+/// is never split, and only an unregistered name gives an effort suffix.
+#[test]
+fn antigravity_model_names_are_split_only_when_unregistered() {
+    let root = temp_dir("antigravity-models");
+    let git_repo = root.join("work-repo");
+    fs::create_dir_all(&git_repo).unwrap();
+    run_git(&git_repo, &["init"]);
+    let data = root.join("data-repo");
+    fs::create_dir_all(&data).unwrap();
+    let config = root.join("art-config.json");
+    let path = antigravity_transcript(&root, "conv-models");
+    let step = |i: u32, model: &str| {
+        format!(
+            r#"{{"step_index":{i},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:40:0{i}Z","model":"{model}","input_tokens":10,"cache_read_tokens":0,"output_tokens":1}}"#
+        )
+    };
+    let models = [
+        "通义千问",
+        "vispark/vision-medium",
+        "vision-medium",
+        "vispark/vision-medium-high",
+    ];
+    let transcript: String = models
+        .iter()
+        .zip(0..)
+        .map(|(model, i)| step(i, model) + "\n")
+        .collect();
+    fs::write(&path, transcript).unwrap();
+    let file = path.to_str().unwrap();
+    let data_arg = data.to_str().unwrap();
+    let art = |args: &[&str]| -> Value {
+        let mut all = vec!["--json", "--data-repo", data_arg, "--repo", "demo"];
+        all.extend_from_slice(args);
+        let out = run_art(&git_repo, &config, &all);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        art(&["ingest", "inspect", "antigravity", "--file", file])["requests"],
+        4
+    );
+    art(&[
+        "run",
+        "start",
+        "--task",
+        "demo",
+        "--harness",
+        "google/antigravity/desktop",
+    ]);
+    art(&["ingest", "antigravity", "--file", file]);
+    let run_dir = data.join("data/v1/repos/demo");
+    let mut lines = Vec::new();
+    for entry in walk(&run_dir) {
+        lines.extend(
+            fs::read_to_string(entry)
+                .unwrap()
+                .lines()
+                .map(str::to_owned),
+        );
+    }
+    let requests: Vec<Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|ev| ev["event_type"] == "request_completed")
+        .collect();
+    let raw: Vec<&str> = requests
+        .iter()
+        .map(|ev| ev["raw_model_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(raw, models);
+    assert!(
+        requests
+            .iter()
+            .all(|ev| ev["effort"]["requested_effort"].is_null())
+    );
+    art(&["run", "end", "--status", "succeeded"]);
+    art(&["validate"]);
+    for report in [
+        art(&["report", "task", "demo"]),
+        art(&["report", "summary"]),
+    ] {
+        let text = report.to_string();
+        assert!(text.contains("通义千问[unspecified]"), "{text}");
+        assert!(
+            text.contains("vispark/vision-medium[unspecified]\":2"),
+            "{text}"
+        );
+        assert!(text.contains("vispark/vision-medium[high]\":1"), "{text}");
+        assert!(!text.contains("vispark/vision["), "{text}");
+        assert_eq!(
+            report["unregistered_models"],
+            serde_json::json!(["通义千问"])
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+            found.push(path);
+        }
+    }
+    found
+}

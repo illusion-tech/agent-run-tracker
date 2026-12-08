@@ -116,20 +116,30 @@ compares names in ASCII lowercase and takes, in order:
 1. the ID that the model registry holds under that name, in the registry's
    spelling;
 2. the target of a registered alias, such as `claude-opus-5.5`;
-3. a name that already names its provider, as it is;
-4. the one registered ID whose model part is the name, such as
+3. the one registered ID whose model part is the name, such as
    `anthropic/claude-opus-5-5` for `claude-opus-5-5`;
+4. a name that already names its provider, as written, unregistered;
 5. when only one registered provider uses the name's leading family token
-   (`claude`, `gpt`, `kimi`), that provider and the name, unregistered;
-6. else the name itself, unregistered.
+   (`claude`, `gpt`, `kimi`), that provider and the name as written,
+   unregistered;
+6. else the name as written, unregistered.
+
+A registered model is named in the registry's spelling; an unregistered one
+keeps the spelling upstream wrote, so `Qwen/Qwen2.5-Coder-7B-Instruct` stays
+as it is, and two spellings of one unregistered name are two keys. A name
+may hold any UTF-8 text.
 
 Only Antigravity appends an effort level to a model name
-(`gemini-4-neon-medium`); for its records the suffix is removed first, and
-the adapter records it as `requested_effort`. A record that states no model
-is `unknown`. Report keys are `model[effort]`, and `unregistered_models`
-lists the models that the registry does not hold, such as a harness's own
-name for an internal call (`codex-auto-review`); whether such a model is
-acceptable is the consumer's decision.
+(`gemini-4-neon-medium`). Its name is looked up whole first, because a
+registered model may itself end in such a word (`vispark/vision-medium`);
+only an unregistered name whose last `-` part is a known effort level is
+read as that model and that effort. The adapter records the name only, and
+the report takes the effort from the name, ahead of the configured effort
+that the record states. A record that states no model is `unknown`. Report
+keys are `model[effort]`, and `unregistered_models` lists the models that
+the registry does not hold, such as a harness's own name for an internal
+call (`codex-auto-review`); whether such a model is acceptable is the
+consumer's decision.
 
 The registry is `data/model-registry.json`: canonical IDs taken from
 models.dev (MIT), local registrations and aliases, each with its source. It
@@ -143,7 +153,9 @@ Run events go through `check_public_redaction` before append. In 0.2.1,
 `sync pr` and `sync task` write JSON directly. Supply only metadata safe
 to share, omit free-text notes and review the resulting diff locally.
 `art validate <DATA_REPO>` checks raw run, PR and task records across
-the selected root. Checks include the following restrictions.
+the selected root. Records of retired sources (section 6.7) are read
+against the whitelist they were written under: today's keys and `model_id`
+on request records, nothing else. Checks include the following restrictions.
 
 1. `cost_basis == billed_actual` (private billing figures must never enter a public dataset).
 2. Forbidden JSON keys (case-insensitive): `prompt`, `messages`, `content`, `stdout`, `stderr`, `command_line`, `shell_args`, `args`, `email`, `api_key`, `token_secret`.
@@ -532,7 +544,15 @@ is listed in the v2 release notes and is not converted. No v1 compatibility
 rules remain in the core layer.
 
 The v2 record shape is fixed only when v2 is released. Records written by a
-preview build before that are not converted either. Records of the retired
+preview build before that are not converted either. One such field is
+`model_id`, which preview builds wrote on request records of current
+sources; `art validate` reports it as `preview_record`. To recover such a
+Run, work in a separate copy of the data repository: delete the Run's
+request records that carry `model_id`, collect the Run again from its
+private upstream log, compare its reports with the copy taken before, and
+only then replace the published Run file. Records of retired sources, below,
+need no deletion: they were written under the whitelist of their time, and
+`art validate` reads them against it (section 4). Records of the retired
 sources `claude_code_stream_json` and `claude_code_otel` stay in their Run
 files and are never read as usage: they claim only their own identity,
 join no anchor and are no counter reading, so no report of any business
