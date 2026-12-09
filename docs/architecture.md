@@ -543,9 +543,25 @@ upstream usage by one record only.
 
 v2 records use `schema_version = 2`. ART v2 does not read or write v1 run
 records and ships no migration tool. Existing Runs are collected again from
-their private upstream logs. A Run whose upstream log is no longer available
-is listed in the v2 release notes and is not converted. No v1 compatibility
-rules remain in the core layer.
+their private upstream logs. A Run whose upstream log is no longer available,
+or is written by an engine outside the supported range, is listed in the v2
+release notes and is not converted. No v1 compatibility rules remain in the
+core layer.
+
+A Run is collected again under its original identity, since commit trailers
+and PR records name its ID. Work in a separate copy of the data repository:
+
+1. Read the identity and outcome from the v1 `run_started` and `run_ended`:
+   the Run ID and month, session, task, role, harness and its version,
+   parent, `base_oid`, start and end times, status, completeness, gap
+   reason and known wait. ART does not read them; the operator does.
+2. Delete the v1 Run file, then rebuild the ended Run with
+   `art run restore`, which writes `run_started` and `run_ended` with these
+   values (CLI section 4).
+3. Import the private log with `--run` and the Run's start and end as
+   bounds, and link the Run's commits with `art run link-commit --run`.
+4. Compare the reports with the copy taken before, explain every
+   difference, and only then replace the published Run file.
 
 The v2 record shape is fixed only when v2 is released. Records written by a
 preview build before that are not converted either. One such field is

@@ -37,10 +37,10 @@ enum Pointer<'a> {
     Clear(&'a ActiveRunLock, &'a ActiveRun),
 }
 
-struct Terminal {
-    status: RunStatus,
-    ended_at_ms: i64,
-    wall_ms: u64,
+pub(super) struct Terminal {
+    pub status: RunStatus,
+    pub ended_at_ms: i64,
+    pub wall_ms: u64,
 }
 
 impl Terminal {
@@ -76,6 +76,21 @@ impl Outcome {
             return Err(format!(
                 "{id} 当前时间 ({ended_at_ms}) 早于开始时间 ({started_at_ms})，未写入终态。请在系统时钟恢复后重试"
             ).into());
+        }
+        self.event_at(id, started_at_ms, ended_at_ms)
+    }
+
+    /// The terminal event at a given end, which must not precede the start.
+    pub(super) fn event_at(
+        self,
+        id: &str,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+    ) -> Result<(Terminal, EventEnvelope), CliError> {
+        if ended_at_ms < started_at_ms {
+            return Err(CliError::Validation(format!(
+                "{id} 结束时间 ({ended_at_ms}) 早于开始时间 ({started_at_ms})，未写入"
+            )));
         }
         let wall_ms = ended_at_ms.abs_diff(started_at_ms);
         let terminal = Terminal {
