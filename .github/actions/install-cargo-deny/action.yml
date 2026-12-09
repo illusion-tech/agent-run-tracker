@@ -1,0 +1,19 @@
+name: Install cargo-deny
+description: 下载固定版本 cargo-deny 0.20.2 的发布包，解压前核对 SHA-256，并加入 PATH。
+
+runs:
+  using: composite
+  steps:
+    - name: Install cargo-deny 0.20.2
+      shell: bash
+      env:
+        URL: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+        SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+        curl --fail --silent --show-error --location --retry 3 --output "$archive" "$URL"
+        echo "$SHA256  $archive" | sha256sum --check --strict
+        mkdir -p "$RUNNER_TEMP/cargo-deny"
+        tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP/cargo-deny" --strip-components=1
+        echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
