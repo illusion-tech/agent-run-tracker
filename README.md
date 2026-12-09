@@ -52,10 +52,18 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
 
 Check `art --version`. If the CLI is missing, follow the
 [installation steps](skills/agent-run-tracker/SKILL.md#check-or-install-the-cli).
-Use Git to check out an approved commit, then run
+Releases from `v0.3.2` are also published to crates.io:
+
+```sh
+cargo install agent-run-tracker --version 0.3.2 --locked
+```
+
+To build an approved commit instead, use Git to check it out, then run
 `cargo install --locked --path "$src"` against that directory. This avoids
 [Cargo's SHA-256 Git limitation](https://github.com/rust-lang/cargo/issues/14942).
-The project you track needs no Cargo dependency.
+Cargo cannot read this repository's SHA-256 history either, so a crates.io
+package records no source commit; the release notes name the commit of each
+published version. The project you track needs no Cargo dependency.
 
 In that project's Git worktree, check `art --json run status`. The CLI in
 this checkout [refuses conflicting starts](docs/cli-design.md#startup-and-failure-recovery).

@@ -15,9 +15,19 @@ unclear, pause tracking and continue the underlying task.
 ## Check or install the CLI
 
 Check `art --version` and the relevant subcommand's `--help`. If the CLI is
-missing and installation is authorized, use Git with SHA-256 support and
-Cargo. Set `$rev` to the approved full commit ID and `$src` to a new absolute
-checkout path outside the business and data repositories. Stop on any error.
+missing and installation is authorized, install the approved release from
+crates.io, or build an approved commit.
+
+```sh
+cargo install agent-run-tracker --version 0.3.2 --locked
+art --version
+```
+
+A crates.io package records no source commit, because Cargo cannot read
+this repository's SHA-256 history. If the project requires a reviewed
+commit, build it instead: use Git with SHA-256 support and Cargo. Set `$rev`
+to the approved full commit ID and `$src` to a new absolute checkout path
+outside the business and data repositories. Stop on any error.
 
 ```sh
 git clone --no-checkout https://github.com/illusion-tech/agent-run-tracker.git "$src"
