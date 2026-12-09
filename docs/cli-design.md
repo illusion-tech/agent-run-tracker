@@ -1,8 +1,7 @@
 # `art` CLI Design
 
-This reference describes the CLI in this checkout. The worktree lock and
-`run clear-ended` were added after the `v0.2.1` tag. Builds reporting the same version
-may differ, so check the installed revision. For a portable workflow, see the
+This reference describes the CLI in this checkout. Builds reporting the same
+version may differ, so check the installed revision. For a portable workflow, see the
 [Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
 
 > **Contract Boundary**: The normative telemetry data contract (`schema_version = 1`, Run ID format, token normalization, deduplication semantics, and public redaction redlines) is currently maintained upstream in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). This document covers the `art` CLI product design and avoids duplicating the upstream contract.
@@ -94,7 +93,7 @@ Invalid records return exit 2. A readable directory without
 `data/v1` can pass with zero files, so check `files_checked` and
 `events_checked` against the expected records.
 
-The `v0.2.1` release skips `ART_DATA_REPO` during validation. To select
+Releases before `v0.3.0` skip `ART_DATA_REPO` during validation. To select
 the same root across versions, run `art --json validate <DATA_REPO>`.
 
 Validation accepts native filesystem paths that cannot be represented
@@ -160,7 +159,7 @@ Explicit end accepts caller-assigned event keys from the Rust API, such
 as `persist:start`. Clearing a worktree pointer requires the CLI's own
 start and end keys, timestamps and producer identity.
 
-The `v0.2.1` release can silently record zero elapsed time on explicit
+Releases before `v0.3.0` can silently record zero elapsed time on explicit
 end without a matching active pointer. The portable Skill retains its
 [saved-run safeguards](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run)
 for older builds.
@@ -200,7 +199,7 @@ worktree. If rollback failed, preserve the reported record for recovery.
 An interrupted process can leave a lock or a record without a pointer.
 Have the worktree owner check running processes, the pointer and the JSONL
 before clearing a stale lock. Never bypass a live lock or discard a damaged
-pointer. The released `v0.2.1` binary does not honor the worktree lock and can
+pointer. Releases before `v0.3.0` do not honor the worktree lock and can
 silently replace a pointer. Avoid mixing binaries in a worktree.
 
 ### Release a pointer after the run ended

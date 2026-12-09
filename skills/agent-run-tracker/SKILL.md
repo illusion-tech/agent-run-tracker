@@ -5,7 +5,7 @@ description: Use the art CLI to set up, record, inspect or reconcile a coding ag
 
 # Agent Run Tracker
 
-These steps use `art 0.2.1`. For a status check, use `art --json run status`.
+These steps use `art 0.3.0`. For a status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
 without starting a run. Installing this Skill grants no permission to record or
 publish. Leave consent, commit conventions and external issue creation to the
@@ -70,7 +70,7 @@ unassigned. Choose `implementation`, `review`, `research`, `verification` or
    role, repository and data root match the intended work. On conflict, stop.
    Never end someone else's run or edit `<git-dir>/art/active-run.json`.
    If your run already ended, [check the remaining pointer](references/reconciliation.md#clear-a-pointer-after-end).
-2. Use separate worktrees for concurrent runs. The `v0.2.1` release can
+2. Use separate worktrees for concurrent runs. Releases before `v0.3.0` can
    replace a pointer on a second start. Builds with the worktree lock refuse
    conflicting starts. On refusal, inspect status and ownership. Never bypass
    a lock or start again while activation or rollback is uncertain.

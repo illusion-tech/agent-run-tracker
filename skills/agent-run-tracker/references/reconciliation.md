@@ -18,7 +18,7 @@ when confirmed. Add `--first-review-passed true` or `false` if the first
 independent review outcome is known. Supply each known value again on
 resync. The offline command below records both as `null` when omitted.
 If help shows `[default: 0]` for rounds and the count is unknown, use
-a build that supports `null` before syncing. The `v0.2.1` release has
+a build that supports `null` before syncing. Releases before `v0.3.0` have
 the zero default. Check that the data repository's validator accepts
 `null` before publishing.
 
@@ -46,7 +46,7 @@ art --json validate "$data"
 ```
 
 Always pass the verified root. Bare `validate` ignores `ART_DATA_REPO` in
-the `v0.2.1` release. Later builds may use it ahead of the user default.
+releases before `v0.3.0`. Later builds may use it ahead of the user default.
 Check `ok`, `files_checked` and `events_checked` against the expected records.
 Validation covers the whole root. Verify this run under
 `data/v1/repos/<repo>/runs/<year_month>/<run_id>.jsonl` as well. Zero checked
@@ -179,7 +179,7 @@ before [ending the active run](ingestion.md#finish-once) without `--run`.
 **If the pointer is missing, unreadable or mismatched, stop.** Preserve
 the record and report the run as unclosed until its original start can be
 recovered. Never recreate the pointer or use `run end --run` as a fallback.
-Without a matching active ID, the `v0.2.1` release can write
+Without a matching active ID, releases before `v0.3.0` can write
 `run_wall_time_ms = 0` and still pass validation. Explicit ending also
 leaves the pointer untouched.
 
@@ -193,7 +193,7 @@ Return to the original working directory. Verify one matching start and
 one end in the authorized JSONL. If the worktree is idle, cleanup is
 complete. If the pointer differs, leave it alone. For a matching pointer,
 confirm ownership and check that `art run --help` lists `clear-ended`.
-The `v0.2.1` release lacks this command. Stop if it is unavailable.
+Releases before `v0.3.0` lack this command. Stop if it is unavailable.
 
 For an older Windows pointer such as `C:records`, return to the original
 directory on that drive. Verify that the saved path resolves to the

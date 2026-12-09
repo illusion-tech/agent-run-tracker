@@ -149,8 +149,8 @@ reports only, never records.
 
 ## 4. Redaction Gate (`redaction.rs`)
 
-Run events go through `check_public_redaction` before append. In 0.2.1,
-`sync pr` and `sync task` write JSON directly. Supply only metadata safe
+Run events go through `check_public_redaction` before append. `sync pr`
+and `sync task` write JSON directly. Supply only metadata safe
 to share, omit free-text notes and review the resulting diff locally.
 `art validate <DATA_REPO>` checks raw run, PR and task records across
 the selected root. Records of retired sources (section 6.7) are read
