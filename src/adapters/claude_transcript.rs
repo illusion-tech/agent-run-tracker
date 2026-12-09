@@ -155,6 +155,9 @@ fn content(record: &Value) -> &[Value] {
 struct Message {
     /// Positions of its records.
     positions: Vec<usize>,
+    /// Whether any of its records states a `stop_reason`: the evidence that
+    /// it ended, whether or not that record states usage.
+    terminated: bool,
     /// The usage of its last terminal record, and of its last record.
     terminal: Option<(NormalizedUsage, Value)>,
     last: Option<(NormalizedUsage, Value)>,
@@ -226,13 +229,33 @@ fn text(record: &Value, path: &[&str]) -> Option<String> {
     value.as_str().map(ToOwned::to_owned)
 }
 
-/// Parse one session transcript, or one subagent file, of `run_id`.
+/// Parse one whole session transcript, or one subagent file, of `run_id`.
+///
+/// # Errors
+/// As [`parse_with_filter`].
+pub fn parse(
+    run_id: &str,
+    producer_instance_id: &str,
+    source_anchor: Option<&str>,
+    finalize: bool,
+    lines: &[(usize, Value)],
+) -> Result<Vec<EventEnvelope>, String> {
+    let filter = TranscriptFilter {
+        finalize,
+        ..TranscriptFilter::default()
+    };
+    parse_with_filter(run_id, producer_instance_id, source_anchor, &filter, lines)
+        .map(|parsed| parsed.events)
+}
+
+/// Parse one session transcript, or one subagent file, of `run_id`,
+/// publishing the units that `filter` selects and counting those pending.
 ///
 /// # Errors
 /// Rejects a file that mixes formats, names an engine older than
-/// [`MIN_ENGINE`], or names several sessions, and usage that breaks the
-/// subset invariants.
-pub fn parse(
+/// [`MIN_ENGINE`], or names several sessions, usage that breaks the subset
+/// invariants, and, with bounds, a unit without a start time.
+pub fn parse_with_filter(
     run_id: &str,
     producer_instance_id: &str,
     source_anchor: Option<&str>,
@@ -313,12 +336,13 @@ pub fn parse(
                 let at = timestamp(record);
                 let message = messages.entry(id.clone()).or_default();
                 message.positions.push(position);
+                let terminal = record
+                    .get("message")
+                    .and_then(|m| m.get("stop_reason"))
+                    .is_some_and(|s| !s.is_null());
+                message.terminated |= terminal;
                 if let Some(usage) = usage_of(record) {
                     usage.0.validate_subset_invariants()?;
-                    let terminal = record
-                        .get("message")
-                        .and_then(|m| m.get("stop_reason"))
-                        .is_some_and(|s| !s.is_null());
                     if terminal {
                         message.terminal = Some(usage.clone());
                     }
@@ -432,7 +456,10 @@ pub fn parse(
         if !selected[id.as_str()] {
             continue;
         }
-        let complete = message.terminal.is_some() && followed(message);
+        // Completion is evidence that the message ended, apart from what it
+        // states about usage: a terminal record without usage completes it,
+        // and the request is published with its usage gap.
+        let complete = message.terminated && followed(message);
         if !(complete || finalize) {
             pending.pending_requests += 1;
             continue;
@@ -511,6 +538,8 @@ impl Context<'_> {
         let mut gaps = Vec::new();
         let (usage, raw) = match (&message.terminal, &message.last) {
             (Some(terminal), _) => terminal.clone(),
+            // No terminal record states usage, even when one ended the
+            // message: the last snapshot is only a lower bound.
             (None, Some(last)) => {
                 gaps.push("missing_terminal_record");
                 last.clone()

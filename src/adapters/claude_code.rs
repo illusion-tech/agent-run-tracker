@@ -89,5 +89,11 @@ pub fn parse_claude_code_range(
             )
         });
     }
-    super::claude_transcript::parse(run_id, producer_instance_id, source_anchor, filter, &lines)
+    super::claude_transcript::parse_with_filter(
+        run_id,
+        producer_instance_id,
+        source_anchor,
+        filter,
+        &lines,
+    )
 }
