@@ -329,11 +329,15 @@ the later one. The log is never copied or truncated to mark a Run.
 - **A Run that ends with pending units**: a pending unit stays unpublished
   until its range is imported again; the range of a later Run never selects
   it. Its Run therefore holds no record of it, and nothing in the Run would
-  show that its usage is short. Pending units are counted per file and
-  range: a Run imports its session file and each subagent file separately,
-  and a later import of one file says nothing about another. A caller that
-  ends a Run while the latest import of any of its files reported pending
-  units declares the gap with
+  show that its usage is short. A pending count speaks only for the file
+  and range of the import that reported it: a Run imports its session file
+  and each subagent file separately, and may import several ranges of one
+  file, so a later import of another file, or of another range of the same
+  file, says nothing about units it did not select. A pending unit stays
+  pending until an import of the same file whose range holds its start
+  point reports it published. A caller that ends a Run while any unit that
+  an earlier import into the Run reported pending, in any file and any
+  range, has not been reported published since declares the gap with
   `art run end --status <STATUS> --completeness partial --gap-reason missing_response_records`,
   which leaves the exact totals of the Run and its tree unknown in every
   report and in a rebuild from the JSONL, whatever other Runs of the Task
@@ -398,6 +402,11 @@ Acceptance for range import:
   beside a Run of the same Task with complete usage the Task's exact totals
   stay unknown before and after the request is collected again, while the
   observed totals grow by its usage, in a report and in a rebuild alike.
+- One file imported into one Run in two ranges: the earlier range has a
+  request in flight and reports it pending, the later range selects nothing
+  and reports no pending unit. The Run is still ended as
+  `missing_response_records`, with the same reports and rebuild as above;
+  only importing the earlier range again clears its count.
 - A tool result is written while its message is not yet complete: preview
   and import publish neither, and report one pending request and one
   pending tool; once a record outside the message follows, both are
