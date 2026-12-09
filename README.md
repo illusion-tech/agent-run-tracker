@@ -69,7 +69,7 @@ You can read it directly without installing a Skill.
 
 ## Install the Agent Skill
 
-The Skill targets `art 0.3.1`.
+The Skill targets `art 0.3.2`.
 Set `$rev` to a reviewed full commit ID **containing the Skill** and `$src`
 to a new absolute checkout path. For a release, use the commit its tag
 points to. Reuse the verified checkout if you just installed the CLI.
