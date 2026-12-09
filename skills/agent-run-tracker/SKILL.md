@@ -5,7 +5,7 @@ description: Use the art CLI to set up, record, inspect or reconcile a coding ag
 
 # Agent Run Tracker
 
-These steps use `art 0.3.0`. For a status check, use `art --json run status`.
+These steps use `art 0.3.1`. For a status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
 without starting a run. Installing this Skill grants no permission to record or
 publish. Leave consent, commit conventions and external issue creation to the
