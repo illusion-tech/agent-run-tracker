@@ -528,7 +528,8 @@ These kinds replace exemptions keyed by source name.
 ### 6.6 In-place Range Import
 
 Every adapter imports a bounded range of its upstream log in place, using
-upstream positions such as ordinals, steps or record counts. Copying or
+upstream positions such as ordinals, steps or record counts, or upstream
+times, such as the start of each Claude Code request. Copying or
 truncating a log to mark Run boundaries is unsupported. Disjoint ranges of
 one log map to disjoint record identities, so importing them into one or
 several Runs never double-counts.

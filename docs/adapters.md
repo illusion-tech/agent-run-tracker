@@ -274,8 +274,75 @@ declares.
   transcript requests has the coverage gap `transcript_unrecorded_calls`:
   each request keeps its exact usage and latency, while the Run's exact
   totals and its request count stay unknown.
-- **Ranges**: range import is not offered yet. Identities do not depend on
-  record positions, so a range would only select records.
+- **Ranges**: see [Range import](#range-import) below.
+
+#### Range import
+
+`art ingest claude-code` and `art ingest inspect claude-code` take
+`--since-ms` and `--until-ms`, times in milliseconds since the Unix epoch,
+both inclusive and each optional, as for Antigravity. Preview and import
+apply them alike. Adjacent Runs of one session use bounds that do not
+overlap, such as `--until-ms T-1` for the earlier Run and `--since-ms T` for
+the later one. The log is never copied or truncated to mark a Run.
+
+- **Unit**: a range selects whole requests. A request takes with it its
+  `api-request`, every record of its message and every tool whose
+  `tool_use` block that message holds, with its result. An unanswered
+  attempt (`api-request` that no message names) is a unit of its own.
+- **Start point**: a unit's start point is the `timestamp` of its
+  `api-request` when the file holds one, else the earliest `timestamp`
+  among the records of its message. A unit is in the range when its start
+  point is; its later records follow it whatever their time, so a reply,
+  block or tool result dated after the upper bound still belongs to the
+  Run whose range holds the start. A ranged import fails before writes with
+  `missing_range_timestamp` when a unit's start point has no timestamp.
+- **The whole file decides**: a range only chooses which units are
+  published. Recognition of the file, the supported engine range, the
+  anchor, completion, terminal evidence, usage, end, latency and effort are
+  judged on the whole file as for an import without bounds, so a range
+  never makes acceptable a file that the whole import rejects, and a
+  selected unit is the same record that the whole import gives.
+- **Units not yet complete**: a selected unit that is not complete
+  (section [Claude Code session transcript](#claude-code-session-transcript),
+  completion) is not published without `--finalize`, as in an import
+  without bounds. `--finalize` keeps its meaning: the file has stopped
+  growing. A Run that ends while a unit of its range is still in flight
+  therefore leaves that unit unpublished; importing the same range again
+  once the unit is complete publishes it, at the latest when the session
+  has ended, with `--finalize`. The range of a later Run never selects it.
+  Until then the Run reports less usage than it had; its totals are lower
+  bounds in any case (`transcript_unrecorded_calls`), so it never reports a
+  complete value without the unit.
+- **Disjoint ranges**: each unit has one start point, so ranges that do not
+  overlap select disjoint units, and identities by native IDs keep a
+  repeated import of one range idempotent. Overlapping ranges imported
+  into one Run skip duplicates; imported into two Runs, the second fails
+  with `record_owned_by_other_run`.
+- **Subagent and derived files**: the same rule applies to each subagent
+  file. A session derived from another copies its parent's records with
+  their native IDs and times, so a range that starts after the copied
+  records leaves them out.
+- `art run start` records no position in the log; the caller passes the
+  bounds, such as the start and end times of the Run.
+
+Acceptance for range import:
+
+- One log imported whole, imported in adjacent ranges into one Run, and
+  imported range by range after each append gives the same records, the
+  same request count in SQLite and the same reports. Adjacent ranges
+  imported into two Runs give each Run exactly the units whose start point
+  its range holds.
+- Request A starts at 09:59:58 UTC with its `api-request`, holds a tool
+  and ends at 10:00:02; request B starts at 10:00:03. With the bound at
+  10:00:00, `--until-ms` one millisecond before it selects A with its tool
+  and its result, and `--since-ms` at it selects B only.
+- While A's reply is not yet written, importing A's range publishes nothing
+  for A; importing B's range then never publishes A; importing A's range
+  again after A completes publishes A once, the same as a whole import of
+  the stopped file with `--finalize`.
+- For the same range, `inspect` and import give the same records.
+- A file that holds a record of an engine older than 2.1.335 outside the
+  range still fails before writes with `unsupported_engine_version`.
 
 Acceptance for the adapter:
 
@@ -354,7 +421,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | --- | --- | --- | --- | --- |
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
-| `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | Event positions (new) |
+| `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 
 - Codex Desktop metadata refinements become revisions of the response record.
