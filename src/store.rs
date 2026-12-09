@@ -1259,8 +1259,9 @@ impl TelemetryDb {
     /// Insert a request, or apply a later metadata revision of it.
     fn upsert_request(&self, fact: &RequestFact) -> Result<(), String> {
         let mut fact = fact.clone();
-        // A transcript message without a terminal record had not ended: its
-        // values are only observed, lower bounds and no exact values.
+        // A transcript message without a terminal record had not ended, and
+        // one whose last terminal record states no usage gives no final
+        // value: its values are only observed, lower bounds.
         if fact.is_snapshot() {
             for i in 0..FIELDS {
                 fact.bounds.lower[i] = fact.bounds.lower[i].max(fact.bounds.exact[i]);
@@ -2389,11 +2390,15 @@ struct RequestFact {
 }
 
 impl RequestFact {
-    /// Whether the record states a transcript message that had not ended
-    /// (adapters section 1.2): its usage is a lower bound.
+    /// Whether the record states a transcript message that had not ended,
+    /// or whose last terminal record states no usage (adapters section
+    /// 1.2): its usage is a lower bound.
     fn is_snapshot(&self) -> bool {
         self.source == crate::identity::CLAUDE_TRANSCRIPT
-            && self.gaps().iter().any(|g| g == "missing_terminal_record")
+            && self
+                .gaps()
+                .iter()
+                .any(|g| g == "missing_terminal_record" || g == "missing_terminal_usage")
     }
 
     fn gaps(&self) -> Vec<String> {

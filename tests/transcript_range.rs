@@ -555,3 +555,75 @@ fn the_whole_file_entry_keeps_its_signature() {
     let ranged = parse_with_filter(&r, "prod", None, &TranscriptFilter::default(), &lines).unwrap();
     assert_eq!(kinds(&events), kinds(&ranged.events));
 }
+
+/// One block of message A with `output` tokens; `stop` `None` is a snapshot
+/// and `output` `None` states no usage.
+fn block_of(uuid: &str, offset: u32, stop: Option<&str>, output: Option<u64>) -> Value {
+    let mut record = reply("S", "A", "A-req", offset, None);
+    record["uuid"] = json!(uuid);
+    record["message"]["stop_reason"] = json!(stop);
+    match output {
+        Some(output) => record["message"]["usage"]["output_tokens"] = json!(output),
+        None => {
+            record["message"].as_object_mut().unwrap().remove("usage");
+        }
+    }
+    record
+}
+
+fn gap_of(event: &EventEnvelope) -> String {
+    let EventPayload::RequestCompleted { provenance, .. } = &event.payload else {
+        panic!("{event:?}");
+    };
+    provenance.gap_reason.clone().unwrap_or_default()
+}
+
+/// The last terminal record states no usage: an earlier terminal record
+/// does not stand for it, and the largest value observed is a lower bound,
+/// in the JSONL, in a rebuild from it and in the Task report.
+#[test]
+fn a_last_terminal_record_without_usage_leaves_only_a_lower_bound() {
+    let r = run(1);
+    let root = temp("range-terminal-usage");
+    append(&root, "demo", &r, &[started(&r, "t")]).unwrap();
+    let text = log(&[
+        api("S", "A-req", S58),
+        block_of("A-1", S00, Some("tool_use"), Some(3)),
+        block_of("A-2", S00 + 1, None, Some(7)),
+        block_of("A-3", S00 + 2, Some("end_turn"), None),
+        progress("S", S00 + 3),
+    ]);
+    let parsed = parse(&r, &text, None, None, false);
+    assert_eq!(parsed.pending, pending(0, 0));
+    assert!(gap_of(&parsed.events[0]).contains("missing_terminal_usage"));
+    append(&root, "demo", &r, &parsed.events).unwrap();
+    let jsonl = std::fs::read_to_string(support::run_file(&root, "demo", &r)).unwrap();
+    assert!(jsonl.contains("missing_terminal_usage") && jsonl.contains(r#""output_tokens":7"#));
+    let s = report(&root, "t");
+    assert_eq!((s.output_tokens, s.observed_output_tokens), (None, Some(7)));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Two terminal records, the last without usage: the earlier one is
+    // only a lower bound too.
+    let text = log(&[
+        api("S", "A-req", S58),
+        block_of("A-1", S00, Some("tool_use"), Some(3)),
+        block_of("A-3", S00 + 2, Some("end_turn"), None),
+        progress("S", S00 + 3),
+    ]);
+    let event = &parse(&r, &text, None, None, false).events[0];
+    assert!(gap_of(event).contains("missing_terminal_usage"));
+    // The last terminal record that states usage gives the exact usage.
+    let text = log(&[
+        api("S", "A-req", S58),
+        block_of("A-1", S00, Some("tool_use"), Some(3)),
+        block_of("A-3", S00 + 2, Some("end_turn"), Some(9)),
+        progress("S", S00 + 3),
+    ]);
+    let event = &parse(&r, &text, None, None, false).events[0];
+    assert!(
+        !gap_of(event).contains("missing_terminal"),
+        "{}",
+        gap_of(event)
+    );
+}

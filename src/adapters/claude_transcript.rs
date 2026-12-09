@@ -158,9 +158,12 @@ struct Message {
     /// Whether any of its records states a `stop_reason`: the evidence that
     /// it ended, whether or not that record states usage.
     terminated: bool,
-    /// The usage of its last terminal record, and of its last record.
+    /// The usage its last terminal record states: `None` when that record
+    /// states none, so an earlier terminal record never stands for it.
     terminal: Option<(NormalizedUsage, Value)>,
-    last: Option<(NormalizedUsage, Value)>,
+    /// The largest value each usage field states among its records: what
+    /// the message is known to have used at least.
+    observed: Option<NormalizedUsage>,
     model: Option<String>,
     request_ref: Option<String>,
     configured_effort: Option<String>,
@@ -211,14 +214,33 @@ fn usage_of(record: &Value) -> Option<(NormalizedUsage, Value)> {
         output_tokens: output,
         reasoning_output_tokens: reasoning,
     };
-    let raw = serde_json::json!({
-        "uncached_input_tokens": uncached,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
-        "output_tokens": output,
-        "reasoning_output_tokens": reasoning,
-    });
+    let raw = raw_of(&normalized);
     Some((normalized, raw))
+}
+
+/// The raw usage a record states, in the names of the transcript.
+fn raw_of(usage: &NormalizedUsage) -> Value {
+    serde_json::json!({
+        "uncached_input_tokens": usage.uncached_input_tokens,
+        "cache_read_input_tokens": usage.cache_read_input_tokens,
+        "cache_creation_input_tokens": usage.cache_write_input_tokens,
+        "output_tokens": usage.output_tokens,
+        "reasoning_output_tokens": usage.reasoning_output_tokens,
+    })
+}
+
+/// The larger value of each field: every record of a message states a lower
+/// bound of what it used.
+fn at_least(a: &NormalizedUsage, b: &NormalizedUsage) -> NormalizedUsage {
+    let max = |x: Option<u64>, y: Option<u64>| x.max(y);
+    NormalizedUsage {
+        input_tokens: max(a.input_tokens, b.input_tokens),
+        uncached_input_tokens: max(a.uncached_input_tokens, b.uncached_input_tokens),
+        cache_read_input_tokens: max(a.cache_read_input_tokens, b.cache_read_input_tokens),
+        cache_write_input_tokens: max(a.cache_write_input_tokens, b.cache_write_input_tokens),
+        output_tokens: max(a.output_tokens, b.output_tokens),
+        reasoning_output_tokens: max(a.reasoning_output_tokens, b.reasoning_output_tokens),
+    }
 }
 
 fn text(record: &Value, path: &[&str]) -> Option<String> {
@@ -253,8 +275,11 @@ pub fn parse(
 ///
 /// # Errors
 /// Rejects a file that mixes formats, names an engine older than
-/// [`MIN_ENGINE`], or names several sessions, usage that breaks the subset
-/// invariants, and, with bounds, a unit without a start time.
+/// [`MIN_ENGINE`], or names a session other than an explicit
+/// `source_anchor`, usage that breaks the subset invariants, and, with
+/// bounds, a unit without a start time. A file that names several sessions,
+/// such as a derived session that copies its parent's records, is accepted
+/// without an explicit anchor: each record belongs to the session it names.
 pub fn parse_with_filter(
     run_id: &str,
     producer_instance_id: &str,
@@ -341,12 +366,16 @@ pub fn parse_with_filter(
                     .and_then(|m| m.get("stop_reason"))
                     .is_some_and(|s| !s.is_null());
                 message.terminated |= terminal;
-                if let Some(usage) = usage_of(record) {
-                    usage.0.validate_subset_invariants()?;
-                    if terminal {
-                        message.terminal = Some(usage.clone());
-                    }
-                    message.last = Some(usage);
+                let usage = usage_of(record);
+                if let Some((usage, _)) = &usage {
+                    usage.validate_subset_invariants()?;
+                    message.observed = Some(match message.observed.take() {
+                        Some(seen) => at_least(&seen, usage),
+                        None => usage.clone(),
+                    });
+                }
+                if terminal {
+                    message.terminal = usage;
                 }
                 message.model = text(record, &["message", "model"]).or(message.model.take());
                 message.request_ref = text(record, &["requestRef"]).or(message.request_ref.take());
@@ -536,13 +565,17 @@ impl Context<'_> {
     fn request(&self, id: &str, message: &Message, attempt: Option<&Attempt>) -> EventEnvelope {
         let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message(id.to_owned()));
         let mut gaps = Vec::new();
-        let (usage, raw) = match (&message.terminal, &message.last) {
+        let (usage, raw) = match (&message.terminal, &message.observed) {
             (Some(terminal), _) => terminal.clone(),
-            // No terminal record states usage, even when one ended the
-            // message: the last snapshot is only a lower bound.
-            (None, Some(last)) => {
-                gaps.push("missing_terminal_record");
-                last.clone()
+            // What the records state is only a lower bound: the message had
+            // not ended, or its last terminal record states no usage.
+            (None, Some(observed)) => {
+                gaps.push(if message.terminated {
+                    "missing_terminal_usage"
+                } else {
+                    "missing_terminal_record"
+                });
+                (observed.clone(), raw_of(observed))
             }
             (None, None) => {
                 gaps.push("missing_usage");
