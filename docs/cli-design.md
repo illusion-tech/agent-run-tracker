@@ -4,7 +4,7 @@ This reference describes the CLI in this checkout. Builds reporting the same
 version may differ, so check the installed revision. For a portable workflow, see the
 [Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
 
-> **Contract Boundary**: The normative telemetry data contract (`schema_version = 1`, Run ID format, token normalization, deduplication semantics, and public redaction redlines) is currently maintained upstream in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). This document covers the `art` CLI product design and avoids duplicating the upstream contract.
+> **Contract Boundary**: The normative telemetry data contract (event schema, Run ID format, token normalization, deduplication semantics, and public redaction redlines) is currently maintained upstream in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). This document covers the `art` CLI product design and avoids duplicating the upstream contract.
 
 ## 1. Design Principles
 

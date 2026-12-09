@@ -2,7 +2,7 @@
 
 Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories.
 
-Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md) (`schema_version = 1`).
+Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). Run events carry `schema_version = 2`.
 
 ## Capabilities (v0.2)
 
@@ -140,7 +140,7 @@ instruction like this.
 - [CLI Design (`docs/cli-design.md`)](docs/cli-design.md) — command tree, config precedence, worktree active-run state, `--json` & exit code contracts, v0.3 roadmap.
 - [Architecture & Data Flow (`docs/architecture.md`)](docs/architecture.md) — JSONL source-of-truth vs. derived SQLite cache, `counter_stream_baselines` persistence, redaction gate, and rebase SHA backfill.
 - [Harness Adapter Guide (`docs/adapters.md`)](docs/adapters.md) — Codex Desktop, Codex CLI, Claude Code and Antigravity mappings and adapter development.
-- [Upstream Telemetry Contract (`schema_version = 1`)](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md) — normative event schema and redaction redlines maintained in `illusion-tech/laneflow`.
+- [Upstream Telemetry Contract](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md) — normative event schema and redaction redlines maintained in `illusion-tech/laneflow`.
 
 ## License
 
