@@ -549,3 +549,39 @@ fn every_record_that_names_an_engine_is_held_to_the_supported_range() {
         assert!(parse(&id, &[attempt], finalize).is_ok());
     }
 }
+
+/// A `queue-operation` line may carry only its type, operation, time and
+/// session, without `version` or `entrypoint`. Inserted anywhere in a valid
+/// transcript it keeps the format recognized and the records the same, and
+/// it hides no older engine that another record names.
+#[test]
+fn a_queue_operation_without_version_changes_nothing() {
+    let id = run(1);
+    let queue = |second: u32| {
+        json!({"type": "queue-operation", "operation": "enqueue",
+               "timestamp": at(second), "sessionId": "S"})
+    };
+    let base = vec![
+        api_request("A1", 0),
+        block("U1", "M", 1, Some("tool_use"), 3, Some("T1")),
+        result("R1", "T1", 2),
+        prompt("P1", 3),
+    ];
+    for finalize in [false, true] {
+        let expected = parse(&id, &base, finalize).unwrap();
+        assert_eq!(requests(&expected).len(), 1);
+        for at_index in 0..=base.len() {
+            let mut lines = base.clone();
+            lines.insert(at_index, queue(4));
+            let events = parse(&id, &lines, finalize).unwrap();
+            assert_eq!(events, expected, "queue-operation at {at_index}");
+        }
+        // Alone it is a transcript that publishes nothing yet.
+        assert!(parse(&id, &[queue(0)], finalize).unwrap().is_empty());
+        let mut older = base.clone();
+        older[0]["version"] = json!("2.1.334");
+        older.insert(1, queue(0));
+        let err = parse(&id, &older, finalize).unwrap_err();
+        assert!(err.contains("unsupported_engine_version"), "{err}");
+    }
+}

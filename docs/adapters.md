@@ -222,6 +222,12 @@ Every record names the Claude Code engine that wrote it in `version`, and
 updates apart from the Desktop app, whose own version the transcript never
 records. For `anthropic/claude-code/desktop`, `harness_version` is therefore
 the engine version from `version`, never the Desktop app version.
+`art run start` writes it once, as given, `unknown` by default: the caller
+reads it before the start from the latest record of the session's
+transcript that names a version, since the task's first request is already
+written then. An import never fills or corrects it from the records, so a
+rebuild reads the same value. An engine that updates during the Run shows
+in the records' own `version`, never in `harness_version`.
 `entrypoint` follows the environment that launched the engine: a CLI run
 started from a Desktop terminal also writes `claude-desktop`. It therefore
 never decides the harness; `harness_id` is the one `art run start`
@@ -235,7 +241,7 @@ declares.
 | `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. A tool may start, and its result may be written, before the later blocks of its message. It is published with that request once its result exists, never before it, so a written tool always has its request; with `--finalize`, a tool without a result is published with status `unknown`. |
 | `api-request` that no message names | An attempt with unknown usage and status `incomplete`, published with `--finalize`. Only evidence that names the attempt makes it `failed` or `cancelled`; a later attempt for the same turn, or a `system` record with `subtype = api_error` before it, names no attempt and proves no outcome. |
 | `assistant` with `isApiErrorMessage` or model `<synthetic>` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
-| `cost-state` | Not imported. It holds running totals of the process since `startTime`, restarts on resume, and also counts calls the transcript does not record. |
+| `cost-state` | Not imported. It holds running totals of the process since `startTime`, and also counts calls the transcript does not record. Whether a resumed session starts the totals again depends on how it resumes: the samples behind this contract started again, while upstream reports keep the same `startTime` after a normal exit and `--resume`. Either way the totals do not follow requests. |
 
 - **Terminal evidence**: a record of the message that states a non-null
   `stop_reason` is terminal, and the usage of the message is the usage of
