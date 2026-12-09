@@ -8,13 +8,13 @@
 
 use serde_json::Value;
 
+use super::claude_transcript::{Parsed, TranscriptFilter};
 use crate::schema::EventEnvelope;
 
-/// Parse a Claude Code session transcript.
+/// Parse a whole Claude Code session transcript.
 ///
 /// # Errors
-/// Rejects a line that is not JSON, a nonempty log that is not a session
-/// transcript, and whatever the transcript adapter rejects.
+/// As [`parse_claude_code_range`].
 pub fn parse_claude_code_jsonl(
     run_id: &str,
     producer_instance_id: &str,
@@ -22,6 +22,33 @@ pub fn parse_claude_code_jsonl(
     finalize: bool,
     jsonl_content: &str,
 ) -> Result<Vec<EventEnvelope>, String> {
+    let filter = TranscriptFilter {
+        finalize,
+        ..TranscriptFilter::default()
+    };
+    parse_claude_code_range(
+        run_id,
+        producer_instance_id,
+        source_anchor,
+        &filter,
+        jsonl_content,
+    )
+    .map(|parsed| parsed.events)
+}
+
+/// Parse a Claude Code session transcript, publishing the requests that
+/// `filter` selects and counting those still pending.
+///
+/// # Errors
+/// Rejects a line that is not JSON, a nonempty log that is not a session
+/// transcript, and whatever the transcript adapter rejects.
+pub fn parse_claude_code_range(
+    run_id: &str,
+    producer_instance_id: &str,
+    source_anchor: Option<&str>,
+    filter: &TranscriptFilter,
+    jsonl_content: &str,
+) -> Result<Parsed, String> {
     let mut lines: Vec<(usize, Value)> = Vec::new();
     let mut offset = 0;
     for raw in jsonl_content.split_inclusive('\n') {
@@ -36,7 +63,7 @@ pub fn parse_claude_code_jsonl(
         lines.push((at, value));
     }
     if lines.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Parsed::default());
     }
     // Every record must belong to the transcript. A log with a record of
     // another format is another log, unless transcript records that name
@@ -62,11 +89,5 @@ pub fn parse_claude_code_jsonl(
             )
         });
     }
-    super::claude_transcript::parse(
-        run_id,
-        producer_instance_id,
-        source_anchor,
-        finalize,
-        &lines,
-    )
+    super::claude_transcript::parse(run_id, producer_instance_id, source_anchor, filter, &lines)
 }

@@ -14,6 +14,8 @@ use serde_json::Value;
 
 #[path = "cli_workflow/active_run.rs"]
 mod active_run;
+#[path = "cli_workflow/claude_range.rs"]
+mod claude_range;
 #[path = "cli_workflow/codex_desktop.rs"]
 mod codex_desktop;
 #[path = "cli_workflow/pr_rework.rs"]
