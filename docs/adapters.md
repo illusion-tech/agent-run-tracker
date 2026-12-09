@@ -240,7 +240,14 @@ declares.
 - **Terminal evidence**: a record of the message that states a non-null
   `stop_reason` is terminal, and the usage of the message is the usage of
   its last terminal record. A record without `stop_reason` is a snapshot,
-  and its usage is only a lower bound.
+  and its usage is only a lower bound. Every record's usage is a lower
+  bound of the message's, so the observed usage is the largest value each
+  field states among its records. When the last terminal record states no
+  usage, an earlier terminal record does not stand for it: the request
+  has no exact usage, only the observed lower bound, with
+  `gap_reason = "missing_terminal_usage"`, or `missing_usage` when no
+  record states usage. The message has still ended, so it completes as
+  any other.
 - **Completion**: a message is complete once it has a terminal record and a
   record that carries `sessionId` and is not one of its blocks or one of
   its tool results follows its last block; a record without `sessionId`
@@ -249,7 +256,7 @@ declares.
   published: a message with a terminal record as when a later record had
   followed it, with the usage of its last terminal record and the end of
   its last block; a message without one as a partial request whose usage
-  is the lower bound of its last snapshot. The request is therefore the same
+  is the observed lower bound, with `gap_reason = "missing_terminal_record"`. The request is therefore the same
   however the log is cut, whether the engine writes the blocks of a message
   together or one by one. Supported engines write them together after the
   message ends, every block terminal and with the same usage, but that is

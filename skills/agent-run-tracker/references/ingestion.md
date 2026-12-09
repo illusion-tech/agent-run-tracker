@@ -31,11 +31,23 @@ art --json ingest inspect codex --file "$log" --execution-id "$exec"
 
 For a Claude Code session transcript, inspect without an execution ID. If
 the session served only this Run, no bounds are needed. If it also serves an
-earlier or a later Run, save this Run's bounds for each file: `$start` is
-this Run's `started_at_ms` from `art --json run status`, and `$end` is the
-millisecond time when this Run's work in the session stopped. The next Run
-of the session starts at `$end + 1`. A request belongs to the Run whose
-range holds its start, whenever its reply and tool results are written.
+earlier or a later Run, save this Run's bounds for each file. Adjacent Runs
+share one boundary: the earlier Run's `$end` is the later Run's `$start`
+minus one.
+
+- `$start` is the start of the first request of this task, from the
+  transcript: the `timestamp` of the user prompt that began the task, the
+  starting log boundary noted before `art run start`. That request often
+  runs `art run start` itself, so it starts before `started_at_ms`. Use
+  `started_at_ms` only after confirming that ART started before the task's
+  first request.
+- `$end` is the millisecond time just before the next task's prompt, or
+  when this Run's work in the session stopped if no task follows yet.
+
+A request belongs to the Run whose range holds its start, whenever its
+reply and tool results are written. A lower bound set too late drops the
+task's first requests without any pending count to show it, so stop if the
+task's first prompt cannot be found.
 
 ```sh
 art --json ingest inspect claude-code --file "$log" --since-ms "$start" --until-ms "$end"
@@ -60,11 +72,16 @@ import then fails with `record_owned_by_other_run`.
 
 Each Claude Code preview and import reports `pending_requests` and
 `pending_tools`: requests in the range whose reply is not complete, and
-tools without a result yet. A count speaks only for that file and range.
+tools without a result yet or whose request is not yet published, even
+when the result is written. A count speaks only for that file and range.
 Keep the last count of every file and range imported into this Run, and
 import the same file with the same bounds again after the pending records
-are written. Before [ending the run](#finish-once), every file and range
-must have reported zero since its last nonzero count.
+are written. When [ending the run](#finish-once), declare complete coverage
+only if every file and range has reported zero since its last nonzero
+count. If any still reports pending records, for example because the
+session has moved on to the next task before a reply was written, end the
+run with the `missing_response_records` gap shown there and collect the
+range later.
 
 For Codex Desktop, save the first position of this Run and its last position.
 Keep adjacent ranges disjoint. Ordinals start at zero in an unnumbered file
