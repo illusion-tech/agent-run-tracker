@@ -23,8 +23,8 @@ Parses Codex CLI JSONL event logs (`turn.started`, `turn.completed`, `item.start
 
 `art ingest codex` also recognizes the native JSONL for `openai/codex/desktop`.
 The source is `codex_desktop_jsonl`, version `codex-desktop-0.1`. Check
-`ingest codex --help` for ordinal options. The `v0.2.1` release predates this
-adapter and can silently accept a Desktop log with zero events.
+`ingest codex --help` for ordinal options. Releases before `v0.3.0` predate
+this adapter and can silently accept a Desktop log with zero events.
 
 ```sh
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"

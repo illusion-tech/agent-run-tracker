@@ -58,7 +58,7 @@ The project you track needs no Cargo dependency.
 
 In that project's Git worktree, check `art --json run status`. The CLI in
 this checkout [refuses conflicting starts](docs/cli-design.md#startup-and-failure-recovery).
-The `v0.2.1` release lacks this protection and the cleanup command. See
+Releases before `v0.3.0` lack this protection and the cleanup command. See
 [Windows pointer recovery](docs/cli-design.md#recover-an-older-windows-pointer)
 if an older CLI saved a drive-relative data root. Follow the
 [run workflow](skills/agent-run-tracker/SKILL.md) to bind the project and data
@@ -68,7 +68,7 @@ You can read it directly without installing a Skill.
 
 ## Install the Agent Skill
 
-The Skill targets `art 0.2.1`. The `v0.2.1` tag predates the Skill.
+The Skill targets `art 0.3.0`.
 Set `$rev` to a reviewed full commit ID **containing the Skill** and `$src`
 to a new absolute checkout path. For a release, use the commit its tag
 points to. Reuse the verified checkout if you just installed the CLI.

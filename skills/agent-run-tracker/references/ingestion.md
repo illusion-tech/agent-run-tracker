@@ -12,8 +12,8 @@ Keep `$log` private. Match the export format as well as the harness name.
 | `claude-code` | Claude Code session transcript (`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files | Import the session file and each subagent file separately. Select this Run by inclusive millisecond bounds when the session spans several Runs. The transcript misses some API calls, so totals stay lower bounds. |
 | `antigravity` | Antigravity transcript JSONL | Select request groups using the step or timestamp bounds recorded for this run. |
 
-A desktop session file need not match a CLI export. The `v0.2.1` release
-predates Codex Desktop support. Check `art ingest codex --help` for
+A desktop session file need not match a CLI export. Releases before `v0.3.0`
+predate Codex Desktop support. Check `art ingest codex --help` for
 `--from-ordinal` before using it. If the source, session boundary or
 cumulative baseline cannot be established, skip the import and record the gap.
 Changing a counter label cannot subtract earlier usage.
