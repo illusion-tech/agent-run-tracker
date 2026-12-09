@@ -502,6 +502,42 @@ fn a_range_never_accepts_a_file_the_whole_import_rejects() {
     assert!(err.contains("unsupported_engine_version"), "{err}");
 }
 
+/// A continued session carries the tail of the previous one into its own
+/// file under its own `sessionId`, and a carried block may state zero
+/// counters beside the reasoning it kept. Such a contradiction belongs to
+/// its unit: the whole import fails on it, and a range that leaves the
+/// carried message out imports the session's own requests.
+#[test]
+fn a_carried_record_that_contradicts_itself_fails_only_when_selected() {
+    let r = run(1);
+    let mut carried = envelope("S", "assistant", "C-a", S58);
+    carried["message"] = json!({
+        "id": "C", "model": "claude", "stop_reason": "tool_use",
+        "content": [{"type": "text", "text": "x"}],
+        "usage": {"input_tokens": 0, "cache_read_input_tokens": 0,
+                  "cache_creation_input_tokens": 0, "output_tokens": 0,
+                  "output_tokens_details": {"thinking_tokens": 94}},
+    });
+    let text = log(&[
+        carried,
+        api("S", "B-req", S00 + 3),
+        reply("S", "B", "B-req", S00 + 4, None),
+        progress("S", S00 + 5),
+    ]);
+    let whole = try_parse(&r, &text, None, None, false).unwrap_err();
+    assert!(
+        whole.contains("contradicted_usage") && whole.contains('C'),
+        "{whole}"
+    );
+    let ranged = parse(&r, &text, Some(T), None, false);
+    assert_eq!(ranged.events.len(), 1);
+    assert!(ranged.events[0].ingest_event_id.ends_with(":msg:B"));
+    assert_eq!(ranged.pending, pending(0, 0));
+    // A range that selects the carried message is held to it.
+    let selected = try_parse(&r, &text, None, Some(T), true).unwrap_err();
+    assert!(selected.contains("contradicted_usage"), "{selected}");
+}
+
 /// Completion is evidence that a message ended, apart from its usage: a
 /// terminal record without usage, its tool result and a later record
 /// publish the request with its usage gap and the tool, with nothing

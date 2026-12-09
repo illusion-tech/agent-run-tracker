@@ -48,6 +48,12 @@ minus one.
   That request often runs `art run start` itself, so it starts before
   `started_at_ms`. Use `started_at_ms` only after confirming that ART
   started before the task's first request.
+
+  When the task continues in a new session after the context ran out, the
+  new file begins with records carried over from the previous session,
+  which keep their original times. Import the previous session's file
+  with its own bounds, and the new file from the `timestamp` of the first
+  prompt the new file writes itself, never from the task's first prompt.
 - `$end` is the next Run's `$start` minus one, or when this Run's work in
   the session stopped if no task follows yet.
 

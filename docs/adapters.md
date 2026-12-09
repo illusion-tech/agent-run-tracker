@@ -217,6 +217,18 @@ records keep their native IDs, so they are the same claims as in the
 parent's file: a Run of the derived session that is not the parent's Run
 needs a range that leaves the copied records out.
 
+A session that continues another after its context ran out (its
+`derived-from` record names the previous session `via` `compact` or
+`launch`) carries the tail of the previous session into its own file
+instead: the carried records keep their `uuid`, message IDs and times but
+name the new `sessionId`. They therefore claim the previous session's
+messages under another anchor, and an import that selects them fails with
+`source_anchor_mismatch` in a Run that holds the originals. A carried
+block may also state zero counters beside the reasoning it kept, a usage
+that contradicts itself. The carried records are dated within the previous
+session's file, so a range that starts at the first prompt the new file
+writes itself leaves them out.
+
 Every record names the Claude Code engine that wrote it in `version`, and
 `entrypoint` names the entry, such as `claude-desktop` or `cli`. The engine
 updates apart from the Desktop app, whose own version the transcript never
@@ -322,11 +334,15 @@ the later one. The log is never copied or truncated to mark a Run.
   file, the supported engine range, the anchor, the sessions it names, the
   links between records, completion, terminal evidence, usage, end, latency
   and effort are judged on the whole file as for an import without bounds,
-  so a range never makes acceptable a file that the whole import rejects,
-  and a selected unit is the same record that the whole import gives. The
-  checks of the write, duplicates in the target Run and records owned by
-  another Run (`record_owned_by_other_run`), apply only to the records this
-  import publishes. A derived session's file that copies its parent's
+  so a range never makes acceptable a file that the whole import rejects
+  for what the file is, and a selected unit is the same record that the
+  whole import gives. A usage that contradicts itself, such as reasoning
+  above the output it belongs to, is a fault of its unit: only a selected
+  unit fails the import, before writes, with `contradicted_usage`, so a
+  range that leaves a continued session's carried records out imports the
+  session's own requests. The checks of the write, duplicates in the target
+  Run and records owned by another Run (`record_owned_by_other_run`), apply
+  only to the records this import publishes. A derived session's file that copies its parent's
   request A and appends B therefore fails as a whole import into the
   child's Run when the parent's Run holds A, and succeeds with a range that
   selects only B.
@@ -387,8 +403,9 @@ the later one. The log is never copied or truncated to mark a Run.
   fails with `record_owned_by_other_run` and writes nothing. When the units
   in the shared part are none, both imports succeed.
 - **Subagent and derived files**: the same rule applies to each subagent
-  file. A session derived from another copies its parent's records with
-  their native IDs and times, so a range that starts after the copied
+  file. A session derived from another copies its parent's records, and a
+  continued session carries the previous session's tail, with their native
+  IDs and times, so a range that starts after the copied or carried
   records leaves them out.
 - `art run start` records no position in the log; the caller passes the
   bounds, such as the start and end times of the Run.
@@ -437,6 +454,10 @@ Acceptance for range import:
 - A derived session's file holding the parent's A and its own B: a whole
   import into the child's Run fails with `record_owned_by_other_run` and
   writes nothing, while a range that selects only B succeeds.
+- A continued session's file whose carried block states zero output
+  beside its reasoning: a whole import fails with `contradicted_usage`,
+  and a range that starts at the file's own first prompt imports its own
+  requests.
 - For the same range, `inspect` and import give the same records and the
   same pending counts.
 - A file that holds a record of an engine older than 2.1.335 outside the
