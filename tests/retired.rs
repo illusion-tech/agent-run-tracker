@@ -59,10 +59,6 @@ fn ended(run: &str) -> EventEnvelope {
             ended_at_ms: 1_796_724_010_000,
             run_wall_time_ms: 10_000,
             known_wait_time_ms: None,
-            usage_summary: None,
-            raw_usage: None,
-            cost_usd: None,
-            cost_basis: None,
             provenance: Provenance {
                 source: "art_cli".to_owned(),
                 producer_instance_id: run.to_owned(),

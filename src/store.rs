@@ -226,7 +226,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 19;
+const CACHE_SCHEMA_VERSION: u32 = 20;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -413,11 +413,7 @@ impl TelemetryDb {
                     ended_at_ms INTEGER,
                     run_wall_time_ms INTEGER,
                     completeness TEXT,
-                    gap_reason TEXT,
-                    summary_scope TEXT,
-                    -- The usage that `run_ended` discloses, as disclosed.
-                    summary_source TEXT,
-                    summary_usage_json TEXT
+                    gap_reason TEXT
                 );
                 CREATE TABLE IF NOT EXISTS requests (
                     request_id TEXT PRIMARY KEY,
@@ -1044,15 +1040,9 @@ impl TelemetryDb {
                 status,
                 ended_at_ms,
                 run_wall_time_ms,
-                usage_summary,
                 provenance,
                 ..
             } => {
-                let summary = usage_summary
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|err| format!("序列化 Run 用量汇总失败: {err}"))?;
                 self.conn
                     .execute(
                         "UPDATE runs SET
@@ -1060,10 +1050,7 @@ impl TelemetryDb {
                             ended_at_ms = ?3,
                             run_wall_time_ms = ?4,
                             completeness = ?5,
-                            gap_reason = ?6,
-                            summary_scope = ?7,
-                            summary_source = ?8,
-                            summary_usage_json = ?9
+                            gap_reason = ?6
                         WHERE run_id = ?1",
                         params![
                             event.run_id,
@@ -1072,9 +1059,6 @@ impl TelemetryDb {
                             *run_wall_time_ms as i64,
                             completeness_str(provenance.completeness),
                             provenance.gap_reason,
-                            scope_str(provenance.scope),
-                            provenance.source,
-                            summary,
                         ],
                     )
                     .map_err(|err| format!("更新 run_ended 失败: {err}"))?;
@@ -1918,27 +1902,21 @@ impl TelemetryDb {
             gap_reason: Option<String>,
             missing_usage: bool,
             wall_time_ms: Option<u64>,
-            summary_scope: Option<String>,
-            summary_source: Option<String>,
-            summary_usage: Option<NormalizedUsage>,
-            ended_at_ms: Option<i64>,
         }
 
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT run_id, parent_run_id, role, status, coverage, coverage_reason,
-                        run_wall_time_ms, summary_scope, summary_source,
-                        summary_usage_json, gap_reason, ended_at_ms
+                        run_wall_time_ms, gap_reason
                  FROM run_coverage WHERE task_id = ?1 ORDER BY run_id ASC",
             )
             .map_err(|err| format!("准备 runs 查询失败: {err}"))?;
 
         let runs: Vec<RunRow> = stmt
             .query_map(params![task_id], |row| {
-                let declared_gap: Option<String> = row.get(10)?;
+                let declared_gap: Option<String> = row.get(7)?;
                 let coverage_reason: Option<String> = row.get(5)?;
-                let summary: Option<String> = row.get(9)?;
                 // A Run whose usage comes from a source that misses API calls,
                 // or that holds records of a retired source, has a usage gap
                 // of its own, as a declared one does.
@@ -1955,10 +1933,6 @@ impl TelemetryDb {
                     gap_reason: coverage_reason,
                     missing_usage: has_declared_usage_gap(declared_gap.as_deref()) || unrecorded,
                     wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                    summary_scope: row.get(7)?,
-                    summary_source: row.get(8)?,
-                    summary_usage: summary.and_then(|json| serde_json::from_str(&json).ok()),
-                    ended_at_ms: row.get(11)?,
                 })
             })
             .map_err(|err| format!("查询 runs 失败: {err}"))?
@@ -1973,7 +1947,6 @@ impl TelemetryDb {
         let mut cumulative_turn_snapshots = 0usize;
         let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
-        let mut summary_conflicts: Vec<String> = Vec::new();
 
         for r in &runs {
             let mut rstmt = self
@@ -1986,7 +1959,7 @@ impl TelemetryDb {
                             output_tokens, reasoning_output_tokens, gap_reason,
                             lo_input_tokens, lo_cache_read_input_tokens,
                             lo_cache_write_input_tokens, lo_output_tokens,
-                            lo_reasoning_output_tokens, source_anchor, ended_at_ms,
+                            lo_reasoning_output_tokens, source_anchor,
                             request_id, lo_cost_usd, cost_share_nanos,
                             cost_share_after, uncached_input_tokens,
                             lo_uncached_input_tokens
@@ -2008,7 +1981,7 @@ impl TelemetryDb {
                         row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
                     let cost_exact: Option<f64> = row.get(9)?;
                     let observed = NormalizedUsage {
-                        uncached_input_tokens: row.get::<_, Option<i64>>(27)?.map(|v| v as u64),
+                        uncached_input_tokens: row.get::<_, Option<i64>>(26)?.map(|v| v as u64),
                         input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
@@ -2016,7 +1989,7 @@ impl TelemetryDb {
                         reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
                     };
                     let lower = NormalizedUsage {
-                        uncached_input_tokens: row.get::<_, Option<i64>>(28)?.map(|v| v as u64),
+                        uncached_input_tokens: row.get::<_, Option<i64>>(27)?.map(|v| v as u64),
                         input_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
                         cache_read_input_tokens: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
                         cache_write_input_tokens: row.get::<_, Option<i64>>(18)?.map(|v| v as u64),
@@ -2024,7 +1997,6 @@ impl TelemetryDb {
                         reasoning_output_tokens: row.get::<_, Option<i64>>(20)?.map(|v| v as u64),
                     };
                     let anchor: Option<String> = row.get(21)?;
-                    let ended_at_ms: Option<i64> = row.get(22)?;
                     // The exact columns hold proven values only; the lower
                     // columns hold every proven lower bound.
                     let exact = match (source.as_str(), scope.as_str()) {
@@ -2038,14 +2010,14 @@ impl TelemetryDb {
                         exact: usage::fields(&exact),
                         lower: usage::fields(&lower),
                     };
-                    let request_id: String = row.get(23)?;
-                    let lo_cost_usd: Option<f64> = row.get(24)?;
+                    let request_id: String = row.get(22)?;
+                    let lo_cost_usd: Option<f64> = row.get(23)?;
                     let share = row
-                        .get::<_, Option<i64>>(25)?
+                        .get::<_, Option<i64>>(24)?
                         .map(|nanos| -> rusqlite::Result<CostShare> {
                             Ok(CostShare {
                                 id: request_id.clone(),
-                                after: row.get(26)?,
+                                after: row.get(25)?,
                                 nanos: nanos as u64,
                             })
                         })
@@ -2063,7 +2035,6 @@ impl TelemetryDb {
                         (cost_exact, lo_cost_usd, share),
                         usage,
                         anchor,
-                        ended_at_ms,
                         request_id,
                     ))
                 })
@@ -2085,7 +2056,6 @@ impl TelemetryDb {
                     (cost_exact, lo_cost_usd, cost_share),
                     usage,
                     anchor,
-                    ended_at_ms,
                     request_id,
                 ) = item;
                 let usage = Some(usage);
@@ -2144,32 +2114,8 @@ impl TelemetryDb {
                         usage,
                         cost,
                         api,
-                        ended_at_ms,
                         cost_share,
                     });
-            }
-            // A usage summary on `run_ended` states the usage of the Run, or
-            // of its tree, as of its end, beside whatever records the Run
-            // has. Any disclosed field counts, closed under the semantics of
-            // the source that wrote it, like a request.
-            let usage = per_run_usage.entry(r.run_id.as_str()).or_default();
-            if let Some(summary) = &r.summary_usage
-                && usage::fields(summary).iter().any(Option::is_some)
-            {
-                let source = r.summary_source.as_deref().unwrap_or_default();
-                let (bounds, conflicts) = Bounds::disclosed(summary).close(Semantics::of(source));
-                if !conflicts.is_empty() {
-                    summary_conflicts.push(format!(
-                        "usage_field_conflict: run `{}` 的用量汇总字段互相矛盾（{}），这些字段的完整值未知",
-                        r.run_id,
-                        conflicts.join(", ")
-                    ));
-                }
-                usage.summarize(
-                    bounds,
-                    r.summary_scope.as_deref() == Some("run_tree"),
-                    r.ended_at_ms,
-                );
             }
         }
 
@@ -2183,7 +2129,6 @@ impl TelemetryDb {
             .collect();
         let coverage = cover(&nodes, &per_run_usage);
         let mut coverage_warnings = coverage.warnings;
-        coverage_warnings.extend(summary_conflicts);
         let mut uncertain_coverage = !coverage_warnings.is_empty();
         if coverage
             .token_runs

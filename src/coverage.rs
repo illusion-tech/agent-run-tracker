@@ -4,8 +4,7 @@
 //! records. Its tree usage comes from `run_tree` records together with its
 //! `run_self` records, which report disjoint usage. A tree record may
 //! cover some descendants and miss others, so the two kinds are
-//! alternatives, not parts. A usage summary on `run_ended` is one more
-//! alternative.
+//! alternatives, not parts.
 //!
 //! Coverage proves an exact value only where it holds whatever the records
 //! describe; it never compares the times of records. When several
@@ -18,10 +17,6 @@
 //!   children. With tree records and no usage recorded below it, it is its
 //!   tree usage. With usage recorded below, the two are alternatives, with
 //!   `partial_subtree_coverage`.
-//! - **Run summaries.** A `run_self` summary stands for the own usage of
-//!   the Run, a `run_tree` summary for its whole tree when no usage is
-//!   recorded below; otherwise it is one more alternative, with
-//!   `run_summary_unresolved`.
 //! - Every Run is checked against the constraints that hold for every
 //!   source ([`Semantics::ANY`]): an exact value below a proven lower bound
 //!   is withdrawn, with `coverage_bounds_conflict`.
@@ -153,9 +148,6 @@ pub(crate) struct Row {
     /// `None` when the row has no cost to state.
     pub cost: Option<Cost>,
     pub api: Option<ApiReading>,
-    /// When the record is known to have ended by; `None` when nothing
-    /// bounds its end from above.
-    pub ended_at_ms: Option<i64>,
     /// The exact cost share of a counter that the row holds.
     pub cost_share: Option<CostShare>,
 }
@@ -271,14 +263,6 @@ const TOKENS: View<Bounds> = View {
 
 const COST: View<Cost> = View { of: Records::cost };
 
-/// A usage summary on `run_ended`.
-#[derive(Clone, Copy)]
-struct RunSummary {
-    usage: Bounds,
-    tree: bool,
-    at: Option<i64>,
-}
-
 /// The usage records of one Run.
 #[derive(Default)]
 pub(crate) struct RunUsage {
@@ -287,41 +271,7 @@ pub(crate) struct RunUsage {
     /// `run_tree` records, which report usage disjoint from the `run_self`
     /// records of the same Run.
     tree: Records,
-    summary: Option<RunSummary>,
     api: Vec<(ApiReading, bool)>,
-    /// When the own records with usage happened.
-    own_times: Times,
-    /// When any record of the Run with usage happened.
-    all_times: Times,
-}
-
-/// When some records ended, as far as they say: the latest time by which
-/// each one is known to have ended, and whether any leaves its end open.
-#[derive(Default)]
-struct Times {
-    latest: Option<i64>,
-    untimed: bool,
-}
-
-impl Times {
-    fn note(&mut self, at: Option<i64>) {
-        match at {
-            Some(at) => self.latest = self.latest.max(Some(at)),
-            None => self.untimed = true,
-        }
-    }
-
-    /// Whether some of the records may have happened after `at`: one ended
-    /// only by a later time, or one leaves its end open, however early it
-    /// started.
-    fn may_follow(&self, at: Option<i64>) -> bool {
-        self.untimed
-            || match (self.latest, at) {
-                (Some(latest), Some(at)) => latest > at,
-                (Some(_), None) => true,
-                (None, _) => false,
-            }
-    }
 }
 
 /// One measure of one Run as its records state it.
@@ -337,12 +287,6 @@ impl RunUsage {
         if let Some(api) = row.api.take() {
             self.api.push((api, row.tree));
         }
-        if row.usage.is_some() {
-            self.all_times.note(row.ended_at_ms);
-            if !row.tree {
-                self.own_times.note(row.ended_at_ms);
-            }
-        }
         let records = if row.tree {
             &mut self.tree
         } else {
@@ -352,24 +296,15 @@ impl RunUsage {
         records.shares.extend(row.cost_share);
     }
 
-    /// The usage summary of the Run, as of its end.
-    pub fn summarize(&mut self, usage: Bounds, describes_tree: bool, ended_at_ms: Option<i64>) {
-        self.summary = Some(RunSummary {
-            usage,
-            tree: describes_tree,
-            at: ended_at_ms,
-        });
-    }
-
     /// Whether the Run has evidence about tokens.
     fn has_usage(&self) -> bool {
         let described = self.describe(TOKENS);
-        described.own.is_some() || described.tree.is_some() || self.summary.is_some()
+        described.own.is_some() || described.tree.is_some()
     }
 
     /// Whether the Run states the tokens of its tree.
     fn covers_tree(&self) -> bool {
-        self.describe(TOKENS).tree.is_some() || self.summary.is_some_and(|s| s.tree)
+        self.describe(TOKENS).tree.is_some()
     }
 
     /// One measure of the Run: its own usage, and its tree usage when some
@@ -644,12 +579,6 @@ struct Subtree {
     cost: Option<Cost>,
 }
 
-fn unresolved_summary(id: &str) -> String {
-    format!(
-        "run_summary_unresolved: run `{id}` 的结束汇总与其记录可能描述同一用量，不能确定的字段完整值未知，观测值取各种描述中最大的下界"
-    )
-}
-
 /// Weigh the descriptions of one measure of a Run: its own usage plus its
 /// children, and its tree usage. Without tree records the first stands;
 /// with tree records and nothing recorded below, the tree usage; with
@@ -735,30 +664,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
             .fold(None, |acc, c| add(acc, subtree[c].cost));
 
         let tokens = records.describe(TOKENS);
-        // A `run_self` summary states the own usage of the Run as of its
-        // end: an own record that may have happened later may lie outside
-        // it.
-        let mut own = tokens.own;
-        if let Some(summary) = records.summary.filter(|s| !s.tree) {
-            let mut stated = own.map_or(summary.usage, |o| summary.usage.at_least(&o));
-            if records.own_times.may_follow(summary.at) {
-                stated = stated.unknown();
-                warnings.push(unresolved_summary(id));
-            }
-            own = Some(stated);
-        }
-        let mut value = weigh(id, own, tokens.tree, child_tokens, &mut warnings);
-        // A `run_tree` summary states the whole tree as of the end of the
-        // Run: usage recorded below, or a record of the Run that may have
-        // happened later, may outlast it.
-        if let Some(summary) = records.summary.filter(|s| s.tree) {
-            let mut stated = value.map_or(summary.usage, |v| summary.usage.at_least(&v));
-            if child_tokens.is_some() || records.all_times.may_follow(summary.at) {
-                stated = stated.unknown();
-                warnings.push(unresolved_summary(id));
-            }
-            value = Some(stated);
-        }
+        let mut value = weigh(id, tokens.own, tokens.tree, child_tokens, &mut warnings);
 
         let cost = records.describe(COST);
         let mut cost = weigh(id, cost.own, cost.tree, child_cost, &mut Vec::new());
@@ -855,7 +761,6 @@ mod tests {
             usage: Some(usage),
             cost: None,
             api: None,
-            ended_at_ms: None,
             cost_share: None,
         }
     }
@@ -870,12 +775,9 @@ mod tests {
         bounds
     }
 
-    /// A record that ended at `at`.
-    fn at(tree: bool, (input, output): (u64, u64), at: Option<i64>) -> Row {
-        Row {
-            ended_at_ms: at,
-            ..row(tree, usage(input, output))
-        }
+    /// A record of `input` and `output` tokens.
+    fn at(tree: bool, (input, output): (u64, u64)) -> Row {
+        row(tree, usage(input, output))
     }
 
     fn node<'a>(run_id: &'a str, parent: Option<&'a str>, missing: bool) -> RunNode<'a> {
@@ -916,10 +818,7 @@ mod tests {
 
     #[test]
     fn a_tree_record_smaller_than_its_children_leaves_the_total_unknown() {
-        let coverage = family(
-            of(vec![at(true, (10, 2), Some(2000))]),
-            of(vec![at(false, (15, 3), Some(1000))]),
-        );
+        let coverage = family(of(vec![at(true, (10, 2))]), of(vec![at(false, (15, 3))]));
         assert_eq!(io(&coverage), ((Some(15), Some(3)), (None, None)));
         assert!(warned(&coverage, "partial_subtree_coverage"));
     }
@@ -927,85 +826,32 @@ mod tests {
     #[test]
     fn a_tree_record_and_the_records_below_it_are_alternatives() {
         // The parent's own and tree records state 14/5 for its tree; the
-        // child states 4/3 and may be any part of it, whatever the times.
-        for child_ended in [1500, 2500] {
-            let coverage = family(
-                of(vec![
-                    at(false, (10, 2), Some(1000)),
-                    at(true, (4, 3), Some(2000)),
-                ]),
-                of(vec![at(false, (4, 3), Some(child_ended))]),
-            );
-            assert_eq!(io(&coverage), ((Some(14), Some(5)), (None, None)));
-            assert!(warned(&coverage, "partial_subtree_coverage"));
-        }
+        // child states 4/3 and may be any part of it.
+        let coverage = family(
+            of(vec![at(false, (10, 2)), at(true, (4, 3))]),
+            of(vec![at(false, (4, 3))]),
+        );
+        assert_eq!(io(&coverage), ((Some(14), Some(5)), (None, None)));
+        assert!(warned(&coverage, "partial_subtree_coverage"));
         // Without a child, the tree is what the records state.
         let alone = cover(
             &[node("p", None, false)],
-            &HashMap::from([(
-                "p",
-                of(vec![
-                    at(false, (10, 2), Some(1000)),
-                    at(true, (4, 3), Some(2000)),
-                ]),
-            )]),
+            &HashMap::from([("p", of(vec![at(false, (10, 2)), at(true, (4, 3))]))]),
         );
         assert_eq!(io(&alone), ((Some(14), Some(5)), (Some(14), Some(5))));
-    }
-
-    #[test]
-    fn a_run_summary_states_usage_as_of_the_end_of_its_run() {
-        // A tree summary of the parent and a child that may be inside it.
-        let mut parent = RunUsage::default();
-        parent.summarize(usage(10, 2), true, Some(3000));
-        let coverage = family(parent, of(vec![at(false, (10, 2), Some(2000))]));
-        assert_eq!(io(&coverage), ((Some(10), Some(2)), (None, None)));
-        // A run_self summary stands for the records of its Run that ended
-        // before it.
-        let mut own = of(vec![at(false, (4, 1), Some(2000))]);
-        own.summarize(usage(10, 2), false, Some(3000));
-        let coverage = cover(&[node("c", None, false)], &HashMap::from([("c", own)]));
-        assert_eq!(io(&coverage), ((Some(10), Some(2)), (Some(10), Some(2))));
-        // A record that ended later, or whose end is unknown, may lie
-        // outside it.
-        for end in [Some(4000), None] {
-            let mut late = of(vec![at(false, (4, 1), end)]);
-            late.summarize(usage(10, 2), false, Some(3000));
-            let coverage = cover(&[node("c", None, false)], &HashMap::from([("c", late)]));
-            assert_eq!(
-                io(&coverage),
-                ((Some(10), Some(2)), (None, None)),
-                "{end:?}"
-            );
-            assert!(warned(&coverage, "run_summary_unresolved"), "{end:?}");
-        }
-    }
-
-    #[test]
-    fn records_that_state_more_than_a_summary_contradict_it() {
-        let mut usage_of_run = of(vec![at(false, (10, 2), Some(4000))]);
-        usage_of_run.summarize(usage(7, 2), false, Some(5000));
-        let coverage = cover(
-            &[node("r", None, false)],
-            &HashMap::from([("r", usage_of_run)]),
-        );
-        // Input contradicts; output agrees.
-        assert_eq!(io(&coverage), ((Some(10), Some(2)), (None, Some(2))));
-        assert!(warned(&coverage, "coverage_bounds_conflict"));
     }
 
     #[test]
     fn a_run_with_missing_records_leaves_its_tree_unknown() {
         let coverage = cover(
             &[node("r", None, true)],
-            &HashMap::from([("r", of(vec![at(false, (10, 2), Some(1))]))]),
+            &HashMap::from([("r", of(vec![at(false, (10, 2))]))]),
         );
         assert_eq!(io(&coverage), ((Some(10), Some(2)), (None, None)));
     }
 
-    /// Random parent and child records and summaries: one more piece of
-    /// evidence never lowers what is observed, and no exact value lies
-    /// below its observed value.
+    /// Random parent and child records: one more record never lowers what
+    /// is observed, and no exact value lies below its observed value.
     #[test]
     fn more_evidence_never_lowers_what_is_observed() {
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -1015,62 +861,36 @@ mod tests {
             seed ^= seed << 17;
             seed % n
         };
-        #[derive(Clone, Debug)]
-        enum Piece {
-            Record(bool, bool, (u64, u64), Option<i64>),
-            Summary(bool, bool, (u64, u64), i64),
-        }
+        // (in the child, a tree record, input and output)
+        type Piece = (bool, bool, (u64, u64));
         let report = |pieces: &[Piece]| {
             let (mut parent, mut child) = (RunUsage::default(), RunUsage::default());
-            for piece in pieces {
-                match piece {
-                    Piece::Record(in_child, tree, io, end) => {
-                        let run = if *in_child { &mut child } else { &mut parent };
-                        run.push(at(*tree, *io, *end));
-                    }
-                    Piece::Summary(in_child, tree, (i, o), end) => {
-                        let run = if *in_child { &mut child } else { &mut parent };
-                        run.summarize(usage(*i, *o), *tree, Some(*end));
-                    }
-                }
+            for &(in_child, tree, io) in pieces {
+                let run = if in_child { &mut child } else { &mut parent };
+                run.push(at(tree, io));
             }
             family(parent, child)
         };
-        let piece = |next: &mut dyn FnMut(u64) -> u64| {
-            let end = 1 + 100 * next(6) as i64;
-            if next(5) == 0 {
-                Piece::Summary(next(2) == 0, next(2) == 0, (next(6), next(4)), end)
-            } else {
-                let at = (next(4) > 0).then_some(end);
-                Piece::Record(next(3) == 0, next(2) == 0, (next(6), next(4)), at)
-            }
+        let piece = |next: &mut dyn FnMut(u64) -> u64| -> Piece {
+            (next(3) == 0, next(2) == 0, (next(6), next(4)))
         };
         for case in 0..2000 {
             let n = 1 + next(5);
             let mut pieces: Vec<Piece> = (0..n).map(|_| piece(&mut next)).collect();
-            // A Run holds one summary at most.
-            let mut seen = [false; 2];
-            pieces.retain(|p| match p {
-                Piece::Summary(c, ..) => !std::mem::replace(&mut seen[usize::from(*c)], true),
-                Piece::Record(..) => true,
-            });
             let before = io(&report(&pieces));
-            let extra = piece(&mut next);
-            if matches!(extra, Piece::Record(..)) {
-                pieces.push(extra.clone());
-                let after = io(&report(&pieces));
-                for (b, a) in [(before.0.0, after.0.0), (before.0.1, after.0.1)] {
-                    assert!(
-                        b.unwrap_or(0) <= a.unwrap_or(0),
-                        "case {case}: {pieces:?} {before:?} -> {after:?}"
-                    );
-                }
-                for (exact, observed) in [(after.1.0, after.0.0), (after.1.1, after.0.1)] {
-                    assert!(
-                        exact.is_none_or(|e| Some(e) >= observed),
-                        "case {case}: {pieces:?} {after:?}"
-                    );
-                }
+            pieces.push(piece(&mut next));
+            let after = io(&report(&pieces));
+            for (b, a) in [(before.0.0, after.0.0), (before.0.1, after.0.1)] {
+                assert!(
+                    b.unwrap_or(0) <= a.unwrap_or(0),
+                    "case {case}: {pieces:?} {before:?} -> {after:?}"
+                );
+            }
+            for (exact, observed) in [(after.1.0, after.0.0), (after.1.1, after.0.1)] {
+                assert!(
+                    exact.is_none_or(|e| Some(e) >= observed),
+                    "case {case}: {pieces:?} {after:?}"
+                );
             }
         }
     }

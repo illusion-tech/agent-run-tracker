@@ -1,12 +1,8 @@
-//! Report coverage through the projection: Run trees, Run summaries and the
-//! coverage gaps that reach a Task. The rules themselves are tested on rows
+//! Report coverage through the projection: Run trees and the coverage gaps that reach a Task. The rules themselves are tested on rows
 //! in `src/coverage.rs`.
 mod support;
 
-use agent_run_tracker::schema::{
-    Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
-    Provenance, RunStatus,
-};
+use agent_run_tracker::schema::EventEnvelope;
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
 use support::{Message, message, run, started, started_under, temp};
 
@@ -28,44 +24,6 @@ fn exact(s: &TaskSummary) -> (Option<u64>, Option<u64>) {
 
 fn has(s: &TaskSummary, code: &str) -> bool {
     s.coverage_warnings.iter().any(|w| w.contains(code))
-}
-
-/// `run_ended` of `run` at `at` with a usage summary of `scope`.
-fn ended(run: &str, at: i64, tree: bool, (input, output): (u64, u64)) -> EventEnvelope {
-    let summary = format!(
-        r#"{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":{output}}}"#
-    );
-    EventEnvelope {
-        schema_version: EVENT_SCHEMA_VERSION,
-        ingest_event_id: format!("art_cli:{run}:run_ended"),
-        native_event_id: None,
-        run_id: run.to_owned(),
-        recorded_at_ms: Some(at),
-        payload: EventPayload::RunEnded {
-            status: RunStatus::Succeeded,
-            ended_at_ms: at,
-            run_wall_time_ms: u64::try_from(at - 1).unwrap(),
-            known_wait_time_ms: None,
-            usage_summary: Some(serde_json::from_str(&summary).unwrap()),
-            raw_usage: None,
-            cost_usd: None,
-            cost_basis: None,
-            provenance: Provenance {
-                source: "art_cli".to_owned(),
-                producer_instance_id: run.to_owned(),
-                source_anchor: None,
-                metric_mode: MetricMode::Delta,
-                scope: if tree {
-                    MetricScope::RunTree
-                } else {
-                    MetricScope::RunSelf
-                },
-                completeness: Completeness::Complete,
-                gap_reason: None,
-                adapter_version: "test".to_owned(),
-            },
-        },
-    }
 }
 
 #[test]
@@ -96,21 +54,6 @@ fn a_subagent_of_a_run_and_a_child_run_are_alternatives() {
         "{:?}",
         s.coverage_warnings
     );
-}
-
-#[test]
-fn a_run_summary_alone_states_the_usage_of_its_run() {
-    let a = run(3);
-    let head = [started(&a, "t")];
-    let s = project(&[&head, &[ended(&a, 5000, false, (7, 2))]]);
-    assert_eq!(exact(&s), (Some(7), Some(2)));
-    assert!(!s.request_count_known);
-    // A transcript message beside it leaves the totals of the Run unknown,
-    // and still proves what it states.
-    let more = message("M", 0, 10, 2).request(&a);
-    let s = project(&[&head, &[more], &[ended(&a, 5000, false, (7, 2))]]);
-    assert_eq!(observed(&s), (Some(10), Some(2)));
-    assert_eq!(exact(&s), (None, None));
 }
 
 #[test]

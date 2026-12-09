@@ -76,7 +76,6 @@ run declarations with distinct request and tool gaps for all reports.
 - **Own usage and tree usage**: Each Run states two kinds of usage. Its **own usage** comes from its `run_self` records. Its **tree usage** comes from its `run_tree` records together with its `run_self` records: in every source the two report disjoint usage and add up. A tree record may cover some descendants and miss others, so own usage plus the children and tree usage are alternatives, never parts (`coverage.rs`):
   - **Alternatives, not time.** Coverage proves an exact value only where it holds whatever the records describe; it never compares the times of records to decide what a summary covers. When several descriptions may describe the same usage, they are **alternatives**: the observed value is, per field, the largest lower bound among them, which every legal interpretation exceeds, and the complete value is known only when one description is complete on its own. More records therefore never raise an observed value beyond what every interpretation proves, and a summary of zero changes nothing. What time could prove beyond this is left to a later model of the evidence.
   - **Runs.** Without tree records, a Run is its own usage plus its children. With tree records and no usage recorded below it, it is its tree usage. With usage recorded below, the tree records may cover any part of it, or none: the two are alternatives, with `partial_subtree_coverage`. A tree record therefore never lowers what the children prove.
-  - **Run summaries.** A `run_ended` usage summary states the usage of the Run (`run_self`) or of its tree (`run_tree`) as of the end of the Run. A summary stands for a record only when the record is known to have happened by then: its end is no later than the summary. A start alone proves only that a record began, never that it ended, so a record that states only its start may have happened later; a late start is enough to show that it did. A `run_self` summary stands for the own records of the Run; an own record that may have happened later leaves it unresolved, with `run_summary_unresolved`. A `run_tree` summary stands for the whole tree when no usage is recorded below and no record of the Run may have happened later; otherwise it is one more alternative, with `run_summary_unresolved`.
   - A Run that declares missing usage records, or holds records of a retired source (section 6.7), leaves every field of its tree unknown.
   - Every Run is checked against the constraints that hold for every source. An exact value below a proven lower bound, which tree records and child records of different sources can produce together, is withdrawn, with `coverage_bounds_conflict`.
   - **Each metric by its own evidence.** Tokens and cost follow the same rules, each by its own records: a record that states no cost neither covers nor hides a cost, so a token summary never erases the cost of a child.
@@ -88,7 +87,7 @@ run declarations with distinct request and tool gaps for all reports.
   - In every source reasoning output is part of output.
 
   `Bounds::close` is the one place that applies these constraints. It raises lower bounds along them, derives the exact values they force, and withdraws any exact value smaller than its proven lower bound, recording the field as a conflict. A closed range therefore never states an exact value below what is proven. Records are merged, reconciled and attributed on disclosed fields first, and closed afterwards, so a counter attributes each category, never a derived total (section 6.3).
-- **One order at every level.** Usage is merged and closed in four levels, each on the result of the one before: a record keeps what it discloses; a counter share merges disclosed values and detects conflicts on them before it is closed once; a session decides its tree records against its own records; a Run adds its sessions and weighs them against its children. Every level keeps the closed range, lower bounds included, not only the conflicts it finds. A `run_ended` usage summary is stored with all six disclosed fields, its source and the end of its Run, used whenever any field is disclosed, and closed like a request.
+- **One order at every level.** Usage is merged and closed in four levels, each on the result of the one before: a record keeps what it discloses; a counter share merges disclosed values and detects conflicts on them before it is closed once; a session decides its tree records against its own records; a Run adds its sessions and weighs them against its children. Every level keeps the closed range, lower bounds included, not only the conflicts it finds.
 - **Evidence never lowers a bound.** More records, an anchor for a record that had none, or a record that states only a cost never lower an observed value; they can only withdraw exact values. A record that states only a cost is no evidence about tokens.
 - **Report fields**: Every field is decided on its own: a report field is complete when every amount of that field is exact, whatever the other fields; its observed value adds the lower bounds. Cost and API duration follow the same rule.
 
@@ -516,8 +515,10 @@ The event model separates three kinds of usage record.
 
 - **Request record**: one upstream request.
 - **Run usage summary**: usage that an upstream source reports for a whole
-  Run or a Run tree, such as a `run_ended` usage summary. The report weighs
-  own usage against tree usage following section 3.2.
+  Run or a Run tree, such as a Codex Desktop usage summary. The report weighs
+  own usage against tree usage following section 3.2. `run_ended` carries
+  no usage or cost: `art run end` states how the Run ended, and the report
+  adds up the usage of the Run from its records.
 - **Revision**: a record that supersedes earlier records of the same
   identity. It carries `revision_of` (the record identity) and a monotonic
   `revision` number taken from upstream evidence. The projection uses the
@@ -556,7 +557,10 @@ its reports with the copy taken before, and only then replace the published
 Run file. Records of retired sources, below, also carry `model_id` and need
 no deletion: they were written under the whitelist of their time, where
 `model_id` was a required string, and `art validate` reads them against it
-(section 4). Selecting lines by `model_id` alone would delete them too. Records of the retired
+(section 4). Selecting lines by `model_id` alone would delete them too. Preview builds
+also wrote `usage_summary`, `raw_usage`, `cost_usd` and `cost_basis` on
+`run_ended`, always `null`; `art validate` accepts such a `null` field in
+place, since it states nothing, and rejects any other value. Records of the retired
 sources `claude_code_stream_json` and `claude_code_otel` stay in their Run
 files and are never read as usage: they claim only their own identity,
 join no anchor and are no counter reading, so no report of any business

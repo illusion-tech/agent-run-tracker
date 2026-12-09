@@ -526,10 +526,6 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             ended_at_ms: 4_000,
             run_wall_time_ms: 3_000,
             known_wait_time_ms: None,
-            usage_summary: None,
-            raw_usage: None,
-            cost_usd: None,
-            cost_basis: None,
             provenance: Provenance {
                 source: "art_cli".to_string(),
                 producer_instance_id: run_id.to_string(),
@@ -2159,4 +2155,65 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// `run_ended` carries no usage summary or cost: `art run end` writes none,
+/// a preview record that states them as `null` still passes `validate` in
+/// place, and any other value is rejected.
+#[test]
+fn run_ended_has_no_usage_summary_and_preview_nulls_stay_valid() {
+    let root = temp_dir("run-ended-fields");
+    init_empty_repo(&root);
+    let config = root.join("config.json");
+    let art = |args: &[&str]| {
+        let mut all = vec!["--data-repo", "data", "--repo", "demo", "--json"];
+        all.extend_from_slice(args);
+        run_art(&root, &config, &all)
+    };
+    let started = art(&[
+        "run",
+        "start",
+        "--task",
+        "demo",
+        "--harness",
+        "openai/codex/cli",
+    ]);
+    assert!(started.status.success(), "{started:?}");
+    let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+    let file = PathBuf::from(started["jsonl_path"].as_str().unwrap());
+    assert!(
+        art(&["run", "end", "--status", "succeeded"])
+            .status
+            .success()
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    let end = text.lines().last().unwrap().to_owned();
+    for key in ["usage_summary", "raw_usage", "cost_usd", "cost_basis"] {
+        assert!(!end.contains(key), "{end}");
+    }
+    let rewrite = |extra: &str| {
+        let line = end.replacen(r#""provenance""#, &format!(r#"{extra},"provenance""#), 1);
+        fs::write(&file, text.replacen(&end, &line, 1)).unwrap();
+        art(&["validate"])
+    };
+    let preview =
+        rewrite(r#""usage_summary":null,"raw_usage":null,"cost_usd":null,"cost_basis":null"#);
+    assert!(preview.status.success(), "{preview:?}");
+    let report = art(&["report", "task", "demo", "--db", "cache.sqlite"]);
+    assert!(report.status.success(), "{report:?}");
+    for extra in [
+        r#""usage_summary":{"input_tokens":1}"#,
+        r#""cost_usd":0.5"#,
+        r#""cost_basis":"estimated""#,
+    ] {
+        let out = rewrite(extra);
+        assert!(!out.status.success(), "{extra}");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(all.contains("已从 run_ended 移除"), "{extra}: {all}");
+    }
+    let _ = fs::remove_dir_all(&root);
 }
