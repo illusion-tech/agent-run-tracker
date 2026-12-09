@@ -6,7 +6,8 @@
 //! - 请求以 `message.id` 定位。带 `stop_reason` 的记录为终态，用量取最后一条终态记录；
 //!   消息有终态记录且其最后一块之后出现不属于它的记录，才发布请求；`--finalize` 时发布
 //!   所有尚未发布的消息，无终态记录的发布为 partial。
-//! - 无回复的 `api-request` 在 `--finalize` 时记为 `incomplete` 的尝试；API 错误占位消息
+//! - 无回复的 `api-request` 在被重发后或 `--finalize` 时记为 `incomplete` 的尝试：重发即其后
+//!   以它为 `base` 且 `requestDigest` 相同的 `api-request`；API 错误占位消息
 //!   不是请求；`cost-state` 不导入。
 //! - 只发布记录类型、身份、时间与数值，不发布正文、参数或路径。
 //! - 范围导入（`docs/adapters.md` 的 Range import 一节）按单位的起点选择：有
@@ -187,6 +188,11 @@ struct Attempt {
     model: Option<String>,
     sidechain: bool,
     anchor: Option<PublicAnchor>,
+    /// The attempt this one continues (`base`), and the digest of the
+    /// request it sends (`requestDigest`): a resend names the attempt it
+    /// repeats and sends the same request.
+    base: Option<String>,
+    digest: Option<String>,
 }
 
 struct Tool {
@@ -372,6 +378,8 @@ pub fn parse_with_filter(
                         model: text(record, &["params", "model"]),
                         sidechain,
                         anchor: session_of(record),
+                        base: text(record, &["base"]),
+                        digest: text(record, &["requestDigest"]),
                     });
                 }
             }
@@ -534,11 +542,26 @@ pub fn parse_with_filter(
         let attempt = message.request_ref.as_deref().and_then(|r| attempts.get(r));
         out.push((message.positions[0], ctx.request(id, message, attempt)));
     }
+    // A later `api-request` that names an attempt as its `base` and sends the
+    // same request resends it: the harness stopped waiting for the attempt,
+    // so it is complete without a response, though nothing proves how it
+    // ended.
+    let resent: HashSet<&str> = attempts
+        .values()
+        .filter_map(|later| {
+            let base = later.base.as_deref()?;
+            let earlier = attempts.get(base)?;
+            (earlier.position < later.position
+                && earlier.digest.is_some()
+                && earlier.digest == later.digest)
+                .then_some(base)
+        })
+        .collect();
     for (id, attempt) in &attempts {
         if answered.contains(id.as_str()) || !filter.selects(attempt.at_ms)? {
             continue;
         }
-        if finalize {
+        if finalize || resent.contains(id.as_str()) {
             out.push((attempt.position, ctx.attempt(id, attempt)));
         } else {
             pending.pending_requests += 1;

@@ -251,7 +251,7 @@ declares.
 | `api-request` | Optional. When present, the start of the request whose messages name it in `requestRef`, and `requested_effort` from `params.output_config.effort`. |
 | `assistant.effort` | `configured_effort`. `perTurnEffort` stays unmapped until its meaning is known, and `reported_effort` stays `null`. |
 | `tool_use` blocks | One tool call per `tool_use` ID, with `request_id` set to the request of the message that holds the block. A tool may start, and its result may be written, before the later blocks of its message. It is published with that request once its result exists, never before it, so a written tool always has its request; with `--finalize`, a tool without a result is published with status `unknown`. |
-| `api-request` that no message names | An attempt with unknown usage and status `incomplete`, published with `--finalize`. Only evidence that names the attempt makes it `failed` or `cancelled`; a later attempt for the same turn, or a `system` record with `subtype = api_error` before it, names no attempt and proves no outcome. |
+| `api-request` that no message names | An attempt with unknown usage and status `incomplete`, published once it is resent or with `--finalize`. A resend is a later `api-request` whose `base` is the attempt's `id` and whose `requestDigest` equals the attempt's: the harness sends the same request again and stops waiting for the attempt. In the transcripts behind this contract, no response follows an attempt after its resend. A resend completes the attempt but proves no outcome. Only evidence that names the attempt makes it `failed` or `cancelled`; a later attempt that is not a resend, or a `system` record with `subtype = api_error` before it, names no attempt and proves no outcome. |
 | `assistant` with `isApiErrorMessage` or model `<synthetic>` | Not a request: the harness wrote it in place of a response, so no API call produced it. |
 | `cost-state` | Not imported. It holds running totals of the process since `startTime`, and also counts calls the transcript does not record. Whether a resumed session starts the totals again depends on how it resumes: the samples behind this contract started again, while upstream reports keep the same `startTime` after a normal exit and `--resume`. Either way the totals do not follow requests. |
 
@@ -355,7 +355,10 @@ the later one. The log is never copied or truncated to mark a Run.
   follow its request, so one unit can be published in parts by successive
   imports of its range, but a result written before the message is
   complete waits with it: until then the unit counts one pending request
-  and one pending tool. `--finalize` keeps its meaning: the file has
+  and one pending tool. An unanswered attempt is complete once its resend
+  is written, so only the last attempt of a chain of resends stays pending
+  while the session grows; the attempt keeps its own start point, whichever
+  range holds its resend. `--finalize` keeps its meaning: the file has
   stopped growing, and every selected unit is published in full. Without
   bounds as with them, preview and import report the selected units still
   pending as `pending_requests` and `pending_tools`.
@@ -487,6 +490,12 @@ Acceptance for the adapter:
 - An attempt with evidence that names its failure, an attempt with only its
   `api-request`, and a request that succeeds after a retry give a `failed`
   attempt, an `incomplete` attempt and one succeeded request.
+- An attempt followed by its resend is published as an `incomplete`
+  attempt without `--finalize`, the same record that `--finalize` gives,
+  and its range holds it even when the resend falls in the next range. In
+  a chain of unanswered resends, only the last attempt stays pending. A
+  later `api-request` with another `requestDigest`, with a `base` that
+  names another attempt, or without a digest leaves the attempt pending.
 - A transcript with and without `api-request` records is read as a
   transcript. A stream-json log and a Codex CLI, Codex Desktop or
   Antigravity log fail with `unsupported_claude_code_log`, in preview and

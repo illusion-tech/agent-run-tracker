@@ -908,3 +908,119 @@ fn reasoning_that_fills_the_exact_output_is_exact() {
         assert_eq!(t.reasoning, expected, "reasoning {reasoning}");
     }
 }
+
+/// An `api-request` that continues `base` and sends the request `digest`.
+fn sent(session: &str, id: &str, base: Option<&str>, digest: &str, offset: u32) -> Value {
+    let mut record = api(session, id, offset);
+    record["base"] = json!(base);
+    record["requestDigest"] = json!(digest);
+    record
+}
+
+fn attempt_status(events: &[EventEnvelope], id: &str) -> Option<RunStatus> {
+    events.iter().find_map(|e| match &e.payload {
+        EventPayload::RequestCompleted { status, .. }
+            if e.native_event_id.as_deref() == Some(id) =>
+        {
+            Some(*status)
+        }
+        _ => None,
+    })
+}
+
+/// Attempt `A1` gets no response and is resent as `A2`, which message `M`
+/// answers.
+fn a_resent_attempt() -> Vec<Value> {
+    vec![
+        sent("S", "A1", Some("P"), "D", S58),
+        sent("S", "A2", Some("A1"), "D", S00 + 1),
+        reply("S", "M", "A2", S00 + 2, None),
+        progress("S", S00 + 3),
+    ]
+}
+
+#[test]
+fn a_resent_attempt_is_published_without_finalize() {
+    let a = run(1);
+    let text = log(&a_resent_attempt());
+    let growing = parse(&a, &text, None, None, false);
+    assert_eq!(growing.pending, pending(0, 0));
+    assert_eq!(growing.events.len(), 2);
+    assert_eq!(
+        attempt_status(&growing.events, "A1"),
+        Some(RunStatus::Incomplete)
+    );
+    // The same record as a finalized import, so a later one adds nothing.
+    let stopped = parse(&a, &text, None, None, true);
+    assert_eq!(kinds(&growing.events), kinds(&stopped.events));
+    // Before the resend is written, the attempt is pending.
+    let cut = parse(&a, &log(&a_resent_attempt()[..1]), None, None, false);
+    assert!(cut.events.is_empty());
+    assert_eq!(cut.pending, pending(1, 0));
+}
+
+#[test]
+fn only_the_last_attempt_of_a_resend_chain_waits() {
+    let a = run(1);
+    let chain = vec![
+        sent("S", "A1", None, "D", S58),
+        sent("S", "A2", Some("A1"), "D", S00 + 1),
+        sent("S", "A3", Some("A2"), "D", S00 + 2),
+    ];
+    let open = parse(&a, &log(&chain), None, None, false);
+    assert_eq!(open.pending, pending(1, 0));
+    let mut published: Vec<_> = open
+        .events
+        .iter()
+        .filter_map(|e| e.native_event_id.clone())
+        .collect();
+    published.sort();
+    assert_eq!(published, ["A1", "A2"]);
+    let mut answered = chain;
+    answered.push(reply("S", "M", "A3", S00 + 3, None));
+    answered.push(progress("S", S00 + 4));
+    let done = parse(&a, &log(&answered), None, None, false);
+    assert_eq!(done.pending, pending(0, 0));
+    assert_eq!(done.events.len(), 3);
+}
+
+#[test]
+fn a_later_request_that_is_not_a_resend_proves_nothing() {
+    let a = run(1);
+    for later in [
+        // The next request of the turn sends a different request.
+        sent("S", "A2", Some("A1"), "E", S00 + 1),
+        // Another attempt with the same digest that does not continue it.
+        sent("S", "A2", Some("X"), "D", S00 + 1),
+    ] {
+        let records = vec![sent("S", "A1", None, "D", S58), later];
+        let parsed = parse(&a, &log(&records), None, None, false);
+        assert_eq!(parsed.pending, pending(2, 0));
+        assert!(parsed.events.is_empty());
+    }
+    // Without a digest nothing shows that the same request was sent.
+    let mut first = api("S", "A1", S58);
+    first["base"] = json!(null);
+    let mut second = api("S", "A2", S00 + 1);
+    second["base"] = json!("A1");
+    let parsed = parse(&a, &log(&[first, second]), None, None, false);
+    assert_eq!(parsed.pending, pending(2, 0));
+}
+
+#[test]
+fn a_resent_attempt_stays_with_the_range_of_its_start() {
+    let (a, b) = (run(1), run(2));
+    let text = log(&a_resent_attempt());
+    // A1 starts before T, its resend after it.
+    let earlier = parse(&a, &text, None, Some(T - 1), false);
+    assert_eq!(earlier.pending, pending(0, 0));
+    assert_eq!(earlier.events.len(), 1);
+    assert_eq!(
+        attempt_status(&earlier.events, "A1"),
+        Some(RunStatus::Incomplete)
+    );
+    let later = parse(&b, &text, Some(T), None, false);
+    assert_eq!(later.pending, pending(0, 0));
+    assert_eq!(later.events.len(), 1);
+    assert_eq!(attempt_status(&later.events, "A1"), None);
+}
