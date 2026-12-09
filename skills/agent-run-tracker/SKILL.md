@@ -71,8 +71,10 @@ unassigned. Choose `implementation`, `review`, `research`, `verification` or
    conflicting starts. On refusal, inspect status and ownership. Never bypass
    a lock or start again while activation or rollback is uncertain.
 3. For a new run, note the source session and starting log boundary locally.
-   For a Claude Code transcript, the boundary is the time of the prompt that
-   began the task, which comes before `art run start`.
+   For a Claude Code transcript, the boundary is the start of the task's
+   first request, which comes before `art run start`: the time of the prompt
+   that began the task, or, when one prompt serves several tasks, the
+   verified start of the task's first request.
    Start once and verify the returned ID and destination against the active run.
 
 ```sh

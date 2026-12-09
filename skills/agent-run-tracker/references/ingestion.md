@@ -36,18 +36,25 @@ share one boundary: the earlier Run's `$end` is the later Run's `$start`
 minus one.
 
 - `$start` is the start of the first request of this task, from the
-  transcript: the `timestamp` of the user prompt that began the task, the
-  starting log boundary noted before `art run start`. That request often
-  runs `art run start` itself, so it starts before `started_at_ms`. Use
-  `started_at_ms` only after confirming that ART started before the task's
-  first request.
-- `$end` is the millisecond time just before the next task's prompt, or
-  when this Run's work in the session stopped if no task follows yet.
+  transcript, the starting log boundary noted before `art run start`:
+  - the `timestamp` of the user prompt that began the task, when the task
+    has a prompt of its own;
+  - otherwise, such as when one prompt asks for several tasks with a Run
+    each, the start of the task's first request as verified in the
+    transcript: the `timestamp` of its `api-request`, or of the earliest
+    record of its message when it has none. A shared prompt's time would
+    select the earlier task's requests too.
+
+  That request often runs `art run start` itself, so it starts before
+  `started_at_ms`. Use `started_at_ms` only after confirming that ART
+  started before the task's first request.
+- `$end` is the next Run's `$start` minus one, or when this Run's work in
+  the session stopped if no task follows yet.
 
 A request belongs to the Run whose range holds its start, whenever its
 reply and tool results are written. A lower bound set too late drops the
 task's first requests without any pending count to show it, so stop if the
-task's first prompt cannot be found.
+task's first request cannot be told apart from the previous task's.
 
 ```sh
 art --json ingest inspect claude-code --file "$log" --since-ms "$start" --until-ms "$end"

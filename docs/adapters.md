@@ -242,12 +242,16 @@ declares.
   its last terminal record. A record without `stop_reason` is a snapshot,
   and its usage is only a lower bound. Every record's usage is a lower
   bound of the message's, so the observed usage is the largest value each
-  field states among its records. When the last terminal record states no
-  usage, an earlier terminal record does not stand for it: the request
-  has no exact usage, only the observed lower bound, with
-  `gap_reason = "missing_terminal_usage"`, or `missing_usage` when no
-  record states usage. The message has still ended, so it completes as
-  any other.
+  field states among its records, raised where a subset exceeds the field
+  that holds it (output is at least its reasoning). The usage is exact
+  only when the last terminal record states every observed field with the
+  observed value. Otherwise an earlier terminal record does not stand for
+  it, and the request has no exact usage, only the observed lower bound
+  in every field: `gap_reason = "missing_terminal_usage"` when the last
+  terminal record leaves out a field that a record states, including no
+  usage at all, `terminal_usage_conflict` when it states less than a
+  record did, and `missing_usage` when no record states usage. The
+  message has still ended, so it completes as any other.
 - **Completion**: a message is complete once it has a terminal record and a
   record that carries `sessionId` and is not one of its blocks or one of
   its tool results follows its last block; a record without `sessionId`
