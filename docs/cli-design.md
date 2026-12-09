@@ -292,7 +292,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 ### Log Ingestion (`art ingest`)
 
 - `art ingest codex --file <PATH> [--run <RUN_ID>] [--execution-id <ID>] [--producer-id <ID>] [--counter-start <STR>] [--source-anchor <ID>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
-- `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--finalize] [--year-month <YYYY-MM>]`
+- `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
   - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). The producer ID is provenance only: it never enters an event identity or counter stream, and a replay under another producer is a duplicate.
   - `--source-anchor` names the upstream conversation, thread or session when the log does not. Event identity derives from that anchor (published only as a digest) or from native event IDs, so importing a copy from another path or machine is idempotent. An anchor that contradicts the log fails validation.
@@ -307,7 +307,9 @@ Both Codex commands identify the `source`. A nonempty unrecognized or mixed
 log fails validation with exit code 2. A recognized log with no completed
 events can succeed. Desktop supports inclusive ordinal bounds and
 `--finalize`. The CLI format rejects these options and uses `--execution-id`
-and `--counter-start`. Antigravity uses step/time bounds.
+and `--counter-start`. Antigravity uses step/time bounds. Claude Code uses
+inclusive time bounds on the start of each request; see
+[Range import](adapters.md#range-import).
 See [Desktop import and replay](adapters.md#codex-desktop) for the range,
 baseline and pending-tool rules.
 
