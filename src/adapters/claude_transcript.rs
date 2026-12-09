@@ -164,6 +164,11 @@ struct Message {
     /// The largest value each usage field states among its records: what
     /// the message is known to have used at least.
     observed: Option<NormalizedUsage>,
+    /// The first usage among its records that contradicts itself. Only a
+    /// selected message fails the import on it: a range that leaves the
+    /// message out, such as the records a continued session carries over
+    /// from the previous one, is not held to them.
+    contradiction: Option<String>,
     model: Option<String>,
     request_ref: Option<String>,
     configured_effort: Option<String>,
@@ -390,7 +395,9 @@ pub fn parse_with_filter(
                 message.terminated |= terminal;
                 let usage = usage_of(record);
                 if let Some((usage, _)) = &usage {
-                    usage.validate_subset_invariants()?;
+                    if let Err(err) = usage.validate_subset_invariants() {
+                        message.contradiction.get_or_insert(err);
+                    }
                     message.observed = Some(at_least(
                         message
                             .observed
@@ -509,6 +516,11 @@ pub fn parse_with_filter(
     for (id, message) in &messages {
         if !selected[id.as_str()] {
             continue;
+        }
+        if let Some(err) = &message.contradiction {
+            return Err(format!(
+                "消息 {id} 的用量自相矛盾：{err}。续接会话会沿用上一会话末尾的记录，若它是其中之一，请以本会话自己写入的首条提示为起点带范围导入 (contradicted_usage)"
+            ));
         }
         // Completion is evidence that the message ended, apart from what it
         // states about usage: a terminal record without usage completes it,
