@@ -527,6 +527,7 @@ fn read_jsonl(
                     run_id: run_id.to_string(),
                     recorded_at_ms: ts,
                     payload: EventPayload::RequestCompleted {
+                        observed_usage: None,
                         request_id: key.entity(run_id),
                         native_message_id: None,
                         raw_model_id: raw_model,

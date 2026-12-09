@@ -229,44 +229,40 @@ fn raw_of(usage: &NormalizedUsage) -> Value {
     })
 }
 
-/// The larger value of each field, closed under the subset invariants: every
-/// record of a message states a lower bound of what it used, and a lower
-/// bound of a subset is one of the field that holds it.
+/// The larger value of each field as disclosed: every record of a message
+/// states a lower bound of what it used. The constraints between fields are
+/// left to the projection (`usage::Bounds::close`).
 fn at_least(a: &NormalizedUsage, b: &NormalizedUsage) -> NormalizedUsage {
     let max = |x: Option<u64>, y: Option<u64>| x.max(y);
-    let mut merged = NormalizedUsage {
+    NormalizedUsage {
         input_tokens: max(a.input_tokens, b.input_tokens),
         uncached_input_tokens: max(a.uncached_input_tokens, b.uncached_input_tokens),
         cache_read_input_tokens: max(a.cache_read_input_tokens, b.cache_read_input_tokens),
         cache_write_input_tokens: max(a.cache_write_input_tokens, b.cache_write_input_tokens),
         output_tokens: max(a.output_tokens, b.output_tokens),
         reasoning_output_tokens: max(a.reasoning_output_tokens, b.reasoning_output_tokens),
-    };
-    // Reasoning is a subset of output. The transcript states no input
-    // total, so no input subset needs closing.
-    if merged.output_tokens.is_some() {
-        merged.output_tokens = merged.output_tokens.max(merged.reasoning_output_tokens);
     }
-    debug_assert!(merged.input_tokens.is_none());
-    merged
+}
+
+/// Whether `usage` states any value.
+fn states_any(usage: &NormalizedUsage) -> bool {
+    crate::usage::fields(usage).iter().any(Option::is_some)
 }
 
 /// Whether `stated` gives a value for every field that `observed` holds.
 fn states_every_field(stated: &NormalizedUsage, observed: &NormalizedUsage) -> bool {
-    let fields = |u: &NormalizedUsage| {
-        [
-            u.input_tokens,
-            u.uncached_input_tokens,
-            u.cache_read_input_tokens,
-            u.cache_write_input_tokens,
-            u.output_tokens,
-            u.reasoning_output_tokens,
-        ]
-    };
-    fields(stated)
+    crate::usage::fields(stated)
         .iter()
-        .zip(fields(observed))
+        .zip(crate::usage::fields(observed))
         .all(|(s, o)| o.is_none() || s.is_some())
+}
+
+/// Whether `stated` gives a field a smaller value than a record did.
+fn states_less(stated: &NormalizedUsage, observed: &NormalizedUsage) -> bool {
+    crate::usage::fields(stated)
+        .iter()
+        .zip(crate::usage::fields(observed))
+        .any(|(s, o)| matches!((s, o), (Some(s), Some(o)) if s < &o))
 }
 
 fn text(record: &Value, path: &[&str]) -> Option<String> {
@@ -594,28 +590,33 @@ impl Context<'_> {
     fn request(&self, id: &str, message: &Message, attempt: Option<&Attempt>) -> EventEnvelope {
         let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message(id.to_owned()));
         let mut gaps = Vec::new();
-        let (usage, raw) = match (&message.terminal, &message.observed) {
-            // The last terminal record states every field as observed: its
-            // usage is exact.
-            (Some(terminal), Some(observed)) if &terminal.0 == observed => terminal.clone(),
-            // What the records state is only a lower bound, field by field:
-            // the message had not ended, its last terminal record leaves out
-            // a field that a record states, or states less than one did.
-            (terminal, Some(observed)) => {
-                gaps.push(match terminal {
-                    _ if !message.terminated => "missing_terminal_record",
-                    Some((terminal, _)) if states_every_field(terminal, observed) => {
-                        "terminal_usage_conflict"
-                    }
-                    _ => "missing_terminal_usage",
-                });
-                (observed.clone(), raw_of(observed))
-            }
-            // A terminal record with usage is also observed, so no record
-            // states usage.
-            (_, None) => {
+        // `usage` is what the last terminal record discloses, each field it
+        // states exact; `observed_usage` keeps what any record states at
+        // least, field by field, when that is more. A usage object without
+        // any value is no evidence of usage.
+        let observed = message.observed.as_ref().filter(|o| states_any(o));
+        let (usage, raw, observed_usage) = match observed {
+            None => {
                 gaps.push("missing_usage");
-                (NormalizedUsage::default(), Value::Null)
+                (NormalizedUsage::default(), Value::Null, None)
+            }
+            Some(observed) => {
+                let (stated, raw) = message
+                    .terminal
+                    .clone()
+                    .unwrap_or((NormalizedUsage::default(), Value::Null));
+                if !message.terminated {
+                    gaps.push("missing_terminal_record");
+                } else {
+                    if !states_every_field(&stated, observed) {
+                        gaps.push("missing_terminal_usage");
+                    }
+                    if states_less(&stated, observed) {
+                        gaps.push("terminal_usage_conflict");
+                    }
+                }
+                let more = (&stated != observed).then(|| Box::new(observed.clone()));
+                (stated, raw, more)
             }
         };
         let started_at_ms = attempt.and_then(|a| a.at_ms);
@@ -655,6 +656,7 @@ impl Context<'_> {
                 run_duration_ms: None,
                 run_api_duration_ms: None,
                 usage,
+                observed_usage,
                 raw_usage: (!raw.is_null()).then(|| Box::new(raw)),
                 cost_usd: None,
                 cost_basis: None,
@@ -700,6 +702,7 @@ impl Context<'_> {
                 run_duration_ms: None,
                 run_api_duration_ms: None,
                 usage: NormalizedUsage::default(),
+                observed_usage: None,
                 raw_usage: None,
                 cost_usd: None,
                 cost_basis: None,

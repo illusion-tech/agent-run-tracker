@@ -240,18 +240,22 @@ declares.
 - **Terminal evidence**: a record of the message that states a non-null
   `stop_reason` is terminal, and the usage of the message is the usage of
   its last terminal record. A record without `stop_reason` is a snapshot,
-  and its usage is only a lower bound. Every record's usage is a lower
-  bound of the message's, so the observed usage is the largest value each
-  field states among its records, raised where a subset exceeds the field
-  that holds it (output is at least its reasoning). The usage is exact
-  only when the last terminal record states every observed field with the
-  observed value. Otherwise an earlier terminal record does not stand for
-  it, and the request has no exact usage, only the observed lower bound
-  in every field: `gap_reason = "missing_terminal_usage"` when the last
-  terminal record leaves out a field that a record states, including no
-  usage at all, `terminal_usage_conflict` when it states less than a
-  record did, and `missing_usage` when no record states usage. The
-  message has still ended, so it completes as any other.
+  and its usage is only a lower bound. The request's `usage` is what the
+  last terminal record discloses, each field it states exact. Every
+  record's usage is a lower bound of the message's, so when the records
+  state more than that, `observed_usage` holds the largest value each field
+  states among them, as disclosed; the projection takes every field's
+  lower bound from it and derives across fields (`usage::Bounds::close`),
+  so the record never holds a value it did not see. Each field is decided
+  on its own: a field the last terminal record states stays exact beside a
+  field it leaves out. Gaps name what is missing:
+  `missing_terminal_usage` when the last terminal record leaves out a
+  field that a record states, including no usage at all;
+  `terminal_usage_conflict` when it states a field below what a record
+  stated, whose exact value the projection then withdraws; both when both
+  hold; and `missing_usage` when no record states any value, a usage
+  object without values included. The message has still ended, so it
+  completes as any other.
 - **Completion**: a message is complete once it has a terminal record and a
   record that carries `sessionId` and is not one of its blocks or one of
   its tool results follows its last block; a record without `sessionId`
@@ -260,7 +264,8 @@ declares.
   published: a message with a terminal record as when a later record had
   followed it, with the usage of its last terminal record and the end of
   its last block; a message without one as a partial request whose usage
-  is the observed lower bound, with `gap_reason = "missing_terminal_record"`. The request is therefore the same
+  is known only as lower bounds: no exact field, and its records' values
+  in `observed_usage`, with `gap_reason = "missing_terminal_record"`. The request is therefore the same
   however the log is cut, whether the engine writes the blocks of a message
   together or one by one. Supported engines write them together after the
   message ends, every block terminal and with the same usage, but that is

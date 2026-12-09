@@ -24,7 +24,7 @@ use crate::schema::{
     Completeness, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
     MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION, has_declared_usage_gap,
 };
-use crate::usage::{self, Bounds, FIELDS, Semantics};
+use crate::usage::{self, Bounds, Semantics};
 
 /// The one admission of a record into the projection, for records of this
 /// business repository and context records alike.
@@ -226,7 +226,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 20;
+const CACHE_SCHEMA_VERSION: u32 = 21;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -1072,6 +1072,7 @@ impl TelemetryDb {
                 run_api_duration_ms,
                 run_duration_ms,
                 usage,
+                observed_usage,
                 cost_usd,
                 counter_stream,
                 provenance,
@@ -1115,7 +1116,10 @@ impl TelemetryDb {
                     // else when it was written. A start alone bounds the
                     // end from below only, so it leaves the end unknown.
                     ended_at_ms: ended_at_ms.or(event.recorded_at_ms),
-                    bounds: Bounds::disclosed(usage),
+                    bounds: observed_usage.as_ref().map_or_else(
+                        || Bounds::disclosed(usage),
+                        |observed| Bounds::disclosed(usage).at_least(&Bounds::disclosed(observed)),
+                    ),
                     metadata_revision: desktop_request_identity(event)
                         .map_or(0, |(_, revision)| revision),
                 };
@@ -1259,15 +1263,6 @@ impl TelemetryDb {
     /// Insert a request, or apply a later metadata revision of it.
     fn upsert_request(&self, fact: &RequestFact) -> Result<(), String> {
         let mut fact = fact.clone();
-        // A transcript message without a terminal record had not ended, and
-        // one whose last terminal record states no usage gives no final
-        // value: its values are only observed, lower bounds.
-        if fact.is_snapshot() {
-            for i in 0..FIELDS {
-                fact.bounds.lower[i] = fact.bounds.lower[i].max(fact.bounds.exact[i]);
-                fact.bounds.exact[i] = None;
-            }
-        }
         let (bounds, conflicts) = fact.bounds.close(Semantics::of(&fact.source));
         if !conflicts.is_empty() {
             // The record states fields that contradict each other.
@@ -2390,21 +2385,6 @@ struct RequestFact {
 }
 
 impl RequestFact {
-    /// Whether the record states a transcript message that had not ended,
-    /// or whose last terminal record does not state its exact usage
-    /// (adapters section 1.2): its usage is a lower bound.
-    fn is_snapshot(&self) -> bool {
-        self.source == crate::identity::CLAUDE_TRANSCRIPT
-            && self.gaps().iter().any(|g| {
-                matches!(
-                    g.as_str(),
-                    "missing_terminal_record"
-                        | "missing_terminal_usage"
-                        | "terminal_usage_conflict"
-                )
-            })
-    }
-
     fn gaps(&self) -> Vec<String> {
         self.gap_reason
             .iter()

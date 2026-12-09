@@ -422,6 +422,7 @@ pub fn parse_antigravity_jsonl_with_filter(
                     run_id: run_id.to_string(),
                     recorded_at_ms: planner_ended_at_ms.or(planner_started_at_ms),
                     payload: EventPayload::RequestCompleted {
+                        observed_usage: None,
                         request_id: request_id.clone(),
                         // Antigravity 转录无跨文件全局原生消息 ID，保持 None 以依赖
                         // (run_id, request_id) / ingest_event_id 独立身份，避免多来源同 step_index 碰撞。

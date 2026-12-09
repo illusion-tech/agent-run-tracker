@@ -66,6 +66,7 @@ const RECORD_RULES: &[RecordRule] = &[
     identity_anchor,
     counter_stream_anchor,
     counter_shape,
+    observed_usage_shape,
     native_binding,
     entity_binding,
     record_kind,
@@ -290,6 +291,23 @@ fn counter_shape(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Vio
     };
     if let Some(message) = broken {
         out.push(Violation::new("counter_stream_shape", message));
+    }
+}
+
+/// Observed lower bounds belong to a delta record; a cumulative reading is
+/// attributed by its counter stream, which reads only `usage`.
+fn observed_usage_shape(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {
+    if let EventPayload::RequestCompleted {
+        observed_usage: Some(_),
+        provenance,
+        ..
+    } = &event.payload
+        && provenance.metric_mode != MetricMode::Delta
+    {
+        out.push(Violation::new(
+            "observed_usage_shape",
+            "只有 delta 记录可以带 observed_usage",
+        ));
     }
 }
 
