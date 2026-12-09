@@ -2391,14 +2391,18 @@ struct RequestFact {
 
 impl RequestFact {
     /// Whether the record states a transcript message that had not ended,
-    /// or whose last terminal record states no usage (adapters section
-    /// 1.2): its usage is a lower bound.
+    /// or whose last terminal record does not state its exact usage
+    /// (adapters section 1.2): its usage is a lower bound.
     fn is_snapshot(&self) -> bool {
         self.source == crate::identity::CLAUDE_TRANSCRIPT
-            && self
-                .gaps()
-                .iter()
-                .any(|g| g == "missing_terminal_record" || g == "missing_terminal_usage")
+            && self.gaps().iter().any(|g| {
+                matches!(
+                    g.as_str(),
+                    "missing_terminal_record"
+                        | "missing_terminal_usage"
+                        | "terminal_usage_conflict"
+                )
+            })
     }
 
     fn gaps(&self) -> Vec<String> {

@@ -229,18 +229,44 @@ fn raw_of(usage: &NormalizedUsage) -> Value {
     })
 }
 
-/// The larger value of each field: every record of a message states a lower
-/// bound of what it used.
+/// The larger value of each field, closed under the subset invariants: every
+/// record of a message states a lower bound of what it used, and a lower
+/// bound of a subset is one of the field that holds it.
 fn at_least(a: &NormalizedUsage, b: &NormalizedUsage) -> NormalizedUsage {
     let max = |x: Option<u64>, y: Option<u64>| x.max(y);
-    NormalizedUsage {
+    let mut merged = NormalizedUsage {
         input_tokens: max(a.input_tokens, b.input_tokens),
         uncached_input_tokens: max(a.uncached_input_tokens, b.uncached_input_tokens),
         cache_read_input_tokens: max(a.cache_read_input_tokens, b.cache_read_input_tokens),
         cache_write_input_tokens: max(a.cache_write_input_tokens, b.cache_write_input_tokens),
         output_tokens: max(a.output_tokens, b.output_tokens),
         reasoning_output_tokens: max(a.reasoning_output_tokens, b.reasoning_output_tokens),
+    };
+    // Reasoning is a subset of output. The transcript states no input
+    // total, so no input subset needs closing.
+    if merged.output_tokens.is_some() {
+        merged.output_tokens = merged.output_tokens.max(merged.reasoning_output_tokens);
     }
+    debug_assert!(merged.input_tokens.is_none());
+    merged
+}
+
+/// Whether `stated` gives a value for every field that `observed` holds.
+fn states_every_field(stated: &NormalizedUsage, observed: &NormalizedUsage) -> bool {
+    let fields = |u: &NormalizedUsage| {
+        [
+            u.input_tokens,
+            u.uncached_input_tokens,
+            u.cache_read_input_tokens,
+            u.cache_write_input_tokens,
+            u.output_tokens,
+            u.reasoning_output_tokens,
+        ]
+    };
+    fields(stated)
+        .iter()
+        .zip(fields(observed))
+        .all(|(s, o)| o.is_none() || s.is_some())
 }
 
 fn text(record: &Value, path: &[&str]) -> Option<String> {
@@ -369,10 +395,13 @@ pub fn parse_with_filter(
                 let usage = usage_of(record);
                 if let Some((usage, _)) = &usage {
                     usage.validate_subset_invariants()?;
-                    message.observed = Some(match message.observed.take() {
-                        Some(seen) => at_least(&seen, usage),
-                        None => usage.clone(),
-                    });
+                    message.observed = Some(at_least(
+                        message
+                            .observed
+                            .as_ref()
+                            .unwrap_or(&NormalizedUsage::default()),
+                        usage,
+                    ));
                 }
                 if terminal {
                     message.terminal = usage;
@@ -566,18 +595,25 @@ impl Context<'_> {
         let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message(id.to_owned()));
         let mut gaps = Vec::new();
         let (usage, raw) = match (&message.terminal, &message.observed) {
-            (Some(terminal), _) => terminal.clone(),
-            // What the records state is only a lower bound: the message had
-            // not ended, or its last terminal record states no usage.
-            (None, Some(observed)) => {
-                gaps.push(if message.terminated {
-                    "missing_terminal_usage"
-                } else {
-                    "missing_terminal_record"
+            // The last terminal record states every field as observed: its
+            // usage is exact.
+            (Some(terminal), Some(observed)) if &terminal.0 == observed => terminal.clone(),
+            // What the records state is only a lower bound, field by field:
+            // the message had not ended, its last terminal record leaves out
+            // a field that a record states, or states less than one did.
+            (terminal, Some(observed)) => {
+                gaps.push(match terminal {
+                    _ if !message.terminated => "missing_terminal_record",
+                    Some((terminal, _)) if states_every_field(terminal, observed) => {
+                        "terminal_usage_conflict"
+                    }
+                    _ => "missing_terminal_usage",
                 });
                 (observed.clone(), raw_of(observed))
             }
-            (None, None) => {
+            // A terminal record with usage is also observed, so no record
+            // states usage.
+            (_, None) => {
                 gaps.push("missing_usage");
                 (NormalizedUsage::default(), Value::Null)
             }

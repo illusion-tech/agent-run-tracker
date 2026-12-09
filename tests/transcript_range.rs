@@ -627,3 +627,117 @@ fn a_last_terminal_record_without_usage_leaves_only_a_lower_bound() {
         gap_of(event)
     );
 }
+
+/// A block of message A that states `usage` as written, or none.
+fn block_with(uuid: &str, offset: u32, stop: Option<&str>, usage: Option<Value>) -> Value {
+    let mut record = block_of(uuid, offset, stop, None);
+    if let Some(usage) = usage {
+        record["message"]["usage"] = usage;
+    }
+    record
+}
+
+/// Preview, write and rebuild one message A: its request's gap and usage,
+/// and the Task report built from the JSONL.
+fn through_the_store(label: &str, blocks: Vec<Value>) -> (String, Value, TaskSummary) {
+    let r = run(1);
+    let root = temp(label);
+    append(&root, "demo", &r, &[started(&r, "t")]).unwrap();
+    let mut records = vec![api("S", "A-req", S58)];
+    records.extend(blocks);
+    records.push(progress("S", S00 + 9));
+    let parsed = parse(&r, &log(&records), None, None, false);
+    assert_eq!((parsed.events.len(), parsed.pending), (1, pending(0, 0)));
+    let EventPayload::RequestCompleted { usage, .. } = &parsed.events[0].payload else {
+        panic!("{:?}", parsed.events[0]);
+    };
+    let usage = serde_json::to_value(usage).unwrap();
+    let gap = gap_of(&parsed.events[0]);
+    append(&root, "demo", &r, &parsed.events).unwrap();
+    let summary = report(&root, "t");
+    let _ = std::fs::remove_dir_all(&root);
+    (gap, usage, summary)
+}
+
+/// A last terminal record that states only some fields gives no exact
+/// usage; every field keeps the largest value a record stated.
+#[test]
+fn a_last_terminal_record_with_some_fields_keeps_every_lower_bound() {
+    let snapshot = json!({"input_tokens": 11, "cache_read_input_tokens": 2,
+                          "cache_creation_input_tokens": 1, "output_tokens": 7});
+    let (gap, usage, s) = through_the_store(
+        "range-some-fields",
+        vec![
+            block_with("A-1", S00, None, Some(snapshot.clone())),
+            block_with(
+                "A-2",
+                S00 + 1,
+                Some("end_turn"),
+                Some(json!({"output_tokens": 9})),
+            ),
+        ],
+    );
+    assert!(gap.contains("missing_terminal_usage"), "{gap}");
+    assert_eq!(
+        (
+            usage["uncached_input_tokens"].clone(),
+            usage["output_tokens"].clone()
+        ),
+        (json!(11), json!(9))
+    );
+    assert_eq!((s.input_tokens, s.observed_input_tokens), (None, Some(14)));
+    assert_eq!((s.output_tokens, s.observed_output_tokens), (None, Some(9)));
+    // `usage: {}` states no field: the earlier values stay lower bounds.
+    let (gap, _, s) = through_the_store(
+        "range-empty-usage",
+        vec![
+            block_with("A-1", S00, None, Some(snapshot.clone())),
+            block_with("A-2", S00 + 1, Some("end_turn"), Some(json!({}))),
+        ],
+    );
+    assert!(gap.contains("missing_terminal_usage"), "{gap}");
+    assert_eq!(
+        (s.observed_input_tokens, s.observed_output_tokens),
+        (Some(14), Some(7))
+    );
+    // A last terminal record that states less than a record did keeps the
+    // lower bound and names the conflict.
+    let mut less = snapshot.clone();
+    less["output_tokens"] = json!(5);
+    let (gap, _, s) = through_the_store(
+        "range-less",
+        vec![
+            block_with("A-1", S00, None, Some(snapshot)),
+            block_with("A-2", S00 + 1, Some("end_turn"), Some(less)),
+        ],
+    );
+    assert!(gap.contains("terminal_usage_conflict"), "{gap}");
+    assert_eq!((s.output_tokens, s.observed_output_tokens), (None, Some(7)));
+}
+
+/// Snapshots that each hold the subset invariants merge into a lower bound
+/// that holds them too: reasoning 7 makes output at least 7.
+#[test]
+fn merged_lower_bounds_keep_reasoning_within_output() {
+    let first = json!({"input_tokens": 1, "cache_read_input_tokens": 0,
+                       "cache_creation_input_tokens": 0, "output_tokens": 3,
+                       "output_tokens_details": {"thinking_tokens": 1}});
+    let second = json!({"output_tokens_details": {"thinking_tokens": 7}});
+    let (gap, usage, s) = through_the_store(
+        "range-reasoning",
+        vec![
+            block_with("A-1", S00, None, Some(first)),
+            block_with("A-2", S00 + 1, None, Some(second)),
+            block_with("A-3", S00 + 2, Some("end_turn"), None),
+        ],
+    );
+    assert!(gap.contains("missing_terminal_usage"), "{gap}");
+    assert_eq!(
+        (
+            usage["output_tokens"].clone(),
+            usage["reasoning_output_tokens"].clone()
+        ),
+        (json!(7), json!(7))
+    );
+    assert_eq!((s.output_tokens, s.observed_output_tokens), (None, Some(7)));
+}
