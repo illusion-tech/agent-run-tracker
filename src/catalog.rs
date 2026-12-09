@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 7;
+const CATALOG_VERSION: u32 = 8;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -804,6 +804,31 @@ mod tests {
             change(&mut value);
             value.to_string()
         };
+        let ended = serde_json::json!({
+            "schema_version": 2,
+            "ingest_event_id": format!("art_cli:{run}:run_ended"),
+            "native_event_id": null,
+            "run_id": run,
+            "recorded_at_ms": 10,
+            "event_type": "run_ended",
+            "status": "succeeded",
+            "ended_at_ms": 10,
+            "run_wall_time_ms": 9,
+            "known_wait_time_ms": null,
+            "provenance": {
+                "source": "art_cli",
+                "producer_instance_id": run,
+                "metric_mode": "delta",
+                "scope": "run_self",
+                "completeness": "complete",
+                "adapter_version": "test"
+            }
+        });
+        let with_ended = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = ended.clone();
+            change(&mut value);
+            value.to_string()
+        };
         let cases = [
             ("reading", reading.to_string()),
             (
@@ -824,6 +849,19 @@ mod tests {
                     v["counter_stream"]["source"] = "claude_code_otel".into();
                 }),
             ),
+            ("run ended", ended.to_string()),
+            (
+                "run ended, removed nulls",
+                with_ended(&|v| {
+                    for key in ["usage_summary", "raw_usage", "cost_usd", "cost_basis"] {
+                        v[key] = serde_json::Value::Null;
+                    }
+                }),
+            ),
+            (
+                "run ended, removed summary",
+                with_ended(&|v| v["usage_summary"] = serde_json::json!({"input_tokens": 1})),
+            ),
             ("identity only", r#"{"ingest_event_id":"X"}"#.to_owned()),
             ("not JSON", "{".to_owned()),
         ];
@@ -832,7 +870,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            7,
+            8,
             vec![
                 (
                     "reading",
@@ -849,6 +887,18 @@ mod tests {
                 (
                     "retired reading",
                     "claims=[id:claude_code_otel:id:e1] anchors=[] streams=[] unclassified=false",
+                ),
+                (
+                    "run ended",
+                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:run_ended] anchors=[] streams=[] unclassified=false",
+                ),
+                (
+                    "run ended, removed nulls",
+                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:run_ended] anchors=[] streams=[] unclassified=false",
+                ),
+                (
+                    "run ended, removed summary",
+                    "claims=[] anchors=[] streams=[] unclassified=true",
                 ),
                 (
                     "identity only",
@@ -870,6 +920,68 @@ mod tests {
             (expected.0, expected_table),
             "the catalog derives other results: raise CATALOG_VERSION"
         );
+    }
+
+    /// A catalog of version 7 indexed a `run_ended` with a usage summary as
+    /// readable, and keeps that entry for the unchanged file. After the
+    /// upgrade neither a reader nor a writer may use it.
+    #[test]
+    fn a_version_7_entry_for_a_removed_run_ended_field_is_never_used() {
+        use super::{CATALOG_FILE, Catalog, Fingerprint, StreamView};
+        let root = std::env::temp_dir().join(format!(
+            "art-catalog-upgrade-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = root.join(".art");
+        std::fs::create_dir_all(&state).unwrap();
+        let run = crate::run_id::encode_run_id(1_800_000_000_001, [1; 10]).unwrap();
+        let file = crate::layout::repos_dir(&root)
+            .join("demo")
+            .join("runs")
+            .join("2026-12")
+            .join(format!("{run}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let line = |extra: &str| {
+            format!(
+                r#"{{"schema_version":2,"ingest_event_id":"art_cli:{run}:run_ended","native_event_id":null,"run_id":"{run}","recorded_at_ms":10,"event_type":"run_ended","status":"succeeded","ended_at_ms":10,"run_wall_time_ms":9,"known_wait_time_ms":null,{extra}"provenance":{{"source":"art_cli","producer_instance_id":"{run}","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"test"}}}}"#
+            ) + "
+"
+        };
+        std::fs::write(&file, line("")).unwrap();
+        assert!(Catalog::open_complete(&root, &state).is_ok());
+        // The same bytes as an earlier version indexed them: a summary that
+        // no report reads, entered as readable under the file's fingerprint.
+        std::fs::write(&file, line(r#""usage_summary":{"input_tokens":1},"#)).unwrap();
+        let stale = |version: u32| {
+            let print = Fingerprint::of(&std::fs::File::open(&file).unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(state.join(CATALOG_FILE)).unwrap();
+            // The catalog holds this one file.
+            let changed = conn
+                .execute(
+                    "UPDATE files SET len = ?1, mtime_ns = ?2, file_id = ?3, changed_ns = ?4,
+                        unclassified = NULL",
+                    rusqlite::params![print.len, print.mtime_ns, print.file_id, print.changed_ns],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            conn.pragma_update(None, "user_version", version).unwrap();
+        };
+        // The entry is trusted only by the version that wrote it.
+        stale(CATALOG_VERSION);
+        let (_, unreadable) = StreamView::read(&root, &state).unwrap();
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        stale(7);
+        assert!(StreamView::read(&root, &state).is_err());
+        let refused = Catalog::open_complete(&root, &state)
+            .err()
+            .unwrap()
+            .message();
+        assert!(refused.contains("已从 run_ended 移除"), "{refused}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
