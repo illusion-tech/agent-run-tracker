@@ -311,6 +311,23 @@ fn the_frozen_whitelist_adds_only_the_retired_model_id() {
             "{found:?}"
         );
     }
+    // A key added after the last version that wrote retired records is
+    // no part of their shape, whatever its value.
+    for value in [r#"{"output_tokens":7}"#, "null"] {
+        for line in [OTEL_DELTA, OTEL_READING] {
+            let newer = line.replacen(
+                r#""run_id""#,
+                &format!(r#""observed_usage":{value},"run_id""#),
+                1,
+            );
+            assert_ne!(newer, line);
+            let found = errors(&[&newer]);
+            assert!(
+                found.iter().any(|e| e.contains("observed_usage")),
+                "{found:?}"
+            );
+        }
+    }
     // `model_id` was a required string, and stays one.
     for broken in [
         OTEL_DELTA.replacen(r#""model_id":"claude","#, "", 1),
