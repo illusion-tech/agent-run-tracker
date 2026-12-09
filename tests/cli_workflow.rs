@@ -20,6 +20,8 @@ mod claude_range;
 mod codex_desktop;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
+#[path = "cli_workflow/run_restore.rs"]
+mod run_restore;
 #[path = "cli_workflow/schema_v2.rs"]
 mod schema_v2;
 #[path = "cli_workflow/validate.rs"]

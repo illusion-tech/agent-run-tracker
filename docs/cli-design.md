@@ -287,6 +287,11 @@ or if events were split across files. Never edit the pointer to bypass a check.
   - Completeness can be `complete` (the default even without an import), `partial` or `unknown`. Supply a non-sensitive gap reason for missing data.
   - `run_ended` records how the Run ended, never its usage or cost. Tokens and the estimated cost come from `art report task <TASK_ID>`, which adds them up from the records of the Task's Runs each time it is built; `report summary` gives cross-task counts and the model distribution, not tokens or cost.
 - `art run clear-ended <RUN_ID>` — clear the matching pointer of a verified ended run in this worktree.
+- `art run restore --run <RUN_ID> --year-month <YYYY-MM> --session <ID> --role <ROLE> --harness <ID> --harness-version <VER> --started-at-ms <MS> --ended-at-ms <MS> --status <STATUS> [--task <TASK_ID>] [--parent <RUN_ID>] [--base-oid <SHA>] [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>]`
+  - Rebuilds an ended Run under its original identity, so a Run whose records ART no longer reads keeps the ID that commit trailers and PR records name when it is collected again (architecture section 6.7).
+  - Creates the Run file and writes `run_started` and `run_ended` with the given values in one transaction; each event's `recorded_at_ms` is its start or end. It reads and writes no worktree pointer.
+  - Fails with exit code `2` and writes nothing when the Run file exists, when another Run file holds the same ID (`record_owned_by_other_run`) or when the end precedes the start.
+  - Requests, tools and commit links follow with `art ingest ... --run` and `art run link-commit --run`, as for any ended Run.
 - `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index.
 
 ### Log Ingestion (`art ingest`)

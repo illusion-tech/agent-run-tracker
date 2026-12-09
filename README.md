@@ -30,6 +30,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     link-commit            Link a Git commit OID (default: HEAD) to the active/specified run
     end                    End a run from its saved start (explicit --run keeps the pointer)
     clear-ended <RUN_ID>   Verify the saved end and release the matching worktree pointer
+    restore                Rebuild an ended Run under its original ID to collect it again
     list                   List runs (filterable by --task / --status)
   ingest
     codex                  Import Codex Desktop or CLI JSONL into the active/specified run

@@ -6,6 +6,7 @@
 //! - `2`：契约或公开脱敏校验失败
 
 mod run_end;
+mod run_restore;
 
 use std::borrow::Cow;
 use std::env;
@@ -301,6 +302,57 @@ enum RunCommand {
         /// 原记录的年月分桶。显式 --run 未传月份时使用当前 UTC 月。
         #[arg(long)]
         year_month: Option<String>,
+    },
+
+    /// 按原身份重建一个已结束的 Run，用于从私有上游日志重新采集 ART 不再读取的旧记录。
+    /// 新建 Run 文件并写入给定的 `run_started` 与 `run_ended`，不读写工作树指针；文件已存在时拒绝。
+    /// 之后用 `ingest --run` 与 `run link-commit --run` 补齐请求与提交关联。
+    Restore {
+        /// 原 Run ID。
+        #[arg(long)]
+        run: String,
+        /// 原 Run 的年月分桶（`YYYY-MM`）。
+        #[arg(long)]
+        year_month: String,
+        /// 原会话 ID。
+        #[arg(long)]
+        session: String,
+        /// 原工作项 ID。
+        #[arg(long)]
+        task: Option<String>,
+        /// 原运行角色。
+        #[arg(long, value_enum)]
+        role: CliRunRole,
+        /// 原 Harness 规范 ID。
+        #[arg(long)]
+        harness: String,
+        /// 原 Harness 版本号。
+        #[arg(long)]
+        harness_version: String,
+        /// 原父 Run ID。
+        #[arg(long)]
+        parent: Option<String>,
+        /// 原起点提交 OID。
+        #[arg(long)]
+        base_oid: Option<String>,
+        /// 原开始时间（Unix 毫秒）。
+        #[arg(long)]
+        started_at_ms: i64,
+        /// 原结束时间（Unix 毫秒），不得早于开始时间。
+        #[arg(long)]
+        ended_at_ms: i64,
+        /// 原终态。
+        #[arg(long, value_enum)]
+        status: CliRunStatus,
+        /// 采集完整度。
+        #[arg(long, value_enum, default_value_t = CliCompleteness::Complete)]
+        completeness: CliCompleteness,
+        /// 采集缺口原因。
+        #[arg(long)]
+        gap_reason: Option<String>,
+        /// 原已知等待耗时（毫秒）。
+        #[arg(long)]
+        known_wait_ms: Option<u64>,
     },
 
     /// 只清理已结束的活动运行指针。核对指定 ID 和原记录，不写入终态。
@@ -971,6 +1023,47 @@ fn handle_run(
                 run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
             }
         }
+
+        RunCommand::Restore {
+            run,
+            year_month,
+            session,
+            task,
+            role,
+            harness,
+            harness_version,
+            parent,
+            base_oid,
+            started_at_ms,
+            ended_at_ms,
+            status,
+            completeness,
+            gap_reason,
+            known_wait_ms,
+        } => run_restore::restore(
+            cwd,
+            cfg,
+            cli,
+            run_restore::Identity {
+                run_id: run,
+                year_month,
+                session_id: session,
+                task_id: task,
+                role: role.into(),
+                harness_id: harness,
+                harness_version,
+                parent_run_id: parent,
+                base_oid,
+                started_at_ms,
+            },
+            run_end::Outcome {
+                status: status.into(),
+                completeness: completeness.into(),
+                gap_reason,
+                known_wait_ms,
+            },
+            ended_at_ms,
+        ),
 
         RunCommand::ClearEnded { run_id } => {
             run_end::active(cwd, cli, run_end::Action::ClearEnded(run_id))
