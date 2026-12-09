@@ -237,7 +237,43 @@ impl Bounds {
                 self.exact[i] = None;
             }
         }
+        self.pin_parts(semantics);
         (self, conflicts)
+    }
+
+    /// A part whose lower bound fills what its exact whole leaves it is
+    /// exact: reasoning at least the exact output, an input category at
+    /// least the exact input total, or, where the categories partition the
+    /// input, at least the total less the lower bounds of the others. Every
+    /// field is at least zero, so a missing lower bound counts as zero.
+    fn pin_parts(&mut self, semantics: Semantics) {
+        if let (Some(output), Some(reasoning)) = (self.exact[OUTPUT], self.lower[REASONING])
+            && reasoning == output
+        {
+            self.exact[REASONING] = Some(output);
+        }
+        let Some(total) = self.exact[INPUT] else {
+            return;
+        };
+        let parts = [UNCACHED, CACHE_READ, CACHE_WRITE];
+        for &p in &parts {
+            if self.exact[p].is_some() {
+                continue;
+            }
+            let room = match semantics.input {
+                Input::Partition => parts
+                    .iter()
+                    .filter(|&&o| o != p)
+                    .try_fold(total, |left, &o| {
+                        left.checked_sub(self.lower[o].unwrap_or(0))
+                    }),
+                Input::Subsets => Some(total),
+            };
+            if room.is_some() && room == Some(self.lower[p].unwrap_or(0)) {
+                self.exact[p] = room;
+                self.lower[p] = room;
+            }
+        }
     }
 
     /// Raise the lower bounds along the constraints of `semantics` and
@@ -295,6 +331,53 @@ mod tests {
         assert_eq!(conflicts, ["input_tokens"]);
         assert_eq!(b.exact[INPUT], None);
         assert_eq!(b.lower[INPUT], Some(13));
+    }
+
+    /// A part whose lower bound fills its exact whole is exact; one below
+    /// it stays a lower bound.
+    #[test]
+    fn a_part_that_fills_its_exact_whole_is_exact() {
+        let with = |exact: Fields, lower: Fields| Bounds { exact, lower }.close(CLAUDE).0;
+        let some = |o: u64, r: u64| {
+            with(
+                [None, None, None, None, Some(o), None],
+                [None, None, None, None, None, Some(r)],
+            )
+        };
+        assert_eq!(
+            (some(7, 7).exact[REASONING], some(7, 7).lower[REASONING]),
+            (Some(7), Some(7))
+        );
+        assert_eq!(
+            (some(7, 6).exact[REASONING], some(7, 6).lower[REASONING]),
+            (None, Some(6))
+        );
+        // A partition: the total less the others' lower bounds.
+        let b = with(
+            [Some(14), None, None, None, None, None],
+            [None, Some(11), Some(2), Some(1), None, None],
+        );
+        assert_eq!(b.exact[1..4], [Some(11), Some(2), Some(1)]);
+        let b = with(
+            [Some(14), None, None, None, None, None],
+            [None, Some(11), Some(2), None, None, None],
+        );
+        assert_eq!(b.exact[CACHE_WRITE], None);
+        assert_eq!(b.exact[UNCACHED], None);
+        // One category filling the total leaves the others exactly zero.
+        let b = with(
+            [Some(14), None, None, None, None, None],
+            [None, Some(14), None, None, None, None],
+        );
+        assert_eq!(b.exact[1..4], [Some(14), Some(0), Some(0)]);
+        // Overlapping subsets: only a part that reaches the total.
+        let b = Bounds {
+            exact: [Some(9), None, None, None, None, None],
+            lower: [None, None, Some(9), Some(4), None, None],
+        }
+        .close(Semantics::ANY)
+        .0;
+        assert_eq!((b.exact[CACHE_READ], b.exact[CACHE_WRITE]), (Some(9), None));
     }
 
     #[test]

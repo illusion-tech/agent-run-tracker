@@ -180,6 +180,10 @@ const TASK_CLOSURE_KEYS: &[&str] = &[
 /// the current one plus these. Records of retired sources keep that shape.
 const RETIRED_REQUEST_COMPLETED_KEYS: &[&str] = &["model_id"];
 
+/// Fields of `request_completed` added after the last version that wrote
+/// records of retired sources: a record of a retired source never has them.
+const REQUEST_COMPLETED_KEYS_SINCE_RETIRED: &[&str] = &["observed_usage"];
+
 /// The redaction scan and field whitelist of a record of a retired source,
 /// whose shape is frozen: the whitelist of the last version that wrote such
 /// records (see [`RETIRED_REQUEST_COMPLETED_KEYS`]).
@@ -232,6 +236,15 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
                 && RETIRED_REQUEST_COMPLETED_KEYS.contains(&key.as_str());
             let removed =
                 event_type == Some("run_ended") && REMOVED_RUN_ENDED_KEYS.contains(&key.as_str());
+            let newer = frozen
+                && event_type == Some("request_completed")
+                && REQUEST_COMPLETED_KEYS_SINCE_RETIRED.contains(&key.as_str());
+            if newer {
+                violations.push(format!(
+                    "字段 `{key}` 晚于退役来源的最后写入版本，退役请求记录不得包含"
+                ));
+                continue;
+            }
             if ENVELOPE_BASE_KEYS.contains(&key.as_str())
                 || variant_keys.contains(&key.as_str())
                 || (frozen && retired_key)

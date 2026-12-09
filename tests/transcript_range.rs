@@ -844,3 +844,31 @@ fn an_empty_usage_object_is_missing_usage() {
         );
     }
 }
+
+/// Reasoning known at least equal to the exact output is that output.
+#[test]
+fn reasoning_that_fills_the_exact_output_is_exact() {
+    for (reasoning, expected) in [(7, (Some(7), Some(7))), (6, (None, Some(6)))] {
+        let t = through_the_store(
+            "range-pinned",
+            vec![
+                block_with(
+                    "A-1",
+                    S00,
+                    None,
+                    Some(json!({"output_tokens_details": {"thinking_tokens": reasoning}})),
+                ),
+                block_with(
+                    "A-2",
+                    S00 + 1,
+                    Some("end_turn"),
+                    Some(json!({"output_tokens": 7})),
+                ),
+            ],
+        );
+        assert!(t.usage["reasoning_output_tokens"].is_null());
+        assert_eq!(t.observed["reasoning_output_tokens"], reasoning);
+        assert_eq!(t.output, (Some(7), Some(7)));
+        assert_eq!(t.reasoning, expected, "reasoning {reasoning}");
+    }
+}
