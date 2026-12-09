@@ -286,7 +286,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 - `art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Status can be `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
   - Completeness can be `complete` (the default even without an import), `partial` or `unknown`. Supply a non-sensitive gap reason for missing data.
-  - `run_ended` records how the Run ended, never its usage or cost: `report task` and `report summary` add up usage from the Run's records each time they are built.
+  - `run_ended` records how the Run ended, never its usage or cost. Tokens and the estimated cost come from `art report task <TASK_ID>`, which adds them up from the records of the Task's Runs each time it is built; `report summary` gives cross-task counts and the model distribution, not tokens or cost.
 - `art run clear-ended <RUN_ID>` — clear the matching pointer of a verified ended run in this worktree.
 - `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index.
 

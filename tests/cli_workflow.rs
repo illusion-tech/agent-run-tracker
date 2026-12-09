@@ -526,6 +526,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             ended_at_ms: 4_000,
             run_wall_time_ms: 3_000,
             known_wait_time_ms: None,
+            removed: Default::default(),
             provenance: Provenance {
                 source: "art_cli".to_string(),
                 producer_instance_id: run_id.to_string(),
@@ -2214,6 +2215,26 @@ fn run_ended_has_no_usage_summary_and_preview_nulls_stay_valid() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(all.contains("已从 run_ended 移除"), "{extra}: {all}");
+        // A report or a rebuild never reads past it either: the value states
+        // usage that no report reads, so leaving it out would undercount.
+        for args in [
+            &["report", "task", "demo", "--db", "fresh.sqlite"][..],
+            &["report", "summary", "--db", "fresh.sqlite"],
+            &["sync", "rebuild", "--db", "fresh.sqlite"],
+        ] {
+            let _ = fs::remove_file(root.join("fresh.sqlite"));
+            let out = art(args);
+            assert!(!out.status.success(), "{extra} {args:?}");
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                all.contains("已从 run_ended 移除") && all.contains("第 2 行"),
+                "{extra} {args:?}: {all}"
+            );
+        }
     }
     let _ = fs::remove_dir_all(&root);
 }

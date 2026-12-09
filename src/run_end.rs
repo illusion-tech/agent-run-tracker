@@ -98,6 +98,7 @@ impl Outcome {
                 ended_at_ms,
                 run_wall_time_ms: wall_ms,
                 known_wait_time_ms: self.known_wait_ms,
+                removed: Default::default(),
                 provenance: Provenance {
                     source: "art_cli".to_string(),
                     producer_instance_id: id.to_owned(),
