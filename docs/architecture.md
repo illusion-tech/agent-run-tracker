@@ -273,6 +273,11 @@ claims against the other Run files. `art validate` checks the same claims
 across the whole data repo, so two Run files merged from different worktrees
 that claim one message fail validation.
 
+A Run has one file, in one repository and month. The writer opens no new
+Run file while a file of the same Run exists elsewhere, and `art validate`
+reports two files of one Run, both with `run_recorded_elsewhere`, whatever
+records the files hold.
+
 Each source publishes one record per upstream message, so a message claim
 belongs to one record.
 
@@ -558,8 +563,16 @@ and PR records name its ID. Work in a separate copy of the data repository:
 2. Delete the v1 Run file, then rebuild the ended Run with
    `art run restore`, which writes `run_started` and `run_ended` with these
    values (CLI section 4).
-3. Import the private log with `--run` and the Run's start and end as
-   bounds, and link the Run's commits with `art run link-commit --run`.
+3. Import each private log with `--run` and the log bounds saved for it
+   or verified in it, never the Run's start and end: the request that
+   started the Run usually began before `started_at_ms`, and a range
+   selects a request by its start, so a Run start as the lower bound drops
+   that request with nothing pending to show it. A Claude Code transcript
+   takes the time of the task's first prompt or verified first request, a
+   Codex Desktop log its native ordinals and an Antigravity transcript its
+   steps or request times (the Skill's ingestion guide). The Run's start
+   and end serve only the restore. Link the Run's commits with
+   `art run link-commit --run`.
 4. Compare the reports with the copy taken before, explain every
    difference, and only then replace the published Run file.
 

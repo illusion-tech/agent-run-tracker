@@ -158,18 +158,112 @@ fn restore_never_overwrites_or_writes_an_end_before_the_start() {
     assert!(!cli.file("2026-12", other).exists());
 }
 
-/// The same Run ID restored in another month is a record of another Run.
+/// A Run has one file. Whatever records a file of the Run already holds,
+/// even a commit link alone, a restore never opens another file for it in
+/// another month or repository, and no later write opens one beside it.
 #[test]
-fn restore_refuses_a_run_recorded_in_another_month() {
+fn a_run_never_gets_a_second_file() {
+    let refused = |out: &std::process::Output| {
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(error.contains("run_recorded_elsewhere"), "{error}");
+    };
+    let link = |cli: &Cli, repo: &str, month: &str| {
+        run_art(
+            &cli.root,
+            &cli.root.join("config.json"),
+            &[
+                "--data-repo",
+                "data",
+                "--repo",
+                repo,
+                "--json",
+                "run",
+                "link-commit",
+                "--run",
+                RUN,
+                "--year-month",
+                month,
+                "--oid",
+                "2d99ba9b5038ca6d70fc50e25eaed39d77be2ac9",
+            ],
+        )
+    };
+
+    // A file that holds only a commit link, in another month.
+    let cli = Cli::new();
+    assert!(link(&cli, "demo", "2026-11").status.success());
+    refused(&cli.restore(RUN, "2026-12", STARTED, ENDED));
+    assert!(!cli.file("2026-12", RUN).exists());
+
+    // The same in another repository.
+    let cli = Cli::new();
+    assert!(link(&cli, "other", "2026-12").status.success());
+    refused(&cli.restore(RUN, "2026-12", STARTED, ENDED));
+    assert!(!cli.file("2026-12", RUN).exists());
+
+    // A restored Run, then a restore or a link elsewhere.
     let cli = Cli::new();
     assert!(cli.restore(RUN, "2026-12", STARTED, ENDED).status.success());
-    let moved = cli.restore(RUN, "2026-11", STARTED, ENDED);
-    assert_eq!(moved.status.code(), Some(2), "{moved:?}");
-    let error = format!(
-        "{}{}",
-        String::from_utf8_lossy(&moved.stdout),
-        String::from_utf8_lossy(&moved.stderr)
-    );
-    assert!(error.contains("record_owned_by_other_run"), "{error}");
+    refused(&cli.restore(RUN, "2026-11", STARTED, ENDED));
+    refused(&link(&cli, "demo", "2026-11"));
+    refused(&link(&cli, "other", "2026-12"));
     assert!(!cli.file("2026-11", RUN).exists());
+    assert!(link(&cli, "demo", "2026-12").status.success());
+}
+
+/// Two files of one Run, such as files merged from different worktrees,
+/// fail validation even when they claim no record twice.
+#[test]
+fn validation_reports_two_files_of_one_run() {
+    let cli = Cli::new();
+    assert!(cli.restore(RUN, "2026-12", STARTED, ENDED).status.success());
+    cli.json(&[
+        "run",
+        "link-commit",
+        "--run",
+        RUN,
+        "--year-month",
+        "2026-12",
+        "--oid",
+        "2d99ba9b5038ca6d70fc50e25eaed39d77be2ac9",
+    ]);
+    // Move the commit link into a file of the same Run in another month.
+    let file = cli.file("2026-12", RUN);
+    let text = fs::read_to_string(&file).unwrap();
+    let (lifecycle, link): (Vec<&str>, Vec<&str>) = text
+        .lines()
+        .partition(|l| !l.contains(r#""event_type":"commit_linked""#));
+    assert_eq!((lifecycle.len(), link.len()), (2, 1));
+    fs::write(
+        &file,
+        format!(
+            "{}
+",
+            lifecycle.join(
+                "
+"
+            )
+        ),
+    )
+    .unwrap();
+    assert!(cli.art(&["validate", "data"]).status.success());
+    let other = cli.file("2026-11", RUN);
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(
+        &other,
+        format!(
+            "{}
+",
+            link[0]
+        ),
+    )
+    .unwrap();
+    let out = cli.art(&["validate", "data"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("run_recorded_elsewhere"));
 }

@@ -147,6 +147,20 @@ impl DataRepo {
             other => runtime(other.message()),
         })?;
         let run = OpenRun::open(&self.root, target, mode)?;
+        // A Run has one file: a new file is never opened beside another of
+        // the same Run, in any repository or month.
+        if !run.existed
+            && let Some(other) = catalog
+                .other_run_files(target.run_id, &run.path)
+                .map_err(runtime)?
+                .first()
+        {
+            return Err(WriteError::Validation(format!(
+                "Run {} 已有记录文件 {}，同一 Run 只能有一个文件；请核对 --repo 与 --year-month (run_recorded_elsewhere)",
+                target.run_id,
+                other.display()
+            )));
+        }
         Ok(RunTxn {
             catalog,
             run,
