@@ -455,6 +455,23 @@ impl Catalog {
             .find(|owner| *owner != target && !same_file(owner, &target)))
     }
 
+    /// Run files of `run_id` other than `target`, in any repository and
+    /// month: a Run has one file.
+    pub(crate) fn other_run_files(
+        &self,
+        run_id: &str,
+        target: &Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let name = format!("{run_id}.jsonl");
+        let target = self.root.join(self.relative(target));
+        Ok(self
+            .paths("SELECT path FROM files ORDER BY path", &[])?
+            .into_iter()
+            .filter(|file| file.file_name().is_some_and(|n| n == name.as_str()))
+            .filter(|file| *file != target && !same_file(file, &target))
+            .collect())
+    }
+
     /// Run files that hold records of one upstream source anchor.
     pub(crate) fn files_with_anchor(
         &self,

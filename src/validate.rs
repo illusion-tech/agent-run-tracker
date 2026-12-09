@@ -59,6 +59,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         }
     };
     let mut claims = ClaimRegistry::default();
+    // A Run has one file, in any repository or month.
+    let mut run_files: std::collections::HashMap<String, std::path::PathBuf> =
+        std::collections::HashMap::new();
 
     for file in sources.runs {
         report.files_checked += 1;
@@ -74,6 +77,14 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             report
                 .errors
                 .push(format!("{}: 文件名非法: {err}", file.display()));
+        } else if let Some(first) = run_files.get(&expected_run_id) {
+            report.errors.push(format!(
+                "{}: Run {expected_run_id} 已有记录文件 {}，同一 Run 只能有一个文件 (run_recorded_elsewhere)",
+                file.display(),
+                first.display()
+            ));
+        } else {
+            run_files.insert(expected_run_id.clone(), file.clone());
         }
 
         let content = fs::read_to_string(&file)
