@@ -467,6 +467,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             run_id: run_id.to_string(),
             recorded_at_ms: Some(ts_ms),
             payload: EventPayload::RequestCompleted {
+                observed_usage: None,
                 request_id: key.entity(run_id),
                 native_message_id: None,
                 raw_model_id: "gpt-5.4".to_string(),

@@ -553,6 +553,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
         run_id: run_id.clone(),
         recorded_at_ms: Some(1000),
         payload: EventPayload::RequestCompleted {
+            observed_usage: None,
             request_id: "r1".to_string(),
             native_message_id: None,
             raw_model_id: "openai/gpt-6-astra".to_string(),

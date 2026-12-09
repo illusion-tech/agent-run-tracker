@@ -716,6 +716,7 @@ impl<'a> Rollout<'a> {
         let mut event = self.envelope(
             at,
             EventPayload::RequestCompleted {
+                observed_usage: None,
                 request_id: key.entity(self.run),
                 native_message_id: None,
                 raw_model_id: raw.to_owned(),

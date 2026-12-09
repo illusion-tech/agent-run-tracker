@@ -73,6 +73,7 @@ const REQUEST_COMPLETED_KEYS: &[&str] = &[
     "run_api_duration_ms",
     "run_duration_ms",
     "usage",
+    "observed_usage",
     "raw_usage",
     "cost_usd",
     "cost_basis",
@@ -271,6 +272,16 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         .filter(|value| !value.is_null() || event_type != Some("desktop_usage"))
     {
         check_object_whitelist(usage, "usage", NORMALIZED_USAGE_KEYS, &mut violations);
+    }
+    if let Some(observed) = obj.get("observed_usage")
+        && !observed.is_null()
+    {
+        check_object_whitelist(
+            observed,
+            "observed_usage",
+            NORMALIZED_USAGE_KEYS,
+            &mut violations,
+        );
     }
     if let Some(effort) = obj.get("effort") {
         check_object_whitelist(effort, "effort", EFFORT_TRIPLE_KEYS, &mut violations);

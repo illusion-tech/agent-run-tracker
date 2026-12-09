@@ -411,6 +411,12 @@ pub enum EventPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_duration_ms: Option<u64>,
         usage: NormalizedUsage,
+        /// What the records of the request state at least, field by field,
+        /// when `usage` is not all they disclose: the largest value each
+        /// field states among them, as disclosed and not closed. Only lower
+        /// bounds; a delta record only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_usage: Option<Box<NormalizedUsage>>,
         #[serde(default)]
         raw_usage: Option<Box<Value>>,
         #[serde(default)]
