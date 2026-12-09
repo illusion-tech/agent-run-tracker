@@ -422,8 +422,7 @@ fn usage_invariants(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<
 /// that the parts of a unit state prove a lower bound of its cost.
 fn cost_estimate(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {
     let cost = match &event.payload {
-        EventPayload::RequestCompleted { cost_usd, .. }
-        | EventPayload::RunEnded { cost_usd, .. } => *cost_usd,
+        EventPayload::RequestCompleted { cost_usd, .. } => *cost_usd,
         _ => None,
     };
     if cost.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {

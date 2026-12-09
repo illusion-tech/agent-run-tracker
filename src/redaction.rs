@@ -53,12 +53,13 @@ const RUN_ENDED_KEYS: &[&str] = &[
     "ended_at_ms",
     "run_wall_time_ms",
     "known_wait_time_ms",
-    "usage_summary",
-    "raw_usage",
-    "cost_usd",
-    "cost_basis",
     "provenance",
 ];
+
+/// Fields that preview builds wrote on `run_ended`, always `null`, before
+/// they were removed: no producer ever filled them. A `null` one states
+/// nothing and is accepted; any other value is no public field.
+const REMOVED_RUN_ENDED_KEYS: &[&str] = &["usage_summary", "raw_usage", "cost_usd", "cost_basis"];
 
 const REQUEST_COMPLETED_KEYS: &[&str] = &[
     "request_id",
@@ -225,18 +226,25 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
     };
 
     if !variant_keys.is_empty() {
-        for key in obj.keys() {
+        for (key, value) in obj {
             let retired_key = event_type == Some("request_completed")
                 && RETIRED_REQUEST_COMPLETED_KEYS.contains(&key.as_str());
+            let removed =
+                event_type == Some("run_ended") && REMOVED_RUN_ENDED_KEYS.contains(&key.as_str());
             if ENVELOPE_BASE_KEYS.contains(&key.as_str())
                 || variant_keys.contains(&key.as_str())
                 || (frozen && retired_key)
+                || (removed && value.is_null())
             {
                 continue;
             }
             if retired_key {
                 violations.push(format!(
                     "字段 `{key}` 由 ART 预览版写入，已不属于公开事件；请按 docs/architecture.md §6.7 重新采集该 Run (preview_record)"
+                ));
+            } else if removed {
+                violations.push(format!(
+                    "字段 `{key}` 已从 run_ended 移除，只接受预览版写下的 null"
                 ));
             } else {
                 violations.push(format!("字段 `{key}` 不在公开事件白名单中"));
@@ -263,16 +271,6 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         .filter(|value| !value.is_null() || event_type != Some("desktop_usage"))
     {
         check_object_whitelist(usage, "usage", NORMALIZED_USAGE_KEYS, &mut violations);
-    }
-    if let Some(usage_summary) = obj.get("usage_summary")
-        && !usage_summary.is_null()
-    {
-        check_object_whitelist(
-            usage_summary,
-            "usage_summary",
-            NORMALIZED_USAGE_KEYS,
-            &mut violations,
-        );
     }
     if let Some(effort) = obj.get("effort") {
         check_object_whitelist(effort, "effort", EFFORT_TRIPLE_KEYS, &mut violations);
@@ -333,18 +331,12 @@ pub fn check_raw_public_task_json(raw: &Value) -> Result<(), Vec<String>> {
 pub fn check_public_redaction(event: &EventEnvelope) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
 
-    match &event.payload {
-        EventPayload::RunEnded {
-            cost_basis: Some(CostBasis::BilledActual),
-            ..
-        }
-        | EventPayload::RequestCompleted {
-            cost_basis: Some(CostBasis::BilledActual),
-            ..
-        } => {
-            violations.push("公开数据仓不得包含私人实付账单（cost_basis = billed_actual）".into());
-        }
-        _ => {}
+    if let EventPayload::RequestCompleted {
+        cost_basis: Some(CostBasis::BilledActual),
+        ..
+    } = &event.payload
+    {
+        violations.push("公开数据仓不得包含私人实付账单（cost_basis = billed_actual）".into());
     }
 
     let serialized = serde_json::to_value(event).unwrap_or(Value::Null);

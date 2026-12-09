@@ -356,14 +356,6 @@ pub enum EventPayload {
         run_wall_time_ms: u64,
         #[serde(default)]
         known_wait_time_ms: Option<u64>,
-        #[serde(default)]
-        usage_summary: Option<NormalizedUsage>,
-        #[serde(default)]
-        raw_usage: Option<Value>,
-        #[serde(default)]
-        cost_usd: Option<f64>,
-        #[serde(default)]
-        cost_basis: Option<CostBasis>,
         provenance: Provenance,
     },
     RequestCompleted {

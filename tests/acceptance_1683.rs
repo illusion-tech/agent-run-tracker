@@ -120,10 +120,6 @@ fn make_run_ended(run_id: &str, completeness: Completeness) -> EventEnvelope {
             ended_at_ms: 9_000,
             run_wall_time_ms: 8_000,
             known_wait_time_ms: None,
-            usage_summary: None,
-            raw_usage: None,
-            cost_usd: None,
-            cost_basis: None,
             provenance: Provenance {
                 source: "art_cli".to_string(),
                 producer_instance_id: run_id.to_string(),
