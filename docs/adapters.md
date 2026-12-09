@@ -278,6 +278,11 @@ declares.
 
 #### Range import
 
+> **Status**: this section is the contract; the options come with the
+> implementation that follows it. Until then `art ingest claude-code`
+> rejects `--since-ms` and `--until-ms`, and `art ingest inspect
+> claude-code` ignores them.
+
 `art ingest claude-code` and `art ingest inspect claude-code` take
 `--since-ms` and `--until-ms`, times in milliseconds since the Unix epoch,
 both inclusive and each optional, as for Antigravity. Preview and import
@@ -296,28 +301,64 @@ the later one. The log is never copied or truncated to mark a Run.
   block or tool result dated after the upper bound still belongs to the
   Run whose range holds the start. A ranged import fails before writes with
   `missing_range_timestamp` when a unit's start point has no timestamp.
-- **The whole file decides**: a range only chooses which units are
-  published. Recognition of the file, the supported engine range, the
-  anchor, completion, terminal evidence, usage, end, latency and effort are
-  judged on the whole file as for an import without bounds, so a range
-  never makes acceptable a file that the whole import rejects, and a
-  selected unit is the same record that the whole import gives.
-- **Units not yet complete**: a selected unit that is not complete
-  (section [Claude Code session transcript](#claude-code-session-transcript),
-  completion) is not published without `--finalize`, as in an import
-  without bounds. `--finalize` keeps its meaning: the file has stopped
-  growing. A Run that ends while a unit of its range is still in flight
-  therefore leaves that unit unpublished; importing the same range again
-  once the unit is complete publishes it, at the latest when the session
-  has ended, with `--finalize`. The range of a later Run never selects it.
-  Until then the Run reports less usage than it had; its totals are lower
-  bounds in any case (`transcript_unrecorded_calls`), so it never reports a
-  complete value without the unit.
-- **Disjoint ranges**: each unit has one start point, so ranges that do not
-  overlap select disjoint units, and identities by native IDs keep a
-  repeated import of one range idempotent. Overlapping ranges imported
-  into one Run skip duplicates; imported into two Runs, the second fails
-  with `record_owned_by_other_run`.
+- **The whole file is read, the selection is written**: recognition of the
+  file, the supported engine range, the anchor, the sessions it names, the
+  links between records, completion, terminal evidence, usage, end, latency
+  and effort are judged on the whole file as for an import without bounds,
+  so a range never makes acceptable a file that the whole import rejects,
+  and a selected unit is the same record that the whole import gives. The
+  checks of the write, duplicates in the target Run and records owned by
+  another Run (`record_owned_by_other_run`), apply only to the records this
+  import publishes. A derived session's file that copies its parent's
+  request A and appends B therefore fails as a whole import into the
+  child's Run when the parent's Run holds A, and succeeds with a range that
+  selects only B.
+- **Pending units**: a selected unit is pending while its request, or any
+  of its tools, is not yet published. A request is published once it is
+  complete (section
+  [Claude Code session transcript](#claude-code-session-transcript),
+  completion); each tool is published once its result exists, which may be
+  after its request, so one unit can be published in parts by successive
+  imports of its range. `--finalize` keeps its meaning: the file has
+  stopped growing, and every selected unit is published in full. Without
+  bounds as with them, preview and import report the selected units still
+  pending as `pending_requests` and `pending_tools`.
+- **A Run that ends with pending units**: a pending unit stays unpublished
+  until its range is imported again; the range of a later Run never selects
+  it. Its Run therefore holds no record of it, and nothing in the Run would
+  show that its usage is short. A caller that ends a Run while the last
+  import reported pending units declares the gap with
+  `art run end --completeness partial --gap-reason missing_response_records`,
+  which leaves the exact totals of the Run and its tree unknown in every
+  report and in a rebuild from the JSONL, whatever other Runs of the Task
+  state. The declaration stays after the units are published: a transcript
+  Run's totals are lower bounds in any case (`transcript_unrecorded_calls`).
+  A Run that ends with no pending unit needs no declaration, even when its
+  range selected nothing.
+- **Collecting a range again**: the target Run is chosen as for any
+  import, by `--run` or the active Run of the worktree, never by the range.
+  Importing the range of a Run that has ended therefore names it, in the
+  same data repository, with its month when it differs from the current
+  one; without `--run`, the import would write into whichever Run is
+  active now:
+
+  ```text
+  art --data-repo <DATA_REPO> --repo <REPO> ingest claude-code \
+    --file <TRANSCRIPT> --run <RUN_ID> --year-month <YYYY-MM> \
+    --since-ms <START> --until-ms <END>
+  ```
+
+  Import the range again once its units are complete and their tool
+  results written, and at the latest once the session has ended, with
+  `--finalize`.
+- **Ranges and ownership**: each unit has one start point, so ranges that
+  do not overlap select disjoint units, and identities by native IDs keep a
+  repeated import of one range idempotent. Ranges that overlap, or share an
+  end point, conflict only through a unit that both select: imported into
+  one Run, its records are duplicates and skipped; imported into a second
+  Run after the first has published any of its records, the second import
+  fails with `record_owned_by_other_run` and writes nothing. When the units
+  in the shared part are none, both imports succeed.
 - **Subagent and derived files**: the same rule applies to each subagent
   file. A session derived from another copies its parent's records with
   their native IDs and times, so a range that starts after the copied
@@ -329,18 +370,34 @@ Acceptance for range import:
 
 - One log imported whole, imported in adjacent ranges into one Run, and
   imported range by range after each append gives the same records, the
-  same request count in SQLite and the same reports. Adjacent ranges
-  imported into two Runs give each Run exactly the units whose start point
-  its range holds.
+  same request and tool counts in SQLite and the same reports. Adjacent
+  ranges imported into two Runs give each Run exactly the units whose start
+  point its range holds.
 - Request A starts at 09:59:58 UTC with its `api-request`, holds a tool
   and ends at 10:00:02; request B starts at 10:00:03. With the bound at
   10:00:00, `--until-ms` one millisecond before it selects A with its tool
   and its result, and `--since-ms` at it selects B only.
 - While A's reply is not yet written, importing A's range publishes nothing
-  for A; importing B's range then never publishes A; importing A's range
-  again after A completes publishes A once, the same as a whole import of
-  the stopped file with `--finalize`.
-- For the same range, `inspect` and import give the same records.
+  for A and reports it pending; importing B's range then never publishes A;
+  importing A's range again with `--run` after A completes publishes A once,
+  the same as a whole import of the stopped file with `--finalize`. While B
+  is the active Run, that import leaves B's file byte for byte unchanged.
+- A's request is complete and its tool result is not yet written: importing
+  A's range publishes the request and reports one pending tool; once the
+  result is written, importing B's range does not publish the tool, and
+  importing A's range again publishes only the tool, with A's request count
+  still 1; a replay writes nothing.
+- A range whose only unit is pending, with the Run ended as
+  `missing_response_records`, beside a Run of the same Task with complete
+  usage: the Task's exact totals and request count are unknown, in a
+  report and in a rebuild, before and after the unit is published. A range
+  that selects nothing, ended without a declaration, leaves the Task's
+  totals exact.
+- A derived session's file holding the parent's A and its own B: a whole
+  import into the child's Run fails with `record_owned_by_other_run` and
+  writes nothing, while a range that selects only B succeeds.
+- For the same range, `inspect` and import give the same records and the
+  same pending counts.
 - A file that holds a record of an engine older than 2.1.335 outside the
   range still fails before writes with `unsupported_engine_version`.
 
