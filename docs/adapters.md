@@ -317,18 +317,24 @@ the later one. The log is never copied or truncated to mark a Run.
   of its tools, is not yet published. A request is published once it is
   complete (section
   [Claude Code session transcript](#claude-code-session-transcript),
-  completion); each tool is published once its result exists, which may be
-  after its request, so one unit can be published in parts by successive
-  imports of its range. `--finalize` keeps its meaning: the file has
+  completion); each tool is published once its result exists and its
+  request is published, never before the request. A tool may therefore
+  follow its request, so one unit can be published in parts by successive
+  imports of its range, but a result written before the message is
+  complete waits with it: until then the unit counts one pending request
+  and one pending tool. `--finalize` keeps its meaning: the file has
   stopped growing, and every selected unit is published in full. Without
   bounds as with them, preview and import report the selected units still
   pending as `pending_requests` and `pending_tools`.
 - **A Run that ends with pending units**: a pending unit stays unpublished
   until its range is imported again; the range of a later Run never selects
   it. Its Run therefore holds no record of it, and nothing in the Run would
-  show that its usage is short. A caller that ends a Run while the last
-  import reported pending units declares the gap with
-  `art run end --completeness partial --gap-reason missing_response_records`,
+  show that its usage is short. Pending units are counted per file and
+  range: a Run imports its session file and each subagent file separately,
+  and a later import of one file says nothing about another. A caller that
+  ends a Run while the latest import of any of its files reported pending
+  units declares the gap with
+  `art run end --status <STATUS> --completeness partial --gap-reason missing_response_records`,
   which leaves the exact totals of the Run and its tree unknown in every
   report and in a rebuild from the JSONL, whatever other Runs of the Task
   state. The declaration stays after the units are published: a transcript
@@ -387,6 +393,15 @@ Acceptance for range import:
   result is written, importing B's range does not publish the tool, and
   importing A's range again publishes only the tool, with A's request count
   still 1; a replay writes nothing.
+- A Run's session file has a pending request and its subagent file, imported
+  after it, has none: the Run is ended as `missing_response_records`, and
+  beside a Run of the same Task with complete usage the Task's exact totals
+  stay unknown before and after the request is collected again, while the
+  observed totals grow by its usage, in a report and in a rebuild alike.
+- A tool result is written while its message is not yet complete: preview
+  and import publish neither, and report one pending request and one
+  pending tool; once a record outside the message follows, both are
+  published together.
 - A range whose only unit is pending, with the Run ended as
   `missing_response_records`, beside a Run of the same Task with complete
   usage: the Task's exact totals and request count are unknown, in a
