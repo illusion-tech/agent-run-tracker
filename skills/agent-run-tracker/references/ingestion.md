@@ -86,7 +86,9 @@ import then fails with `record_owned_by_other_run`.
 Each Claude Code preview and import reports `pending_requests` and
 `pending_tools`: requests in the range whose reply is not complete, and
 tools without a result yet or whose request is not yet published, even
-when the result is written. A count speaks only for that file and range.
+when the result is written. An attempt that Claude Code resent after it
+got no response is complete and does not count; releases up to `v0.3.1`
+count it until `--finalize`. A count speaks only for that file and range.
 Keep the last count of every file and range imported into this Run, and
 import the same file with the same bounds again after the pending records
 are written. When [ending the run](#finish-once), declare complete coverage
