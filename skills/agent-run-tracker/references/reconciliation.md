@@ -139,7 +139,12 @@ art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "
 ```
 
 For a **Claude Code session transcript**, use the same commands with
-`claude-code` and without `--execution-id`. Add `--finalize` to both only if
+`claude-code` and without `--execution-id`. Restore the `--since-ms` and
+`--until-ms` saved for this Run and this file on both commands: `--run`
+chooses only where records are written, so without them the preview and
+import also select the requests of every other Run that shares the
+session. Stop if a shared session's original bounds cannot be established.
+Add `--finalize` to both only if
 the original import used it, or the transcript has stopped growing. A Run
 with a `retired_source` notice or warning holds records an earlier version
 wrote from stream-json or OTel. They count for nothing; do not delete them.
@@ -149,9 +154,14 @@ an engine older than 2.1.335, leave the Run as it is: its usage stays
 unknown.
 
 ```sh
-art --json ingest inspect claude-code --file "$log" --run "$run"
-art --repo "$repo" --data-repo "$data" --json ingest claude-code --file "$log" --run "$run" --year-month "$month"
+art --json ingest inspect claude-code --file "$log" --run "$run" --since-ms "$start" --until-ms "$end"
+art --repo "$repo" --data-repo "$data" --json ingest claude-code --file "$log" --run "$run" --year-month "$month" --since-ms "$start" --until-ms "$end"
 ```
+
+Drop both bounds only if the original import had none. Check
+`pending_requests` and `pending_tools` again: a Run ended with
+`missing_response_records` keeps that gap after its pending records are
+collected.
 
 The producer and source path never change an identity. For Antigravity, reuse the original range
 for preview and import, with the same explicit destination, run and month

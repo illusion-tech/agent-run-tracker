@@ -9,7 +9,7 @@ Keep `$log` private. Match the export format as well as the harness name.
 | --- | --- | --- |
 | `codex` | Codex CLI event JSONL with `turn.completed` and item events | The adapter treats usage as cumulative. Confirm the stream starts with this run. A later snapshot may include earlier tasks. |
 | `codex` | Codex Desktop native session JSONL | Keep the whole file private. Select this Run by inclusive ordinal bounds. The prefix supplies context and the cumulative baseline. |
-| `claude-code` | Claude Code session transcript (`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files | Import the session file and each subagent file separately. The transcript misses some API calls, so totals stay lower bounds. |
+| `claude-code` | Claude Code session transcript (`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files | Import the session file and each subagent file separately. Select this Run by inclusive millisecond bounds when the session spans several Runs. The transcript misses some API calls, so totals stay lower bounds. |
 | `antigravity` | Antigravity transcript JSONL | Select request groups using the step or timestamp bounds recorded for this run. |
 
 A desktop session file need not match a CLI export. The `v0.2.1` release
@@ -29,10 +29,16 @@ output. Only its digest is published. Inspect first.
 art --json ingest inspect codex --file "$log" --execution-id "$exec"
 ```
 
-For a Claude Code session transcript, inspect without an execution ID.
+For a Claude Code session transcript, inspect without an execution ID. If
+the session served only this Run, no bounds are needed. If it also serves an
+earlier or a later Run, save this Run's bounds for each file: `$start` is
+this Run's `started_at_ms` from `art --json run status`, and `$end` is the
+millisecond time when this Run's work in the session stopped. The next Run
+of the session starts at `$end + 1`. A request belongs to the Run whose
+range holds its start, whenever its reply and tool results are written.
 
 ```sh
-art --json ingest inspect claude-code --file "$log"
+art --json ingest inspect claude-code --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
 Require exit code 0, `ok: true`, no `redaction_violations` and plausible
@@ -40,12 +46,25 @@ Require exit code 0, `ok: true`, no `redaction_violations` and plausible
 A growing Claude Code transcript publishes its last message and open tools
 only with `--finalize`; add it to both commands only after the session has
 stopped writing to the file. Recheck `art --json run status` and import the
-same source with the same options.
+same source with the same options, including the same bounds.
 
 ```sh
 art --json ingest codex --file "$log" --execution-id "$exec"
-art --json ingest claude-code --file "$log"
+art --json ingest claude-code --file "$log" --since-ms "$start" --until-ms "$end"
 ```
+
+Without bounds, drop both options from both commands. Never widen or drop
+the bounds of a shared session on a later import: a range without this
+Run's upper bound also selects the next Run's requests, and that Run's own
+import then fails with `record_owned_by_other_run`.
+
+Each Claude Code preview and import reports `pending_requests` and
+`pending_tools`: requests in the range whose reply is not complete, and
+tools without a result yet. A count speaks only for that file and range.
+Keep the last count of every file and range imported into this Run, and
+import the same file with the same bounds again after the pending records
+are written. Before [ending the run](#finish-once), every file and range
+must have reported zero since its last nonzero count.
 
 For Codex Desktop, save the first position of this Run and its last position.
 Keep adjacent ranges disjoint. Ordinals start at zero in an unnumbered file
@@ -102,6 +121,15 @@ Set `$status` to the actual outcome, one of `succeeded`, `failed`,
 
 For confirmed coverage, use `art --json run end --status "$status" --completeness complete`.
 The CLI defaults to `complete` even when no usage was imported.
+
+If any Claude Code file and range imported into this Run still reports
+pending requests or tools, declare the gap instead. After the end, collect
+that range again as [saved-run recovery](reconciliation.md#recover-a-saved-run)
+describes; the declaration stays.
+
+```sh
+art --json run end --status "$status" --completeness partial --gap-reason missing_response_records
+```
 
 For an unsupported export, keep the run and any real commit links.
 

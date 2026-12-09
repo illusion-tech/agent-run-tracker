@@ -501,3 +501,57 @@ fn a_range_never_accepts_a_file_the_whole_import_rejects() {
     let err = try_parse(&r, &log(&records), Some(T), None, false).unwrap_err();
     assert!(err.contains("unsupported_engine_version"), "{err}");
 }
+
+/// Completion is evidence that a message ended, apart from its usage: a
+/// terminal record without usage, its tool result and a later record
+/// publish the request with its usage gap and the tool, with nothing
+/// pending.
+#[test]
+fn a_terminal_record_without_usage_completes_its_message() {
+    let r = run(1);
+    let mut block = reply("S", "A", "A-req", S00, Some("T"));
+    block["message"]["stop_reason"] = json!("tool_use");
+    block["message"].as_object_mut().unwrap().remove("usage");
+    let text = log(&[
+        api("S", "A-req", S58),
+        block,
+        result("S", "T", S00 + 1),
+        progress("S", S00 + 2),
+    ]);
+    for (since, until) in [(None, None), (None, Some(T + 10_000))] {
+        let parsed = parse(&r, &text, since, until, false);
+        assert_eq!(parsed.pending, pending(0, 0));
+        assert_eq!(parsed.events.len(), 2);
+        let finalized = parse(&r, &text, since, until, true);
+        assert_eq!(kinds(&finalized.events), kinds(&parsed.events));
+        for event in &parsed.events {
+            match &event.payload {
+                EventPayload::RequestCompleted { provenance, .. } => assert!(
+                    provenance
+                        .gap_reason
+                        .as_deref()
+                        .is_some_and(|g| g.contains("missing_usage")),
+                    "{provenance:?}"
+                ),
+                EventPayload::ToolCallCompleted { status, .. } => {
+                    assert_eq!(format!("{status:?}"), "Succeeded");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+/// The entry that takes parsed records keeps its signature; the range entry
+/// is `parse_with_filter`.
+#[test]
+fn the_whole_file_entry_keeps_its_signature() {
+    use agent_run_tracker::adapters::claude_transcript::{
+        parse as parse_records, parse_with_filter,
+    };
+    let r = run(1);
+    let lines: Vec<(usize, Value)> = two_requests().into_iter().enumerate().collect();
+    let events: Vec<EventEnvelope> = parse_records(&r, "prod", None, false, &lines).unwrap();
+    let ranged = parse_with_filter(&r, "prod", None, &TranscriptFilter::default(), &lines).unwrap();
+    assert_eq!(kinds(&events), kinds(&ranged.events));
+}
