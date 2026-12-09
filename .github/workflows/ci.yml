@@ -23,19 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
-      # 固定 cargo-deny 0.20.2 的发布包，并在解压前核对 SHA-256。
-      - name: Install cargo-deny 0.20.2
-        shell: bash
-        env:
-          URL: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
-          SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 --output "$archive" "$URL"
-          echo "$SHA256  $archive" | sha256sum --check --strict
-          mkdir -p "$RUNNER_TEMP/cargo-deny"
-          tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP/cargo-deny" --strip-components=1
-          echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-cargo-deny
       # 已发布版本的 Cargo.lock 会随 `cargo install --locked` 进入用户的构建。
       - run: cargo-deny --locked check advisories

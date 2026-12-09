@@ -1,0 +1,53 @@
+name: Release
+
+# 推送 `v*` 标签时，经 crates.io 可信发布（OIDC 换取短期令牌）发布本包。
+# crates.io 上的可信发布配置须指向本文件 `release.yml` 与环境 `release`；
+# `release` 环境要求维护者批准后才运行。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+
+      # 标签须与包版本一致，并指向 main 上已合并的提交。
+      - name: Check the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "agent-run-tracker") | .version')"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::标签 $GITHUB_REF_NAME 与包版本 $version 不一致"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::标签指向的提交 $GITHUB_SHA 不在 main 上"
+            exit 1
+          fi
+
+      - uses: ./.github/actions/install-cargo-deny
+      - run: cargo-deny --locked check advisories
+      - run: cargo test --locked
+
+      - name: Get a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
