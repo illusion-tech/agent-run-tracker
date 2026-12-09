@@ -3,7 +3,8 @@ name: Release
 # main 上的包版本还没有 GitHub Release 时发布该版本。在 `release` 环境中
 # （维护者批准后）依次：经 crates.io 可信发布（OIDC 换取短期令牌）发布本包，
 # 打附注标签 `v<版本>`，以 CHANGELOG.md 中该版本一节创建 GitHub Release。
-# 每一步先查是否已完成，失败后重跑只补未完成的步骤。
+# 标签与 Release 指向包的来源提交。每一步先查是否已完成，失败后重跑只补
+# 未完成的步骤；版本已在 crates.io 上而来源提交无法核对时拒绝继续。
 # crates.io 上的可信发布配置须指向本文件 `release.yml` 与环境 `release`。
 on:
   push:
@@ -72,18 +73,70 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
 
-      # 发布说明来自 CHANGELOG.md 中 `## <版本>` 一节，与版本号在同一 PR 中审阅。
-      - name: Check the tag and the release notes
+      # 包的来源提交：版本已在 crates.io 上时，以可信发布记录的 `trustpub_data.sha`
+      # 为准，标签与发布说明都指向它；无法核对时拒绝继续。版本尚未发布时，
+      # 来源就是本次的提交。
+      - name: Find the source commit
+        id: source
         shell: bash
         run: |
           set -euo pipefail
-          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
-            tagged="$(git rev-parse "refs/tags/$TAG^{commit}")"
-            if [[ "$tagged" != "$GITHUB_SHA" ]]; then
-              echo "::error::标签 $TAG 已指向 $tagged，不是本次的 $GITHUB_SHA"
+          meta="$RUNNER_TEMP/version.json"
+          status="$(curl --silent --output "$meta" --write-out '%{http_code}' \
+            --user-agent "$GITHUB_REPOSITORY release workflow" \
+            "https://crates.io/api/v1/crates/agent-run-tracker/$VERSION")"
+          case "$status" in
+            200)
+              published=true
+              provider="$(jq -r '.version.trustpub_data.provider // empty' "$meta")"
+              repository="$(jq -r '.version.trustpub_data.repository // empty' "$meta")"
+              source="$(jq -r '.version.trustpub_data.sha // empty' "$meta")"
+              if [[ "$provider" != github || "${repository,,}" != "${GITHUB_REPOSITORY,,}" || -z "$source" ]]; then
+                echo "::error::crates.io 上的 $VERSION 不是本仓库经可信发布上传的，无法核对来源提交"
+                exit 1
+              fi
+              ;;
+            404)
+              published=false
+              source="$GITHUB_SHA"
+              ;;
+            *)
+              echo "::error::查询 crates.io 返回 $status"
               exit 1
-            fi
+              ;;
+          esac
+          if ! git cat-file -e "$source^{commit}" 2> /dev/null \
+            || ! git merge-base --is-ancestor "$source" "$GITHUB_SHA"; then
+            echo "::error::来源提交 $source 不在本次提交 $GITHUB_SHA 的历史中"
+            exit 1
           fi
+          declared="$(
+            git show "$source:Cargo.toml" | tr -d '\r' \
+              | sed -n '/^\[package\]/,/^\[/p' \
+              | sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p'
+          )"
+          if [[ "$declared" != "$VERSION" ]]; then
+            echo "::error::来源提交 $source 的包版本是 $declared，不是 $VERSION"
+            exit 1
+          fi
+          tagged="$(git ls-remote origin "refs/tags/$TAG^{}" | cut -f1)"
+          if [[ -z "$tagged" ]]; then
+            tagged="$(git ls-remote origin "refs/tags/$TAG" | cut -f1)"
+          fi
+          if [[ -n "$tagged" && "$tagged" != "$source" ]]; then
+            echo "::error::标签 $TAG 已指向 $tagged，不是来源提交 $source"
+            exit 1
+          fi
+          printf 'sha=%s\npublished=%s\ntagged=%s\n' "$source" "$published" "${tagged:+true}" >> "$GITHUB_OUTPUT"
+          echo "source=$source published=$published tagged=${tagged:+true}"
+
+      # 发布说明来自 CHANGELOG.md 中 `## <版本>` 一节，与版本号在同一 PR 中审阅。
+      - name: Prepare the release notes
+        shell: bash
+        env:
+          SOURCE: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
           notes="$RUNNER_TEMP/notes.md"
           tr -d '\r' < CHANGELOG.md \
             | awk -v head="## $VERSION" '$0 == head { found = 1; next } found && /^## / { exit } found' \
@@ -100,60 +153,59 @@ jobs:
           cargo install agent-run-tracker --version $VERSION --locked
           \`\`\`
 
-          The release workflow published the package from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to. To build a reviewed commit instead, check out that commit, then install from that directory:
+          The release workflow published the package from commit \`$SOURCE\`, which the \`$TAG\` tag points to. To build a reviewed commit instead, check out that commit, then install from that directory:
 
           \`\`\`bash
           cargo install --locked --path "\$src"
           \`\`\`
           NOTES
 
+      # 只在本次上传时检查与测试；版本已发布时，上传的是来源提交，不是本次检出。
       - uses: ./.github/actions/install-cargo-deny
-      - run: cargo-deny --locked check advisories
-      - run: cargo test --locked
-
-      - name: Check crates.io
-        id: crate
-        shell: bash
-        run: |
-          set -euo pipefail
-          status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
-            --user-agent "$GITHUB_REPOSITORY release workflow" \
-            "https://crates.io/api/v1/crates/agent-run-tracker/$VERSION")"
-          case "$status" in
-            200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
-            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
-            *) echo "::error::查询 crates.io 返回 $status"; exit 1 ;;
-          esac
+        if: steps.source.outputs.published == 'false'
+      - if: steps.source.outputs.published == 'false'
+        run: cargo-deny --locked check advisories
+      - if: steps.source.outputs.published == 'false'
+        run: cargo test --locked
       - name: Get a crates.io token
         id: auth
-        if: steps.crate.outputs.published == 'false'
+        if: steps.source.outputs.published == 'false'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish to crates.io
-        if: steps.crate.outputs.published == 'false'
+        if: steps.source.outputs.published == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked
 
       - name: Tag the release
+        if: steps.source.outputs.tagged != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
-          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
-            echo "$TAG already exists"
-            exit 0
-          fi
           git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            tag -a "$TAG" -m "$TAG" "$GITHUB_SHA"
+            tag -a "$TAG" -m "$TAG" "$SOURCE"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
 
+      # 只重跑失败任务时，`plan` 保留上次的输出，因此本步骤自己检查 Release：
+      # 已存在且属于本标签时视为完成。
       - name: Create the GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft \
+            --jq '[.tagName, (.isDraft | tostring)] | join(" ")' 2> /dev/null)"; then
+            if [[ "$existing" != "$TAG false" ]]; then
+              echo "::error::已有的 Release 与 $TAG 不符：$existing"
+              exit 1
+            fi
+            echo "$TAG release already exists"
+            exit 0
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest
