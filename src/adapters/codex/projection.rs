@@ -401,21 +401,23 @@ impl Diagnostics {
                 ));
             };
             let (_, current_revision) = desktop_request_identity(current).unwrap_or_default();
-            let mut replayed = current.clone();
-            replayed.ingest_event_id.clone_from(&old.ingest_event_id);
             // Desktop names one model `gpt-…` in some records and
-            // `openai/gpt-…` in others; a replay keeps the earlier name.
+            // `openai/gpt-…` in others; a replay and a revision both keep
+            // the name the response was first published with.
+            let mut kept = current.clone();
             if let (
                 EventPayload::RequestCompleted { raw_model_id, .. },
                 EventPayload::RequestCompleted {
                     raw_model_id: old_raw,
                     ..
                 },
-            ) = (&mut replayed.payload, &old.payload)
+            ) = (&mut kept.payload, &old.payload)
                 && super::desktop::same_desktop_model(raw_model_id, old_raw)
             {
                 raw_model_id.clone_from(old_raw);
             }
+            let mut replayed = kept.clone();
+            replayed.ingest_event_id.clone_from(&old.ingest_event_id);
             if replayed.same_record(old) {
                 if filter.includes(ordinal) {
                     incoming.push(old.clone());
@@ -423,14 +425,14 @@ impl Diagnostics {
                 continue;
             }
             if current_revision <= revision
-                || !desktop_request_with_metadata(old, current)
-                    .is_some_and(|merged| merged.same_record(current))
+                || !desktop_request_with_metadata(old, &kept)
+                    .is_some_and(|merged| merged.same_record(&kept))
             {
                 return Err(format!(
                     "Codex Desktop 序号 {ordinal} 已发布响应归属冲突 ({OVERLAP})"
                 ));
             }
-            incoming.push(current.clone());
+            incoming.push(kept);
         }
         Ok(())
     }

@@ -2523,3 +2523,44 @@ fn desktop_accepts_provider_qualified_names_of_any_provider() {
         assert!(text.contains(&format!("\"{qualified}[low]\":2")), "{text}");
     }
 }
+
+/// A revision that adds metadata to a published response keeps the model
+/// name the response was first published with, when the later records name
+/// the same model under the other spelling.
+#[test]
+fn a_desktop_revision_keeps_the_first_spelling_of_its_model() {
+    for (first, second) in [
+        ("openai/gpt-6.2-sol", "gpt-6.2-sol"),
+        ("gpt-6.2-sol", "openai/gpt-6.2-sol"),
+    ] {
+        let test = Desktop::new();
+        let prefix = format!(
+            r#"{{"ordinal":0,"type":"session_meta","payload":{{"id":"S"}}}}
+{{"ordinal":1,"type":"turn_context","payload":{{"model":"{first}"}}}}
+{{"ordinal":2,"type":"token_usage_record","payload":{{"response_id":"R","usage":{{"input_tokens":12,"output_tokens":3}}}}}}"#
+        );
+        test.write(&prefix);
+        assert_eq!(test.json(IMPORT)["events_written"], 2);
+        test.write(&format!(
+            r#"{prefix}
+{{"ordinal":3,"type":"turn_context","payload":{{"turn_id":"T","model":"{second}","effort":"high"}}}}
+{{"ordinal":4,"type":"token_usage_record","payload":{{"response_id":"R","turn_id":"T","model":"{second}","usage":{{"input_tokens":12,"output_tokens":3}}}}}}"#
+        ));
+        let revised = test.json(IMPORT);
+        let requests: Vec<Value> = test
+            .events()
+            .into_iter()
+            .filter(|ev| ev["event_type"] == "request_completed")
+            .collect();
+        assert_eq!(requests.len(), 2, "{first}: {revised}");
+        assert_eq!(requests[1]["raw_model_id"], first);
+        assert_eq!(requests[1]["effort"]["configured_effort"], "high");
+        test.json(&["run", "end", "--status", "succeeded"]);
+        test.json(&["validate"]);
+        test.json(&["sync", "rebuild", "--db", "cache.sqlite"]);
+        let report = test.json(TASK);
+        assert_eq!(report["single_model_requests"], 1);
+        let text = report.to_string();
+        assert!(text.contains("openai/gpt-6.2-sol[high]"), "{text}");
+    }
+}

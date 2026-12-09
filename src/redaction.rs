@@ -243,6 +243,17 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
             }
         }
     }
+    // A retired request record keeps the shape it was written in, where
+    // `model_id` was a required string.
+    if frozen && event_type == Some("request_completed") {
+        for key in RETIRED_REQUEST_COMPLETED_KEYS {
+            if !obj.get(*key).is_some_and(Value::is_string) {
+                violations.push(format!(
+                    "退役请求记录的字段 `{key}` 必须是字符串，与写入时的形态一致"
+                ));
+            }
+        }
+    }
 
     if let Some(prov) = obj.get("provenance") {
         check_object_whitelist(prov, "provenance", PROVENANCE_KEYS, &mut violations);
