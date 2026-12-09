@@ -1334,6 +1334,219 @@ fn print_codex_diagnostics(diag: &codex::Diagnostics) {
     }
 }
 
+/// The range options of one log; each source reads the ones it supports.
+#[derive(Clone, Copy, Default)]
+struct Selection {
+    from_ordinal: Option<u64>,
+    to_ordinal: Option<u64>,
+    from_step: Option<u64>,
+    to_step: Option<u64>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    finalize: bool,
+}
+
+impl Selection {
+    fn desktop(&self) -> codex::DesktopFilter {
+        codex::DesktopFilter {
+            from_ordinal: self.from_ordinal,
+            to_ordinal: self.to_ordinal,
+            finalize: self.finalize,
+        }
+    }
+}
+
+/// One upstream log, as its source reads it for a preview or an import.
+struct SourceLog<'a> {
+    adapter: CliAdapterKind,
+    file: &'a Path,
+    execution_id: Option<&'a str>,
+    counter_start: &'a str,
+    source_anchor: Option<&'a str>,
+    selection: Selection,
+}
+
+/// What a source read from a log: its events and what it reports beside them.
+struct SourceOutput {
+    events: Vec<EventEnvelope>,
+    codex: Option<codex::Diagnostics>,
+    pending: Option<TranscriptPending>,
+}
+
+impl CliAdapterKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+/// The one entry from preview and import into each source, so both read a
+/// log the same way.
+fn read_source(
+    log: &SourceLog<'_>,
+    run_id: &str,
+    producer_id: &str,
+    importing: bool,
+) -> Result<SourceOutput, CliError> {
+    let read = || {
+        fs::read_to_string(log.file)
+            .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))
+    };
+    let selection = &log.selection;
+    match log.adapter {
+        CliAdapterKind::Codex => {
+            let (events, diagnostics) = read_codex(
+                log.file,
+                run_id,
+                log.execution_id,
+                (producer_id, log.source_anchor),
+                log.counter_start,
+                &selection.desktop(),
+                importing,
+            )?;
+            Ok(SourceOutput {
+                events,
+                codex: Some(diagnostics),
+                pending: None,
+            })
+        }
+        CliAdapterKind::ClaudeCode => {
+            let parsed = claude_code::parse_claude_code_range(
+                run_id,
+                producer_id,
+                log.source_anchor,
+                &TranscriptFilter {
+                    since_ms: selection.since_ms,
+                    until_ms: selection.until_ms,
+                    finalize: selection.finalize,
+                },
+                &read()?,
+            )
+            .map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                events: parsed.events,
+                codex: None,
+                pending: Some(parsed.pending),
+            })
+        }
+        CliAdapterKind::Antigravity => {
+            // Read first: an unreadable file is a runtime error before any check of the log.
+            let raw = read()?;
+            let anchor = antigravity::resolve_source_anchor(log.file, log.source_anchor)
+                .map_err(CliError::Validation)?;
+            let events = antigravity::parse_antigravity_jsonl_with_filter(
+                run_id,
+                producer_id,
+                anchor.as_deref(),
+                &raw,
+                &antigravity::AntigravityFilter {
+                    from_step: selection.from_step,
+                    to_step: selection.to_step,
+                    since_ms: selection.since_ms,
+                    until_ms: selection.until_ms,
+                    finalize: selection.finalize,
+                },
+            )
+            .map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                events,
+                codex: None,
+                pending: None,
+            })
+        }
+    }
+}
+
+/// Import one log into its Run: resolve the target and the producer, read the
+/// log through its source, write the batch and report it.
+fn ingest_log(
+    log: SourceLog<'_>,
+    (run, year_month, producer_id): (Option<String>, Option<String>, Option<String>),
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let name = log.adapter.name();
+    let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+    let run_id = &target.id;
+    let (effective_producer_id, should_persist_producer) = match producer_id {
+        Some(explicit) => (explicit, false),
+        None => resolve_or_prepare_producer_id(run_id, name, log.file)?,
+    };
+    let SourceOutput {
+        mut events,
+        mut codex,
+        pending,
+    } = read_source(&log, run_id, &effective_producer_id, true)?;
+    let filter = log.selection.desktop();
+    let stats = target.append_with(
+        |txn| {
+            if let Some(diagnostics) = codex.as_mut()
+                && diagnostics.source == Some(codex::DESKTOP_SOURCE)
+            {
+                if let Some(projection) = diagnostics
+                    .prepare_desktop_usage(&filter, run_id, txn.contents(), &mut events)
+                    .map_err(CliError::Validation)?
+                {
+                    events.push(projection);
+                }
+                // Records of the same upstream session share one source anchor,
+                // whatever path, machine or producer imported them.
+                if let Some(anchor) = diagnostics.source_anchor.clone() {
+                    for other in txn.records_with_anchor(codex::DESKTOP_SOURCE, &anchor)? {
+                        diagnostics
+                            .check_other_desktop_usage(&filter, &other)
+                            .map_err(CliError::Validation)?;
+                    }
+                }
+            }
+            Ok(Cow::Owned(events))
+        },
+        || {
+            if should_persist_producer {
+                persist_producer_id(run_id, name, log.file, &effective_producer_id)?;
+            }
+            Ok(())
+        },
+    )?;
+    if cli.json {
+        println!(
+            "{}",
+            json!(IngestResult {
+                fields: json!({
+                    "ok": true,
+                    "adapter": name,
+                    "run_id": run_id,
+                    "producer_id": effective_producer_id,
+                    "events_written": stats.written,
+                    "events_skipped_duplicate": stats.skipped_duplicates,
+                }),
+                codex: codex.as_ref(),
+                claude: pending.as_ref(),
+            })
+        );
+    } else if !cli.quiet {
+        if let Some(pending) = &pending {
+            print_pending(pending);
+        }
+        if stats.skipped_duplicates > 0 {
+            println!(
+                "Ingested {} {name} events into {run_id} (skipped {} duplicates)",
+                stats.written, stats.skipped_duplicates
+            );
+        } else {
+            println!("Ingested {} {name} events into {run_id}", stats.written);
+        }
+        if let Some(diagnostics) = &codex {
+            print_codex_diagnostics(diagnostics);
+        }
+    }
+    Ok(())
+}
+
 fn handle_ingest(
     action: IngestCommand,
     cwd: &Path,
@@ -1353,83 +1566,20 @@ fn handle_ingest(
             finalize,
             year_month,
         } => {
-            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
-            let run_id = &target.id;
-            let (effective_producer_id, should_persist_producer) = match producer_id {
-                Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "codex", &file)?,
-            };
-            let filter = codex::DesktopFilter {
-                from_ordinal,
-                to_ordinal,
-                finalize,
-            };
-            let (mut events, mut diagnostics) = read_codex(
-                &file,
-                run_id,
-                execution_id.as_deref(),
-                (&effective_producer_id, source_anchor.as_deref()),
-                &counter_start,
-                &filter,
-                true,
-            )?;
-            let desktop = diagnostics.source == Some(codex::DESKTOP_SOURCE);
-            let stats = target.append_with(
-                |txn| {
-                    if desktop {
-                        if let Some(projection) = diagnostics
-                            .prepare_desktop_usage(&filter, run_id, txn.contents(), &mut events)
-                            .map_err(CliError::Validation)?
-                        {
-                            events.push(projection);
-                        }
-                        // Records of the same upstream session share one source anchor,
-                        // whatever path, machine or producer imported them.
-                        if let Some(anchor) = diagnostics.source_anchor.as_deref() {
-                            for other in txn.records_with_anchor(codex::DESKTOP_SOURCE, anchor)? {
-                                diagnostics
-                                    .check_other_desktop_usage(&filter, &other)
-                                    .map_err(CliError::Validation)?;
-                            }
-                        }
-                    }
-                    Ok(Cow::Owned(events))
+            let log = SourceLog {
+                adapter: CliAdapterKind::Codex,
+                file: &file,
+                execution_id: execution_id.as_deref(),
+                counter_start: &counter_start,
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    from_ordinal,
+                    to_ordinal,
+                    finalize,
+                    ..Selection::default()
                 },
-                || {
-                    if should_persist_producer {
-                        persist_producer_id(run_id, "codex", &file, &effective_producer_id)?;
-                    }
-                    Ok(())
-                },
-            )?;
-            if cli.json {
-                println!(
-                    "{}",
-                    json!(IngestResult {
-                        fields: json!({
-                            "ok": true,
-                            "adapter": "codex",
-                            "run_id": run_id,
-                            "producer_id": effective_producer_id,
-                            "events_written": stats.written,
-                            "events_skipped_duplicate": stats.skipped_duplicates,
-                        }),
-                        codex: Some(&diagnostics),
-                        claude: None,
-                    })
-                );
-            } else if !cli.quiet {
-                if stats.skipped_duplicates > 0 {
-                    println!(
-                        "Ingested {} codex events into {run_id} (skipped {} duplicates)",
-                        stats.written, stats.skipped_duplicates
-                    );
-                } else {
-                    println!("Ingested {} codex events into {run_id}", stats.written);
-                }
-                print_codex_diagnostics(&diagnostics);
-            }
-            Ok(())
+            };
+            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCode {
@@ -1442,62 +1592,20 @@ fn handle_ingest(
             finalize,
             year_month,
         } => {
-            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
-            let run_id = &target.id;
-            let (effective_producer_id, should_persist_producer) = match producer_id {
-                Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "claude-code", &file)?,
-            };
-            let raw = fs::read_to_string(&file)
-                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let parsed = claude_code::parse_claude_code_range(
-                run_id,
-                &effective_producer_id,
-                source_anchor.as_deref(),
-                &TranscriptFilter {
+            let log = SourceLog {
+                adapter: CliAdapterKind::ClaudeCode,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
                     since_ms,
                     until_ms,
                     finalize,
+                    ..Selection::default()
                 },
-                &raw,
-            )
-            .map_err(CliError::Validation)?;
-            let stats = target.append(&parsed.events, || {
-                if should_persist_producer {
-                    persist_producer_id(run_id, "claude-code", &file, &effective_producer_id)?;
-                }
-                Ok(())
-            })?;
-            let pending = parsed.pending;
-            if cli.json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "adapter": "claude-code",
-                        "run_id": run_id,
-                        "producer_id": effective_producer_id,
-                        "events_written": stats.written,
-                        "events_skipped_duplicate": stats.skipped_duplicates,
-                        "pending_requests": pending.pending_requests,
-                        "pending_tools": pending.pending_tools,
-                    })
-                );
-            } else if !cli.quiet {
-                print_pending(&pending);
-                if stats.skipped_duplicates > 0 {
-                    println!(
-                        "Ingested {} claude-code events into {run_id} (skipped {} duplicates)",
-                        stats.written, stats.skipped_duplicates
-                    );
-                } else {
-                    println!(
-                        "Ingested {} claude-code events into {run_id}",
-                        stats.written
-                    );
-                }
-            }
-            Ok(())
+            };
+            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::Antigravity {
@@ -1512,63 +1620,22 @@ fn handle_ingest(
             finalize,
             year_month,
         } => {
-            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
-            let run_id = &target.id;
-            let (effective_producer_id, should_persist_producer) = match producer_id {
-                Some(explicit) => (explicit, false),
-                None => resolve_or_prepare_producer_id(run_id, "antigravity", &file)?,
+            let log = SourceLog {
+                adapter: CliAdapterKind::Antigravity,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    from_step,
+                    to_step,
+                    since_ms,
+                    until_ms,
+                    finalize,
+                    ..Selection::default()
+                },
             };
-            let raw = fs::read_to_string(&file)
-                .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let filter = antigravity::AntigravityFilter {
-                from_step,
-                to_step,
-                since_ms,
-                until_ms,
-                finalize,
-            };
-            let anchor = antigravity::resolve_source_anchor(&file, source_anchor.as_deref())
-                .map_err(CliError::Validation)?;
-            let events = antigravity::parse_antigravity_jsonl_with_filter(
-                run_id,
-                &effective_producer_id,
-                anchor.as_deref(),
-                &raw,
-                &filter,
-            )
-            .map_err(CliError::Validation)?;
-            let stats = target.append(&events, || {
-                if should_persist_producer {
-                    persist_producer_id(run_id, "antigravity", &file, &effective_producer_id)?;
-                }
-                Ok(())
-            })?;
-            if cli.json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "adapter": "antigravity",
-                        "run_id": run_id,
-                        "producer_id": effective_producer_id,
-                        "events_written": stats.written,
-                        "events_skipped_duplicate": stats.skipped_duplicates,
-                    })
-                );
-            } else if !cli.quiet {
-                if stats.skipped_duplicates > 0 {
-                    println!(
-                        "Ingested {} antigravity events into {run_id} (skipped {} duplicates)",
-                        stats.written, stats.skipped_duplicates
-                    );
-                } else {
-                    println!(
-                        "Ingested {} antigravity events into {run_id}",
-                        stats.written
-                    );
-                }
-            }
-            Ok(())
+            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::Inspect {
@@ -1595,83 +1662,45 @@ fn handle_ingest(
                     "序号筛选仅适用于 Codex Desktop".into(),
                 ));
             }
-            let read = || {
-                fs::read_to_string(&file)
-                    .map_err(|err| format!("读取 {} 失败: {err}", file.display()))
-            };
-            let mut diagnostics = None;
-            let mut pending = None;
-            let events = match adapter {
-                CliAdapterKind::Codex => {
+            match adapter {
+                CliAdapterKind::Codex
                     if from_step.is_some()
                         || to_step.is_some()
                         || since_ms.is_some()
-                        || until_ms.is_some()
-                    {
-                        return Err(CliError::Validation(
-                            "Codex Desktop 请用 --from-ordinal 和 --to-ordinal".into(),
-                        ));
-                    }
-                    let (events, diag) = read_codex(
-                        &file,
-                        &run,
-                        execution_id.as_deref(),
-                        (&producer_id, source_anchor.as_deref()),
-                        &counter_start,
-                        &codex::DesktopFilter {
-                            from_ordinal,
-                            to_ordinal,
-                            finalize,
-                        },
-                        false,
-                    )?;
-                    diagnostics = Some(diag);
-                    events
+                        || until_ms.is_some() =>
+                {
+                    return Err(CliError::Validation(
+                        "Codex Desktop 请用 --from-ordinal 和 --to-ordinal".into(),
+                    ));
                 }
-                CliAdapterKind::ClaudeCode => {
-                    if from_step.is_some() || to_step.is_some() {
-                        return Err(CliError::Validation(
-                            "Claude Code 请用 --since-ms 和 --until-ms".into(),
-                        ));
-                    }
-                    let parsed = claude_code::parse_claude_code_range(
-                        &run,
-                        &producer_id,
-                        source_anchor.as_deref(),
-                        &TranscriptFilter {
-                            since_ms,
-                            until_ms,
-                            finalize,
-                        },
-                        &read()?,
-                    )
-                    .map_err(CliError::Validation)?;
-                    pending = Some(parsed.pending);
-                    parsed.events
+                CliAdapterKind::ClaudeCode if from_step.is_some() || to_step.is_some() => {
+                    return Err(CliError::Validation(
+                        "Claude Code 请用 --since-ms 和 --until-ms".into(),
+                    ));
                 }
-                CliAdapterKind::Antigravity => {
-                    let filter = antigravity::AntigravityFilter {
-                        from_step,
-                        to_step,
-                        since_ms,
-                        until_ms,
-                        finalize,
-                    };
-                    // Read first, as import does: an unreadable file is a runtime error.
-                    let raw = read()?;
-                    let anchor =
-                        antigravity::resolve_source_anchor(&file, source_anchor.as_deref())
-                            .map_err(CliError::Validation)?;
-                    antigravity::parse_antigravity_jsonl_with_filter(
-                        &run,
-                        &producer_id,
-                        anchor.as_deref(),
-                        &raw,
-                        &filter,
-                    )
-                    .map_err(CliError::Validation)?
-                }
+                _ => {}
+            }
+            let log = SourceLog {
+                adapter,
+                file: &file,
+                execution_id: execution_id.as_deref(),
+                counter_start: &counter_start,
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    from_ordinal,
+                    to_ordinal,
+                    from_step,
+                    to_step,
+                    since_ms,
+                    until_ms,
+                    finalize,
+                },
             };
+            let SourceOutput {
+                events,
+                codex: diagnostics,
+                pending,
+            } = read_source(&log, &run, &producer_id, false)?;
             let mut violations = Vec::new();
             let mut requests = 0usize;
             let mut tools = 0usize;
