@@ -314,6 +314,21 @@ fn the_frozen_whitelist_adds_only_the_retired_model_id() {
             "{found:?}"
         );
     }
+    // `model_id` was a required string, and stays one.
+    for broken in [
+        OTEL_DELTA.replacen(r#""model_id":"claude","#, "", 1),
+        OTEL_DELTA.replacen(r#""model_id":"claude""#, r#""model_id":42"#, 1),
+        OTEL_DELTA.replacen(r#""model_id":"claude""#, r#""model_id":null"#, 1),
+    ] {
+        assert_ne!(broken, OTEL_DELTA);
+        let found = errors(&[&broken]);
+        assert!(
+            found
+                .iter()
+                .any(|e| e.contains("model_id") && e.contains("必须是字符串")),
+            "{broken}: {found:?}"
+        );
+    }
     let mut request = serde_json::to_value(
         transcript(&run(1), "2.1.335")
             .unwrap()
@@ -334,8 +349,10 @@ fn the_frozen_whitelist_adds_only_the_retired_model_id() {
 }
 
 /// The recovery of architecture section 6.7 for a Run that a preview build
-/// collected with `model_id`: deleting those request records and collecting
-/// the same transcript again restores a Run that validate accepts.
+/// collected with `model_id`: deleting the lines that validate names as
+/// `preview_record` and collecting the same transcript again restores a Run
+/// that validate accepts, while the retired records beside them, which carry
+/// `model_id` too, stay where they are.
 #[test]
 fn a_preview_run_with_model_id_is_recovered_by_collecting_its_requests_again() {
     let id = run(1);
@@ -351,28 +368,55 @@ fn a_preview_run_with_model_id_is_recovered_by_collecting_its_requests_again() {
             value.to_string()
         })
         .collect();
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    lines.extend([OTEL_DELTA, OTEL_EVIDENCE, OTEL_READING]);
     earlier_run(&root, "demo", &id, true, &lines);
     let checked = validate_data_repo(&root).unwrap();
-    assert!(
-        checked.errors.iter().any(|e| e.contains("preview_record")),
-        "{:?}",
-        checked.errors
-    );
+    // Each error names its file and line; only preview records are named.
+    let named: Vec<usize> = checked
+        .errors
+        .iter()
+        .filter(|e| e.contains("preview_record"))
+        .map(|e| {
+            let at = e.split(": ").next().unwrap();
+            at.rsplit(':').next().unwrap().parse().unwrap()
+        })
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", checked.errors);
+    assert_eq!(checked.errors.len(), 1, "{:?}", checked.errors);
     let file = run_file(&root, "demo", &id);
     let kept: String = std::fs::read_to_string(&file)
         .unwrap()
         .lines()
-        .filter(|line| !line.contains(r#""model_id""#))
-        .map(|line| format!("{line}\n"))
+        .enumerate()
+        .filter(|(i, _)| !named.contains(&(i + 1)))
+        .map(|(_, line)| {
+            format!(
+                "{line}
+"
+            )
+        })
         .collect();
     std::fs::write(&file, kept).unwrap();
     let again = append(&root, "demo", &id, &transcript(&id, "2.1.335").unwrap()).unwrap();
     assert_eq!((again.written, again.skipped_duplicates), (1, 1));
     let checked = validate_data_repo(&root).unwrap();
     assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+    assert!(
+        checked
+            .notices
+            .iter()
+            .any(|n| n.contains("claude_code_otel")),
+        "{:?}",
+        checked.notices
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    for line in [OTEL_DELTA, OTEL_EVIDENCE, OTEL_READING] {
+        assert!(text.contains(&line.replace("RUN", &id)));
+    }
     let s = report(&root, "demo", "t");
     assert_eq!(requests(&s), 1);
     assert_eq!(s.observed_output_tokens, Some(9));
+    assert_missing(&s);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -99,7 +99,8 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 }
             };
             // A record of a retired source keeps the shape an earlier
-            // version wrote: only the redaction scan applies to it.
+            // version wrote: it is checked against the whitelist of that
+            // time.
             let frozen = raw_val
                 .get("ingest_event_id")
                 .and_then(Value::as_str)

@@ -155,7 +155,8 @@ to share, omit free-text notes and review the resulting diff locally.
 `art validate <DATA_REPO>` checks raw run, PR and task records across
 the selected root. Records of retired sources (section 6.7) are read
 against the whitelist they were written under: today's keys and `model_id`
-on request records, nothing else. Checks include the following restrictions.
+on request records, nothing else, where `model_id` must be a string, as it
+was then. Checks include the following restrictions.
 
 1. `cost_basis == billed_actual` (private billing figures must never enter a public dataset).
 2. Forbidden JSON keys (case-insensitive): `prompt`, `messages`, `content`, `stdout`, `stderr`, `command_line`, `shell_args`, `args`, `email`, `api_key`, `token_secret`.
@@ -547,12 +548,14 @@ The v2 record shape is fixed only when v2 is released. Records written by a
 preview build before that are not converted either. One such field is
 `model_id`, which preview builds wrote on request records of current
 sources; `art validate` reports it as `preview_record`. To recover such a
-Run, work in a separate copy of the data repository: delete the Run's
-request records that carry `model_id`, collect the Run again from its
-private upstream log, compare its reports with the copy taken before, and
-only then replace the published Run file. Records of retired sources, below,
-need no deletion: they were written under the whitelist of their time, and
-`art validate` reads them against it (section 4). Records of the retired
+Run, work in a separate copy of the data repository: delete exactly the
+lines that `art validate` reports as `preview_record`, each named by its
+file and line, collect the Run again from its private upstream log, compare
+its reports with the copy taken before, and only then replace the published
+Run file. Records of retired sources, below, also carry `model_id` and need
+no deletion: they were written under the whitelist of their time, where
+`model_id` was a required string, and `art validate` reads them against it
+(section 4). Selecting lines by `model_id` alone would delete them too. Records of the retired
 sources `claude_code_stream_json` and `claude_code_otel` stay in their Run
 files and are never read as usage: they claim only their own identity,
 join no anchor and are no counter reading, so no report of any business
