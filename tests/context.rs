@@ -279,7 +279,9 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
         )
         .unwrap();
     assert_eq!(changed, 1);
-    conn.pragma_update(None, "user_version", 4).unwrap();
+    // The catalog of the version before: it kept results of the earlier
+    // rule for files that did not change.
+    conn.pragma_update(None, "user_version", 7).unwrap();
     drop(conn);
     // A reader does not use it, and a writer rebuilds it.
     assert_eq!(report(&root), expected);
@@ -296,7 +298,7 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (7, 0));
+    assert_eq!((version, earlier), (8, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }
