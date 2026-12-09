@@ -9,6 +9,9 @@
 //! - 无回复的 `api-request` 在 `--finalize` 时记为 `incomplete` 的尝试；API 错误占位消息
 //!   不是请求；`cost-state` 不导入。
 //! - 只发布记录类型、身份、时间与数值，不发布正文、参数或路径。
+//! - 范围导入（`docs/adapters.md` 的 Range import 一节）按单位的起点选择：有
+//!   `api-request` 时取其时间，否则取消息最早记录的时间；整份文件判定，只发布选中单位，
+//!   并报告选中而尚未发布的请求与工具。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -25,6 +28,53 @@ pub const SOURCE_NAME: &str = CLAUDE_TRANSCRIPT;
 pub const ADAPTER_VERSION: &str = "claude-code-transcript-0.1";
 /// The oldest Claude Code engine this source supports.
 pub const MIN_ENGINE: (u64, u64, u64) = (2, 1, 335);
+
+/// Which requests an import selects, and whether the file has stopped
+/// growing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TranscriptFilter {
+    /// The earliest start point selected, inclusive.
+    pub since_ms: Option<i64>,
+    /// The latest start point selected, inclusive.
+    pub until_ms: Option<i64>,
+    pub finalize: bool,
+}
+
+impl TranscriptFilter {
+    fn bounded(&self) -> bool {
+        self.since_ms.is_some() || self.until_ms.is_some()
+    }
+
+    /// Whether a unit with start point `start` is selected. Without bounds
+    /// every unit is; with bounds a unit must have a start point.
+    fn selects(&self, start: Option<i64>) -> Result<bool, String> {
+        if !self.bounded() {
+            return Ok(true);
+        }
+        let at = start.ok_or(
+            "带范围导入时，有请求的起点缺少时间戳，无法判断其所属范围 (missing_range_timestamp)",
+        )?;
+        Ok(self.since_ms.is_none_or(|since| at >= since)
+            && self.until_ms.is_none_or(|until| at <= until))
+    }
+}
+
+/// The selected units that an import could not publish yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Pending {
+    /// Requests, and unanswered attempts, not yet published.
+    pub pending_requests: usize,
+    /// Tools not yet published: without a result, or with a request not yet
+    /// published.
+    pub pending_tools: usize,
+}
+
+/// What one import of a transcript publishes, and what it leaves pending.
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub events: Vec<EventEnvelope>,
+    pub pending: Pending,
+}
 
 /// Whether a record has the transcript envelope: a `user` or `assistant`
 /// record that carries `sessionId`, `uuid` and `parentUuid`.
@@ -111,7 +161,8 @@ struct Message {
     model: Option<String>,
     request_ref: Option<String>,
     configured_effort: Option<String>,
-    /// The latest timestamp among its records.
+    /// The earliest and the latest timestamp among its records.
+    first_at_ms: Option<i64>,
     ended_at_ms: Option<i64>,
     sidechain: bool,
     tools: HashSet<String>,
@@ -185,9 +236,10 @@ pub fn parse(
     run_id: &str,
     producer_instance_id: &str,
     source_anchor: Option<&str>,
-    finalize: bool,
+    filter: &TranscriptFilter,
     lines: &[(usize, Value)],
-) -> Result<Vec<EventEnvelope>, String> {
+) -> Result<Parsed, String> {
+    let finalize = filter.finalize;
     let records: Vec<&Value> = lines.iter().map(|(_, value)| value).collect();
     if let Some((at, record)) = lines.iter().find(|(_, r)| !is_transcript_record(r)) {
         return Err(format!(
@@ -276,6 +328,10 @@ pub fn parse(
                 message.request_ref = text(record, &["requestRef"]).or(message.request_ref.take());
                 message.configured_effort =
                     text(record, &["effort"]).or(message.configured_effort.take());
+                message.first_at_ms = match (message.first_at_ms, at) {
+                    (Some(first), Some(at)) => Some(first.min(at)),
+                    (first, at) => first.or(at),
+                };
                 message.ended_at_ms = message.ended_at_ms.max(at);
                 message.sidechain |= sidechain;
                 if message.anchor.is_none() {
@@ -358,36 +414,68 @@ pub fn parse(
         .values()
         .filter_map(|m| m.request_ref.as_deref())
         .collect();
+    // A unit starts at its `api-request` when the file holds one, else at
+    // the earliest record of its message; the whole file has been read, so
+    // the range only chooses what is published.
+    let mut selected: HashMap<&str, bool> = HashMap::new();
+    for (id, message) in &messages {
+        let start = match message.request_ref.as_deref().and_then(|r| attempts.get(r)) {
+            Some(attempt) => attempt.at_ms,
+            None => message.first_at_ms,
+        };
+        selected.insert(id.as_str(), filter.selects(start)?);
+    }
     let mut out: Vec<(usize, EventEnvelope)> = Vec::new();
+    let mut pending = Pending::default();
     let mut published: HashSet<&str> = HashSet::new();
     for (id, message) in &messages {
+        if !selected[id.as_str()] {
+            continue;
+        }
         let complete = message.terminal.is_some() && followed(message);
         if !(complete || finalize) {
+            pending.pending_requests += 1;
             continue;
         }
         published.insert(id.as_str());
         let attempt = message.request_ref.as_deref().and_then(|r| attempts.get(r));
         out.push((message.positions[0], ctx.request(id, message, attempt)));
     }
-    if finalize {
-        for (id, attempt) in &attempts {
-            if !answered.contains(id.as_str()) {
-                out.push((attempt.position, ctx.attempt(id, attempt)));
-            }
+    for (id, attempt) in &attempts {
+        if answered.contains(id.as_str()) || !filter.selects(attempt.at_ms)? {
+            continue;
+        }
+        if finalize {
+            out.push((attempt.position, ctx.attempt(id, attempt)));
+        } else {
+            pending.pending_requests += 1;
         }
     }
     // A tool is published with the request of its message, never before it,
-    // so a written tool always has its request.
+    // so a written tool always has its request; it follows its request into
+    // whichever range holds the request's start.
     for (id, tool) in &tools {
+        if !selected
+            .get(tool.message.as_str())
+            .copied()
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if finalize || (tool.result.is_some() && published.contains(tool.message.as_str())) {
             out.push((tool.position, ctx.tool(id, tool)));
+        } else {
+            pending.pending_tools += 1;
         }
     }
     out.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.ingest_event_id.cmp(&b.1.ingest_event_id))
     });
-    Ok(out.into_iter().map(|(_, event)| event).collect())
+    Ok(Parsed {
+        events: out.into_iter().map(|(_, event)| event).collect(),
+        pending,
+    })
 }
 
 struct Context<'a> {

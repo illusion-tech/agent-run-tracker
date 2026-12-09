@@ -17,6 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
+use agent_run_tracker::adapters::claude_transcript::{
+    Pending as TranscriptPending, TranscriptFilter,
+};
 use agent_run_tracker::adapters::{antigravity, claude_code, codex};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
@@ -361,7 +364,13 @@ enum IngestCommand {
         /// 上游会话 ID。须与转录中的 `sessionId` 一致；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 仅用于已停止增长的会话转录：发布所有未发布的消息与无回复的请求尝试。
+        /// 可选：只导入起点 `>= since_ms` 的请求（Unix 毫秒，含边界）。起点取请求的 `api-request` 时间，否则取消息最早记录的时间；回复、工具及其结果随起点归属。
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// 可选：只导入起点 `<= until_ms` 的请求（Unix 毫秒，含边界）。
+        #[arg(long)]
+        until_ms: Option<i64>,
+        /// 仅用于已停止增长的会话转录：发布所有选中而未发布的消息、工具与无回复的请求尝试。
         #[arg(long)]
         finalize: bool,
         #[arg(long)]
@@ -429,10 +438,10 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `>= since_ms` 的请求组。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点筛选 `>= since_ms` 的请求。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE.created_at_ms` 筛选 `<= until_ms` 的请求组。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点筛选 `<= until_ms` 的请求。
         #[arg(long)]
         until_ms: Option<i64>,
         /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录或 Antigravity 日志，与导入时一致。
@@ -1207,6 +1216,14 @@ struct IngestResult<'a> {
     fields: serde_json::Value,
     #[serde(flatten)]
     codex: Option<&'a codex::Diagnostics>,
+    #[serde(flatten)]
+    claude: Option<&'a TranscriptPending>,
+}
+
+/// Selected requests and tools that a Claude Code import left unpublished.
+fn print_pending(pending: &TranscriptPending) {
+    println!("  pending requests : {}", pending.pending_requests);
+    println!("  pending tools    : {}", pending.pending_tools);
 }
 
 fn print_codex_diagnostics(diag: &codex::Diagnostics) {
@@ -1305,6 +1322,7 @@ fn handle_ingest(
                             "events_skipped_duplicate": stats.skipped_duplicates,
                         }),
                         codex: Some(&diagnostics),
+                        claude: None,
                     })
                 );
             } else if !cli.quiet {
@@ -1326,6 +1344,8 @@ fn handle_ingest(
             run,
             producer_id,
             source_anchor,
+            since_ms,
+            until_ms,
             finalize,
             year_month,
         } => {
@@ -1337,20 +1357,25 @@ fn handle_ingest(
             };
             let raw = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-            let events = claude_code::parse_claude_code_jsonl(
+            let parsed = claude_code::parse_claude_code_range(
                 run_id,
                 &effective_producer_id,
                 source_anchor.as_deref(),
-                finalize,
+                &TranscriptFilter {
+                    since_ms,
+                    until_ms,
+                    finalize,
+                },
                 &raw,
             )
             .map_err(CliError::Validation)?;
-            let stats = target.append(&events, || {
+            let stats = target.append(&parsed.events, || {
                 if should_persist_producer {
                     persist_producer_id(run_id, "claude-code", &file, &effective_producer_id)?;
                 }
                 Ok(())
             })?;
+            let pending = parsed.pending;
             if cli.json {
                 println!(
                     "{}",
@@ -1361,9 +1386,12 @@ fn handle_ingest(
                         "producer_id": effective_producer_id,
                         "events_written": stats.written,
                         "events_skipped_duplicate": stats.skipped_duplicates,
+                        "pending_requests": pending.pending_requests,
+                        "pending_tools": pending.pending_tools,
                     })
                 );
             } else if !cli.quiet {
+                print_pending(&pending);
                 if stats.skipped_duplicates > 0 {
                     println!(
                         "Ingested {} claude-code events into {run_id} (skipped {} duplicates)",
@@ -1479,6 +1507,7 @@ fn handle_ingest(
                     .map_err(|err| format!("读取 {} 失败: {err}", file.display()))
             };
             let mut diagnostics = None;
+            let mut pending = None;
             let events = match adapter {
                 CliAdapterKind::Codex => {
                     if from_step.is_some()
@@ -1506,14 +1535,27 @@ fn handle_ingest(
                     diagnostics = Some(diag);
                     events
                 }
-                CliAdapterKind::ClaudeCode => claude_code::parse_claude_code_jsonl(
-                    &run,
-                    &producer_id,
-                    source_anchor.as_deref(),
-                    finalize,
-                    &read()?,
-                )
-                .map_err(CliError::Validation)?,
+                CliAdapterKind::ClaudeCode => {
+                    if from_step.is_some() || to_step.is_some() {
+                        return Err(CliError::Validation(
+                            "Claude Code 请用 --since-ms 和 --until-ms".into(),
+                        ));
+                    }
+                    let parsed = claude_code::parse_claude_code_range(
+                        &run,
+                        &producer_id,
+                        source_anchor.as_deref(),
+                        &TranscriptFilter {
+                            since_ms,
+                            until_ms,
+                            finalize,
+                        },
+                        &read()?,
+                    )
+                    .map_err(CliError::Validation)?;
+                    pending = Some(parsed.pending);
+                    parsed.events
+                }
                 CliAdapterKind::Antigravity => {
                     let filter = antigravity::AntigravityFilter {
                         from_step,
@@ -1566,6 +1608,7 @@ fn handle_ingest(
                             "redaction_violations": violations,
                         }),
                         codex: diagnostics.as_ref(),
+                        claude: pending.as_ref(),
                     })
                 );
             } else {
@@ -1574,6 +1617,9 @@ fn handle_ingest(
                 println!("  tools     : {tools}");
                 if let Some(diag) = &diagnostics {
                     print_codex_diagnostics(diag);
+                }
+                if let Some(pending) = &pending {
+                    print_pending(pending);
                 }
                 if violations.is_empty() {
                     println!("  redaction : PASS (0 violations)");

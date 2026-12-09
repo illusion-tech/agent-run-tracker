@@ -278,11 +278,6 @@ declares.
 
 #### Range import
 
-> **Status**: this section is the contract; the options come with the
-> implementation that follows it. Until then `art ingest claude-code`
-> rejects `--since-ms` and `--until-ms`, and `art ingest inspect
-> claude-code` ignores them.
-
 `art ingest claude-code` and `art ingest inspect claude-code` take
 `--since-ms` and `--until-ms`, times in milliseconds since the Unix epoch,
 both inclusive and each optional, as for Antigravity. Preview and import

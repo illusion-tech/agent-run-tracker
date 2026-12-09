@@ -1,0 +1,503 @@
+//! In-place range import of Claude Code session transcripts (adapters
+//! section 1.2, Range import).
+mod support;
+
+use agent_run_tracker::adapters::claude_code::parse_claude_code_range;
+use agent_run_tracker::adapters::claude_transcript::{Parsed, Pending, TranscriptFilter};
+use agent_run_tracker::schema::{
+    Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
+    Provenance, RunStatus,
+};
+use agent_run_tracker::store::{TaskSummary, TelemetryDb};
+use serde_json::{Value, json};
+use support::{append, reading, repo_dir, run, started, temp};
+
+const VERSION: &str = "2.1.335";
+/// 2026-12-08T10:00:00Z, the bound between Runs in these tests.
+const T: i64 = 1_796_724_000_000;
+
+/// A time `offset` seconds after 09:59:00.
+fn at(offset: u32) -> String {
+    let total = 9 * 3600 + 59 * 60 + offset;
+    format!(
+        "2026-12-08T{:02}:{:02}:{:02}.000Z",
+        total / 3600,
+        total / 60 % 60,
+        total % 60
+    )
+}
+
+/// 09:59:58, 10:00:00 and so on, as `at` offsets.
+const S58: u32 = 58;
+const S00: u32 = 60;
+
+fn envelope(session: &str, kind: &str, uuid: &str, offset: u32) -> Value {
+    json!({
+        "type": kind, "sessionId": session, "uuid": uuid, "parentUuid": null,
+        "timestamp": at(offset), "version": VERSION, "entrypoint": "claude-desktop",
+    })
+}
+
+fn api(session: &str, id: &str, offset: u32) -> Value {
+    json!({
+        "type": "api-request", "sessionId": session, "id": id, "timestamp": at(offset),
+        "version": VERSION, "params": {"model": "claude", "output_config": {"effort": "medium"}},
+    })
+}
+
+/// The terminal block of message `id`, answering `request`, with a tool.
+fn reply(session: &str, id: &str, request: &str, offset: u32, tool: Option<&str>) -> Value {
+    let mut record = envelope(session, "assistant", &format!("{id}-a"), offset);
+    let content = match tool {
+        Some(tool) => json!([{"type": "tool_use", "id": tool, "name": "Read", "input": {}}]),
+        None => json!([{"type": "text", "text": "x"}]),
+    };
+    record["requestRef"] = json!(request);
+    record["message"] = json!({
+        "id": id, "model": "claude", "stop_reason": "end_turn", "content": content,
+        "usage": {"input_tokens": 7, "cache_read_input_tokens": 0,
+                  "cache_creation_input_tokens": 0, "output_tokens": 5},
+    });
+    record
+}
+
+fn result(session: &str, tool: &str, offset: u32) -> Value {
+    let mut record = envelope(session, "user", &format!("{tool}-r"), offset);
+    record["message"] =
+        json!({"content": [{"type": "tool_result", "tool_use_id": tool, "content": "x"}]});
+    record
+}
+
+/// A record outside every message, which completes the message before it.
+fn progress(session: &str, offset: u32) -> Value {
+    json!({"type": "progress", "sessionId": session, "timestamp": at(offset), "version": VERSION})
+}
+
+fn log(records: &[Value]) -> String {
+    records.iter().map(|r| format!("{r}\n")).collect()
+}
+
+fn parse(run: &str, text: &str, since: Option<i64>, until: Option<i64>, finalize: bool) -> Parsed {
+    try_parse(run, text, since, until, finalize).unwrap()
+}
+
+fn try_parse(
+    run: &str,
+    text: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    finalize: bool,
+) -> Result<Parsed, String> {
+    let filter = TranscriptFilter {
+        since_ms,
+        until_ms,
+        finalize,
+    };
+    parse_claude_code_range(run, "prod", None, &filter, text)
+}
+
+fn pending(requests: usize, tools: usize) -> Pending {
+    Pending {
+        pending_requests: requests,
+        pending_tools: tools,
+    }
+}
+
+fn kinds(events: &[EventEnvelope]) -> Vec<String> {
+    let mut found: Vec<String> = events.iter().map(|e| e.ingest_event_id.clone()).collect();
+    found.sort();
+    found
+}
+
+/// Request A starts at 09:59:58 with its `api-request`, holds tool T whose
+/// result is written at 10:00:01, and ends at 10:00:02; request B starts at
+/// 10:00:03.
+fn two_requests() -> Vec<Value> {
+    vec![
+        api("S", "A-req", S58),
+        reply("S", "A", "A-req", S00 + 2, Some("T")),
+        result("S", "T", S00 + 1),
+        api("S", "B-req", S00 + 3),
+        reply("S", "B", "B-req", S00 + 4, None),
+        progress("S", S00 + 5),
+    ]
+}
+
+fn report(root: &std::path::Path, task: &str) -> TaskSummary {
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&repo_dir(root, "demo")).unwrap();
+    db.task_summary(task).unwrap()
+}
+
+#[test]
+fn the_bound_follows_the_start_of_each_request() {
+    let r = run(1);
+    let text = log(&two_requests());
+    let early = parse(&r, &text, None, Some(T - 1), false);
+    let late = parse(&r, &text, Some(T), None, false);
+    let whole = parse(&r, &text, None, None, false);
+    // A takes its tool and the tool's result, though both are dated after
+    // the bound; B is the later range's only request.
+    assert_eq!(early.events.len(), 2);
+    assert!(
+        early
+            .events
+            .iter()
+            .all(|e| e.ingest_event_id.contains('A') || e.ingest_event_id.contains('T'))
+    );
+    assert_eq!(late.events.len(), 1);
+    assert_eq!(early.pending, pending(0, 0));
+    assert_eq!(late.pending, pending(0, 0));
+    let mut both = early.events.clone();
+    both.extend(late.events.clone());
+    assert_eq!(kinds(&both), kinds(&whole.events));
+    // A selected unit is the record the whole import gives.
+    for event in &both {
+        let same = whole
+            .events
+            .iter()
+            .find(|e| e.ingest_event_id == event.ingest_event_id)
+            .unwrap();
+        assert!(event.same_record(same));
+    }
+}
+
+#[test]
+fn whole_ranged_and_appended_imports_agree() {
+    let records = two_requests();
+    let whole_root = temp("range-whole");
+    let ranged_root = temp("range-ranged");
+    let (a, b) = (run(1), run(2));
+    for root in [&whole_root, &ranged_root] {
+        append(root, "demo", &a, &[started(&a, "t")]).unwrap();
+    }
+    append(
+        &whole_root,
+        "demo",
+        &a,
+        &parse(&a, &log(&records), None, None, true).events,
+    )
+    .unwrap();
+    // Range by range after each append, into one Run.
+    for end in 1..=records.len() {
+        let text = log(&records[..end]);
+        for (since, until) in [(None, Some(T - 1)), (Some(T), None)] {
+            let parsed = parse(&a, &text, since, until, end == records.len());
+            append(&ranged_root, "demo", &a, &parsed.events).unwrap();
+        }
+    }
+    let (whole, ranged) = (report(&whole_root, "t"), report(&ranged_root, "t"));
+    assert_eq!(format!("{whole:?}"), format!("{ranged:?}"));
+    assert_eq!(whole.single_model_requests, 2);
+    assert_eq!(whole.tool_logical_calls, 1);
+    // Adjacent ranges into two Runs: each takes the units its range holds.
+    let two = temp("range-two");
+    append(&two, "demo", &a, &[started(&a, "t")]).unwrap();
+    append(&two, "demo", &b, &[started(&b, "t")]).unwrap();
+    let text = log(&records);
+    append(
+        &two,
+        "demo",
+        &a,
+        &parse(&a, &text, None, Some(T - 1), true).events,
+    )
+    .unwrap();
+    append(
+        &two,
+        "demo",
+        &b,
+        &parse(&b, &text, Some(T), None, true).events,
+    )
+    .unwrap();
+    let s = report(&two, "t");
+    assert_eq!((s.single_model_requests, s.tool_logical_calls), (2, 1));
+    for root in [whole_root, ranged_root, two] {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn a_request_in_flight_stays_with_the_range_of_its_start() {
+    let (a, b) = (run(1), run(2));
+    let root = temp("range-flight");
+    append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
+    append(&root, "demo", &b, &[started(&b, "t")]).unwrap();
+    let all = two_requests();
+    // Only A's api-request is written when Run A ends.
+    let first = parse(&a, &log(&all[..1]), None, Some(T - 1), false);
+    assert!(first.events.is_empty());
+    assert_eq!(first.pending, pending(1, 0));
+    // B's range never takes A, whatever is written by then.
+    let text = log(&all);
+    let later = parse(&b, &text, Some(T), None, false);
+    assert!(
+        later
+            .events
+            .iter()
+            .all(|e| !e.ingest_event_id.contains(":A"))
+    );
+    append(&root, "demo", &b, &later.events).unwrap();
+    // A's range again: A once, with its tool.
+    let again = parse(&a, &text, None, Some(T - 1), false);
+    assert_eq!(again.events.len(), 2);
+    assert_eq!(again.pending, pending(0, 0));
+    let written = append(&root, "demo", &a, &again.events).unwrap();
+    assert_eq!(written.written, 2);
+    let replay = append(&root, "demo", &a, &again.events).unwrap();
+    assert_eq!((replay.written, replay.skipped_duplicates), (0, 2));
+    let whole = parse(&a, &text, None, None, true);
+    assert_eq!(whole.events.len(), 3);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_tool_may_follow_its_request_and_stays_with_its_range() {
+    let (a, b) = (run(1), run(2));
+    let root = temp("range-tool");
+    append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
+    append(&root, "demo", &b, &[started(&b, "t")]).unwrap();
+    // A is complete, its tool result not yet written.
+    let mut records = vec![
+        api("S", "A-req", S58),
+        reply("S", "A", "A-req", S00 + 2, Some("T")),
+        progress("S", S00 + 2),
+    ];
+    let first = parse(&a, &log(&records), None, Some(T - 1), false);
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.pending, pending(0, 1));
+    append(&root, "demo", &a, &first.events).unwrap();
+    records.push(result("S", "T", S00 + 3));
+    records.push(api("S", "B-req", S00 + 4));
+    records.push(reply("S", "B", "B-req", S00 + 5, None));
+    records.push(progress("S", S00 + 6));
+    let text = log(&records);
+    let later = parse(&b, &text, Some(T), None, false);
+    assert_eq!(later.events.len(), 1, "B's range takes only B");
+    append(&root, "demo", &b, &later.events).unwrap();
+    let again = parse(&a, &text, None, Some(T - 1), false);
+    let written = append(&root, "demo", &a, &again.events).unwrap();
+    assert_eq!((written.written, written.skipped_duplicates), (1, 1));
+    let replay = append(&root, "demo", &a, &again.events).unwrap();
+    assert_eq!(replay.written, 0);
+    let s = report(&root, "t");
+    assert_eq!((s.single_model_requests, s.tool_logical_calls), (2, 1));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_tool_result_before_its_message_is_complete_waits_with_it() {
+    let r = run(1);
+    let mut records = vec![
+        api("S", "A-req", S58),
+        reply("S", "A", "A-req", S00, Some("T")),
+        result("S", "T", S00 + 1),
+    ];
+    let waiting = parse(&r, &log(&records), None, None, false);
+    assert!(waiting.events.is_empty());
+    assert_eq!(waiting.pending, pending(1, 1));
+    records.push(progress("S", S00 + 2));
+    let done = parse(&r, &log(&records), None, None, false);
+    assert_eq!(done.events.len(), 2);
+    assert_eq!(done.pending, pending(0, 0));
+}
+
+#[test]
+fn pending_counts_speak_for_their_own_file_and_range() {
+    let r = run(1);
+    // The session file has A in flight; a subagent file has nothing pending.
+    let session = log(&[api("S", "A-req", S58)]);
+    let subagent = log(&[
+        api("S", "X-req", S00 + 1),
+        reply("S", "X", "X-req", S00 + 2, None),
+        progress("S", S00 + 3),
+    ]);
+    assert_eq!(
+        parse(&r, &session, None, None, false).pending,
+        pending(1, 0)
+    );
+    assert_eq!(
+        parse(&r, &subagent, None, None, false).pending,
+        pending(0, 0)
+    );
+    // One file in two ranges: the early range has A in flight, the later
+    // range selects nothing.
+    assert_eq!(
+        parse(&r, &session, None, Some(T - 1), false).pending,
+        pending(1, 0)
+    );
+    assert_eq!(
+        parse(&r, &session, Some(T), None, false).pending,
+        pending(0, 0)
+    );
+}
+
+/// `run_ended` of `run`, declaring `gap` when one is given.
+fn ended(run: &str, gap: Option<&str>) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: format!("art_cli:{run}:run_ended"),
+        native_event_id: None,
+        run_id: run.to_owned(),
+        recorded_at_ms: Some(1_796_724_010_000),
+        payload: EventPayload::RunEnded {
+            status: RunStatus::Succeeded,
+            ended_at_ms: 1_796_724_010_000,
+            run_wall_time_ms: 1,
+            known_wait_time_ms: None,
+            provenance: Provenance {
+                source: "art_cli".to_owned(),
+                producer_instance_id: run.to_owned(),
+                source_anchor: None,
+                metric_mode: MetricMode::Delta,
+                scope: MetricScope::RunSelf,
+                completeness: if gap.is_some() {
+                    Completeness::Partial
+                } else {
+                    Completeness::Complete
+                },
+                gap_reason: gap.map(str::to_owned),
+                adapter_version: "test".to_owned(),
+            },
+            removed: Default::default(),
+        },
+    }
+}
+
+#[test]
+fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
+    let (codex, claude) = (run(1), run(2));
+    let root = temp("range-declared");
+    append(
+        &root,
+        "demo",
+        &codex,
+        &[started(&codex, "t"), reading(&codex, "first", 100, 10, 3)],
+    )
+    .unwrap();
+    append(&root, "demo", &codex, &[ended(&codex, None)]).unwrap();
+    append(&root, "demo", &claude, &[started(&claude, "t")]).unwrap();
+    let flight = log(&[api("S", "A-req", S58)]);
+    let first = parse(&claude, &flight, None, Some(T - 1), false);
+    assert_eq!(first.pending, pending(1, 0));
+    append(&root, "demo", &claude, &first.events).unwrap();
+    append(
+        &root,
+        "demo",
+        &claude,
+        &[ended(&claude, Some("missing_response_records"))],
+    )
+    .unwrap();
+    let before = report(&root, "t");
+    assert_eq!(
+        (before.output_tokens, before.request_count_known),
+        (None, false)
+    );
+    assert_eq!(before.observed_output_tokens, Some(3));
+    let text = log(&[
+        api("S", "A-req", S58),
+        reply("S", "A", "A-req", S00, None),
+        progress("S", S00 + 1),
+    ]);
+    append(
+        &root,
+        "demo",
+        &claude,
+        &parse(&claude, &text, None, Some(T - 1), false).events,
+    )
+    .unwrap();
+    let after = report(&root, "t");
+    assert_eq!(
+        (after.output_tokens, after.request_count_known),
+        (None, false)
+    );
+    assert_eq!(after.observed_output_tokens, Some(8));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // A range that selects nothing needs no declaration.
+    let root = temp("range-empty");
+    append(
+        &root,
+        "demo",
+        &codex,
+        &[started(&codex, "t"), reading(&codex, "first", 100, 10, 3)],
+    )
+    .unwrap();
+    append(&root, "demo", &codex, &[ended(&codex, None)]).unwrap();
+    append(&root, "demo", &claude, &[started(&claude, "t")]).unwrap();
+    let empty = parse(&claude, &flight, Some(T), None, false);
+    assert_eq!(empty.pending, pending(0, 0));
+    assert!(empty.events.is_empty());
+    append(&root, "demo", &claude, &[ended(&claude, None)]).unwrap();
+    let s = report(&root, "t");
+    assert_eq!(s.output_tokens, Some(3));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ownership_is_checked_only_for_the_selected_records() {
+    let (parent, child) = (run(1), run(2));
+    let root = temp("range-derived");
+    append(&root, "demo", &parent, &[started(&parent, "t")]).unwrap();
+    append(&root, "demo", &child, &[started(&child, "t")]).unwrap();
+    let a = [
+        api("P", "A-req", S58),
+        reply("P", "A", "A-req", S58 + 1, None),
+        progress("P", S58 + 2),
+    ];
+    append(
+        &root,
+        "demo",
+        &parent,
+        &parse(&parent, &log(&a), None, None, false).events,
+    )
+    .unwrap();
+    // The derived session copies A and appends its own B.
+    let mut derived = a.to_vec();
+    derived.extend([
+        api("D", "B-req", S00 + 3),
+        reply("D", "B", "B-req", S00 + 4, None),
+        progress("D", S00 + 5),
+    ]);
+    let text = log(&derived);
+    let file = support::run_file(&root, "demo", &child);
+    let before = std::fs::read(&file).unwrap();
+    let whole = append(
+        &root,
+        "demo",
+        &child,
+        &parse(&child, &text, None, None, false).events,
+    );
+    assert!(whole.unwrap_err().contains("record_owned_by_other_run"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let own = append(
+        &root,
+        "demo",
+        &child,
+        &parse(&child, &text, Some(T), None, false).events,
+    )
+    .unwrap();
+    assert_eq!(own.written, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_ranged_import_needs_the_start_of_every_unit() {
+    let r = run(1);
+    let mut block = reply("S", "A", "A-req", S00, None);
+    block.as_object_mut().unwrap().remove("timestamp");
+    let text = log(&[block, progress("S", S00 + 1)]);
+    assert_eq!(parse(&r, &text, None, None, false).events.len(), 1);
+    let err = try_parse(&r, &text, Some(T), None, false).unwrap_err();
+    assert!(err.contains("missing_range_timestamp"), "{err}");
+}
+
+#[test]
+fn a_range_never_accepts_a_file_the_whole_import_rejects() {
+    let r = run(1);
+    let mut old = api("S", "O-req", 1);
+    old["version"] = json!("2.1.334");
+    let mut records = vec![old];
+    records.extend(two_requests());
+    let err = try_parse(&r, &log(&records), Some(T), None, false).unwrap_err();
+    assert!(err.contains("unsupported_engine_version"), "{err}");
+}
