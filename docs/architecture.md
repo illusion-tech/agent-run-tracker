@@ -517,8 +517,8 @@ The event model separates three kinds of usage record.
 - **Run usage summary**: usage that an upstream source reports for a whole
   Run or a Run tree, such as a Codex Desktop usage summary. The report weighs
   own usage against tree usage following section 3.2. `run_ended` carries
-  no usage or cost: `art run end` states how the Run ended, and the report
-  adds up the usage of the Run from its records.
+  no usage or cost: `art run end` states how the Run ended, and
+  `art report task` adds up the usage of the Run from its records.
 - **Revision**: a record that supersedes earlier records of the same
   identity. It carries `revision_of` (the record identity) and a monotonic
   `revision` number taken from upstream evidence. The projection uses the
@@ -558,8 +558,9 @@ no deletion: they were written under the whitelist of their time, where
 `model_id` was a required string, and `art validate` reads them against it
 (section 4). Selecting lines by `model_id` alone would delete them too. Preview builds
 also wrote `usage_summary`, `raw_usage`, `cost_usd` and `cost_basis` on
-`run_ended`, always `null`; `art validate` accepts such a `null` field in
-place, since it states nothing, and rejects any other value. Records of the retired
+`run_ended`, always `null`; every reader of a Run file, `art validate`, the writer,
+reports and `sync rebuild`, accepts such a `null` field in place, since it
+states nothing, and rejects any other value with its file and line. Records of the retired
 sources `claude_code_stream_json` and `claude_code_otel` stay in their Run
 files and are never read as usage: they claim only their own identity,
 join no anchor and are no counter reading, so no report of any business

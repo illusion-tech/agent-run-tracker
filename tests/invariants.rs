@@ -292,6 +292,7 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
                 ended_at_ms: 5000,
                 run_wall_time_ms: 4000,
                 known_wait_time_ms: None,
+                removed: Default::default(),
                 provenance: Provenance {
                     source: "art_cli".to_string(),
                     producer_instance_id: "w1".to_string(),
@@ -320,6 +321,7 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
                 ended_at_ms: 9000,
                 run_wall_time_ms: 3000,
                 known_wait_time_ms: None,
+                removed: Default::default(),
                 provenance: sample_provenance("art_cli", MetricMode::Delta, MetricScope::RunSelf),
             },
         },

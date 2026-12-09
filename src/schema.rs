@@ -335,6 +335,33 @@ impl DesktopUsageUpdate {
     }
 }
 
+/// Fields that preview builds wrote on `run_ended`, always `null`, before
+/// they were removed: no producer ever filled them. Every reader of a Run
+/// file accepts such a `null` field, which states nothing, and rejects any
+/// other value, so a value no report reads never passes unnoticed. They are
+/// never written.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemovedRunEndedFields {
+    #[serde(default, skip_serializing, deserialize_with = "removed_null")]
+    usage_summary: (),
+    #[serde(default, skip_serializing, deserialize_with = "removed_null")]
+    raw_usage: (),
+    #[serde(default, skip_serializing, deserialize_with = "removed_null")]
+    cost_usd: (),
+    #[serde(default, skip_serializing, deserialize_with = "removed_null")]
+    cost_basis: (),
+}
+
+fn removed_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    if Value::deserialize(deserializer)?.is_null() {
+        Ok(())
+    } else {
+        Err(serde::de::Error::custom(
+            "usage_summary、raw_usage、cost_usd、cost_basis 已从 run_ended 移除，只接受预览版写下的 null",
+        ))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event_type", rename_all = "snake_case")]
 pub enum EventPayload {
@@ -357,6 +384,9 @@ pub enum EventPayload {
         #[serde(default)]
         known_wait_time_ms: Option<u64>,
         provenance: Provenance,
+        /// Fields that preview builds wrote and `run_ended` no longer has.
+        #[serde(flatten)]
+        removed: RemovedRunEndedFields,
     },
     RequestCompleted {
         request_id: String,

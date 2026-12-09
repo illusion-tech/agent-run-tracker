@@ -278,7 +278,7 @@ enum RunCommand {
     },
 
     /// 按原记录的起点结束 Run。隐式结束可复用已有终态并清理指针，显式 --run 保留指针。
-    /// 终态只记录 Run 如何结束，不含用量或成本；用量由报告按 Run 的记录汇总。
+    /// 终态只记录 Run 如何结束，不含用量或成本；token 与估算成本用 `art report task <TASK_ID>` 查看，由各 Run 的记录汇总。
     End {
         /// 终态。
         #[arg(long, value_enum)]
