@@ -215,18 +215,19 @@ pub enum AntigravityPart {
     DanglingTool { index: u64 },
 }
 
-/// MCode 会话日志中的一条记录：请求、工具调用、编排子调用，或没有公告的工具结果。
-/// 记录由承载它的上游消息 ID 锚定，见 [`RecordKey::Mcode`]。
+/// MCode 会话日志中的一条记录：请求、工具调用或编排子调用。
+/// 记录由上游自己的稳定 ID 锚定，见 [`RecordKey::Mcode`]：会话 anchor 与承载记录的
+/// message_id 都不参与身份，压缩重建与 fork 继承的历史因此仍是同一条记录。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum McodePart {
-    /// 助手消息给出的请求。
+    /// 一次模型回复，由上游 responseId 锚定。
     Request,
-    /// 助手消息公告的第 `index` 个工具调用。
-    Tool { index: u64 },
-    /// 工具结果里记录的第 `index` 个编排子调用。
-    ChildTool { index: u64 },
-    /// 没有对应调用公告的工具结果。
-    OrphanTool,
+    /// 一次工具调用，由上游 toolCallId 锚定；有无公告都是同一个键。
+    Tool,
+    /// 编排子调用，由子调用自己的 ID 锚定。
+    ChildTool,
+    /// 没有自己 ID 的编排子调用，由父工具的调用 ID 与它在结果里的序号锚定。
+    ChildToolAt { index: u64 },
 }
 
 /// Lifecycle records that ART itself writes.
@@ -256,11 +257,12 @@ pub enum RecordKey {
         step: u64,
         part: AntigravityPart,
     },
-    /// A record of a MiniMax Code session log, anchored by the upstream
-    /// message ID that carries it.
+    /// A record of a MiniMax Code session log, anchored by the upstream ID
+    /// that survives a compaction rewrite: the response ID of a reply, the
+    /// call ID of a tool, the call ID of a child call. Neither the session
+    /// anchor nor the message ID that carries the record takes part.
     Mcode {
-        anchor: PublicAnchor,
-        message_id: String,
+        native_id: String,
         part: McodePart,
     },
     ArtCli {
@@ -337,10 +339,12 @@ impl RecordKey {
         match self {
             Self::CodexCli { anchor, .. }
             | Self::CodexDesktop { anchor, .. }
-            | Self::Antigravity { anchor, .. }
-            | Self::Mcode { anchor, .. } => Some(anchor),
+            | Self::Antigravity { anchor, .. } => Some(anchor),
+            // MCode 的身份只由上游稳定 ID 决定：会话 anchor 不参与，
+            // fork 继承的历史与父会话才是同一条记录。
             Self::ClaudeTranscript(_)
             | Self::ClaudeOtlp(_)
+            | Self::Mcode { .. }
             | Self::ArtCli { .. }
             | Self::AnchorEvidence(_) => None,
         }
@@ -435,24 +439,17 @@ impl RecordKey {
                 }
                 out
             }
-            Self::Mcode {
-                anchor,
-                message_id,
-                part,
-            } => {
-                let mut out = vec![anchor.to_string(), "msg".into(), escape(message_id)];
-                match part {
-                    McodePart::Request => {}
-                    McodePart::Tool { index } => {
-                        out.extend(["tool".into(), index.to_string()]);
-                    }
-                    McodePart::ChildTool { index } => {
-                        out.extend(["child".into(), index.to_string()]);
-                    }
-                    McodePart::OrphanTool => out.push("orphan_tool".into()),
-                }
-                out
-            }
+            Self::Mcode { native_id, part } => match part {
+                McodePart::Request => vec!["resp".into(), escape(native_id)],
+                McodePart::Tool => vec!["call".into(), escape(native_id)],
+                McodePart::ChildTool => vec!["child".into(), escape(native_id)],
+                McodePart::ChildToolAt { index } => vec![
+                    "call".into(),
+                    escape(native_id),
+                    "child".into(),
+                    index.to_string(),
+                ],
+            },
             Self::ArtCli { run, event } => match event {
                 ArtCliEvent::RunStarted => vec![run.clone(), "run_started".into()],
                 ArtCliEvent::RunEnded => vec![run.clone(), "run_ended".into()],
@@ -572,39 +569,32 @@ impl RecordKey {
                 },
                 _ => return Err(grammar(value, "<anchor>:step:<n>[:tool:<i>]")),
             },
-            MCODE_SESSION => {
-                let (anchor, tail) = segments
-                    .split_first()
-                    .ok_or_else(|| grammar(value, "<anchor>:msg:<id>[:…]"))?;
-                let anchor = PublicAnchor::parse(anchor)?;
-                let (message_id, part) = match tail {
-                    ["msg", id] => (unescape(id)?, McodePart::Request),
-                    ["msg", id, "tool", index] => (
-                        unescape(id)?,
-                        McodePart::Tool {
-                            index: number(index)?,
-                        },
-                    ),
-                    ["msg", id, "child", index] => (
-                        unescape(id)?,
-                        McodePart::ChildTool {
-                            index: number(index)?,
-                        },
-                    ),
-                    ["msg", id, "orphan_tool"] => (unescape(id)?, McodePart::OrphanTool),
-                    _ => {
-                        return Err(grammar(
-                            value,
-                            "<anchor>:msg:<id>[:tool:<i>|child:<i>|orphan_tool]",
-                        ));
-                    }
-                };
-                Self::Mcode {
-                    anchor,
-                    message_id,
-                    part,
+            MCODE_SESSION => match segments.as_slice() {
+                ["resp", id] => Self::Mcode {
+                    native_id: unescape(id)?,
+                    part: McodePart::Request,
+                },
+                ["call", id] => Self::Mcode {
+                    native_id: unescape(id)?,
+                    part: McodePart::Tool,
+                },
+                ["child", id] => Self::Mcode {
+                    native_id: unescape(id)?,
+                    part: McodePart::ChildTool,
+                },
+                ["call", id, "child", index] => Self::Mcode {
+                    native_id: unescape(id)?,
+                    part: McodePart::ChildToolAt {
+                        index: number(index)?,
+                    },
+                },
+                _ => {
+                    return Err(grammar(
+                        value,
+                        "resp:<id>|call:<id>|child:<id>|call:<id>:child:<i>",
+                    ));
                 }
-            }
+            },
             ART_CLI => match segments.as_slice() {
                 [run, "run_started"] => Self::ArtCli {
                     run: run_segment(run)?,
@@ -768,24 +758,20 @@ mod tests {
                 part: AntigravityPart::Tool { index: 0 },
             },
             RecordKey::Mcode {
-                anchor: anchor(),
-                message_id: "msg_fixture_0002".into(),
+                native_id: "resp_fixture_0001".into(),
                 part: McodePart::Request,
             },
             RecordKey::Mcode {
-                anchor: anchor(),
-                message_id: "msg_fixture_0002".into(),
-                part: McodePart::Tool { index: 2 },
+                native_id: "call_fixture_0001".into(),
+                part: McodePart::Tool,
             },
             RecordKey::Mcode {
-                anchor: anchor(),
-                message_id: "msg_fixture_0003".into(),
-                part: McodePart::ChildTool { index: 0 },
+                native_id: "child_fixture_0001".into(),
+                part: McodePart::ChildTool,
             },
             RecordKey::Mcode {
-                anchor: anchor(),
-                message_id: "msg_fixture_0003".into(),
-                part: McodePart::OrphanTool,
+                native_id: "call_fixture_0001".into(),
+                part: McodePart::ChildToolAt { index: 2 },
             },
             RecordKey::ArtCli {
                 run,
@@ -835,6 +821,11 @@ mod tests {
             format!("{MCODE_SESSION}:{a}:msg:E%3a"),
             format!("{MCODE_SESSION}:{a}:msg:E:child"),
             format!("{MCODE_SESSION}:{a}:msg:E:tool:01"),
+            format!("{MCODE_SESSION}:resp:"),
+            format!("{MCODE_SESSION}:call:"),
+            format!("{MCODE_SESSION}:msg:E"),
+            format!("{MCODE_SESSION}:resp:E:tool:1"),
+            format!("{MCODE_SESSION}:call:E:child:01"),
         ] {
             assert!(RecordKey::decode(&bad).is_err(), "{bad}");
         }

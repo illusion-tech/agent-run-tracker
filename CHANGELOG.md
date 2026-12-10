@@ -12,16 +12,19 @@ are described on their GitHub Release pages.
 - **MiniMax Code session logs** (#44). `art ingest mcode` and
   `art ingest inspect mcode` read the append-only `messages.jsonl` a
   MiniMax Code conversation writes and publish its requests, tool calls
-  and PTC child calls. Records are anchored to the upstream message ID,
-  so a log that compaction rewrites in place keeps every identity.
-  `--since-ms` and `--until-ms` select requests by their reply time
+  and PTC child calls. Records are keyed by the upstream ID that survives a
+  rewrite of the history — a request by its `responseId`, a tool by its
+  `toolCallId`, a child call by its own ID — so a log rebuilt by compaction
+  or inherited by a fork keeps every identity, and a record belongs to one
+  Run only: an overlapping or whole-log re-import is refused.
+  `--since-ms` and `--until-ms` select the requests created in a range,
   together with the tools they announced, which lets one conversation be
-  split across Runs; a record belongs to one Run only, so an overlapping
-  or whole-log re-import is refused. Input tokens are the sum of the
-  uncached input and both cache categories, a batch of tools announced by
-  one reply counts its wall clock once, and effort, request start,
-  reasoning tokens and cost stay null, so a Run reports observed usage
-  instead of an exact total.
+  split across Runs. Input tokens are the sum of the uncached input and both
+  cache categories, and a reply that was interrupted keeps its output as an
+  observed lower bound. The log states neither a reply-completion time nor
+  when a tool call was issued, so request end, latency and tool durations
+  stay null; effort, reasoning tokens and cost stay null too, so a Run
+  reports observed usage instead of an exact total.
 
 ## 0.3.3
 

@@ -1042,7 +1042,6 @@ fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
     let parsed = mcode::parse_mcode_jsonl_with_filter(
         &run_id,
         "prod_mc_1",
-        anchor.as_deref(),
         &raw,
         &mcode::McodeFilter::default(),
     )
@@ -1058,49 +1057,40 @@ fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
         );
     }
 
-    // 身份锚定到源锚点与上游消息 ID，不含上游会话 ID。
+    // 身份只由上游稳定 ID 决定：既没有会话 anchor，也没有承载记录的消息 ID。
     for event in &events {
         assert!(
             event
                 .ingest_event_id
-                .starts_with("minimax_code_session_jsonl:src_"),
+                .starts_with("minimax_code_session_jsonl:"),
             "{}",
             event.ingest_event_id
         );
+        assert!(!event.ingest_event_id.contains("src_"));
+        assert!(!event.ingest_event_id.contains("msg_fixture"));
         assert!(
             !event
                 .ingest_event_id
                 .contains("mvs_0123456789abcdef0123456789abcdef")
         );
     }
-    assert!(events[0].ingest_event_id.ends_with(":msg:msg_fixture_0002"));
-    assert!(
-        events[1]
-            .ingest_event_id
-            .ends_with(":msg:msg_fixture_0002:tool:0")
+    let ids: Vec<&str> = events
+        .iter()
+        .map(|event| event.ingest_event_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "minimax_code_session_jsonl:resp:resp_fixture_0001",
+            "minimax_code_session_jsonl:call:call_fixture_0001",
+            "minimax_code_session_jsonl:child:child_fixture_0001",
+            "minimax_code_session_jsonl:child:child_fixture_0002",
+            "minimax_code_session_jsonl:resp:resp_fixture_0002",
+            "minimax_code_session_jsonl:call:call_fixture_0002",
+            "minimax_code_session_jsonl:call:call_fixture_0003",
+            "minimax_code_session_jsonl:resp:resp_fixture_0003",
+        ]
     );
-    assert!(
-        events[2]
-            .ingest_event_id
-            .ends_with(":msg:msg_fixture_0003:child:0")
-    );
-    assert!(
-        events[3]
-            .ingest_event_id
-            .ends_with(":msg:msg_fixture_0003:child:1")
-    );
-    assert!(events[4].ingest_event_id.ends_with(":msg:msg_fixture_0004"));
-    assert!(
-        events[5]
-            .ingest_event_id
-            .ends_with(":msg:msg_fixture_0004:tool:0")
-    );
-    assert!(
-        events[6]
-            .ingest_event_id
-            .ends_with(":msg:msg_fixture_0004:tool:1")
-    );
-    assert!(events[7].ingest_event_id.ends_with(":msg:msg_fixture_0009"));
 
     // 第一条请求：输入总量是三个互不重叠的分量之和，模型名按上游原文保留。
     match &events[0].payload {
@@ -1116,12 +1106,17 @@ fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
             provenance,
             ..
         } => {
-            // 请求发布承载它的上游消息 ID。
-            assert_eq!(native_message_id.as_deref(), Some("msg_fixture_0002"));
+            // 承载记录的消息 ID 不参与身份，也不发布；请求由上游回复 ID 锚定。
+            assert_eq!(native_message_id.as_deref(), None);
+            assert_eq!(
+                events[0].native_event_id.as_deref(),
+                Some("resp_fixture_0001")
+            );
             assert_eq!(raw_model_id, "MiniMax-M4");
             assert_eq!(*request_latency_ms, None);
-            assert_eq!(*started_at_ms, None);
-            assert_eq!(*ended_at_ms, Some(1_767_225_601_000));
+            // timestamp 是请求创建的时刻；日志没有回复完成时刻。
+            assert_eq!(*started_at_ms, Some(1_767_225_601_000));
+            assert_eq!(*ended_at_ms, None);
             assert_eq!(usage.input_tokens, Some(29_798));
             assert_eq!(usage.uncached_input_tokens, Some(24_098));
             assert_eq!(usage.cache_read_input_tokens, Some(5_700));
@@ -1157,7 +1152,8 @@ fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
             assert_eq!(tool_category, "shell_exec");
             assert_eq!(*status, ToolStatus::Succeeded);
             assert_eq!(*attempt_count, 1);
-            assert_eq!(*started_at_ms, Some(1_767_225_601_000));
+            // 日志不记录调用发出的时刻：只有结果时刻，没有起点，也就没有耗时。
+            assert_eq!(*started_at_ms, None);
             assert_eq!(*ended_at_ms, Some(1_767_225_620_000));
             assert!(request_id.is_some());
             assert_eq!(*parent_tool_call_id, None);
@@ -1244,30 +1240,29 @@ fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
     assert_eq!(summary.input_tokens, None);
     assert_eq!(summary.observed_input_tokens, Some(109_892));
     assert_eq!(summary.observed_output_tokens, Some(1_007));
-    // 子调用不计入工具统计：只有顶层工具算逻辑调用与耗时。
+    // 子调用不计入工具统计：只有顶层工具算逻辑调用。
     assert_eq!(summary.tool_logical_calls, 3);
     assert_eq!(summary.tool_total_attempts, 3);
-    // 同一条助手消息并行公告的两个工具按批次墙钟计，不按工具条数重复累加：
-    // 第一批 19_000 + 第二批 19_000 = 38_000，与活跃时间相同。
-    assert_eq!(summary.tool_cumulative_time_ms, 38_000);
-    assert_eq!(summary.tool_active_time_ms, 38_000);
+    // 工具没有起点就没有耗时：累计与活跃时间都不产出数值，由记录上的
+    // tool_announcement_time_unknown 缺口声明。
+    assert_eq!(summary.tool_cumulative_time_ms, 0);
+    assert_eq!(summary.tool_active_time_ms, 0);
 
     let _ = fs::remove_dir_all(&data_root);
 }
 
-/// 验收 10：MCode 的身份由上游消息 ID 锚定，日志原地改写不改变已有记录的身份。
+/// 验收 10：MCode 的身份由上游稳定 ID 锚定，日志原地改写不改变已有记录的身份。
 #[test]
 fn mcode_identity_survives_a_log_rewritten_in_place() {
     let run_id = encode_run_id(1_700_000_001_100, [6; 10]).unwrap();
     let fixture_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode-session");
     let fixture = fixture_dir.join("messages.jsonl");
-    let anchor = mcode::resolve_source_anchor(&fixture, None).unwrap();
+    mcode::resolve_source_anchor(&fixture, None).unwrap();
     let raw = fs::read_to_string(&fixture).expect("read the MCode fixture");
     let before = mcode::parse_mcode_jsonl_with_filter(
         &run_id,
         "prod_mc_1",
-        anchor.as_deref(),
         &raw,
         &mcode::McodeFilter::default(),
     )
@@ -1280,7 +1275,6 @@ fn mcode_identity_survives_a_log_rewritten_in_place() {
     let after = mcode::parse_mcode_jsonl_with_filter(
         &run_id,
         "prod_mc_1",
-        anchor.as_deref(),
         &rewritten,
         &mcode::McodeFilter::default(),
     )
@@ -1296,7 +1290,76 @@ fn mcode_identity_survives_a_log_rewritten_in_place() {
     assert_eq!(after.events.len(), before.events.len());
 }
 
-/// 验收 11：批次墙钟只改 MCode 的累计口径，其他来源仍是各工具区间之和。
+/// 验收 12：fork 继承的历史仍是同一条记录，不会被再计一次。
+#[test]
+fn mcode_inherited_history_is_not_counted_twice() {
+    let run_id = encode_run_id(1_700_000_001_300, [5; 10]).unwrap();
+    let task_id = "gh:illusion-tech/agent-run-tracker#44-replay";
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mcode-session/messages.jsonl");
+    let raw = fs::read_to_string(&fixture).expect("read the MCode fixture");
+
+    let parent = mcode::parse_mcode_jsonl_with_filter(
+        &run_id,
+        "prod_mc_1",
+        &raw,
+        &mcode::McodeFilter::default(),
+    )
+    .unwrap();
+
+    // fork 继承父会话的全部记录（消息 ID 不变，会话 anchor 换成 fork 自己的），
+    // 再追加一条它自己的新回复。
+    let own = serde_json::json!({
+        "message_id": "msg_fork_0001",
+        "turn_id": "turn_fork_1",
+        "message": {
+            "role": "assistant",
+            "api": "anthropic-messages",
+            "provider": "minimax",
+            "model": "MiniMax-M4",
+            "responseId": "resp_fork_0001",
+            "stopReason": "stop",
+            "timestamp": 1_767_225_700_000i64,
+            "usage": {
+                "input": 7,
+                "output": 3,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 10,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+            },
+            "content": [{"type": "text", "text": "synthetic fork reply"}],
+        }
+    });
+    let fork_raw = format!("{}\n{own}\n", raw.trim_end());
+    let fork = mcode::parse_mcode_jsonl_with_filter(
+        &run_id,
+        "prod_mc_2",
+        &fork_raw,
+        &mcode::McodeFilter::default(),
+    )
+    .unwrap();
+    assert_eq!(fork.events.len(), parent.events.len() + 1);
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[run_started(
+        &run_id,
+        None,
+        "sess-mcode",
+        task_id,
+        RunRole::Implementation,
+    )])
+    .unwrap();
+    assert_eq!(
+        db.ingest_events(&parent.events).unwrap(),
+        parent.events.len()
+    );
+    // 继承的历史全部判为同一条：只写入 fork 自己的那一条新回复。
+    assert_eq!(db.ingest_events(&fork.events).unwrap(), 1);
+}
+
+/// 验收 11：累计时间是各顶层工具耗时的算术和，活跃时间是区间并集；
+/// MCode 不再有批次墙钟的例外。
 #[test]
 fn other_sources_keep_the_sum_of_their_tool_intervals() {
     let run_id = encode_run_id(1_700_000_001_200, [7; 10]).unwrap();

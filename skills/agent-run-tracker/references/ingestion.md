@@ -11,7 +11,7 @@ Keep `$log` private. Match the export format as well as the harness name.
 | `codex` | Codex Desktop native session JSONL | Keep the whole file private. Select this Run by inclusive ordinal bounds. The prefix supplies context and the cumulative baseline. |
 | `claude-code` | Claude Code session transcript (`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files | Import the session file and each subagent file separately. Select this Run by inclusive millisecond bounds when the session spans several Runs. The transcript misses some API calls, so totals stay lower bounds. |
 | `antigravity` | Antigravity transcript JSONL | Select request groups using the step or timestamp bounds recorded for this run. |
-| `mcode` | MiniMax Code session log (`<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<session>/messages.jsonl`) | The session ID comes from the `manifest.json` next to the log. Select this Run by inclusive millisecond bounds on the reply time. The log holds the replies of one session only, so the totals of the process stay lower bounds. |
+| `mcode` | MiniMax Code session log (`<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<session>/messages.jsonl`) | The session ID comes from the `manifest.json` next to the log; it is checked, not published. Select this Run by inclusive millisecond bounds on the creation time of each request. The log holds the replies of one session only, so the totals of the process stay lower bounds. |
 
 A desktop session file need not match a CLI export. Releases before `v0.3.0`
 predate Codex Desktop support. Check `art ingest codex --help` for
@@ -145,21 +145,21 @@ millisecond bounds. Keep adjacent runs disjoint. While a transcript grows,
 leave pending tool results deferred. Add `--finalize` to both commands only
 after the source session has ended.
 
-For MiniMax Code, save the reply time of this Run's first and last request
-from the session log. The bounds select requests by their reply time, both
-inclusive, and the tool calls a selected request announced follow it. Every
-record is keyed by the upstream message ID that carries it, so a session log
-that grows or is rewritten in place keeps the identity of the records already
-imported.
+For MiniMax Code, save the creation time (`message.timestamp`) of this Run's
+first and last request from the session log. The bounds select requests by
+that creation time, both inclusive, and the tool calls a selected request
+announced follow it. Every record is keyed by the upstream ID that survives a
+rewrite of the history — a request by its `responseId`, a tool by its
+`toolCallId` — so a log that grows, is rebuilt by compaction or is inherited
+by a fork keeps the identity of the records already imported.
 
 ```sh
 art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
-The source anchor comes from the `manifest.json` next to the log, so no
-`--source-anchor` is needed for a log that still sits in its session
-directory. A copied log needs one, and an anchor that contradicts the
-manifest fails. Each preview and import reports `pending_tools`: the calls
+The session anchor comes from the `manifest.json` next to the log; it is
+checked, not published, so no `--source-anchor` is needed. An anchor that
+contradicts the manifest fails. Each preview and import reports `pending_tools`: the calls
 that were announced but have no result yet. While the session grows, leave
 them deferred; add `--finalize` to both commands only after it has ended.
 
