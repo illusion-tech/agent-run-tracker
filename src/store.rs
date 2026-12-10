@@ -544,6 +544,12 @@ impl TelemetryDb {
                         SELECT DISTINCT run_id, 'transcript_unrecorded_calls'
                         FROM projected_requests WHERE source = 'claude_code_transcript'
                         UNION
+                        -- Nothing in an OTel log proves that every exported
+                        -- event arrived: its requests are exact, the usage of
+                        -- the Run is only a lower bound.
+                        SELECT DISTINCT run_id, 'otel_delivery_unconfirmed'
+                        FROM projected_requests WHERE source = 'claude_code_otlp'
+                        UNION
                         -- Records of a retired source are usage that ART no
                         -- longer reads.
                         SELECT DISTINCT run_id, 'retired_source' FROM retired_records
@@ -1917,8 +1923,14 @@ impl TelemetryDb {
                 // or that holds records of a retired source, has a usage gap
                 // of its own, as a declared one does.
                 let unrecorded = coverage_reason.as_deref().is_some_and(|r| {
-                    r.split(',')
-                        .any(|g| g == "transcript_unrecorded_calls" || g == "retired_source")
+                    r.split(',').any(|g| {
+                        matches!(
+                            g,
+                            "transcript_unrecorded_calls"
+                                | "otel_delivery_unconfirmed"
+                                | "retired_source"
+                        )
+                    })
                 });
                 Ok(RunRow {
                     run_id: row.get(0)?,

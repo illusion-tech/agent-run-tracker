@@ -18,6 +18,8 @@ use crate::schema::{EventEnvelope, EventPayload, MetricMode};
 pub const CODEX_CLI: &str = "codex_cli_jsonl";
 pub const CODEX_DESKTOP: &str = "codex_desktop_jsonl";
 pub const CLAUDE_TRANSCRIPT: &str = "claude_code_transcript";
+/// Claude Code log events exported through OpenTelemetry (OTLP).
+pub const CLAUDE_OTLP: &str = "claude_code_otlp";
 pub const ANTIGRAVITY: &str = "antigravity_transcript";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
@@ -72,14 +74,31 @@ fn is_digest(prefix: &str, value: &str) -> bool {
     })
 }
 
+/// The namespace in which a source digests its anchors: its own name,
+/// unless its logs describe the upstream sessions of another source. The
+/// OTel logs of a Claude Code session share the anchor of its transcript,
+/// so the data repository can keep one session to one source
+/// (`docs/architecture.md` section 6.2).
+pub fn anchor_namespace(source: &str) -> &str {
+    if source == CLAUDE_OTLP {
+        CLAUDE_TRANSCRIPT
+    } else {
+        source
+    }
+}
+
 /// Public form of a source anchor: `src_` and 32 lowercase hex digits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PublicAnchor(String);
 
 impl PublicAnchor {
-    /// The anchor of an upstream conversation, thread or session ID.
+    /// The anchor of an upstream conversation, thread or session ID, in
+    /// the source's anchor namespace.
     pub fn derive(source: &str, native: &str) -> Self {
-        Self(crate::schema::public_source_anchor(source, native))
+        Self(crate::schema::public_source_anchor(
+            anchor_namespace(source),
+            native,
+        ))
     }
 
     /// # Errors
@@ -142,6 +161,23 @@ pub enum TranscriptRecord {
     Tool(String),
 }
 
+/// A record of Claude Code OTel log events, by native ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OtlpRecord {
+    /// A completed request, by its `request_id`.
+    Request(String),
+    /// A completed request that states no `request_id`, by its
+    /// `client_request_id`.
+    ClientRequest(String),
+    /// A request the engine gave up on, by its `client_request_id`.
+    Error(String),
+    /// A request the engine gave up on that states no `client_request_id`,
+    /// by its `request_id`.
+    ErrorRequest(String),
+    /// A tool call, by its `tool_use_id`.
+    Tool(String),
+}
+
 /// A Codex Desktop record at a native ordinal position.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DesktopRecord {
@@ -198,6 +234,7 @@ pub enum RecordKey {
         record: DesktopRecord,
     },
     ClaudeTranscript(TranscriptRecord),
+    ClaudeOtlp(OtlpRecord),
     Antigravity {
         anchor: PublicAnchor,
         step: u64,
@@ -264,6 +301,7 @@ impl RecordKey {
             Self::CodexCli { .. } => CODEX_CLI,
             Self::CodexDesktop { .. } => CODEX_DESKTOP,
             Self::ClaudeTranscript(_) => CLAUDE_TRANSCRIPT,
+            Self::ClaudeOtlp(_) => CLAUDE_OTLP,
             Self::Antigravity { .. } => ANTIGRAVITY,
             Self::ArtCli { .. } => ART_CLI,
             Self::AnchorEvidence(_) => ANCHOR_EVIDENCE,
@@ -276,7 +314,10 @@ impl RecordKey {
             Self::CodexCli { anchor, .. }
             | Self::CodexDesktop { anchor, .. }
             | Self::Antigravity { anchor, .. } => Some(anchor),
-            Self::ClaudeTranscript(_) | Self::ArtCli { .. } | Self::AnchorEvidence(_) => None,
+            Self::ClaudeTranscript(_)
+            | Self::ClaudeOtlp(_)
+            | Self::ArtCli { .. }
+            | Self::AnchorEvidence(_) => None,
         }
     }
 
@@ -328,6 +369,16 @@ impl RecordKey {
                 TranscriptRecord::Attempt(id) => vec!["attempt".into(), escape(id)],
                 TranscriptRecord::Tool(id) => vec!["tool".into(), escape(id)],
             },
+            Self::ClaudeOtlp(record) => {
+                let (kind, id) = match record {
+                    OtlpRecord::Request(id) => ("req", id),
+                    OtlpRecord::ClientRequest(id) => ("client_req", id),
+                    OtlpRecord::Error(id) => ("error", id),
+                    OtlpRecord::ErrorRequest(id) => ("error_req", id),
+                    OtlpRecord::Tool(id) => ("tool", id),
+                };
+                vec![kind.into(), escape(id)]
+            }
             Self::Antigravity { anchor, step, part } => {
                 let mut out = vec![anchor.to_string(), "step".into(), step.to_string()];
                 match part {
@@ -424,6 +475,19 @@ impl RecordKey {
                 ["attempt", id] => TranscriptRecord::Attempt(unescape(id)?),
                 ["tool", id] => TranscriptRecord::Tool(unescape(id)?),
                 _ => return Err(grammar(value, "msg:<id> | attempt:<id> | tool:<id>")),
+            }),
+            CLAUDE_OTLP => Self::ClaudeOtlp(match segments.as_slice() {
+                ["req", id] => OtlpRecord::Request(unescape(id)?),
+                ["client_req", id] => OtlpRecord::ClientRequest(unescape(id)?),
+                ["error", id] => OtlpRecord::Error(unescape(id)?),
+                ["error_req", id] => OtlpRecord::ErrorRequest(unescape(id)?),
+                ["tool", id] => OtlpRecord::Tool(unescape(id)?),
+                _ => {
+                    return Err(grammar(
+                        value,
+                        "req:<id> | client_req:<id> | error:<id> | error_req:<id> | tool:<id>",
+                    ));
+                }
             }),
             ANTIGRAVITY => match segments.as_slice() {
                 [anchor, "step", step] => Self::Antigravity {
@@ -599,6 +663,11 @@ mod tests {
             RecordKey::ClaudeTranscript(TranscriptRecord::Message("msg:1%".into())),
             RecordKey::ClaudeTranscript(TranscriptRecord::Attempt("req_1".into())),
             RecordKey::ClaudeTranscript(TranscriptRecord::Tool("toolu_1".into())),
+            RecordKey::ClaudeOtlp(OtlpRecord::Request("req_1:%".into())),
+            RecordKey::ClaudeOtlp(OtlpRecord::ClientRequest("c-1".into())),
+            RecordKey::ClaudeOtlp(OtlpRecord::Error("c-2".into())),
+            RecordKey::ClaudeOtlp(OtlpRecord::ErrorRequest("req_2".into())),
+            RecordKey::ClaudeOtlp(OtlpRecord::Tool("toolu_2".into())),
             RecordKey::Antigravity {
                 anchor: anchor(),
                 step: 4,
@@ -670,6 +739,18 @@ mod tests {
         ] {
             assert_eq!(retired_source(&id), None, "{id}");
         }
+    }
+
+    #[test]
+    fn otel_logs_share_the_anchor_namespace_of_the_transcript() {
+        assert_eq!(
+            PublicAnchor::derive(CLAUDE_OTLP, "session"),
+            PublicAnchor::derive(CLAUDE_TRANSCRIPT, "session")
+        );
+        assert_ne!(
+            PublicAnchor::derive(CODEX_CLI, "session"),
+            PublicAnchor::derive(CODEX_DESKTOP, "session")
+        );
     }
 
     #[test]

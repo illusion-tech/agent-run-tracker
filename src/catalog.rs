@@ -472,6 +472,33 @@ impl Catalog {
             .collect())
     }
 
+    /// A source other than `source` whose records hold `anchor` in a Run
+    /// file other than `target`, with that file: the records that share an
+    /// anchor are of one source.
+    pub(crate) fn other_anchor_source(
+        &self,
+        source: &str,
+        anchor: &str,
+        target: &Path,
+    ) -> Result<Option<(String, PathBuf)>, String> {
+        let target = self.root.join(self.relative(target));
+        let rows: Vec<(String, Vec<u8>)> = self.query(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT source, path FROM anchors WHERE anchor = ?1 AND source != ?2 ORDER BY path",
+                )
+                .map_err(db_error("查询"))?;
+            stmt.query_map(params![anchor, source], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(db_error("查询"))?
+                .collect::<Result<_, _>>()
+                .map_err(db_error("查询"))
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|(other, key)| (other, self.root.join(path_from_key(&key))))
+            .find(|(_, file)| *file != target && !same_file(file, &target)))
+    }
+
     /// Run files that hold records of one upstream source anchor.
     pub(crate) fn files_with_anchor(
         &self,

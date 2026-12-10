@@ -30,7 +30,9 @@ use crate::layout::{
     ReadLayout, Section, check_record_destination, pr_file_path, repo_key, repos_dir,
     thousand_bucket, validate_year_month,
 };
-use crate::rules::{RunChecker, Violation, describe, owned_elsewhere, record_violations};
+use crate::rules::{
+    RunChecker, Violation, anchor_source_conflict, describe, owned_elsewhere, record_violations,
+};
 use crate::run_id::validate_run_id;
 use crate::schema::{EVENT_SCHEMA_VERSION, EventEnvelope, PrSyncRecord, TaskClosureRecord};
 use crate::store::parse_pr_source;
@@ -385,6 +387,20 @@ impl<'r> RunTxn<'r> {
         let (to_write, skipped) = replay(open, events)?;
 
         for event in &to_write {
+            // The records that share an anchor are of one source, in every
+            // Run file of the data repository.
+            if identity::retired_source(&event.ingest_event_id).is_none()
+                && let Some(provenance) = event.payload.provenance()
+                && let Some(anchor) = &provenance.source_anchor
+                && let Some((held, owner)) = self
+                    .catalog
+                    .other_anchor_source(&provenance.source, anchor, &open.path)
+                    .map_err(runtime)?
+            {
+                let mut violation = anchor_source_conflict(anchor, &held, &provenance.source);
+                violation.message = format!("{}（{}）", violation.message, owner.display());
+                return Err(rejected(&[violation]));
+            }
             for claim in identity::claims(event) {
                 if let Some(owner) = self
                     .catalog

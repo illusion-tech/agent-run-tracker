@@ -16,7 +16,8 @@ use crate::adapters::codex::{
     desktop_request_identity, desktop_request_with_metadata, validate_desktop_usage_history,
 };
 use crate::identity::{
-    ArtCliEvent, Claim, DesktopRecord, PublicAnchor, RecordKey, TranscriptRecord, retired_source,
+    ArtCliEvent, Claim, DesktopRecord, OtlpRecord, PublicAnchor, RecordKey, TranscriptRecord,
+    retired_source,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -321,16 +322,21 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
         _ => None,
     };
     let native = event.native_event_id.as_deref();
-    let RecordKey::ClaudeTranscript(record) = key else {
-        return;
-    };
-    // A message is named by its message ID; an attempt and a tool by their
-    // native event IDs.
-    let bound = match record {
-        TranscriptRecord::Message(id) => message_id == Some(id.as_str()) && native.is_none(),
-        TranscriptRecord::Attempt(id) | TranscriptRecord::Tool(id) => {
-            native == Some(id.as_str()) && message_id.is_none()
+    // A transcript message is named by its message ID; an attempt, a tool
+    // and every OTel record by their native event IDs.
+    let bound = match key {
+        RecordKey::ClaudeTranscript(TranscriptRecord::Message(id)) => {
+            message_id == Some(id.as_str()) && native.is_none()
         }
+        RecordKey::ClaudeTranscript(TranscriptRecord::Attempt(id) | TranscriptRecord::Tool(id))
+        | RecordKey::ClaudeOtlp(
+            OtlpRecord::Request(id)
+            | OtlpRecord::ClientRequest(id)
+            | OtlpRecord::Error(id)
+            | OtlpRecord::ErrorRequest(id)
+            | OtlpRecord::Tool(id),
+        ) => native == Some(id.as_str()) && message_id.is_none(),
+        _ => return,
     };
     if !bound {
         out.push(Violation::new(
@@ -400,6 +406,10 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
         RecordKey::ClaudeTranscript(_) => {
             matches!(payload, EventPayload::RequestCompleted { .. })
         }
+        RecordKey::ClaudeOtlp(OtlpRecord::Tool(_)) => {
+            matches!(payload, EventPayload::ToolCallCompleted { .. })
+        }
+        RecordKey::ClaudeOtlp(_) => matches!(payload, EventPayload::RequestCompleted { .. }),
         RecordKey::CodexCli { .. } | RecordKey::Antigravity { .. } => matches!(
             payload,
             EventPayload::RequestCompleted { .. } | EventPayload::ToolCallCompleted { .. }
@@ -502,6 +512,8 @@ pub struct RunChecker {
     desktop_requests: HashMap<String, EventEnvelope>,
     desktop_revisions: Vec<EventEnvelope>,
     evidence: Vec<(usize, EventEnvelope)>,
+    /// The source of the records of each anchor in the file.
+    anchor_sources: HashMap<String, String>,
     violations: Vec<(usize, Violation)>,
 }
 
@@ -513,6 +525,7 @@ impl RunChecker {
             desktop_requests: HashMap::new(),
             desktop_revisions: Vec::new(),
             evidence: Vec::new(),
+            anchor_sources: HashMap::new(),
             violations: Vec::new(),
         }
     }
@@ -543,6 +556,17 @@ impl RunChecker {
             self.violations
                 .extend(found.into_iter().map(|violation| (line, violation)));
             return;
+        }
+        if let Some(provenance) = event.payload.provenance()
+            && let Some(anchor) = &provenance.source_anchor
+        {
+            let source = self
+                .anchor_sources
+                .entry(anchor.clone())
+                .or_insert_with(|| provenance.source.clone());
+            if *source != provenance.source {
+                found.push(anchor_source_conflict(anchor, source, &provenance.source));
+            }
         }
         if let EventPayload::RequestCompleted {
             request_id,
@@ -647,6 +671,41 @@ impl ClaimRegistry {
         }
         out
     }
+}
+
+/// The sources of each anchor across the whole data repository: the records
+/// that share an anchor are of one source.
+#[derive(Default)]
+pub struct AnchorRegistry {
+    sources: HashMap<String, (String, PathBuf)>,
+}
+
+impl AnchorRegistry {
+    /// Record a record of `source` with `anchor` in `file`. A conflict
+    /// within one file is the Run checker's to report.
+    pub fn insert(&mut self, source: &str, anchor: &str, file: &Path) -> Option<Violation> {
+        match self.sources.entry(anchor.to_owned()) {
+            Entry::Vacant(slot) => {
+                slot.insert((source.to_owned(), file.to_path_buf()));
+                None
+            }
+            Entry::Occupied(seen) => {
+                let (seen_source, seen_file) = seen.get();
+                (seen_source != source && seen_file != file)
+                    .then(|| anchor_source_conflict(anchor, seen_source, source))
+            }
+        }
+    }
+}
+
+/// The violation for records of two sources that share one anchor.
+pub fn anchor_source_conflict(anchor: &str, held: &str, other: &str) -> Violation {
+    Violation::new(
+        "anchor_source_conflict",
+        format!(
+            "源锚点 `{anchor}` 已有来源 `{held}` 的记录，不能再写入来源 `{other}` 的记录：同一会话只经一个来源导入"
+        ),
+    )
 }
 
 /// The violation for a claim that another Run file already holds.

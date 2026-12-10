@@ -21,7 +21,7 @@ use serde_json::json;
 use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
-use agent_run_tracker::adapters::{antigravity, claude_code, codex};
+use agent_run_tracker::adapters::{antigravity, claude_code, claude_otlp, codex};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
@@ -229,6 +229,7 @@ impl From<CliLinkRole> for CommitLinkRole {
 enum CliAdapterKind {
     Codex,
     ClaudeCode,
+    ClaudeCodeOtel,
     Antigravity,
 }
 
@@ -423,6 +424,31 @@ enum IngestCommand {
         #[arg(long)]
         until_ms: Option<i64>,
         /// 仅用于已停止增长的会话转录：发布所有选中而未发布的消息、工具与无回复的请求尝试。
+        #[arg(long)]
+        finalize: bool,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
+    ClaudeCodeOtel {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
+        #[arg(long)]
+        producer_id: Option<String>,
+        /// 要导入的会话 `session.id`。文件含多个会话时必填；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
+        /// 可选：只导入 `event.timestamp >= since_ms` 的请求（Unix 毫秒，含边界）；工具随它声明的请求归属。
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// 可选：只导入 `event.timestamp <= until_ms` 的请求（Unix 毫秒，含边界）。
+        #[arg(long)]
+        until_ms: Option<i64>,
+        /// 仅用于已停止增长的日志：以未知状态发布已接受而无结果的工具；请求未到达的工具仍不发布。
         #[arg(long)]
         finalize: bool,
         #[arg(long)]
@@ -1311,12 +1337,21 @@ struct IngestResult<'a> {
     codex: Option<&'a codex::Diagnostics>,
     #[serde(flatten)]
     claude: Option<&'a TranscriptPending>,
+    #[serde(flatten)]
+    otel: Option<&'a claude_otlp::Diagnostics>,
 }
 
 /// Selected requests and tools that a Claude Code import left unpublished.
 fn print_pending(pending: &TranscriptPending) {
     println!("  pending requests : {}", pending.pending_requests);
     println!("  pending tools    : {}", pending.pending_tools);
+}
+
+fn print_otel_diagnostics(diag: &claude_otlp::Diagnostics) {
+    println!("  skipped signal lines  : {}", diag.skipped_signal_lines);
+    println!("  suspected lost events : {}", diag.suspected_lost_events);
+    println!("  unidentified requests : {}", diag.unidentified_requests);
+    println!("  orphan tools          : {}", diag.orphan_tools);
 }
 
 fn print_codex_diagnostics(diag: &codex::Diagnostics) {
@@ -1371,6 +1406,7 @@ struct SourceOutput {
     events: Vec<EventEnvelope>,
     codex: Option<codex::Diagnostics>,
     pending: Option<TranscriptPending>,
+    otel: Option<claude_otlp::Diagnostics>,
 }
 
 impl CliAdapterKind {
@@ -1378,6 +1414,7 @@ impl CliAdapterKind {
         match self {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude-code",
+            Self::ClaudeCodeOtel => "claude-code-otel",
             Self::Antigravity => "antigravity",
         }
     }
@@ -1411,6 +1448,7 @@ fn read_source(
                 events,
                 codex: Some(diagnostics),
                 pending: None,
+                otel: None,
             })
         }
         CliAdapterKind::ClaudeCode => {
@@ -1430,6 +1468,27 @@ fn read_source(
                 events: parsed.events,
                 codex: None,
                 pending: Some(parsed.pending),
+                otel: None,
+            })
+        }
+        CliAdapterKind::ClaudeCodeOtel => {
+            let parsed = claude_otlp::parse(
+                run_id,
+                producer_id,
+                log.source_anchor,
+                &read()?,
+                &claude_otlp::OtlpFilter {
+                    since_ms: selection.since_ms,
+                    until_ms: selection.until_ms,
+                    finalize: selection.finalize,
+                },
+            )
+            .map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                events: parsed.events,
+                codex: None,
+                pending: Some(parsed.pending),
+                otel: Some(parsed.diagnostics),
             })
         }
         CliAdapterKind::Antigravity => {
@@ -1455,6 +1514,7 @@ fn read_source(
                 events,
                 codex: None,
                 pending: None,
+                otel: None,
             })
         }
     }
@@ -1480,6 +1540,7 @@ fn ingest_log(
         mut events,
         mut codex,
         pending,
+        otel,
     } = read_source(&log, run_id, &effective_producer_id, true)?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
@@ -1526,6 +1587,7 @@ fn ingest_log(
                 }),
                 codex: codex.as_ref(),
                 claude: pending.as_ref(),
+                otel: otel.as_ref(),
             })
         );
     } else if !cli.quiet {
@@ -1542,6 +1604,9 @@ fn ingest_log(
         }
         if let Some(diagnostics) = &codex {
             print_codex_diagnostics(diagnostics);
+        }
+        if let Some(diagnostics) = &otel {
+            print_otel_diagnostics(diagnostics);
         }
     }
     Ok(())
@@ -1594,6 +1659,32 @@ fn handle_ingest(
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::ClaudeCode,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    since_ms,
+                    until_ms,
+                    finalize,
+                    ..Selection::default()
+                },
+            };
+            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+        }
+
+        IngestCommand::ClaudeCodeOtel {
+            file,
+            run,
+            producer_id,
+            source_anchor,
+            since_ms,
+            until_ms,
+            finalize,
+            year_month,
+        } => {
+            let log = SourceLog {
+                adapter: CliAdapterKind::ClaudeCodeOtel,
                 file: &file,
                 execution_id: None,
                 counter_start: "0",
@@ -1673,7 +1764,9 @@ fn handle_ingest(
                         "Codex Desktop 请用 --from-ordinal 和 --to-ordinal".into(),
                     ));
                 }
-                CliAdapterKind::ClaudeCode if from_step.is_some() || to_step.is_some() => {
+                CliAdapterKind::ClaudeCode | CliAdapterKind::ClaudeCodeOtel
+                    if from_step.is_some() || to_step.is_some() =>
+                {
                     return Err(CliError::Validation(
                         "Claude Code 请用 --since-ms 和 --until-ms".into(),
                     ));
@@ -1700,6 +1793,7 @@ fn handle_ingest(
                 events,
                 codex: diagnostics,
                 pending,
+                otel,
             } = read_source(&log, &run, &producer_id, false)?;
             let mut violations = Vec::new();
             let mut requests = 0usize;
@@ -1731,6 +1825,7 @@ fn handle_ingest(
                         }),
                         codex: diagnostics.as_ref(),
                         claude: pending.as_ref(),
+                        otel: otel.as_ref(),
                     })
                 );
             } else {
@@ -1742,6 +1837,9 @@ fn handle_ingest(
                 }
                 if let Some(pending) = &pending {
                     print_pending(pending);
+                }
+                if let Some(diag) = &otel {
+                    print_otel_diagnostics(diag);
                 }
                 if violations.is_empty() {
                     println!("  redaction : PASS (0 violations)");

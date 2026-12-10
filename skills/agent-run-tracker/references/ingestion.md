@@ -98,6 +98,14 @@ session has moved on to the next task before a reply was written, end the
 run with the `missing_response_records` gap shown there and collect the
 range later.
 
+A Claude Code session whose OTel logs were captured from its start can be
+imported from them instead, with `ingest claude-code-otel` and the same
+bounds; the file may hold several sessions, so pass the session ID with
+`--source-anchor`. Choose one source per session: once either source has
+written a record of a session, the other fails with
+`anchor_source_conflict`. A tool whose request has not arrived counts in
+`pending_tools` like any other, and `--finalize` never publishes it.
+
 For Codex Desktop, save the first position of this Run and its last position.
 Keep adjacent ranges disjoint. Ordinals start at zero in an unnumbered file
 and count nonblank records. Never use a native session ID as an ART identifier.
