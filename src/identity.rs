@@ -321,6 +321,23 @@ impl RecordKey {
         }
     }
 
+    /// Whether the record describes one upstream request, or one attempt
+    /// of it, rather than usage that a source reports for a whole Run or
+    /// Run tree (`docs/architecture.md` section 6.5).
+    pub fn names_request(&self) -> bool {
+        match self {
+            Self::ClaudeTranscript(record) => !matches!(record, TranscriptRecord::Tool(_)),
+            Self::ClaudeOtlp(record) => !matches!(record, OtlpRecord::Tool(_)),
+            Self::CodexDesktop { record, .. } => matches!(
+                record,
+                DesktopRecord::Position(_) | DesktopRecord::Revision { .. }
+            ),
+            Self::CodexCli { .. } => true,
+            Self::Antigravity { part, .. } => *part == AntigravityPart::Request,
+            Self::ArtCli { .. } | Self::AnchorEvidence(_) => false,
+        }
+    }
+
     /// The canonical `ingest_event_id`.
     pub fn encode(&self) -> String {
         let segments: Vec<String> = match self {

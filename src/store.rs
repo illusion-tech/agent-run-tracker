@@ -2083,12 +2083,16 @@ impl TelemetryDb {
                 if usage.is_some() {
                     let is_cumulative = metric_mode == "cumulative_snapshot";
                     let desktop_summary = source == DESKTOP_SOURCE && scope == "run_self";
-                    // A transcript attempt names no message, yet it is one
-                    // request attempt, not a summary of the tree.
+                    // A record kind, not a source, makes a summary: a request
+                    // or attempt that names no message, such as a transcript
+                    // attempt or an OTel request of a subagent, is still one
+                    // upstream request.
+                    let names_request = request_id
+                        .split_once(':')
+                        .and_then(|(_, id)| crate::identity::RecordKey::decode(id).ok())
+                        .is_some_and(|key| key.names_request());
                     let is_run_level_summary = desktop_summary
-                        || (scope == "run_tree"
-                            && native_message_id.is_none()
-                            && source != crate::identity::CLAUDE_TRANSCRIPT);
+                        || (scope == "run_tree" && native_message_id.is_none() && !names_request);
                     if is_run_level_summary {
                         run_level_usage_summaries += 1;
                     } else if is_cumulative {

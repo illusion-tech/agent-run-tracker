@@ -6,7 +6,7 @@
 //!
 //! - **Partition**: input is exactly uncached plus cache reads plus cache
 //!   writes, three disjoint categories, whether or not a record discloses
-//!   all of them (Claude Code).
+//!   all of them (Claude Code, from its transcript and its OTel logs).
 //! - **Subsets**: cache reads and cache writes are parts of input that may
 //!   overlap (Codex, Antigravity).
 //!
@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::CLAUDE_TRANSCRIPT;
+use crate::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT};
 use crate::schema::NormalizedUsage;
 
 pub const INPUT: usize = 0;
@@ -89,7 +89,7 @@ impl Semantics {
 
     pub fn of(source: &str) -> Self {
         match source {
-            CLAUDE_TRANSCRIPT => Self {
+            CLAUDE_TRANSCRIPT | CLAUDE_OTLP => Self {
                 input: Input::Partition,
             },
             _ => Self::ANY,
