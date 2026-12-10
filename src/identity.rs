@@ -21,6 +21,8 @@ pub const CLAUDE_TRANSCRIPT: &str = "claude_code_transcript";
 /// Claude Code log events exported through OpenTelemetry (OTLP).
 pub const CLAUDE_OTLP: &str = "claude_code_otlp";
 pub const ANTIGRAVITY: &str = "antigravity_transcript";
+/// MiniMax Code (MCode) 本地会话日志。
+pub const MCODE_SESSION: &str = "minimax_code_session_jsonl";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
@@ -213,6 +215,20 @@ pub enum AntigravityPart {
     DanglingTool { index: u64 },
 }
 
+/// MCode 会话日志中的一条记录：请求、工具调用、编排子调用，或没有公告的工具结果。
+/// 记录由承载它的上游消息 ID 锚定，见 [`RecordKey::Mcode`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum McodePart {
+    /// 助手消息给出的请求。
+    Request,
+    /// 助手消息公告的第 `index` 个工具调用。
+    Tool { index: u64 },
+    /// 工具结果里记录的第 `index` 个编排子调用。
+    ChildTool { index: u64 },
+    /// 没有对应调用公告的工具结果。
+    OrphanTool,
+}
+
 /// Lifecycle records that ART itself writes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ArtCliEvent {
@@ -239,6 +255,13 @@ pub enum RecordKey {
         anchor: PublicAnchor,
         step: u64,
         part: AntigravityPart,
+    },
+    /// A record of a MiniMax Code session log, anchored by the upstream
+    /// message ID that carries it.
+    Mcode {
+        anchor: PublicAnchor,
+        message_id: String,
+        part: McodePart,
     },
     ArtCli {
         run: String,
@@ -303,6 +326,7 @@ impl RecordKey {
             Self::ClaudeTranscript(_) => CLAUDE_TRANSCRIPT,
             Self::ClaudeOtlp(_) => CLAUDE_OTLP,
             Self::Antigravity { .. } => ANTIGRAVITY,
+            Self::Mcode { .. } => MCODE_SESSION,
             Self::ArtCli { .. } => ART_CLI,
             Self::AnchorEvidence(_) => ANCHOR_EVIDENCE,
         }
@@ -313,7 +337,8 @@ impl RecordKey {
         match self {
             Self::CodexCli { anchor, .. }
             | Self::CodexDesktop { anchor, .. }
-            | Self::Antigravity { anchor, .. } => Some(anchor),
+            | Self::Antigravity { anchor, .. }
+            | Self::Mcode { anchor, .. } => Some(anchor),
             Self::ClaudeTranscript(_)
             | Self::ClaudeOtlp(_)
             | Self::ArtCli { .. }
@@ -334,6 +359,7 @@ impl RecordKey {
             ),
             Self::CodexCli { .. } => true,
             Self::Antigravity { part, .. } => *part == AntigravityPart::Request,
+            Self::Mcode { part, .. } => *part == McodePart::Request,
             Self::ArtCli { .. } | Self::AnchorEvidence(_) => false,
         }
     }
@@ -406,6 +432,24 @@ impl RecordKey {
                     AntigravityPart::DanglingTool { index } => {
                         out.extend(["dangling_tool".into(), index.to_string()]);
                     }
+                }
+                out
+            }
+            Self::Mcode {
+                anchor,
+                message_id,
+                part,
+            } => {
+                let mut out = vec![anchor.to_string(), "msg".into(), escape(message_id)];
+                match part {
+                    McodePart::Request => {}
+                    McodePart::Tool { index } => {
+                        out.extend(["tool".into(), index.to_string()]);
+                    }
+                    McodePart::ChildTool { index } => {
+                        out.extend(["child".into(), index.to_string()]);
+                    }
+                    McodePart::OrphanTool => out.push("orphan_tool".into()),
                 }
                 out
             }
@@ -528,6 +572,39 @@ impl RecordKey {
                 },
                 _ => return Err(grammar(value, "<anchor>:step:<n>[:tool:<i>]")),
             },
+            MCODE_SESSION => {
+                let (anchor, tail) = segments
+                    .split_first()
+                    .ok_or_else(|| grammar(value, "<anchor>:msg:<id>[:…]"))?;
+                let anchor = PublicAnchor::parse(anchor)?;
+                let (message_id, part) = match tail {
+                    ["msg", id] => (unescape(id)?, McodePart::Request),
+                    ["msg", id, "tool", index] => (
+                        unescape(id)?,
+                        McodePart::Tool {
+                            index: number(index)?,
+                        },
+                    ),
+                    ["msg", id, "child", index] => (
+                        unescape(id)?,
+                        McodePart::ChildTool {
+                            index: number(index)?,
+                        },
+                    ),
+                    ["msg", id, "orphan_tool"] => (unescape(id)?, McodePart::OrphanTool),
+                    _ => {
+                        return Err(grammar(
+                            value,
+                            "<anchor>:msg:<id>[:tool:<i>|child:<i>|orphan_tool]",
+                        ));
+                    }
+                };
+                Self::Mcode {
+                    anchor,
+                    message_id,
+                    part,
+                }
+            }
             ART_CLI => match segments.as_slice() {
                 [run, "run_started"] => Self::ArtCli {
                     run: run_segment(run)?,
@@ -690,6 +767,26 @@ mod tests {
                 step: 4,
                 part: AntigravityPart::Tool { index: 0 },
             },
+            RecordKey::Mcode {
+                anchor: anchor(),
+                message_id: "msg_fixture_0002".into(),
+                part: McodePart::Request,
+            },
+            RecordKey::Mcode {
+                anchor: anchor(),
+                message_id: "msg_fixture_0002".into(),
+                part: McodePart::Tool { index: 2 },
+            },
+            RecordKey::Mcode {
+                anchor: anchor(),
+                message_id: "msg_fixture_0003".into(),
+                part: McodePart::ChildTool { index: 0 },
+            },
+            RecordKey::Mcode {
+                anchor: anchor(),
+                message_id: "msg_fixture_0003".into(),
+                part: McodePart::OrphanTool,
+            },
             RecordKey::ArtCli {
                 run,
                 event: ArtCliEvent::CommitLinked {
@@ -731,6 +828,13 @@ mod tests {
             format!("{CLAUDE_TRANSCRIPT}:id:E"),
             format!("{ANCHOR_EVIDENCE}:{ANCHOR_EVIDENCE}:{CLAUDE_TRANSCRIPT}:msg:E"),
             format!("{ART_CLI}:not-a-run:run_started"),
+            format!("{MCODE_SESSION}:{a}:ord:01"),
+            format!("{MCODE_SESSION}:{a}:ord:1:tool"),
+            format!("{MCODE_SESSION}:{a}:tool:1"),
+            format!("{MCODE_SESSION}:{a}:msg:"),
+            format!("{MCODE_SESSION}:{a}:msg:E%3a"),
+            format!("{MCODE_SESSION}:{a}:msg:E:child"),
+            format!("{MCODE_SESSION}:{a}:msg:E:tool:01"),
         ] {
             assert!(RecordKey::decode(&bad).is_err(), "{bad}");
         }

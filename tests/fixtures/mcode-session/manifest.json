@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "mvs_0123456789abcdef0123456789abcdef",
+  "createdAtMs": 1767225600000,
+  "updatedAtMs": 1767225650000,
+  "source": "local-runtime",
+  "layout": "v2-final-dated-session",
+  "paths": {
+    "sessionDir": "C:\\fixture-home\\.minimax\\v2\\sessions\\2026\\01\\01\\00-00-00-000-session_fixture",
+    "ledger": "C:\\fixture-home\\.minimax\\v2\\sessions\\2026\\01\\01\\00-00-00-000-session_fixture\\ledger.jsonl",
+    "display": "C:\\fixture-home\\.minimax\\v2\\sessions\\2026\\01\\01\\00-00-00-000-session_fixture\\display.jsonl",
+    "snapshot": "C:\\fixture-home\\.minimax\\v2\\sessions\\2026\\01\\01\\00-00-00-000-session_fixture\\snapshot.json",
+    "reports": "C:\\fixture-home\\.minimax\\v2\\sessions\\2026\\01\\01\\00-00-00-000-session_fixture\\reports",
+    "messages": "C:\\fixture-home\\.minimax\\v2\\sessions\\2026\\01\\01\\00-00-00-000-session_fixture\\messages.jsonl"
+  }
+}

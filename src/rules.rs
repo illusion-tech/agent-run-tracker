@@ -16,7 +16,8 @@ use crate::adapters::codex::{
     desktop_request_identity, desktop_request_with_metadata, validate_desktop_usage_history,
 };
 use crate::identity::{
-    ArtCliEvent, Claim, DesktopRecord, OtlpRecord, PublicAnchor, RecordKey, TranscriptRecord,
+    ArtCliEvent, Claim, DesktopRecord, McodePart, OtlpRecord, PublicAnchor, RecordKey,
+    TranscriptRecord,
     retired_source,
 };
 use crate::redaction::check_public_redaction;
@@ -336,6 +337,19 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
             | OtlpRecord::ErrorRequest(id)
             | OtlpRecord::Tool(id),
         ) => native == Some(id.as_str()) && message_id.is_none(),
+        // MCode：请求由承载它的上游消息 ID 锚定，工具类记录由自己的调用 ID 锚定。
+        RecordKey::Mcode {
+            message_id: id,
+            part,
+            ..
+        } => match part {
+            McodePart::Request => message_id == Some(id.as_str()) && native.is_none(),
+            McodePart::Tool { .. } | McodePart::OrphanTool => {
+                native.is_some() && message_id.is_none()
+            }
+            // 子调用可选地带自己的调用 ID，没有时不发布。
+            McodePart::ChildTool { .. } => message_id.is_none(),
+        },
         _ => return,
     };
     if !bound {
@@ -414,6 +428,13 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             payload,
             EventPayload::RequestCompleted { .. } | EventPayload::ToolCallCompleted { .. }
         ),
+        // 每种 MCode 记录只对应一种记录类别。
+        RecordKey::Mcode { part, .. } => match part {
+            McodePart::Request => matches!(payload, EventPayload::RequestCompleted { .. }),
+            McodePart::Tool { .. } | McodePart::ChildTool { .. } | McodePart::OrphanTool => {
+                matches!(payload, EventPayload::ToolCallCompleted { .. })
+            }
+        },
         RecordKey::ArtCli { run: owner, event } => {
             owner == run
                 && matches!(
