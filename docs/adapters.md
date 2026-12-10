@@ -543,10 +543,14 @@ Claude Code exports nothing by default and writes no telemetry file of its
 own. Telemetry is set per process before the session starts, in the shell
 or in the `env` of user or managed settings. Claude Code ignores exporter
 variables in a repository's `.claude/settings.json`, and Desktop reads them
-only from settings. The source needs log events only:
+only from settings. Each Desktop session runs its own engine process, which
+reads them when it starts, so a session that is already running exports
+nothing until its process restarts. The source needs log events and the
+engine version:
 
 ```text
 CLAUDE_CODE_ENABLE_TELEMETRY=1
+OTEL_METRICS_INCLUDE_VERSION=true
 OTEL_LOGS_EXPORTER=otlp
 OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json
 OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:4318/v1/logs
@@ -567,7 +571,8 @@ The content gates (`OTEL_LOG_USER_PROMPTS`, `OTEL_LOG_ASSISTANT_RESPONSES`,
 `OTEL_LOG_TOOL_DETAILS`, `OTEL_LOG_TOOL_CONTENT`, `OTEL_LOG_RAW_API_BODIES`)
 stay off: the source reads none of what they add. Every event also carries
 account attributes, such as `user.email`, `user.account_uuid`,
-`organization.id` and `user.id`. The adapter reads none of them, and they
+`organization.id` and `user.id`, and Desktop adds `process.owner`, the
+local user name, to the resource. The adapter reads none of them, and they
 enter no identity, digest or record.
 
 #### Recognition and engine
@@ -582,8 +587,12 @@ A record of the source without `session.id`, which
 `OTEL_METRICS_INCLUDE_SESSION_ID=false` removes, fails with
 `missing_session_id`.
 
-The resource's `service.version` names the engine on every record, whatever
-`OTEL_METRICS_INCLUDE_VERSION` says. The supported range starts at engine
+The engine is named by the event attribute `app.version`, which
+`OTEL_METRICS_INCLUDE_VERSION=true` adds. The resource's `service.version`
+is no substitute: the terminal writes the engine version there, while
+Desktop writes its own app version (such as `18.57950.2` beside engine
+2.1.337). A record of the source without `app.version` fails before writes
+with `missing_engine_version`. The supported range starts at engine
 2.1.335, as for the transcript: a record of an older engine fails before
 writes with `unsupported_engine_version`. As for the transcript,
 `harness_version` is what `art run start` declares, and an import never
@@ -618,14 +627,15 @@ data repository (architecture section 6.2, one source per anchor).
 
 - **Query source**: `query_source` is not mapped. Every request counts,
   whether the main loop, a subagent, a compaction or an auxiliary call
-  sent it. Its values depend on the entry: a `-p` session names its main
-  loop `sdk` and a built-in subagent `agent:builtin:general-purpose`. The
+  sent it. The measured sessions name the main loop `sdk`, a built-in
+  subagent `agent:builtin:general-purpose`, a compaction `compact` and, in
+  Desktop, a prompt suggestion `prompt_suggestion`. The
   metrics group the same requests as `main`, `subagent` and `auxiliary`,
   so no value list is part of this contract.
 - **Retries**: the engine retries a failed attempt on its own. An attempt
   it retried writes no event and states no usage, and the `api_request`
   of the attempt that succeeded reports its own `duration_ms` only. In the
-  session behind this contract, a compaction request that took two
+  `-p` session behind this contract, a compaction request that took two
   attempts reported 11,943 ms, while its span measured 29,138 ms.
   `api_error` is written once, after the engine gives up. An OTel request
   is therefore one call that the engine completed or gave up on, never an
@@ -659,27 +669,35 @@ data repository (architecture section 6.2, one source per anchor).
 
 #### Measured coverage
 
-The contract rests on one session of engine 2.1.340 (`-p`, entry
-`sdk-cli`), captured through a local receiver together with its transcript
-and the `cost-state` the engine wrote. The session read two files in
-parallel, ran a built-in subagent, was resumed four times and compacted
-once by hand. All processes wrote one `session.id`, and `event.sequence`
-had no gap in any of the five processes.
+The contract rests on two sessions, each captured through a local receiver
+together with its transcript and the `cost-state` the engine wrote when
+its process ended:
 
-| | Requests | Uncached input | Cache read | Cache write | Output | Cost (USD) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| OTel `api_request` | 11 | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
-| `cost-state` (last) | | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
-| Transcript messages | 10 | 20 | 233,891 | 51,872 | 1,886 | none |
+- **`-p`** (entry `sdk-cli`, engine 2.1.340): read two files in parallel,
+  ran a built-in subagent, was resumed four times and compacted once by
+  hand, in five processes.
+- **Desktop** (entry `claude-desktop`, engine 2.1.337): the same work in
+  one new session and one process, compacted once by hand.
 
-The transcript has no record of the compaction request, which OTel names
-with `query_source = compact`; its other ten requests carry the same
-`requestId`, usage and model in both sources. The OTel totals equal
-`cost-state` in every field and in cost.
+All processes of a session wrote one `session.id`, and `event.sequence`
+had no gap in any of them.
 
-Desktop (`claude-code-desktop`) and the interactive CLI are not yet
-measured. Each must show the same agreement before the source supports
-it.
+| Session | Source | Requests | Uncached input | Cache read | Cache write | Output | Cost (USD) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `-p` | OTel `api_request` | 11 | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
+| `-p` | `cost-state` (last) | | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
+| `-p` | Transcript messages | 10 | 20 | 233,891 | 51,872 | 1,886 | none |
+| Desktop | OTel `api_request` | 12 | 2,688 | 916,050 | 84,485 | 5,128 | 0.027354 |
+| Desktop | `cost-state` | | 2,688 | 916,050 | 84,485 | 5,128 | 0.027354 |
+| Desktop | Transcript messages | 10 | 22 | 726,101 | 84,460 | 2,842 | none |
+
+In both sessions the OTel totals equal `cost-state` in every field and in
+cost. The transcript has no record of the compaction request, nor, in
+Desktop, of a prompt suggestion request; every other request carries the
+same `requestId` and usage in both sources.
+
+The interactive terminal CLI (entry `cli`) is not yet measured. It must
+show the same agreement before the source supports it.
 
 #### Ranges
 
