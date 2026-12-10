@@ -20,6 +20,7 @@ src/
 │   ├── codex/         # Desktop event mapping and token accounting
 │   ├── claude_code.rs # Claude Code entry: recognizes a session transcript
 │   ├── claude_transcript.rs # Claude Code session transcript mapping
+│   ├── claude_otlp.rs # Claude Code OTel log events (OTLP/JSON lines)
 │   └── antigravity.rs # Antigravity transcript JSONL
 ├── git_sync.rs        # Deterministic two-step PR -> main SHA backfill (supports SHA-1 & SHA-256)
 ├── git_dir.rs         # Git directory and HEAD discovery, asking Git outside the default rules
@@ -226,7 +227,7 @@ The public anchor is `src_` followed by 32 lowercase hex digits, a digest of
 the source's anchor namespace and the upstream ID. A source's namespace is
 its own name, unless its grammar names the namespace of another source
 whose logs describe the same upstream sessions: `claude_code_otlp`
-(designed in #30) takes that of `claude_code_transcript`, so both give one
+takes that of `claude_code_transcript`, so both give one
 session the same anchor. An execution digest is `exe_` followed by 32
 lowercase hex digits. Both are distinct types: a plain upstream ID cannot
 take their place.

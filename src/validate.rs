@@ -17,7 +17,7 @@ use crate::layout::{
 use crate::redaction::{
     check_raw_public_event_json, check_raw_public_pr_json, check_raw_public_task_json,
 };
-use crate::rules::{ClaimRegistry, RunChecker, record_violations};
+use crate::rules::{AnchorRegistry, ClaimRegistry, RunChecker, record_violations};
 use crate::run_id::validate_run_id;
 use crate::schema::{EventEnvelope, SCHEMA_VERSION, TaskClosureRecord};
 use crate::store::parse_pr_source;
@@ -59,6 +59,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         }
     };
     let mut claims = ClaimRegistry::default();
+    let mut anchors = AnchorRegistry::default();
     // A Run has one file, in any repository or month.
     let mut run_files: std::collections::HashMap<String, std::path::PathBuf> =
         std::collections::HashMap::new();
@@ -148,6 +149,12 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             }
             let mut found = record_violations(&event);
             found.extend(claims.insert(&identity::claims(&event), &file));
+            if identity::retired_source(&event.ingest_event_id).is_none()
+                && let Some(provenance) = event.payload.provenance()
+                && let Some(anchor) = &provenance.source_anchor
+            {
+                found.extend(anchors.insert(&provenance.source, anchor, &file));
+            }
             run.push(line_no, &event);
             for violation in found {
                 // 原始 JSON 阶段已报告的脱敏问题不重复列出。

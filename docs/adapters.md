@@ -156,8 +156,9 @@ bodies are excluded. Source parse errors omit the raw input and filename.
 ### 1.2 Claude Code (`src/adapters/claude_code.rs`)
 
 Claude Code is imported from its session transcript, described below.
-A source for the OTel logs that Claude Code exports is designed and not yet
-implemented ([Claude Code OTel logs](#claude-code-otel-logs)).
+The OTel logs that Claude Code exports are a source of their own
+([Claude Code OTel logs](#claude-code-otel-logs)), imported with
+`art ingest claude-code-otel`.
 `art ingest claude-code` and `art ingest inspect claude-code` read a
 file as a transcript only when every record belongs to the transcript
 (below). A file with a record of another format, such as a stream-json or
@@ -165,9 +166,8 @@ OTel export or a log of another harness, fails before writes with
 `unsupported_claude_code_log`, or with `mixed_transcript_records` when
 transcript records that name their session are in it too; the diagnostic
 names the offset and `type` of the first such record. ART reads no
-stream-json records, and OTel logs go through their own command,
-`art ingest claude-code-otel`, once implemented. A session is imported
-through one of the two sources.
+stream-json records, and OTel logs go through their own command. A
+session is imported through one of the two sources.
 
 - **Input categories**: Claude Code reports input in three disjoint categories and never an input total. The adapter records only what upstream discloses: `uncached_input_tokens`, `cache_read_input_tokens` and `cache_write_input_tokens`, with `input_tokens` absent. The projection derives the input total under the partition semantics of the source (architecture sections 3.2 and 6.3), so a derived total is never attributed as if it had been disclosed.
 - **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind.
@@ -532,8 +532,7 @@ Acceptance for the adapter:
 ### Claude Code OTel logs
 
 `src/adapters/claude_otlp.rs`, `adapter_version = "claude-code-otlp-0.1"`.
-This contract is designed in #30 and not yet implemented. The source is
-`claude_code_otlp`: the log events that Claude Code exports through
+The source is `claude_code_otlp`: the log events that Claude Code exports through
 OpenTelemetry. It is not the retired source `claude_code_otel`, which read
 flattened records that Claude Code never exports (section 1.2).
 
@@ -743,9 +742,10 @@ written. Adjacent Runs of one session use bounds that do not overlap.
 
 The independent enumerator of #21 (`tests/enumerator.rs`) was built on the
 retired flattened records and no longer exists. Its place is taken by a
-recorded session: an OTLP capture, its transcript and the `cost-state`
-the engine wrote, scrubbed of account attributes and kept under
-`tests/fixtures/`. A test imports the capture and requires its totals to
+recorded `-p` session: its OTLP capture, scrubbed of account attributes
+and of other sessions' events, and the totals of the last `cost-state` the
+engine wrote, kept under `tests/fixtures/claude_code_otel/`. The transcript
+itself names local paths and is not kept. A test imports the capture and requires its totals to
 equal those of the last `cost-state`, field by field. `cost-state` stays
 out of every import: it is the oracle, never a source.
 
@@ -773,7 +773,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
 | `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
-| `claude_code_otlp` (designed) | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
+| `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 
 - Codex Desktop metadata refinements become revisions of the response record.
