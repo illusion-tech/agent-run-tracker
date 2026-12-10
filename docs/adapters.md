@@ -617,11 +617,11 @@ data repository (architecture section 6.2, one source per anchor).
 
 | Native evidence | Stored data |
 | --- | --- |
-| `claude_code.api_request` | One request, keyed by `request_id`, which is also `native_event_id`; no `native_message_id`, since the event names no message. Usage is exact as stated: `input_tokens` (uncached only) maps to `uncached_input_tokens`, `cache_read_tokens` to `cache_read_input_tokens`, `cache_creation_tokens` to `cache_write_input_tokens`, and `output_tokens` keeps its name; `input_tokens` stays absent, as for the transcript (section 1.2, input categories). `model` is `raw_model_id`. `cost_usd` is `cost_usd` with `cost_basis = "sdk_estimated"`. `effort` is `requested_effort`. `duration_ms` is `request_latency_ms`; the request ends at `event.timestamp` and starts `duration_ms` earlier. |
-| `claude_code.api_error` | A request with status `failed` and unknown usage (`gap_reason = "missing_usage"`), keyed by `client_request_id`, else by `request_id`. Without either it cannot be identified, and the import fails before writes with `missing_request_identity`. |
-| `claude_code.tool_result` | One tool call per `tool_use_id`, which is also `native_event_id`. `request_id` names the request record of the session that holds it; supported engines write it on every `tool_result` and `tool_decision`, and a tool event without it fails before writes with `missing_request_id`. `success` maps to `succeeded` or `failed`; it ends at `event.timestamp` and starts `duration_ms` earlier. `tool_name` as written, `tool_category` as for the transcript, `attempt_count = 1`. |
+| `claude_code.api_request` | One request, keyed by `request_id`, else by `client_request_id`, and that ID is also `native_event_id`; no `native_message_id`, since the event names no message. Usage is exact as stated: `input_tokens` (uncached only) maps to `uncached_input_tokens`, `cache_read_tokens` to `cache_read_input_tokens`, `cache_creation_tokens` to `cache_write_input_tokens`, and `output_tokens` keeps its name; `input_tokens` stays absent, as for the transcript (section 1.2, input categories). `model` is `raw_model_id`. `cost_usd` is `cost_usd` with `cost_basis = "sdk_estimated"`. `effort` is `requested_effort`. `duration_ms` is `request_latency_ms`; the request ends at `event.timestamp` and starts `duration_ms` earlier. |
+| `claude_code.api_error` | A request with status `failed` and unknown usage (`gap_reason = "missing_usage"`), keyed by `client_request_id`, else by `request_id`. |
+| `claude_code.tool_result` | One tool call per `tool_use_id`, which is also `native_event_id`. `request_id`, when the event states it, names the request record of the session that holds it. Upstream leaves it out when the response had no request ID or no API response produced the call; such a tool has no request, and its `request_id` stays `null`. `success` maps to `succeeded` or `failed`; it ends at `event.timestamp` and starts `duration_ms` earlier. `tool_name` as written, `tool_category` as for the transcript, `attempt_count = 1`. |
 | `claude_code.tool_decision` with `decision = reject` | One tool call per `tool_use_id` with status `cancelled` and no times: a rejected call has no `tool_result`. |
-| `claude_code.tool_decision` with `decision = accept` | Nothing on its own. A tool whose result has not arrived is pending; with `--finalize` it is published with status `unknown`, provided its request is in the file. |
+| `claude_code.tool_decision` with `decision = accept` | Nothing on its own. A tool whose result has not arrived is pending; with `--finalize` it is published with status `unknown`, unless it names a request that is not in the file ([Ranges](#ranges)). |
 | `agent_id` on an event | The record is `run_tree`, as a transcript record with `isSidechain = true`; without it the record is `run_self`. |
 | Other events | Not imported, among them `user_prompt`, `assistant_response`, `compaction` and `subagent_completed`. |
 
@@ -642,6 +642,11 @@ data repository (architecture section 6.2, one source per anchor).
   attempt. The same session imported from its transcript counts more
   requests: the transcript also publishes unanswered attempts (section
   1.2).
+- **Requests without an ID**: an `api_request` or `api_error` that states
+  neither `request_id` nor `client_request_id` cannot be identified across
+  imports. It is not published, the diagnostics count it, and the import
+  of the session's other records goes on; its usage is missing from a Run
+  whose totals are lower bounds in any case (`otel_delivery_unconfirmed`).
 - **Duplicates**: an OTLP exporter may send a batch again, and a receiver
   writes what it gets. Records with the same identity and the same content
   are one record, and different content under one identity fails before
@@ -714,16 +719,24 @@ show the same agreement before the source supports it.
 `--since-ms` and `--until-ms` apply as for the transcript, and preview and
 import apply them alike. The unit is a request with every tool whose
 `request_id` names it. Its start point is the request's `event.timestamp`.
-A tool follows its request whatever its own time. A tool whose request is
-not in the file belongs to no unit yet: no range selects it, and its own
-time never stands in for its request's, so the Run it joins does not
-depend on which part of the log an import reads first. Preview and import
-count it among `pending_tools`, and it is published once an import of a
-file that holds its request selects that request. `--finalize` publishes
-every selected unit in full but selects no orphan: a tool whose request
-never arrives stays unpublished, the diagnostics name it, and its Run
-still has `otel_delivery_unconfirmed`. As
-for the transcript, the whole session is read and only the selection is
+A tool follows its request whatever its own time. Two states of a tool
+without its request are kept apart:
+
+- **No request named**: the event states no `request_id`. The tool is a
+  unit of its own, whose start point is its own `event.timestamp`. The
+  absence belongs to the event itself, so every copy of the log gives the
+  tool the same start point and the same Run.
+- **Request named but not in the file**: the tool belongs to no unit yet: no
+  range selects it, and its own time never stands in for its request's,
+  so the Run it joins does not depend on which part of the log an import
+  reads first. Preview and import count it among `pending_tools`, and it
+  is published once an import of a file that holds its request selects
+  that request. `--finalize` publishes every selected unit in full but
+  selects no such tool: a tool whose request never arrives stays
+  unpublished, the diagnostics name it, and its Run still has
+  `otel_delivery_unconfirmed`.
+
+As for the transcript, the whole session is read and only the selection is
 written. Adjacent Runs of one session use bounds that do not overlap.
 
 #### Coverage proof
