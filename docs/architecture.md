@@ -223,9 +223,25 @@ record identity. The source names it, or the import supplies a stable
 execution ID; only its digest is published.
 
 The public anchor is `src_` followed by 32 lowercase hex digits, a digest of
-the source and the upstream ID. An execution digest is `exe_` followed by 32
+the source's anchor namespace and the upstream ID. A source's namespace is
+its own name, unless its grammar names the namespace of another source
+whose logs describe the same upstream sessions: `claude_code_otlp`
+(designed in #30) takes that of `claude_code_transcript`, so both give one
+session the same anchor. An execution digest is `exe_` followed by 32
 lowercase hex digits. Both are distinct types: a plain upstream ID cannot
 take their place.
+
+**One source per anchor**: the records that share a public anchor in the
+data repository are of one source, anchor evidence counted as the source
+of the record it names. The writer checks it against the other Run files
+and the Run it writes, `art validate` across the whole data repository,
+and both report `anchor_source_conflict`. Two sources that describe one
+session record one request under different identities, such as a
+transcript message ID and an OTel request ID, so claims cannot catch the
+overlap: this rule keeps them from counting one session twice, or from
+filling the gaps of one with the other. It holds for existing data
+without migration, because every source implemented so far uses its own
+namespace.
 
 Two records with the same identity are compared on upstream facts only. The
 producer is ignored. A missing anchor is compatible with a known one, because
@@ -327,8 +343,8 @@ Invariants on records form one rule set, shared by the writer and
     that ID whenever the record carries one. Locating a record by ordinal is
     allowed only when the upstream log gives it no native ID.
 - **Data-repo rules** check records against each other: claim uniqueness,
-  evidence targets, revision order and conflicting content under one
-  identity.
+  one source per anchor, evidence targets, revision order and conflicting
+  content under one identity.
 
 Every rule runs independently and reports a stable code, so one violation
 never hides another. A batch that the writer accepts therefore passes
