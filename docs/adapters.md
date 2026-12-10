@@ -785,7 +785,7 @@ Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-dat
 - **Scope & long-session slicing**: Each transcript covers a single conversation (`metric_mode = delta`, `scope = run_self`; subagents write separate transcripts). `--from-step`, `--to-step`, `--since-ms`, and `--until-ms` select `PLANNER_RESPONSE` request groups (including all paired tool calls of matched requests) while preserving earlier `configured_effort` state.
 - **Stable event identity**: Anchors `ingest_event_id` to `(SOURCE_NAME, source_anchor, step_index)` and leaves `native_message_id = None` so re-imports are idempotent and multi-source imports into the same run never collide on identical step numbers. The anchor is the conversation ID from the `brain/<conversation-id>/` directory of the resolved path, so relative and absolute paths agree. An explicit `--source-anchor` must match that ID; a copied transcript outside the layout needs one.
 
-### 1.4 `minimax_code_session_jsonl` (`src/adapters/mcode.rs`, `adapter_version = "minimax-code-session-0.2"`)
+### 1.4 `minimax_code_session_jsonl` (`src/adapters/mcode.rs`, `adapter_version = "minimax-code-session-0.3"`)
 
 Parses MiniMax Code (MCode) local session logs: the `messages.jsonl` of a
 session directory `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<timestamp>-session_<id>/`,
@@ -800,12 +800,16 @@ names the session.
   timestamp while `ended_at_ms` and `request_latency_ms` stay `null` and every
   request carries the `missing_request_end` gap. A completion time is never
   back-derived from neighbouring messages.
+- **Terminal state**: `stop` and `toolUse` are successes, `error` records as
+  `failed`, `aborted` as `aborted`, and a missing or unknown `stopReason`
+  records as `incomplete` with the `unknown_stop_reason` gap.
 - **Interrupted replies**: a reply that was cancelled or cut off may keep the
-  metering received before the interruption, and its output count can still be
-  the initial `0`. A reply whose `stopReason` is not `stop` or `toolUse` is
-  therefore not a success, and its exact `output_tokens` stays `null`: what the
-  record states at least goes to `observed_usage` as a lower bound, never as an
-  exact value.
+  metering received before the interruption, and usage can still arrive after
+  the reply ID, so what the log holds may be the initial all-zero metering.
+  A reply whose `stopReason` is not `stop` or `toolUse` is therefore not a
+  success, and no exact usage field is published at all: what the record states
+  at least goes to `observed_usage` as a lower bound, never as an exact value,
+  with the `interrupted_usage_unknown` gap.
 - **Token mapping**: `usage.input` is the fresh input that missed the cache
   and does not overlap `usage.cacheRead` or `usage.cacheWrite`, so
   `input_tokens = usage.input + usage.cacheRead + usage.cacheWrite`, with
@@ -910,10 +914,14 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
 | `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
-| `minimax_code_session_jsonl` | Session ID from the session `manifest.json` | Requests by the upstream message ID; tools by the announcement's message ID and index; child calls by the result's message ID and index | None (delta records) | `--since-ms` / `--until-ms` by reply time |
+| `minimax_code_session_jsonl` | None published; the session ID in `manifest.json` only checks `--source-anchor` | Requests by `responseId`; tools by `toolCallId`; child calls by `child_tool_call_id`, else the parent call ID and index | None (delta records) | `--since-ms` / `--until-ms` by request creation time |
 
 - Codex Desktop metadata refinements become revisions of the response record.
 - Without an anchor in the log, `--source-anchor` is required.
+- A MiniMax Code record publishes no source anchor and no `native_message_id`:
+  the session ID in `manifest.json` only checks that `--source-anchor` names the
+  same session, and the identity is the upstream native ID alone, so history a
+  fork inherits matches the record of its parent session.
 - An identity that names a native ID binds it. A transcript request keyed
   by `message.id` carries the same `native_message_id`; a tool keyed by its
   `tool_use` ID carries it in `native_event_id`. A record is located by

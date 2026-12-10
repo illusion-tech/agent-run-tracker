@@ -1463,3 +1463,193 @@ fn append_event_to_run_file(
         .map(|report| report.path)
         .map_err(String::from)
 }
+
+/// 验收 13：适配器声明未知的请求结束时间，在 SQLite 请求行里仍是未知，
+/// 不得用 `recorded_at_ms`（请求创建时刻）回填成精确事实。
+#[test]
+fn mcode_request_end_stays_unknown_in_the_projection() {
+    let run_id = encode_run_id(1_700_000_001_400, [8; 10]).unwrap();
+    let task_id = "gh:illusion-tech/agent-run-tracker#44-unknown-end";
+    let raw = format!(
+        "{}\n",
+        serde_json::json!({
+            "message_id": "msg_end_0001",
+            "turn_id": "turn_end_1",
+            "message": {
+                "role": "assistant",
+                "api": "anthropic-messages",
+                "provider": "minimax",
+                "model": "MiniMax-M4",
+                "responseId": "resp_end_0001",
+                "stopReason": "stop",
+                "timestamp": 1_000i64,
+                "usage": {
+                    "input": 7,
+                    "output": 3,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 10
+                },
+                "content": [{"type": "text", "text": "synthetic reply"}]
+            }
+        })
+    );
+    let parsed = mcode::parse_mcode_jsonl_with_filter(
+        &run_id,
+        "prod_mc_end",
+        &raw,
+        &mcode::McodeFilter::default(),
+    )
+    .unwrap();
+    assert_eq!(parsed.events.len(), 1);
+    // JSONL 事实：结束时间未知，创建时刻在 recorded_at_ms。
+    let request_id = match &parsed.events[0].payload {
+        EventPayload::RequestCompleted {
+            request_id,
+            ended_at_ms,
+            ..
+        } => {
+            assert_eq!(*ended_at_ms, None);
+            request_id.clone()
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    };
+    assert_eq!(parsed.events[0].recorded_at_ms, Some(1_000));
+
+    let dir = temp_dir("mcode-unknown-end");
+    let path = dir.join("cache.sqlite");
+    {
+        let mut db = TelemetryDb::open(&path).unwrap();
+        db.ingest_events(&[run_started(
+            &run_id,
+            None,
+            "sess-mcode-end",
+            task_id,
+            RunRole::Implementation,
+        )])
+        .unwrap();
+        db.ingest_events(&parsed.events).unwrap();
+    }
+    // 直接查询 SQLite 请求行：未知不得被写入时刻回填。
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let ended: Option<i64> = conn
+        .query_row(
+            "SELECT ended_at_ms FROM requests WHERE request_id = ?1",
+            [&request_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ended, None, "未知结束时间不得被 recorded_at_ms 回填");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 验收 14：中断或失败的回复在 SQLite 请求行里不发布任何精确计量，只保留下界列；
+/// `error` 记为 failed，`aborted` 记为 aborted。
+#[test]
+fn mcode_interrupted_reply_publishes_no_exact_usage_in_the_projection() {
+    let run_id = encode_run_id(1_700_000_001_500, [9; 10]).unwrap();
+    let task_id = "gh:illusion-tech/agent-run-tracker#44-interrupted";
+    let reply = |response_id: &str, stop_reason: &str| {
+        serde_json::json!({
+            "message_id": format!("msg_{response_id}"),
+            "turn_id": "turn_int_1",
+            "message": {
+                "role": "assistant",
+                "api": "openai-chat",
+                "provider": "openai-compatible",
+                "model": "MiniMax-M4",
+                "responseId": response_id,
+                "stopReason": stop_reason,
+                "timestamp": 1_000i64,
+                // 用量到达之前就中断：日志留下的是尚未计量的初值。
+                "usage": {
+                    "input": 0,
+                    "output": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 0
+                },
+                "content": [{"type": "text", "text": "synthetic partial reply"}]
+            }
+        })
+        .to_string()
+    };
+    let raw = format!(
+        "{}\n{}\n",
+        reply("resp_int_aborted", "aborted"),
+        reply("resp_int_error", "error")
+    );
+    let parsed = mcode::parse_mcode_jsonl_with_filter(
+        &run_id,
+        "prod_mc_int",
+        &raw,
+        &mcode::McodeFilter::default(),
+    )
+    .unwrap();
+    assert_eq!(parsed.events.len(), 2);
+    let mut statuses = Vec::new();
+    let mut request_ids = Vec::new();
+    for event in &parsed.events {
+        match &event.payload {
+            EventPayload::RequestCompleted {
+                request_id,
+                status,
+                usage,
+                observed_usage,
+                ..
+            } => {
+                statuses.push(*status);
+                request_ids.push(request_id.clone());
+                // 记录层：没有任何精确计量。
+                assert_eq!(*usage, NormalizedUsage::default());
+                assert!(observed_usage.is_some(), "披露的值只作为观测下界");
+            }
+            other => panic!("expected RequestCompleted, got {other:?}"),
+        }
+    }
+    assert_eq!(statuses, vec![RunStatus::Aborted, RunStatus::Failed]);
+
+    let dir = temp_dir("mcode-interrupted");
+    let path = dir.join("cache.sqlite");
+    {
+        let mut db = TelemetryDb::open(&path).unwrap();
+        db.ingest_events(&[run_started(
+            &run_id,
+            None,
+            "sess-mcode-int",
+            task_id,
+            RunRole::Implementation,
+        )])
+        .unwrap();
+        db.ingest_events(&parsed.events).unwrap();
+    }
+    // 直接查询 SQLite 请求行：精确列全为 NULL，下界列不超过披露的初值。
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for request_id in &request_ids {
+        let row: [Option<i64>; 6] = conn
+            .query_row(
+                "SELECT input_tokens, uncached_input_tokens, cache_read_input_tokens,
+                        cache_write_input_tokens, output_tokens, lo_uncached_input_tokens
+                 FROM requests WHERE request_id = ?1",
+                [request_id],
+                |row| {
+                    let mut values = [None; 6];
+                    for (index, slot) in values.iter_mut().enumerate() {
+                        *slot = row.get(index)?;
+                    }
+                    Ok(values)
+                },
+            )
+            .unwrap();
+        assert_eq!(row[0], None, "精确输入不得发布成 0");
+        assert_eq!(row[1], None, "精确未缓存输入不得发布成 0");
+        assert_eq!(row[2], None, "精确缓存读不得发布成 0");
+        assert_eq!(row[3], None, "精确缓存写不得发布成 0");
+        assert_eq!(row[4], None, "精确输出不得发布成 0");
+        assert!(
+            matches!(row[5], None | Some(0)),
+            "下界列只保留观测值: {row:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

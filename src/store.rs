@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage, desktop_request_identity};
+use crate::adapters::mcode::MISSING_REQUEST_END_GAP;
 use crate::cache_file;
 use crate::catalog::{StreamView, is_damaged};
 use crate::counter::{Reading, attribute};
@@ -1121,8 +1122,19 @@ impl TelemetryDb {
                     lo_cost_usd: *cost_usd,
                     // When the request is known to have ended by: its end,
                     // else when it was written. A start alone bounds the
-                    // end from below only, so it leaves the end unknown.
-                    ended_at_ms: ended_at_ms.or(event.recorded_at_ms),
+                    // end from below only, so it leaves the end unknown. A
+                    // source that declares `missing_request_end` states that
+                    // its log has no reply-completion time at all:
+                    // `recorded_at_ms` is when the record was written, never
+                    // a reply time, so the end stays unknown.
+                    ended_at_ms: if declares_gap(
+                        provenance.gap_reason.as_deref(),
+                        MISSING_REQUEST_END_GAP,
+                    ) {
+                        *ended_at_ms
+                    } else {
+                        ended_at_ms.or(event.recorded_at_ms)
+                    },
                     bounds: observed_usage.as_ref().map_or_else(
                         || Bounds::disclosed(usage),
                         |observed| Bounds::disclosed(usage).at_least(&Bounds::disclosed(observed)),
@@ -2366,6 +2378,17 @@ fn from_nanos(nanos: u64) -> f64 {
 fn lacks_baseline(gap_reason: &str) -> bool {
     gap_reason.contains("missing_initial_baseline")
         || gap_reason.contains("unknown_initial_baseline")
+}
+
+/// Whether a record declares one gap reason. Reasons are a comma-separated
+/// list, so a reason is matched as a whole item.
+fn declares_gap(gap_reason: Option<&str>, reason: &str) -> bool {
+    gap_reason.is_some_and(|reasons| {
+        reasons
+            .split(',')
+            .map(str::trim)
+            .any(|declared| declared == reason)
+    })
 }
 
 fn sql(value: Option<u64>) -> Option<i64> {

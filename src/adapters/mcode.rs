@@ -1,5 +1,5 @@
 //! MiniMax Code (MCode) 本地会话日志适配器
-//! (adapter_version = "minimax-code-session-0.2")。
+//! (adapter_version = "minimax-code-session-0.3")。
 //!
 //! 输入格式：MCode 运行时的会话目录
 //! <data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<时间戳>-session_<id>/ 下的
@@ -18,6 +18,12 @@
 //!   发送模型请求，成功完成后并不改写它。日志因此没有回复完成时间，ended_at_ms
 //!   与 request_latency_ms 一律为 None 并声明 missing_request_end，绝不把创建
 //!   时刻当成回复完成时刻。
+//! - 终态与用量：`stop` 与 `toolUse` 是成功的回复，`error` 记为 failed，`aborted`
+//!   记为 aborted，缺失或未知的停止原因记为 incomplete 并声明 unknown_stop_reason。
+//!   非成功终态的计量不是最终值：用量可能晚于 responseId 才到达（OpenAI 兼容
+//!   provider 先给出回复 ID），中断或失败时日志留下的可能是尚未计量的初值。
+//!   因此精确值一律为 None，只把披露的值作为观测下界写进 observed_usage，并声明
+//!   interrupted_usage_unknown。
 //! - Token：usage.input 是未命中缓存的新增输入，与 usage.cacheRead、
 //!   usage.cacheWrite 互不重叠；输入总量由三者相加得到，缺任何一项时总量保持
 //!   None，绝不猜测。三个分量与总量的关系由 usage::Semantics::of 声明的
@@ -68,7 +74,9 @@ use crate::schema::{
 };
 
 pub const SOURCE_NAME: &str = MCODE_SESSION;
-pub const ADAPTER_VERSION: &str = "minimax-code-session-0.2";
+pub const ADAPTER_VERSION: &str = "minimax-code-session-0.3";
+/// 记录声明的缺口：日志没有回复完成时间，投影不得用写入时刻回填。
+pub const MISSING_REQUEST_END_GAP: &str = "missing_request_end";
 
 /// 会话目录里的清单文件名：它给出该会话的上游会话 ID。
 const MANIFEST: &str = "manifest.json";
@@ -726,11 +734,14 @@ fn raw_usage_value(raw: &RawUsage) -> Value {
     })
 }
 
-/// 上游的停止原因：MCode 只给出 stop 与 toolUse，两者都是一次成功的回复。
-/// 缺失或未知的停止原因都不算成功：日志没有说明这次回复怎么结束。
+/// 上游的停止原因：`stop` 与 `toolUse` 都是一次成功的回复，`error` 是失败的回复，
+/// `aborted` 是被中断的回复。缺失或未知的停止原因都不算成功：日志没有说明这次
+/// 回复怎么结束，记为 incomplete。
 fn map_run_status(stop_reason: Option<&str>) -> RunStatus {
     match stop_reason {
         Some("stop") | Some("toolUse") => RunStatus::Succeeded,
+        Some("error") => RunStatus::Failed,
+        Some("aborted") => RunStatus::Aborted,
         _ => RunStatus::Incomplete,
     }
 }
@@ -841,7 +852,7 @@ impl Context<'_> {
         })?;
 
         let mut gaps: Vec<&str> = Vec::new();
-        gaps.push("missing_request_end");
+        gaps.push(MISSING_REQUEST_END_GAP);
         if assistant.at_ms.is_none() {
             gaps.push("missing_timestamp");
         }
@@ -852,17 +863,24 @@ impl Context<'_> {
             gaps.push(gap);
         }
         let status = map_run_status(assistant.stop_reason.as_deref());
-        if status != RunStatus::Succeeded {
+        if status == RunStatus::Incomplete {
             gaps.push("unknown_stop_reason");
         }
-        // 非成功终态的计量不是最终值：中断前收到的输出计数可能仍是初值，发布成
-        // 精确值会把「没有输出」说成事实。精确的输出因此未知，只保留观测下界。
+        // 非成功终态的计量不是最终值：用量可能晚于 responseId 才到达（OpenAI 兼容
+        // provider 先给出回复 ID），中断或失败时日志留下的可能是尚未计量的初值。
+        // 发布成精确值会把「尚未计量」说成「确定没有消耗」，因此精确值一律未知，
+        // 只保留观测下界。
         let (usage, observed_usage) = if status == RunStatus::Succeeded {
             (disclosed.clone(), None)
         } else {
-            let mut exact = disclosed.clone();
-            exact.output_tokens = None;
-            (exact, Some(Box::new(disclosed.clone())))
+            if assistant.usage.is_some() {
+                gaps.push("interrupted_usage_unknown");
+            }
+            let observed = assistant
+                .usage
+                .is_some()
+                .then(|| Box::new(disclosed.clone()));
+            (NormalizedUsage::default(), observed)
         };
         let raw_usage = assistant
             .usage
@@ -1572,9 +1590,9 @@ mod tests {
         }
     }
 
-    /// 评审复现：中断的回复只保留观测下界，不发布精确的输出计数。
+    /// 评审复现：中断的回复不发布任何精确计量，只保留观测下界。
     #[test]
-    fn an_interrupted_reply_publishes_no_exact_output() {
+    fn an_interrupted_reply_publishes_no_exact_usage() {
         let mut message = assistant(1_000, 10, 0, 0, None);
         message["message"]["stopReason"] = serde_json::json!("aborted");
         let content = log(&[message]);
@@ -1584,16 +1602,46 @@ mod tests {
                 status,
                 usage,
                 observed_usage,
+                provenance,
                 ..
             } => {
-                assert_ne!(*status, RunStatus::Succeeded);
-                // 输出计数可能仍是初值：精确值未知，绝不发布成「没有输出」。
-                assert_eq!(usage.output_tokens, None);
-                // 请求发出时已计量的输入仍是精确值。
-                assert_eq!(usage.uncached_input_tokens, Some(10));
+                assert_eq!(*status, RunStatus::Aborted);
+                // 用量可能晚于 responseId 到达：精确值一律未知，绝不发布成「没有消耗」。
+                assert_eq!(*usage, NormalizedUsage::default());
                 let observed = observed_usage.as_ref().expect("observed lower bound");
-                assert_eq!(observed.output_tokens, Some(0));
                 assert_eq!(observed.uncached_input_tokens, Some(10));
+                assert_eq!(observed.output_tokens, Some(0));
+                let reason = provenance.gap_reason.as_deref().unwrap_or_default();
+                assert!(reason.contains("interrupted_usage_unknown"), "{reason}");
+                // 停止原因已知：不再声明 unknown_stop_reason。
+                assert!(!reason.contains("unknown_stop_reason"), "{reason}");
+            }
+            other => panic!("expected RequestCompleted, got {other:?}"),
+        }
+    }
+
+    /// 评审复现：上游 error 终态记为 failed，用量同样只保留观测下界。
+    #[test]
+    fn a_failed_reply_keeps_its_status_and_publishes_no_exact_usage() {
+        let mut message = assistant(1_000, 0, 0, 0, None);
+        message["message"]["stopReason"] = serde_json::json!("error");
+        let content = log(&[message]);
+        let events = parse(&content);
+        match &events[0].payload {
+            EventPayload::RequestCompleted {
+                status,
+                usage,
+                observed_usage,
+                provenance,
+                ..
+            } => {
+                assert_eq!(*status, RunStatus::Failed);
+                assert_eq!(*usage, NormalizedUsage::default());
+                let observed = observed_usage.as_ref().expect("observed lower bound");
+                assert_eq!(observed.uncached_input_tokens, Some(0));
+                let reason = provenance.gap_reason.as_deref().unwrap_or_default();
+                assert!(reason.contains("interrupted_usage_unknown"), "{reason}");
+                assert!(!reason.contains("unknown_stop_reason"), "{reason}");
             }
             other => panic!("expected RequestCompleted, got {other:?}"),
         }
