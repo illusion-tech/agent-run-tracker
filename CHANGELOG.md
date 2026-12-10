@@ -5,6 +5,24 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+### Highlights
+
+- **MiniMax Code session logs** (#44). `art ingest mcode` and
+  `art ingest inspect mcode` read the append-only `messages.jsonl` a
+  MiniMax Code conversation writes and publish its requests, tool calls
+  and PTC child calls. Records are anchored to the upstream message ID,
+  so a log that compaction rewrites in place keeps every identity.
+  `--since-ms` and `--until-ms` select requests by their reply time
+  together with the tools they announced, which lets one conversation be
+  split across Runs; a record belongs to one Run only, so an overlapping
+  or whole-log re-import is refused. Input tokens are the sum of the
+  uncached input and both cache categories, a batch of tools announced by
+  one reply counts its wall clock once, and effort, request start,
+  reasoning tokens and cost stay null, so a Run reports observed usage
+  instead of an exact total.
+
 ## 0.3.3
 
 ### Highlights
