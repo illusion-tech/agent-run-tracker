@@ -155,16 +155,19 @@ bodies are excluded. Source parse errors omit the raw input and filename.
 
 ### 1.2 Claude Code (`src/adapters/claude_code.rs`)
 
-Claude Code is imported only from its session transcript, described
-below. `art ingest claude-code` and `art ingest inspect claude-code` read a
+Claude Code is imported from its session transcript, described below.
+A source for the OTel logs that Claude Code exports is designed and not yet
+implemented ([Claude Code OTel logs](#claude-code-otel-logs)).
+`art ingest claude-code` and `art ingest inspect claude-code` read a
 file as a transcript only when every record belongs to the transcript
 (below). A file with a record of another format, such as a stream-json or
 OTel export or a log of another harness, fails before writes with
 `unsupported_claude_code_log`, or with `mixed_transcript_records` when
 transcript records that name their session are in it too; the diagnostic
-names the offset and `type` of the first such record. ART reads neither
-stream-json nor OTel records; Claude Code telemetry export is designed
-separately.
+names the offset and `type` of the first such record. ART reads no
+stream-json records, and OTel logs go through their own command,
+`art ingest claude-code-otel`, once implemented. A session is imported
+through one of the two sources.
 
 - **Input categories**: Claude Code reports input in three disjoint categories and never an input total. The adapter records only what upstream discloses: `uncached_input_tokens`, `cache_read_input_tokens` and `cache_write_input_tokens`, with `input_tokens` absent. The projection derives the input total under the partition semantics of the source (architecture sections 3.2 and 6.3), so a derived total is never attributed as if it had been disclosed.
 - **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind.
@@ -179,8 +182,8 @@ separately.
 ### Claude Code session transcript
 
 `src/adapters/claude_transcript.rs`, `adapter_version =
-"claude-code-transcript-0.1"`. It is the only Claude Code source LaneFlow
-uses: Desktop and the interactive CLI both write it.
+"claude-code-transcript-0.1"`. Desktop and the interactive CLI both write
+it, with no setup.
 
 Claude Code writes one session transcript per session, plus one file per
 subagent under the session's `subagents/` directory. Desktop and the CLI
@@ -526,6 +529,178 @@ Acceptance for the adapter:
   fails and leaves the Run file and its report unchanged. A retired reading
   in another business repository, whatever its shape, changes no report.
 
+### Claude Code OTel logs
+
+`src/adapters/claude_otlp.rs`, `adapter_version = "claude-code-otlp-0.1"`.
+This contract is designed in #30 and not yet implemented. The source is
+`claude_code_otlp`: the log events that Claude Code exports through
+OpenTelemetry. It is not the retired source `claude_code_otel`, which read
+flattened records that Claude Code never exports (section 1.2).
+
+#### Capture
+
+Claude Code exports nothing by default and writes no telemetry file of its
+own. Telemetry is set per process before the session starts, in the shell
+or in the `env` of user or managed settings. Claude Code ignores exporter
+variables in a repository's `.claude/settings.json`, and Desktop reads them
+only from settings. The source needs log events only:
+
+```text
+CLAUDE_CODE_ENABLE_TELEMETRY=1
+OTEL_LOGS_EXPORTER=otlp
+OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json
+OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:4318/v1/logs
+```
+
+A local OTLP receiver writes what it receives to a file, and ART reads that
+file; an import never listens on a port. Each line of the file is one
+`ExportLogsServiceRequest` in the OTLP JSON encoding (`resourceLogs`), the
+format the OpenTelemetry Collector's `file` exporter writes. Any protocol
+the receiver accepts will do, since the receiver decides the file format.
+Lines of other signals (`resourceMetrics`, `resourceSpans`) are skipped
+and counted in the diagnostics. The metrics `claude_code.token.usage` and
+`claude_code.cost.usage` carry one delta per request but no request
+identity, so a replayed batch cannot be told from a new one. Traces are a
+beta feature of the engine. Neither is read.
+
+The content gates (`OTEL_LOG_USER_PROMPTS`, `OTEL_LOG_ASSISTANT_RESPONSES`,
+`OTEL_LOG_TOOL_DETAILS`, `OTEL_LOG_TOOL_CONTENT`, `OTEL_LOG_RAW_API_BODIES`)
+stay off: the source reads none of what they add. Every event also carries
+account attributes, such as `user.email`, `user.account_uuid`,
+`organization.id` and `user.id`. The adapter reads none of them, and they
+enter no identity, digest or record.
+
+#### Recognition and engine
+
+A log record belongs to the source when its scope is
+`com.anthropic.claude_code.events`, its resource names `service.name`
+`claude-code` (terminal, `-p` and SDK) or `claude-code-desktop` (Desktop),
+and it carries `event.name`, `event.timestamp`, `event.sequence` and
+`session.id`. Any other log record is foreign: the import fails before
+writes with `unsupported_claude_code_log`, naming the line and the record.
+A record of the source without `session.id`, which
+`OTEL_METRICS_INCLUDE_SESSION_ID=false` removes, fails with
+`missing_session_id`.
+
+The resource's `service.version` names the engine on every record, whatever
+`OTEL_METRICS_INCLUDE_VERSION` says. The supported range starts at engine
+2.1.335, as for the transcript: a record of an older engine fails before
+writes with `unsupported_engine_version`. As for the transcript,
+`harness_version` is what `art run start` declares, and an import never
+fills it from the records.
+
+#### Anchor
+
+The anchor is `session.id`. Subagent events carry the `session.id` of
+their parent and add `agent_id`. A resumed session (`--resume`) keeps its
+`session.id` in a new process, while `/clear` starts a new one in the same
+process. A receiver writes every process it serves into one file, so a
+file may hold several sessions. An import reads one: `--source-anchor`
+names its `session.id` and is required when the file names more than one.
+Records of other sessions are not read.
+
+The anchor's digest is taken in the namespace of `claude_code_transcript`,
+so the OTel logs and the transcript of one session have the same public
+anchor. A session is imported through one of the two sources in the whole
+data repository (architecture section 6.2, one source per anchor).
+
+#### Mapping
+
+| Native evidence | Stored data |
+| --- | --- |
+| `claude_code.api_request` | One request, keyed by `request_id`, which is also `native_event_id`; no `native_message_id`, since the event names no message. Usage is exact as stated: `input_tokens` (uncached only) maps to `uncached_input_tokens`, `cache_read_tokens` to `cache_read_input_tokens`, `cache_creation_tokens` to `cache_write_input_tokens`, and `output_tokens` keeps its name; `input_tokens` stays absent, as for the transcript (section 1.2, input categories). `model` is `raw_model_id`. `cost_usd` is `cost_usd` with `cost_basis = "sdk_estimated"`. `effort` is `requested_effort`. `duration_ms` is `request_latency_ms`; the request ends at `event.timestamp` and starts `duration_ms` earlier. |
+| `claude_code.api_error` | A request with status `failed` and unknown usage (`gap_reason = "missing_usage"`), keyed by `client_request_id`, else by `request_id`. Without either it cannot be identified, and the import fails before writes with `missing_request_identity`. |
+| `claude_code.tool_result` | One tool call per `tool_use_id`, which is also `native_event_id`. `request_id` names the request record of the session that holds it. `success` maps to `succeeded` or `failed`; it ends at `event.timestamp` and starts `duration_ms` earlier. `tool_name` as written, `tool_category` as for the transcript, `attempt_count = 1`. |
+| `claude_code.tool_decision` with `decision = reject` | One tool call per `tool_use_id` with status `cancelled` and no times: a rejected call has no `tool_result`. |
+| `claude_code.tool_decision` with `decision = accept` | Nothing on its own. A tool whose result has not arrived is pending; with `--finalize` it is published with status `unknown`. |
+| `agent_id` on an event | The record is `run_tree`, as a transcript record with `isSidechain = true`; without it the record is `run_self`. |
+| Other events | Not imported, among them `user_prompt`, `assistant_response`, `compaction` and `subagent_completed`. |
+
+- **Query source**: `query_source` is not mapped. Every request counts,
+  whether the main loop, a subagent, a compaction or an auxiliary call
+  sent it. Its values depend on the entry: a `-p` session names its main
+  loop `sdk` and a built-in subagent `agent:builtin:general-purpose`. The
+  metrics group the same requests as `main`, `subagent` and `auxiliary`,
+  so no value list is part of this contract.
+- **Retries**: the engine retries a failed attempt on its own. An attempt
+  it retried writes no event and states no usage, and the `api_request`
+  of the attempt that succeeded reports its own `duration_ms` only. In the
+  session behind this contract, a compaction request that took two
+  attempts reported 11,943 ms, while its span measured 29,138 ms.
+  `api_error` is written once, after the engine gives up. An OTel request
+  is therefore one call that the engine completed or gave up on, never an
+  attempt. The same session imported from its transcript counts more
+  requests: the transcript also publishes unanswered attempts (section
+  1.2).
+- **Duplicates**: an OTLP exporter may send a batch again, and a receiver
+  writes what it gets. Records with the same identity and the same content
+  are one record, and different content under one identity fails before
+  writes with `conflicting_record`.
+- **Completion**: Claude Code writes `api_request`, `api_error` and
+  `tool_result` once they have happened, so every request is complete when
+  it is read. Only a tool that was accepted and has no result yet is
+  pending.
+- **Event loss**: `event.sequence` numbers every event of a process from
+  0, across sessions. Within one session the import sorts events by
+  `event.timestamp`, then `event.sequence`. A smaller number starts a new
+  process, and a number missing inside one process is an event lost
+  between engine and file. The Run whose selection covers the time between
+  the two events around the gap gets the coverage gap `otel_event_loss`,
+  and the diagnostics name the missing numbers. A process that ends before
+  its last export loses that batch without a trace, so nothing in a file
+  proves its tail complete. Supported engines export every 5 s by default
+  (`OTEL_LOGS_EXPORT_INTERVAL`) and on a normal exit.
+- **Coverage**: OTel logs report every request that the process accounts
+  for, so a Run with OTel requests does not have the coverage gap
+  `transcript_unrecorded_calls`. Its exact totals are known unless it has
+  `otel_event_loss`, a failed request or another gap. Exact means what the
+  engine accounts: an attempt that it retried stays out, as it stays out
+  of the engine's own totals in `cost-state`.
+
+#### Measured coverage
+
+The contract rests on one session of engine 2.1.340 (`-p`, entry
+`sdk-cli`), captured through a local receiver together with its transcript
+and the `cost-state` the engine wrote. The session read two files in
+parallel, ran a built-in subagent, was resumed four times and compacted
+once by hand. All processes wrote one `session.id`, and `event.sequence`
+had no gap in any of the five processes.
+
+| | Requests | Uncached input | Cache read | Cache write | Output | Cost (USD) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OTel `api_request` | 11 | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
+| `cost-state` (last) | | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
+| Transcript messages | 10 | 20 | 233,891 | 51,872 | 1,886 | none |
+
+The transcript has no record of the compaction request, which OTel names
+with `query_source = compact`; its other ten requests carry the same
+`requestId`, usage and model in both sources. The OTel totals equal
+`cost-state` in every field and in cost.
+
+Desktop (`claude-code-desktop`) and the interactive CLI are not yet
+measured. Each must show the same agreement before the source supports
+it.
+
+#### Ranges
+
+`--since-ms` and `--until-ms` apply as for the transcript, and preview and
+import apply them alike. The unit is a request with every tool whose
+`request_id` names it. Its start point is the request's `event.timestamp`.
+A tool follows its request whatever its own time, and a tool whose request
+is not in the file has its own `event.timestamp` as its start point. As
+for the transcript, the whole session is read and only the selection is
+written. Adjacent Runs of one session use bounds that do not overlap.
+
+#### Coverage proof
+
+The independent enumerator of #21 (`tests/enumerator.rs`) was built on the
+retired flattened records and no longer exists. Its place is taken by a
+recorded session: an OTLP capture, its transcript and the `cost-state`
+the engine wrote, scrubbed of account attributes and kept under
+`tests/fixtures/`. A test imports the capture and requires its totals to
+equal those of the last `cost-state`, field by field. `cost-state` stays
+out of every import: it is the oracle, never a source.
+
 ### 1.3 `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
 Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` or `transcript.jsonl`).
@@ -550,6 +725,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
 | `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
+| `claude_code_otlp` (designed) | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 
 - Codex Desktop metadata refinements become revisions of the response record.
