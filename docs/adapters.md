@@ -649,7 +649,7 @@ data repository (architecture section 6.2, one source per anchor).
 - **Completion**: Claude Code writes `api_request`, `api_error` and
   `tool_result` once they have happened, so every request is complete when
   it is read. A tool is pending while it was accepted and has no result
-  yet, or while its request is not in the file ([Ranges](#ranges-1)).
+  yet, or while its request is not in the file ([Ranges](#ranges)).
 - **Delivery**: export is asynchronous. The engine batches events and
   sends them every 5 s by default (`OTEL_LOGS_EXPORT_INTERVAL`) and at a
   normal exit; a batch that fails, or that a process killed before its
