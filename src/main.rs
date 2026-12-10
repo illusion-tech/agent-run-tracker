@@ -21,7 +21,7 @@ use serde_json::json;
 use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
-use agent_run_tracker::adapters::{antigravity, claude_code, claude_otlp, codex};
+use agent_run_tracker::adapters::{antigravity, claude_code, claude_otlp, codex, mcode};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
@@ -231,6 +231,7 @@ enum CliAdapterKind {
     ClaudeCode,
     ClaudeCodeOtel,
     Antigravity,
+    Mcode,
 }
 
 #[derive(Subcommand)]
@@ -480,6 +481,31 @@ enum IngestCommand {
         #[arg(long)]
         until_ms: Option<i64>,
         /// 将文件末尾仍缺少工具结果的 `PLANNER_RESPONSE` 视为已终结并落盘（仅用于确认不再增长的中断日志）。
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 导入 MiniMax Code 本地会话日志（会话目录下的 `messages.jsonl`）并幂等追加到对应 Run 文件。
+    Mcode {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
+        #[arg(long)]
+        producer_id: Option<String>,
+        /// 上游会话 ID。缺省取会话目录 `manifest.json` 的 `sessionId`；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
+        /// 可选：只导入回复时刻 `>= since_ms` 的请求（Unix 毫秒，含边界）。该请求公告的工具调用随请求归属。
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// 可选：只导入回复时刻 `<= until_ms` 的请求（Unix 毫秒，含边界）。
+        #[arg(long)]
+        until_ms: Option<i64>,
+        /// 仅用于已停止增长的会话日志：把已公告但还没有结果的工具调用也落盘。
         #[arg(long, default_value_t = false)]
         finalize: bool,
         #[arg(long)]
@@ -1341,6 +1367,42 @@ struct IngestResult<'a> {
     otel: Option<&'a claude_otlp::Diagnostics>,
 }
 
+/// 一次解析发布的记录条数：请求、顶层工具与编排子调用。
+///
+/// 报告只数顶层工具（`parent_tool_call_id` 为空），编排子调用单独计数，
+/// 预览与导入诊断用同一口径。
+fn record_counts(events: &[EventEnvelope]) -> (usize, usize, usize) {
+    let mut requests = 0usize;
+    let mut tools = 0usize;
+    let mut child_tools = 0usize;
+    for event in events {
+        match &event.payload {
+            EventPayload::RequestCompleted { .. } => requests += 1,
+            EventPayload::ToolCallCompleted {
+                parent_tool_call_id,
+                ..
+            } => {
+                if parent_tool_call_id.is_none() {
+                    tools += 1;
+                } else {
+                    child_tools += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    (requests, tools, child_tools)
+}
+
+/// MiniMax Code 预览与导入共用的尾部诊断：已公告但还没有结果的工具调用，
+/// 以及还没写完的末行。
+fn print_mcode_pending(pending: &mcode::Pending) {
+    println!("  pending tools    : {}", pending.pending_tools);
+    if pending.incomplete_tail {
+        println!("  incomplete final line deferred");
+    }
+}
+
 /// Selected requests and tools that a Claude Code import left unpublished.
 fn print_pending(pending: &TranscriptPending) {
     println!("  pending requests : {}", pending.pending_requests);
@@ -1407,6 +1469,7 @@ struct SourceOutput {
     codex: Option<codex::Diagnostics>,
     pending: Option<TranscriptPending>,
     otel: Option<claude_otlp::Diagnostics>,
+    mcode: Option<mcode::Pending>,
 }
 
 impl CliAdapterKind {
@@ -1416,6 +1479,7 @@ impl CliAdapterKind {
             Self::ClaudeCode => "claude-code",
             Self::ClaudeCodeOtel => "claude-code-otel",
             Self::Antigravity => "antigravity",
+            Self::Mcode => "mcode",
         }
     }
 }
@@ -1449,6 +1513,7 @@ fn read_source(
                 codex: Some(diagnostics),
                 pending: None,
                 otel: None,
+                mcode: None,
             })
         }
         CliAdapterKind::ClaudeCode => {
@@ -1469,6 +1534,7 @@ fn read_source(
                 codex: None,
                 pending: Some(parsed.pending),
                 otel: None,
+                mcode: None,
             })
         }
         CliAdapterKind::ClaudeCodeOtel => {
@@ -1489,6 +1555,7 @@ fn read_source(
                 codex: None,
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
+                mcode: None,
             })
         }
         CliAdapterKind::Antigravity => {
@@ -1515,6 +1582,32 @@ fn read_source(
                 codex: None,
                 pending: None,
                 otel: None,
+                mcode: None,
+            })
+        }
+        CliAdapterKind::Mcode => {
+            // Read first: an unreadable file is a runtime error before any check of the log.
+            let raw = read()?;
+            let anchor = mcode::resolve_source_anchor(log.file, log.source_anchor)
+                .map_err(CliError::Validation)?;
+            let parsed = mcode::parse_mcode_jsonl_with_filter(
+                run_id,
+                producer_id,
+                anchor.as_deref(),
+                &raw,
+                &mcode::McodeFilter {
+                    since_ms: selection.since_ms,
+                    until_ms: selection.until_ms,
+                    finalize: selection.finalize,
+                },
+            )
+            .map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                events: parsed.events,
+                codex: None,
+                pending: None,
+                otel: None,
+                mcode: Some(parsed.pending),
             })
         }
     }
@@ -1541,6 +1634,7 @@ fn ingest_log(
         mut codex,
         pending,
         otel,
+        mcode,
     } = read_source(&log, run_id, &effective_producer_id, true)?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
@@ -1574,17 +1668,22 @@ fn ingest_log(
         },
     )?;
     if cli.json {
+        let mut fields = json!({
+            "ok": true,
+            "adapter": name,
+            "run_id": run_id,
+            "producer_id": effective_producer_id,
+            "events_written": stats.written,
+            "events_skipped_duplicate": stats.skipped_duplicates,
+        });
+        if let Some(mcode_pending) = &mcode {
+            fields["pending_tools"] = json!(mcode_pending.pending_tools);
+            fields["incomplete_tail"] = json!(mcode_pending.incomplete_tail);
+        }
         println!(
             "{}",
             json!(IngestResult {
-                fields: json!({
-                    "ok": true,
-                    "adapter": name,
-                    "run_id": run_id,
-                    "producer_id": effective_producer_id,
-                    "events_written": stats.written,
-                    "events_skipped_duplicate": stats.skipped_duplicates,
-                }),
+                fields,
                 codex: codex.as_ref(),
                 claude: pending.as_ref(),
                 otel: otel.as_ref(),
@@ -1593,6 +1692,9 @@ fn ingest_log(
     } else if !cli.quiet {
         if let Some(pending) = &pending {
             print_pending(pending);
+        }
+        if let Some(mcode_pending) = &mcode {
+            print_mcode_pending(mcode_pending);
         }
         if stats.skipped_duplicates > 0 {
             println!(
@@ -1729,6 +1831,32 @@ fn handle_ingest(
             ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
+        IngestCommand::Mcode {
+            file,
+            run,
+            producer_id,
+            source_anchor,
+            since_ms,
+            until_ms,
+            finalize,
+            year_month,
+        } => {
+            let log = SourceLog {
+                adapter: CliAdapterKind::Mcode,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    since_ms,
+                    until_ms,
+                    finalize,
+                    ..Selection::default()
+                },
+            };
+            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+        }
+
         IngestCommand::Inspect {
             adapter,
             file,
@@ -1771,6 +1899,11 @@ fn handle_ingest(
                         "Claude Code 请用 --since-ms 和 --until-ms".into(),
                     ));
                 }
+                CliAdapterKind::Mcode if from_step.is_some() || to_step.is_some() => {
+                    return Err(CliError::Validation(
+                        "MiniMax Code 请用 --since-ms 和 --until-ms".into(),
+                    ));
+                }
                 _ => {}
             }
             let log = SourceLog {
@@ -1794,35 +1927,36 @@ fn handle_ingest(
                 codex: diagnostics,
                 pending,
                 otel,
+                mcode,
             } = read_source(&log, &run, &producer_id, false)?;
             let mut violations = Vec::new();
-            let mut requests = 0usize;
-            let mut tools = 0usize;
             for ev in &events {
                 if let Err(mut errs) = check_public_redaction(ev) {
                     violations.append(&mut errs);
                 }
-                match ev.payload {
-                    EventPayload::RequestCompleted { .. } => requests += 1,
-                    EventPayload::ToolCallCompleted { .. } => tools += 1,
-                    _ => {}
-                }
             }
+            let (mut requests, tools, child_tools) = record_counts(&events);
             if let Some(diag) = &diagnostics {
                 requests -= diag.usage_summaries;
             }
             if cli.json {
+                let mut fields = json!({
+                    "ok": violations.is_empty(),
+                    "dry_run": true,
+                    "events": events.len(),
+                    "requests": requests,
+                    "tools": tools,
+                    "child_tools": child_tools,
+                    "redaction_violations": violations,
+                });
+                if let Some(mcode_pending) = &mcode {
+                    fields["pending_tools"] = json!(mcode_pending.pending_tools);
+                    fields["incomplete_tail"] = json!(mcode_pending.incomplete_tail);
+                }
                 println!(
                     "{}",
                     json!(IngestResult {
-                        fields: json!({
-                            "ok": violations.is_empty(),
-                            "dry_run": true,
-                            "events": events.len(),
-                            "requests": requests,
-                            "tools": tools,
-                            "redaction_violations": violations,
-                        }),
+                        fields,
                         codex: diagnostics.as_ref(),
                         claude: pending.as_ref(),
                         otel: otel.as_ref(),
@@ -1832,6 +1966,7 @@ fn handle_ingest(
                 println!("Parsed {} events (DRY-RUN, not written)", events.len());
                 println!("  requests  : {requests}");
                 println!("  tools     : {tools}");
+                println!("  child tools : {child_tools}");
                 if let Some(diag) = &diagnostics {
                     print_codex_diagnostics(diag);
                 }
@@ -1840,6 +1975,9 @@ fn handle_ingest(
                 }
                 if let Some(diag) = &otel {
                     print_otel_diagnostics(diag);
+                }
+                if let Some(mcode_pending) = &mcode {
+                    print_mcode_pending(mcode_pending);
                 }
                 if violations.is_empty() {
                     println!("  redaction : PASS (0 violations)");

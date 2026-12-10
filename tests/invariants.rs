@@ -9,6 +9,7 @@ use agent_run_tracker::adapters::antigravity::{
     AntigravityFilter, parse_antigravity_jsonl, parse_antigravity_jsonl_with_filter,
 };
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+use agent_run_tracker::adapters::mcode;
 
 mod support;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
@@ -1015,6 +1016,370 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
         }
         other => panic!("expected ToolCallCompleted, got {other:?}"),
     }
+}
+
+/// 验收 9：MiniMax Code 会话日志适配器发布请求、工具与编排子调用，
+/// 把三个互不重叠的输入分量归一化，严格脱敏，重复导入幂等。
+#[test]
+fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
+    let run_id = encode_run_id(1_700_000_000_900, [9; 10]).unwrap();
+    let task_id = "gh:illusion-tech/agent-run-tracker#44";
+
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode-session");
+    let fixture = fixture_dir.join("messages.jsonl");
+    // 源锚点取自会话目录的 manifest.json。
+    let anchor = mcode::resolve_source_anchor(&fixture, None).unwrap();
+    assert_eq!(
+        anchor.as_deref(),
+        Some("mvs_0123456789abcdef0123456789abcdef")
+    );
+    // 显式锚点与清单矛盾时失败。
+    let err = mcode::resolve_source_anchor(&fixture, Some("mvs_other")).unwrap_err();
+    assert!(err.contains("source_anchor_mismatch"), "{err}");
+
+    let raw = fs::read_to_string(&fixture).expect("read the MCode fixture");
+    let parsed = mcode::parse_mcode_jsonl_with_filter(
+        &run_id,
+        "prod_mc_1",
+        anchor.as_deref(),
+        &raw,
+        &mcode::McodeFilter::default(),
+    )
+    .unwrap();
+    let events = parsed.events;
+    // 3 个请求、3 个工具、2 个编排子调用；最后一个请求的工具还没有结果。
+    assert_eq!(events.len(), 8);
+    assert_eq!(parsed.pending.pending_tools, 1);
+    for event in &events {
+        assert!(
+            check_public_redaction(event).is_ok(),
+            "event failed redaction: {event:?}"
+        );
+    }
+
+    // 身份锚定到源锚点与上游消息 ID，不含上游会话 ID。
+    for event in &events {
+        assert!(
+            event
+                .ingest_event_id
+                .starts_with("minimax_code_session_jsonl:src_"),
+            "{}",
+            event.ingest_event_id
+        );
+        assert!(
+            !event
+                .ingest_event_id
+                .contains("mvs_0123456789abcdef0123456789abcdef")
+        );
+    }
+    assert!(events[0].ingest_event_id.ends_with(":msg:msg_fixture_0002"));
+    assert!(
+        events[1]
+            .ingest_event_id
+            .ends_with(":msg:msg_fixture_0002:tool:0")
+    );
+    assert!(
+        events[2]
+            .ingest_event_id
+            .ends_with(":msg:msg_fixture_0003:child:0")
+    );
+    assert!(
+        events[3]
+            .ingest_event_id
+            .ends_with(":msg:msg_fixture_0003:child:1")
+    );
+    assert!(events[4].ingest_event_id.ends_with(":msg:msg_fixture_0004"));
+    assert!(
+        events[5]
+            .ingest_event_id
+            .ends_with(":msg:msg_fixture_0004:tool:0")
+    );
+    assert!(
+        events[6]
+            .ingest_event_id
+            .ends_with(":msg:msg_fixture_0004:tool:1")
+    );
+    assert!(events[7].ingest_event_id.ends_with(":msg:msg_fixture_0009"));
+
+    // 第一条请求：输入总量是三个互不重叠的分量之和，模型名按上游原文保留。
+    match &events[0].payload {
+        EventPayload::RequestCompleted {
+            native_message_id,
+            raw_model_id,
+            request_latency_ms,
+            started_at_ms,
+            ended_at_ms,
+            usage,
+            cost_usd,
+            cost_basis,
+            provenance,
+            ..
+        } => {
+            // 请求发布承载它的上游消息 ID。
+            assert_eq!(native_message_id.as_deref(), Some("msg_fixture_0002"));
+            assert_eq!(raw_model_id, "MiniMax-M4");
+            assert_eq!(*request_latency_ms, None);
+            assert_eq!(*started_at_ms, None);
+            assert_eq!(*ended_at_ms, Some(1_767_225_601_000));
+            assert_eq!(usage.input_tokens, Some(29_798));
+            assert_eq!(usage.uncached_input_tokens, Some(24_098));
+            assert_eq!(usage.cache_read_input_tokens, Some(5_700));
+            assert_eq!(usage.cache_write_input_tokens, Some(0));
+            assert_eq!(usage.output_tokens, Some(207));
+            assert_eq!(usage.reasoning_output_tokens, None);
+            assert_eq!(*cost_usd, None);
+            assert_eq!(*cost_basis, None);
+            assert_eq!(provenance.source, "minimax_code_session_jsonl");
+            assert_eq!(provenance.metric_mode, MetricMode::Delta);
+            assert_eq!(provenance.scope, MetricScope::RunSelf);
+        }
+        other => panic!("expected RequestCompleted, got {other:?}"),
+    }
+
+    // 工具调用：公告时刻到结果时刻是执行时长的上界。
+    match &events[1].payload {
+        EventPayload::ToolCallCompleted {
+            native_item_id,
+            tool_name,
+            tool_category,
+            status,
+            attempt_count,
+            started_at_ms,
+            ended_at_ms,
+            request_id,
+            parent_tool_call_id,
+            ..
+        } => {
+            // 工具记录发布自己的调用 ID。
+            assert_eq!(native_item_id.as_deref(), Some("call_fixture_0001"));
+            assert_eq!(tool_name, "run_code");
+            assert_eq!(tool_category, "shell_exec");
+            assert_eq!(*status, ToolStatus::Succeeded);
+            assert_eq!(*attempt_count, 1);
+            assert_eq!(*started_at_ms, Some(1_767_225_601_000));
+            assert_eq!(*ended_at_ms, Some(1_767_225_620_000));
+            assert!(request_id.is_some());
+            assert_eq!(*parent_tool_call_id, None);
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+
+    // 编排子调用挂在父工具下面，没有自己的时间戳。
+    let parent = format!("{run_id}:{}", events[1].ingest_event_id);
+    for (index, (name, status)) in [
+        ("bash", ToolStatus::Succeeded),
+        ("read", ToolStatus::Failed),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match &events[2 + index].payload {
+            EventPayload::ToolCallCompleted {
+                tool_name,
+                parent_tool_call_id,
+                started_at_ms,
+                ended_at_ms,
+                status: own,
+                ..
+            } => {
+                assert_eq!(tool_name, *name);
+                assert_eq!(*own, *status);
+                assert_eq!(parent_tool_call_id.as_deref(), Some(parent.as_str()));
+                assert_eq!(*started_at_ms, None);
+                assert_eq!(*ended_at_ms, None);
+            }
+            other => panic!("expected ToolCallCompleted, got {other:?}"),
+        }
+    }
+
+    // 失败的工具调用按上游的 isError 记录。
+    match &events[6].payload {
+        EventPayload::ToolCallCompleted {
+            status, tool_name, ..
+        } => {
+            assert_eq!(*status, ToolStatus::Failed);
+            assert_eq!(tool_name, "task");
+        }
+        other => panic!("expected ToolCallCompleted, got {other:?}"),
+    }
+
+    // 落盘并跑公开数据仓校验：身份、实体键、记录类别与脱敏红线都要通过。
+    let data_root = temp_dir("mcode-data-repo");
+    append_event_to_run_file(
+        &data_root,
+        "laneflow",
+        "2026-12",
+        &run_started(
+            &run_id,
+            None,
+            "sess-mcode",
+            task_id,
+            RunRole::Implementation,
+        ),
+    )
+    .unwrap();
+    for event in &events {
+        append_event_to_run_file(&data_root, "laneflow", "2026-12", event).unwrap();
+    }
+    let report = validate_data_repo(&data_root).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.events_checked, 9);
+
+    // 重复导入幂等。
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[run_started(
+        &run_id,
+        None,
+        "sess-mcode",
+        task_id,
+        RunRole::Implementation,
+    )])
+    .unwrap();
+    assert_eq!(db.ingest_events(&events).unwrap(), events.len());
+    assert_eq!(db.ingest_events(&events).unwrap(), 0);
+
+    let summary = db.task_summary(task_id).unwrap();
+    // 会话日志不记录进程的每一次 API 调用，故 Run 的完整总量未知，只有下界。
+    assert_eq!(summary.input_tokens, None);
+    assert_eq!(summary.observed_input_tokens, Some(109_892));
+    assert_eq!(summary.observed_output_tokens, Some(1_007));
+    // 子调用不计入工具统计：只有顶层工具算逻辑调用与耗时。
+    assert_eq!(summary.tool_logical_calls, 3);
+    assert_eq!(summary.tool_total_attempts, 3);
+    // 同一条助手消息并行公告的两个工具按批次墙钟计，不按工具条数重复累加：
+    // 第一批 19_000 + 第二批 19_000 = 38_000，与活跃时间相同。
+    assert_eq!(summary.tool_cumulative_time_ms, 38_000);
+    assert_eq!(summary.tool_active_time_ms, 38_000);
+
+    let _ = fs::remove_dir_all(&data_root);
+}
+
+/// 验收 10：MCode 的身份由上游消息 ID 锚定，日志原地改写不改变已有记录的身份。
+#[test]
+fn mcode_identity_survives_a_log_rewritten_in_place() {
+    let run_id = encode_run_id(1_700_000_001_100, [6; 10]).unwrap();
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode-session");
+    let fixture = fixture_dir.join("messages.jsonl");
+    let anchor = mcode::resolve_source_anchor(&fixture, None).unwrap();
+    let raw = fs::read_to_string(&fixture).expect("read the MCode fixture");
+    let before = mcode::parse_mcode_jsonl_with_filter(
+        &run_id,
+        "prod_mc_1",
+        anchor.as_deref(),
+        &raw,
+        &mcode::McodeFilter::default(),
+    )
+    .unwrap();
+    // 原地改写：把压缩摘要记录移到日志开头，其余记录的顺序不变。
+    let mut lines: Vec<&str> = raw.lines().collect();
+    let compaction = lines.remove(7);
+    lines.insert(0, compaction);
+    let rewritten = format!("{}\n", lines.join("\n"));
+    let after = mcode::parse_mcode_jsonl_with_filter(
+        &run_id,
+        "prod_mc_1",
+        anchor.as_deref(),
+        &rewritten,
+        &mcode::McodeFilter::default(),
+    )
+    .unwrap();
+    let ids = |events: &[EventEnvelope]| -> Vec<String> {
+        events
+            .iter()
+            .map(|event| event.ingest_event_id.clone())
+            .collect()
+    };
+    // 记录的位置变了，身份没有变。
+    assert_eq!(ids(&before.events), ids(&after.events));
+    assert_eq!(after.events.len(), before.events.len());
+}
+
+/// 验收 11：批次墙钟只改 MCode 的累计口径，其他来源仍是各工具区间之和。
+#[test]
+fn other_sources_keep_the_sum_of_their_tool_intervals() {
+    let run_id = encode_run_id(1_700_000_001_200, [7; 10]).unwrap();
+    let task_id = "gh:illusion-tech/agent-run-tracker#44-other-source";
+    let request = RecordKey::ClaudeTranscript(TranscriptRecord::Message("msg_other_1".into()));
+    let request_id = request.entity(&run_id);
+    let mut events = vec![EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: request.encode(),
+        native_event_id: None,
+        run_id: run_id.clone(),
+        recorded_at_ms: Some(1_000),
+        payload: EventPayload::RequestCompleted {
+            observed_usage: None,
+            request_id: request_id.clone(),
+            native_message_id: Some("msg_other_1".to_string()),
+            raw_model_id: "claude-sonnet-4-5".to_string(),
+            effort: EffortTriple::default(),
+            status: RunStatus::Succeeded,
+            started_at_ms: Some(1_000),
+            ended_at_ms: Some(1_000),
+            request_latency_ms: Some(0),
+            run_duration_ms: None,
+            run_api_duration_ms: None,
+            usage: NormalizedUsage::default(),
+            raw_usage: None,
+            cost_usd: None,
+            cost_basis: None,
+            counter_stream: None,
+            provenance: sample_provenance(
+                "claude_code_transcript",
+                MetricMode::Delta,
+                MetricScope::RunSelf,
+            ),
+        },
+    }];
+    // 两个互相重叠的工具区间：累计时间仍是各区间之和（10_000 + 10_000），
+    // 活跃时间才是并集（11_000）。
+    for (id, start, end) in [
+        ("toolu_other_1", 1_000, 11_000),
+        ("toolu_other_2", 2_000, 12_000),
+    ] {
+        let key = RecordKey::ClaudeTranscript(TranscriptRecord::Tool(id.into()));
+        events.push(EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
+            native_event_id: Some(id.to_string()),
+            run_id: run_id.clone(),
+            recorded_at_ms: Some(end),
+            payload: EventPayload::ToolCallCompleted {
+                tool_call_id: key.entity(&run_id),
+                native_item_id: Some(id.to_string()),
+                request_id: Some(request_id.clone()),
+                parent_tool_call_id: None,
+                tool_name: "bash".to_string(),
+                tool_category: "shell_exec".to_string(),
+                status: ToolStatus::Succeeded,
+                attempt_count: 1,
+                started_at_ms: Some(start),
+                ended_at_ms: Some(end),
+                provenance: sample_provenance(
+                    "claude_code_transcript",
+                    MetricMode::Delta,
+                    MetricScope::RunSelf,
+                ),
+            },
+        });
+    }
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[run_started(
+        &run_id,
+        None,
+        "sess-other",
+        task_id,
+        RunRole::Implementation,
+    )])
+    .unwrap();
+    db.ingest_events(&events).unwrap();
+    let summary = db.task_summary(task_id).unwrap();
+    assert_eq!(summary.tool_logical_calls, 2);
+    assert_eq!(summary.tool_cumulative_time_ms, 20_000);
+    assert_eq!(summary.tool_active_time_ms, 11_000);
 }
 
 fn append_event_to_run_file(

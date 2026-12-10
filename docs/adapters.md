@@ -416,6 +416,31 @@ the later one. The log is never copied or truncated to mark a Run.
 - `art run start` records no position in the log; the caller passes the
   bounds, such as the start and end times of the Run.
 
+**MiniMax Code.** `art ingest mcode` and `art ingest inspect mcode` take
+the same bounds, but they select by the **reply time** of a request, not by
+its start: the MCode log states the time of a model reply and never the time
+the request left, so the reply time of the assistant message is the only
+point a range can hold.
+
+- **Unit**: a range selects whole requests. A request takes with it the tool
+  calls its assistant message announced and the child calls of their
+  results, with their results; the result of a selected tool may lie beyond
+  the upper bound and still belongs to it.
+- **Start point**: a unit's start point is the reply time of its assistant
+  message. A unit is in the range when that reply time is; the tools and the
+  child calls follow it whatever their time. A ranged import fails before
+  writes with `missing_range_timestamp` when a request has no timestamp.
+- **Identity and ranges**: identities are anchored to the upstream message
+  ID (section 1.4), so a range imported again, or a log that grew between
+  two imports, keeps the identity of the records it already published and
+  stays idempotent.
+
+The two rules differ in what the bound means: Claude Code selects the
+requests that **start** in the range, MiniMax Code the requests that
+**reply** in it. A request that starts before the lower bound and replies
+inside it is therefore inside the range for MiniMax Code and outside it for
+Claude Code.
+
 Acceptance for range import:
 
 - One log imported whole, imported in adjacent ranges into one Run, and
@@ -761,7 +786,111 @@ Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-dat
 - **Scope & long-session slicing**: Each transcript covers a single conversation (`metric_mode = delta`, `scope = run_self`; subagents write separate transcripts). `--from-step`, `--to-step`, `--since-ms`, and `--until-ms` select `PLANNER_RESPONSE` request groups (including all paired tool calls of matched requests) while preserving earlier `configured_effort` state.
 - **Stable event identity**: Anchors `ingest_event_id` to `(SOURCE_NAME, source_anchor, step_index)` and leaves `native_message_id = None` so re-imports are idempotent and multi-source imports into the same run never collide on identical step numbers. The anchor is the conversation ID from the `brain/<conversation-id>/` directory of the resolved path, so relative and absolute paths agree. An explicit `--source-anchor` must match that ID; a copied transcript outside the layout needs one.
 
-## 1.4 Schema v2 Identity Mapping
+### 1.4 `minimax_code_session_jsonl` (`src/adapters/mcode.rs`, `adapter_version = "minimax-code-session-0.1"`)
+
+Parses MiniMax Code (MCode) local session logs: the `messages.jsonl` of a
+session directory `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<timestamp>-session_<id>/`,
+one JSON message per line, together with the sibling `manifest.json` that
+names the session.
+
+- **Requests**: an `assistant` message is one model reply, with
+  `message.model` and `message.usage`. The log states the reply time only,
+  never the request start, so `started_at_ms` and `request_latency_ms` stay
+  `null` and every request carries the `missing_request_start` gap. The reply
+  time is never back-derived from neighbouring messages.
+- **Token mapping**: `usage.input` is the fresh input that missed the cache
+  and does not overlap `usage.cacheRead` or `usage.cacheWrite`, so
+  `input_tokens = usage.input + usage.cacheRead + usage.cacheWrite`, with
+  `uncached_input_tokens = usage.input`,
+  `cache_read_input_tokens = usage.cacheRead` and
+  `cache_write_input_tokens = usage.cacheWrite`. The total stays `null` when
+  one of the three parts is missing; nothing is guessed. The source declares
+  `Input::Partition`, so the projection derives the total from the three
+  parts and re-checks it against them.
+  `usage.totalTokens` is the upstream's own total (input plus output plus
+  cache reads); it stays in `raw_usage` as a raw number.
+  `reasoning_output_tokens` stays `null`: the log holds thinking text but no
+  thinking token count.
+- **Cost**: MCode is a subscription and `usage.cost` is always zero, which is
+  neither a private bill nor a public estimate, so `cost_usd` and
+  `cost_basis` stay `null` and `raw_usage` holds numbers only.
+- **Model and effort**: `raw_model_id` keeps `message.model` as written (for
+  example `MiniMax-M4`); no provider prefix, no rewriting. The log has no
+  effort field, so all three effort levels stay `null`.
+- **Tool calls**: the `toolCall` entries of an assistant message announce the
+  calls, and the matching `toolResult` message gives the outcome
+  (`isError`) and the result time. The only duration the log supports is
+  "announcement to result", an **upper bound** on the tool's execution time
+  that also contains the runtime's scheduling overhead; it is never presented
+  as an exact duration, and the record says so through the
+  `tool_duration_upper_bound` gap. `attempt_count` is `1`: the log states no
+  retry.
+- **Parallel batches**: one assistant message can announce several calls at
+  once. They share the announcement time, so one batch costs the batch wall
+  clock (announcement to the latest result) and is **not** accumulated once
+  per tool: the cumulative tool time of an MCode source is the sum of the
+  batch wall clocks, which is also its active time. The other sources keep
+  their own rule, the sum of the intervals of their tools.
+- **Orchestration child calls**: `toolResult.details.ptc.child_calls[]`
+  records the calls a parent tool made. A child links to its parent through
+  `parent_tool_call_id` and counts as its child, so it never inflates the
+  tool time or the logical call count. A child call has no timestamp of its
+  own: it keeps `started_at_ms` and `ended_at_ms` as `null`.
+- **Identity**: `ingest_event_id` is anchored to `(SOURCE_NAME, source_anchor,
+  upstream message ID)`. The request is keyed by the message ID of the
+  assistant message, a tool by the message ID of its announcement and its
+  index in that message, a child call by the message ID of the tool result
+  and its index, and a tool result without an announcement by its own
+  message ID. The upstream message ID is the record's own identifier, so a
+  log rewritten in place (a compaction summary inserted, records reordered)
+  moves no identity. A record that publishes one must carry a `message_id`:
+  a missing one fails with `missing_message_id`. The same `message_id`
+  twice means one record written twice when the content is identical (the
+  later one is ignored); content that differs cannot be told apart and
+  fails with `duplicate_message_id`. The source anchor is the `sessionId` of
+  the session `manifest.json`, published only as a digest; a copy outside the
+  session directory needs `--source-anchor`, and an anchor that contradicts
+  the manifest fails.
+- **Native IDs**: a request publishes the upstream message ID as
+  `native_message_id`, as the Claude Code transcript does; a tool publishes
+  its own call ID in `native_event_id` and `native_item_id`.
+- **Records that publish nothing**: the format is judged by the shape of a
+  record, not by its role: every record has `message_id`, `turn_id` and
+  `message`, and a compaction summary adds `history_artifact`. The role only
+  dispatches: `assistant` gives the requests and the tool announcements,
+  `toolResult` the results, while `user`, `custom` and `compactionSummary`
+  publish no record at all.
+- **The upstream total**: `usage.totalTokens` is the upstream's own total
+  (input plus output plus cache reads); it stays in `raw_usage` as a raw
+  number and is cross-checked against the three parts. With no cache write
+  the identity must hold, else the import fails with
+  `mcode_usage_semantics_mismatch`; with a cache write (or an unknown one)
+  the identity cannot hold, the check is skipped and the request carries the
+  `upstream_total_unverifiable` gap.
+- **Duplicate call IDs**: the same tool call ID announced twice or given two
+  results cannot be told apart, so the import fails
+  (`duplicate_tool_call_announcement`, `duplicate_tool_result`).
+- **Ranges**: `--since-ms` and `--until-ms` select requests by their
+  **reply time**, both inclusive. The tool calls a selected request
+  announced, and the child calls of their results, belong to it even when the
+  result time lies beyond the upper bound.
+- **In-flight tail and `--finalize`**: a call that was announced but has no
+  result yet stays pending while the session may still grow, so that a replay
+  never changes an already published record. `--finalize` publishes it with
+  `status = unknown`. Preview and import report `pending_tools`. The line the
+  runtime is still writing has no newline and is not valid JSON: the import
+  stops before it and reports `incomplete_tail`; `--finalize` states that the
+  log has stopped growing, so such a line is an error there. Any other
+  malformed line fails with the offset of the line.
+- **Coverage**: the session log records every model reply of that session, not
+  every API call of the process: a Run that holds its requests has the
+  coverage gap `transcript_unrecorded_calls`, so the Run's exact totals stay
+  unknown and only its observed lower bounds are reported.
+
+Content, thinking, tool arguments, the local paths in `details`, command
+arguments, stdout and stderr never reach a record.
+
+## 1.5 Schema v2 Identity Mapping
 
 This table applies the identity model in
 [architecture section 6](architecture.md#6-identity-and-write-model-schema-v2).
@@ -775,6 +904,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
 | `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
+| `minimax_code_session_jsonl` | Session ID from the session `manifest.json` | Requests by the upstream message ID; tools by the announcement's message ID and index; child calls by the result's message ID and index | None (delta records) | `--since-ms` / `--until-ms` by reply time |
 
 - Codex Desktop metadata refinements become revisions of the response record.
 - Without an anchor in the log, `--source-anchor` is required.
@@ -783,6 +913,9 @@ entries marked "new" and the summary and revision kinds are still targets.
   `tool_use` ID carries it in `native_event_id`. A record is located by
   logical ordinal only when the upstream log gives it no native event ID.
 - A cumulative counter's `owner_id` is its source anchor.
+- A MiniMax Code session log records the model replies of one session, not
+  every API call of the process, so a Run that holds its requests has the
+  coverage gap `transcript_unrecorded_calls` (section 1.4).
 - `claude_code_stream_json` and `claude_code_otel` are retired sources
   (section 1.2): their records are no usage and mark their Run's usage as
   missing.
