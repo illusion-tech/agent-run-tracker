@@ -5,10 +5,30 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.4.0
 
 ### Highlights
 
+- **Claude Code OTel log events** (#30). `art ingest claude-code-otel` and
+  `art ingest inspect claude-code-otel` read the log events that Claude Code
+  exports through OpenTelemetry, from a file of OTLP/JSON lines that a local
+  receiver writes; an import never listens on a port. The source names
+  requests the session transcript does not record, such as compactions and
+  Desktop prompt suggestions, together with their estimated cost: in a
+  measured `-p` session and a measured Desktop session, the imported totals
+  equal the engine's own `cost-state` in every token field and in cost. The
+  interactive terminal CLI is not measured and not supported yet. Telemetry
+  is set before the session starts, the engine version comes from
+  `app.version` and must be 2.1.335 or later, and the account attributes on
+  every event are never read. A session goes through one source: its OTel
+  logs share the anchor of its transcript, and the writer and `art validate`
+  reject records of a second source for that anchor
+  (`anchor_source_conflict`). Nothing in a file proves that every exported
+  event arrived, so a Run with OTel requests carries the coverage gap
+  `otel_delivery_unconfirmed` and reports its totals as lower bounds; gaps in
+  `event.sequence` only appear in the diagnostics. A tool follows the
+  request it names and waits, also under `--finalize`, while that request is
+  absent from the file.
 - **MiniMax Code session logs** (#44). `art ingest mcode` and
   `art ingest inspect mcode` read the append-only `messages.jsonl` a
   MiniMax Code conversation writes and publish its requests, tool calls
@@ -26,6 +46,13 @@ are described on their GitHub Release pages.
   when a tool call was issued, so request end, latency and tool durations
   stay null; effort, reasoning tokens and cost stay null too, so a Run
   reports observed usage instead of an exact total.
+
+### Upgrading
+
+- `art validate` before 0.4.0 rejects the records of the sources
+  `claude_code_otlp` and `minimax_code_session_jsonl` as unknown, so a data
+  repository that holds them needs a validator of 0.4.0 or later, in its CI
+  too.
 
 ## 0.3.3
 
