@@ -619,9 +619,9 @@ data repository (architecture section 6.2, one source per anchor).
 | --- | --- |
 | `claude_code.api_request` | One request, keyed by `request_id`, which is also `native_event_id`; no `native_message_id`, since the event names no message. Usage is exact as stated: `input_tokens` (uncached only) maps to `uncached_input_tokens`, `cache_read_tokens` to `cache_read_input_tokens`, `cache_creation_tokens` to `cache_write_input_tokens`, and `output_tokens` keeps its name; `input_tokens` stays absent, as for the transcript (section 1.2, input categories). `model` is `raw_model_id`. `cost_usd` is `cost_usd` with `cost_basis = "sdk_estimated"`. `effort` is `requested_effort`. `duration_ms` is `request_latency_ms`; the request ends at `event.timestamp` and starts `duration_ms` earlier. |
 | `claude_code.api_error` | A request with status `failed` and unknown usage (`gap_reason = "missing_usage"`), keyed by `client_request_id`, else by `request_id`. Without either it cannot be identified, and the import fails before writes with `missing_request_identity`. |
-| `claude_code.tool_result` | One tool call per `tool_use_id`, which is also `native_event_id`. `request_id` names the request record of the session that holds it. `success` maps to `succeeded` or `failed`; it ends at `event.timestamp` and starts `duration_ms` earlier. `tool_name` as written, `tool_category` as for the transcript, `attempt_count = 1`. |
+| `claude_code.tool_result` | One tool call per `tool_use_id`, which is also `native_event_id`. `request_id` names the request record of the session that holds it; supported engines write it on every `tool_result` and `tool_decision`, and a tool event without it fails before writes with `missing_request_id`. `success` maps to `succeeded` or `failed`; it ends at `event.timestamp` and starts `duration_ms` earlier. `tool_name` as written, `tool_category` as for the transcript, `attempt_count = 1`. |
 | `claude_code.tool_decision` with `decision = reject` | One tool call per `tool_use_id` with status `cancelled` and no times: a rejected call has no `tool_result`. |
-| `claude_code.tool_decision` with `decision = accept` | Nothing on its own. A tool whose result has not arrived is pending; with `--finalize` it is published with status `unknown`. |
+| `claude_code.tool_decision` with `decision = accept` | Nothing on its own. A tool whose result has not arrived is pending; with `--finalize` it is published with status `unknown`, provided its request is in the file. |
 | `agent_id` on an event | The record is `run_tree`, as a transcript record with `isSidechain = true`; without it the record is `run_self`. |
 | Other events | Not imported, among them `user_prompt`, `assistant_response`, `compaction` and `subagent_completed`. |
 
@@ -648,24 +648,34 @@ data repository (architecture section 6.2, one source per anchor).
   writes with `conflicting_record`.
 - **Completion**: Claude Code writes `api_request`, `api_error` and
   `tool_result` once they have happened, so every request is complete when
-  it is read. Only a tool that was accepted and has no result yet is
-  pending.
-- **Event loss**: `event.sequence` numbers every event of a process from
-  0, across sessions. Within one session the import sorts events by
-  `event.timestamp`, then `event.sequence`. A smaller number starts a new
-  process, and a number missing inside one process is an event lost
-  between engine and file. The Run whose selection covers the time between
-  the two events around the gap gets the coverage gap `otel_event_loss`,
-  and the diagnostics name the missing numbers. A process that ends before
-  its last export loses that batch without a trace, so nothing in a file
-  proves its tail complete. Supported engines export every 5 s by default
-  (`OTEL_LOGS_EXPORT_INTERVAL`) and on a normal exit.
-- **Coverage**: OTel logs report every request that the process accounts
-  for, so a Run with OTel requests does not have the coverage gap
-  `transcript_unrecorded_calls`. Its exact totals are known unless it has
-  `otel_event_loss`, a failed request or another gap. Exact means what the
-  engine accounts: an attempt that it retried stays out, as it stays out
-  of the engine's own totals in `cost-state`.
+  it is read. A tool is pending while it was accepted and has no result
+  yet, or while its request is not in the file ([Ranges](#ranges-1)).
+- **Delivery**: export is asynchronous. The engine batches events and
+  sends them every 5 s by default (`OTEL_LOGS_EXPORT_INTERVAL`) and at a
+  normal exit; a batch that fails, or that a process killed before its
+  export, is lost, and a resent batch may arrive late or twice. Nothing in
+  a file proves that every event of a selection arrived:
+  - `event.sequence` numbers the events of one process from 0, but no
+    attribute names the process. A process that continues a session after
+    another may begin where the earlier one stopped, so a lost first batch
+    leaves the numbers contiguous; a process's last batch leaves no hole
+    at all; and processes of several sessions interleave in one file.
+  - The import therefore never reads the numbers as proof. It checks them
+    on the whole file before it selects a session, and reports a number
+    that repeats or skips within what looks like one process as a
+    suspected loss in the diagnostics, never as a coverage verdict.
+- **Coverage**: OTel logs name requests that the transcript does not
+  record, so a Run with OTel requests does not have the coverage gap
+  `transcript_unrecorded_calls`. It has the coverage gap
+  `otel_delivery_unconfirmed` instead: each request keeps its exact usage,
+  latency and cost, while the Run's exact totals and its request count
+  stay unknown, and its totals are lower bounds. The measured sessions
+  show that the engine exports every request it accounts for, not that a
+  given file received them. The gap stays until upstream evidence ties
+  each event to its process and shows the export of that process
+  complete; how ART would then confirm a selection is designed when such
+  evidence exists. An attempt the engine retried stays out of the totals
+  in any case, as it stays out of the engine's own `cost-state`.
 
 #### Measured coverage
 
@@ -704,8 +714,15 @@ show the same agreement before the source supports it.
 `--since-ms` and `--until-ms` apply as for the transcript, and preview and
 import apply them alike. The unit is a request with every tool whose
 `request_id` names it. Its start point is the request's `event.timestamp`.
-A tool follows its request whatever its own time, and a tool whose request
-is not in the file has its own `event.timestamp` as its start point. As
+A tool follows its request whatever its own time. A tool whose request is
+not in the file belongs to no unit yet: no range selects it, and its own
+time never stands in for its request's, so the Run it joins does not
+depend on which part of the log an import reads first. Preview and import
+count it among `pending_tools`, and it is published once an import of a
+file that holds its request selects that request. `--finalize` publishes
+every selected unit in full but selects no orphan: a tool whose request
+never arrives stays unpublished, the diagnostics name it, and its Run
+still has `otel_delivery_unconfirmed`. As
 for the transcript, the whole session is read and only the selection is
 written. Adjacent Runs of one session use bounds that do not overlap.
 
