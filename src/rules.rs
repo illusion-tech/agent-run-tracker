@@ -17,8 +17,7 @@ use crate::adapters::codex::{
 };
 use crate::identity::{
     ArtCliEvent, Claim, DesktopRecord, McodePart, OtlpRecord, PublicAnchor, RecordKey,
-    TranscriptRecord,
-    retired_source,
+    TranscriptRecord, retired_source,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -337,18 +336,14 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
             | OtlpRecord::ErrorRequest(id)
             | OtlpRecord::Tool(id),
         ) => native == Some(id.as_str()) && message_id.is_none(),
-        // MCode：请求由承载它的上游消息 ID 锚定，工具类记录由自己的调用 ID 锚定。
-        RecordKey::Mcode {
-            message_id: id,
-            part,
-            ..
-        } => match part {
-            McodePart::Request => message_id == Some(id.as_str()) && native.is_none(),
-            McodePart::Tool { .. } | McodePart::OrphanTool => {
-                native.is_some() && message_id.is_none()
+        // MCode：请求由上游 responseId 锚定，工具与带 ID 的子调用由自己的调用 ID 锚定。
+        // 承载记录的消息 ID 不参与身份，因此不发布 native_message_id。
+        RecordKey::Mcode { native_id, part } => match part {
+            McodePart::Request | McodePart::Tool | McodePart::ChildTool => {
+                native == Some(native_id.as_str()) && message_id.is_none()
             }
-            // 子调用可选地带自己的调用 ID，没有时不发布。
-            McodePart::ChildTool { .. } => message_id.is_none(),
+            // 没有自己 ID 的子调用不发布原生 ID。
+            McodePart::ChildToolAt { .. } => native.is_none() && message_id.is_none(),
         },
         _ => return,
     };
@@ -431,7 +426,7 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
         // 每种 MCode 记录只对应一种记录类别。
         RecordKey::Mcode { part, .. } => match part {
             McodePart::Request => matches!(payload, EventPayload::RequestCompleted { .. }),
-            McodePart::Tool { .. } | McodePart::ChildTool { .. } | McodePart::OrphanTool => {
+            McodePart::Tool | McodePart::ChildTool | McodePart::ChildToolAt { .. } => {
                 matches!(payload, EventPayload::ToolCallCompleted { .. })
             }
         },

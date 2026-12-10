@@ -496,13 +496,13 @@ enum IngestCommand {
         /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 上游会话 ID。缺省取会话目录 `manifest.json` 的 `sessionId`；只发布其摘要。
+        /// 上游会话 ID。缺省取会话目录 `manifest.json` 的 `sessionId`；只做一致性校验，不参与身份，也不发布。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 可选：只导入回复时刻 `>= since_ms` 的请求（Unix 毫秒，含边界）。该请求公告的工具调用随请求归属。
+        /// 可选：只导入创建时刻 `>= since_ms` 的请求（Unix 毫秒，含边界）。该请求公告的工具调用随请求归属。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：只导入回复时刻 `<= until_ms` 的请求（Unix 毫秒，含边界）。
+        /// 可选：只导入创建时刻 `<= until_ms` 的请求（Unix 毫秒，含边界）。
         #[arg(long)]
         until_ms: Option<i64>,
         /// 仅用于已停止增长的会话日志：把已公告但还没有结果的工具调用也落盘。
@@ -542,10 +542,10 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点筛选 `>= since_ms` 的请求。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻筛选 `>= since_ms` 的请求。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点筛选 `<= until_ms` 的请求。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻筛选 `<= until_ms` 的请求。
         #[arg(long)]
         until_ms: Option<i64>,
         /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录或 Antigravity 日志，与导入时一致。
@@ -1588,12 +1588,13 @@ fn read_source(
         CliAdapterKind::Mcode => {
             // Read first: an unreadable file is a runtime error before any check of the log.
             let raw = read()?;
-            let anchor = mcode::resolve_source_anchor(log.file, log.source_anchor)
+            // 会话 anchor 不再参与身份，也不再发布；这里只保留清单与显式锚点的
+            // 一致性检查，指向错误会话时仍然拒绝。
+            mcode::resolve_source_anchor(log.file, log.source_anchor)
                 .map_err(CliError::Validation)?;
             let parsed = mcode::parse_mcode_jsonl_with_filter(
                 run_id,
                 producer_id,
-                anchor.as_deref(),
                 &raw,
                 &mcode::McodeFilter {
                     since_ms: selection.since_ms,

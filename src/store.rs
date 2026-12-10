@@ -14,7 +14,7 @@ use crate::catalog::{StreamView, is_damaged};
 use crate::counter::{Reading, attribute};
 use crate::coverage::{ApiReading, Cost, CostShare, Row as CoverageRow, RunNode, RunUsage, cover};
 use crate::dedup::tool_time_stats;
-use crate::identity::{DesktopRecord, MCODE_SESSION, RecordKey};
+use crate::identity::{DesktopRecord, RecordKey};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
@@ -2199,53 +2199,32 @@ impl TelemetryDb {
             let mut tstmt = self
                 .conn
                 .prepare(
-                    "SELECT t.attempt_count, t.started_at_ms, t.ended_at_ms, \
-                     t.request_id, r.source \
-                     FROM tool_calls t \
-                     LEFT JOIN requests r ON r.request_id = t.request_id \
-                     WHERE t.run_id = ?1 AND t.parent_tool_call_id IS NULL",
+                    "SELECT attempt_count, started_at_ms, ended_at_ms
+                     FROM tool_calls
+                     WHERE run_id = ?1 AND parent_tool_call_id IS NULL",
                 )
                 .map_err(|err| format!("准备 tool_calls 查询失败: {err}"))?;
-            // 全部区间：活跃时间按并集计。
             let mut intervals = Vec::new();
-            // 非批次来源的区间：累计时间按各区间之和。
-            let mut plain = Vec::new();
-            // MCode 会在一条助手消息里并行公告一批工具，一批的耗时按批次墙钟
-            // 计（公告时刻到最晚的结果时刻），不按工具条数重复累加。
-            let mut batches: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
             let trows = tstmt
                 .query_map(params![r.run_id], |row| {
                     Ok((
                         row.get::<_, i64>(0)? as u64,
                         row.get::<_, Option<i64>>(1)?,
                         row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|err| format!("查询 tool_calls 失败: {err}"))?;
             for item in trows {
-                let (attempts, start, end, request_id, source) =
+                let (attempts, start, end) =
                     item.map_err(|err| format!("读取 tool_calls 失败: {err}"))?;
                 tool_logical_calls += 1;
                 tool_total_attempts += attempts;
                 if let (Some(s), Some(e)) = (start, end) {
                     intervals.push((s, e));
-                    match (source.as_deref(), request_id) {
-                        (Some(MCODE_SESSION), Some(request_id)) => {
-                            batches.entry(request_id).or_default().push((s, e));
-                        }
-                        _ => plain.push((s, e)),
-                    }
                 }
             }
-            let (_, act) = tool_time_stats(&intervals);
-            // 累计时间：批次来源按批次墙钟求和，其余来源仍按各区间之和。
-            let cum = tool_time_stats(&plain).0
-                + batches
-                    .values()
-                    .map(|group| tool_time_stats(group).1)
-                    .sum::<u64>();
+            // 统一口径：累计时间是各顶层工具耗时的算术和，活跃时间是区间并集。
+            let (cum, act) = tool_time_stats(&intervals);
             tool_cumulative_time_ms += cum;
             tool_active_time_ms += act;
 

@@ -417,29 +417,28 @@ the later one. The log is never copied or truncated to mark a Run.
   bounds, such as the start and end times of the Run.
 
 **MiniMax Code.** `art ingest mcode` and `art ingest inspect mcode` take
-the same bounds, but they select by the **reply time** of a request, not by
-its start: the MCode log states the time of a model reply and never the time
-the request left, so the reply time of the assistant message is the only
-point a range can hold.
+the same bounds and select by the **creation time** of a request:
+`message.timestamp` is set when the assistant message object is created, which
+is when the request left, and upstream never rewrites it on completion. The log
+holds no reply-completion time, so a window drawn around a reply selects
+nothing.
 
 - **Unit**: a range selects whole requests. A request takes with it the tool
   calls its assistant message announced and the child calls of their
   results, with their results; the result of a selected tool may lie beyond
   the upper bound and still belongs to it.
-- **Start point**: a unit's start point is the reply time of its assistant
-  message. A unit is in the range when that reply time is; the tools and the
+- **Start point**: a unit's start point is the creation time of its assistant
+  message. A unit is in the range when that creation time is; the tools and the
   child calls follow it whatever their time. A ranged import fails before
   writes with `missing_range_timestamp` when a request has no timestamp.
-- **Identity and ranges**: identities are anchored to the upstream message
-  ID (section 1.4), so a range imported again, or a log that grew between
-  two imports, keeps the identity of the records it already published and
-  stays idempotent.
+- **Identity and ranges**: identities are anchored to the upstream stable IDs
+  (section 1.4), so a range imported again, or a log that grew between two
+  imports, keeps the identity of the records it already published and stays
+  idempotent.
 
-The two rules differ in what the bound means: Claude Code selects the
-requests that **start** in the range, MiniMax Code the requests that
-**reply** in it. A request that starts before the lower bound and replies
-inside it is therefore inside the range for MiniMax Code and outside it for
-Claude Code.
+Both sources select the requests that **start** in the range; for MiniMax Code
+the start point is the creation time of the assistant message, because the log
+holds no other time for a request.
 
 Acceptance for range import:
 
@@ -786,7 +785,7 @@ Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-dat
 - **Scope & long-session slicing**: Each transcript covers a single conversation (`metric_mode = delta`, `scope = run_self`; subagents write separate transcripts). `--from-step`, `--to-step`, `--since-ms`, and `--until-ms` select `PLANNER_RESPONSE` request groups (including all paired tool calls of matched requests) while preserving earlier `configured_effort` state.
 - **Stable event identity**: Anchors `ingest_event_id` to `(SOURCE_NAME, source_anchor, step_index)` and leaves `native_message_id = None` so re-imports are idempotent and multi-source imports into the same run never collide on identical step numbers. The anchor is the conversation ID from the `brain/<conversation-id>/` directory of the resolved path, so relative and absolute paths agree. An explicit `--source-anchor` must match that ID; a copied transcript outside the layout needs one.
 
-### 1.4 `minimax_code_session_jsonl` (`src/adapters/mcode.rs`, `adapter_version = "minimax-code-session-0.1"`)
+### 1.4 `minimax_code_session_jsonl` (`src/adapters/mcode.rs`, `adapter_version = "minimax-code-session-0.2"`)
 
 Parses MiniMax Code (MCode) local session logs: the `messages.jsonl` of a
 session directory `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<timestamp>-session_<id>/`,
@@ -794,10 +793,19 @@ one JSON message per line, together with the sibling `manifest.json` that
 names the session.
 
 - **Requests**: an `assistant` message is one model reply, with
-  `message.model` and `message.usage`. The log states the reply time only,
-  never the request start, so `started_at_ms` and `request_latency_ms` stay
-  `null` and every request carries the `missing_request_start` gap. The reply
-  time is never back-derived from neighbouring messages.
+  `message.model` and `message.usage`. `message.timestamp` is the moment the
+  assistant message object was created, which is when the request left: upstream
+  sets it before sending the model request and never rewrites it on completion.
+  The log therefore holds no reply-completion time, so `started_at_ms` is that
+  timestamp while `ended_at_ms` and `request_latency_ms` stay `null` and every
+  request carries the `missing_request_end` gap. A completion time is never
+  back-derived from neighbouring messages.
+- **Interrupted replies**: a reply that was cancelled or cut off may keep the
+  metering received before the interruption, and its output count can still be
+  the initial `0`. A reply whose `stopReason` is not `stop` or `toolUse` is
+  therefore not a success, and its exact `output_tokens` stays `null`: what the
+  record states at least goes to `observed_usage` as a lower bound, never as an
+  exact value.
 - **Token mapping**: `usage.input` is the fresh input that missed the cache
   and does not overlap `usage.cacheRead` or `usage.cacheWrite`, so
   `input_tokens = usage.input + usage.cacheRead + usage.cacheWrite`, with
@@ -819,41 +827,39 @@ names the session.
   effort field, so all three effort levels stay `null`.
 - **Tool calls**: the `toolCall` entries of an assistant message announce the
   calls, and the matching `toolResult` message gives the outcome
-  (`isError`) and the result time. The only duration the log supports is
-  "announcement to result", an **upper bound** on the tool's execution time
-  that also contains the runtime's scheduling overhead; it is never presented
-  as an exact duration, and the record says so through the
-  `tool_duration_upper_bound` gap. `attempt_count` is `1`: the log states no
+  (`isError`) and the result time. The log never states when a call was really
+  issued: taking the request creation time for the announcement would count the
+  model's generation time as tool time. `started_at_ms` is therefore always
+  `null`, `ended_at_ms` is the result time, and the record carries the
+  `tool_announcement_time_unknown` gap. An MCode source publishes **no tool
+  duration at all**, so it adds nothing to `tool_cumulative_time_ms` or
+  `tool_active_time_ms`; the unified rule stays the arithmetic sum of the
+  top-level tool durations for the cumulative time and the union of the
+  intervals for the active time. `attempt_count` is `1`: the log states no
   retry.
-- **Parallel batches**: one assistant message can announce several calls at
-  once. They share the announcement time, so one batch costs the batch wall
-  clock (announcement to the latest result) and is **not** accumulated once
-  per tool: the cumulative tool time of an MCode source is the sum of the
-  batch wall clocks, which is also its active time. The other sources keep
-  their own rule, the sum of the intervals of their tools.
 - **Orchestration child calls**: `toolResult.details.ptc.child_calls[]`
   records the calls a parent tool made. A child links to its parent through
   `parent_tool_call_id` and counts as its child, so it never inflates the
   tool time or the logical call count. A child call has no timestamp of its
   own: it keeps `started_at_ms` and `ended_at_ms` as `null`.
-- **Identity**: `ingest_event_id` is anchored to `(SOURCE_NAME, source_anchor,
-  upstream message ID)`. The request is keyed by the message ID of the
-  assistant message, a tool by the message ID of its announcement and its
-  index in that message, a child call by the message ID of the tool result
-  and its index, and a tool result without an announcement by its own
-  message ID. The upstream message ID is the record's own identifier, so a
-  log rewritten in place (a compaction summary inserted, records reordered)
-  moves no identity. A record that publishes one must carry a `message_id`:
-  a missing one fails with `missing_message_id`. The same `message_id`
-  twice means one record written twice when the content is identical (the
-  later one is ignored); content that differs cannot be told apart and
-  fails with `duplicate_message_id`. The source anchor is the `sessionId` of
-  the session `manifest.json`, published only as a digest; a copy outside the
-  session directory needs `--source-anchor`, and an anchor that contradicts
-  the manifest fails.
-- **Native IDs**: a request publishes the upstream message ID as
-  `native_message_id`, as the Claude Code transcript does; a tool publishes
-  its own call ID in `native_event_id` and `native_item_id`.
+- **Identity**: `ingest_event_id` is anchored to the upstream ID that survives
+  a rewrite of the history: a request by its `responseId`, a tool by its
+  `toolCallId` — announced or not, a truncated copy therefore cannot count it
+  twice — and a child call by its own `child_tool_call_id`, or by the parent
+  call ID and its index when it has none. Neither the session anchor nor the
+  `message_id` that carries a record takes part: a compaction rebuild
+  regenerates message IDs, and a fork or sidechat inherits the parent's history
+  under its own session ID. A record that publishes a request must carry a
+  `responseId`: a missing one fails with `missing_response_id`, and the same
+  `responseId` twice fails with `duplicate_response_id`. A `message_id` written
+  twice is one record written twice when the content is identical (the later one
+  is ignored); content that differs fails with `duplicate_message_id`. Records
+  publish no `source_anchor` and no `native_message_id`, so inherited history
+  is the same record as the parent's instead of a second one; `--source-anchor`
+  still fails when it contradicts the session `manifest.json`.
+- **Native IDs**: a request publishes its upstream `responseId` as
+  `native_event_id`; a tool publishes its own call ID in `native_event_id` and
+  `native_item_id`.
 - **Records that publish nothing**: the format is judged by the shape of a
   record, not by its role: every record has `message_id`, `turn_id` and
   `message`, and a compaction summary adds `history_artifact`. The role only
@@ -871,9 +877,9 @@ names the session.
   results cannot be told apart, so the import fails
   (`duplicate_tool_call_announcement`, `duplicate_tool_result`).
 - **Ranges**: `--since-ms` and `--until-ms` select requests by their
-  **reply time**, both inclusive. The tool calls a selected request
-  announced, and the child calls of their results, belong to it even when the
-  result time lies beyond the upper bound.
+  **creation time** (`message.timestamp`), both inclusive. The tool calls a
+  selected request announced, and the child calls of their results, belong to
+  it even when the result time lies beyond the upper bound.
 - **In-flight tail and `--finalize`**: a call that was announced but has no
   result yet stays pending while the session may still grow, so that a replay
   never changes an already published record. `--finalize` publishes it with

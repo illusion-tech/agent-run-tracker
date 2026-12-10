@@ -1,5 +1,5 @@
 //! MiniMax Code (MCode) 本地会话日志适配器
-//! (adapter_version = "minimax-code-session-0.1")。
+//! (adapter_version = "minimax-code-session-0.2")。
 //!
 //! 输入格式：MCode 运行时的会话目录
 //! <data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<时间戳>-session_<id>/ 下的
@@ -13,9 +13,11 @@
 //! - 未写完的末行：会话进行中时运行时可能正在写最后一行。该行没有换行结尾且
 //!   不是合法 JSON 时，解析停在它之前并报告 incomplete_tail；--finalize 要求
 //!   日志已停止增长，此时未写完的末行是错误。其余畸形行一律报错。
-//! - 请求：assistant 消息即一次模型回复，带 usage 与 model。
-//!   日志只给出回复完成时间，没有请求开始时间，因此 started_at_ms 与
-//!   request_latency_ms 一律为 None，绝不从相邻消息的时间戳反推。
+//! - 请求：assistant 消息即一次模型回复，带 usage 与 model。message.timestamp
+//!   是这条助手消息对象创建的时刻，也就是请求发出的时刻：上游在创建对象之后才
+//!   发送模型请求，成功完成后并不改写它。日志因此没有回复完成时间，ended_at_ms
+//!   与 request_latency_ms 一律为 None 并声明 missing_request_end，绝不把创建
+//!   时刻当成回复完成时刻。
 //! - Token：usage.input 是未命中缓存的新增输入，与 usage.cacheRead、
 //!   usage.cacheWrite 互不重叠；输入总量由三者相加得到，缺任何一项时总量保持
 //!   None，绝不猜测。三个分量与总量的关系由 usage::Semantics::of 声明的
@@ -30,22 +32,24 @@
 //! - 模型与档位：raw_model_id 保留 message.model 原文（如 MiniMax-M4），
 //!   不加厂商前缀、不改写；日志没有档位字段，三层 effort 一律为 None。
 //! - 工具调用：assistant 消息 content[] 中的 toolCall 是调用公告，
-//!   配对的 toolResult 消息给出结果。工具耗时只能用「公告时间 → 结果时间」
-//!   这个口径，它是工具执行时长的上界，不是精确执行时间；MCode 不记录调用
-//!   真正发出的时刻，顶层工具记录带 tool_duration_upper_bound 缺口，
-//!   代码与文档都标明这一点。
-//! - 并行批次：同一条助手消息公告的一批工具共享公告时刻，一批的耗时按批次
-//!   墙钟计（公告时刻到最晚的结果时刻），不按工具条数重复累加。
+//!   配对的 toolResult 消息给出结果。日志只记录结果写出的时刻，不记录调用
+//!   真正发出的时刻：把请求创建时刻当成公告时刻会把模型生成时间算进工具耗时。
+//!   因此 started_at_ms 一律为 None、ended_at_ms 取结果时刻，顶层工具记录带
+//!   tool_announcement_time_unknown 缺口，不产出任何工具耗时。
 //! - 编排子调用：toolResult.details.ptc.child_calls[] 记录父工具内部的子
 //!   调用，以 parent_tool_call_id 关联父工具。子调用没有自己的时间戳，只记它
 //!   属于哪个父工具与哪次请求，不参与工具耗时统计。
-//! - 身份：ingest_event_id 锚定到 (SOURCE_NAME, 源锚点, 上游消息 ID)。
-//!   上游消息 ID 才是记录自己的标识，日志原地改写或压缩都不会让身份漂移。
-//!   产出记录的记录必须带 message_id，缺失即失败（missing_message_id）；
-//!   同一 message_id 出现两次时，内容完全相同就是同一条记录被写了两次，
-//!   忽略后一次；内容不同则无法区分，直接失败（duplicate_message_id）。
-//! - 范围：--since-ms / --until-ms 按请求的回复时刻选择，含边界。带范围导入时
-//!   请求缺少时间戳会让导入失败（missing_range_timestamp），绝不静默丢弃。
+//! - 身份：ingest_event_id 锚定到上游自己的稳定 ID——请求用 responseId，工具用
+//!   toolCallId，编排子调用用它自己的调用 ID（没有时用父工具的调用 ID 与序号）。
+//!   会话 anchor 与承载记录的 message_id 都不参与身份：历史压缩会重新生成
+//!   message_id，fork 继承的历史会换掉会话 anchor，两种情况下同一次回复与同一
+//!   次工具调用仍然是同一条记录。产出请求的记录必须带 responseId，缺失即失败
+//!   （missing_response_id）；同一 responseId 出现两次即失败
+//!   （duplicate_response_id）。记录因此不发布 source_anchor 与
+//!   native_message_id，fork 继承的历史才能与父会话判为同一条。
+//! - 范围：--since-ms / --until-ms 按请求的创建时刻（message.timestamp）选择，
+//!   含边界；工具与其结果随公告它的请求归属。带范围导入时请求缺少时间戳会让
+//!   导入失败（missing_range_timestamp），绝不静默丢弃。
 //! - 重复调用：同一个工具调用 ID 出现两次公告或两个结果时无法判断哪个是真的，
 //!   静默取首条会丢掉证据，因此直接失败。
 //! - 解析期即丢弃：正文、思考、toolCall.arguments、details 里的本机
@@ -57,14 +61,14 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::adapters::AnchorResolver;
-use crate::identity::{MCODE_SESSION, McodePart, PublicAnchor, RecordKey};
+use crate::identity::{MCODE_SESSION, McodePart, RecordKey};
 use crate::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
     MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
 };
 
 pub const SOURCE_NAME: &str = MCODE_SESSION;
-pub const ADAPTER_VERSION: &str = "minimax-code-session-0.1";
+pub const ADAPTER_VERSION: &str = "minimax-code-session-0.2";
 
 /// 会话目录里的清单文件名：它给出该会话的上游会话 ID。
 const MANIFEST: &str = "manifest.json";
@@ -75,14 +79,14 @@ const RECORD_KEYS: [&str; 4] = ["message_id", "turn_id", "message", "history_art
 
 /// 导入范围与尾部最终化的可选配置。
 ///
-/// 过滤条件以请求的回复时刻（assistant 消息的时间戳）为选择单位：
+/// 过滤条件以请求的创建时刻（assistant 消息的时间戳）为选择单位：
 /// 命中范围的请求连同它公告的工具调用与编排子调用作为整组一起导入，
 /// 工具结果的时间可以越过上界。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct McodeFilter {
-    /// 仅包含回复时刻 >= since_ms 的请求（含边界）。
+    /// 仅包含创建时刻 >= since_ms 的请求（含边界）。
     pub since_ms: Option<i64>,
-    /// 仅包含回复时刻 <= until_ms 的请求（含边界）。
+    /// 仅包含创建时刻 <= until_ms 的请求（含边界）。
     pub until_ms: Option<i64>,
     /// 是否把已公告但还没有结果的工具调用也落盘（默认 false：日志可能仍在
     /// 增长，先暂缓提交；只在确认会话已中止时设为 true）。
@@ -104,7 +108,7 @@ impl McodeFilter {
             return Ok(true);
         }
         let at = at_ms.ok_or(
-            "带范围导入时，请求缺少回复时刻的时间戳，无法判断其所属范围 (missing_range_timestamp)",
+            "带范围导入时，请求缺少创建时刻的时间戳，无法判断其所属范围 (missing_range_timestamp)",
         )?;
         Ok(self.since_ms.is_none_or(|since| at >= since)
             && self.until_ms.is_none_or(|until| at <= until))
@@ -162,8 +166,8 @@ struct ChildCall {
 
 /// 一条助手消息：一次模型回复。
 struct Assistant {
-    /// 承载这条记录的上游消息 ID：记录身份由它锚定。
-    message_id: String,
+    /// 上游回复 ID：请求身份由它锚定，压缩重建后保持不变。
+    response_id: String,
     /// 记录在日志中的位置：只用于诊断。
     index: u64,
     at_ms: Option<i64>,
@@ -175,8 +179,6 @@ struct Assistant {
 
 /// 一条工具结果消息。
 struct ToolResult {
-    /// 承载这条记录的上游消息 ID：记录身份由它锚定。
-    message_id: String,
     /// 记录在日志中的位置：只用于诊断。
     index: u64,
     tool_call_id: Option<String>,
@@ -226,13 +228,11 @@ fn manifest_session_id(file: &Path) -> Option<String> {
 pub fn parse_mcode_jsonl(
     run_id: &str,
     producer_instance_id: &str,
-    source_anchor: Option<&str>,
     jsonl_content: &str,
 ) -> Result<Vec<EventEnvelope>, String> {
     parse_mcode_jsonl_with_filter(
         run_id,
         producer_instance_id,
-        source_anchor,
         jsonl_content,
         &McodeFilter::default(),
     )
@@ -242,12 +242,11 @@ pub fn parse_mcode_jsonl(
 /// 按可选时间窗口过滤并解析 MCode 会话日志。
 ///
 /// # Errors
-/// 拒绝不是 JSONL 的输入、混有其他格式记录的文件、缺少源锚点的文件，以及
-/// 归一化后自相矛盾的用量。
+/// 拒绝不是 JSONL 的输入、混有其他格式记录的文件、缺少上游回复 ID 的助手消息，
+/// 以及归一化后自相矛盾的用量。
 pub fn parse_mcode_jsonl_with_filter(
     run_id: &str,
     producer_instance_id: &str,
-    source_anchor: Option<&str>,
     jsonl_content: &str,
     filter: &McodeFilter,
 ) -> Result<Parsed, String> {
@@ -256,15 +255,16 @@ pub fn parse_mcode_jsonl_with_filter(
         return Ok(Parsed::default());
     }
     reject_foreign(&lines)?;
-    let anchor = AnchorResolver::new(SOURCE_NAME, source_anchor).public()?;
     let ctx = Context {
         run_id,
         producer_instance_id,
-        anchor: &anchor,
     };
 
     let mut assistants: Vec<Assistant> = Vec::new();
     let mut results: Vec<ToolResult> = Vec::new();
+    // 上游回复 ID -> 首次出现的记录位置。同一 responseId 出现两次时无法判断哪一条
+    // 是真的，静默取首条会丢掉证据，因此直接失败。
+    let mut responses: HashMap<String, u64> = HashMap::new();
     // 记录身份由上游消息 ID 锚定：同一 message_id 出现两次时，内容完全相同
     // 就是同一条记录被写了两次，忽略后一次；内容不同则无法区分，直接失败。
     let mut seen: HashMap<String, (u64, String)> = HashMap::new();
@@ -302,13 +302,16 @@ pub fn parse_mcode_jsonl_with_filter(
         }
         match role {
             Some("assistant") => {
-                let Some(id) = message_id else { continue };
-                assistants.push(Assistant::of(id, line.index, message));
+                let response_id = response_id_of(message, line.index)?;
+                if let Some(previous) = responses.insert(response_id.clone(), line.index) {
+                    return Err(format!(
+                        "MCode 会话日志里同一个 responseId `{response_id}` 出现两条记录：第 {previous} 条与第 {} 条记录 (duplicate_response_id)",
+                        line.index
+                    ));
+                }
+                assistants.push(Assistant::of(response_id, line.index, message));
             }
-            Some("toolResult") => {
-                let Some(id) = message_id else { continue };
-                results.push(ToolResult::of(id, line.index, message));
-            }
+            Some("toolResult") => results.push(ToolResult::of(line.index, message)),
             _ => {}
         }
     }
@@ -349,52 +352,31 @@ pub fn parse_mcode_jsonl_with_filter(
             continue;
         }
         let request_key = RecordKey::Mcode {
-            anchor: anchor.clone(),
-            message_id: assistant.message_id.clone(),
+            native_id: assistant.response_id.clone(),
             part: McodePart::Request,
         };
         let request_id = request_key.entity(run_id);
         events.push(ctx.request(&request_key, assistant, &request_id)?);
 
-        for (index, call) in assistant.calls.iter().enumerate() {
-            let index = u64::try_from(index).unwrap_or(u64::MAX);
+        for call in &assistant.calls {
             let tool_key = RecordKey::Mcode {
-                anchor: anchor.clone(),
-                message_id: assistant.message_id.clone(),
-                part: McodePart::Tool { index },
+                native_id: call.id.clone(),
+                part: McodePart::Tool,
             };
             match result_of.get(&call.id) {
                 Some(result) => {
-                    events.push(ctx.tool(
-                        &tool_key,
-                        call,
-                        assistant.at_ms,
-                        Some(result),
-                        Some(&request_id),
-                    ));
+                    events.push(ctx.tool(&tool_key, call, Some(result), Some(&request_id)));
                     let parent_id = tool_key.entity(run_id);
                     for (child_index, child) in result.children.iter().enumerate() {
-                        let child_key = RecordKey::Mcode {
-                            anchor: anchor.clone(),
-                            message_id: result.message_id.clone(),
-                            part: McodePart::ChildTool {
-                                index: u64::try_from(child_index).unwrap_or(u64::MAX),
-                            },
-                        };
-                        events.push(ctx.child(&child_key, child, &parent_id, Some(&request_id)));
+                        let key = child_key(&call.id, child, child_index);
+                        events.push(ctx.child(&key, child, &parent_id, Some(&request_id)));
                     }
                 }
                 None => {
                     // 日志可能仍在增长：结果还没写出来时暂缓这条工具调用，
                     // 免得重导时同一条记录的内容发生变化。
                     if filter.finalize {
-                        events.push(ctx.tool(
-                            &tool_key,
-                            call,
-                            assistant.at_ms,
-                            None,
-                            Some(&request_id),
-                        ));
+                        events.push(ctx.tool(&tool_key, call, None, Some(&request_id)));
                     } else {
                         pending.pending_tools += 1;
                     }
@@ -403,7 +385,8 @@ pub fn parse_mcode_jsonl_with_filter(
         }
     }
 
-    // 没有对应公告的工具结果：它自己成一条，其子调用挂在它下面。
+    // 没有对应公告的工具结果：与公告过的工具用同一个键（上游调用 ID），其子调用挂在
+    // 它下面。截断副本里的同一次调用因此不会变成第二条记录。
     for result in &results {
         let Some(id) = &result.tool_call_id else {
             continue;
@@ -415,9 +398,8 @@ pub fn parse_mcode_jsonl_with_filter(
             continue;
         }
         let tool_key = RecordKey::Mcode {
-            anchor: anchor.clone(),
-            message_id: result.message_id.clone(),
-            part: McodePart::OrphanTool,
+            native_id: id.clone(),
+            part: McodePart::Tool,
         };
         events.push(
             ctx.tool(
@@ -429,26 +411,53 @@ pub fn parse_mcode_jsonl_with_filter(
                         .clone()
                         .unwrap_or_else(|| "unknown_tool".to_owned()),
                 },
-                None,
                 Some(result),
                 None,
             ),
         );
         let parent_id = tool_key.entity(run_id);
         for (child_index, child) in result.children.iter().enumerate() {
-            let child_key = RecordKey::Mcode {
-                anchor: anchor.clone(),
-                message_id: result.message_id.clone(),
-                part: McodePart::ChildTool {
-                    index: u64::try_from(child_index).unwrap_or(u64::MAX),
-                },
-            };
-            events.push(ctx.child(&child_key, child, &parent_id, None));
+            let key = child_key(id, child, child_index);
+            events.push(ctx.child(&key, child, &parent_id, None));
         }
     }
 
     pending.incomplete_tail = incomplete_tail;
     Ok(Parsed { events, pending })
+}
+
+/// 上游回复 ID：请求身份由它锚定，缺失即失败。
+///
+/// # Errors
+/// 助手消息没有非空的 responseId 时返回 missing_response_id。
+fn response_id_of(message: &Value, index: u64) -> Result<String, String> {
+    message
+        .get("responseId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!(
+                "MCode 会话日志第 {index} 条记录缺少上游回复 ID，无法确定请求身份 (missing_response_id)"
+            )
+        })
+}
+
+/// 编排子调用的身份：有上游自己的调用 ID 时由它锚定，否则由父工具的调用 ID 与它在
+/// 结果里的序号锚定。
+fn child_key(parent_call_id: &str, child: &ChildCall, index: usize) -> RecordKey {
+    match &child.id {
+        Some(id) => RecordKey::Mcode {
+            native_id: id.clone(),
+            part: McodePart::ChildTool,
+        },
+        None => RecordKey::Mcode {
+            native_id: parent_call_id.to_owned(),
+            part: McodePart::ChildToolAt {
+                index: u64::try_from(index).unwrap_or(u64::MAX),
+            },
+        },
+    }
 }
 
 /// 解析 JSONL 文本，给每条非空记录一个逻辑序号。
@@ -645,9 +654,9 @@ fn child_status(child: &Value) -> ToolStatus {
 }
 
 impl Assistant {
-    fn of(message_id: String, index: u64, message: &Value) -> Self {
+    fn of(response_id: String, index: u64, message: &Value) -> Self {
         Self {
-            message_id,
+            response_id,
             index,
             at_ms: timestamp(message),
             model: message
@@ -665,9 +674,8 @@ impl Assistant {
 }
 
 impl ToolResult {
-    fn of(message_id: String, index: u64, message: &Value) -> Self {
+    fn of(index: u64, message: &Value) -> Self {
         Self {
-            message_id,
             index,
             tool_call_id: message
                 .get("toolCallId")
@@ -786,7 +794,6 @@ fn classify_tool_category(name: &str) -> &'static str {
 struct Context<'a> {
     run_id: &'a str,
     producer_instance_id: &'a str,
-    anchor: &'a PublicAnchor,
 }
 
 impl Context<'_> {
@@ -795,7 +802,9 @@ impl Context<'_> {
         Provenance {
             source: SOURCE_NAME.to_owned(),
             producer_instance_id: self.producer_instance_id.to_owned(),
-            source_anchor: Some(self.anchor.to_string()),
+            // 身份只由上游稳定 ID 决定，会话 anchor 不参与：不发布它，fork 继承的
+            // 历史才能与父会话判为同一条记录，而不是两个互相矛盾的锚点。
+            source_anchor: None,
             metric_mode: MetricMode::Delta,
             scope: MetricScope::RunSelf,
             completeness,
@@ -808,8 +817,10 @@ impl Context<'_> {
 impl Context<'_> {
     /// 一次请求的记录：一条助手消息即一次模型回复。
     ///
-    /// 日志只给出回复完成时间：请求的开始时间无从得知，绝不从相邻消息反推，
-    /// 因此 request_latency_ms 保持 None。
+    /// message.timestamp 是这条助手消息对象创建的时刻，也就是请求发出的时刻；
+    /// 上游在成功完成后并不改写它，日志因此没有回复完成时间。started_at_ms 取
+    /// 创建时刻，ended_at_ms 与 request_latency_ms 保持 None 并声明
+    /// missing_request_end，绝不把创建时刻当成回复完成时刻。
     fn request(
         &self,
         key: &RecordKey,
@@ -817,12 +828,12 @@ impl Context<'_> {
         request_id: &str,
     ) -> Result<EventEnvelope, String> {
         let run_id = self.run_id;
-        let usage = assistant
+        let disclosed = assistant
             .usage
             .as_ref()
             .map(normalized_usage)
             .unwrap_or_default();
-        usage.validate_subset_invariants().map_err(|err| {
+        disclosed.validate_subset_invariants().map_err(|err| {
             format!(
                 "MCode 会话日志第 {} 条记录的用量自相矛盾: {err}",
                 assistant.index
@@ -830,7 +841,7 @@ impl Context<'_> {
         })?;
 
         let mut gaps: Vec<&str> = Vec::new();
-        gaps.push("missing_request_start");
+        gaps.push("missing_request_end");
         if assistant.at_ms.is_none() {
             gaps.push("missing_timestamp");
         }
@@ -844,6 +855,15 @@ impl Context<'_> {
         if status != RunStatus::Succeeded {
             gaps.push("unknown_stop_reason");
         }
+        // 非成功终态的计量不是最终值：中断前收到的输出计数可能仍是初值，发布成
+        // 精确值会把「没有输出」说成事实。精确的输出因此未知，只保留观测下界。
+        let (usage, observed_usage) = if status == RunStatus::Succeeded {
+            (disclosed.clone(), None)
+        } else {
+            let mut exact = disclosed.clone();
+            exact.output_tokens = None;
+            (exact, Some(Box::new(disclosed.clone())))
+        };
         let raw_usage = assistant
             .usage
             .as_ref()
@@ -853,13 +873,14 @@ impl Context<'_> {
         Ok(EventEnvelope {
             schema_version: EVENT_SCHEMA_VERSION,
             ingest_event_id: key.encode(),
-            native_event_id: None,
+            // 请求由上游回复 ID 锚定；承载记录的消息 ID 不参与身份，也不发布，
+            // 否则压缩重建后的同一次回复会被判成内容不一致的另一条记录。
+            native_event_id: Some(assistant.response_id.clone()),
             run_id: run_id.to_owned(),
             recorded_at_ms: assistant.at_ms,
             payload: EventPayload::RequestCompleted {
                 request_id: request_id.to_owned(),
-                // 请求由承载它的上游消息 ID 锚定，与 Claude Code 的先例一致。
-                native_message_id: Some(assistant.message_id.clone()),
+                native_message_id: None,
                 raw_model_id: assistant
                     .model
                     .clone()
@@ -870,13 +891,13 @@ impl Context<'_> {
                     reported_effort: None,
                 },
                 status,
-                started_at_ms: None,
-                ended_at_ms: assistant.at_ms,
+                started_at_ms: assistant.at_ms,
+                ended_at_ms: None,
                 request_latency_ms: None,
                 run_api_duration_ms: None,
                 run_duration_ms: None,
                 usage,
-                observed_usage: None,
+                observed_usage,
                 raw_usage: raw_usage.map(Box::new),
                 cost_usd: None,
                 cost_basis: None,
@@ -888,14 +909,13 @@ impl Context<'_> {
 
     /// 一次工具调用的记录。
     ///
-    /// started_at_ms 是调用公告的时刻，ended_at_ms 是结果写出的时刻。
-    /// 两者的差是工具执行时长的上界：MCode 不记录调用真正发出的时刻，其间还
-    /// 包含运行时的调度开销，绝不是精确的执行时长。
+    /// ended_at_ms 是结果写出的时刻。日志不记录调用真正发出的时刻：把请求创建
+    /// 时刻当成公告时刻会把模型生成时间算进工具耗时，因此 started_at_ms 一律为
+    /// None，这条记录不产出任何工具耗时，并声明 tool_announcement_time_unknown。
     fn tool(
         &self,
         key: &RecordKey,
         call: &Announcement,
-        announced_at_ms: Option<i64>,
         result: Option<&ToolResult>,
         request_id: Option<&str>,
     ) -> EventEnvelope {
@@ -908,24 +928,19 @@ impl Context<'_> {
                     ToolStatus::Succeeded
                 },
                 result.at_ms,
-                Vec::new(),
+                vec!["tool_announcement_time_unknown"],
             ),
             None => (ToolStatus::Unknown, None, vec!["missing_tool_result"]),
         };
-        if result.is_some() && (announced_at_ms.is_none() || ended_at_ms.is_none()) {
+        if result.is_some() && ended_at_ms.is_none() {
             gaps.push("missing_timestamp");
-        }
-        if announced_at_ms.is_some() && ended_at_ms.is_some() {
-            // 公告时刻到结果时刻是执行时长的上界，不是精确时长：并行批次会让
-            // 累计值按并行度放大。顶层工具明确声明这一点。
-            gaps.push("tool_duration_upper_bound");
         }
         EventEnvelope {
             schema_version: EVENT_SCHEMA_VERSION,
             ingest_event_id: key.encode(),
             native_event_id: Some(call.id.clone()),
             run_id: run_id.to_owned(),
-            recorded_at_ms: ended_at_ms.or(announced_at_ms),
+            recorded_at_ms: ended_at_ms,
             payload: EventPayload::ToolCallCompleted {
                 tool_call_id: key.entity(run_id),
                 native_item_id: Some(call.id.clone()),
@@ -935,16 +950,9 @@ impl Context<'_> {
                 tool_category: classify_tool_category(&call.name).to_owned(),
                 status,
                 attempt_count: 1,
-                started_at_ms: announced_at_ms,
+                started_at_ms: None,
                 ended_at_ms,
-                provenance: self.provenance(
-                    if gaps.is_empty() {
-                        Completeness::Complete
-                    } else {
-                        Completeness::Partial
-                    },
-                    (!gaps.is_empty()).then(|| gaps.join(",")),
-                ),
+                provenance: self.provenance(Completeness::Partial, Some(gaps.join(","))),
             },
         }
     }
@@ -993,8 +1001,30 @@ mod tests {
 
     const RUN: &str = "run_01kbg8m2q4r6t8v9x0z2b4d6f8";
 
-    /// 一条助手消息：带用量，可选一次工具调用公告。
+    /// 一条助手消息：带用量与上游回复 ID，可选一次工具调用公告。
     fn assistant(
+        at: i64,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        call: Option<(&str, &str)>,
+    ) -> Value {
+        assistant_with_ids(
+            &format!("msg_{at}"),
+            &format!("resp_{at}"),
+            at,
+            input,
+            output,
+            cache_read,
+            call,
+        )
+    }
+
+    /// 一条助手消息，消息 ID 与回复 ID 由调用方给出。
+    #[allow(clippy::too_many_arguments)]
+    fn assistant_with_ids(
+        message_id: &str,
+        response_id: &str,
         at: i64,
         input: u64,
         output: u64,
@@ -1011,13 +1041,14 @@ mod tests {
             }));
         }
         serde_json::json!({
-            "message_id": format!("msg_{at}"),
+            "message_id": message_id,
             "turn_id": "turn_1",
             "message": {
                 "role": "assistant",
                 "api": "anthropic-messages",
                 "provider": "minimax",
                 "model": "MiniMax-M4",
+                "responseId": response_id,
                 "stopReason": "toolUse",
                 "timestamp": at,
                 "usage": {
@@ -1035,8 +1066,18 @@ mod tests {
 
     /// 一条工具结果消息。
     fn tool_result(at: i64, call_id: &str, name: &str, is_error: bool) -> Value {
+        tool_result_with_message_id(&format!("msg_r_{at}"), at, call_id, name, is_error)
+    }
+
+    fn tool_result_with_message_id(
+        message_id: &str,
+        at: i64,
+        call_id: &str,
+        name: &str,
+        is_error: bool,
+    ) -> Value {
         serde_json::json!({
-            "message_id": format!("msg_r_{at}"),
+            "message_id": message_id,
             "turn_id": "turn_1",
             "message": {
                 "role": "toolResult",
@@ -1087,6 +1128,34 @@ mod tests {
         })
     }
 
+    /// 一条压缩摘要记录：真实会话日志里带 history_artifact，不产出任何记录。
+    fn compaction_summary(at: i64) -> Value {
+        serde_json::json!({
+            "message_id": format!("msg_cs_{at}"),
+            "turn_id": "turn_1",
+            "message": {
+                "role": "compactionSummary",
+                "summary": "synthetic compaction summary",
+                "tokensBefore": 120000,
+                "tokensBeforeSource": "context",
+                "timestamp": at,
+            },
+            "history_artifact": {
+                "schemaVersion": 1,
+                "generation": 3,
+                "producedBy": "synthetic",
+                "parentSnapshot": "synthetic-snapshot",
+            },
+        })
+    }
+
+    /// 一条助手消息，用量由调用方给出。
+    fn assistant_with_usage(at: i64, usage: Value) -> Value {
+        let mut value = assistant(at, 1, 1, 0, None);
+        value["message"]["usage"] = usage;
+        value
+    }
+
     fn log(values: &[Value]) -> String {
         let mut text = values
             .iter()
@@ -1097,6 +1166,14 @@ mod tests {
         text
     }
 
+    fn parse(content: &str) -> Vec<EventEnvelope> {
+        parse_mcode_jsonl(RUN, "prod", content).unwrap()
+    }
+
+    fn parse_filtered(content: &str, filter: &McodeFilter) -> Result<Parsed, String> {
+        parse_mcode_jsonl_with_filter(RUN, "prod", content, filter)
+    }
+
     #[test]
     fn a_session_log_publishes_requests_tools_and_child_calls() {
         let content = log(&[
@@ -1104,7 +1181,7 @@ mod tests {
             tool_result_with_children(21_000, "call_1"),
             assistant(21_100, 2_973, 571, 30_004, Some(("call_2", "skill"))),
         ]);
-        let events = parse_mcode_jsonl(RUN, "prod", Some("mvs_fixture"), &content).unwrap();
+        let events = parse(&content);
         // 2 个请求、1 个工具、2 个子调用；第二个请求的工具还没有结果，仍在等待。
         assert_eq!(events.len(), 5);
         for event in &events {
@@ -1114,16 +1191,19 @@ mod tests {
             );
         }
 
-        // 身份锚定到源锚点与记录序号，不含上游会话 ID。
-        assert!(
-            events[0]
-                .ingest_event_id
-                .starts_with("minimax_code_session_jsonl:src_"),
-            "{}",
-            events[0].ingest_event_id
+        // 身份只由上游稳定 ID 决定：既没有会话 anchor，也没有承载记录的消息 ID。
+        assert_eq!(
+            events[0].ingest_event_id,
+            "minimax_code_session_jsonl:resp:resp_1000"
         );
-        assert!(!events[0].ingest_event_id.contains("mvs_fixture"));
-        assert!(events[0].ingest_event_id.ends_with(":msg:msg_1000"));
+        assert_eq!(
+            events[1].ingest_event_id,
+            "minimax_code_session_jsonl:call:call_1"
+        );
+        assert_eq!(
+            events[2].ingest_event_id,
+            "minimax_code_session_jsonl:child:child_1"
+        );
 
         match &events[0].payload {
             EventPayload::RequestCompleted {
@@ -1135,6 +1215,7 @@ mod tests {
                 ended_at_ms,
                 request_latency_ms,
                 usage,
+                observed_usage,
                 raw_usage,
                 cost_usd,
                 provenance,
@@ -1142,28 +1223,32 @@ mod tests {
             } => {
                 assert_eq!(raw_model_id, "MiniMax-M4");
                 assert_eq!(effort.configured_effort, None);
-                assert_eq!(effort.requested_effort, None);
-                assert_eq!(effort.reported_effort, None);
                 assert_eq!(*status, RunStatus::Succeeded);
-                // 日志只有回复时刻：请求起点与单次延迟都无从得知。
-                assert_eq!(*started_at_ms, None);
-                assert_eq!(*ended_at_ms, Some(1_000));
+                // timestamp 是请求创建的时刻；日志没有回复完成时刻。
+                assert_eq!(*started_at_ms, Some(1_000));
+                assert_eq!(*ended_at_ms, None);
                 assert_eq!(*request_latency_ms, None);
-                // 输入总量是三个互不重叠的分量之和。
                 assert_eq!(usage.input_tokens, Some(29_798));
                 assert_eq!(usage.uncached_input_tokens, Some(24_098));
                 assert_eq!(usage.cache_read_input_tokens, Some(5_700));
                 assert_eq!(usage.cache_write_input_tokens, Some(0));
                 assert_eq!(usage.output_tokens, Some(207));
                 assert_eq!(usage.reasoning_output_tokens, None);
-                // 订阅制：没有可公开的成本。
+                assert!(observed_usage.is_none());
                 assert_eq!(*cost_usd, None);
                 assert_eq!(provenance.source, SOURCE_NAME);
                 assert_eq!(provenance.metric_mode, MetricMode::Delta);
                 assert_eq!(provenance.scope, MetricScope::RunSelf);
-                assert!(provenance.source_anchor.is_some());
+                // 会话 anchor 不参与身份，也不发布。
+                assert_eq!(provenance.source_anchor, None);
+                assert!(
+                    provenance
+                        .gap_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("missing_request_end")),
+                    "{provenance:?}"
+                );
                 assert_eq!(request_id, &format!("{RUN}:{}", events[0].ingest_event_id));
-                // 原始用量只含数值。
                 let raw = raw_usage.as_ref().expect("raw usage");
                 assert!(raw.as_object().is_some_and(|map| {
                     map.values()
@@ -1183,17 +1268,25 @@ mod tests {
                 ended_at_ms,
                 request_id,
                 parent_tool_call_id,
+                provenance,
                 ..
             } => {
                 assert_eq!(tool_name, "run_code");
                 assert_eq!(tool_category, "shell_exec");
                 assert_eq!(*status, ToolStatus::Succeeded);
                 assert_eq!(*attempt_count, 1);
-                // 公告时刻到结果时刻是工具执行时长的上界。
-                assert_eq!(*started_at_ms, Some(1_000));
+                // 日志不记录调用发出的时刻：只有结果时刻，没有起点，也就没有耗时。
+                assert_eq!(*started_at_ms, None);
                 assert_eq!(*ended_at_ms, Some(21_000));
                 assert!(request_id.is_some());
                 assert_eq!(*parent_tool_call_id, None);
+                assert!(
+                    provenance
+                        .gap_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("tool_announcement_time_unknown")),
+                    "{provenance:?}"
+                );
             }
             other => panic!("expected ToolCallCompleted, got {other:?}"),
         }
@@ -1243,7 +1336,6 @@ mod tests {
         let (bounds, conflicts) = Bounds::disclosed(&usage).close(Semantics::of(SOURCE_NAME));
         assert!(conflicts.is_empty(), "{conflicts:?}");
         assert_eq!(bounds.exact[crate::usage::INPUT], Some(29_798));
-        // 总量与三个分量矛盾时，投影撤回总量而不是相信它。
         let broken = NormalizedUsage {
             input_tokens: Some(1),
             ..usage.clone()
@@ -1256,30 +1348,20 @@ mod tests {
     #[test]
     fn a_log_of_another_format_is_rejected_before_writes() {
         let foreign = "{\"type\":\"turn.completed\",\"model\":\"gpt\"}\n";
-        let err = parse_mcode_jsonl(RUN, "prod", Some("a"), foreign).unwrap_err();
+        let err = parse_mcode_jsonl(RUN, "prod", foreign).unwrap_err();
         assert!(err.contains("unsupported_mcode_log"), "{err}");
         let mixed = format!("{}{foreign}", log(&[assistant(1_000, 1, 1, 0, None)]));
-        let err = parse_mcode_jsonl(RUN, "prod", Some("a"), &mixed).unwrap_err();
+        let err = parse_mcode_jsonl(RUN, "prod", &mixed).unwrap_err();
         assert!(err.contains("mixed_mcode_records"), "{err}");
     }
 
     #[test]
     fn a_tool_without_a_result_stays_pending_until_the_log_stops_growing() {
         let content = log(&[assistant(1_000, 10, 5, 0, Some(("call_1", "run_code")))]);
-        let parsed = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
-            &content,
-            &McodeFilter::default(),
-        )
-        .unwrap();
+        let parsed = parse_filtered(&content, &McodeFilter::default()).unwrap();
         assert_eq!(parsed.pending.pending_tools, 1);
         assert_eq!(parsed.events.len(), 1);
-        let finalized = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
+        let finalized = parse_filtered(
             &content,
             &McodeFilter {
                 finalize: true,
@@ -1292,10 +1374,12 @@ mod tests {
         match &finalized.events[1].payload {
             EventPayload::ToolCallCompleted {
                 status,
+                started_at_ms,
                 ended_at_ms,
                 ..
             } => {
                 assert_eq!(*status, ToolStatus::Unknown);
+                assert_eq!(*started_at_ms, None);
                 assert_eq!(*ended_at_ms, None);
             }
             other => panic!("expected ToolCallCompleted, got {other:?}"),
@@ -1303,65 +1387,44 @@ mod tests {
     }
 
     #[test]
-    fn a_range_selects_requests_by_their_reply_time() {
+    fn a_range_selects_requests_by_their_creation_time() {
+        // 请求在 1_000 ms 创建，回复在 61_000 ms 才完成（上游不记录这个时刻），
+        // 工具结果在 62_000 ms 写出。
         let content = log(&[
             assistant(1_000, 10, 5, 0, Some(("call_1", "run_code"))),
-            tool_result(21_000, "call_1", "run_code", false),
-            assistant(31_000, 20, 6, 0, Some(("call_2", "run_code"))),
-            tool_result(41_000, "call_2", "run_code", false),
+            tool_result(62_000, "call_1", "run_code", false),
         ]);
-        let filtered = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
+        // 按回复时间划的窗口选不到任何请求：选区按创建时刻。
+        let by_reply_time = parse_filtered(
             &content,
             &McodeFilter {
-                since_ms: Some(31_000),
-                until_ms: Some(31_000),
+                since_ms: Some(60_000),
+                until_ms: Some(63_000),
                 ..McodeFilter::default()
             },
         )
         .unwrap();
-        // 只有第二个请求与它公告的工具；它的结果时刻越过上界仍随请求归属。
-        assert_eq!(filtered.events.len(), 2);
-        assert!(
-            filtered.events[0]
-                .ingest_event_id
-                .ends_with(":msg:msg_31000")
-        );
-        assert!(
-            filtered.events[1]
-                .ingest_event_id
-                .ends_with(":msg:msg_31000:tool:0")
-        );
-    }
+        assert!(by_reply_time.events.is_empty());
 
-    /// 一条压缩摘要记录：真实会话日志里带 history_artifact，不产出任何记录。
-    fn compaction_summary(at: i64) -> Value {
-        serde_json::json!({
-            "message_id": format!("msg_cs_{at}"),
-            "turn_id": "turn_1",
-            "message": {
-                "role": "compactionSummary",
-                "summary": "synthetic compaction summary",
-                "tokensBefore": 120000,
-                "tokensBeforeSource": "context",
-                "timestamp": at,
+        // 按创建时刻选中的请求，连同它公告的工具与越过上界的结果一起归属。
+        let by_creation = parse_filtered(
+            &content,
+            &McodeFilter {
+                since_ms: Some(1_000),
+                until_ms: Some(1_000),
+                ..McodeFilter::default()
             },
-            "history_artifact": {
-                "schemaVersion": 1,
-                "generation": 3,
-                "producedBy": "synthetic",
-                "parentSnapshot": "synthetic-snapshot",
-            },
-        })
-    }
-
-    /// 一条助手消息，用量由调用方给出。
-    fn assistant_with_usage(at: i64, usage: Value) -> Value {
-        let mut value = assistant(at, 1, 1, 0, None);
-        value["message"]["usage"] = usage;
-        value
+        )
+        .unwrap();
+        assert_eq!(by_creation.events.len(), 2);
+        assert_eq!(
+            by_creation.events[0].ingest_event_id,
+            "minimax_code_session_jsonl:resp:resp_1000"
+        );
+        assert_eq!(
+            by_creation.events[1].ingest_event_id,
+            "minimax_code_session_jsonl:call:call_1"
+        );
     }
 
     #[test]
@@ -1371,22 +1434,16 @@ mod tests {
             compaction_summary(1_500),
             tool_result(21_000, "call_1", "run_code", false),
         ]);
-        let parsed = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
-            &content,
-            &McodeFilter::default(),
-        )
-        .unwrap();
-        // 压缩摘要不产出记录，请求与工具照常发布。
+        let parsed = parse_filtered(&content, &McodeFilter::default()).unwrap();
         assert_eq!(parsed.events.len(), 2);
         assert_eq!(parsed.pending.pending_tools, 0);
-        assert!(parsed.events[0].ingest_event_id.ends_with(":msg:msg_1000"));
-        assert!(
-            parsed.events[1]
-                .ingest_event_id
-                .ends_with(":msg:msg_1000:tool:0")
+        assert_eq!(
+            parsed.events[0].ingest_event_id,
+            "minimax_code_session_jsonl:resp:resp_1000"
+        );
+        assert_eq!(
+            parsed.events[1].ingest_event_id,
+            "minimax_code_session_jsonl:call:call_1"
         );
         for event in &parsed.events {
             assert!(
@@ -1400,21 +1457,10 @@ mod tests {
     fn an_unfinished_final_line_is_deferred_until_the_log_stops_growing() {
         let complete = log(&[assistant(1_000, 10, 5, 0, None)]);
         let unfinished = format!("{complete}{{\"message_id\":\"msg_half\"");
-        let parsed = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
-            &unfinished,
-            &McodeFilter::default(),
-        )
-        .unwrap();
+        let parsed = parse_filtered(&unfinished, &McodeFilter::default()).unwrap();
         assert!(parsed.pending.incomplete_tail);
         assert_eq!(parsed.events.len(), 1);
-        // --finalize 要求日志已停止增长，此时未写完的末行是错误。
-        let err = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
+        let err = parse_filtered(
             &unfinished,
             &McodeFilter {
                 finalize: true,
@@ -1423,26 +1469,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("incomplete_tail"), "{err}");
-        // 写完的行不是未完成尾部。
-        let parsed = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
-            &complete,
-            &McodeFilter::default(),
-        )
-        .unwrap();
+        let parsed = parse_filtered(&complete, &McodeFilter::default()).unwrap();
         assert!(!parsed.pending.incomplete_tail);
     }
 
     #[test]
     fn a_malformed_line_still_fails() {
-        // 畸形行不是没写完的末行：它后面还有记录，必须报错而不是停下。
         let content = format!(
             "{{\"broken\":}}\n{}",
             log(&[assistant(1_000, 10, 5, 0, None)])
         );
-        let err = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap_err();
+        let err = parse_mcode_jsonl(RUN, "prod", &content).unwrap_err();
         assert!(err.contains("格式无效"), "{err}");
     }
 
@@ -1451,10 +1488,7 @@ mod tests {
         let mut message = assistant(1_000, 10, 5, 0, None);
         message["message"]["timestamp"] = Value::Null;
         let content = log(&[message]);
-        let err = parse_mcode_jsonl_with_filter(
-            RUN,
-            "prod",
-            Some("a"),
+        let err = parse_filtered(
             &content,
             &McodeFilter {
                 since_ms: Some(0),
@@ -1477,9 +1511,8 @@ mod tests {
                 "totalTokens": 999,
             }),
         )]);
-        let err = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap_err();
+        let err = parse_mcode_jsonl(RUN, "prod", &content).unwrap_err();
         assert!(err.contains("mcode_usage_semantics_mismatch"), "{err}");
-        // 缓存写非零时该恒等式不成立：跳过校验并记录缺口。
         let content = log(&[assistant_with_usage(
             1_000,
             serde_json::json!({
@@ -1490,7 +1523,7 @@ mod tests {
                 "totalTokens": 999,
             }),
         )]);
-        let events = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap();
+        let events = parse(&content);
         match &events[0].payload {
             EventPayload::RequestCompleted { provenance, .. } => {
                 assert!(
@@ -1512,7 +1545,7 @@ mod tests {
             tool_result(21_000, "call_1", "run_code", false),
             tool_result(22_000, "call_1", "run_code", true),
         ]);
-        let err = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap_err();
+        let err = parse_mcode_jsonl(RUN, "prod", &content).unwrap_err();
         assert!(err.contains("duplicate_tool_result"), "{err}");
     }
 
@@ -1521,7 +1554,7 @@ mod tests {
         let mut message = assistant(1_000, 10, 5, 0, None);
         message["message"]["stopReason"] = Value::Null;
         let content = log(&[message]);
-        let events = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap();
+        let events = parse(&content);
         match &events[0].payload {
             EventPayload::RequestCompleted {
                 status, provenance, ..
@@ -1539,20 +1572,47 @@ mod tests {
         }
     }
 
+    /// 评审复现：中断的回复只保留观测下界，不发布精确的输出计数。
     #[test]
-    fn the_top_level_tool_declares_the_duration_upper_bound() {
+    fn an_interrupted_reply_publishes_no_exact_output() {
+        let mut message = assistant(1_000, 10, 0, 0, None);
+        message["message"]["stopReason"] = serde_json::json!("aborted");
+        let content = log(&[message]);
+        let events = parse(&content);
+        match &events[0].payload {
+            EventPayload::RequestCompleted {
+                status,
+                usage,
+                observed_usage,
+                ..
+            } => {
+                assert_ne!(*status, RunStatus::Succeeded);
+                // 输出计数可能仍是初值：精确值未知，绝不发布成「没有输出」。
+                assert_eq!(usage.output_tokens, None);
+                // 请求发出时已计量的输入仍是精确值。
+                assert_eq!(usage.uncached_input_tokens, Some(10));
+                let observed = observed_usage.as_ref().expect("observed lower bound");
+                assert_eq!(observed.output_tokens, Some(0));
+                assert_eq!(observed.uncached_input_tokens, Some(10));
+            }
+            other => panic!("expected RequestCompleted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_top_level_tool_declares_the_unknown_announcement_time() {
         let content = log(&[
             assistant(1_000, 10, 5, 0, Some(("call_1", "run_code"))),
             tool_result(21_000, "call_1", "run_code", false),
         ]);
-        let events = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap();
+        let events = parse(&content);
         match &events[1].payload {
             EventPayload::ToolCallCompleted { provenance, .. } => {
                 assert!(
                     provenance
                         .gap_reason
                         .as_deref()
-                        .is_some_and(|reason| reason.contains("tool_duration_upper_bound")),
+                        .is_some_and(|reason| reason.contains("tool_announcement_time_unknown")),
                     "{provenance:?}"
                 );
                 assert_eq!(provenance.completeness, Completeness::Partial);
@@ -1561,18 +1621,20 @@ mod tests {
         }
     }
 
+    /// 评审复现：没有公告的工具结果与公告过的工具用同一个键，不会被再计一次。
     #[test]
-    fn a_tool_result_without_an_announcement_is_its_own_record() {
-        let content = log(&[tool_result(21_000, "call_orphan", "run_code", false)]);
-        let events = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap();
-        assert_eq!(events.len(), 1);
-        // 它由承载自己的上游消息 ID 锚定，没有请求可归属。
-        assert!(
-            events[0]
-                .ingest_event_id
-                .ends_with(":msg:msg_r_21000:orphan_tool")
+    fn a_tool_result_without_an_announcement_shares_the_announced_key() {
+        let announced = parse(&log(&[
+            assistant(1_000, 10, 5, 0, Some(("call_1", "run_code"))),
+            tool_result(21_000, "call_1", "run_code", false),
+        ]));
+        let truncated = parse(&log(&[tool_result(21_000, "call_1", "run_code", false)]));
+        assert_eq!(truncated.len(), 1);
+        assert_eq!(
+            truncated[0].ingest_event_id, announced[1].ingest_event_id,
+            "同一次调用在截断副本里必须是同一个键"
         );
-        match &events[0].payload {
+        match &truncated[0].payload {
             EventPayload::ToolCallCompleted {
                 request_id,
                 started_at_ms,
@@ -1581,35 +1643,45 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*request_id, None);
-                // 没有公告就没有起点：它的时长无从得知。
                 assert_eq!(*started_at_ms, None);
                 assert_eq!(*ended_at_ms, Some(21_000));
-                assert_eq!(native_item_id.as_deref(), Some("call_orphan"));
+                assert_eq!(native_item_id.as_deref(), Some("call_1"));
             }
             other => panic!("expected ToolCallCompleted, got {other:?}"),
         }
     }
 
     #[test]
-    fn a_record_without_a_message_id_fails() {
+    fn a_reply_without_a_response_id_fails() {
         let mut message = assistant(1_000, 10, 5, 0, None);
-        message
+        message["message"]
             .as_object_mut()
-            .expect("record")
-            .remove("message_id");
+            .expect("message")
+            .remove("responseId");
         let content = log(&[message]);
-        let err = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap_err();
-        assert!(err.contains("missing_message_id"), "{err}");
+        let err = parse_mcode_jsonl(RUN, "prod", &content).unwrap_err();
+        assert!(err.contains("missing_response_id"), "{err}");
+    }
+
+    #[test]
+    fn two_replies_with_one_response_id_fail() {
+        let first = assistant_with_ids("msg_a", "resp_same", 1_000, 10, 5, 0, None);
+        let second = assistant_with_ids("msg_b", "resp_same", 2_000, 10, 5, 0, None);
+        let content = log(&[first, second]);
+        let err = parse_mcode_jsonl(RUN, "prod", &content).unwrap_err();
+        assert!(err.contains("duplicate_response_id"), "{err}");
     }
 
     #[test]
     fn the_same_record_written_twice_is_ignored() {
         let message = assistant(1_000, 10, 5, 0, Some(("call_1", "run_code")));
         let content = log(&[message.clone(), message]);
-        let events = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap();
-        // 同一条记录被写了两次：身份由消息 ID 锚定，只发布一次。
+        let events = parse(&content);
         assert_eq!(events.len(), 1);
-        assert!(events[0].ingest_event_id.ends_with(":msg:msg_1000"));
+        assert_eq!(
+            events[0].ingest_event_id,
+            "minimax_code_session_jsonl:resp:resp_1000"
+        );
     }
 
     #[test]
@@ -1617,26 +1689,27 @@ mod tests {
         let mut other = assistant(1_000, 10, 5, 0, None);
         other["message"]["timestamp"] = serde_json::json!(1_001);
         let content = log(&[assistant(1_000, 10, 5, 0, None), other]);
-        let err = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap_err();
+        let err = parse_mcode_jsonl(RUN, "prod", &content).unwrap_err();
         assert!(err.contains("duplicate_message_id"), "{err}");
     }
 
     #[test]
-    fn a_request_publishes_the_upstream_message_id_and_a_tool_its_call_id() {
+    fn a_request_publishes_the_upstream_response_id_and_a_tool_its_call_id() {
         let content = log(&[
             assistant(1_000, 10, 5, 0, Some(("call_1", "run_code"))),
             tool_result(21_000, "call_1", "run_code", false),
         ]);
-        let events = parse_mcode_jsonl(RUN, "prod", Some("a"), &content).unwrap();
+        let events = parse(&content);
         match &events[0].payload {
             EventPayload::RequestCompleted {
                 native_message_id, ..
             } => {
-                assert_eq!(native_message_id.as_deref(), Some("msg_1000"));
+                // 承载记录的消息 ID 不参与身份，也不发布。
+                assert_eq!(*native_message_id, None);
             }
             other => panic!("expected RequestCompleted, got {other:?}"),
         }
-        assert_eq!(events[0].native_event_id, None);
+        assert_eq!(events[0].native_event_id.as_deref(), Some("resp_1000"));
         match &events[1].payload {
             EventPayload::ToolCallCompleted { native_item_id, .. } => {
                 assert_eq!(native_item_id.as_deref(), Some("call_1"));
@@ -1646,10 +1719,47 @@ mod tests {
         assert_eq!(events[1].native_event_id.as_deref(), Some("call_1"));
     }
 
+    /// 评审复现：压缩重建重新生成 message_id，但 responseId、用量与工具调用不变；
+    /// 重建前后发布的记录必须逐条相同，重导时才会被判为同一条而不是再计一次。
+    #[test]
+    fn a_compaction_rewrite_keeps_every_record_identical() {
+        let before = parse(&log(&[
+            assistant_with_ids(
+                "msg_before",
+                "resp_1",
+                1_000,
+                10,
+                5,
+                0,
+                Some(("call_1", "run_code")),
+            ),
+            tool_result_with_message_id("msg_r_before", 21_000, "call_1", "run_code", false),
+        ]));
+        let after = parse(&log(&[
+            assistant_with_ids(
+                "msg_after",
+                "resp_1",
+                1_000,
+                10,
+                5,
+                0,
+                Some(("call_1", "run_code")),
+            ),
+            tool_result_with_message_id("msg_r_after", 21_000, "call_1", "run_code", false),
+        ]));
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.ingest_event_id, new.ingest_event_id);
+            assert!(
+                old.same_record(new),
+                "压缩重建后的同一条记录必须与原记录相同：{old:?} / {new:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_empty_log_publishes_nothing() {
-        let parsed =
-            parse_mcode_jsonl_with_filter(RUN, "prod", None, "", &McodeFilter::default()).unwrap();
+        let parsed = parse_filtered("", &McodeFilter::default()).unwrap();
         assert!(parsed.events.is_empty());
         assert_eq!(parsed.pending.pending_tools, 0);
     }

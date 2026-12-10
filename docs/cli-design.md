@@ -310,9 +310,9 @@ or if events were split across files. Never edit the pointer to bypass a check.
   - A Run file with `schema_version = 1` events fails with `unsupported_schema_version` before any write and in `sync rebuild`. Collect that Run again from its private log.
   - Adapter input problems (missing or contradicting anchors, a missing `--execution-id`, unparsable records) exit `2` with `kind = validation`; unreadable files exit `1` with `kind = runtime`.
 - `art ingest mcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--since-ms` and `--until-ms` select requests by their reply time, both inclusive; the tool calls a selected request announced follow it, even when their result lies beyond the upper bound. Preview and import report `pending_tools`, the announced calls that have no result yet. Step bounds are rejected.
-  - The source anchor is the `sessionId` of the session `manifest.json` next to the log; an anchor that contradicts it fails validation.
-  - Every record is keyed by the upstream message ID that carries it, so a session log that grows or is rewritten in place keeps the identity of the records already imported. A record that publishes one without it fails validation with `missing_message_id`.
+  - `--since-ms` and `--until-ms` select requests by their creation time (`message.timestamp`), both inclusive; the tool calls a selected request announced follow it, even when their result lies beyond the upper bound. The log holds no reply-completion time, so a window drawn around a reply selects nothing. Preview and import report `pending_tools`, the announced calls that have no result yet. Step bounds are rejected.
+  - The session anchor is the `sessionId` of the session `manifest.json` next to the log; an anchor that contradicts it fails validation. Records publish no anchor: identity does not depend on the session.
+  - Every record is keyed by the upstream ID that survives a rewrite of the history — a request by its `responseId`, a tool by its `toolCallId`, a child call by its own ID — so a log that grows, is rebuilt by compaction or is inherited by a fork keeps the identity of the records already imported. A reply without a `responseId` fails validation with `missing_response_id`, and two replies with one `responseId` with `duplicate_response_id`.
 - `art ingest inspect <codex|claude-code|antigravity|mcode> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
 
 Both Codex commands identify the `source`. A nonempty unrecognized or mixed
@@ -322,7 +322,7 @@ events can succeed. Desktop supports inclusive ordinal bounds and
 and `--counter-start`. Antigravity uses step/time bounds. Claude Code uses
 inclusive time bounds on the start of each request; see
 [Range import](adapters.md#range-import). MiniMax Code uses inclusive time
-bounds on the reply time of each request.
+bounds on the creation time of each request.
 See [Desktop import and replay](adapters.md#codex-desktop) for the range,
 baseline and pending-tool rules.
 
