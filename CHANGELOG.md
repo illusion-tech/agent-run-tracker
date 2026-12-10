@@ -20,8 +20,9 @@ are described on their GitHub Release pages.
   `--since-ms` and `--until-ms` select the requests created in a range,
   together with the tools they announced, which lets one conversation be
   split across Runs. Input tokens are the sum of the uncached input and both
-  cache categories, and a reply that was interrupted keeps its output as an
-  observed lower bound. The log states neither a reply-completion time nor
+  cache categories, and a reply that was interrupted or failed keeps its whole
+  metering as an observed lower bound, never as an exact value; `error` records
+  as `failed` and `aborted` as `aborted`. The log states neither a reply-completion time nor
   when a tool call was issued, so request end, latency and tool durations
   stay null; effort, reasoning tokens and cost stay null too, so a Run
   reports observed usage instead of an exact total.
