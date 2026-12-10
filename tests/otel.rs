@@ -198,8 +198,49 @@ fn an_imported_session_reports_exact_requests_and_lower_bound_totals() {
     );
     let summary = report(&root, "t");
     assert_eq!(summary.input_tokens, None);
-    assert!(summary.observed_output_tokens.is_some_and(|o| o > 0));
     assert!(!summary.request_count_known);
+    // What arrived is reported in full: the input of each request is its
+    // three categories, and a subagent's request is a request, never a Run
+    // usage summary.
+    let cost_state: Value = serde_json::from_str(&fixture("cost-state.json")).unwrap();
+    let total = |keys: &[&str]| -> u64 {
+        cost_state["modelUsage"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|m| keys.iter().map(|k| m[*k].as_u64().unwrap()).sum::<u64>())
+            .sum()
+    };
+    assert_eq!(
+        summary.observed_input_tokens,
+        Some(total(&[
+            "inputTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens"
+        ]))
+    );
+    assert_eq!(
+        summary.observed_output_tokens,
+        Some(total(&["outputTokens"]))
+    );
+    let requests = events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::RequestCompleted { .. }))
+        .count();
+    let subagent = events
+        .iter()
+        .filter(|e| {
+            matches!(&e.payload, EventPayload::RequestCompleted { provenance, .. }
+                if provenance.scope == MetricScope::RunTree)
+        })
+        .count();
+    assert!(subagent > 0 && subagent < requests);
+    assert_eq!(summary.single_model_requests, requests);
+    assert_eq!(summary.run_level_usage_summaries, 0);
+    assert_eq!(
+        summary.effort_distribution.values().sum::<usize>(),
+        requests
+    );
     assert!(
         summary
             .coverage_warnings
@@ -264,6 +305,18 @@ fn requests_map_usage_cost_time_and_scope() {
         panic!("not a request");
     };
     assert_eq!(provenance.scope, MetricScope::RunTree);
+
+    // Through the report: both are requests, and the input of each is its
+    // three categories (2 + 10 + 3).
+    let root = temp("otel-scope-report");
+    let r = run(1);
+    append(&root, "demo", &r, &[started(&r, "t")]).unwrap();
+    append(&root, "demo", &r, &events).unwrap();
+    let summary = report(&root, "t");
+    assert_eq!(summary.single_model_requests, 2);
+    assert_eq!(summary.run_level_usage_summaries, 0);
+    assert_eq!(summary.observed_input_tokens, Some(30));
+    assert_eq!(summary.observed_output_tokens, Some(12));
 }
 
 #[test]
