@@ -76,7 +76,19 @@ art --repo "$repo" --data-repo "$data" --json sync rebuild --db "$cache"
 
 JSONL and PR/task JSON are authoritative. Keep the SQLite cache private.
 Before any authorized publication, review the exact data diff and validate
-again. Local validation does not grant permission to share.
+again. If `art validate --help` lists `--base`, also pass the commit the
+publication builds on, such as the fetched default branch of the data
+repository.
+
+```sh
+art --json validate "$data" --base "$base"
+```
+
+Require `base` in the output to name that commit. A violation means that a
+published record was rewritten or a published file was removed or moved:
+restore it from the baseline instead of publishing. Exit `1` means that the
+baseline or the Git working tree could not be checked, which is not a pass.
+Local validation does not grant permission to share.
 
 ## Handle errors locally
 
