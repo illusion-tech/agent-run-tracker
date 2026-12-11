@@ -335,7 +335,7 @@ fn run_writes_check_paths_after_resolving_the_working_directory_and_links() {
                 "run",
                 "start",
                 "--harness",
-                "demo/test/cli",
+                "openai/codex/cli",
             ])
             .output()
             .unwrap();
@@ -382,7 +382,7 @@ fn summary_accepts_a_native_cache_path_that_it_does_not_return() {
             "run",
             "start",
             "--harness",
-            "demo/test/cli",
+            "openai/codex/cli",
         ])
         .output()
         .unwrap();
@@ -417,7 +417,7 @@ fn start_saves_the_utf8_destination_of_a_native_alias() {
         let requested = alias.join(suffix);
         let out = command(&cwd)
             .env("ART_DATA_REPO", &requested)
-            .args(["run", "start", "--harness", "demo/test/cli"])
+            .args(["run", "start", "--harness", "openai/codex/cli"])
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");

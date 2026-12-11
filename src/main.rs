@@ -31,6 +31,7 @@ use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
 use agent_run_tracker::redaction::check_public_redaction;
+use agent_run_tracker::rules::harness_violation;
 use agent_run_tracker::run_id::{generate_run_id, validate_run_id};
 use agent_run_tracker::schema::{
     CommitLinkRole, Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
@@ -894,6 +895,9 @@ fn handle_run(
             session,
             year_month,
         } => {
+            if let Some(violation) = harness_violation(&harness) {
+                return Err(CliError::Validation(violation.to_string()));
+            }
             if let Some(ref p) = parent {
                 validate_run_id(p).map_err(CliError::Validation)?;
             }
@@ -2318,10 +2322,12 @@ fn render_global_summary(s: &GlobalSummary) {
 }
 
 fn render_doctor_report(d: &DoctorReport) {
-    let total =
-        d.completeness_gaps.len() + d.unresolved_commits.len() + d.missing_rework_rounds.len();
+    let total = d.completeness_gaps.len()
+        + d.unresolved_commits.len()
+        + d.missing_rework_rounds.len()
+        + d.unregistered_models.len();
     if total == 0 {
-        println!("Doctor ok: 0 data gaps, 0 unresolved commits.");
+        println!("Doctor ok: 0 data gaps, 0 unresolved commits, 0 unregistered models.");
         return;
     }
     println!("Data gaps ({total} items)");
@@ -2352,5 +2358,8 @@ fn render_doctor_report(d: &DoctorReport) {
             &u.original_oid[..u.original_oid.len().min(12)],
             u.unresolved_reason.as_deref().unwrap_or("pending_sync")
         );
+    }
+    for model in &d.unregistered_models {
+        println!("  [register]   model={model}  see docs/registry.md");
     }
 }

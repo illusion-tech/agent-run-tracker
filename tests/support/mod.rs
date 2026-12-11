@@ -50,7 +50,7 @@ pub fn started_under(run: &str, parent: Option<&str>, task: &str) -> EventEnvelo
             session_id: format!("sess_{run}"),
             task_id: Some(task.to_owned()),
             role: RunRole::Implementation,
-            harness_id: "demo/test/cli".to_owned(),
+            harness_id: "openai/codex/cli".to_owned(),
             harness_version: "0".to_owned(),
             base_oid: None,
             service_tier: None,

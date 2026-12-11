@@ -57,7 +57,14 @@ impl Env {
     fn run(&self, repo: &str, task: &str) -> (String, String, PathBuf) {
         let started = self.json(
             repo,
-            &["run", "start", "--harness", "demo/test/cli", "--task", task],
+            &[
+                "run",
+                "start",
+                "--harness",
+                "openai/codex/cli",
+                "--task",
+                task,
+            ],
         );
         self.json(repo, &["run", "end", "--status", "succeeded"]);
         let path = PathBuf::from(started["jsonl_path"].as_str().unwrap());

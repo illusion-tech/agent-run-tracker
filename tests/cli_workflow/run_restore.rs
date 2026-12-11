@@ -36,6 +36,17 @@ impl Cli {
     }
 
     fn restore(&self, run: &str, month: &str, started: i64, ended: i64) -> std::process::Output {
+        self.restore_as(run, month, started, ended, "anthropic/claude-code/desktop")
+    }
+
+    fn restore_as(
+        &self,
+        run: &str,
+        month: &str,
+        started: i64,
+        ended: i64,
+        harness: &str,
+    ) -> std::process::Output {
         let (started, ended) = (started.to_string(), ended.to_string());
         self.art(&[
             "run",
@@ -51,7 +62,7 @@ impl Cli {
             "--role",
             "verification",
             "--harness",
-            "anthropic/claude-code/desktop",
+            harness,
             "--harness-version",
             "2.1.336",
             "--base-oid",
@@ -89,6 +100,26 @@ fn events(file: &PathBuf) -> Vec<Value> {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
+}
+
+/// The harness must be registered exactly (`docs/registry.md`): a restore
+/// that names anything else writes nothing.
+#[test]
+fn an_unregistered_harness_is_refused_before_writing() {
+    let cli = Cli::new();
+    for harness in ["demo/test/cli", "Claude Code"] {
+        let out = cli.restore_as(RUN, "2026-12", STARTED, ENDED, harness);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains("(unregistered_harness)"), "{message}");
+        assert_eq!(
+            message.contains("anthropic/claude-code/desktop"),
+            harness == "Claude Code",
+            "{message}"
+        );
+        assert!(!cli.file("2026-12", RUN).exists());
+    }
 }
 
 /// The start and end carry the given identity, times and outcome, the

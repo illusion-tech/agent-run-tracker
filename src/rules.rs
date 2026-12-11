@@ -75,6 +75,7 @@ const RECORD_RULES: &[RecordRule] = &[
     cost_estimate,
     attempt_count,
     desktop_usage_shape,
+    registered_harness,
 ];
 
 /// Every violation of the record rules by one record.
@@ -83,15 +84,44 @@ pub fn record_violations(event: &EventEnvelope) -> Vec<Violation> {
 }
 
 /// The record rules that decide what a record means. The projection applies
-/// them; redaction never changes a projected value, so it is left to the
-/// writer and `validate`.
+/// them; redaction and harness registration never change a projected value,
+/// so they are left to the writer and `validate`.
 pub(crate) fn projection_violations(event: &EventEnvelope) -> Vec<Violation> {
     let rules: Vec<RecordRule> = RECORD_RULES
         .iter()
         .copied()
-        .filter(|rule| !std::ptr::fn_addr_eq(*rule, redaction as RecordRule))
+        .filter(|rule| {
+            !std::ptr::fn_addr_eq(*rule, redaction as RecordRule)
+                && !std::ptr::fn_addr_eq(*rule, registered_harness as RecordRule)
+        })
         .collect();
     violations_of(event, &rules)
+}
+
+/// Why a Run cannot declare `harness_id`: the harness registry does not hold
+/// it exactly (`docs/registry.md`), or the registry cannot be loaded. Case
+/// variants and hints are named as candidates, never accepted.
+pub fn harness_violation(harness_id: &str) -> Option<Violation> {
+    let registry = match agent_run_registry::harnesses() {
+        Ok(registry) => registry,
+        Err(err) => return Some(Violation::new("harness_registry", err.to_string())),
+    };
+    let unregistered = registry.check(harness_id).err()?;
+    let mut message = format!(
+        "执行框架 `{harness_id}` 未登记；只接受已登记的 `<发布者>/<产品>/<入口形态>` 精确 ID。请核对实际会话入口，或先按 docs/registry.md 在 ART 登记"
+    );
+    if !unregistered.candidates.is_empty() {
+        message.push_str("；候选（不会自动接受或改写）：");
+        message.push_str(&unregistered.candidates.join("、"));
+    }
+    Some(Violation::new("unregistered_harness", message))
+}
+
+/// A Run's `run_started` names a registered harness.
+fn registered_harness(event: &EventEnvelope, _key: Option<&RecordKey>, out: &mut Vec<Violation>) {
+    if let EventPayload::RunStarted { harness_id, .. } = &event.payload {
+        out.extend(harness_violation(harness_id));
+    }
 }
 
 fn violations_of(event: &EventEnvelope, rules: &[RecordRule]) -> Vec<Violation> {

@@ -191,6 +191,9 @@ pub struct DoctorReport {
     pub completeness_gaps: Vec<CompletenessGap>,
     pub unresolved_commits: Vec<UnresolvedCommit>,
     pub missing_rework_rounds: Vec<PrReworkGap>,
+    /// Models that requests name and the model registry does not hold, to
+    /// register (`docs/registry.md`); in report order.
+    pub unregistered_models: Vec<String>,
 }
 
 /// 未采集评审返工轮次的 PR。
@@ -1898,10 +1901,29 @@ impl TelemetryDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("解析 PR 评审返工缺口失败: {err}"))?;
 
+        let mut model_stmt = self
+            .conn
+            .prepare("SELECT DISTINCT source, COALESCE(raw_model_id, '') FROM requests")
+            .map_err(|err| format!("查询请求模型失败: {err}"))?;
+        let mut unregistered_models = BTreeSet::new();
+        for row in model_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|err| format!("读取请求模型失败: {err}"))?
+        {
+            let (source, raw) = row.map_err(|err| format!("解析请求模型失败: {err}"))?;
+            note_unregistered(
+                &mut unregistered_models,
+                &crate::model::canonical(&source, &raw),
+            );
+        }
+
         Ok(DoctorReport {
             completeness_gaps,
             unresolved_commits,
             missing_rework_rounds,
+            unregistered_models: unregistered_models.into_iter().collect(),
         })
     }
 
