@@ -24,6 +24,9 @@ import without writing.
 
 ## Rules that hold for every source
 
+- [Range import](sources/ranges.md): the bounds, the unit and its start
+  point, pending units, collecting a range again, and which Run owns a
+  record.
 - [Identity mapping](sources/identity.md): the source anchor, the record
   identity and the counter identity of each source.
 - [Adding a source](sources/adding-a-source.md): what to change in the code,

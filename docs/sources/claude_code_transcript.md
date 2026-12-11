@@ -155,12 +155,8 @@ declares.
 
 ## Range import
 
-`art ingest claude-code` and `art ingest inspect claude-code` take
-`--since-ms` and `--until-ms`, times in milliseconds since the Unix epoch,
-both inclusive and each optional, as for Antigravity. Preview and import
-apply them alike. Adjacent Runs of one session use bounds that do not
-overlap, such as `--until-ms T-1` for the earlier Run and `--since-ms T` for
-the later one. The log is never copied or truncated to mark a Run.
+`art ingest claude-code` and `art ingest inspect claude-code` take the
+bounds of [Range import](ranges.md). Preview and import apply them alike.
 
 - **Unit**: a range selects whole requests. A request takes with it its
   `api-request`, every record of its message and every tool whose
@@ -168,27 +164,13 @@ the later one. The log is never copied or truncated to mark a Run.
   attempt (`api-request` that no message names) is a unit of its own.
 - **Start point**: a unit's start point is the `timestamp` of its
   `api-request` when the file holds one, else the earliest `timestamp`
-  among the records of its message. A unit is in the range when its start
-  point is; its later records follow it whatever their time, so a reply,
-  block or tool result dated after the upper bound still belongs to the
-  Run whose range holds the start. A ranged import fails before writes with
+  among the records of its message. A ranged import fails before writes with
   `missing_range_timestamp` when a unit's start point has no timestamp.
-- **The whole file is read, the selection is written**: recognition of the
-  file, the supported engine range, the anchor, the sessions it names, the
-  links between records, completion, terminal evidence, usage, end, latency
-  and effort are judged on the whole file as for an import without bounds,
-  so a range never makes acceptable a file that the whole import rejects
-  for what the file is, and a selected unit is the same record that the
-  whole import gives. A usage that contradicts itself, such as reasoning
-  above the output it belongs to, is a fault of its unit: only a selected
-  unit fails the import, before writes, with `contradicted_usage`, so a
-  range that leaves a continued session's carried records out imports the
-  session's own requests. The checks of the write, duplicates in the target
-  Run and records owned by another Run (`record_owned_by_other_run`), apply
-  only to the records this import publishes. A derived session's file that copies its parent's
-  request A and appends B therefore fails as a whole import into the
-  child's Run when the parent's Run holds A, and succeeds with a range that
-  selects only B.
+- **A fault of a unit**: a usage that contradicts itself, such as reasoning
+  above the output it belongs to, is a fault of its unit and fails the
+  import, before writes, with `contradicted_usage` when that unit is
+  selected, so a range that leaves a continued session's carried records
+  out imports the session's own requests.
 - **Pending units**: a selected unit is pending while its request, or any
   of its tools, is not yet published. A request is published once it is
   complete (section
@@ -201,22 +183,12 @@ the later one. The log is never copied or truncated to mark a Run.
   and one pending tool. An unanswered attempt is complete once its resend
   is written, so only the last attempt of a chain of resends stays pending
   while the session grows; the attempt keeps its own start point, whichever
-  range holds its resend. `--finalize` keeps its meaning: the file has
-  stopped growing, and every selected unit is published in full. Without
-  bounds as with them, preview and import report the selected units still
-  pending as `pending_requests` and `pending_tools`.
-- **A Run that ends with pending units**: a pending unit stays unpublished
-  until its range is imported again; the range of a later Run never selects
-  it. Its Run therefore holds no record of it, and nothing in the Run would
-  show that its usage is short. A pending count speaks only for the file
-  and range of the import that reported it: a Run imports its session file
-  and each subagent file separately, and may import several ranges of one
-  file, so a later import of another file, or of another range of the same
-  file, says nothing about units it did not select. A pending unit stays
-  pending until an import of the same file whose range holds its start
-  point reports it published. A caller that ends a Run while any unit that
-  an earlier import into the Run reported pending, in any file and any
-  range, has not been reported published since declares the gap with
+  range holds its resend. Preview and import report the selected units
+  still pending as `pending_requests` and `pending_tools`.
+- **A Run that ends with pending units**: a caller that ends a Run while
+  any unit that an earlier import into the Run reported pending, in any
+  file and any range, has not been reported published since declares the
+  gap with
   `art run end --status <STATUS> --completeness partial --gap-reason missing_response_records`,
   which leaves the exact totals of the Run and its tree unknown in every
   report and in a rebuild from the JSONL, whatever other Runs of the Task
@@ -224,37 +196,22 @@ the later one. The log is never copied or truncated to mark a Run.
   Run's totals are lower bounds in any case (`transcript_unrecorded_calls`).
   A Run that ends with no pending unit needs no declaration, even when its
   range selected nothing.
-- **Collecting a range again**: the target Run is chosen as for any
-  import, by `--run` or the active Run of the worktree, never by the range.
-  Importing the range of a Run that has ended therefore names it, in the
-  same data repository, with its month when it differs from the current
-  one; without `--run`, the import would write into whichever Run is
-  active now:
-
-  ```text
-  art --data-repo <DATA_REPO> --repo <REPO> ingest claude-code \
-    --file <TRANSCRIPT> --run <RUN_ID> --year-month <YYYY-MM> \
-    --since-ms <START> --until-ms <END>
-  ```
-
-  Import the range again once its units are complete and their tool
-  results written, and at the latest once the session has ended, with
-  `--finalize`.
-- **Ranges and ownership**: each unit has one start point, so ranges that
-  do not overlap select disjoint units, and identities by native IDs keep a
-  repeated import of one range idempotent. Ranges that overlap, or share an
-  end point, conflict only through a unit that both select: imported into
-  one Run, its records are duplicates and skipped; imported into a second
-  Run after the first has published any of its records, the second import
-  fails with `record_owned_by_other_run` and writes nothing. When the units
-  in the shared part are none, both imports succeed.
 - **Subagent and derived files**: the same rule applies to each subagent
   file. A session derived from another copies its parent's records, and a
   continued session carries the previous session's tail, with their native
   IDs and times, so a range that starts after the copied or carried
-  records leaves them out.
-- `art run start` records no position in the log; the caller passes the
-  bounds, such as the start and end times of the Run.
+  records leaves them out. A derived session's file that copies its
+  parent's request A and appends B therefore fails as a whole import into
+  the child's Run when the parent's Run holds A, and succeeds with a range
+  that selects only B.
+
+To collect the range of a Run that has ended, name the Run:
+
+```text
+art --data-repo <DATA_REPO> --repo <REPO> ingest claude-code \
+  --file <TRANSCRIPT> --run <RUN_ID> --year-month <YYYY-MM> \
+  --since-ms <START> --until-ms <END>
+```
 
 Acceptance for range import:
 

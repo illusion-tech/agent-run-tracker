@@ -114,25 +114,21 @@ arguments, stdout and stderr never reach a record.
 
 ## Range import
 
-**MiniMax Code.** `art ingest mcode` and `art ingest inspect mcode` take
-the same bounds and select by the **creation time** of a request:
-`message.timestamp` is set when the assistant message object is created, which
-is when the request left, and upstream never rewrites it on completion. The log
-holds no reply-completion time, so a window drawn around a reply selects
-nothing.
+`art ingest mcode` and `art ingest inspect mcode` take the bounds of
+[Range import](ranges.md) and select by the **creation time** of a request:
+`message.timestamp` is set when the assistant message object is created,
+which is when the request left, and upstream never rewrites it on
+completion. The log holds no reply-completion time, so a window drawn
+around a reply selects nothing.
 
 - **Unit**: a range selects whole requests. A request takes with it the tool
   calls its assistant message announced and the child calls of their
   results, with their results; the result of a selected tool may lie beyond
   the upper bound and still belongs to it.
-- **Start point**: a unit's start point is the creation time of its assistant
-  message. A unit is in the range when that creation time is; the tools and the
-  child calls follow it whatever their time. A ranged import fails before
-  writes with `missing_range_timestamp` when a request has no timestamp.
-- **Identity and ranges**: identities are anchored to the upstream stable IDs
-  (above), so a range imported again, or a log that grew between two imports,
-  keeps the identity of the records it already published and stays idempotent.
-
-Both sources select the requests that **start** in the range; for MiniMax Code
-the start point is the creation time of the assistant message, because the log
-holds no other time for a request.
+- **Start point**: a unit's start point is the creation time of its
+  assistant message. A ranged import fails before writes with
+  `missing_range_timestamp` when a request has no timestamp.
+- **Identity and ranges**: identities are anchored to the upstream stable
+  IDs (above), so a range imported again, or a log that grew between two
+  imports, keeps the identity of the records it already published and
+  stays idempotent.

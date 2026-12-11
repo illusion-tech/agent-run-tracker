@@ -277,10 +277,9 @@ engines 0.16.3 to 0.18.4, with request rows from 2026-10-14 on.
 
 ## Ranges
 
-`art ingest zcode` and `art ingest inspect zcode` take `--since-ms` and
-`--until-ms`, times in milliseconds since the Unix epoch, both inclusive
-and each optional, as for the other sources. Preview and import apply them
-alike. The unit is a turn.
+`art ingest zcode` and `art ingest inspect zcode` take the bounds of
+[Range import](ranges.md). Preview and import apply them alike. The unit is
+a turn.
 
 - **Unit**: a range selects whole turns, and each selected turn brings
   every request and tool call of its own. A request cannot be a unit: the
@@ -303,17 +302,13 @@ alike. The unit is a turn.
   once it ended. An open turn is therefore pending, and `--finalize`
   takes for it the earliest `started_at` among its rows (Pending
   records). No request of a turn starts after the next turn of its
-  session begins. A bound that falls inside a turn therefore selects the
-  whole turn or none of it: the turn belongs to the Run whose range
-  holds its start, whatever the time of its later records.
+  session begins, so a bound that falls inside a turn selects the whole
+  turn or none of it.
 - **The whole session is read, the selection is written**: recognition, the
   supported engine range, the session, the reconciliation and the links
-  between rows are judged on the whole session as for an import without
-  bounds, so a range never makes acceptable a store that the whole import
-  rejects for what it is, and a selected turn gives the same records that
-  the whole import gives. The checks of the write, duplicates in the target
-  Run and records owned by another Run (`record_owned_by_other_run`), apply
-  only to the records this import publishes.
+  between rows are judged on the whole session, as for every source
+  ([Range import](ranges.md)), and a selected turn gives the same records
+  that the whole import gives.
 - **Pending records**: a turn with no `turn_usage` row has not ended,
   and nothing it holds is published while the session may still grow,
   however complete its rows look: the turn has no start point yet and
@@ -328,18 +323,13 @@ alike. The unit is a turn.
   Before then preview and import count the selected turns still open as
   `open_turns` and the selected calls still pending as `pending_tools`. A
   bound judges an open turn that has not ended by that same start point.
-  Nothing is declared
-  at `art run end` for them: the Run's totals are lower bounds in any
-  case (`transcript_unrecorded_calls`).
-- **Collecting a range again**: the target Run is chosen as for any
-  import, by `--run` or the active Run of the worktree, never by the
-  range; importing the range of a Run that has ended names it with
-  `--run`. Adjacent Runs of one session use bounds that do not overlap.
-  A later import of the same range publishes what was pending: the turns
-  that have ended since, and a call that writes a session title, which
-  the engine sends after its turn has ended. A turn is open while it
-  runs, whatever process reads the store, so a turn still running at an
-  import is published by the next one.
+  Nothing is declared at `art run end` for them: the Run's totals are
+  lower bounds in any case (`transcript_unrecorded_calls`).
+- **Collecting a range again**: a later import of the same range publishes
+  what was pending: the turns that have ended since, and a call that
+  writes a session title, which the engine sends after its turn has ended.
+  A turn is open while it runs, whatever process reads the store, so a
+  turn still running at an import is published by the next one.
 
 ## Coverage proof
 
