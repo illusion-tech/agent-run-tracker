@@ -106,13 +106,20 @@ Review `files` in the preview: every path must belong to the task, and
 `base_current: false` means the remote moved since the last fetch. Use the
 `--via` and `--auto-merge` choices of project policy; add
 `--merge-method` only where the data repository has no merge queue.
-`published: false` with every file `unchanged` means that the remote already
-holds the records. Exit `2` names a run that has not ended, a run without a
-work item, or a published record that was rewritten: fix the cause instead
-of retrying. Exit `1` with a `commit` but no `pull_request`, or a pull
-request without auto-merge, means the push happened; report the PR URL
-instead of publishing again. The command never changes the working tree of
-the data repository and reads no token.
+`published: false` with every file `unchanged` means that the baseline
+already holds the records; with a `commit`, the branch of the task already
+does. Check `pull_request.auto_merge` and `in_merge_queue` as reported, not
+as requested: auto-merge that is already on stays on. Exit `2` names a run
+that has not ended, a run without a work item, a published record that was
+rewritten, or records on the task's branch that the data repository lacks
+(`unit_branch_ahead`): fix the cause instead of retrying. On exit `1`, read
+the JSON on stderr: `published: true` or a `commit` means the push
+happened, and `pull_request` names what is known. If `pull_request` is
+absent, publish again, which pushes nothing new and opens or reuses the
+pull request; with `pull_request_unknown: true`, check the branch's open
+pull requests first. A failed push that names the branch means that another
+publication landed first: publish again. The command never changes the
+working tree of the data repository and reads no token.
 
 ## Handle errors locally
 

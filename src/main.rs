@@ -32,8 +32,8 @@ use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
 use agent_run_tracker::publish::{
-    FileStatus, GhCli, MergeMethod, Report as PublishReport, Request as PublishRequest, Unit, Via,
-    publish,
+    FileStatus, GhCli, MergeMethod, PublishError, Report as PublishReport,
+    Request as PublishRequest, Unit, Via, publish,
 };
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::rules::harness_violation;
@@ -66,6 +66,18 @@ struct GlobalOpts {
 enum CliError {
     Runtime(String),
     Validation(String),
+    /// A failure with what was done before it, such as a publication that
+    /// failed after its push. With `--json` its fields join the error.
+    Detailed(WriteError, serde_json::Value),
+}
+
+impl From<PublishError> for CliError {
+    fn from(err: PublishError) -> Self {
+        match err.report.map(|report| serde_json::to_value(*report)) {
+            Some(Ok(done)) => Self::Detailed(err.error, done),
+            _ => err.error.into(),
+        }
+    }
 }
 
 impl From<String> for CliError {
@@ -182,7 +194,7 @@ enum Commands {
         #[arg(long, value_enum)]
         via: CliVia,
 
-        /// 开出或复用 PR 后打开自动合并，并绑定推送的提交（仅 --via pr）。
+        /// 开出或复用 PR 后，在其头部仍是本次发布的提交时打开自动合并（仅 --via pr）。省略时，复用的 PR 保持原有的自动合并状态。
         #[arg(long)]
         auto_merge: bool,
 
@@ -745,6 +757,21 @@ fn main() -> ExitCode {
                 eprintln!("validation error: {msg}");
             }
             ExitCode::from(2)
+        }
+        Err(CliError::Detailed(err, mut done)) => {
+            let (kind, prefix, code) = match &err {
+                WriteError::Validation(_) => ("validation", "validation error", 2),
+                WriteError::Runtime(_) => ("runtime", "error", 1),
+            };
+            if json_mode {
+                done["ok"] = json!(false);
+                done["kind"] = json!(kind);
+                done["error"] = json!(err.message());
+                eprintln!("{done}");
+            } else {
+                eprintln!("{prefix}: {}", err.message());
+            }
+            ExitCode::from(code)
         }
     }
 }
@@ -2562,8 +2589,10 @@ fn render_publish(report: &PublishReport) {
         if report.base_current == Some(false) {
             println!("  note    : the remote branch moved; fetch for an exact comparison");
         }
-    } else {
+    } else if report.published {
         println!("Published {unit} against {base}");
+    } else {
+        println!("{unit} is already on its branch; nothing pushed");
     }
     for file in &report.files {
         let status = match file.status {
@@ -2581,12 +2610,18 @@ fn render_publish(report: &PublishReport) {
         println!("  commit  : {commit}");
     }
     if let Some(pr) = &report.pull_request {
-        println!(
-            "  PR      : {} ({}{})",
-            pr.url,
-            if pr.created { "opened" } else { "reused" },
-            if pr.auto_merge { ", auto-merge on" } else { "" }
-        );
+        let created = match pr.created {
+            Some(true) => "opened",
+            Some(false) => "reused",
+            None => "found open",
+        };
+        let merge = match (pr.in_merge_queue, pr.auto_merge) {
+            (Some(true), _) => ", in the merge queue",
+            (_, Some(true)) => ", auto-merge on",
+            (_, Some(false)) => ", auto-merge off",
+            _ => "",
+        };
+        println!("  PR      : {} ({created}{merge})", pr.url);
     }
 }
 

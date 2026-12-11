@@ -3,17 +3,19 @@
 //!
 //! The working tree of the data repository is shared: several agents may
 //! write to it at once, and it holds records that are not published yet.
-//! Publishing never changes its branch, index or files. The selected files
-//! are read once and compared with the baseline branch of the remote; the
-//! files that differ are copied into a temporary worktree of that branch,
-//! where the full validation and the baseline check (`art validate --base`)
-//! run before anything leaves the machine. A change that rewrites a
-//! published record is refused.
+//! Publishing never changes its branch, index or files. The remote heads it
+//! builds on are fixed first, the selected files are read once after that,
+//! and the files that differ from the baseline branch are copied into a
+//! temporary worktree of that branch, where the full validation and the
+//! baseline check (`art validate --base`) run before anything leaves the
+//! machine. A change that rewrites a published record is refused, and so is
+//! one that would drop records the branch of the unit already holds.
 //!
 //! `git` pushes and [`Forge`] opens the pull request and turns on its
 //! auto-merge; [`GhCli`] calls `gh`. Both use the credentials the user
 //! already has: ART reads no token.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -67,7 +69,8 @@ pub struct Request<'a> {
     pub dataset: &'a str,
     pub unit: Unit,
     pub via: Via,
-    /// Turn on auto-merge for the pull request (`Via::Pr` only).
+    /// Turn on auto-merge for the pull request (`Via::Pr` only). Without it
+    /// the auto-merge of a reused pull request stays as it is.
     pub auto_merge: bool,
     pub merge_method: Option<MergeMethod>,
     pub remote: &'a str,
@@ -82,6 +85,15 @@ pub struct Request<'a> {
 pub struct PullRequest {
     pub number: u64,
     pub url: String,
+}
+
+/// Whether a pull request will merge without anyone acting on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergeState {
+    /// Auto-merge is on.
+    pub auto_merge: bool,
+    /// The pull request is in the merge queue.
+    pub in_merge_queue: bool,
 }
 
 /// Opens pull requests and turns on their auto-merge, with the login the
@@ -105,7 +117,7 @@ pub trait Forge {
         title: &str,
         body: &str,
     ) -> Result<PullRequest, String>;
-    /// Turn on auto-merge for `pr`, bound to the commit `head_oid`.
+    /// Turn on auto-merge for `pr`, provided its head is still `head_oid`.
     fn enable_auto_merge(
         &mut self,
         remote_url: &str,
@@ -113,6 +125,8 @@ pub trait Forge {
         head_oid: &str,
         method: Option<MergeMethod>,
     ) -> Result<(), String>;
+    /// The merge state of `pr` as the forge reports it now.
+    fn merge_state(&mut self, remote_url: &str, pr: &PullRequest) -> Result<MergeState, String>;
 }
 
 /// The kind of a published file.
@@ -138,25 +152,34 @@ pub enum FileStatus {
     Unchanged,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PublishedFile {
     /// The path relative to the data root, with `/` between its parts.
     pub path: String,
+    /// The path that Git tracks, relative to the top of the repository. It
+    /// differs from `path` where a section links to an archive.
+    pub git_path: String,
     pub kind: FileKind,
     pub status: FileStatus,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PullRequestReport {
     pub number: u64,
     pub url: String,
-    /// Whether this publication opened it; `false` when it reused one.
-    pub created: bool,
-    pub auto_merge: bool,
+    /// `true` when this publication opened it, `false` when it reused an
+    /// open one, `null` when it was found open after a failed attempt to
+    /// open it.
+    pub created: Option<bool>,
+    /// Whether auto-merge is on, as the forge reports it after this
+    /// publication; `null` when that is not known.
+    pub auto_merge: Option<bool>,
+    /// Whether it is in the merge queue; `null` when that is not known.
+    pub in_merge_queue: Option<bool>,
 }
 
 /// What a publication did, or would do in a dry run.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub dataset: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,10 +203,16 @@ pub struct Report {
     /// The branch of the unit (`Via::Pr`), or the baseline branch pushed to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The commit pushed, or the head of the branch of the unit when it
+    /// already held these files.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestReport>,
+    /// A lookup or an attempt to open the pull request failed, so whether
+    /// the branch has an open pull request is not known.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pull_request_unknown: bool,
 }
 
 impl Report {
@@ -195,26 +224,61 @@ impl Report {
     }
 }
 
+/// A failed publication, with what it had done before it failed: after a
+/// push, the branch, the commit and the pull request as far as known.
+#[derive(Debug)]
+pub struct PublishError {
+    pub error: WriteError,
+    pub report: Option<Box<Report>>,
+}
+
+impl From<WriteError> for PublishError {
+    fn from(error: WriteError) -> Self {
+        Self {
+            error,
+            report: None,
+        }
+    }
+}
+
+impl PublishError {
+    fn after(error: WriteError, report: &Report) -> Self {
+        Self {
+            error,
+            report: Some(Box::new(report.clone())),
+        }
+    }
+}
+
 /// A file of the unit, read once.
 struct Selected {
+    /// Relative to the data root, through the layout's own entries.
     rel: String,
+    /// Relative to the top of the Git repository, as Git tracks it.
+    git_path: String,
     kind: FileKind,
     bytes: Vec<u8>,
 }
 
+/// The Git repository that holds the data root.
+struct Repo {
+    top: PathBuf,
+    /// The data root relative to `top`, ending in `/` unless empty.
+    prefix: String,
+}
+
 /// Publish `request`. Validation errors are rule violations of the records
 /// or of the request; runtime errors come from Git, the forge or the disk.
-pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, WriteError> {
+/// An error after the push carries the report of what was done.
+pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, PublishError> {
     let runtime = WriteError::Runtime;
     if request.auto_merge && request.via != Via::Pr {
-        return Err(WriteError::Validation(
-            "--auto-merge 只用于 --via pr".to_owned(),
-        ));
+        return Err(WriteError::Validation("--auto-merge 只用于 --via pr".to_owned()).into());
     }
     if request.merge_method.is_some() && !request.auto_merge {
-        return Err(WriteError::Validation(
-            "--merge-method 只与 --auto-merge 一起使用".to_owned(),
-        ));
+        return Err(
+            WriteError::Validation("--merge-method 只与 --auto-merge 一起使用".to_owned()).into(),
+        );
     }
     check_name(request.remote, "远端")?;
     if let Some(branch) = request.base_branch {
@@ -225,100 +289,97 @@ pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, W
             parse_work_item(task).map_err(WriteError::Validation)?;
             let datasets = Datasets::load(request.root).map_err(WriteError::Validation)?;
             if let Some(violation) = work_item_violation(datasets.as_ref(), request.dataset, task) {
-                return Err(WriteError::Validation(violation.to_string()));
+                return Err(WriteError::Validation(violation.to_string()).into());
             }
         }
         Unit::Run(run) => validate_run_id(run).map_err(WriteError::Validation)?,
     }
 
-    let selected = select(request.root, request.dataset, &request.unit)?;
-    let location = git_text(
-        request.root,
-        &["rev-parse", "--show-toplevel", "--show-prefix"],
-    )
-    .map_err(|err| {
-        WriteError::Runtime(format!(
-            "数据仓目录 {} 不在 Git 工作树中: {err}",
-            request.root.display()
-        ))
-    })?;
-    let mut lines = location.lines();
-    let top = PathBuf::from(lines.next().unwrap_or_default());
-    let prefix = lines.next().unwrap_or_default().to_owned();
-
-    let remote_url = git_text(&top, &["remote", "get-url", request.remote])
+    let repo = open_repo(request.root)?;
+    let top = &repo.top;
+    let remote_url = git_text(top, &["remote", "get-url", request.remote])
         .map_err(|err| runtime(format!("数据仓没有远端 `{}`: {err}", request.remote)))?
         .trim()
         .to_owned();
     let base_branch = match request.base_branch {
         Some(branch) => branch.to_owned(),
-        None => default_branch(&top, request.remote)?,
-    };
-    let tracking = format!("refs/remotes/{}/{base_branch}", request.remote);
-    let (base, base_current) = if request.dry_run {
-        // A dry run writes nothing, not even a remote-tracking branch.
-        let local = rev_parse(&top, &tracking).ok_or_else(|| {
-            runtime(format!(
-                "本地没有 {}/{base_branch}：先 `git fetch {}`，或去掉 --dry-run",
-                request.remote, request.remote
-            ))
-        })?;
-        let remote = remote_branch(&top, request.remote, &base_branch)?;
-        let current = remote.as_deref() == Some(local.as_str());
-        (local, Some(current))
-    } else {
-        git(
-            &top,
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                request.remote,
-                &format!("+refs/heads/{base_branch}:{tracking}"),
-            ],
-        )
-        .map_err(runtime)?;
-        let base = rev_parse(&top, &tracking)
-            .ok_or_else(|| runtime(format!("无法解析 {}/{base_branch}", request.remote)))?;
-        (base, None)
-    };
-
-    let mut files = Vec::with_capacity(selected.len());
-    let mut rewritten = Vec::new();
-    for file in &selected {
-        let status = compare(&top, &base, &prefix, file)?;
-        match status {
-            Some(status) => files.push(PublishedFile {
-                path: file.rel.clone(),
-                kind: file.kind,
-                status,
-            }),
-            None => rewritten.push(format!(
-                "{}: 基线中的记录被改写或删除，文件不再以基线中的记录开头 (run_record_rewritten)",
-                file.rel
-            )),
-        }
-    }
-    if !rewritten.is_empty() {
-        return Err(WriteError::Validation(format!(
-            "发布会改写已发布的记录，已停止：\n- {}",
-            rewritten.join("\n- ")
-        )));
-    }
-
-    let (task, run) = match &request.unit {
-        Unit::Task(task) => (Some(task.clone()), None),
-        Unit::Run(run) => (None, Some(run.clone())),
+        None => default_branch(top, request.remote)?,
     };
     let branch = match request.via {
         Via::Pr => {
             let name = unit_branch(request.dataset, &request.unit);
-            git(&top, &["check-ref-format", &format!("refs/heads/{name}")]).map_err(|_| {
+            git(top, &["check-ref-format", &format!("refs/heads/{name}")]).map_err(|_| {
                 WriteError::Validation(format!("分支名 `{name}` 不是合法的 Git 分支名"))
             })?;
             name
         }
         Via::Push => base_branch.clone(),
+    };
+
+    // Fix the remote heads before reading any file: a publication that
+    // lands after them makes the push below fail, instead of being
+    // replaced by files read before it.
+    let tracking = |name: &str| format!("refs/remotes/{}/{name}", request.remote);
+    let (base, base_current, lease) = if request.dry_run {
+        // A dry run writes nothing, not even a remote-tracking branch.
+        let local = rev_parse(top, &tracking(&base_branch)).ok_or_else(|| {
+            runtime(format!(
+                "本地没有 {}/{base_branch}：先 `git fetch {}`，或去掉 --dry-run",
+                request.remote, request.remote
+            ))
+        })?;
+        let remote = remote_branch(top, request.remote, &base_branch)?;
+        let current = remote.as_deref() == Some(local.as_str());
+        (local, Some(current), None)
+    } else {
+        let base = fetch(top, request.remote, &base_branch, &tracking(&base_branch))?;
+        let lease = match request.via {
+            Via::Push => None,
+            Via::Pr => Some(match remote_branch(top, request.remote, &branch)? {
+                Some(_) => Some(fetch(top, request.remote, &branch, &tracking(&branch))?),
+                None => None,
+            }),
+        };
+        (base, None, lease)
+    };
+
+    let selected = select(request.root, &repo, request.dataset, &request.unit)?;
+    let mut files = Vec::with_capacity(selected.len());
+    let mut violations = Vec::new();
+    for file in &selected {
+        match compare(top, &base, file)? {
+            Some(status) => files.push(PublishedFile {
+                path: file.rel.clone(),
+                git_path: file.git_path.clone(),
+                kind: file.kind,
+                status,
+            }),
+            None => violations.push(format!(
+                "{}: 基线中的记录被改写或删除，文件不再以基线中的记录开头 (run_record_rewritten)",
+                file.rel
+            )),
+        }
+    }
+    // The head of the branch of the unit when it already holds every file.
+    let mut current_head = None;
+    if violations.is_empty()
+        && let Some(Some(head)) = &lease
+    {
+        let (missing, current) = check_branch(top, &base, head, &branch, &selected, &files)?;
+        violations.extend(missing);
+        current_head = current.then(|| head.clone());
+    }
+    if !violations.is_empty() {
+        return Err(WriteError::Validation(format!(
+            "发布会去掉已发布或已推送的记录，已停止：\n- {}",
+            violations.join("\n- ")
+        ))
+        .into());
+    }
+
+    let (task, run) = match &request.unit {
+        Unit::Task(task) => (Some(task.clone()), None),
+        Unit::Run(run) => (None, Some(run.clone())),
     };
     let mut report = Report {
         dataset: request.dataset.to_owned(),
@@ -335,6 +396,7 @@ pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, W
         branch: Some(branch.clone()),
         commit: None,
         pull_request: None,
+        pull_request_unknown: false,
     };
     if request.dry_run || !report.has_changes() {
         return Ok(report);
@@ -343,131 +405,131 @@ pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, W
         forge.check(&remote_url).map_err(runtime)?;
     }
 
-    let worktree = TempWorktree::add(&top, &base)?;
-    let data_root = if prefix.is_empty() {
-        worktree.path.clone()
-    } else {
-        worktree.path.join(&prefix)
-    };
-    let mut paths = Vec::new();
-    for (file, published) in selected.iter().zip(&report.files) {
-        if published.status == FileStatus::Unchanged {
-            continue;
-        }
-        let dest = data_root.join(&file.rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| runtime(format!("创建 {} 失败: {err}", parent.display())))?;
-        }
-        fs::write(&dest, &file.bytes)
-            .map_err(|err| runtime(format!("写入 {} 失败: {err}", dest.display())))?;
-        paths.push(format!("{prefix}{}", file.rel));
-    }
-    let mut add = vec!["--literal-pathspecs", "add", "--"];
-    add.extend(paths.iter().map(String::as_str));
-    git(&worktree.path, &add).map_err(runtime)?;
-
-    // The commit holds the baseline and these files only: check it as the
-    // data repository's CI would.
-    let mut validation = validate_data_repo(&data_root).map_err(runtime)?;
-    let check = check_against_base(&data_root, &base).map_err(runtime)?;
-    validation.errors.extend(check.violations);
-    if !validation.errors.is_empty() {
-        return Err(WriteError::Validation(format!(
-            "发布前校验失败，未推送：\n- {}",
-            validation.errors.join("\n- ")
-        )));
-    }
-
     let title = format!(
         "data({}): record {}",
         request.dataset,
         unit_name(&request.unit)
     );
     let body = message_body(&request.unit, &report.files);
-    git(
-        &worktree.path,
-        &["commit", "--quiet", "-m", &title, "-m", &body],
-    )
-    .map_err(runtime)?;
-    let commit = git_text(&worktree.path, &["rev-parse", "HEAD"])
-        .map_err(runtime)?
-        .trim()
-        .to_owned();
-
-    match request.via {
-        Via::Push => {
-            git(
-                &worktree.path,
-                &[
-                    "push",
-                    "--quiet",
-                    request.remote,
-                    &format!("HEAD:refs/heads/{base_branch}"),
-                ],
-            )
-            .map_err(|err| {
-                runtime(format!(
-                    "推送到 {}/{base_branch} 失败（基线可能已更新，或没有推送权限；没有权限时改从 fork 手工提交）: {err}",
-                    request.remote
-                ))
-            })?;
+    let commit = match current_head {
+        // The branch already holds these files: nothing to push.
+        Some(head) => head,
+        None => {
+            let commit = commit_files(&repo, &base, &selected, &report.files, &title, &body)?;
+            push(
+                top,
+                request.remote,
+                &commit,
+                &branch,
+                lease
+                    .as_ref()
+                    .map(|head| head.as_deref().unwrap_or_default()),
+            )?;
+            report.published = true;
+            commit
         }
-        Via::Pr => {
-            // A branch of the unit is replaced only if it is still what was
-            // read just now, so a concurrent publication is never lost.
-            let expected = remote_branch(&top, request.remote, &branch)?.unwrap_or_default();
-            git(
-                &worktree.path,
-                &[
-                    "push",
-                    "--quiet",
-                    &format!("--force-with-lease=refs/heads/{branch}:{expected}"),
-                    request.remote,
-                    &format!("HEAD:refs/heads/{branch}"),
-                ],
-            )
-            .map_err(|err| {
-                runtime(format!(
-                    "推送分支 {branch} 失败（没有推送权限时改从 fork 手工提交）: {err}"
-                ))
-            })?;
-        }
-    }
-    report.published = true;
+    };
     report.commit = Some(commit.clone());
-
     if request.via == Via::Pr {
-        let (pr, created) = match forge
-            .find_open(&remote_url, &base_branch, &branch)
-            .map_err(runtime)?
-        {
-            Some(pr) => (pr, false),
-            None => (
-                forge
-                    .create(&remote_url, &base_branch, &branch, &title, &body)
-                    .map_err(runtime)?,
-                true,
-            ),
-        };
-        if request.auto_merge {
-            forge
-                .enable_auto_merge(&remote_url, &pr, &commit, request.merge_method)
-                .map_err(|err| {
-                    runtime(format!(
-                        "已推送 {commit} 并开出 {}，但未能打开自动合并（没有合并队列时须给出 --merge-method）: {err}",
-                        pr.url
-                    ))
-                })?;
-        }
-        report.pull_request = Some(PullRequestReport {
-            number: pr.number,
-            url: pr.url,
-            created,
-            auto_merge: request.auto_merge,
-        });
+        open_pull_request(
+            request,
+            forge,
+            &remote_url,
+            &branch,
+            &commit,
+            &title,
+            &body,
+            &mut report,
+        )?;
     }
     Ok(report)
+}
+
+/// Find or open the pull request of `branch`, turn on its auto-merge when
+/// asked, and report its merge state. Every error carries the report.
+#[allow(clippy::too_many_arguments)]
+fn open_pull_request(
+    request: &Request<'_>,
+    forge: &mut dyn Forge,
+    remote_url: &str,
+    branch: &str,
+    commit: &str,
+    title: &str,
+    body: &str,
+    report: &mut Report,
+) -> Result<(), PublishError> {
+    let base = report.base_branch.clone();
+    let pushed = if report.published {
+        format!("已推送 {commit} 到 {branch}")
+    } else {
+        format!("{branch} 已是 {commit}")
+    };
+    let failed = |report: &mut Report, unknown: bool, message: String| {
+        report.pull_request_unknown = unknown;
+        PublishError::after(WriteError::Runtime(message), report)
+    };
+    let found = forge
+        .find_open(remote_url, &base, branch)
+        .map_err(|err| failed(report, true, format!("{pushed}，但无法查询它的 PR: {err}")))?;
+    let (pr, created) = match found {
+        Some(pr) => (pr, Some(false)),
+        None => match forge.create(remote_url, &base, branch, title, body) {
+            Ok(pr) => (pr, Some(true)),
+            // The forge may have opened it without answering: look again.
+            Err(err) => match forge.find_open(remote_url, &base, branch) {
+                Ok(Some(pr)) => (pr, None),
+                Ok(None) => {
+                    return Err(failed(
+                        report,
+                        false,
+                        format!("{pushed}，但未能开出 PR，该分支没有打开的 PR: {err}"),
+                    ));
+                }
+                Err(again) => {
+                    return Err(failed(
+                        report,
+                        true,
+                        format!(
+                            "{pushed}，开 PR 失败且无法确认是否已开出: {err}；再次查询: {again}"
+                        ),
+                    ));
+                }
+            },
+        },
+    };
+    report.pull_request = Some(PullRequestReport {
+        number: pr.number,
+        url: pr.url.clone(),
+        created,
+        auto_merge: None,
+        in_merge_queue: None,
+    });
+    if request.auto_merge {
+        forge
+            .enable_auto_merge(remote_url, &pr, commit, request.merge_method)
+            .map_err(|err| {
+                failed(
+                    report,
+                    false,
+                    format!(
+                        "{pushed}，{} 已开出，但未能打开自动合并（没有合并队列时须给出 --merge-method）: {err}",
+                        pr.url
+                    ),
+                )
+            })?;
+    }
+    let state = forge.merge_state(remote_url, &pr).map_err(|err| {
+        failed(
+            report,
+            false,
+            format!("{pushed}，{} 已开出，但无法读取它的合并状态: {err}", pr.url),
+        )
+    })?;
+    if let Some(reported) = report.pull_request.as_mut() {
+        reported.auto_merge = Some(state.auto_merge);
+        reported.in_merge_queue = Some(state.in_merge_queue);
+    }
+    Ok(())
 }
 
 fn check_name(name: &str, what: &str) -> Result<(), WriteError> {
@@ -477,6 +539,20 @@ fn check_name(name: &str, what: &str) -> Result<(), WriteError> {
         )));
     }
     Ok(())
+}
+
+fn open_repo(root: &Path) -> Result<Repo, WriteError> {
+    let location =
+        git_text(root, &["rev-parse", "--show-toplevel", "--show-prefix"]).map_err(|err| {
+            WriteError::Runtime(format!(
+                "数据仓目录 {} 不在 Git 工作树中: {err}",
+                root.display()
+            ))
+        })?;
+    let mut lines = location.lines();
+    let top = PathBuf::from(lines.next().unwrap_or_default());
+    let prefix = lines.next().unwrap_or_default().to_owned();
+    Ok(Repo { top, prefix })
 }
 
 /// The fixed branch of a unit: `art/<dataset>/task-<number>` or
@@ -504,22 +580,24 @@ fn message_body(unit: &Unit, files: &[PublishedFile]) -> String {
         unit_name(unit)
     );
     for file in files {
-        if file.status == FileStatus::Unchanged {
-            continue;
-        }
         let status = match file.status {
             FileStatus::Added => "added",
             FileStatus::Appended => "appended",
             FileStatus::Updated => "updated",
-            FileStatus::Unchanged => "unchanged",
+            FileStatus::Unchanged => continue,
         };
-        body.push_str(&format!("\n- `{}` ({status})", file.path));
+        body.push_str(&format!("\n- `{}` ({status})", file.git_path));
     }
     body
 }
 
 /// The files of `unit` in `dataset`, read once.
-fn select(root: &Path, dataset: &str, unit: &Unit) -> Result<Vec<Selected>, WriteError> {
+fn select(
+    root: &Path,
+    repo: &Repo,
+    dataset: &str,
+    unit: &Unit,
+) -> Result<Vec<Selected>, WriteError> {
     let repos = repos_dir(root);
     let dir = repos.join(dataset);
     let missing = || {
@@ -540,6 +618,7 @@ fn select(root: &Path, dataset: &str, unit: &Unit) -> Result<Vec<Selected>, Writ
         fs::read(path)
             .map_err(|err| WriteError::Runtime(format!("读取 {} 失败: {err}", path.display())))
     };
+    let top = real_path(&repo.top)?;
     let mut selected = Vec::new();
     for path in &sources.runs {
         let stem = path
@@ -570,6 +649,7 @@ fn select(root: &Path, dataset: &str, unit: &Unit) -> Result<Vec<Selected>, Writ
             )));
         }
         selected.push(Selected {
+            git_path: tracked_path(&top, path)?,
             rel,
             kind: FileKind::Run,
             bytes,
@@ -593,6 +673,7 @@ fn select(root: &Path, dataset: &str, unit: &Unit) -> Result<Vec<Selected>, Writ
             };
             selected.push(Selected {
                 rel: relative(root, path)?,
+                git_path: tracked_path(&top, path)?,
                 kind,
                 bytes,
             });
@@ -631,41 +712,52 @@ fn run_state(bytes: &[u8]) -> (bool, Vec<String>) {
     (ended, links)
 }
 
-/// `path` relative to `root`, with `/` between its parts.
-fn relative(root: &Path, path: &Path) -> Result<String, WriteError> {
-    let rel = path.strip_prefix(root).map_err(|_| {
-        WriteError::Runtime(format!(
-            "{} 不在数据仓 {} 下",
-            path.display(),
-            root.display()
-        ))
-    })?;
+fn real_path(path: &Path) -> Result<PathBuf, WriteError> {
+    fs::canonicalize(path)
+        .map_err(|err| WriteError::Runtime(format!("无法解析 {}: {err}", path.display())))
+}
+
+/// `path` relative to `base`, with `/` between its parts.
+fn slash_path(base: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(base).ok()?;
     let mut parts = Vec::new();
     for component in rel.components() {
         match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or_else(|| {
-                WriteError::Runtime(format!("{} 的路径无法表示为 UTF-8", path.display()))
-            })?),
-            _ => {
-                return Err(WriteError::Runtime(format!(
-                    "{} 不是数据仓内的规范路径",
-                    path.display()
-                )));
-            }
+            Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
         }
     }
-    Ok(parts.join("/"))
+    Some(parts.join("/"))
 }
 
-/// How `file` differs from the baseline commit `base`; `None` when it
-/// rewrites records the baseline holds.
-fn compare(
-    top: &Path,
-    base: &str,
-    prefix: &str,
-    file: &Selected,
-) -> Result<Option<FileStatus>, WriteError> {
-    let path = format!("{prefix}{}", file.rel);
+/// `path` relative to the data root, through the layout's own entries.
+fn relative(root: &Path, path: &Path) -> Result<String, WriteError> {
+    slash_path(root, path).ok_or_else(|| {
+        WriteError::Runtime(format!(
+            "{} 不是数据仓 {} 内可用 UTF-8 表示的规范路径",
+            path.display(),
+            root.display()
+        ))
+    })
+}
+
+/// Where Git tracks `path`: a section that links to an archive holds its
+/// files at the archive's path, not under the link.
+fn tracked_path(top: &Path, path: &Path) -> Result<String, WriteError> {
+    let actual = real_path(path)?;
+    slash_path(top, &actual).ok_or_else(|| {
+        WriteError::Validation(format!(
+            "{} 解析到 {}，不在数据仓的 Git 工作树 {} 内，或无法以 UTF-8 表示",
+            path.display(),
+            actual.display(),
+            top.display()
+        ))
+    })
+}
+
+/// The content of `path` in commit `rev` as a checkout writes it, if the
+/// commit holds it.
+fn blob(top: &Path, rev: &str, path: &str) -> Result<Option<Vec<u8>>, WriteError> {
     let entry = git(
         top,
         &[
@@ -673,9 +765,9 @@ fn compare(
             "ls-tree",
             "--full-tree",
             "-z",
-            base,
+            rev,
             "--",
-            &path,
+            path,
         ],
     )
     .map_err(WriteError::Runtime)?;
@@ -685,17 +777,25 @@ fn compare(
         .next()
         .filter(|m| !m.is_empty())
     else {
-        return Ok(Some(FileStatus::Added));
+        return Ok(None);
     };
     let meta = String::from_utf8_lossy(meta);
     if !meta.starts_with("100644 ") && !meta.starts_with("100755 ") {
         return Err(WriteError::Validation(format!(
-            "{}: 基线中的这个路径不是普通文件",
-            file.rel
+            "{rev} 中的 {path} 不是普通文件"
         )));
     }
-    let held = git(top, &["cat-file", "--filters", &format!("{base}:{path}")])
-        .map_err(WriteError::Runtime)?;
+    git(top, &["cat-file", "--filters", &format!("{rev}:{path}")])
+        .map(Some)
+        .map_err(WriteError::Runtime)
+}
+
+/// How `file` differs from the baseline commit `base`; `None` when it
+/// rewrites records the baseline holds.
+fn compare(top: &Path, base: &str, file: &Selected) -> Result<Option<FileStatus>, WriteError> {
+    let Some(held) = blob(top, base, &file.git_path)? else {
+        return Ok(Some(FileStatus::Added));
+    };
     if records(&held) == records(&file.bytes) {
         return Ok(Some(FileStatus::Unchanged));
     }
@@ -705,6 +805,192 @@ fn compare(
         // `sync pr` and `sync task` rewrite their records in place.
         FileKind::Pr | FileKind::Task => Some(FileStatus::Updated),
     })
+}
+
+/// Check the branch of the unit at `head` before replacing it. Everything
+/// it changed since it left the baseline must survive: a Run file must be
+/// extended by the file published now, and a file outside this
+/// publication must be held by the baseline already. Returns the
+/// violations, and whether the branch already holds every changed file.
+fn check_branch(
+    top: &Path,
+    base: &str,
+    head: &str,
+    branch: &str,
+    selected: &[Selected],
+    files: &[PublishedFile],
+) -> Result<(Vec<String>, bool), WriteError> {
+    let fork = git_text(top, &["merge-base", base, head])
+        .map_err(|err| WriteError::Runtime(format!("{branch} 与基线没有共同的历史: {err}")))?;
+    let changed = git(
+        top,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            fork.trim(),
+            head,
+        ],
+    )
+    .map_err(WriteError::Runtime)?;
+    let ours: BTreeMap<&str, &Selected> = selected
+        .iter()
+        .map(|file| (file.git_path.as_str(), file))
+        .collect();
+    let mut violations = Vec::new();
+    for path in changed.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+        let path = String::from_utf8_lossy(path);
+        let Some(pushed) = blob(top, head, &path)? else {
+            continue;
+        };
+        let kept = match ours.get(path.as_ref()) {
+            Some(file) => file.kind != FileKind::Run || extends(&pushed, &file.bytes),
+            None => match blob(top, base, &path)? {
+                Some(held) => !path.ends_with(".jsonl") || extends(&pushed, &held),
+                None => false,
+            },
+        };
+        if !kept {
+            violations.push(format!(
+                "{path}: {branch} 上有本次发布不含的记录；先把这些记录取回本地数据仓再发布 (unit_branch_ahead)"
+            ));
+        }
+    }
+    let mut current = violations.is_empty();
+    for (file, published) in selected.iter().zip(files) {
+        if !current {
+            break;
+        }
+        if published.status != FileStatus::Unchanged {
+            current = blob(top, head, &file.git_path)?
+                .is_some_and(|pushed| records(&pushed) == records(&file.bytes));
+        }
+    }
+    Ok((violations, current))
+}
+
+/// Commit the changed files on top of `base` in a temporary worktree,
+/// after checking the commit as the data repository's CI would.
+fn commit_files(
+    repo: &Repo,
+    base: &str,
+    selected: &[Selected],
+    files: &[PublishedFile],
+    title: &str,
+    body: &str,
+) -> Result<String, WriteError> {
+    let runtime = WriteError::Runtime;
+    let worktree = TempWorktree::add(&repo.top, base)?;
+    let inside = real_path(&worktree.path)?;
+    let data_root = if repo.prefix.is_empty() {
+        worktree.path.clone()
+    } else {
+        worktree.path.join(&repo.prefix)
+    };
+    let mut paths = Vec::new();
+    for (file, published) in selected.iter().zip(files) {
+        if published.status == FileStatus::Unchanged {
+            continue;
+        }
+        let dest = worktree.path.join(&file.git_path);
+        let parent = dest.parent().unwrap_or(&worktree.path);
+        fs::create_dir_all(parent)
+            .map_err(|err| runtime(format!("创建 {} 失败: {err}", parent.display())))?;
+        // The baseline may link a directory elsewhere: never write through
+        // a link that leaves the worktree, or through a linked file.
+        if !real_path(parent)?.starts_with(&inside)
+            || fs::symlink_metadata(&dest).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(WriteError::Validation(format!(
+                "{}: 基线中的这个路径经链接指向临时 worktree 之外",
+                file.git_path
+            )));
+        }
+        fs::write(&dest, &file.bytes)
+            .map_err(|err| runtime(format!("写入 {} 失败: {err}", dest.display())))?;
+        // The data root of the commit must reach the file where the local
+        // layout does.
+        let logical = data_root.join(&file.rel);
+        if fs::canonicalize(&logical).ok() != Some(real_path(&dest)?) {
+            return Err(WriteError::Validation(format!(
+                "{}: 基线中的目录布局与本地不同，{} 在基线中不经由该路径 (layout_differs)",
+                file.rel, file.git_path
+            )));
+        }
+        paths.push(file.git_path.as_str());
+    }
+    let mut add = vec!["--literal-pathspecs", "add", "--"];
+    add.extend(paths);
+    git(&worktree.path, &add).map_err(runtime)?;
+
+    let mut validation = validate_data_repo(&data_root).map_err(runtime)?;
+    let check = check_against_base(&data_root, base).map_err(runtime)?;
+    validation.errors.extend(check.violations);
+    if !validation.errors.is_empty() {
+        return Err(WriteError::Validation(format!(
+            "发布前校验失败，未推送：\n- {}",
+            validation.errors.join("\n- ")
+        )));
+    }
+    git(
+        &worktree.path,
+        &["commit", "--quiet", "-m", title, "-m", body],
+    )
+    .map_err(runtime)?;
+    Ok(git_text(&worktree.path, &["rev-parse", "HEAD"])
+        .map_err(runtime)?
+        .trim()
+        .to_owned())
+}
+
+/// Push `commit` to `branch`. With a `lease` (`Via::Pr`), the branch is
+/// replaced only while it is still the head fixed before any file was read,
+/// or still absent when that is the empty string; without one, the push
+/// must fast-forward.
+fn push(
+    top: &Path,
+    remote: &str,
+    commit: &str,
+    branch: &str,
+    lease: Option<&str>,
+) -> Result<(), WriteError> {
+    let target = format!("{commit}:refs/heads/{branch}");
+    let lease_arg;
+    let mut args = vec!["push", "--quiet"];
+    if let Some(expected) = lease {
+        lease_arg = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+        args.push(&lease_arg);
+    }
+    args.extend([remote, target.as_str()]);
+    git(top, &args).map_err(|err| {
+        WriteError::Runtime(match lease {
+            Some(_) => format!(
+                "推送分支 {branch} 失败（它可能已被另一次发布更新，重新发布即可；没有推送权限时改从 fork 手工提交）: {err}"
+            ),
+            None => format!(
+                "推送到 {remote}/{branch} 失败（基线可能已更新，重新发布即可；没有推送权限时改从 fork 手工提交）: {err}"
+            ),
+        })
+    })
+    .map(drop)
+}
+
+/// Fetch `branch` of `remote` into `tracking` and return its commit.
+fn fetch(top: &Path, remote: &str, branch: &str, tracking: &str) -> Result<String, WriteError> {
+    git(
+        top,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            remote,
+            &format!("+refs/heads/{branch}:{tracking}"),
+        ],
+    )
+    .map_err(WriteError::Runtime)?;
+    rev_parse(top, tracking)
+        .ok_or_else(|| WriteError::Runtime(format!("无法解析 {remote}/{branch}")))
 }
 
 /// The default branch of `remote`, as the remote names it.
@@ -790,14 +1076,30 @@ impl Drop for TempWorktree {
     }
 }
 
+/// A repository on a GitHub host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubRepo {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+}
+
+impl GitHubRepo {
+    /// The `gh --repo` argument. It always names the host, so `GH_HOST`
+    /// cannot send the call to another host.
+    pub fn slug(&self) -> String {
+        format!("{}/{}/{}", self.host, self.owner, self.name)
+    }
+}
+
 /// [`Forge`] through the GitHub CLI `gh`, with the login it already has.
 pub struct GhCli;
 
 impl GhCli {
-    fn run(args: &[&str]) -> Result<String, String> {
+    fn run(repo: &GitHubRepo, args: &[String]) -> Result<String, String> {
         let output = Command::new("gh")
             .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
+            .envs(gh_env(repo))
             .output()
             .map_err(|err| match err.kind() {
                 ErrorKind::NotFound => {
@@ -809,37 +1111,44 @@ impl GhCli {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let command = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+        let command = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
         Err(format!("gh {command} 失败: {}", stderr.trim()))
     }
 
-    fn repo(remote_url: &str) -> Result<(String, String), String> {
+    fn repo(remote_url: &str) -> Result<GitHubRepo, String> {
         github_repo(remote_url).ok_or_else(|| {
             format!("远端 {remote_url} 不是 GitHub 仓库；--via pr 只支持 GitHub，可改用 --via push")
         })
     }
 }
 
-impl Forge for GhCli {
-    fn check(&mut self, remote_url: &str) -> Result<(), String> {
-        let (host, _) = Self::repo(remote_url)?;
-        Self::run(&["auth", "status", "--hostname", &host])
-            .map(drop)
-            .map_err(|err| format!("gh 未登录 {host}: {err}"))
+/// The environment of every `gh` call: no prompts, and the host of the
+/// remote.
+pub fn gh_env(repo: &GitHubRepo) -> [(&'static str, String); 2] {
+    [
+        ("GH_PROMPT_DISABLED", "1".to_owned()),
+        ("GH_HOST", repo.host.clone()),
+    ]
+}
+
+/// The `gh` arguments of each [`Forge`] operation.
+pub mod gh_args {
+    use super::{GitHubRepo, MergeMethod};
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
-    fn find_open(
-        &mut self,
-        remote_url: &str,
-        base: &str,
-        head: &str,
-    ) -> Result<Option<PullRequest>, String> {
-        let (_, repo) = Self::repo(remote_url)?;
-        let out = Self::run(&[
+    pub fn auth_status(repo: &GitHubRepo) -> Vec<String> {
+        strings(&["auth", "status", "--hostname", &repo.host])
+    }
+
+    pub fn list_open(repo: &GitHubRepo, base: &str, head: &str) -> Vec<String> {
+        strings(&[
             "pr",
             "list",
             "--repo",
-            &repo,
+            &repo.slug(),
             "--base",
             base,
             "--head",
@@ -850,7 +1159,93 @@ impl Forge for GhCli {
             "number,url",
             "--limit",
             "10",
-        ])?;
+        ])
+    }
+
+    pub fn create(
+        repo: &GitHubRepo,
+        base: &str,
+        head: &str,
+        title: &str,
+        body: &str,
+    ) -> Vec<String> {
+        strings(&[
+            "pr",
+            "create",
+            "--repo",
+            &repo.slug(),
+            "--base",
+            base,
+            "--head",
+            head,
+            "--title",
+            title,
+            "--body",
+            body,
+        ])
+    }
+
+    pub fn enable_auto_merge(
+        repo: &GitHubRepo,
+        number: u64,
+        head_oid: &str,
+        method: Option<MergeMethod>,
+    ) -> Vec<String> {
+        let mut args = strings(&[
+            "pr",
+            "merge",
+            &number.to_string(),
+            "--repo",
+            &repo.slug(),
+            "--auto",
+            "--match-head-commit",
+            head_oid,
+        ]);
+        match method {
+            Some(MergeMethod::Merge) => args.push("--merge".to_owned()),
+            Some(MergeMethod::Rebase) => args.push("--rebase".to_owned()),
+            Some(MergeMethod::Squash) => args.push("--squash".to_owned()),
+            None => {}
+        }
+        args
+    }
+
+    pub const MERGE_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { isInMergeQueue autoMergeRequest { enabledAt } } } }";
+
+    pub fn merge_state(repo: &GitHubRepo, number: u64) -> Vec<String> {
+        strings(&[
+            "api",
+            "graphql",
+            "--hostname",
+            &repo.host,
+            "-f",
+            &format!("query={MERGE_STATE_QUERY}"),
+            "-f",
+            &format!("owner={}", repo.owner),
+            "-f",
+            &format!("name={}", repo.name),
+            "-F",
+            &format!("number={number}"),
+        ])
+    }
+}
+
+impl Forge for GhCli {
+    fn check(&mut self, remote_url: &str) -> Result<(), String> {
+        let repo = Self::repo(remote_url)?;
+        Self::run(&repo, &gh_args::auth_status(&repo))
+            .map(drop)
+            .map_err(|err| format!("gh 未登录 {}: {err}", repo.host))
+    }
+
+    fn find_open(
+        &mut self,
+        remote_url: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<PullRequest>, String> {
+        let repo = Self::repo(remote_url)?;
+        let out = Self::run(&repo, &gh_args::list_open(&repo, base, head))?;
         let found: Vec<PullRequest> = serde_json::from_str(&out)
             .map_err(|err| format!("无法解析 gh pr list 的输出: {err}"))?;
         Ok(found.into_iter().next())
@@ -864,11 +1259,8 @@ impl Forge for GhCli {
         title: &str,
         body: &str,
     ) -> Result<PullRequest, String> {
-        let (_, repo) = Self::repo(remote_url)?;
-        let out = Self::run(&[
-            "pr", "create", "--repo", &repo, "--base", base, "--head", head, "--title", title,
-            "--body", body,
-        ])?;
+        let repo = Self::repo(remote_url)?;
+        let out = Self::run(&repo, &gh_args::create(&repo, base, head, title, body))?;
         let url = out
             .lines()
             .map(str::trim)
@@ -890,31 +1282,35 @@ impl Forge for GhCli {
         head_oid: &str,
         method: Option<MergeMethod>,
     ) -> Result<(), String> {
-        let (_, repo) = Self::repo(remote_url)?;
-        let number = pr.number.to_string();
-        let mut args = vec![
-            "pr",
-            "merge",
-            &number,
-            "--repo",
+        let repo = Self::repo(remote_url)?;
+        Self::run(
             &repo,
-            "--auto",
-            "--match-head-commit",
-            head_oid,
-        ];
-        match method {
-            Some(MergeMethod::Merge) => args.push("--merge"),
-            Some(MergeMethod::Rebase) => args.push("--rebase"),
-            Some(MergeMethod::Squash) => args.push("--squash"),
-            None => {}
-        }
-        Self::run(&args).map(drop)
+            &gh_args::enable_auto_merge(&repo, pr.number, head_oid, method),
+        )
+        .map(drop)
+    }
+
+    fn merge_state(&mut self, remote_url: &str, pr: &PullRequest) -> Result<MergeState, String> {
+        let repo = Self::repo(remote_url)?;
+        let out = Self::run(&repo, &gh_args::merge_state(&repo, pr.number))?;
+        let value: Value =
+            serde_json::from_str(&out).map_err(|err| format!("无法解析 PR 合并状态: {err}"))?;
+        let pr = value
+            .pointer("/data/repository/pullRequest")
+            .filter(|pr| pr.is_object())
+            .ok_or_else(|| format!("PR 合并状态的回应中没有该 PR: {out}"))?;
+        Ok(MergeState {
+            auto_merge: pr.get("autoMergeRequest").is_some_and(|req| !req.is_null()),
+            in_merge_queue: pr
+                .get("isInMergeQueue")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
     }
 }
 
-/// The host and the repository argument of `gh --repo` for a GitHub remote
-/// URL: `OWNER/REPO` on github.com, `HOST/OWNER/REPO` elsewhere.
-pub fn github_repo(url: &str) -> Option<(String, String)> {
+/// The GitHub repository of a remote URL, if it names one.
+pub fn github_repo(url: &str) -> Option<GitHubRepo> {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
     let (host, path) = if let Some(rest) = ["https://", "http://", "ssh://", "git://"]
@@ -934,29 +1330,37 @@ pub fn github_repo(url: &str) -> Option<(String, String)> {
         (authority.rsplit('@').next()?, path)
     };
     let mut parts = path.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    if host.is_empty() || owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if host.is_empty() || owner.is_empty() || name.is_empty() || parts.next().is_some() {
         return None;
     }
-    let slug = if host.eq_ignore_ascii_case("github.com") {
-        format!("{owner}/{repo}")
-    } else {
-        format!("{host}/{owner}/{repo}")
-    };
-    Some((host.to_owned(), slug))
+    Some(GitHubRepo {
+        host: host.to_ascii_lowercase(),
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::github_repo;
+    use super::{GitHubRepo, MergeMethod, gh_args, gh_env, github_repo};
+
+    fn repo(host: &str, owner: &str, name: &str) -> GitHubRepo {
+        GitHubRepo {
+            host: host.to_owned(),
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+        }
+    }
 
     #[test]
     fn github_remotes_name_their_repository() {
-        let ours = Some(("github.com".to_owned(), "illusion-tech/data".to_owned()));
+        let ours = Some(repo("github.com", "illusion-tech", "data"));
         for url in [
             "https://github.com/illusion-tech/data.git",
             "https://github.com/illusion-tech/data",
             "https://user@github.com/illusion-tech/data/",
+            "https://GitHub.com/illusion-tech/data",
             "git@github.com:illusion-tech/data.git",
             "ssh://git@github.com/illusion-tech/data.git",
             "ssh://git@github.com:22/illusion-tech/data",
@@ -965,10 +1369,7 @@ mod tests {
         }
         assert_eq!(
             github_repo("https://ghe.example.com/org/data.git"),
-            Some((
-                "ghe.example.com".to_owned(),
-                "ghe.example.com/org/data".to_owned()
-            ))
+            Some(repo("ghe.example.com", "org", "data"))
         );
         for url in [
             "/srv/git/data.git",
@@ -979,5 +1380,41 @@ mod tests {
         ] {
             assert_eq!(github_repo(url), None, "{url}");
         }
+    }
+
+    /// Every `gh` call names the host of the remote, so a `GH_HOST` of
+    /// another host in the user's environment cannot redirect it.
+    #[test]
+    fn every_gh_call_names_the_host_of_the_remote() {
+        let data = github_repo("git@github.com:illusion-tech/data.git").unwrap();
+        assert_eq!(data.slug(), "github.com/illusion-tech/data");
+        let env = gh_env(&data);
+        assert!(env.contains(&("GH_HOST", "github.com".to_owned())));
+        assert!(env.contains(&("GH_PROMPT_DISABLED", "1".to_owned())));
+        let names_host = |args: Vec<String>| {
+            let at = |flag: &str| {
+                args.iter()
+                    .position(|arg| arg == flag)
+                    .map(|i| args[i + 1].clone())
+            };
+            at("--repo").as_deref() == Some("github.com/illusion-tech/data")
+                || at("--hostname").as_deref() == Some("github.com")
+        };
+        assert!(names_host(gh_args::auth_status(&data)));
+        assert!(names_host(gh_args::list_open(&data, "main", "art/x")));
+        assert!(names_host(gh_args::create(
+            &data, "main", "art/x", "title", "body"
+        )));
+        let merge = gh_args::enable_auto_merge(&data, 7, "abc", Some(MergeMethod::Rebase));
+        assert!(merge.ends_with(&[
+            "--match-head-commit".to_owned(),
+            "abc".to_owned(),
+            "--rebase".to_owned()
+        ]));
+        assert!(names_host(merge));
+        let state = gh_args::merge_state(&data, 7);
+        assert!(state.contains(&"owner=illusion-tech".to_owned()));
+        assert!(state.contains(&"number=7".to_owned()));
+        assert!(names_host(state));
     }
 }

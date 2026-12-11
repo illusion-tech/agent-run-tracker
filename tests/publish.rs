@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use agent_run_tracker::publish::{
-    FileKind, FileStatus, Forge, MergeMethod, PullRequest, Report, Request, Unit, Via, publish,
+    FileKind, FileStatus, Forge, MergeMethod, MergeState, PublishError, PullRequest, Report,
+    Request, Unit, Via, publish,
 };
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -199,17 +200,37 @@ impl Drop for Repo {
     }
 }
 
+/// How the fake forge fails to open a pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateFailure {
+    /// It opens the pull request, but the answer is lost.
+    Lost,
+    /// It opens nothing.
+    Refused,
+}
+
 /// A forge that records its calls and holds at most one open pull request.
 #[derive(Default)]
 struct FakeForge {
     calls: Vec<String>,
     open: Option<PullRequest>,
+    auto_merge: bool,
     unusable: bool,
+    create_failure: Option<CreateFailure>,
+    /// Lookups fail once an attempt to open a pull request failed.
+    lookups_fail_after_create: bool,
+    auto_merge_fails: bool,
+    /// Runs when the publication checks the forge: after it read its files
+    /// and before it pushes.
+    on_check: Option<Box<dyn FnMut()>>,
 }
 
 impl Forge for FakeForge {
     fn check(&mut self, _: &str) -> Result<(), String> {
         self.calls.push("check".to_owned());
+        if let Some(hook) = self.on_check.as_mut() {
+            hook();
+        }
         if self.unusable {
             return Err("gh is not logged in".to_owned());
         }
@@ -223,6 +244,9 @@ impl Forge for FakeForge {
         head: &str,
     ) -> Result<Option<PullRequest>, String> {
         self.calls.push(format!("find {base} {head}"));
+        if self.lookups_fail_after_create && self.calls.iter().any(|c| c.starts_with("create")) {
+            return Err("the lookup timed out".to_owned());
+        }
         Ok(self.open.clone())
     }
 
@@ -234,14 +258,23 @@ impl Forge for FakeForge {
         title: &str,
         body: &str,
     ) -> Result<PullRequest, String> {
-        assert!(body.contains("`data/v1/repos/demo/"), "{body}");
+        assert!(body.contains("- `"), "{body}");
         self.calls.push(format!("create {base} {head} {title}"));
         let pr = PullRequest {
             number: 1,
             url: "https://github.com/example/data/pull/1".to_owned(),
         };
-        self.open = Some(pr.clone());
-        Ok(pr)
+        match self.create_failure {
+            Some(CreateFailure::Refused) => Err("the forge refused".to_owned()),
+            Some(CreateFailure::Lost) => {
+                self.open = Some(pr);
+                Err("the answer was lost".to_owned())
+            }
+            None => {
+                self.open = Some(pr.clone());
+                Ok(pr)
+            }
+        }
     }
 
     fn enable_auto_merge(
@@ -253,7 +286,19 @@ impl Forge for FakeForge {
     ) -> Result<(), String> {
         self.calls
             .push(format!("auto-merge {} {head_oid} {method:?}", pr.number));
+        if self.auto_merge_fails {
+            return Err("no merge method".to_owned());
+        }
+        self.auto_merge = true;
         Ok(())
+    }
+
+    fn merge_state(&mut self, _: &str, pr: &PullRequest) -> Result<MergeState, String> {
+        self.calls.push(format!("state {}", pr.number));
+        Ok(MergeState {
+            auto_merge: self.auto_merge,
+            in_merge_queue: false,
+        })
     }
 }
 
@@ -273,10 +318,25 @@ fn rel(repo: &Repo, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn validation(result: Result<Report, WriteError>) -> String {
+/// The message of a validation error before anything was pushed.
+fn validation(result: Result<Report, PublishError>) -> String {
     match result {
-        Err(WriteError::Validation(message)) => message,
+        Err(PublishError {
+            error: WriteError::Validation(message),
+            report: None,
+        }) => message,
         other => panic!("expected a validation error, got {other:?}"),
+    }
+}
+
+/// The message and report of a runtime error after the push.
+fn failed_after_push(result: Result<Report, PublishError>) -> (String, Report) {
+    match result {
+        Err(PublishError {
+            error: WriteError::Runtime(message),
+            report: Some(report),
+        }) => (message, *report),
+        other => panic!("expected a runtime error with a report, got {other:?}"),
     }
 }
 
@@ -387,7 +447,7 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
     );
     assert_eq!(git(&repo.remote, &["rev-parse", "main"]), main);
     let pr = first.pull_request.as_ref().unwrap();
-    assert!(pr.created && pr.auto_merge);
+    assert_eq!((pr.created, pr.auto_merge), (Some(true), Some(true)));
     assert_eq!(
         forge.calls,
         [
@@ -395,6 +455,7 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
             "find main art/demo/task-1".to_owned(),
             format!("create main art/demo/task-1 data(demo): record {}", task(1)),
             format!("auto-merge 1 {commit} Some(Rebase)"),
+            "state 1".to_owned(),
         ]
     );
 
@@ -413,14 +474,54 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
         git(&repo.remote, &["rev-parse", "art/demo/task-1"]).trim(),
         commit
     );
-    assert!(!second.pull_request.as_ref().unwrap().created);
+    assert!(second.published);
+    assert_eq!(second.pull_request.as_ref().unwrap().created, Some(false));
     assert_eq!(
         forge.calls,
         [
             "check".to_owned(),
             "find main art/demo/task-1".to_owned(),
             format!("auto-merge 1 {commit} Some(Rebase)"),
+            "state 1".to_owned(),
         ]
+    );
+
+    // The same files again: the branch already holds them, so nothing is
+    // pushed, and the pull request is reused as it is.
+    let refs = repo.remote_refs();
+    forge.calls.clear();
+    let third = publish(&request, &mut forge).unwrap();
+    assert!(!third.published);
+    assert_eq!(third.commit.as_deref(), Some(commit.as_str()));
+    assert_eq!(repo.remote_refs(), refs);
+    assert_eq!(
+        forge.calls,
+        [
+            "check".to_owned(),
+            "find main art/demo/task-1".to_owned(),
+            format!("auto-merge 1 {commit} Some(Rebase)"),
+            "state 1".to_owned(),
+        ]
+    );
+
+    // Published again without --auto-merge: it stays on, and the report
+    // says so as the forge does.
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("later", 6, 3, 2).request(&id)],
+    )
+    .unwrap();
+    forge.calls.clear();
+    let fourth = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(fourth.published);
+    assert_eq!(fourth.pull_request.as_ref().unwrap().auto_merge, Some(true));
+    assert!(
+        !forge
+            .calls
+            .iter()
+            .any(|call| call.starts_with("auto-merge"))
     );
     // A Run is published on a branch of its own.
     let run_branch = publish(&repo.request(Unit::Run(id.clone()), Via::Pr), &mut forge)
@@ -602,7 +703,7 @@ fn an_unusable_forge_stops_before_the_push() {
     };
     let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge);
     assert!(
-        matches!(&result, Err(WriteError::Runtime(message)) if message.contains("not logged in")),
+        matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None }) if message.contains("not logged in")),
         "{result:?}"
     );
     assert_eq!(repo.remote_refs(), refs);
@@ -610,4 +711,307 @@ fn an_unusable_forge_stops_before_the_push() {
         !git(&repo.data, &["worktree", "list"]).contains("art-publish"),
         "the temporary worktree is removed"
     );
+}
+
+/// A publication that lands on the branch of the unit after another one
+/// read its files is never replaced by the older files: the lease was
+/// fixed before the read, so the older push fails, and publishing again
+/// reads the newer files.
+#[test]
+fn a_concurrent_publication_is_never_replaced_by_older_files() {
+    let repo = Repo::new("publish-race");
+    let id = repo.ended_run(1, &[1]);
+    let mut forge = FakeForge::default();
+    publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+
+    // A imports more and reads its files; before A pushes, B imports into
+    // the same Run and publishes.
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("a-late", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    let data = repo.data.clone();
+    let b_run = id.clone();
+    let mut a_forge = FakeForge {
+        on_check: Some(Box::new(move || {
+            append(
+                &data,
+                "demo",
+                &b_run,
+                &[message("b-late", 6, 3, 2).request(&b_run)],
+            )
+            .unwrap();
+            let b = Request {
+                root: &data,
+                dataset: "demo",
+                unit: Unit::Task(task(1)),
+                via: Via::Pr,
+                auto_merge: false,
+                merge_method: None,
+                remote: "origin",
+                base_branch: None,
+                dry_run: false,
+            };
+            assert!(publish(&b, &mut FakeForge::default()).unwrap().published);
+        })),
+        ..FakeForge::default()
+    };
+    let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut a_forge);
+    assert!(
+        matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None }) if message.contains("art/demo/task-1")),
+        "{result:?}"
+    );
+    let path = rel(&repo, &run_file(&repo.data, "demo", &id));
+    let local = fs::read(repo.data.join(&path)).unwrap();
+    let branch = repo.remote_file("art/demo/task-1", &path).unwrap();
+    assert_eq!(branch, local, "B's records are on the branch");
+
+    // Publishing again reads B's records too: the branch already holds them.
+    let again = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(!again.published);
+    assert_eq!(
+        again.commit.as_deref(),
+        Some(git(&repo.remote, &["rev-parse", "art/demo/task-1"]).trim())
+    );
+}
+
+/// Records that the branch of the unit holds and the data repository does
+/// not, pushed from another clone, stop the publication instead of being
+/// dropped from the branch.
+#[test]
+fn records_only_on_the_branch_of_the_unit_stop_the_publication() {
+    let repo = Repo::new("publish-branch-ahead");
+    let id = repo.ended_run(1, &[1]);
+    let mut forge = FakeForge::default();
+    publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    let path = rel(&repo, &run_file(&repo.data, "demo", &id));
+    let published = fs::read(repo.data.join(&path)).unwrap();
+
+    // Another clone appends a record to the Run on the branch.
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("elsewhere", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    let longer = fs::read(repo.data.join(&path)).unwrap();
+    fs::write(repo.data.join(&path), &published).unwrap();
+    let clone = repo.dir.join("clone");
+    git(
+        &repo.dir,
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            "art/demo/task-1",
+            repo.remote.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let commit_in_clone = |file: &str, bytes: &[u8]| {
+        let dest = clone.join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(dest, bytes).unwrap();
+        git(&clone, &["add", "--", file]);
+        git(
+            &clone,
+            &[
+                "-c",
+                "user.name=x",
+                "-c",
+                "user.email=x@example.com",
+                "commit",
+                "--quiet",
+                "-m",
+                "elsewhere",
+            ],
+        );
+        git(&clone, &["push", "--quiet", "origin", "HEAD"]);
+    };
+    commit_in_clone(&path, &longer);
+    let refs = repo.remote_refs();
+    for unit in [Unit::Task(task(1)), Unit::Run(id.clone())] {
+        let via_task = matches!(unit, Unit::Task(_));
+        let result = publish(&repo.request(unit, Via::Pr), &mut FakeForge::default());
+        if via_task {
+            let error = validation(result);
+            assert!(error.contains("(unit_branch_ahead)"), "{error}");
+        } else {
+            // The Run has a branch of its own, which holds nothing yet.
+            assert!(result.unwrap().published);
+        }
+    }
+    assert_eq!(
+        repo.remote_file("art/demo/task-1", &path),
+        Some(longer.clone())
+    );
+
+    // With those records in the data repository, the branch holds them all.
+    fs::write(repo.data.join(&path), &longer).unwrap();
+    let current = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(!current.published);
+    assert!(refs.contains(current.commit.as_deref().unwrap()));
+
+    // A Run file that only the branch holds stops it too.
+    let other = run(9);
+    commit_in_clone(
+        &format!("data/v1/repos/demo/runs/2026-12/{other}.jsonl"),
+        b"{}\n",
+    );
+    let error = validation(publish(
+        &repo.request(Unit::Task(task(1)), Via::Pr),
+        &mut forge,
+    ));
+    assert!(
+        error.contains(&format!("{other}.jsonl")) && error.contains("(unit_branch_ahead)"),
+        "{error}"
+    );
+}
+
+/// A failure after the push keeps what was done: the branch, the commit
+/// and, as far as known, the pull request.
+#[test]
+fn a_failure_after_the_push_reports_what_was_done() {
+    let repo = Repo::new("publish-after-push");
+    for n in 1..=4 {
+        repo.ended_run(n as u8, &[n]);
+    }
+
+    // The forge refused to open the pull request: none is open.
+    let mut forge = FakeForge {
+        create_failure: Some(CreateFailure::Refused),
+        ..FakeForge::default()
+    };
+    let (error, report) = failed_after_push(publish(
+        &repo.request(Unit::Task(task(1)), Via::Pr),
+        &mut forge,
+    ));
+    assert!(error.contains("the forge refused"), "{error}");
+    let commit = git(&repo.remote, &["rev-parse", "art/demo/task-1"]);
+    assert!(report.published);
+    assert_eq!(report.commit.as_deref(), Some(commit.trim()));
+    assert_eq!(report.branch.as_deref(), Some("art/demo/task-1"));
+    assert!(report.pull_request.is_none() && !report.pull_request_unknown);
+    // Publishing again opens it, without pushing again.
+    let mut forge = FakeForge::default();
+    let again = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(!again.published);
+    assert_eq!(again.pull_request.unwrap().created, Some(true));
+
+    // Neither the attempt nor the lookup after it answered: not known.
+    let mut forge = FakeForge {
+        create_failure: Some(CreateFailure::Refused),
+        lookups_fail_after_create: true,
+        ..FakeForge::default()
+    };
+    let (_, report) = failed_after_push(publish(
+        &repo.request(Unit::Task(task(2)), Via::Pr),
+        &mut forge,
+    ));
+    assert!(report.published && report.pull_request.is_none() && report.pull_request_unknown);
+
+    // The answer was lost but the pull request was opened: found again.
+    let mut forge = FakeForge {
+        create_failure: Some(CreateFailure::Lost),
+        ..FakeForge::default()
+    };
+    let report = publish(&repo.request(Unit::Task(task(3)), Via::Pr), &mut forge).unwrap();
+    let pr = report.pull_request.unwrap();
+    assert_eq!((pr.number, pr.created), (1, None));
+
+    // Auto-merge could not be turned on: the pull request is reported.
+    let mut forge = FakeForge {
+        auto_merge_fails: true,
+        ..FakeForge::default()
+    };
+    let request = Request {
+        auto_merge: true,
+        ..repo.request(Unit::Task(task(4)), Via::Pr)
+    };
+    let (error, report) = failed_after_push(publish(&request, &mut forge));
+    assert!(error.contains("--merge-method"), "{error}");
+    let pr = report.pull_request.unwrap();
+    assert_eq!((pr.created, pr.auto_merge), (Some(true), None));
+}
+
+/// A section that links to an archive in the data repository publishes at
+/// the path that Git tracks, and only where the baseline has the same link.
+#[cfg(unix)]
+#[test]
+fn archived_sections_publish_at_their_tracked_paths() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repo::new("publish-archive");
+    fs::create_dir_all(repo.data.join("archive/runs")).unwrap();
+    fs::write(repo.data.join("archive/runs/.keep"), "").unwrap();
+    fs::create_dir_all(repo.data.join("data/v1/repos/demo")).unwrap();
+    symlink(
+        "../../../../archive/runs",
+        repo.data.join("data/v1/repos/demo/runs"),
+    )
+    .unwrap();
+    git(&repo.data, &["add", "-A"]);
+    git(&repo.data, &["commit", "--quiet", "-m", "archive runs"]);
+    git(&repo.data, &["push", "--quiet", "origin", "main"]);
+
+    let id = repo.ended_run(1, &[1]);
+    let tracked = format!("archive/runs/2026-12/{id}.jsonl");
+    for via in [Via::Pr, Via::Push] {
+        let report = publish(
+            &repo.request(Unit::Task(task(1)), via),
+            &mut FakeForge::default(),
+        )
+        .unwrap();
+        assert_eq!(report.files.len(), 1);
+        let file = &report.files[0];
+        assert_eq!(
+            file.path,
+            format!("data/v1/repos/demo/runs/2026-12/{id}.jsonl")
+        );
+        assert_eq!(file.git_path, tracked);
+        assert_eq!(file.status, FileStatus::Added);
+        assert!(report.published);
+    }
+    assert_eq!(
+        repo.remote_file("main", &tracked),
+        Some(fs::read(repo.data.join(&tracked)).unwrap())
+    );
+    let again = publish(
+        &repo.request(Unit::Task(task(1)), Via::Push),
+        &mut FakeForge::default(),
+    )
+    .unwrap();
+    assert_eq!(again.files[0].status, FileStatus::Unchanged);
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("late", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    let appended = publish(
+        &repo.request(Unit::Run(id.clone()), Via::Push),
+        &mut FakeForge::default(),
+    )
+    .unwrap();
+    assert_eq!(appended.files[0].status, FileStatus::Appended);
+
+    // A link that the baseline does not hold: the commit would not reach
+    // the file through the data root.
+    fs::create_dir_all(repo.data.join("archive/tasks")).unwrap();
+    symlink(
+        "../../../../archive/tasks",
+        repo.data.join("data/v1/repos/demo/tasks"),
+    )
+    .unwrap();
+    repo.task_record(1);
+    let error = validation(publish(
+        &repo.request(Unit::Task(task(1)), Via::Push),
+        &mut FakeForge::default(),
+    ));
+    assert!(error.contains("(layout_differs)"), "{error}");
 }
