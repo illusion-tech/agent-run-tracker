@@ -22,6 +22,7 @@ fn temp(label: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    support::declare(&dir, "demo");
     dir
 }
 
@@ -156,6 +157,35 @@ fn anchor_evidence_must_come_from_the_source_of_its_record() {
 /// The request record of transcript message `message` of session S.
 fn message_record(run: &str, message: &str) -> Vec<EventEnvelope> {
     vec![support::message(message, 0, 3, 2).request(run)]
+}
+
+/// Only a declared dataset takes records, with or without a work item.
+#[test]
+fn an_undeclared_dataset_takes_no_record() {
+    let root = temp("undeclared");
+    let repo = DataRepo::new(&root);
+    let a = run(1);
+    let other = RunRef {
+        repo: "other",
+        month: "2026-12",
+        run_id: &a,
+    };
+    let mut txn = repo.begin(other, RunOpen::CreateOrAppend).unwrap();
+    let Err(err) = txn.stage(&[support::started(&a)]) else {
+        panic!("an undeclared dataset must refuse the batch");
+    };
+    assert!(matches!(err, WriteError::Validation(_)), "{err}");
+    assert!(err.to_string().contains("(dataset_undeclared)"), "{err}");
+    drop(txn);
+    assert!(!support::run_file(&root, "other", &a).exists());
+    // The declared dataset takes the same record.
+    assert_eq!(
+        repo.append(target(&a), &[support::started(&a)])
+            .unwrap()
+            .written,
+        1
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

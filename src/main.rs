@@ -42,7 +42,9 @@ use agent_run_tracker::store::{
     DoctorReport, GlobalSummary, PrReworkSummary, RunListRow, TaskSummary, TelemetryDb,
 };
 use agent_run_tracker::validate::validate_data_repo;
-use agent_run_tracker::work_item::{Datasets, parse_work_item, work_item_violation};
+use agent_run_tracker::work_item::{
+    Datasets, dataset_violation, parse_work_item, work_item_violation,
+};
 use agent_run_tracker::write::{
     CommitReport, DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file,
     write_pr_sync_file, write_task_closure_file,
@@ -892,11 +894,17 @@ fn execute(cli: Cli) -> Result<(), CliError> {
 
 /// 两个目录可能位于不同文件系统。先写新记录，最后发布指针。
 /// 发布失败时仍持有两把锁，只撤回本次新建的 JSONL。
-/// Check that `task_id` is a work item of dataset `repo` in the data
-/// repository at `root`, as the writer and `validate` do.
-fn check_dataset_work_item(root: &Path, repo: &str, task_id: &str) -> Result<(), CliError> {
+/// Check that the data repository at `root` declares dataset `repo`, and
+/// that each of `task_ids` is one of its work items, as the writer and
+/// `validate` do. A write without a work item still needs the declaration.
+fn check_dataset(root: &Path, repo: &str, task_ids: &[String]) -> Result<(), CliError> {
     let datasets = Datasets::load(root).map_err(CliError::Validation)?;
-    match work_item_violation(datasets.as_ref(), repo, task_id) {
+    let violation = dataset_violation(datasets.as_ref(), repo).or_else(|| {
+        task_ids
+            .iter()
+            .find_map(|task| work_item_violation(datasets.as_ref(), repo, task))
+    });
+    match violation {
         Some(violation) => Err(CliError::Validation(violation.to_string())),
         None => Ok(()),
     }
@@ -1018,10 +1026,10 @@ fn handle_run(
                 &repos_dir(&requested),
                 &resolve_repo_name(cli.repo.as_deref(), cfg),
             )?;
-            // Refuse a work item before anything is created.
-            for task in &tasks {
-                check_dataset_work_item(&requested, &repo, task)?;
-            }
+            // Refuse an unusable path, an undeclared dataset or a work item
+            // before anything is created.
+            check_start_root(&requested)?;
+            check_dataset(&requested, &repo, &tasks)?;
             let data_repo = prepare_start_root(&requested)?;
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
@@ -1145,9 +1153,7 @@ fn handle_run(
             if cli.json {
                 require_utf8_path(&target.root, "数据仓")?;
             }
-            for task in &tasks {
-                check_dataset_work_item(&target.root, &target.repo, task)?;
-            }
+            check_dataset(&target.root, &target.repo, &tasks)?;
             let events: Vec<EventEnvelope> = tasks
                 .iter()
                 .map(|task| task_linked(&target.id, task))
@@ -1414,8 +1420,8 @@ fn canonical_root(path: &Path) -> Result<PathBuf, CliError> {
         .map_err(|err| format!("无法核对数据仓目录 {}: {err}", path.display()).into())
 }
 
-/// 起点和活动指针使用规范路径。已有目录的别名本身无需写入 JSON。
-fn prepare_start_root(path: &Path) -> Result<PathBuf, CliError> {
+/// 不创建任何目录，先核对起点的规范路径能否写入 JSON。
+fn check_start_root(path: &Path) -> Result<(), CliError> {
     // 新目录尚不能 canonicalize。先核对已有祖先解析后的路径和待创建的后缀。
     let mut ancestor = path;
     while !ancestor
@@ -1426,16 +1432,23 @@ fn prepare_start_root(path: &Path) -> Result<PathBuf, CliError> {
             .parent()
             .ok_or_else(|| format!("找不到数据仓所在目录 {}", path.display()))?;
     }
-    if ancestor != path {
-        let suffix = path.strip_prefix(ancestor).map_err(|err| err.to_string())?;
-        // .. 可能返回已有目录并经过另一个符号链接，只能在解析完毕后判断。
-        if !suffix
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            require_utf8_path(&canonical_root(ancestor)?.join(suffix), "数据仓")?;
-        }
+    if ancestor == path {
+        return require_utf8_path(&canonical_root(path)?, "数据仓");
     }
+    let suffix = path.strip_prefix(ancestor).map_err(|err| err.to_string())?;
+    // .. 可能返回已有目录并经过另一个符号链接，只能在解析完毕后判断。
+    if !suffix
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        require_utf8_path(&canonical_root(ancestor)?.join(suffix), "数据仓")?;
+    }
+    Ok(())
+}
+
+/// 起点和活动指针使用规范路径。已有目录的别名本身无需写入 JSON。
+fn prepare_start_root(path: &Path) -> Result<PathBuf, CliError> {
+    check_start_root(path)?;
     fs::create_dir_all(path)
         .map_err(|err| format!("创建数据仓目录 {} 失败: {err}", path.display()))?;
     let root = canonical_root(path)?;
@@ -2276,9 +2289,7 @@ fn handle_sync(
             if cli.json {
                 require_utf8_path(&data_repo, "数据仓")?;
             }
-            if let Some(task) = &task {
-                check_dataset_work_item(&data_repo, &repo, task)?;
-            }
+            check_dataset(&data_repo, &repo, task.as_slice())?;
             let repo_dir = git_repo.unwrap_or_else(|| cwd.to_path_buf());
             let pr_commits = read_git_commits(&repo_dir, &pr_range)?;
             let main_commits = read_git_commits(&repo_dir, &main_range)?;
@@ -2327,7 +2338,7 @@ fn handle_sync(
             if cli.json {
                 require_utf8_path(&data_repo, "数据仓")?;
             }
-            check_dataset_work_item(&data_repo, &repo, &task)?;
+            check_dataset(&data_repo, &repo, std::slice::from_ref(&task))?;
             let record = TaskClosureRecord {
                 schema_version: SCHEMA_VERSION,
                 repo: repo.clone(),

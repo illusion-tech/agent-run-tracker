@@ -385,6 +385,7 @@ fn rebuild_accepts_a_native_source_with_a_separate_output() {
 fn summary_accepts_a_native_cache_path_that_it_does_not_return() {
     let cwd = temp_dir("summary-native-cache");
     super::run_git(&cwd, &["init", "--template=", "-b", "main"]);
+    super::declare_datasets(&cwd.join("records"));
     let start = command(&cwd)
         .args([
             "--data-repo",
@@ -424,10 +425,19 @@ fn start_saves_the_utf8_destination_of_a_native_alias() {
     symlink(&root, &alias).unwrap();
 
     for suffix in ["", "new/child"] {
+        // A Run needs a dataset that its data repository declares.
+        super::declare_datasets(&root.join(suffix));
         let requested = alias.join(suffix);
         let out = command(&cwd)
             .env("ART_DATA_REPO", &requested)
-            .args(["run", "start", "--harness", "openai/codex/cli"])
+            .args([
+                "run",
+                "start",
+                "--harness",
+                "openai/codex/cli",
+                "--task",
+                "gh:illusion-tech/laneflow#1",
+            ])
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");

@@ -38,7 +38,7 @@ use crate::schema::{
     EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, PrSyncRecord, TaskClosureRecord,
 };
 use crate::store::parse_pr_source;
-use crate::work_item::{Datasets, work_item_violation};
+use crate::work_item::{Datasets, dataset_violation, work_item_violation};
 
 /// Why a write did not happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,16 +363,12 @@ impl<'r> RunTxn<'r> {
     /// a recorded fact, or claims what another Run holds.
     pub fn stage(&mut self, events: &[EventEnvelope]) -> Result<StageReport, WriteError> {
         let open = &self.run;
-        // A work item belongs to the repository that the data repository
-        // declares for the dataset.
-        let links = events
-            .iter()
-            .any(|event| matches!(event.payload, EventPayload::TaskLinked { .. }));
-        let datasets = if links {
-            Datasets::load(&open.root).map_err(WriteError::Validation)?
-        } else {
-            None
-        };
+        // Only a declared dataset takes records, and a work item belongs to
+        // the repository that the declaration names for it.
+        let datasets = Datasets::load(&open.root).map_err(WriteError::Validation)?;
+        if let Some(violation) = dataset_violation(datasets.as_ref(), &open.repo) {
+            return Err(WriteError::Validation(violation.to_string()));
+        }
         for (idx, event) in events.iter().enumerate() {
             let mut violations = record_violations(event);
             if let EventPayload::TaskLinked { task_id } = &event.payload {

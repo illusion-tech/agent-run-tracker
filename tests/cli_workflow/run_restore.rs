@@ -21,6 +21,11 @@ impl Cli {
         let root = temp_dir("run-restore");
         init_empty_repo(&root);
         super::support::declare_repository(&root.join("data"), "demo", "gh:illusion-tech/laneflow");
+        super::support::declare_repository(
+            &root.join("data"),
+            "other",
+            "gh:illusion-tech/laneflow",
+        );
         Self { root }
     }
 

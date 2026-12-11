@@ -60,11 +60,12 @@ are described on their GitHub Release pages.
   (`shared_runs`) and once in `art report summary`.
 - **Dataset declaration.** A data repository declares in
   `data/v1/datasets.json` the repository whose work items each dataset
-  records. Every writer, `art sync pr --task`, `art sync task` and
-  `art validate` refuse a malformed work item (`invalid_work_item`), one of
-  another repository (`work_item_elsewhere`) and a dataset without a
-  declaration (`dataset_undeclared`). `art validate --base` treats a change
-  to the declaration as no appended data (`datasets_changed`).
+  records. Every writer, `art sync pr`, `art sync task` and `art validate`
+  refuse a malformed work item (`invalid_work_item`) and one of another
+  repository (`work_item_elsewhere`). A dataset without a declaration
+  takes no record, with or without a work item (`dataset_undeclared`).
+  `art validate --base` treats a change to the declaration as no appended
+  data (`datasets_changed`).
 
 ### Upgrading
 
@@ -82,7 +83,8 @@ are described on their GitHub Release pages.
   takes version 3, `run_started` loses `session_id` and `task_id`, and a
   former `task_id` becomes one `task_linked` record. ART ships no
   converter. Add `data/v1/datasets.json` to the data repository at the same
-  time.
+  time: ART writes nothing to a dataset that it does not declare, so a
+  new data repository needs it before its first Run.
 - `art run start` and `art run restore` no longer take `--session`: the
   harness session of a Run's records is their source anchor. `run restore`
   requires at least one `--task`. The worktree pointer no longer stores a

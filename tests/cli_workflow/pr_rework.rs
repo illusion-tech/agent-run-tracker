@@ -39,11 +39,15 @@ fn init_git(root: &Path) {
         "Org/Demo",
         "org/runs",
         "org/prs",
+        "org/tasks",
+        "org/roads",
         "org/PRS",
         "org/RUNS",
         "org/TASKS",
         "LaneFlow",
+        "laneflow",
         "core",
+        "org/core",
         "mobile",
         "other",
     ] {
@@ -475,12 +479,13 @@ fn section_links_to_a_data_repo_archive_survive_reads_and_backfill() {
         ],
     );
     art(&root, &["run", "end", "--status", "succeeded"]);
+    // run_started, task_linked and run_ended.
     let validation = json_in(&root, "demo", &["--json", "validate"]);
     assert_eq!(validation["files_checked"], 3);
-    assert_eq!(validation["events_checked"], 2);
+    assert_eq!(validation["events_checked"], 3);
     assert_eq!(
         json_in(&root, "demo", &["--json", "sync", "rebuild"])["events_ingested"],
-        2
+        3
     );
     let summary = json_in(&root, "demo", &["--json", "report", "summary"]);
     assert_eq!(summary["total_runs"], 1);

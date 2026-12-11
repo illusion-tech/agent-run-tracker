@@ -175,6 +175,45 @@ fn a_shared_run_counts_whole_for_each_work_item_and_once_in_total() {
     assert_eq!(summary["total_runs"], 2);
     assert_eq!(summary["total_tasks"], 2);
 
+    // One cache that reports one dataset after another holds the links of
+    // the dataset it reports only.
+    let db = cli.root.join("reports.sqlite");
+    let db = db.to_str().unwrap();
+    let other = "gh:illusion-tech/laneflow#3";
+    let started = cli.art_in(
+        "laneflow",
+        &[
+            "run",
+            "start",
+            "--harness",
+            "openai/codex/cli",
+            "--task",
+            other,
+        ],
+    );
+    assert!(started.status.success(), "{started:?}");
+    let ended = cli.art_in("laneflow", &["run", "end", "--status", "succeeded"]);
+    assert!(ended.status.success(), "{ended:?}");
+    for (repo, runs, tasks) in [("demo", 2, 2), ("laneflow", 1, 1), ("demo", 2, 2)] {
+        let out = cli.art_in(repo, &["report", "summary", "--db", db]);
+        assert!(out.status.success(), "{out:?}");
+        let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            (
+                summary["total_runs"].clone(),
+                summary["total_tasks"].clone()
+            ),
+            (json!(runs), json!(tasks)),
+            "{repo}"
+        );
+    }
+    let out = cli.art_in("laneflow", &["run", "list", "--task", A, "--db", db]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!([])
+    );
+
     for args in [
         &["run", "list", "--task", "demo#1"][..],
         &["report", "task", "1"],
@@ -224,6 +263,26 @@ fn writes_take_only_work_items_of_the_declared_repository() {
         assert!(!cli.root.join(".git/art/active-run.json").exists());
         assert!(!cli.data().join("data/v1/repos").exists(), "{repo} {task}");
     }
+    // An undeclared dataset takes no record without a work item either.
+    let out = cli.art_in("other", &["run", "start", "--harness", "openai/codex/cli"]);
+    let (exit, error) = refused(&out);
+    assert_eq!(exit, Some(2), "{out:?}");
+    assert!(error.contains("(dataset_undeclared)"), "{error}");
+    assert!(!cli.root.join(".git/art/active-run.json").exists());
+    let untasked_pr = [
+        "sync",
+        "pr",
+        "--pr-range",
+        "HEAD..HEAD",
+        "--main-range",
+        "HEAD..HEAD",
+        "--pr",
+        "7",
+    ];
+    let (exit, error) = refused(&cli.art_in("other", &untasked_pr));
+    assert_eq!(exit, Some(2));
+    assert!(error.contains("(dataset_undeclared)"), "{error}");
+    assert!(!cli.data().join("data/v1/repos").exists());
 
     let sync_pr = [
         "sync",

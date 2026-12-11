@@ -56,6 +56,7 @@ fn start_refuses_unregistered_harnesses_and_only_names_candidates() {
         assert!(!cwd.join(".git/art/active-run.json").exists());
         assert!(!cwd.join("records").exists());
     }
+    super::declare_datasets(&cwd.join("records"));
     let out = command(&cwd)
         .args(["run", "start", "--harness", "minimax/minimax-code/desktop"])
         .output()
