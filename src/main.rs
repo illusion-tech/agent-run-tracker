@@ -584,13 +584,13 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `>= since_ms` 的请求。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `>= since_ms` 的请求。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `<= until_ms` 的请求。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `<= until_ms` 的请求。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录、Antigravity 日志或 ZCode 会话，与导入时一致。
+        /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录或 OTel 日志、Antigravity 日志、MiniMax Code 会话或 ZCode 会话，与导入时一致。
         #[arg(long, default_value_t = false)]
         finalize: bool,
     },

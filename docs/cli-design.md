@@ -305,40 +305,42 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 ### Log Ingestion (`art ingest`)
 
-- `art ingest codex --file <PATH> [--run <RUN_ID>] [--execution-id <ID>] [--producer-id <ID>] [--counter-start <STR>] [--source-anchor <ID>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
-- `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--since-ms` and `--until-ms` select requests by their start point, both inclusive; replies, tools and their results follow the start. Preview and import report `pending_requests` and `pending_tools`, the selected requests and tools not yet published ([Range import](sources/ranges.md)). Step bounds are rejected.
-- `art ingest claude-code-otel --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <SESSION_ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - Reads a file of OTLP/JSON log lines that a local receiver wrote. `--source-anchor` names the `session.id` to import and is required when the file holds several sessions. Bounds select requests by their `event.timestamp`; a tool follows the request it names. Preview and import report `pending_tools` and the diagnostics `skipped_signal_lines`, `suspected_lost_events`, `unidentified_requests` and `orphan_tools` ([Claude Code OTel logs](sources/claude_code_otlp.md)).
-- `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). The producer ID is provenance only: it never enters an event identity or counter stream, and a replay under another producer is a duplicate.
-  - `--source-anchor` names the upstream conversation, thread or session when the log does not. Event identity derives from that anchor (published only as a digest) or from native event IDs, so importing a copy from another path or machine is idempotent. An anchor that contradicts the log fails validation.
-  - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk. A replay compares upstream facts only: the producer is ignored, and a record without an anchor matches the same record with one.
-  - Each record belongs to one Run in the whole data repo, and so does each upstream message of a per-request delta. A record or message already present in another Run, in any business repo, fails with `record_owned_by_other_run`. A Run has one file: a write that would create a Run file while a file of the same Run exists in another business repo or month fails with `run_recorded_elsewhere`, so check `--repo` and `--year-month` with an explicit `--run`. Library writers follow the same checks.
-  - All writes hold the data-repo ingest lock `<data-repo>/.art/ingest.lock`, an operating-system file lock that a crashed process releases automatically. A second import waits up to 30 seconds and then fails. Claims of other Runs are checked against the rebuildable local catalog `.art/catalog.sqlite`, which reparses only Run files that changed; a write fails when part of the data repository cannot be read. A Run started by the CLI keeps its locks until the active Run pointer is published or the new file is withdrawn. The `.art/` directory ignores itself and is never published.
-  - A Run file with events of an earlier `schema_version` fails with `unsupported_schema_version` before any write and in `sync rebuild`. Convert v2 records as [architecture section 6.7](architecture.md#67-schema-version-and-existing-data) describes; collect a v1 Run again from its private log.
-  - Adapter input problems (missing or contradicting anchors, a missing `--execution-id`, unparsable records) exit `2` with `kind = validation`; unreadable files exit `1` with `kind = runtime`.
-- `art ingest mcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--since-ms` and `--until-ms` select requests by their creation time (`message.timestamp`), both inclusive; the tool calls a selected request announced follow it, even when their result lies beyond the upper bound. The log holds no reply-completion time, so a window drawn around a reply selects nothing. Preview and import report `pending_tools`, the announced calls that have no result yet. Step bounds are rejected.
-  - The session anchor is the `sessionId` of the session `manifest.json` next to the log; an anchor that contradicts it fails validation. Records publish no anchor: identity does not depend on the session.
-  - Every record is keyed by the upstream ID that survives a rewrite of the history — a request by its `responseId`, a tool by its `toolCallId`, a child call by its own ID — so a log that grows, is rebuilt by compaction or is inherited by a fork keeps the identity of the records already imported. A reply without a `responseId` fails validation with `missing_response_id`, and two replies with one `responseId` with `duplicate_response_id`.
-- `art ingest zcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - Reads the usage tables of a ZCode session store (`<data-dir>/db/db.sqlite`), opened read-only in one read transaction, for sessions written by engine 0.16.9 or later; [the page of the source](sources/zcode_session_store.md) states recognition, the engine range and the mapping. `--source-anchor` names the `session.id` to import and is required (`missing_source_anchor`); only its digest is published. A file that is no such store fails with `unsupported_zcode_store`, a session of an older engine with `unsupported_engine_version`, and a row that cannot be read as the contract maps it with `invalid_zcode_row`.
-  - `--since-ms` and `--until-ms` select whole turns by the time of the prompt that began each, both inclusive; every request and tool call of a selected turn follows it, and a request with no turn is selected by its own start. An open turn has no start point until the engine ends it: nothing of it is published while the session may still grow, and `--finalize` takes the earliest `started_at` among its rows. Preview and import report `open_turns`, `pending_tools`, `unplaced_tools`, `unreconciled_turns` and `question_wait_ms`. Step bounds are rejected.
-  - Every record is keyed by the upstream ID alone, a request by its `logical_request_id` with `attempt_index` and a tool call by its `tool_call_id`, so a record belongs to one Run in the whole data repository. A request whose `computed_total_tokens` differs from input plus output fails validation with `zcode_usage_mismatch`, and a tool call whose `duration_ms` exceeds its span with `tool_duration_exceeds_span`.
+Each command reads the file of one source into `--run <RUN_ID>` or the
+active Run of the worktree. The page of the source states what the command
+reads, what its bounds select and what preview and import report.
+
+- `art ingest codex --file <PATH> [--run <RUN_ID>] [--execution-id <ID>] [--producer-id <ID>] [--counter-start <STR>] [--source-anchor <ID>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]` reads the logs of [Codex CLI](sources/codex_cli_jsonl.md) and of [Codex Desktop](sources/codex_desktop_jsonl.md).
+- `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads a [Claude Code session transcript](sources/claude_code_transcript.md).
+- `art ingest claude-code-otel --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <SESSION_ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads the [OTel logs of Claude Code](sources/claude_code_otlp.md).
+- `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads an [Antigravity transcript](sources/antigravity_transcript.md).
+- `art ingest mcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads a [MiniMax Code session log](sources/minimax_code_session_jsonl.md).
+- `art ingest zcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads the usage tables of a [ZCode session store](sources/zcode_session_store.md); `--source-anchor` names the session and is required.
 - `art ingest inspect <codex|claude-code|claude-code-otel|antigravity|mcode|zcode> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
 
 Both Codex commands identify the `source`. A nonempty unrecognized or mixed
 log fails validation with exit code 2. A recognized log with no completed
-events can succeed. Desktop supports inclusive ordinal bounds and
-`--finalize`. The CLI format rejects these options and uses `--execution-id`
-and `--counter-start`. Antigravity uses step/time bounds. Claude Code uses
-inclusive time bounds on the start of each request; see
-[Range import](sources/ranges.md). MiniMax Code uses inclusive time
-bounds on the creation time of each request. ZCode uses inclusive time
-bounds on the start of each turn.
-See [Desktop import and replay](sources/codex_desktop_jsonl.md) for the range,
-baseline and pending-tool rules.
+events can succeed. The CLI format rejects the range options and uses
+`--execution-id` and `--counter-start`.
+
+`--since-ms` and `--until-ms` are inclusive time bounds in milliseconds that
+select whole units, as [Range import](sources/ranges.md) states: a request
+for the transcript, the OTel logs and MiniMax Code, a turn for ZCode, and a
+request group by `PLANNER_RESPONSE.created_at_ms` for Antigravity, which
+also takes the step bounds `--from-step` and `--to-step`. Codex Desktop takes
+inclusive ordinal bounds and rejects the others, and step bounds are
+rejected by every command but Antigravity. See
+[Desktop import and replay](sources/codex_desktop_jsonl.md) for the range,
+baseline and pending-tool rules of Codex Desktop.
+
+Every import:
+
+- `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). The producer ID is provenance only: it never enters an event identity or counter stream, and a replay under another producer is a duplicate.
+- `--source-anchor` names the upstream conversation, thread or session when the log does not. Event identity derives from that anchor (published only as a digest) or from native event IDs, so importing a copy from another path or machine is idempotent. An anchor that contradicts the log fails validation.
+- Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk. A replay compares upstream facts only: the producer is ignored, and a record without an anchor matches the same record with one.
+- Each record belongs to one Run in the whole data repo, and so does each upstream message of a per-request delta. A record or message already present in another Run, in any business repo, fails with `record_owned_by_other_run`. A Run has one file: a write that would create a Run file while a file of the same Run exists in another business repo or month fails with `run_recorded_elsewhere`, so check `--repo` and `--year-month` with an explicit `--run`. Library writers follow the same checks.
+- All writes hold the data-repo ingest lock `<data-repo>/.art/ingest.lock`, an operating-system file lock that a crashed process releases automatically. A second import waits up to 30 seconds and then fails. Claims of other Runs are checked against the rebuildable local catalog `.art/catalog.sqlite`, which reparses only Run files that changed; a write fails when part of the data repository cannot be read. A Run started by the CLI keeps its locks until the active Run pointer is published or the new file is withdrawn. The `.art/` directory ignores itself and is never published.
+- A Run file with events of an earlier `schema_version` fails with `unsupported_schema_version` before any write and in `sync rebuild`. Convert v2 records as [architecture section 6.7](architecture.md#67-schema-version-and-existing-data) describes; collect a v1 Run again from its private log.
+- Adapter input problems (missing or contradicting anchors, a missing `--execution-id`, unparsable records) exit `2` with `kind = validation`; unreadable files exit `1` with `kind = runtime`.
 
 ### Synchronization (`art sync`)
 
@@ -438,7 +440,7 @@ With `--json`, application errors have a `kind` of `runtime` or `validation`
 on stderr. Argument parsing can fail before JSON handling. Check the diagnostic
 locally and stop publication on any error.
 
-## 6. Deferred to v0.3
+## 6. Not built
 
 - `art wrap -- <CMD>...`: Automatic subprocess wrapper that starts/ends a run and ingests child harness output on exit.
 - `art listen-otel`: Local OTLP/HTTP collector endpoint for real-time streaming from OTel-capable harnesses.
