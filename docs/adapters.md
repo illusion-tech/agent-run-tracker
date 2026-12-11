@@ -912,14 +912,16 @@ records rotate after a few files, and its event log keeps seven days. It
 keeps one SQLite database per user, `<data-dir>/db/db.sqlite`, which the
 engine writes while a session runs. An import opens it read-only, in one
 read transaction, so that the selection, the reconciliation and the records
-it publishes are one state of the store. Four tables hold usage, and the
-adapter queries no other table and no column outside this list:
+it publishes are one state of the store. One state is not a settled one:
+whether a row may still change is judged by its turn (Completion). Four
+tables hold usage, and the adapter queries no other table and no
+column outside this list:
 
 | Table | One row is | Columns read |
 | --- | --- | --- |
 | `session` | one session | `id`, `version` |
 | `turn_usage` | one turn, written when the turn ends | `session_id`, `turn_id`, `status`, `started_at`, `model_request_count`, `tool_call_count`, `input_tokens`, `output_tokens` |
-| `model_usage` | one logical request | `session_id`, `turn_id`, `logical_request_id`, `query_source`, `model_id`, `variant`, `status`, `started_at`, `completed_at`, `duration_ms`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `computed_total_tokens`, `provider_total_tokens`, `retry_count` |
+| `model_usage` | one attempt of a logical request | `session_id`, `turn_id`, `logical_request_id`, `attempt_index`, `query_source`, `model_id`, `variant`, `status`, `started_at`, `completed_at`, `duration_ms`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `computed_total_tokens`, `provider_total_tokens`, `retry_count` |
 | `tool_usage` | one tool call | `session_id`, `turn_id`, `tool_call_id`, `tool_name`, `side_effect_scope`, `status`, `error_type`, `started_at`, `completed_at`, `duration_ms` |
 
 A turn is one user prompt and everything the engine did for it. Times are
@@ -969,21 +971,24 @@ such as a child that ended before it sent one, publishes nothing.
 
 | Native evidence | Stored data |
 | --- | --- |
-| `model_usage` row | One request, keyed by `logical_request_id`, which is also `native_event_id`; no `native_message_id`. `started_at` and `completed_at` are its start and end, and `duration_ms` is `request_latency_ms`. `model_id` is `raw_model_id`, as written. `scope` is `run_self`, `metric_mode` is a delta, and there is no counter stream. The store states no cost, so `cost_usd` and `cost_basis` stay `null`. |
+| `model_usage` row | One attempt of a logical request. `native_event_id` is its `logical_request_id`, a `#` and its `attempt_index`; there is no `native_message_id`. `started_at` and `completed_at` are its start and end, and `duration_ms` is `request_latency_ms`. `model_id` is `raw_model_id`, as written. `scope` is `run_self`, `metric_mode` is a delta, and there is no counter stream. The store states no cost, so `cost_usd` and `cost_basis` stay `null`. |
 | `model_usage` row with `variant` | `variant` is `requested_effort`, as written: the word depends on the model family, `max` and `low` for GLM and `enabled` and `disabled` for the thinking switch of LongCat. `configured_effort` and `reported_effort` stay `null`. |
-| `model_usage` row with `status` `cancelled` or `error` | A request with status `cancelled` or `failed` and unknown usage (`gap_reason = "missing_usage"`): the engine stores zero tokens for a request that did not complete, which states nothing. Its times are kept. |
+| `model_usage` row with `status` `cancelled` or `error` and every token count zero | A request with status `cancelled` or `failed` and unknown usage (`gap_reason = "missing_usage"`): the engine stores zero for an attempt whose provider sent no usage, which states nothing. Its times are kept. The 61 cancelled and 33 error requests of the measured stores are all such. |
+| `model_usage` row with `status` `cancelled` or `error` and a token count above zero | A request with status `cancelled` or `failed` and the usage its row states. The engine keeps the usage a provider sends with a failed response and counts it in the turn's total, so it has the standing of the usage of a completed request. No measured row is such. |
 | `model_usage` row with `status` `completed` and every token count zero | A request with status `succeeded` and unknown usage (`missing_usage`). A completed request always reads its prompt; the four such rows of the measured stores all state the `finish_reason` `other`, a column the adapter does not read. |
 | `model_usage` row in a status the contract does not name | A request with status `incomplete`, no usage and the gap `unknown_request_status`. |
 | `tool_usage` row | One tool call, keyed by `tool_call_id`, which is also `native_event_id` and `native_item_id`. `completed_at` is its end, and its start is `duration_ms` earlier (Timing). `request_id` and `parent_tool_call_id` stay `null`: the store links a call to its turn and to no request. `tool_name` as written, `attempt_count = 1`, since the store states no retry of a tool. |
 | `tool_usage` row with `status` `running` | Pending while the session may still grow; `--finalize` publishes it with status `unknown` and no times (Ranges). |
 | `tool_usage` row in any other status | `completed` is `succeeded`. `error` records by `error_type`: `tool_timeout` as `timed_out`; `tool_cancelled` and `permission_denied` as `cancelled`, since the call was called off or refused before it ran; anything else as `failed`. A status the contract does not name is `unknown`, with the gap `unknown_tool_status`. |
 
-- **Identity**: a record is keyed by its upstream ID alone, a request by its
-  `logical_request_id` and a tool call by its `tool_call_id`. Neither the
-  session anchor nor the turn takes part. Both IDs are unique across
-  sessions in the measured stores, 17,765 call IDs and 15,623 request IDs,
-  none twice and none in two sessions, and the store copies no row from one
-  session into another. An ID is therefore one record in the whole data
+- **Identity**: a record is keyed by its upstream ID alone, a request by
+  its `logical_request_id` with `attempt_index` and a tool call by its
+  `tool_call_id`. Neither the session anchor nor the turn takes part.
+  Both IDs are unique across sessions in the measured stores, 17,765
+  call IDs and 15,623 request IDs, none twice and none in two sessions,
+  and the store copies no row from one session into another. On every
+  measured row `attempt_index` is 0 and a logical request holds one row
+  (Retries). An ID is therefore one record in the whole data
   repository: a record belongs to one Run only, and a record owned by
   another Run is refused (`record_owned_by_other_run`).
 - **Query source**: `query_source` is not mapped. Every request counts,
@@ -992,12 +997,18 @@ such as a child that ended before it sent one, publishes nothing.
   the session title (`session_title`) sent it. The last two are no part of
   a turn's total in `turn_usage`, but they carry a `turn_id` and follow
   their turn like any request. The measured stores hold 45 title calls and
-  13 compactions beside 15,596 other requests.
-- **Retries**: one row is one logical request. The engine retries a failed
-  attempt on its own and counts the attempts in `retry_count`; it keeps no
-  record of an attempt, `attempt_index` being always 0. The request's usage
-  is what the engine states for the call as a whole, and its start is that
-  of the logical request. `retry_count` is not published.
+  13 compactions beside 15,596 other requests. The engine sends a title
+  call once its turn has ended, which is why it always arrives late.
+- **Retries**: a row is one attempt of a logical request. The engine
+  retries an attempt that failed inside a request and counts the
+  attempts in `retry_count`, without a row for each: `attempt_index` is
+  0 on every row of the measured stores, and each of their 15,623
+  logical requests holds one row. One path keeps attempts apart. A
+  compaction whose prompt does not fit the context window is sent again
+  as the same logical request with `attempt_index` raised, so the
+  attempt that failed and the one that succeeded are two rows, each with
+  a status, times and usage of its own, and two records. The start of
+  each is that of its attempt. `retry_count` is not published.
 - **Usage**: `input_tokens` is the prompt as the engine normalized it,
   cache reads included, and maps to `input_tokens`; `cache_read_input_tokens`
   and `output_tokens` keep their names. `uncached_input_tokens` stays
@@ -1027,7 +1038,12 @@ such as a child that ended before it sent one, publishes nothing.
   `AskUserQuestion` runs 5 ms and waits 44 s at the median, and in the two
   guarded sessions it exceeds 10 s for 53 of 847 calls. The record takes
   `completed_at` as its end and `duration_ms` as its duration, so a wait
-  never counts as tool time. A selected call whose `duration_ms` exceeds
+  never counts as tool time. `completed_at` is taken once the output is
+  serialized and the hooks that follow a call have run, so the start is
+  late by that time: over 17,668 completed calls read the same day it is
+  0 ms at the median, 1 ms at the 99th percentile and 43 ms at most. A
+  hook that runs longer moves the start by as much, and the store does
+  not measure it. A selected call whose `duration_ms` exceeds
   its span fails the import before writes with
   `tool_duration_exceeds_span`. The wait itself is not published: preview
   and import report the time `AskUserQuestion` calls waited for an answer
@@ -1054,10 +1070,19 @@ such as a child that ended before it sent one, publishes nothing.
   waited for the subagent when it waited, and a few hundred milliseconds
   when it did not: of 39 measured calls, 19 waited. The subagent's own
   requests and tool calls are records of its session and of its Run.
-- **Completion**: every request row of the measured stores states an end,
-  `completed`, `cancelled` or `error`: the engine writes the row when the
-  request ends and does not rewrite it. A request is therefore complete
-  when it is read, and only a tool call still `running` is pending.
+- **Completion**: the rows of a turn are settled when the engine ends it
+  and writes its `turn_usage` row. Until then it may rewrite them. A
+  compaction request that failed because its media was too large for the
+  provider is sent again under the same row, which then states the
+  second attempt: its status, times and usage replace those of the
+  first. A tool call that has ended is written once more when the last
+  call of its batch has ended, with its running time and possibly
+  another status. No row of a turn is rewritten after the turn's row. In
+  the measured stores no request and no tool call of an ended turn ends
+  after the turn, except a call that writes the session title, which the
+  engine sends once the turn has ended and writes once. A turn is
+  therefore published when it has ended, and an open turn is pending
+  (Ranges).
 - **Duplicates**: records with the same identity and the same content are
   one record, and different content under one identity fails before writes
   with `conflicting_record`.
@@ -1098,6 +1123,9 @@ engines 0.16.3 to 0.18.4, with request rows from 2026-10-14 on.
 | Rows with cache creation above zero | 0 |
 | Rows with reasoning tokens above zero | 838, all `LongCat-2.5` |
 | Requests that ended `completed` with every token count zero | 4 |
+| Requests with `attempt_index` above zero | 0 |
+| Requests and tool calls of an ended turn that end after it | 45 title calls, and no other |
+| Time between the end of a tool's own running time and its `completed_at`, at most | 43 ms |
 
 #### Ranges
 
@@ -1113,14 +1141,17 @@ alike. The unit is a turn.
   completed one and the start of 2,364 of 17,820 calls, the longest such
   interval being 43 hours.
 - **Start point**: a turn's start point is the `started_at` of its
-  `turn_usage` row, the time of the user prompt that began it. A turn with
-  no such row yet takes the earliest `started_at` among its requests. In
-  the measured stores the prompt precedes the first request of its turn by
-  50 ms at the median and by 8.2 s at most, and no request of a turn starts
-  after the next turn of its session begins. A bound that falls inside a
-  turn therefore selects the whole turn or none of it: the turn belongs to
-  the Run whose range holds its start, whatever the time of its later
-  records.
+  `turn_usage` row, the time of the user prompt that began it. The
+  engine writes the row when the turn ends. Until then the turn has no
+  start point: its first request starts after the prompt, by 50 ms at
+  the median and by 8.2 s at most in the measured stores, so a turn
+  ranged by the start of its first request would move to another Run
+  once it ended. An open turn is therefore pending, and `--finalize`
+  takes for it the earliest `started_at` among its requests (Pending
+  records). No request of a turn starts after the next turn of its
+  session begins. A bound that falls inside a turn therefore selects the
+  whole turn or none of it: the turn belongs to the Run whose range
+  holds its start, whatever the time of its later records.
 - **The whole session is read, the selection is written**: recognition, the
   supported engine range, the session, the reconciliation and the links
   between rows are judged on the whole session as for an import without
@@ -1129,21 +1160,27 @@ alike. The unit is a turn.
   the whole import gives. The checks of the write, duplicates in the target
   Run and records owned by another Run (`record_owned_by_other_run`), apply
   only to the records this import publishes.
-- **Pending records**: a tool call whose `status` is `running` stays
-  pending while the session may still grow, so that a replay never changes
-  an already published record. `--finalize` states that the selected
-  session will send no more requests, and publishes it with status
-  `unknown` and no times. Preview and import report the selected calls
-  still pending as `pending_tools`.
-- **Turns still open**: a turn with no `turn_usage` row has not ended. The
-  records it holds so far are published like any other, and a later import
-  of the same range publishes the rest; importing the range of a Run that
-  has ended names it with `--run`. Such a turn counts in `open_turns` until
-  the engine ends it. Nothing is declared at `art run end` for it: the
-  Run's totals are lower bounds in any case (`transcript_unrecorded_calls`).
-- **Collecting a range again**: the target Run is chosen as for any import,
-  by `--run` or the active Run of the worktree, never by the range.
-  Adjacent Runs of one session use bounds that do not overlap.
+- **Pending records**: a turn with no `turn_usage` row has not ended,
+  and nothing it holds is published while the session may still grow,
+  however complete its rows look: the turn has no start point yet and
+  the engine may still rewrite its rows (Completion). `--finalize`
+  states that the selected session will send no more requests. It
+  publishes what each open turn holds, with the earliest `started_at`
+  among its requests as the turn's start point, and a tool call still
+  `running` with status `unknown` and no times. Before then preview and
+  import count the selected turns still open as `open_turns` and the
+  selected calls still `running` as `pending_tools`. Nothing is declared
+  at `art run end` for them: the Run's totals are lower bounds in any
+  case (`transcript_unrecorded_calls`).
+- **Collecting a range again**: the target Run is chosen as for any
+  import, by `--run` or the active Run of the worktree, never by the
+  range; importing the range of a Run that has ended names it with
+  `--run`. Adjacent Runs of one session use bounds that do not overlap.
+  A later import of the same range publishes what was pending: the turns
+  that have ended since, and a call that writes a session title, which
+  the engine sends after its turn has ended. A turn is open while it
+  runs, whatever process reads the store, so a turn still running at an
+  import is published by the next one.
 
 #### Coverage proof
 
@@ -1160,10 +1197,16 @@ and requires:
 - a turn with no request row, a turn with one row missing and a turn whose
   rows add up to less than its total, each to be counted in
   `unreconciled_turns`;
-- a cancelled request, an error request and a zero-token request to carry
-  `missing_usage` and no usage field;
+- a cancelled request, an error request and a completed request, each
+  with every token count zero, to carry `missing_usage` and no usage
+  field, and a failed request with a token count above zero to publish
+  that usage;
 - a tool call whose span holds a wait to publish its own running time
   only;
+- a compaction request whose first attempt failed and whose second
+  succeeded, as two records;
+- an open turn to publish nothing until the engine ends it, then every
+  row of it, and once only after a replay;
 - a bound inside a turn to select the whole turn or none of it;
 - no fragment of the planted text, no session ID and no column outside the
   table above in any record.
@@ -1183,7 +1226,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 | `minimax_code_session_jsonl` | None published; the session ID in `manifest.json` only checks `--source-anchor` | Requests by `responseId`; tools by `toolCallId`; child calls by `child_tool_call_id`, else the parent call ID and index | None (delta records) | `--since-ms` / `--until-ms` by request creation time |
-| `zcode_session_store` | `session.id`, named by `--source-anchor` | Requests by `logical_request_id`; tools by `tool_call_id` | None (delta records) | `--since-ms` / `--until-ms` by turn start |
+| `zcode_session_store` | `session.id`, named by `--source-anchor` | Requests by `logical_request_id` and `attempt_index`; tools by `tool_call_id` | None (delta records) | `--since-ms` / `--until-ms` by turn start |
 
 - Codex Desktop metadata refinements become revisions of the response record.
 - Without an anchor in the log, `--source-anchor` is required.
