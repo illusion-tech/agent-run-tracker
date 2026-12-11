@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use agent_run_tracker::schema::EVENT_SCHEMA_VERSION;
+use agent_run_tracker::schema::{EVENT_SCHEMA_VERSION, EventEnvelope};
+use agent_run_tracker::write::{DataRepo, RunOpen, RunRef};
 use serde_json::{Value, json};
 
 use super::{art_bin, run_git, temp_dir};
@@ -79,6 +80,25 @@ fn write_run(data: &Path, month: &str, id: &str, commits: &str) -> PathBuf {
     let text: String = commits.chars().map(|c| line(id, c)).collect();
     fs::write(&path, text).unwrap();
     path
+}
+
+/// Add records as ART does, through its writer: the bytes already in the
+/// file stay, and each new record ends in LF.
+fn append_with_writer(data: &Path, month: &str, id: &str, commits: &str) -> PathBuf {
+    let events: Vec<EventEnvelope> = commits
+        .chars()
+        .map(|c| serde_json::from_str(line(id, c).trim_end()).unwrap())
+        .collect();
+    let repo = DataRepo::new(data);
+    let target = RunRef {
+        repo: "demo",
+        month,
+        run_id: id,
+    };
+    let mut txn = repo.begin(target, RunOpen::CreateOrAppend).unwrap();
+    txn.stage(&events).unwrap();
+    drop(txn.commit().unwrap());
+    run_path(data, month, id)
 }
 
 fn pr_path(data: &Path) -> PathBuf {
@@ -326,6 +346,57 @@ fn line_endings_converted_on_checkout_are_not_rewrites() {
             validate(&root, &["--base", &base]),
             &[(RUN, "run_record_rewritten")],
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn records_the_writer_adds_with_lf_extend_converted_line_ends() {
+    for format in FORMATS {
+        let root = repo("writer-eol", format);
+        run_git(&root, &["config", "core.autocrlf", "true"]);
+
+        // The writer creates the file with LF; after a commit it adds more.
+        // The commit leaves the LF on disk, while a checkout would write CRLF.
+        let path = append_with_writer(&root, "2026-11", RUN, "a");
+        let created = commit(&root, "create");
+        append_with_writer(&root, "2026-11", RUN, "b");
+        assert!(!fs::read(&path).unwrap().contains(&b'\r'));
+        passes(validate(&root, &["--base", &created]), &created);
+        commit(&root, "extend");
+
+        // Checked out with CRLF, the writer adds LF records, the file is
+        // committed and the writer adds another.
+        fs::remove_file(&path).unwrap();
+        run_git(&root, &["checkout", "--", "data"]);
+        assert!(fs::read_to_string(&path).unwrap().ends_with("\r\n"));
+        append_with_writer(&root, "2026-11", RUN, "c");
+        let mixed = commit(&root, "extend a CRLF checkout");
+        append_with_writer(&root, "2026-11", RUN, "d");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\r\n") && text.ends_with("}\n"), "{text:?}");
+        for base in [&created, &mixed] {
+            passes(validate(&root, &["--base", base]), base);
+        }
+
+        // A changed or removed record still fails, in either line end.
+        let crlf = |commits: &str| -> String {
+            commits
+                .chars()
+                .map(|c| line(RUN, c).replace('\n', "\r\n"))
+                .collect()
+        };
+        for text in [
+            crlf("aec"),
+            crlf("ab"),
+            "abe".chars().map(|c| line(RUN, c)).collect(),
+        ] {
+            fs::write(&path, text).unwrap();
+            fails(
+                validate(&root, &["--base", &mixed]),
+                &[(RUN, "run_record_rewritten")],
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
