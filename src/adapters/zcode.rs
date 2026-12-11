@@ -1,6 +1,6 @@
 //! ZCode 会话库适配器（adapter_version = "zcode-session-store-0.1"）。
 //!
-//! 契约见 `docs/adapters.md` 的 `zcode_session_store` 一节（#48）。
+//! 契约见 `docs/sources/zcode_session_store.md`（#48）。
 //! - 输入是 ZCode 的本地会话库 `<data-dir>/db/db.sqlite`。导入只读打开它，在一个读
 //!   事务里读完全部所需的行，识别、对账与发布的记录因此是库的同一个状态。
 //! - 只查四张表的契约列与 `schema_migration` 的 `id`；提示、消息、工具参数与结果、

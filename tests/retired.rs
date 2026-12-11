@@ -1,6 +1,7 @@
-//! Records of retired sources (adapters section 1.2): records that earlier
-//! versions wrote from Claude Code stream-json and OTel logs stay in their
-//! Run files, are never read as usage and make their Run's usage missing.
+//! Records of retired sources (`docs/sources/claude_code_transcript.md`):
+//! records that earlier versions wrote from Claude Code stream-json and OTel
+//! logs stay in their Run files, are never read as usage and make their Run's
+//! usage missing.
 //! Each record below is what the version before the session transcript
 //! adapter wrote; `RUN` names its Run.
 mod support;

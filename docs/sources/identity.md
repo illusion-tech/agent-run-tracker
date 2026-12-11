@@ -1,0 +1,38 @@
+# Schema v2 Identity Mapping
+This table applies the identity model in
+[architecture section 6](../architecture.md#6-identity-and-write-model-schema-v2).
+Identities and counter streams follow it. The sources and range import entries
+marked "new" and the summary and revision kinds are still targets.
+
+| Source | Source anchor | Record identity | Counter identity | Range import |
+| --- | --- | --- | --- | --- |
+| `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
+| `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
+| `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
+| `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
+| `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
+| `minimax_code_session_jsonl` | None published; the session ID in `manifest.json` only checks `--source-anchor` | Requests by `responseId`; tools by `toolCallId`; child calls by `child_tool_call_id`, else the parent call ID and index | None (delta records) | `--since-ms` / `--until-ms` by request creation time |
+| `zcode_session_store` | `session.id`, named by `--source-anchor` | Requests by `logical_request_id` and `attempt_index`; tools by `tool_call_id` | None (delta records) | `--since-ms` / `--until-ms` by turn start |
+
+- Codex Desktop metadata refinements become revisions of the response record.
+- Without an anchor in the log, `--source-anchor` is required.
+- A MiniMax Code record publishes no source anchor and no `native_message_id`:
+  the session ID in `manifest.json` only checks that `--source-anchor` names the
+  same session, and the identity is the upstream native ID alone, so history a
+  fork inherits matches the record of its parent session.
+- A ZCode record is keyed by its upstream ID alone and carries the digest of
+  its session as its anchor ([`zcode_session_store`](zcode_session_store.md)).
+- An identity that names a native ID binds it. A transcript request keyed
+  by `message.id` carries the same `native_message_id`; a tool keyed by its
+  `tool_use` ID carries it in `native_event_id`. A record is located by
+  logical ordinal only when the upstream log gives it no native event ID.
+- A cumulative counter's `owner_id` is its source anchor.
+- A MiniMax Code session log records the model replies of one session, not
+  every API call of the process, and a ZCode session store does not prove that
+  it holds every request, so a Run that holds their requests has the coverage
+  gap `transcript_unrecorded_calls`
+  ([`minimax_code_session_jsonl`](minimax_code_session_jsonl.md) and
+  [`zcode_session_store`](zcode_session_store.md)).
+- `claude_code_stream_json` and `claude_code_otel` are retired sources
+  ([Claude Code session transcript](claude_code_transcript.md), retired
+  sources): their records are no usage and mark their Run's usage as missing.

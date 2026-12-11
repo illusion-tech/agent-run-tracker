@@ -1,4 +1,4 @@
-//! The Claude Code session transcript source (adapters section 1.2).
+//! The Claude Code session transcript source (`docs/sources/claude_code_transcript.md`).
 mod support;
 
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;

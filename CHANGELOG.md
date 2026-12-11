@@ -66,6 +66,12 @@ are described on their GitHub Release pages.
   takes no record, with or without a work item (`dataset_undeclared`).
   `art validate --base` treats a change to the declaration as no appended
   data (`datasets_changed`).
+- **The adapter guide is split by source** (#65). Each source has a page of
+  its own under `docs/sources/`, named after its source ID, and
+  `docs/adapters.md` is the index of the sources and of the rules that hold
+  for every source. The text moved without a change; a reference to a
+  numbered section of the old guide, such as section 1.2, now leads to a
+  page.
 
 ### Upgrading
 

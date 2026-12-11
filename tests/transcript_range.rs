@@ -1,5 +1,5 @@
-//! In-place range import of Claude Code session transcripts (adapters
-//! section 1.2, Range import).
+//! In-place range import of Claude Code session transcripts
+//! (`docs/sources/claude_code_transcript.md`, Range import).
 mod support;
 
 use agent_run_tracker::adapters::claude_code::parse_claude_code_range;
