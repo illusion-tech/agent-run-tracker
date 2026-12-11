@@ -88,7 +88,7 @@ run declarations with distinct request and tool gaps for all reports.
 - **Unknown vs. zero**: Missing token fields remain `None` (`null` / `n/a`), never coerced to `0`.
 - **Usage bounds**: Each token field is a range: an exact value when the evidence proves it, and always a proven lower bound (`usage::Bounds`). Records hold only what upstream discloses; adapters never derive a field. A request whose records disclose more than its final usage keeps those values as `observed_usage`, lower bounds only, field by field. How fields constrain each other depends on the source, which declares it once (`usage::Semantics::of`):
   - **Partition** (Claude Code): input is exactly uncached input plus cache reads plus cache writes, whether or not a record discloses all three. Three exact categories force the total, the total and two exact categories force the third, and the known categories add up to a lower bound of the total.
-  - **Subsets** (Codex, Antigravity): cache reads and cache writes are parts of input that may overlap, so only the larger one bounds the total.
+  - **Subsets** (Codex, Antigravity): cache reads and cache writes are parts of input that may overlap, so only the larger one bounds the total. A source that declares nothing, such as `zcode_session_store`, follows these constraints as well (adapters section 1.5).
   - In every source reasoning output is part of output.
   - A part whose lower bound fills what its exact whole leaves it is exact: reasoning at least the exact output, a category at least the exact input total, or, in a partition, at least the total less the other categories' lower bounds.
 
