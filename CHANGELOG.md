@@ -5,7 +5,7 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.5.1
 
 ### Highlights
 
@@ -34,6 +34,13 @@ are described on their GitHub Release pages.
   `--dry-run` lists the files and their differences without any Git write.
   `git` and `gh` use the login the user already has, every `gh` call names
   the host of the remote, and ART reads no token.
+
+### Upgrading
+
+- 0.5.1 reads and writes the same data as 0.5.0, so a data repository
+  and its writers can move to it one at a time, without converting any
+  Run. `art publish` needs `git`, and `gh` logged in to the host of the
+  remote for `--via pr`.
 
 ## 0.5.0
 
