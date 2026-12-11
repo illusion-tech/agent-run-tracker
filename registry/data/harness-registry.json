@@ -151,6 +151,20 @@
       ]
     },
     {
+      "id": "minimax/minimax-code/desktop",
+      "display_name": "MiniMax Code Desktop",
+      "sources": [
+        {
+          "url": "https://code.minimax.io/docs/code/welcome",
+          "checked_at": "2026-12-11"
+        },
+        {
+          "url": "https://code.minimax.io/docs/code/get-started/download",
+          "checked_at": "2026-12-11"
+        }
+      ]
+    },
+    {
       "id": "moonshotai/kimi-code/cli",
       "display_name": "Kimi Code CLI",
       "sources": [
@@ -456,6 +470,18 @@
       "input": "Kimi Code Web",
       "candidates": [
         "moonshotai/kimi-code/web"
+      ]
+    },
+    {
+      "input": "MiniMax Code",
+      "candidates": [
+        "minimax/minimax-code/desktop"
+      ]
+    },
+    {
+      "input": "MiniMax Code Desktop",
+      "candidates": [
+        "minimax/minimax-code/desktop"
       ]
     },
     {

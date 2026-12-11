@@ -41,6 +41,7 @@ mod harness {
         assert!(registry.check("anysphere/cursor/ide-extension").is_err());
         assert!(registry.check("deepseek/harness/desktop").is_ok());
         assert!(registry.check("deepseek/harness/cli").is_err());
+        assert!(registry.check("minimax/minimax-code/desktop").is_ok());
         for id in registry.ids() {
             assert!(registry.check(id).is_ok(), "{id}");
             assert!(registry.display_name(id).is_some(), "{id}");
@@ -247,6 +248,7 @@ mod model {
             "openai/gpt-6.1-sol",
             "xiaomi/mimo-v2.6-pro",
             "xiaomi/mimo-v2.6-pro-ultraspeed",
+            "minimax/MiniMax-M4",
         ] {
             assert!(registry.check(id).is_ok(), "{id}");
         }
