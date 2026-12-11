@@ -307,9 +307,20 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 - `art ingest codex --file <PATH> [--run <RUN_ID>] [--execution-id <ID>] [--producer-id <ID>] [--counter-start <STR>] [--source-anchor <ID>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
 - `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--since-ms` and `--until-ms` select requests by their start point, both inclusive; replies, tools and their results follow the start. Preview and import report `pending_requests` and `pending_tools`, the selected requests and tools not yet published ([Range import](adapters.md#range-import)). Step bounds are rejected.
+  - `--since-ms` and `--until-ms` select requests by their start point, both
+    inclusive; replies, tools and their results follow the start. Preview and
+    import report `pending_requests` and `pending_tools`, the selected requests
+    and tools not yet published
+    ([Range import](sources/claude_code_transcript.md#range-import)). Step
+    bounds are rejected.
 - `art ingest claude-code-otel --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <SESSION_ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - Reads a file of OTLP/JSON log lines that a local receiver wrote. `--source-anchor` names the `session.id` to import and is required when the file holds several sessions. Bounds select requests by their `event.timestamp`; a tool follows the request it names. Preview and import report `pending_tools` and the diagnostics `skipped_signal_lines`, `suspected_lost_events`, `unidentified_requests` and `orphan_tools` ([Claude Code OTel logs](adapters.md#claude-code-otel-logs)).
+  - Reads a file of OTLP/JSON log lines that a local receiver wrote.
+    `--source-anchor` names the `session.id` to import and is required when the
+    file holds several sessions. Bounds select requests by their
+    `event.timestamp`; a tool follows the request it names. Preview and import
+    report `pending_tools` and the diagnostics `skipped_signal_lines`,
+    `suspected_lost_events`, `unidentified_requests` and `orphan_tools`
+    ([Claude Code OTel logs](sources/claude_code_otlp.md)).
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
   - `--producer-id` defaults to a fresh opaque `prod_<26-char-ulid>` per `(run_id, adapter, canonical_source_file)`, persisted locally in `producers.json` alongside `config.json` (never written to the public data repo). The producer ID is provenance only: it never enters an event identity or counter stream, and a replay under another producer is a duplicate.
   - `--source-anchor` names the upstream conversation, thread or session when the log does not. Event identity derives from that anchor (published only as a digest) or from native event IDs, so importing a copy from another path or machine is idempotent. An anchor that contradicts the log fails validation.
@@ -323,21 +334,30 @@ or if events were split across files. Never edit the pointer to bypass a check.
   - The session anchor is the `sessionId` of the session `manifest.json` next to the log; an anchor that contradicts it fails validation. Records publish no anchor: identity does not depend on the session.
   - Every record is keyed by the upstream ID that survives a rewrite of the history — a request by its `responseId`, a tool by its `toolCallId`, a child call by its own ID — so a log that grows, is rebuilt by compaction or is inherited by a fork keeps the identity of the records already imported. A reply without a `responseId` fails validation with `missing_response_id`, and two replies with one `responseId` with `duplicate_response_id`.
 - `art ingest zcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - Reads the usage tables of a ZCode session store (`<data-dir>/db/db.sqlite`), opened read-only in one read transaction, for sessions written by engine 0.16.9 or later; section 1.5 of the [adapter guide](adapters.md) states recognition, the engine range and the mapping. `--source-anchor` names the `session.id` to import and is required (`missing_source_anchor`); only its digest is published. A file that is no such store fails with `unsupported_zcode_store`, a session of an older engine with `unsupported_engine_version`, and a row that cannot be read as the contract maps it with `invalid_zcode_row`.
+  - Reads the usage tables of a ZCode session store
+    (`<data-dir>/db/db.sqlite`), opened read-only in one read transaction, for
+    sessions written by engine 0.16.9 or later;
+    [the page of the source](sources/zcode_session_store.md) states
+    recognition, the engine range and the mapping. `--source-anchor` names the
+    `session.id` to import and is required (`missing_source_anchor`); only its
+    digest is published. A file that is no such store fails with
+    `unsupported_zcode_store`, a session of an older engine with
+    `unsupported_engine_version`, and a row that cannot be read as the contract
+    maps it with `invalid_zcode_row`.
   - `--since-ms` and `--until-ms` select whole turns by the time of the prompt that began each, both inclusive; every request and tool call of a selected turn follows it, and a request with no turn is selected by its own start. An open turn has no start point until the engine ends it: nothing of it is published while the session may still grow, and `--finalize` takes the earliest `started_at` among its rows. Preview and import report `open_turns`, `pending_tools`, `unplaced_tools`, `unreconciled_turns` and `question_wait_ms`. Step bounds are rejected.
   - Every record is keyed by the upstream ID alone, a request by its `logical_request_id` with `attempt_index` and a tool call by its `tool_call_id`, so a record belongs to one Run in the whole data repository. A request whose `computed_total_tokens` differs from input plus output fails validation with `zcode_usage_mismatch`, and a tool call whose `duration_ms` exceeds its span with `tool_duration_exceeds_span`.
 - `art ingest inspect <codex|claude-code|claude-code-otel|antigravity|mcode|zcode> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
 
-Both Codex commands identify the `source`. A nonempty unrecognized or mixed
-log fails validation with exit code 2. A recognized log with no completed
-events can succeed. Desktop supports inclusive ordinal bounds and
-`--finalize`. The CLI format rejects these options and uses `--execution-id`
-and `--counter-start`. Antigravity uses step/time bounds. Claude Code uses
+Both Codex commands identify the `source`. A nonempty unrecognized or mixed log
+fails validation with exit code 2. A recognized log with no completed events
+can succeed. Desktop supports inclusive ordinal bounds and `--finalize`. The
+CLI format rejects these options and uses `--execution-id` and
+`--counter-start`. Antigravity uses step/time bounds. Claude Code uses
 inclusive time bounds on the start of each request; see
-[Range import](adapters.md#range-import). MiniMax Code uses inclusive time
-bounds on the creation time of each request. ZCode uses inclusive time
-bounds on the start of each turn.
-See [Desktop import and replay](adapters.md#codex-desktop) for the range,
+[Range import](sources/claude_code_transcript.md#range-import). MiniMax Code
+uses inclusive time bounds on the creation time of each request. ZCode uses
+inclusive time bounds on the start of each turn. See
+[Desktop import and replay](sources/codex_desktop_jsonl.md) for the range,
 baseline and pending-tool rules.
 
 ### Synchronization (`art sync`)

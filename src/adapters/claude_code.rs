@@ -4,7 +4,7 @@
 //! the interactive CLI both write ([`super::claude_transcript`]). Any other
 //! log, such as `claude -p --output-format=stream-json` output, flat OTel
 //! records or a log of another harness, fails before writes
-//! (`docs/adapters.md` section 1.2).
+//! (`docs/sources/claude_code_transcript.md`).
 
 use serde_json::Value;
 

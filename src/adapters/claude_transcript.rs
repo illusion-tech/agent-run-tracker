@@ -1,6 +1,6 @@
 //! Claude Code 会话转录适配器（`adapter_version = "claude-code-transcript-0.1"`）。
 //!
-//! 契约见 `docs/adapters.md` 的 Claude Code session transcript 一节：
+//! 契约见 `docs/sources/claude_code_transcript.md`：
 //! - 以带 `sessionId`、`uuid`、`parentUuid` 的 `user` / `assistant` 记录识别格式；
 //!   `api-request` 只补开始时间与请求档位。支持范围从引擎 2.1.335 起。
 //! - 请求以 `message.id` 定位。带 `stop_reason` 的记录为终态，用量取最后一条终态记录；
@@ -10,7 +10,7 @@
 //!   以它为 `base` 且 `requestDigest` 相同的 `api-request`；API 错误占位消息
 //!   不是请求；`cost-state` 不导入。
 //! - 只发布记录类型、身份、时间与数值，不发布正文、参数或路径。
-//! - 范围导入（`docs/adapters.md` 的 Range import 一节）按单位的起点选择：有
+//! - 范围导入（同一页的 Range import 一节）按单位的起点选择：有
 //!   `api-request` 时取其时间，否则取消息最早记录的时间；整份文件判定，只发布选中单位，
 //!   并报告选中而尚未发布的请求与工具。
 

@@ -1,5 +1,5 @@
-//! ZCode 会话库适配器的验收测试，对应 `docs/adapters.md` 1.5 节「Coverage proof」
-//! 的每一条。
+//! ZCode 会话库适配器的验收测试，对应
+//! `docs/sources/zcode_session_store.md` 的「Coverage proof」的每一条。
 //!
 //! 夹具是合成的会话库 `tests/fixtures/zcode-session/`：表结构、行，以及行所声明的
 //! 轮次合计（`turns.json`）。适配器不读的每一列、它不读的每一张表，都埋了同一段

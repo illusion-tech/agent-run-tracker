@@ -31,7 +31,7 @@ pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
 /// Sources that ART no longer writes or reads: Claude Code stream-json and
 /// flat OTel records. Records of them that earlier versions wrote stay in
 /// their Run files, count as missing usage of their Run and are never read
-/// as usage (`docs/adapters.md` section 1.2).
+/// as usage (`docs/sources/claude_code_transcript.md`, retired sources).
 pub const RETIRED_SOURCES: [&str; 2] = ["claude_code_stream_json", "claude_code_otel"];
 
 /// The retired source of a record, if it has one: the record belongs to

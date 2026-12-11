@@ -1,6 +1,6 @@
 //! Claude Code OTel 日志适配器（`adapter_version = "claude-code-otlp-0.1"`）。
 //!
-//! 契约见 `docs/adapters.md` 的 Claude Code OTel logs 一节：
+//! 契约见 `docs/sources/claude_code_otlp.md`：
 //! - 输入是 OTLP/JSON 行文件，每行一个 `ExportLogsServiceRequest`；其他信号的行跳过并计数。
 //! - 以 scope `com.anthropic.claude_code.events` 与 `service.name` 识别记录；引擎版本取
 //!   事件属性 `app.version`，支持范围从 2.1.335 起。账号类属性一律不读。

@@ -1,4 +1,4 @@
-//! Claude Code OTel log events (adapters section 1.2, Claude Code OTel logs).
+//! Claude Code OTel log events (`docs/sources/claude_code_otlp.md`).
 mod support;
 
 use agent_run_tracker::adapters::claude_otlp::{OtlpFilter, Parsed, parse};
