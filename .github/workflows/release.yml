@@ -1,11 +1,12 @@
 name: Release
 
-# main 上的包版本还没有 GitHub Release 时发布该版本。在 `release` 环境中
-# （维护者批准后）依次：经 crates.io 可信发布（OIDC 换取短期令牌）发布本包，
+# main 上的工作区版本还没有 GitHub Release 时发布该版本。在 `release` 环境中
+# （维护者批准后）依次：经 crates.io 可信发布（OIDC 换取短期令牌）先发布
+# `agent-run-registry`、再发布 `agent-run-tracker`（两包同版本、同一来源提交），
 # 打附注标签 `v<版本>`，以 CHANGELOG.md 中该版本一节创建 GitHub Release。
 # 标签与 Release 指向包的来源提交。每一步先查是否已完成，失败后重跑只补
 # 未完成的步骤；版本已在 crates.io 上而来源提交无法核对时拒绝继续。
-# crates.io 上的可信发布配置须指向本文件 `release.yml` 与环境 `release`。
+# crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
 on:
   push:
     branches: [main]
@@ -36,14 +37,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 只读 [package] 表；零个或多个 version 都失败。
+          # 只读 [workspace.package] 表；零个或多个 version 都失败。
           version="$(
             tr -d '\r' < Cargo.toml \
-              | sed -n '/^\[package\]/,/^\[/p' \
+              | sed -n '/^\[workspace\.package\]/,/^\[/p' \
               | sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p'
           )"
           if [[ -z "$version" || "$version" == *$'\n'* ]]; then
-            echo "::error::Cargo.toml 的 [package] 必须恰好声明一个 version"
+            echo "::error::Cargo.toml 的 [workspace.package] 必须恰好声明一个 version"
             exit 1
           fi
           if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
@@ -74,37 +75,61 @@ jobs:
       - uses: ./.github/actions/setup-rust
 
       # 包的来源提交：版本已在 crates.io 上时，以可信发布记录的 `trustpub_data.sha`
-      # 为准，标签与发布说明都指向它；无法核对时拒绝继续。版本尚未发布时，
-      # 来源就是本次的提交。
+      # 为准，标签与发布说明都指向它；无法核对时拒绝继续。两包必须来自同一
+      # 提交。版本尚未发布时，来源就是本次的提交；上次只发布了
+      # `agent-run-registry` 时，须重跑该提交的工作流补发另一包。
       - name: Find the source commit
         id: source
         shell: bash
         run: |
           set -euo pipefail
-          meta="$RUNNER_TEMP/version.json"
-          status="$(curl --silent --output "$meta" --write-out '%{http_code}' \
-            --user-agent "$GITHUB_REPOSITORY release workflow" \
-            "https://crates.io/api/v1/crates/agent-run-tracker/$VERSION")"
-          case "$status" in
-            200)
-              published=true
-              provider="$(jq -r '.version.trustpub_data.provider // empty' "$meta")"
-              repository="$(jq -r '.version.trustpub_data.repository // empty' "$meta")"
-              source="$(jq -r '.version.trustpub_data.sha // empty' "$meta")"
-              if [[ "$provider" != github || "${repository,,}" != "${GITHUB_REPOSITORY,,}" || -z "$source" ]]; then
-                echo "::error::crates.io 上的 $VERSION 不是本仓库经可信发布上传的，无法核对来源提交"
+          lookup() {
+            local crate="$1" meta="$RUNNER_TEMP/$1.json" status provider repository
+            found=""
+            status="$(curl --silent --output "$meta" --write-out '%{http_code}' \
+              --user-agent "$GITHUB_REPOSITORY release workflow" \
+              "https://crates.io/api/v1/crates/$crate/$VERSION")"
+            case "$status" in
+              200)
+                provider="$(jq -r '.version.trustpub_data.provider // empty' "$meta")"
+                repository="$(jq -r '.version.trustpub_data.repository // empty' "$meta")"
+                found="$(jq -r '.version.trustpub_data.sha // empty' "$meta")"
+                if [[ "$provider" != github || "${repository,,}" != "${GITHUB_REPOSITORY,,}" || -z "$found" ]]; then
+                  echo "::error::crates.io 上的 $crate $VERSION 不是本仓库经可信发布上传的，无法核对来源提交"
+                  exit 1
+                fi
+                ;;
+              404) ;;
+              *)
+                echo "::error::查询 crates.io 上的 $crate 返回 $status"
                 exit 1
-              fi
-              ;;
-            404)
-              published=false
-              source="$GITHUB_SHA"
-              ;;
-            *)
-              echo "::error::查询 crates.io 返回 $status"
-              exit 1
-              ;;
-          esac
+                ;;
+            esac
+          }
+          lookup agent-run-registry
+          registry="$found"
+          lookup agent-run-tracker
+          tracker="$found"
+          if [[ -n "$tracker" && -z "$registry" ]]; then
+            echo "::error::agent-run-tracker $VERSION 已发布而 agent-run-registry 没有，与发布顺序不符"
+            exit 1
+          fi
+          if [[ -n "$tracker" && "$registry" != "$tracker" ]]; then
+            echo "::error::两包的 $VERSION 来自不同提交：$registry 与 $tracker"
+            exit 1
+          fi
+          if [[ -n "$registry" && -z "$tracker" && "$registry" != "$GITHUB_SHA" ]]; then
+            echo "::error::agent-run-registry $VERSION 来自 $registry，请重跑该提交的发布工作流补发 agent-run-tracker"
+            exit 1
+          fi
+          registry_published="${registry:+true}"
+          if [[ -n "$tracker" ]]; then
+            published=true
+            source="$tracker"
+          else
+            published=false
+            source="$GITHUB_SHA"
+          fi
           if ! git cat-file -e "$source^{commit}" 2> /dev/null \
             || ! git merge-base --is-ancestor "$source" "$GITHUB_SHA"; then
             echo "::error::来源提交 $source 不在本次提交 $GITHUB_SHA 的历史中"
@@ -112,11 +137,11 @@ jobs:
           fi
           declared="$(
             git show "$source:Cargo.toml" | tr -d '\r' \
-              | sed -n '/^\[package\]/,/^\[/p' \
+              | sed -n '/^\[workspace\.package\]/,/^\[/p' \
               | sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p'
           )"
           if [[ "$declared" != "$VERSION" ]]; then
-            echo "::error::来源提交 $source 的包版本是 $declared，不是 $VERSION"
+            echo "::error::来源提交 $source 的工作区版本是 $declared，不是 $VERSION"
             exit 1
           fi
           tagged="$(git ls-remote origin "refs/tags/$TAG^{}" | cut -f1)"
@@ -127,8 +152,9 @@ jobs:
             echo "::error::标签 $TAG 已指向 $tagged，不是来源提交 $source"
             exit 1
           fi
-          printf 'sha=%s\npublished=%s\ntagged=%s\n' "$source" "$published" "${tagged:+true}" >> "$GITHUB_OUTPUT"
-          echo "source=$source published=$published tagged=${tagged:+true}"
+          printf 'sha=%s\npublished=%s\nregistry_published=%s\ntagged=%s\n' \
+            "$source" "$published" "${registry_published:-false}" "${tagged:+true}" >> "$GITHUB_OUTPUT"
+          echo "source=$source published=$published registry_published=${registry_published:-false} tagged=${tagged:+true}"
 
       # 发布说明来自 CHANGELOG.md 中 `## <版本>` 一节，与版本号在同一 PR 中审阅。
       - name: Prepare the release notes
@@ -153,7 +179,7 @@ jobs:
           cargo install agent-run-tracker --version $VERSION --locked
           \`\`\`
 
-          The release workflow published the package from commit \`$SOURCE\`, which the \`$TAG\` tag points to. To build a reviewed commit instead, check out that commit, then install from that directory:
+          The release workflow published the package, and the registry crate \`agent-run-registry\` $VERSION, from commit \`$SOURCE\`, which the \`$TAG\` tag points to. To build a reviewed commit instead, check out that commit, then install from that directory:
 
           \`\`\`bash
           cargo install --locked --path "\$src"
@@ -166,16 +192,21 @@ jobs:
       - if: steps.source.outputs.published == 'false'
         run: cargo-deny --locked check advisories
       - if: steps.source.outputs.published == 'false'
-        run: cargo test --locked
+        run: cargo test --locked --workspace
       - name: Get a crates.io token
         id: auth
         if: steps.source.outputs.published == 'false'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      - name: Publish to crates.io
+      - name: Publish agent-run-registry to crates.io
+        if: steps.source.outputs.registry_published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p agent-run-registry
+      - name: Publish agent-run-tracker to crates.io
         if: steps.source.outputs.published == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked
+        run: cargo publish --locked -p agent-run-tracker
 
       - name: Tag the release
         if: steps.source.outputs.tagged != 'true'

@@ -14,8 +14,8 @@ jobs:
         with:
           components: rustfmt clippy
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
 
   advisories:
     name: Dependency advisories
