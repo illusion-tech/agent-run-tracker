@@ -1,11 +1,28 @@
-[package]
-name = "agent-run-tracker"
+[workspace]
+members = ["registry"]
+
+# One version for every crate of the workspace: a release publishes them
+# together. The registry requirement below names the same version.
+[workspace.package]
 version = "0.4.0"
 edition = "2024"
 rust-version = "1.100.0"
-description = "Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories."
 license = "Apache-2.0"
 repository = "https://github.com/illusion-tech/agent-run-tracker"
+
+[workspace.dependencies]
+agent-run-registry = { path = "registry", version = "=0.4.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package]
+name = "agent-run-tracker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories."
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 keywords = ["ai-agent", "telemetry", "coding-agent", "git", "cli"]
 categories = ["command-line-utilities", "development-tools"]
@@ -16,11 +33,12 @@ name = "art"
 path = "src/main.rs"
 
 [dependencies]
+agent-run-registry.workspace = true
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.3"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]

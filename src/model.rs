@@ -3,21 +3,15 @@
 //! Records keep the model name upstream wrote (`raw_model_id`) and nothing
 //! derived from it, so a re-import never conflicts with an earlier one when
 //! these rules or the registry change. Reports name each model by
-//! [`canonical`]: the canonical ID that the model registry, a snapshot of
-//! models.dev that LaneFlow also uses, gives the name, and whether it is
-//! registered there. The harness never decides the provider: Claude Code,
+//! [`canonical`]: the canonical ID that the model registry of
+//! [`agent_run_registry`] gives the name, and whether it is registered
+//! there. The harness never decides the provider: Claude Code,
 //! Codex and Antigravity can all reach models of other providers.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use serde::Deserialize;
-
 use crate::identity::ANTIGRAVITY;
-
-/// The model registry: canonical IDs of models.dev, local registrations and
-/// aliases, each with its source (`docs/architecture.md` section 3.4).
-const REGISTRY_JSON: &str = include_str!("../data/model-registry.json");
 
 /// The model name of a record that states none.
 pub const UNKNOWN: &str = "unknown";
@@ -39,26 +33,6 @@ pub struct ModelId {
     pub effort: Option<&'static str>,
 }
 
-#[derive(Deserialize)]
-struct RegistryFile {
-    canonical_ids: Vec<String>,
-    #[serde(default)]
-    local_models: Vec<LocalModel>,
-    #[serde(default)]
-    aliases: Vec<Alias>,
-}
-
-#[derive(Deserialize)]
-struct LocalModel {
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct Alias {
-    alias: String,
-    canonical_id: String,
-}
-
 struct Registry {
     /// Lowercased ID to the ID as the registry spells it.
     ids: HashMap<String, String>,
@@ -73,13 +47,12 @@ struct Registry {
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        let file: RegistryFile =
-            serde_json::from_str(REGISTRY_JSON).expect("data/model-registry.json is valid");
-        let ids: HashMap<String, String> = file
-            .canonical_ids
-            .into_iter()
-            .chain(file.local_models.into_iter().map(|m| m.id))
-            .map(|id| (id.to_ascii_lowercase(), id))
+        // The registry crate's tests load the bundled registry, so a release
+        // never carries one that fails to load.
+        let models = agent_run_registry::models().expect("the bundled model registry loads");
+        let ids: HashMap<String, String> = models
+            .ids()
+            .map(|id| (id.to_ascii_lowercase(), id.to_owned()))
             .collect();
         let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
         let mut families: HashMap<String, HashSet<String>> = HashMap::new();
@@ -92,10 +65,9 @@ fn registry() -> &'static Registry {
                     .insert(provider.to_owned());
             }
         }
-        let aliases = file
-            .aliases
-            .into_iter()
-            .map(|a| (a.alias.to_ascii_lowercase(), a.canonical_id))
+        let aliases = models
+            .aliases()
+            .map(|(alias, id)| (alias.to_ascii_lowercase(), id.to_owned()))
             .collect();
         Registry {
             ids,
@@ -389,11 +361,8 @@ mod tests {
         let registry = registry();
         assert!(registry.ids.len() > 100);
         // No two IDs differ only in case, so a lowercase match is unique.
-        let file: RegistryFile = serde_json::from_str(REGISTRY_JSON).unwrap();
-        assert_eq!(
-            registry.ids.len(),
-            file.canonical_ids.len() + file.local_models.len()
-        );
+        let registered = agent_run_registry::models().unwrap().ids().count();
+        assert_eq!(registry.ids.len(), registered);
         for id in registry.ids.values() {
             assert!(id.split_once('/').is_some(), "{id}");
         }
