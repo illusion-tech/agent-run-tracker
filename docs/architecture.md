@@ -92,11 +92,7 @@ run declarations with distinct request and tool gaps for all reports.
 - **Unknown vs. zero**: Missing token fields remain `None` (`null` / `n/a`), never coerced to `0`.
 - **Usage bounds**: Each token field is a range: an exact value when the evidence proves it, and always a proven lower bound (`usage::Bounds`). Records hold only what upstream discloses; adapters never derive a field. A request whose records disclose more than its final usage keeps those values as `observed_usage`, lower bounds only, field by field. How fields constrain each other depends on the source, which declares it once (`usage::Semantics::of`):
   - **Partition** (Claude Code): input is exactly uncached input plus cache reads plus cache writes, whether or not a record discloses all three. Three exact categories force the total, the total and two exact categories force the third, and the known categories add up to a lower bound of the total.
-  - **Subsets** (Codex, Antigravity): cache reads and cache writes are parts of
-    input that may overlap, so only the larger one bounds the total. A source
-    that declares nothing, such as `zcode_session_store`, follows these
-    constraints as well
-    ([`zcode_session_store`](sources/zcode_session_store.md)).
+  - **Subsets** (Codex, Antigravity): cache reads and cache writes are parts of input that may overlap, so only the larger one bounds the total. A source that declares nothing, such as `zcode_session_store`, follows these constraints as well ([`zcode_session_store`](sources/zcode_session_store.md)).
   - In every source reasoning output is part of output.
   - A part whose lower bound fills what its exact whole leaves it is exact: reasoning at least the exact output, a category at least the exact input total, or, in a partition, at least the total less the other categories' lower bounds.
 
@@ -322,9 +318,9 @@ records the files hold.
 Each source publishes one record per upstream message, so a message claim
 belongs to one record.
 
-A transcript message without a terminal record, one that states `stop_reason`,
-is a snapshot: even alone, its values are lower bounds and no exact values
-([Claude Code session transcript](sources/claude_code_transcript.md)).
+A transcript message without a terminal record, one that states
+`stop_reason`, is a snapshot: even alone, its values are lower bounds and no
+exact values ([Claude Code session transcript](sources/claude_code_transcript.md)).
 
 Each projected row is an upstream request or a Run usage summary
 (section 6.5); a summary counts toward no request count, latency or model
@@ -670,30 +666,29 @@ and PR records name its ID. Work in a separate copy of the data repository:
 
 The v2 record shape is fixed only when v2 is released. Records written by a
 preview build before that are not converted either. One such field is
-`model_id`, which preview builds wrote on request records of current sources;
-`art validate` reports it as `preview_record`. To recover such a Run, work in a
-separate copy of the data repository: delete exactly the lines that
-`art validate` reports as `preview_record`, each named by its file and line,
-collect the Run again from its private upstream log, compare its reports with
-the copy taken before, and only then replace the published Run file. Records of
-retired sources, below, also carry `model_id` and need no deletion: they were
-written under the whitelist of their time, where `model_id` was a required
-string, and `art validate` reads them against it (section 4). Selecting lines
-by `model_id` alone would delete them too. Preview builds also wrote
-`usage_summary`, `raw_usage`, `cost_usd` and `cost_basis` on `run_ended`,
-always `null`; every reader of a Run file, `art validate`, the writer, reports
-and `sync rebuild`, accepts such a `null` field in place, since it states
-nothing, and rejects any other value with its file and line. Records of the
-retired sources `claude_code_stream_json` and `claude_code_otel` stay in their
-Run files and are never read as usage: they claim only their own identity, join
-no anchor and are no counter reading, so no report of any business repository
-reads them. Each marks its Run with the usage gap `retired_source`, so the Run
-is no complete Run and its tree's exact totals are unknown; `art validate`
-lists them as notices. The writer writes no new one. Collecting the Run again
-from its original session transcript restores the observed usage beside them,
-and nothing is deleted
-([Claude Code session transcript](sources/claude_code_transcript.md), retired
-sources).
+`model_id`, which preview builds wrote on request records of current
+sources; `art validate` reports it as `preview_record`. To recover such a
+Run, work in a separate copy of the data repository: delete exactly the
+lines that `art validate` reports as `preview_record`, each named by its
+file and line, collect the Run again from its private upstream log, compare
+its reports with the copy taken before, and only then replace the published
+Run file. Records of retired sources, below, also carry `model_id` and need
+no deletion: they were written under the whitelist of their time, where
+`model_id` was a required string, and `art validate` reads them against it
+(section 4). Selecting lines by `model_id` alone would delete them too. Preview builds
+also wrote `usage_summary`, `raw_usage`, `cost_usd` and `cost_basis` on
+`run_ended`, always `null`; every reader of a Run file, `art validate`, the writer,
+reports and `sync rebuild`, accepts such a `null` field in place, since it
+states nothing, and rejects any other value with its file and line. Records of the retired
+sources `claude_code_stream_json` and `claude_code_otel` stay in their Run
+files and are never read as usage: they claim only their own identity,
+join no anchor and are no counter reading, so no report of any business
+repository reads them. Each marks its Run with the usage gap
+`retired_source`, so the Run is no complete Run and its tree's exact
+totals are unknown; `art validate` lists them as notices. The writer
+writes no new one. Collecting the Run again from its original session
+transcript restores the observed usage beside them, and nothing is
+deleted ([Claude Code session transcript](sources/claude_code_transcript.md), retired sources).
 
 ### 6.8 Local State: Ingest Lock and Catalog
 
