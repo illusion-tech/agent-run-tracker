@@ -5,7 +5,7 @@ description: Use the art CLI to set up, record, inspect or reconcile a coding ag
 
 # Agent Run Tracker
 
-These steps use `art 0.4.0`. For a status check, use `art --json run status`.
+These steps use `art 0.5.0`. For a status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
 without starting a run. Installing this Skill grants no permission to record or
 publish. Leave consent, commit conventions and external issue creation to the
@@ -19,7 +19,7 @@ missing and installation is authorized, install the approved release from
 crates.io, or build an approved commit.
 
 ```sh
-cargo install agent-run-tracker --version 0.4.0 --locked
+cargo install agent-run-tracker --version 0.5.0 --locked
 art --version
 ```
 
