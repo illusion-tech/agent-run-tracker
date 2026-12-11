@@ -4,14 +4,14 @@ members = ["registry"]
 # One version for every crate of the workspace: a release publishes them
 # together. The registry requirement below names the same version.
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
 repository = "https://github.com/illusion-tech/agent-run-tracker"
 
 [workspace.dependencies]
-agent-run-registry = { path = "registry", version = "=0.4.0" }
+agent-run-registry = { path = "registry", version = "=0.5.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -5,7 +5,7 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.5.0
 
 ### Highlights
 
@@ -96,6 +96,12 @@ are described on their GitHub Release pages.
   converter. Add `data/v1/datasets.json` to the data repository at the same
   time: ART writes nothing to a dataset that it does not declare, so a
   new data repository needs it before its first Run.
+- 0.4.0 and 0.5.0 share no Run file: 0.4.0 writes and validates v2 only,
+  0.5.0 v3 only. Move the validator in a data repository's CI, its
+  published data and every writer to 0.5.0 together. A Run that 0.4.0
+  started stays v2: end it with 0.4.0, or convert its file before 0.5.0
+  appends to it and link a work item with `art run link-task` if it has
+  none.
 - `art run start` and `art run restore` no longer take `--session`: the
   harness session of a Run's records is their source anchor. `run restore`
   requires at least one `--task`. The worktree pointer no longer stores a
