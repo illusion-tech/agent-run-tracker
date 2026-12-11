@@ -810,8 +810,12 @@ publish; a project that does not share its records never calls it.
   being replaced. Whatever the branch changed since it left the baseline
   must survive: its Run files must be extended by the files published now,
   and its other files must be in the baseline already, so records pushed
-  from another clone are never dropped. A branch that already holds the
-  files is not pushed again.
+  from another clone are never dropped. The branch is reused without a
+  push only when it holds exactly what the commit would: every selected
+  file as read now, and every other file it changed as the baseline holds
+  it. Otherwise the commit is made again on the baseline, so a shared Run
+  that reached the baseline through another work item cannot leave the
+  branch with an older copy that conflicts.
 - **Auto-merge.** It is turned on only while the head of the pull request
   is the commit of the publication. Once on, it stays on for later pushes
   of anyone with write access, so later publications of the unit merge

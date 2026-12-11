@@ -365,7 +365,7 @@ pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, P
     if violations.is_empty()
         && let Some(Some(head)) = &lease
     {
-        let (missing, current) = check_branch(top, &base, head, &branch, &selected, &files)?;
+        let (missing, current) = check_branch(top, &base, head, &branch, &selected)?;
         violations.extend(missing);
         current_head = current.then(|| head.clone());
     }
@@ -811,14 +811,17 @@ fn compare(top: &Path, base: &str, file: &Selected) -> Result<Option<FileStatus>
 /// it changed since it left the baseline must survive: a Run file must be
 /// extended by the file published now, and a file outside this
 /// publication must be held by the baseline already. Returns the
-/// violations, and whether the branch already holds every changed file.
+/// violations, and whether the branch already holds exactly what this
+/// publication would commit: every selected file as read now, and every
+/// other file it changed as the baseline holds it. Anything else, such as
+/// a shared Run that reached the baseline through another work item, means
+/// the commit is made again on the baseline.
 fn check_branch(
     top: &Path,
     base: &str,
     head: &str,
     branch: &str,
     selected: &[Selected],
-    files: &[PublishedFile],
 ) -> Result<(Vec<String>, bool), WriteError> {
     let fork = git_text(top, &["merge-base", base, head])
         .map_err(|err| WriteError::Runtime(format!("{branch} 与基线没有共同的历史: {err}")))?;
@@ -839,35 +842,50 @@ fn check_branch(
         .map(|file| (file.git_path.as_str(), file))
         .collect();
     let mut violations = Vec::new();
+    let mut current = true;
     for path in changed.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
         let path = String::from_utf8_lossy(path);
-        let Some(pushed) = blob(top, head, &path)? else {
+        let pushed = blob(top, head, &path)?;
+        if let Some(file) = ours.get(path.as_ref()) {
+            // Compared with every selected file below.
+            if let Some(pushed) = &pushed
+                && file.kind == FileKind::Run
+                && !extends(pushed, &file.bytes)
+            {
+                violations.push(ahead(&path, branch));
+            }
+            continue;
+        }
+        let held = blob(top, base, &path)?;
+        let Some(pushed) = pushed else {
+            // Removed on the branch: the commit keeps what the baseline holds.
+            current &= held.is_none();
             continue;
         };
-        let kept = match ours.get(path.as_ref()) {
-            Some(file) => file.kind != FileKind::Run || extends(&pushed, &file.bytes),
-            None => match blob(top, base, &path)? {
-                Some(held) => !path.ends_with(".jsonl") || extends(&pushed, &held),
-                None => false,
-            },
-        };
-        if !kept {
-            violations.push(format!(
-                "{path}: {branch} 上有本次发布不含的记录；先把这些记录取回本地数据仓再发布 (unit_branch_ahead)"
-            ));
+        match held {
+            Some(held) if !path.ends_with(".jsonl") || extends(&pushed, &held) => {
+                current &= records(&held) == records(&pushed);
+            }
+            _ => violations.push(ahead(&path, branch)),
         }
     }
-    let mut current = violations.is_empty();
-    for (file, published) in selected.iter().zip(files) {
+    if !violations.is_empty() {
+        return Ok((violations, false));
+    }
+    for file in selected {
         if !current {
             break;
         }
-        if published.status != FileStatus::Unchanged {
-            current = blob(top, head, &file.git_path)?
-                .is_some_and(|pushed| records(&pushed) == records(&file.bytes));
-        }
+        current = blob(top, head, &file.git_path)?
+            .is_some_and(|pushed| records(&pushed) == records(&file.bytes));
     }
     Ok((violations, current))
+}
+
+fn ahead(path: &str, branch: &str) -> String {
+    format!(
+        "{path}: {branch} 上有本次发布不含的记录；先把这些记录取回本地数据仓再发布 (unit_branch_ahead)"
+    )
 }
 
 /// Commit the changed files on top of `base` in a temporary worktree,

@@ -1015,3 +1015,60 @@ fn archived_sections_publish_at_their_tracked_paths() {
     ));
     assert!(error.contains("(layout_differs)"), "{error}");
 }
+
+/// A shared Run that reached the baseline through another work item, with
+/// more records than the branch of a work item still waiting for its pull
+/// request holds, makes that work item's commit again on the baseline:
+/// reusing the branch would keep the older Run, which conflicts with the
+/// baseline however often the work item is published.
+#[test]
+fn a_branch_behind_a_shared_run_is_made_again_on_the_baseline() {
+    let repo = Repo::new("publish-rebuild");
+    let shared = repo.ended_run(1, &[1, 2]);
+    let only = repo.ended_run(2, &[1]);
+    append(
+        &repo.data,
+        "demo",
+        &shared,
+        &[message("first", 5, 3, 2).request(&shared)],
+    )
+    .unwrap();
+    let mut forge = FakeForge::default();
+    publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    append(
+        &repo.data,
+        "demo",
+        &shared,
+        &[message("second", 6, 3, 2).request(&shared)],
+    )
+    .unwrap();
+    publish(&repo.request(Unit::Task(task(2)), Via::Push), &mut forge).unwrap();
+
+    let report = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    let path = |id: &str| rel(&repo, &run_file(&repo.data, "demo", id));
+    assert_eq!(
+        files(&report),
+        [
+            (path(&shared), FileKind::Run, FileStatus::Unchanged),
+            (path(&only), FileKind::Run, FileStatus::Added),
+        ]
+    );
+    assert!(report.published);
+    assert_eq!(
+        git(&repo.remote, &["rev-parse", "art/demo/task-1^"]),
+        git(&repo.remote, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        repo.remote_file("art/demo/task-1", &path(&shared)),
+        repo.remote_file("main", &path(&shared))
+    );
+    assert_eq!(
+        repo.remote_file("art/demo/task-1", &path(&only)),
+        Some(fs::read(repo.data.join(path(&only))).unwrap())
+    );
+
+    // Now the branch holds exactly that commit: nothing to push.
+    let again = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(!again.published);
+    assert_eq!(again.commit, report.commit);
+}
