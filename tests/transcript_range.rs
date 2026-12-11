@@ -10,7 +10,7 @@ use agent_run_tracker::schema::{
 };
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
 use serde_json::{Value, json};
-use support::{append, reading, repo_dir, run, started, temp};
+use support::{append, linked, reading, repo_dir, run, started, task, temp};
 
 const VERSION: &str = "2.1.335";
 /// 2026-12-08T10:00:00Z, the bound between Runs in these tests.
@@ -169,7 +169,7 @@ fn whole_ranged_and_appended_imports_agree() {
     let ranged_root = temp("range-ranged");
     let (a, b) = (run(1), run(2));
     for root in [&whole_root, &ranged_root] {
-        append(root, "demo", &a, &[started(&a, "t")]).unwrap();
+        append(root, "demo", &a, &[started(&a), linked(&a, &task(9))]).unwrap();
     }
     append(
         &whole_root,
@@ -186,14 +186,17 @@ fn whole_ranged_and_appended_imports_agree() {
             append(&ranged_root, "demo", &a, &parsed.events).unwrap();
         }
     }
-    let (whole, ranged) = (report(&whole_root, "t"), report(&ranged_root, "t"));
+    let (whole, ranged) = (
+        report(&whole_root, &task(9)),
+        report(&ranged_root, &task(9)),
+    );
     assert_eq!(format!("{whole:?}"), format!("{ranged:?}"));
     assert_eq!(whole.single_model_requests, 2);
     assert_eq!(whole.tool_logical_calls, 1);
     // Adjacent ranges into two Runs: each takes the units its range holds.
     let two = temp("range-two");
-    append(&two, "demo", &a, &[started(&a, "t")]).unwrap();
-    append(&two, "demo", &b, &[started(&b, "t")]).unwrap();
+    append(&two, "demo", &a, &[started(&a), linked(&a, &task(9))]).unwrap();
+    append(&two, "demo", &b, &[started(&b), linked(&b, &task(9))]).unwrap();
     let text = log(&records);
     append(
         &two,
@@ -209,7 +212,7 @@ fn whole_ranged_and_appended_imports_agree() {
         &parse(&b, &text, Some(T), None, true).events,
     )
     .unwrap();
-    let s = report(&two, "t");
+    let s = report(&two, &task(9));
     assert_eq!((s.single_model_requests, s.tool_logical_calls), (2, 1));
     for root in [whole_root, ranged_root, two] {
         let _ = std::fs::remove_dir_all(root);
@@ -220,8 +223,8 @@ fn whole_ranged_and_appended_imports_agree() {
 fn a_request_in_flight_stays_with_the_range_of_its_start() {
     let (a, b) = (run(1), run(2));
     let root = temp("range-flight");
-    append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
-    append(&root, "demo", &b, &[started(&b, "t")]).unwrap();
+    append(&root, "demo", &a, &[started(&a), linked(&a, &task(9))]).unwrap();
+    append(&root, "demo", &b, &[started(&b), linked(&b, &task(9))]).unwrap();
     let all = two_requests();
     // Only A's api-request is written when Run A ends.
     let first = parse(&a, &log(&all[..1]), None, Some(T - 1), false);
@@ -254,8 +257,8 @@ fn a_request_in_flight_stays_with_the_range_of_its_start() {
 fn a_tool_may_follow_its_request_and_stays_with_its_range() {
     let (a, b) = (run(1), run(2));
     let root = temp("range-tool");
-    append(&root, "demo", &a, &[started(&a, "t")]).unwrap();
-    append(&root, "demo", &b, &[started(&b, "t")]).unwrap();
+    append(&root, "demo", &a, &[started(&a), linked(&a, &task(9))]).unwrap();
+    append(&root, "demo", &b, &[started(&b), linked(&b, &task(9))]).unwrap();
     // A is complete, its tool result not yet written.
     let mut records = vec![
         api("S", "A-req", S58),
@@ -279,7 +282,7 @@ fn a_tool_may_follow_its_request_and_stays_with_its_range() {
     assert_eq!((written.written, written.skipped_duplicates), (1, 1));
     let replay = append(&root, "demo", &a, &again.events).unwrap();
     assert_eq!(replay.written, 0);
-    let s = report(&root, "t");
+    let s = report(&root, &task(9));
     assert_eq!((s.single_model_requests, s.tool_logical_calls), (2, 1));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -371,11 +374,21 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
         &root,
         "demo",
         &codex,
-        &[started(&codex, "t"), reading(&codex, "first", 100, 10, 3)],
+        &[
+            started(&codex),
+            linked(&codex, &task(9)),
+            reading(&codex, "first", 100, 10, 3),
+        ],
     )
     .unwrap();
     append(&root, "demo", &codex, &[ended(&codex, None)]).unwrap();
-    append(&root, "demo", &claude, &[started(&claude, "t")]).unwrap();
+    append(
+        &root,
+        "demo",
+        &claude,
+        &[started(&claude), linked(&claude, &task(9))],
+    )
+    .unwrap();
     let flight = log(&[api("S", "A-req", S58)]);
     let first = parse(&claude, &flight, None, Some(T - 1), false);
     assert_eq!(first.pending, pending(1, 0));
@@ -387,7 +400,7 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
         &[ended(&claude, Some("missing_response_records"))],
     )
     .unwrap();
-    let before = report(&root, "t");
+    let before = report(&root, &task(9));
     assert_eq!(
         (before.output_tokens, before.request_count_known),
         (None, false)
@@ -405,7 +418,7 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
         &parse(&claude, &text, None, Some(T - 1), false).events,
     )
     .unwrap();
-    let after = report(&root, "t");
+    let after = report(&root, &task(9));
     assert_eq!(
         (after.output_tokens, after.request_count_known),
         (None, false)
@@ -419,16 +432,26 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
         &root,
         "demo",
         &codex,
-        &[started(&codex, "t"), reading(&codex, "first", 100, 10, 3)],
+        &[
+            started(&codex),
+            linked(&codex, &task(9)),
+            reading(&codex, "first", 100, 10, 3),
+        ],
     )
     .unwrap();
     append(&root, "demo", &codex, &[ended(&codex, None)]).unwrap();
-    append(&root, "demo", &claude, &[started(&claude, "t")]).unwrap();
+    append(
+        &root,
+        "demo",
+        &claude,
+        &[started(&claude), linked(&claude, &task(9))],
+    )
+    .unwrap();
     let empty = parse(&claude, &flight, Some(T), None, false);
     assert_eq!(empty.pending, pending(0, 0));
     assert!(empty.events.is_empty());
     append(&root, "demo", &claude, &[ended(&claude, None)]).unwrap();
-    let s = report(&root, "t");
+    let s = report(&root, &task(9));
     assert_eq!(s.output_tokens, Some(3));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -437,8 +460,20 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
 fn ownership_is_checked_only_for_the_selected_records() {
     let (parent, child) = (run(1), run(2));
     let root = temp("range-derived");
-    append(&root, "demo", &parent, &[started(&parent, "t")]).unwrap();
-    append(&root, "demo", &child, &[started(&child, "t")]).unwrap();
+    append(
+        &root,
+        "demo",
+        &parent,
+        &[started(&parent), linked(&parent, &task(9))],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &child,
+        &[started(&child), linked(&child, &task(9))],
+    )
+    .unwrap();
     let a = [
         api("P", "A-req", S58),
         reply("P", "A", "A-req", S58 + 1, None),
@@ -621,7 +656,7 @@ fn gap_of(event: &EventEnvelope) -> String {
 fn a_last_terminal_record_without_usage_leaves_only_a_lower_bound() {
     let r = run(1);
     let root = temp("range-terminal-usage");
-    append(&root, "demo", &r, &[started(&r, "t")]).unwrap();
+    append(&root, "demo", &r, &[started(&r), linked(&r, &task(9))]).unwrap();
     let text = log(&[
         api("S", "A-req", S58),
         block_of("A-1", S00, Some("tool_use"), Some(3)),
@@ -635,7 +670,7 @@ fn a_last_terminal_record_without_usage_leaves_only_a_lower_bound() {
     append(&root, "demo", &r, &parsed.events).unwrap();
     let jsonl = std::fs::read_to_string(support::run_file(&root, "demo", &r)).unwrap();
     assert!(jsonl.contains("missing_terminal_usage") && jsonl.contains(r#""output_tokens":7"#));
-    let s = report(&root, "t");
+    let s = report(&root, &task(9));
     assert_eq!((s.output_tokens, s.observed_output_tokens), (None, Some(7)));
     let _ = std::fs::remove_dir_all(&root);
 
@@ -692,7 +727,7 @@ struct Through {
 fn through_the_store(label: &str, blocks: Vec<Value>) -> Through {
     let r = run(1);
     let root = temp(label);
-    append(&root, "demo", &r, &[started(&r, "t")]).unwrap();
+    append(&root, "demo", &r, &[started(&r), linked(&r, &task(9))]).unwrap();
     let mut records = vec![api("S", "A-req", S58)];
     records.extend(blocks);
     records.push(progress("S", S00 + 9));
@@ -742,7 +777,7 @@ fn through_the_store(label: &str, blocks: Vec<Value>) -> Through {
         output: row.1,
         reasoning: row.2,
         row_gap: row.3,
-        summary: report(&root, "t"),
+        summary: report(&root, &task(9)),
     };
     let _ = std::fs::remove_dir_all(&root);
     through

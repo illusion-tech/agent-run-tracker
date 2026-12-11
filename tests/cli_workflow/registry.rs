@@ -68,8 +68,10 @@ fn start_refuses_unregistered_harnesses_and_only_names_candidates() {
 fn validate_refuses_a_run_that_names_an_unregistered_harness() {
     let cwd = temp_dir("registry-validate");
     run_git(&cwd, &["init", "--template=", "-b", "main"]);
+    super::declare_datasets(&cwd.join("records"));
     let out = command(&cwd)
         .args(["run", "start", "--harness", "openai/codex/cli"])
+        .args(["--task", "gh:illusion-tech/demo#1"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

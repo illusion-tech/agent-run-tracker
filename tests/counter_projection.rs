@@ -11,6 +11,9 @@ use agent_run_tracker::schema::{
     Provenance, RunRole,
 };
 use agent_run_tracker::store::TelemetryDb;
+use support::{declare, linked, task};
+
+mod support;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -25,7 +28,7 @@ fn temp(label: &str) -> PathBuf {
     dir
 }
 
-fn started(run: &str, task: &str) -> EventEnvelope {
+fn started(run: &str) -> EventEnvelope {
     EventEnvelope {
         schema_version: EVENT_SCHEMA_VERSION,
         ingest_event_id: format!("art_cli:{run}:run_started"),
@@ -34,8 +37,6 @@ fn started(run: &str, task: &str) -> EventEnvelope {
         recorded_at_ms: Some(1),
         payload: EventPayload::RunStarted {
             parent_run_id: None,
-            session_id: format!("sess_{run}"),
-            task_id: Some(task.to_owned()),
             role: RunRole::Implementation,
             harness_id: "openai/codex/cli".to_owned(),
             harness_version: "0".to_owned(),
@@ -85,8 +86,13 @@ fn project(batches: &[Vec<EventEnvelope>], reopen: bool) -> [(Option<u64>, Optio
     let path = dir.join("cache.sqlite");
     let (a, b) = runs();
     let mut db = TelemetryDb::open(&path).unwrap();
-    db.ingest_events(&[started(&a, "a"), started(&b, "b")])
-        .unwrap();
+    db.ingest_events(&[
+        started(&a),
+        linked(&a, &task(1)),
+        started(&b),
+        linked(&b, &task(2)),
+    ])
+    .unwrap();
     for batch in batches {
         if reopen {
             db = TelemetryDb::open(&path).unwrap();
@@ -100,7 +106,7 @@ fn project(batches: &[Vec<EventEnvelope>], reopen: bool) -> [(Option<u64>, Optio
             summary.observed_output_tokens,
         )
     };
-    let result = [share("a"), share("b")];
+    let result = [share(&task(1)), share(&task(2))];
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -162,16 +168,18 @@ fn unordered_equal_readings_leave_the_share_unknown_and_uncertain() {
     let dir = temp("uncertain");
     let mut db = TelemetryDb::open(&dir.join("cache.sqlite")).unwrap();
     db.ingest_events(&[
-        started(&a, "a"),
-        started(&b, "b"),
+        started(&a),
+        linked(&a, &task(1)),
+        started(&b),
+        linked(&b, &task(2)),
         reading(&a, "first", None, Some(10), 5),
         reading(&b, "second", None, Some(10), 5),
     ])
     .unwrap();
     // Neither Run saw the value first: its growth is only bounded below by
     // zero, never split by record identity, and the full total stays unknown.
-    for task in ["a", "b"] {
-        let summary = db.task_summary(task).unwrap();
+    for task in [task(1), task(2)] {
+        let summary = db.task_summary(&task).unwrap();
         assert_eq!(summary.observed_input_tokens, Some(0), "{task}");
         assert_eq!(summary.input_tokens, None, "{task}");
         assert!(summary.uncertain_coverage, "{task}");
@@ -222,16 +230,18 @@ fn codex_model_or_effort_changes_do_not_split_the_thread_counter() {
 fn library_writes_reject_old_versions_and_foreign_claims() {
     let root = temp("library");
     let (a, b) = runs();
-    let mut old = started(&a, "a");
+    let mut old = started(&a);
     old.schema_version = 1;
     let err = append_events_to_run_file(&root, "demo", "2026-12", &a, &[old.clone()]).unwrap_err();
     assert!(err.contains("unsupported_schema_version"), "{err}");
 
     // The projection rejects the whole batch before applying any of it.
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    let err = db.ingest_events(&[started(&b, "b"), old]).unwrap_err();
+    let err = db
+        .ingest_events(&[started(&b), linked(&b, &task(2)), old])
+        .unwrap_err();
     assert!(err.contains("unsupported_schema_version"), "{err}");
-    assert_eq!(db.task_summary("b").unwrap().total_runs, 0);
+    assert_eq!(db.task_summary(&task(2)).unwrap().total_runs, 0);
 
     // One upstream record belongs to one Run in the whole data repository.
     let record = reading(&a, "E", Some(1), Some(1), 1);
@@ -240,7 +250,7 @@ fn library_writes_reject_old_versions_and_foreign_claims() {
         "demo",
         "2026-12",
         &a,
-        &[started(&a, "a"), record.clone()],
+        &[started(&a), linked(&a, &task(1)), record.clone()],
     )
     .unwrap();
     let mut moved = record;
@@ -249,8 +259,14 @@ fn library_writes_reject_old_versions_and_foreign_claims() {
         unreachable!()
     };
     *request_id = request_id.replace(&a, &b);
-    let err = append_events_to_run_file(&root, "demo2", "2026-12", &b, &[started(&b, "b"), moved])
-        .unwrap_err();
+    let err = append_events_to_run_file(
+        &root,
+        "demo2",
+        "2026-12",
+        &b,
+        &[started(&b), linked(&b, &task(2)), moved],
+    )
+    .unwrap_err();
     assert!(err.contains("record_owned_by_other_run"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -268,9 +284,10 @@ fn a_failed_batch_projects_nothing_and_can_be_retried() {
     }
     {
         let mut db = TelemetryDb::open(&path).unwrap();
-        db.ingest_events(&[started(&a, "a")]).unwrap();
+        db.ingest_events(&[started(&a), linked(&a, &task(1))])
+            .unwrap();
         assert!(db.ingest_events(&[good.clone(), broken]).is_err());
-        let summary = db.task_summary("a").unwrap();
+        let summary = db.task_summary(&task(1)).unwrap();
         assert_eq!(summary.observed_input_tokens, None);
         assert_eq!(summary.observed_output_tokens, None);
     }
@@ -280,10 +297,10 @@ fn a_failed_batch_projects_nothing_and_can_be_retried() {
     assert_eq!(db.ingest_events(&[good.clone(), fixed.clone()]).unwrap(), 2);
     let mut fresh = TelemetryDb::open_in_memory().unwrap();
     fresh
-        .ingest_events(&[started(&a, "a"), good, fixed])
+        .ingest_events(&[started(&a), linked(&a, &task(1)), good, fixed])
         .unwrap();
-    let retried = db.task_summary("a").unwrap();
-    assert_eq!(retried, fresh.task_summary("a").unwrap());
+    let retried = db.task_summary(&task(1)).unwrap();
+    assert_eq!(retried, fresh.task_summary(&task(1)).unwrap());
     assert_eq!(retried.observed_input_tokens, Some(15));
     assert_eq!(retried.observed_output_tokens, Some(7));
     drop(db);
@@ -296,24 +313,32 @@ fn a_context_reading_becomes_local_when_its_run_is_projected() {
     let root = temp("promote");
     let first = reading(&a, "first", Some(100), Some(10), 5);
     let later = reading(&b, "later", Some(200), Some(15), 7);
-    append_events_to_run_file(&root, "demo", "2026-12", &a, &[started(&a, "a"), first]).unwrap();
+    append_events_to_run_file(
+        &root,
+        "demo",
+        "2026-12",
+        &a,
+        &[started(&a), linked(&a, &task(1)), first],
+    )
+    .unwrap();
     append_events_to_run_file(
         &root,
         "other",
         "2026-12",
         &b,
-        &[started(&b, "b"), later.clone()],
+        &[started(&b), linked(&b, &task(2)), later.clone()],
     )
     .unwrap();
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.load_repo_dir(&root.join("data/v1/repos/demo")).unwrap();
     assert_eq!(
-        db.task_summary("a").unwrap().observed_input_tokens,
+        db.task_summary(&task(1)).unwrap().observed_input_tokens,
         Some(10)
     );
     // The reading of `other` set a baseline above; now its Run is reported.
-    db.ingest_events(&[started(&b, "b"), later]).unwrap();
-    let summary = db.task_summary("b").unwrap();
+    db.ingest_events(&[started(&b), linked(&b, &task(2)), later])
+        .unwrap();
+    let summary = db.task_summary(&task(2)).unwrap();
     assert_eq!(summary.observed_input_tokens, Some(5));
     assert_eq!(summary.observed_output_tokens, Some(2));
     let _ = std::fs::remove_dir_all(&root);
@@ -326,6 +351,7 @@ fn append_events_to_run_file(
     run_id: &str,
     events: &[agent_run_tracker::schema::EventEnvelope],
 ) -> Result<agent_run_tracker::write::CommitReport, String> {
+    declare(root, repo);
     agent_run_tracker::write::DataRepo::new(root)
         .append(
             agent_run_tracker::write::RunRef {
@@ -366,12 +392,13 @@ fn a_fresh_start_does_not_depend_on_record_spelling() {
     for (fresh, unseen) in [("a", "b"), ("b", "a")] {
         let mut db = TelemetryDb::open_in_memory().unwrap();
         db.ingest_events(&[
-            started(&a, "a"),
+            started(&a),
+            linked(&a, &task(1)),
             reading(&a, fresh, Some(100), Some(10), 2),
             reading_without_baseline(&a, unseen, 100, 10, 2),
         ])
         .unwrap();
-        let summary = db.task_summary("a").unwrap();
+        let summary = db.task_summary(&task(1)).unwrap();
         assert_eq!(summary.observed_input_tokens, Some(10), "{fresh}");
         assert_eq!(summary.observed_output_tokens, Some(2), "{fresh}");
         assert_eq!(summary.input_tokens, Some(10), "{fresh}");
@@ -385,15 +412,17 @@ fn a_time_order_contradicting_the_values_leaves_ranges() {
     // A reports 10/1 at 200 ms, B reports 15/2 at 100 ms: time and the
     // monotonic value disagree, so neither Run's growth is proven.
     let events = [
-        started(&a, "a"),
-        started(&b, "b"),
+        started(&a),
+        linked(&a, &task(1)),
+        started(&b),
+        linked(&b, &task(2)),
         reading(&a, "A", Some(200), Some(10), 1),
         reading(&b, "B", Some(100), Some(15), 2),
     ];
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&events).unwrap();
-    for task in ["a", "b"] {
-        let summary = db.task_summary(task).unwrap();
+    for task in [task(1), task(2)] {
+        let summary = db.task_summary(&task).unwrap();
         assert_eq!(summary.input_tokens, None, "{task}");
         assert_eq!(summary.output_tokens, None, "{task}");
         assert_eq!(summary.observed_input_tokens, Some(0), "{task}");
@@ -422,7 +451,8 @@ fn a_persistent_projection_follows_the_current_context_files() {
         "2026-12",
         &a,
         &[
-            started(&a, "a"),
+            started(&a),
+            linked(&a, &task(1)),
             reading(&a, "first", Some(100), Some(10), 5),
         ],
     )
@@ -433,14 +463,15 @@ fn a_persistent_projection_follows_the_current_context_files() {
         "2026-12",
         &b,
         &[
-            started(&b, "b"),
+            started(&b),
+            linked(&b, &task(2)),
             reading(&b, "later", Some(200), Some(15), 7),
         ],
     )
     .unwrap();
     let demo = data.join("data/v1/repos/demo");
     let share = |db: &TelemetryDb| {
-        let summary = db.task_summary("b").unwrap();
+        let summary = db.task_summary(&task(2)).unwrap();
         (
             summary.observed_input_tokens,
             summary.observed_output_tokens,
@@ -459,8 +490,8 @@ fn a_persistent_projection_follows_the_current_context_files() {
     fresh.load_repo_dir(&demo).unwrap();
     assert_eq!(share(&db), (Some(15), Some(7)));
     assert_eq!(
-        db.task_summary("b").unwrap(),
-        fresh.task_summary("b").unwrap()
+        db.task_summary(&task(2)).unwrap(),
+        fresh.task_summary(&task(2)).unwrap()
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
@@ -479,7 +510,8 @@ fn unreadable_context_keeps_readable_evidence_and_leaves_a_lower_bound() {
         "2026-12",
         &a,
         &[
-            started(&a, "a"),
+            started(&a),
+            linked(&a, &task(1)),
             reading(&a, "first", Some(100), Some(10), 5),
         ],
     )
@@ -490,7 +522,8 @@ fn unreadable_context_keeps_readable_evidence_and_leaves_a_lower_bound() {
         "2026-12",
         &b,
         &[
-            started(&b, "b"),
+            started(&b),
+            linked(&b, &task(2)),
             reading(&b, "later", Some(200), Some(15), 7),
         ],
     )
@@ -499,7 +532,7 @@ fn unreadable_context_keeps_readable_evidence_and_leaves_a_lower_bound() {
     let summary = || {
         let mut db = TelemetryDb::open_in_memory().unwrap();
         db.load_repo_dir(&repos.join("demo")).unwrap();
-        db.task_summary("b").unwrap()
+        db.task_summary(&task(2)).unwrap()
     };
     let readable = summary();
     assert_eq!(readable.input_tokens, Some(5));
@@ -569,7 +602,7 @@ fn every_entry_rejects_a_counter_record_of_the_wrong_shape() {
             "demo",
             "2026-12",
             &a,
-            &[started(&a, "a"), first.clone()],
+            &[started(&a), linked(&a, &task(1)), first.clone()],
         )
         .unwrap();
         let err =
@@ -594,7 +627,7 @@ fn every_entry_rejects_a_counter_record_of_the_wrong_shape() {
         // The projection, from a batch and from the business repository.
         let mut db = TelemetryDb::open_in_memory().unwrap();
         let err = db
-            .ingest_events(&[started(&a, "a"), first.clone(), broken])
+            .ingest_events(&[started(&a), linked(&a, &task(1)), first.clone(), broken])
             .unwrap_err();
         assert!(err.contains("counter_stream_shape"), "{label}: {err}");
         assert!(

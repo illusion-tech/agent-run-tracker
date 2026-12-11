@@ -48,6 +48,23 @@ are described on their GitHub Release pages.
   consistent cannot rewrite or remove a published record. A revision that
   names no commit, or a data root outside a Git working tree, is a runtime
   error; without `--base`, validation is unchanged.
+- **Work items of a Run** (#60). Event schema v3 links a Run to its work
+  items, written `gh:<owner>/<repo>#<number>`, in `task_linked` records
+  instead of `run_started`. A Run links one or several work items: repeat
+  `--task` on `art run start` or `art run restore`, or add one later with
+  the new `art run link-task`. Links are only added, a repeated link
+  changes nothing, an ended Run takes no new one, and `art run end`
+  refuses a Run without one (`run_without_work_item`). `art run status`,
+  `art run list` and `art report task` show the work items of each Run; a
+  Run of several work items counts whole under each of them
+  (`shared_runs`) and once in `art report summary`.
+- **Dataset declaration.** A data repository declares in
+  `data/v1/datasets.json` the repository whose work items each dataset
+  records. Every writer, `art sync pr --task`, `art sync task` and
+  `art validate` refuse a malformed work item (`invalid_work_item`), one of
+  another repository (`work_item_elsewhere`) and a dataset without a
+  declaration (`dataset_undeclared`). `art validate --base` treats a change
+  to the declaration as no appended data (`datasets_changed`).
 
 ### Upgrading
 
@@ -59,6 +76,20 @@ are described on their GitHub Release pages.
   `zcode_session_store` as unknown (`invalid_identity`), so a data
   repository that holds them needs a validator of this version or later,
   in its CI too.
+- Event schema v3: ART reads and writes `schema_version = 3` only, and
+  reports v2 records as `unsupported_schema_version`. Convert published v2
+  data once as `docs/architecture.md` section 6.7 describes: every record
+  takes version 3, `run_started` loses `session_id` and `task_id`, and a
+  former `task_id` becomes one `task_linked` record. ART ships no
+  converter. Add `data/v1/datasets.json` to the data repository at the same
+  time.
+- `art run start` and `art run restore` no longer take `--session`: the
+  harness session of a Run's records is their source anchor. `run restore`
+  requires at least one `--task`. The worktree pointer no longer stores a
+  session or task, and the `--json` output of `run start` names
+  `task_ids` instead of `session_id` and `task_id`.
+- The SQLite cache layout changes (`runs` no longer holds a task, the new
+  `run_tasks` holds the links); an existing cache is rebuilt on first use.
 
 ## 0.4.0
 

@@ -24,6 +24,18 @@ const DESKTOP: &str = concat!(
     "\n",
 );
 
+/// The work item that a test label names, of the repository that
+/// `Env::new` declares.
+fn item(label: &str) -> String {
+    let number = match label {
+        "demo" => 1,
+        "alpha" => 2,
+        "beta" => 3,
+        _ => panic!("unknown label {label}"),
+    };
+    super::support::task(number)
+}
+
 struct Env {
     root: PathBuf,
     data: String,
@@ -33,7 +45,11 @@ impl Env {
     fn new(label: &str) -> Self {
         let root = temp_dir(label);
         run_git(&root, &["init", "--template=", "-b", "main"]);
-        let data = root.join("data").to_str().unwrap().to_owned();
+        let data = root.join("data");
+        for repo in ["demo", "demo2"] {
+            super::support::declare(&data, repo);
+        }
+        let data = data.to_str().unwrap().to_owned();
         Self { root, data }
     }
 
@@ -55,6 +71,7 @@ impl Env {
 
     /// Start and end a Run so later imports name it explicitly.
     fn run(&self, repo: &str, task: &str) -> (String, String, PathBuf) {
+        let task = item(task);
         let started = self.json(
             repo,
             &[
@@ -63,7 +80,7 @@ impl Env {
                 "--harness",
                 "openai/codex/cli",
                 "--task",
-                task,
+                &task,
             ],
         );
         self.json(repo, &["run", "end", "--status", "succeeded"]);
@@ -116,7 +133,7 @@ fn v1_run_files_are_rejected_before_append_and_rebuild() {
     env.json("demo", &import);
     let v1: String = fs::read_to_string(&path)
         .unwrap()
-        .replace(r#""schema_version":2"#, r#""schema_version":1"#);
+        .replace(r#""schema_version":3"#, r#""schema_version":1"#);
     fs::write(&path, &v1).unwrap();
 
     let out = env.art("demo", &import);
@@ -273,7 +290,7 @@ fn a_cumulative_counter_spans_runs_and_worktrees() {
 
     env.json("demo", &["validate"]);
     env.json("demo", &["sync", "rebuild", "--db", "cache.sqlite"]);
-    let report = env.json("demo", &["report", "task", "demo"]);
+    let report = env.json("demo", &["report", "task", &item("demo")]);
     assert_eq!(report["observed_input_tokens"], 15, "{report}");
 }
 
@@ -373,7 +390,7 @@ fn a_counter_continued_in_another_repo_counts_once() {
     }
     env.json("demo", &["validate"]);
     let observed = |repo: &str, task: &str| {
-        env.json(repo, &["report", "task", task])["observed_input_tokens"].clone()
+        env.json(repo, &["report", "task", &item(task)])["observed_input_tokens"].clone()
     };
     assert_eq!(observed("demo", "alpha"), 10);
     assert_eq!(observed("demo2", "beta"), 5);

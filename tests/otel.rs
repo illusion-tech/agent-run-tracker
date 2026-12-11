@@ -8,7 +8,7 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
 use agent_run_tracker::validate::validate_data_repo;
 use serde_json::{Value, json};
-use support::{append, message, repo_dir, run, run_file, started, temp};
+use support::{append, linked, message, repo_dir, run, run_file, started, task, temp};
 
 /// 2026-12-08T10:00:00Z.
 const T: i64 = 1_796_724_000_000;
@@ -186,7 +186,7 @@ fn an_imported_session_reports_exact_requests_and_lower_bound_totals() {
         ..OtlpFilter::default()
     };
     let events = parse(&r, "prod", None, &raw, &finalize).unwrap().events;
-    append(&root, "demo", &r, &[started(&r, "t")]).unwrap();
+    append(&root, "demo", &r, &[started(&r), linked(&r, &task(9))]).unwrap();
     append(&root, "demo", &r, &events).unwrap();
     // A replay writes nothing new.
     let again = parse(&r, "prod", None, &raw, &finalize).unwrap().events;
@@ -196,7 +196,7 @@ fn an_imported_session_reports_exact_requests_and_lower_bound_totals() {
             .skipped_duplicates,
         again.len()
     );
-    let summary = report(&root, "t");
+    let summary = report(&root, &task(9));
     assert_eq!(summary.input_tokens, None);
     assert!(!summary.request_count_known);
     // What arrived is reported in full: the input of each request is its
@@ -310,9 +310,9 @@ fn requests_map_usage_cost_time_and_scope() {
     // three categories (2 + 10 + 3).
     let root = temp("otel-scope-report");
     let r = run(1);
-    append(&root, "demo", &r, &[started(&r, "t")]).unwrap();
+    append(&root, "demo", &r, &[started(&r), linked(&r, &task(9))]).unwrap();
     append(&root, "demo", &r, &events).unwrap();
-    let summary = report(&root, "t");
+    let summary = report(&root, &task(9));
     assert_eq!(summary.single_model_requests, 2);
     assert_eq!(summary.run_level_usage_summaries, 0);
     assert_eq!(summary.observed_input_tokens, Some(30));
@@ -578,8 +578,8 @@ fn foreign_records_old_engines_and_conflicts_fail_before_writes() {
 fn one_session_is_imported_through_one_source() {
     let root = temp("otel-anchor");
     let (r1, r2) = (run(1), run(2));
-    append(&root, "demo", &r1, &[started(&r1, "t")]).unwrap();
-    append(&root, "demo", &r2, &[started(&r2, "t")]).unwrap();
+    append(&root, "demo", &r1, &[started(&r1), linked(&r1, &task(9))]).unwrap();
+    append(&root, "demo", &r2, &[started(&r2), linked(&r2, &task(9))]).unwrap();
     append(&root, "demo", &r1, &[message("m", 0, 1, 1).request(&r1)]).unwrap();
     let otel = |run: &str| {
         parse(
@@ -599,7 +599,7 @@ fn one_session_is_imported_through_one_source() {
 
     // Two Run files merged from different data repositories.
     let other = temp("otel-anchor-other");
-    append(&other, "demo", &r2, &[started(&r2, "t")]).unwrap();
+    append(&other, "demo", &r2, &[started(&r2), linked(&r2, &task(9))]).unwrap();
     append(&other, "demo", &r2, &otel(&r2)).unwrap();
     std::fs::copy(run_file(&other, "demo", &r2), run_file(&root, "demo", &r2)).unwrap();
     let report = validate_data_repo(&root).unwrap();

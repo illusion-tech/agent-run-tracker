@@ -20,6 +20,7 @@ impl Cli {
     fn new() -> Self {
         let root = temp_dir("run-restore");
         init_empty_repo(&root);
+        super::support::declare_repository(&root.join("data"), "demo", "gh:illusion-tech/laneflow");
         Self { root }
     }
 
@@ -55,10 +56,10 @@ impl Cli {
             run,
             "--year-month",
             month,
-            "--session",
-            "sess_original",
             "--task",
             "gh:illusion-tech/laneflow#1709",
+            "--task",
+            "gh:illusion-tech/laneflow#1710",
             "--role",
             "verification",
             "--harness",
@@ -122,9 +123,9 @@ fn an_unregistered_harness_is_refused_before_writing() {
     }
 }
 
-/// The start and end carry the given identity, times and outcome, the
-/// worktree keeps no pointer, and the Run then takes a link and an import
-/// by `--run` as any ended Run does.
+/// The start, the work item links and the end carry the given identity,
+/// times and outcome, the worktree keeps no pointer, and the Run then takes
+/// a commit link and an import by `--run` as any ended Run does.
 #[test]
 fn a_run_is_restored_under_its_original_identity() {
     let cli = Cli::new();
@@ -134,13 +135,16 @@ fn a_run_is_restored_under_its_original_identity() {
     assert_eq!(reported["wall_time_ms"], json!(ENDED - STARTED));
     let file = cli.file("2026-12", RUN);
     let saved = events(&file);
-    assert_eq!(saved.len(), 2);
-    let (start, end) = (&saved[0], &saved[1]);
+    assert_eq!(saved.len(), 4);
+    let (start, end) = (&saved[0], &saved[3]);
     assert_eq!(start["event_type"], "run_started");
-    assert_eq!(start["schema_version"], json!(2));
+    assert_eq!(start["schema_version"], json!(3));
     assert_eq!(start["run_id"], RUN);
-    assert_eq!(start["session_id"], "sess_original");
-    assert_eq!(start["task_id"], "gh:illusion-tech/laneflow#1709");
+    assert!(start.get("session_id").is_none() && start.get("task_id").is_none());
+    for (link, task) in saved[1..3].iter().zip(["1709", "1710"]) {
+        assert_eq!(link["event_type"], "task_linked");
+        assert_eq!(link["task_id"], format!("gh:illusion-tech/laneflow#{task}"));
+    }
     assert_eq!(start["role"], "verification");
     assert_eq!(start["harness_version"], "2.1.336");
     assert_eq!(
@@ -166,9 +170,9 @@ fn a_run_is_restored_under_its_original_identity() {
         "--oid",
         "2d99ba9b5038ca6d70fc50e25eaed39d77be2ac9",
     ]);
-    assert_eq!(events(&file).len(), 3);
+    assert_eq!(events(&file).len(), 5);
     let validated = cli.json(&["validate", "data"]);
-    assert_eq!(validated["events_checked"], json!(3));
+    assert_eq!(validated["events_checked"], json!(5));
 }
 
 /// A Run whose file exists, or whose end precedes its start, writes
@@ -269,7 +273,7 @@ fn validation_reports_two_files_of_one_run() {
     let (lifecycle, link): (Vec<&str>, Vec<&str>) = text
         .lines()
         .partition(|l| !l.contains(r#""event_type":"commit_linked""#));
-    assert_eq!((lifecycle.len(), link.len()), (2, 1));
+    assert_eq!((lifecycle.len(), link.len()), (4, 1));
     fs::write(
         &file,
         format!(

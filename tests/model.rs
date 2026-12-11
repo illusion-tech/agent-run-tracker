@@ -6,7 +6,7 @@ mod support;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::schema::{EventEnvelope, EventPayload};
 use agent_run_tracker::store::TelemetryDb;
-use support::{claude, message, run, started};
+use support::{claude, linked, message, run, started, task};
 
 /// The request of transcript message `id`, served by model `model`.
 fn request(run: &str, id: &str, at: u32, model: &str) -> EventEnvelope {
@@ -59,12 +59,17 @@ fn reports_name_canonical_models_while_records_keep_upstream_names() {
     assert_eq!(raw_model(&auto_review), "codex-auto-review");
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[started(&claude_run, "t"), started(&codex_run, "t")])
-        .unwrap();
+    db.ingest_events(&[
+        started(&claude_run),
+        linked(&claude_run, &task(9)),
+        started(&codex_run),
+        linked(&codex_run, &task(9)),
+    ])
+    .unwrap();
     db.ingest_events(&requests).unwrap();
     db.ingest_events(&[auto_review]).unwrap();
 
-    let task = db.task_summary("t").unwrap();
+    let task = db.task_summary(&task(9)).unwrap();
     let expected = [
         ("anthropic/claude-haiku-5-5[medium]", 1),
         ("anthropic/claude-opus-5-5[medium]", 2),
@@ -123,10 +128,15 @@ fn qualified_and_non_ascii_names_pass_every_adapter_unchanged() {
         check_public_redaction(event).unwrap();
     }
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[started(&claude_run, "t"), started(&codex_run, "t")])
-        .unwrap();
+    db.ingest_events(&[
+        started(&claude_run),
+        linked(&claude_run, &task(9)),
+        started(&codex_run),
+        linked(&codex_run, &task(9)),
+    ])
+    .unwrap();
     db.ingest_events(&events).unwrap();
-    let task = db.task_summary("t").unwrap();
+    let task = db.task_summary(&task(9)).unwrap();
     let found: Vec<(&str, usize)> = task
         .effort_distribution
         .iter()

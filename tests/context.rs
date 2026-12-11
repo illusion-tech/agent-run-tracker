@@ -4,7 +4,7 @@ mod support;
 use std::path::Path;
 
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
-use support::{append, reading, run, run_file, started, temp};
+use support::{append, linked, reading, run, run_file, started, task, temp};
 
 /// Repository `other` holds the first reading of session S, `demo` the next.
 fn data() -> (std::path::PathBuf, String) {
@@ -14,14 +14,22 @@ fn data() -> (std::path::PathBuf, String) {
         &root,
         "other",
         &a,
-        &[started(&a, "a"), reading(&a, "first", 100, 10, 1)],
+        &[
+            started(&a),
+            linked(&a, &task(1)),
+            reading(&a, "first", 100, 10, 1),
+        ],
     )
     .unwrap();
     append(
         &root,
         "demo",
         &b,
-        &[started(&b, "b"), reading(&b, "later", 200, 15, 2)],
+        &[
+            started(&b),
+            linked(&b, &task(2)),
+            reading(&b, "later", 200, 15, 2),
+        ],
     )
     .unwrap();
     (root, a)
@@ -30,7 +38,7 @@ fn data() -> (std::path::PathBuf, String) {
 fn report(root: &Path) -> TaskSummary {
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.load_repo_dir(&support::repo_dir(root, "demo")).unwrap();
-    db.task_summary("b").unwrap()
+    db.task_summary(&task(2)).unwrap()
 }
 
 fn edit(file: &Path, from: &str, to: &str) {
@@ -73,7 +81,7 @@ fn a_truncated_context_file_reads_the_same_with_or_without_the_catalog() {
     let (root, a) = data();
     let file = run_file(&root, "other", &a);
     let mut text = std::fs::read_to_string(&file).unwrap();
-    text.push_str(r#"{"schema_version":2,"ingest_event_id":"#);
+    text.push_str(r#"{"schema_version":3,"ingest_event_id":"#);
     std::fs::write(&file, text).unwrap();
     let with_catalog = report(&root);
     // Without a usable catalog the context is found by a direct scan.
@@ -128,7 +136,11 @@ fn a_reading_without_a_stream_key_reads_the_same_with_or_without_the_catalog() {
         &root,
         "third",
         &c,
-        &[started(&c, "c"), reading(&c, "orphan", 150, 12, 1)],
+        &[
+            started(&c),
+            linked(&c, &task(3)),
+            reading(&c, "orphan", 150, 12, 1),
+        ],
     )
     .unwrap();
     // The reading of session S loses the key that names its stream.
@@ -150,7 +162,7 @@ fn a_reading_without_a_stream_key_reads_the_same_with_or_without_the_catalog() {
 fn a_catalog_that_cannot_be_rebuilt_falls_back_to_a_direct_scan() {
     let (root, _) = data();
     let c = run(3);
-    append(&root, "third", &c, &[started(&c, "c")]).unwrap();
+    append(&root, "third", &c, &[started(&c), linked(&c, &task(3))]).unwrap();
     // An unrelated file becomes unreadable, and the stream index of the
     // catalog is damaged: the rebuild cannot read everything, so the first
     // stream query fails.
@@ -251,7 +263,7 @@ fn a_foreign_database_at_the_catalog_path_keeps_its_bytes() {
     assert_eq!(std::fs::read(&catalog).unwrap(), before);
     // A writer refuses to take the file over.
     let c = run(3);
-    assert!(append(&root, "third", &c, &[started(&c, "c")]).is_err());
+    assert!(append(&root, "third", &c, &[started(&c), linked(&c, &task(3))]).is_err());
     assert_eq!(std::fs::read(&catalog).unwrap(), before);
 }
 
@@ -265,7 +277,7 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
         None
     });
     let c = run(3);
-    append(&root, "third", &c, &[started(&c, "c")]).unwrap();
+    append(&root, "third", &c, &[started(&c), linked(&c, &task(3))]).unwrap();
     let (expected, scanned) = both_views(&root);
     assert_eq!(expected, scanned);
     // An earlier version classified the file under a stream of its own and
@@ -281,12 +293,12 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
     assert_eq!(changed, 1);
     // The catalog of the version before: it kept results of the earlier
     // rule for files that did not change.
-    conn.pragma_update(None, "user_version", 7).unwrap();
+    conn.pragma_update(None, "user_version", 8).unwrap();
     drop(conn);
     // A reader does not use it, and a writer rebuilds it.
     assert_eq!(report(&root), expected);
     let d = run(4);
-    append(&root, "fourth", &d, &[started(&d, "d")]).unwrap();
+    append(&root, "fourth", &d, &[started(&d), linked(&d, &task(4))]).unwrap();
     let conn = rusqlite::Connection::open(&catalog).unwrap();
     let version: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -298,7 +310,7 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (8, 0));
+    assert_eq!((version, earlier), (9, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }
@@ -314,7 +326,7 @@ fn locating_context_scales_with_streams_and_files() {
         let root = temp("context-scale");
         let b = run(2);
         // One reading of each of `size` sessions, each from its own log.
-        let mut events = vec![started(&b, "b")];
+        let mut events = vec![started(&b), linked(&b, &task(2))];
         for i in 0..size {
             events.push(support::thread_reading(
                 &b,
@@ -332,7 +344,7 @@ fn locating_context_scales_with_streams_and_files() {
             let other = encode_run_id(1_900_000_000_000 + i, [7; 10]).unwrap();
             let file = run_file(&root, "other", &other);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            let mut events = vec![started(&other, "o")];
+            let mut events = vec![started(&other), linked(&other, &task(5))];
             events.push(support::thread_reading(
                 &other,
                 &format!("O{i}"),
@@ -355,7 +367,7 @@ fn locating_context_scales_with_streams_and_files() {
         }
         // A writer indexes every file once.
         let c = run(3);
-        append(&root, "third", &c, &[started(&c, "c")]).unwrap();
+        append(&root, "third", &c, &[started(&c), linked(&c, &task(3))]).unwrap();
         let mut best = std::time::Duration::MAX;
         for _ in 0..3 {
             let start = std::time::Instant::now();

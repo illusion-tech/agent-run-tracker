@@ -72,12 +72,7 @@ fn lifecycle_key(run_id: &str, event: ArtCliEvent) -> String {
     .encode()
 }
 
-fn make_run_started(
-    run_id: &str,
-    parent_run_id: Option<&str>,
-    task_id: &str,
-    harness: &str,
-) -> EventEnvelope {
+fn make_run_started(run_id: &str, parent_run_id: Option<&str>, harness: &str) -> EventEnvelope {
     EventEnvelope {
         schema_version: EVENT_SCHEMA_VERSION,
         ingest_event_id: lifecycle_key(run_id, ArtCliEvent::RunStarted),
@@ -86,8 +81,6 @@ fn make_run_started(
         recorded_at_ms: Some(1_000),
         payload: EventPayload::RunStarted {
             parent_run_id: parent_run_id.map(str::to_string),
-            session_id: format!("sess_{run_id}"),
-            task_id: Some(task_id.to_string()),
             role: RunRole::Implementation,
             harness_id: harness.to_string(),
             harness_version: "1.0.0".to_string(),
@@ -147,7 +140,7 @@ fn gate1_raw_json_whitelist_and_forbidden_keys_before_deserialization() {
     let run_dir_a = data_a.join("data/v1/repos/demo/runs/2026-04");
     fs::create_dir_all(&run_dir_a).unwrap();
     let line_prompt = format!(
-        r#"{{"schema_version":2,"ingest_event_id":"g1:1","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"prompt":"secret user prompt","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
+        r#"{{"schema_version":3,"ingest_event_id":"g1:1","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"prompt":"secret user prompt","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
     );
     fs::write(
         run_dir_a.join(format!("{run_id}.jsonl")),
@@ -176,7 +169,7 @@ fn gate1_raw_json_whitelist_and_forbidden_keys_before_deserialization() {
     let run_dir_b = data_b.join("data/v1/repos/demo/runs/2026-04");
     fs::create_dir_all(&run_dir_b).unwrap();
     let line_unlisted = format!(
-        r#"{{"schema_version":2,"ingest_event_id":"g1:2","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"extra_debug_blob":"should_not_pass","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
+        r#"{{"schema_version":3,"ingest_event_id":"g1:2","native_event_id":null,"run_id":"{run_id}","recorded_at_ms":1000,"event_type":"run_ended","status":"succeeded","ended_at_ms":2000,"run_wall_time_ms":1000,"extra_debug_blob":"should_not_pass","provenance":{{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"0.2.0"}}}}"#
     );
     fs::write(
         run_dir_b.join(format!("{run_id}.jsonl")),
@@ -228,6 +221,8 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
     fs::create_dir_all(&git_repo).unwrap();
     fs::create_dir_all(&data_repo).unwrap();
     fs::create_dir_all(&config_dir).unwrap();
+    support::declare(&data_repo, "demo");
+    let task = support::task(1683);
 
     run_git(&git_repo, &["init", "-b", "main"]);
     run_git(&git_repo, &["config", "user.name", "Test Agent"]);
@@ -248,7 +243,7 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
             "run",
             "start",
             "--task",
-            "issue#1683-g2",
+            &task,
             "--role",
             "implementation",
             "--harness",
@@ -440,7 +435,7 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
             "demo",
             "report",
             "task",
-            "issue#1683-g2",
+            &task,
             "--db",
             db_path.to_str().unwrap(),
         ],
@@ -502,17 +497,15 @@ fn gate3_codex_baselines_missing_baseline_out_of_order_tools_and_missing_ts() {
     )
     .unwrap();
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[make_run_started(
-        &run_missing,
-        None,
-        "task#missing-base",
-        "openai/codex/cli",
-    )])
+    db.ingest_events(&[
+        make_run_started(&run_missing, None, "openai/codex/cli"),
+        support::linked(&run_missing, "gh:illusion-tech/laneflow#1"),
+    ])
     .unwrap();
     db.ingest_events(&evs_missing).unwrap();
     db.ingest_events(&[make_run_ended(&run_missing, Completeness::Complete)])
         .unwrap();
-    let s_missing = db.task_summary("task#missing-base").unwrap();
+    let s_missing = db.task_summary("gh:illusion-tech/laneflow#1").unwrap();
     assert_eq!(s_missing.observed_input_tokens, Some(15));
     assert_eq!(s_missing.input_tokens, None);
     assert_eq!(s_missing.total_tokens, None);
@@ -548,17 +541,15 @@ fn gate3_codex_baselines_missing_baseline_out_of_order_tools_and_missing_ts() {
     }
 
     let mut db2 = TelemetryDb::open_in_memory().unwrap();
-    db2.ingest_events(&[make_run_started(
-        &run_tools,
-        None,
-        "task#tools-ts",
-        "openai/codex/cli",
-    )])
+    db2.ingest_events(&[
+        make_run_started(&run_tools, None, "openai/codex/cli"),
+        support::linked(&run_tools, "gh:illusion-tech/laneflow#2"),
+    ])
     .unwrap();
     db2.ingest_events(&evs_tools).unwrap();
     db2.ingest_events(&[make_run_ended(&run_tools, Completeness::Complete)])
         .unwrap();
-    let s_tools = db2.task_summary("task#tools-ts").unwrap();
+    let s_tools = db2.task_summary("gh:illusion-tech/laneflow#2").unwrap();
     assert_eq!(s_tools.tool_logical_calls, 1);
     assert_eq!(s_tools.complete_runs, 0, "缺失时间戳的 Run 不得报 complete");
     assert!(s_tools.uncertain_coverage);
@@ -610,19 +601,12 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
-        make_run_started(&parent_id, None, "task#3level", "anthropic/claude-code/cli"),
-        make_run_started(
-            &child_id,
-            Some(&parent_id),
-            "task#3level",
-            "anthropic/claude-code/cli",
-        ),
-        make_run_started(
-            &grandchild_id,
-            Some(&child_id),
-            "task#3level",
-            "anthropic/claude-code/cli",
-        ),
+        make_run_started(&parent_id, None, "anthropic/claude-code/cli"),
+        support::linked(&parent_id, "gh:illusion-tech/laneflow#3"),
+        make_run_started(&child_id, Some(&parent_id), "anthropic/claude-code/cli"),
+        support::linked(&child_id, "gh:illusion-tech/laneflow#3"),
+        make_run_started(&grandchild_id, Some(&child_id), "anthropic/claude-code/cli"),
+        support::linked(&grandchild_id, "gh:illusion-tech/laneflow#3"),
     ])
     .unwrap();
     db.ingest_events(&parent_evs).unwrap();
@@ -634,7 +618,7 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
     ])
     .unwrap();
 
-    let summary = db.task_summary("task#3level").unwrap();
+    let summary = db.task_summary("gh:illusion-tech/laneflow#3").unwrap();
     // 关键不变量：Parent 的 run_tree (100) 可能已包含 Grandchild (30)，绝不能得出 130。
     // 树记录与后代记录并存时覆盖关系不唯一：观测值取较大的下界，完整值未知。
     assert_eq!(summary.observed_input_tokens, Some(100));
@@ -654,18 +638,16 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
     // 单独验证 Grandchild 的共享 message_id 只计一次请求（30 而非 60）
     let mut db_gc = TelemetryDb::open_in_memory().unwrap();
     db_gc
-        .ingest_events(&[make_run_started(
-            &grandchild_id,
-            None,
-            "task#gc-only",
-            "anthropic/claude-code/cli",
-        )])
+        .ingest_events(&[
+            make_run_started(&grandchild_id, None, "anthropic/claude-code/cli"),
+            support::linked(&grandchild_id, "gh:illusion-tech/laneflow#4"),
+        ])
         .unwrap();
     db_gc.ingest_events(&grandchild_evs).unwrap();
     db_gc
         .ingest_events(&[make_run_ended(&grandchild_id, Completeness::Complete)])
         .unwrap();
-    let s_gc = db_gc.task_summary("task#gc-only").unwrap();
+    let s_gc = db_gc.task_summary("gh:illusion-tech/laneflow#4").unwrap();
     assert_eq!(s_gc.observed_input_tokens, Some(30));
     assert_eq!(s_gc.single_model_requests, 1);
 }
@@ -861,17 +843,15 @@ fn gate3_native_cli_stream_formats_with_bom_and_redaction() {
     }
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[make_run_started(
-        &cc_run,
-        None,
-        "task#cc-transcript",
-        "anthropic/claude-code/cli",
-    )])
+    db.ingest_events(&[
+        make_run_started(&cc_run, None, "anthropic/claude-code/cli"),
+        support::linked(&cc_run, "gh:illusion-tech/laneflow#5"),
+    ])
     .unwrap();
     db.ingest_events(&cc_evs).unwrap();
     db.ingest_events(&[make_run_ended(&cc_run, Completeness::Complete)])
         .unwrap();
-    let summary = db.task_summary("task#cc-transcript").unwrap();
+    let summary = db.task_summary("gh:illusion-tech/laneflow#5").unwrap();
     assert_eq!(summary.observed_input_tokens, Some(202));
     assert_eq!(summary.observed_output_tokens, Some(68));
     assert_eq!(summary.single_model_requests, 1);

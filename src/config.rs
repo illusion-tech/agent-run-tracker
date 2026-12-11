@@ -29,8 +29,6 @@ pub struct UserConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveRun {
     pub run_id: String,
-    pub session_id: String,
-    pub task_id: Option<String>,
     pub role: RunRole,
     pub harness_id: String,
     pub harness_version: String,

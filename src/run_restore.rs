@@ -23,8 +23,8 @@ use crate::run_end::Outcome;
 pub(super) struct Identity {
     pub run_id: String,
     pub year_month: String,
-    pub session_id: String,
-    pub task_id: Option<String>,
+    /// At least one: an ended Run links a work item.
+    pub task_ids: Vec<String>,
     pub role: RunRole,
     pub harness_id: String,
     pub harness_version: String,
@@ -56,6 +56,9 @@ pub(super) fn restore(
         &repos_dir(&root),
         &resolve_repo_name(cli.repo.as_deref(), cfg),
     )?;
+    for task in &identity.task_ids {
+        super::check_dataset_work_item(&root, &repo, task)?;
+    }
     let started = started_event(&identity);
     let (terminal, ended) = outcome.event_at(&id, identity.started_at_ms, ended_at_ms)?;
     let data = DataRepo::new(&root);
@@ -71,7 +74,15 @@ pub(super) fn restore(
     if cli.json {
         require_utf8_path(&path, "Run 记录")?;
     }
-    txn.stage(&[started, ended])?;
+    let mut events = vec![started];
+    events.extend(
+        identity
+            .task_ids
+            .iter()
+            .map(|task| super::task_linked(&id, task)),
+    );
+    events.push(ended);
+    txn.stage(&events)?;
     txn.commit()?;
     if cli.json {
         println!(
@@ -101,8 +112,6 @@ fn started_event(identity: &Identity) -> EventEnvelope {
         recorded_at_ms: Some(identity.started_at_ms),
         payload: EventPayload::RunStarted {
             parent_run_id: identity.parent_run_id.clone(),
-            session_id: identity.session_id.clone(),
-            task_id: identity.task_id.clone(),
             role: identity.role,
             harness_id: identity.harness_id.clone(),
             harness_version: identity.harness_version.clone(),

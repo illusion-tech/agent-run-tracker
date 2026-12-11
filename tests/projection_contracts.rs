@@ -40,8 +40,6 @@ fn started(run: &str) -> EventEnvelope {
         recorded_at_ms: Some(1),
         payload: EventPayload::RunStarted {
             parent_run_id: None,
-            session_id: format!("sess_{run}"),
-            task_id: Some("t".to_owned()),
             role: RunRole::Implementation,
             harness_id: "openai/codex/cli".to_owned(),
             harness_version: "0".to_owned(),
@@ -63,6 +61,7 @@ fn started(run: &str) -> EventEnvelope {
 }
 
 fn append(root: &Path, run_id: &str, events: &[EventEnvelope]) -> Result<usize, String> {
+    support::declare(root, "demo");
     DataRepo::new(root)
         .append(
             RunRef {
@@ -93,7 +92,7 @@ fn a_failed_commit_rolls_back_and_the_same_connection_can_retry() {
     let dir = temp("commit");
     let path = dir.join("cache.sqlite");
     let record = support::message("M", 0, 11, 1).request(&a);
-    let batch = [started(&a), record];
+    let batch = [started(&a), support::linked(&a, &support::task(9)), record];
     let mut db = TelemetryDb::open(&path).unwrap();
     {
         // A reader holds a read transaction, so the commit cannot finish.
@@ -104,15 +103,15 @@ fn a_failed_commit_rolls_back_and_the_same_connection_can_retry() {
         assert!(db.ingest_events(&batch).is_err());
         reader.execute_batch("COMMIT").unwrap();
     }
-    assert_eq!(db.ingest_events(&batch).unwrap(), 2);
-    let retried = db.task_summary("t").unwrap();
+    assert_eq!(db.ingest_events(&batch).unwrap(), 3);
+    let retried = db.task_summary(&support::task(9)).unwrap();
     assert_eq!(usage(&retried), (Some(11), Some(1)));
     drop(db);
     let reopened = TelemetryDb::open(&path).unwrap();
     let mut fresh = TelemetryDb::open_in_memory().unwrap();
     fresh.ingest_events(&batch).unwrap();
-    assert_eq!(reopened.task_summary("t").unwrap(), retried);
-    assert_eq!(fresh.task_summary("t").unwrap(), retried);
+    assert_eq!(reopened.task_summary(&support::task(9)).unwrap(), retried);
+    assert_eq!(fresh.task_summary(&support::task(9)).unwrap(), retried);
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -138,8 +137,17 @@ fn a_known_native_message_binds_its_record_identity() {
 
     let root = temp("native");
     assert_eq!(
-        append(&root, &a, &[started(&a), genuine.clone()]).unwrap(),
-        2
+        append(
+            &root,
+            &a,
+            &[
+                started(&a),
+                support::linked(&a, &support::task(9)),
+                genuine.clone()
+            ]
+        )
+        .unwrap(),
+        3
     );
     let err = append(&root, &a, &[forged.clone()]).unwrap_err();
     assert!(err.contains("native_identity_mismatch"), "{err}");
@@ -163,7 +171,12 @@ fn a_known_native_message_binds_its_record_identity() {
     // The projection rejects it from a batch and from the business repository.
     let mut db = TelemetryDb::open_in_memory().unwrap();
     let err = db
-        .ingest_events(&[started(&a), genuine.clone(), forged])
+        .ingest_events(&[
+            started(&a),
+            support::linked(&a, &support::task(9)),
+            genuine.clone(),
+            forged,
+        ])
         .unwrap_err();
     assert!(err.contains("native_identity_mismatch"), "{err}");
     let err = db
@@ -173,12 +186,23 @@ fn a_known_native_message_binds_its_record_identity() {
 
     // The genuine record alone is accepted everywhere.
     let clean = temp("native-clean");
-    assert_eq!(append(&clean, &a, &[started(&a), genuine]).unwrap(), 2);
+    assert_eq!(
+        append(
+            &clean,
+            &a,
+            &[started(&a), support::linked(&a, &support::task(9)), genuine]
+        )
+        .unwrap(),
+        3
+    );
     let report = agent_run_tracker::validate::validate_data_repo(&clean).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.load_repo_dir(&clean.join("data/v1/repos/demo")).unwrap();
-    assert_eq!(usage(&db.task_summary("t").unwrap()), (Some(11), Some(1)));
+    assert_eq!(
+        usage(&db.task_summary(&support::task(9)).unwrap()),
+        (Some(11), Some(1))
+    );
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&clean);
 }
@@ -191,7 +215,12 @@ fn open_rebuilds_only_a_cache_that_art_created() {
     // A Run file passed as the cache path keeps its bytes.
     let a = run();
     let root = dir.join("data-repo");
-    append(&root, &a, &[started(&a)]).unwrap();
+    append(
+        &root,
+        &a,
+        &[started(&a), support::linked(&a, &support::task(9))],
+    )
+    .unwrap();
     let jsonl = run_file(&root, &a);
     let bytes = std::fs::read(&jsonl).unwrap();
     let err = match TelemetryDb::open(&jsonl) {
@@ -298,20 +327,23 @@ fn open_rebuilds_only_a_cache_that_art_created() {
     assert!(TelemetryDb::open(&extended).is_err());
     assert_eq!(std::fs::read(&extended).unwrap(), before);
     let mut db = TelemetryDb::open(&earlier).unwrap_or_else(|err| panic!("{err}"));
-    db.ingest_events(&[started(&a)]).unwrap();
-    assert_eq!(db.task_summary("t").unwrap().total_runs, 1);
+    db.ingest_events(&[started(&a), support::linked(&a, &support::task(9))])
+        .unwrap();
+    assert_eq!(db.task_summary(&support::task(9)).unwrap().total_runs, 1);
     drop(db);
     // A damaged cache that ART created is rebuilt.
     let cache = dir.join("cache.sqlite");
     {
         let mut db = TelemetryDb::open(&cache).unwrap();
-        db.ingest_events(&[started(&a)]).unwrap();
+        db.ingest_events(&[started(&a), support::linked(&a, &support::task(9))])
+            .unwrap();
     }
     support::damage_schema(&cache);
     let mut db = TelemetryDb::open(&cache).unwrap_or_else(|err| panic!("{err}"));
-    assert_eq!(db.task_summary("t").unwrap().total_runs, 0);
-    db.ingest_events(&[started(&a)]).unwrap();
-    assert_eq!(db.task_summary("t").unwrap().total_runs, 1);
+    assert_eq!(db.task_summary(&support::task(9)).unwrap().total_runs, 0);
+    db.ingest_events(&[started(&a), support::linked(&a, &support::task(9))])
+        .unwrap();
+    assert_eq!(db.task_summary(&support::task(9)).unwrap().total_runs, 1);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -325,7 +357,8 @@ fn a_failed_load_leaves_no_state_behind_on_its_connection() {
         "other",
         &a,
         &[
-            support::started(&a, "a"),
+            support::started(&a),
+            support::linked(&a, &support::task(1)),
             support::reading(&a, "first", 100, 10, 5),
         ],
     )
@@ -335,7 +368,8 @@ fn a_failed_load_leaves_no_state_behind_on_its_connection() {
         "demo",
         &b,
         &[
-            support::started(&b, "b"),
+            support::started(&b),
+            support::linked(&b, &support::task(2)),
             support::reading(&b, "later", 200, 15, 7),
         ],
     )
@@ -359,8 +393,8 @@ fn a_failed_load_leaves_no_state_behind_on_its_connection() {
     let mut fresh = TelemetryDb::open_in_memory().unwrap();
     fresh.load_repo_dir(&demo).unwrap();
     fresh.ingest_events(&[next]).unwrap();
-    let summary = db.task_summary("b").unwrap();
-    assert_eq!(summary, fresh.task_summary("b").unwrap());
+    let summary = db.task_summary(&support::task(2)).unwrap();
+    assert_eq!(summary, fresh.task_summary(&support::task(2)).unwrap());
     assert_eq!(usage(&summary), (Some(10), Some(5)));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -372,9 +406,13 @@ fn disclosed_categories_prove_their_totals_in_the_projection() {
         let mut message = support::message("M", 0, 0, 0);
         message.usage = Some(usage);
         let mut db = TelemetryDb::open_in_memory().unwrap();
-        db.ingest_events(&[started(&a), message.request(&a)])
-            .unwrap();
-        db.task_summary("t").unwrap()
+        db.ingest_events(&[
+            started(&a),
+            support::linked(&a, &support::task(9)),
+            message.request(&a),
+        ])
+        .unwrap();
+        db.task_summary(&support::task(9)).unwrap()
     };
     // A transcript Run never reports exact totals (its calls are not all
     // recorded), so only the observed values show what the categories prove.

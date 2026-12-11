@@ -10,7 +10,9 @@ use super::{art_bin, temp_dir};
 const GOOD: &str = "run_01k6z8f7q2w9x4m3n5p6q7r8s9";
 const BAD: &str = "run_01k6z8f7q2w9x4m3n5p6q7r8s8";
 
+/// Write one record of Run `id` in dataset `demo`, which this declares.
 fn record(root: &Path, id: &str, version: u32) -> PathBuf {
+    super::declare_datasets(root);
     let runs = root.join("data/v1/repos/demo/runs/2026-12");
     fs::create_dir_all(&runs).unwrap();
     let event = json!({
@@ -246,7 +248,15 @@ fn writes_reject_non_utf8_targets_before_creating_records() {
     };
     let oid = "a".repeat(40);
     let link = ["run", "link-commit", "--run", GOOD, "--oid", &oid];
-    let task = ["sync", "task", "--issue", "5", "--task", "demo"];
+    let task = [
+        "sync",
+        "task",
+        "--issue",
+        "5",
+        "--task",
+        "gh:illusion-tech/laneflow#5",
+    ];
+    super::declare_datasets(&cwd.join("selected"));
     for args in [&link, &task] {
         for _ in 0..2 {
             assert!(assert_runtime_error(run(args)).contains("UTF-8"));

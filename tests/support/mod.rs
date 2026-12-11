@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
+use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
     Provenance, RunRole,
 };
+use agent_run_tracker::work_item::DATASETS_FILE;
 use agent_run_tracker::write::{CommitReport, DataRepo, RunRef};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -32,13 +34,38 @@ pub fn run(n: u8) -> String {
     encode_run_id(1_800_000_000_000 + u64::from(n), [n; 10]).unwrap()
 }
 
-/// The `run_started` record of `run` in `task`.
-pub fn started(run: &str, task: &str) -> EventEnvelope {
-    started_under(run, None, task)
+/// The `n`-th test work item, of the repository that [`append`] declares.
+pub fn task(n: u32) -> String {
+    format!("gh:illusion-tech/demo#{n}")
+}
+
+/// The record that links `run` to work item `task`.
+pub fn linked(run: &str, task: &str) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: RecordKey::ArtCli {
+            run: run.to_owned(),
+            event: ArtCliEvent::TaskLinked {
+                task_id: task.to_owned(),
+            },
+        }
+        .encode(),
+        native_event_id: None,
+        run_id: run.to_owned(),
+        recorded_at_ms: None,
+        payload: EventPayload::TaskLinked {
+            task_id: task.to_owned(),
+        },
+    }
+}
+
+/// The `run_started` record of `run`.
+pub fn started(run: &str) -> EventEnvelope {
+    started_under(run, None)
 }
 
 /// The `run_started` record of a child Run.
-pub fn started_under(run: &str, parent: Option<&str>, task: &str) -> EventEnvelope {
+pub fn started_under(run: &str, parent: Option<&str>) -> EventEnvelope {
     EventEnvelope {
         schema_version: EVENT_SCHEMA_VERSION,
         ingest_event_id: format!("art_cli:{run}:run_started"),
@@ -47,8 +74,6 @@ pub fn started_under(run: &str, parent: Option<&str>, task: &str) -> EventEnvelo
         recorded_at_ms: Some(1),
         payload: EventPayload::RunStarted {
             parent_run_id: parent.map(str::to_owned),
-            session_id: format!("sess_{run}"),
-            task_id: Some(task.to_owned()),
             role: RunRole::Implementation,
             harness_id: "openai/codex/cli".to_owned(),
             harness_version: "0".to_owned(),
@@ -172,13 +197,32 @@ pub fn thread_reading(
         .remove(0)
 }
 
-/// Append `events` to a Run of business repository `repo`.
+/// Declare that dataset `repo` records work items of
+/// `gh:illusion-tech/demo`, as [`task`] names them.
+pub fn declare(root: &Path, repo: &str) {
+    declare_repository(root, repo, "gh:illusion-tech/demo");
+}
+
+/// Declare that dataset `repo` records work items of `repository`.
+pub fn declare_repository(root: &Path, repo: &str, repository: &str) {
+    let path = root.join(DATASETS_FILE);
+    let mut file: serde_json::Value = std::fs::read_to_string(&path)
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .unwrap_or_else(|_| serde_json::json!({"schema_version": 1, "datasets": {}}));
+    file["datasets"][repo] = serde_json::json!({ "work_items": repository });
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, file.to_string()).unwrap();
+}
+
+/// Append `events` to a Run of business repository `repo`, which this
+/// declares ([`declare`]) first.
 pub fn append(
     root: &Path,
     repo: &str,
     run_id: &str,
     events: &[EventEnvelope],
 ) -> Result<CommitReport, String> {
+    declare(root, repo);
     DataRepo::new(root)
         .append(
             RunRef {

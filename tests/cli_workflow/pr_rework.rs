@@ -28,7 +28,27 @@ fn art(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// A Git repository that is also a data repository, which declares every
+/// dataset that the tests write to as recording work items of
+/// `gh:illusion-tech/demo`.
 fn init_git(root: &Path) {
+    for key in [
+        "demo",
+        "org",
+        "org/demo",
+        "Org/Demo",
+        "org/runs",
+        "org/prs",
+        "org/PRS",
+        "org/RUNS",
+        "org/TASKS",
+        "LaneFlow",
+        "core",
+        "mobile",
+        "other",
+    ] {
+        super::support::declare(root, key);
+    }
     run_git(root, &["init", "--template=", "-b", "main"]);
     run_git(root, &["config", "user.name", "Test Agent"]);
     run_git(root, &["config", "user.email", "test@example.com"]);
@@ -67,12 +87,15 @@ fn sync_and_reports_distinguish_unknown_zero_and_positive_rework() {
         record
     };
 
-    let unknown = sync("1", &["--task", "issue#1"]);
+    let unknown = sync("1", &["--task", "gh:illusion-tech/demo#1"]);
     assert_eq!(unknown.get("review_rework_rounds"), Some(&Value::Null));
     assert_eq!(unknown.get("first_review_passed"), Some(&Value::Null));
-    let task = art(&root, &["report", "task", "issue#1"]);
+    let task = art(&root, &["report", "task", "gh:illusion-tech/demo#1"]);
     assert!(task.contains("observed_rounds=n/a"), "{task}");
-    let zero = sync("2", &["--task", "issue#1", "--rework-rounds", "0"]);
+    let zero = sync(
+        "2",
+        &["--task", "gh:illusion-tech/demo#1", "--rework-rounds", "0"],
+    );
     assert_eq!(zero["review_rework_rounds"], 0);
     assert_eq!(zero.get("first_review_passed"), Some(&Value::Null));
     let reworked = sync(
@@ -93,8 +116,11 @@ fn sync_and_reports_distinguish_unknown_zero_and_positive_rework() {
             "zero_round_prs": 1, "reworked_prs": 1, "unknown_prs": 1, "observed_rounds": 2
         })
     );
-    let task: Value =
-        serde_json::from_str(&art(&root, &["--json", "report", "task", "issue#1"])).unwrap();
+    let task: Value = serde_json::from_str(&art(
+        &root,
+        &["--json", "report", "task", "gh:illusion-tech/demo#1"],
+    ))
+    .unwrap();
     assert_eq!(
         task["pr_rework"],
         json!({
@@ -105,7 +131,7 @@ fn sync_and_reports_distinguish_unknown_zero_and_positive_rework() {
     assert_eq!(
         doctor["missing_rework_rounds"],
         json!([
-            {"repo": "demo", "pr_number": 1, "task_id": "issue#1"}
+            {"repo": "demo", "pr_number": 1, "task_id": "gh:illusion-tech/demo#1"}
         ])
     );
     let gaps = art(&root, &["report", "doctor"]);
@@ -118,7 +144,10 @@ fn sync_and_reports_distinguish_unknown_zero_and_positive_rework() {
         counts.contains("zero_round_prs=1") && counts.contains("unknown_prs=1"),
         "{counts}"
     );
-    sync("1", &["--task", "issue#2", "--rework-rounds", "2"]);
+    sync(
+        "1",
+        &["--task", "gh:illusion-tech/demo#2", "--rework-rounds", "2"],
+    );
     let summary: Value =
         serde_json::from_str(&art(&root, &["--json", "report", "summary"])).unwrap();
     assert_eq!(summary["total_tasks"], 2);
@@ -276,6 +305,7 @@ fn conflicting_pr_sources_cannot_hide_a_rework_gap() {
 #[test]
 fn pr_sources_must_match_the_repository_and_thousand_bucket() {
     let root = temp_dir("pr-path");
+    super::support::declare(&root, "demo");
     let dir = root.join("data/v1/repos/demo/prs/1000-1999");
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pr-1000.json");
@@ -317,7 +347,7 @@ fn namespaced_keys_read_legacy_prs_and_round_trip_tasks_and_runs() {
     let dir = root.join("data/v1/repos/org/demo/prs/0000-0999");
     fs::create_dir_all(&dir).unwrap();
     let record = json!({
-        "schema_version": 1, "repo": "org/demo", "pr_number": 13, "task_id": "issue#7",
+        "schema_version": 1, "repo": "org/demo", "pr_number": 13, "task_id": "gh:illusion-tech/demo#7",
         "merged": true, "review_rework_rounds": 3, "commit_mappings": []
     });
     fs::write(dir.join("pr-13.json"), record.to_string()).unwrap();
@@ -330,9 +360,23 @@ fn namespaced_keys_read_legacy_prs_and_round_trip_tasks_and_runs() {
     args.push("13");
     run(&args);
     run(&[
-        "--json", "sync", "task", "--issue", "7", "--task", "issue#7",
+        "--json",
+        "sync",
+        "task",
+        "--issue",
+        "7",
+        "--task",
+        "gh:illusion-tech/demo#7",
     ]);
-    run(&["--json", "run", "start", "--harness", "openai/codex/cli"]);
+    run(&[
+        "--json",
+        "run",
+        "start",
+        "--harness",
+        "openai/codex/cli",
+        "--task",
+        "gh:illusion-tech/demo#7",
+    ]);
     run(&["--json", "run", "end", "--status", "succeeded"]);
     assert_eq!(run(&["--json", "validate"])["files_checked"], 3);
     run(&["--json", "sync", "rebuild"]);
@@ -348,7 +392,7 @@ fn a_repository_named_runs_keeps_its_events_out_of_the_parent_index() {
     let root = temp_dir("repo-named-runs");
     init_git(&root);
     let mut args = SYNC_PR.to_vec();
-    args.extend(["13", "--task", "P"]);
+    args.extend(["13", "--task", "gh:illusion-tech/demo#13"]);
     json_in(&root, "org", &args);
     json_in(
         &root,
@@ -360,7 +404,7 @@ fn a_repository_named_runs_keeps_its_events_out_of_the_parent_index() {
             "--harness",
             "openai/codex/cli",
             "--task",
-            "C",
+            "gh:illusion-tech/demo#3",
         ],
     );
     json_in(
@@ -370,14 +414,15 @@ fn a_repository_named_runs_keeps_its_events_out_of_the_parent_index() {
     );
     let validation = json_in(&root, "org", &["--json", "validate"]);
     assert_eq!(validation["files_checked"], 2);
-    assert_eq!(validation["events_checked"], 2);
+    assert_eq!(validation["events_checked"], 3);
     for (key, runs, prs) in [("org", 0, 1), ("org/runs", 1, 0)] {
         let summary = json_in(&root, key, &["--json", "report", "summary"]);
         assert_eq!(summary["total_runs"], runs, "{key}: {summary}");
         assert_eq!(summary["total_tasks"], 1);
         assert_eq!(summary["pr_rework"]["unknown_prs"], prs);
         let rebuilt = json_in(&root, key, &["--json", "sync", "rebuild"]);
-        assert_eq!(rebuilt["events_ingested"], runs * 2);
+        // A Run holds its start, its work item link and its end.
+        assert_eq!(rebuilt["events_ingested"], runs * 3);
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -399,7 +444,7 @@ fn section_links_to_a_data_repo_archive_survive_reads_and_backfill() {
         symlink("RUNS", repo.join("runs")).unwrap();
     }
     let mut sync = SYNC_PR.to_vec();
-    sync.extend(["13", "--task", "P"]);
+    sync.extend(["13", "--task", "gh:illusion-tech/demo#13"]);
     let result = json_in(&root, "demo", &sync);
     let file = root.join(result["path"].as_str().unwrap());
     assert_eq!(file, repo.join("prs/0000-0999/pr-13.json"));
@@ -407,7 +452,17 @@ fn section_links_to_a_data_repo_archive_survive_reads_and_backfill() {
         fs::canonicalize(&file).unwrap(),
         fs::canonicalize(root.join("archive/prs/0000-0999/pr-13.json")).unwrap()
     );
-    art(&root, &["sync", "task", "--task", "P", "--issue", "13"]);
+    art(
+        &root,
+        &[
+            "sync",
+            "task",
+            "--task",
+            "gh:illusion-tech/demo#13",
+            "--issue",
+            "13",
+        ],
+    );
     art(
         &root,
         &[
@@ -416,7 +471,7 @@ fn section_links_to_a_data_repo_archive_survive_reads_and_backfill() {
             "--harness",
             "openai/codex/cli",
             "--task",
-            "P",
+            "gh:illusion-tech/demo#13",
         ],
     );
     art(&root, &["run", "end", "--status", "succeeded"]);
@@ -432,7 +487,11 @@ fn section_links_to_a_data_repo_archive_survive_reads_and_backfill() {
     assert_eq!(summary["pr_rework"]["unknown_prs"], 1);
     sync.extend(["--rework-rounds", "3"]);
     art(&root, &sync);
-    let task = json_in(&root, "demo", &["--json", "report", "task", "P"]);
+    let task = json_in(
+        &root,
+        "demo",
+        &["--json", "report", "task", "gh:illusion-tech/demo#13"],
+    );
     assert_eq!(task["pr_rework"]["observed_rounds"], 3);
     assert!(repo.join("prs").is_symlink());
     assert!(repo.join("RUNS").is_symlink());
@@ -590,7 +649,14 @@ fn empty_overlapping_run_and_task_archives_refuse_creation() {
     symlink(&parent, repo.join("runs")).unwrap();
     for args in [
         &["run", "start", "--harness", "openai/codex/cli"][..],
-        &["sync", "task", "--task", "P", "--issue", "13"],
+        &[
+            "sync",
+            "task",
+            "--task",
+            "gh:illusion-tech/demo#13",
+            "--issue",
+            "13",
+        ],
         &["validate"],
         &["report", "summary"],
     ] {
@@ -624,7 +690,7 @@ fn selected_archive_reports_do_not_require_access_to_other_repositories() {
         symlink(&target, repo.join(name)).unwrap();
     }
     let mut sync = SYNC_PR.to_vec();
-    sync.extend(["13", "--task", "P"]);
+    sync.extend(["13", "--task", "gh:illusion-tech/demo#13"]);
     json_in(&root, "core", &sync);
     json_in(
         &root,
@@ -636,7 +702,7 @@ fn selected_archive_reports_do_not_require_access_to_other_repositories() {
             "--harness",
             "openai/codex/cli",
             "--task",
-            "P",
+            "gh:illusion-tech/demo#13",
         ],
     );
     json_in(
@@ -646,7 +712,7 @@ fn selected_archive_reports_do_not_require_access_to_other_repositories() {
     );
     let queries: &[&[&str]] = &[
         &["--json", "report", "summary"],
-        &["--json", "report", "task", "P"],
+        &["--json", "report", "task", "gh:illusion-tech/demo#13"],
         &["--json", "report", "doctor"],
         &["--json", "run", "list"],
         &["--json", "sync", "rebuild"],
@@ -704,12 +770,20 @@ fn section_aliases_preserve_the_parent_and_child_records() {
         assert!(lower.is_dir());
     }
 
-    args.extend(["--task", "P", "--rework-rounds", "2"]);
+    args.extend(["--task", "gh:illusion-tech/demo#13", "--rework-rounds", "2"]);
     json_in(&root, "org", &args);
     json_in(
         &root,
         "org",
-        &["--json", "sync", "task", "--issue", "7", "--task", "P"],
+        &[
+            "--json",
+            "sync",
+            "task",
+            "--issue",
+            "7",
+            "--task",
+            "gh:illusion-tech/demo#13",
+        ],
     );
     json_in(
         &root,
@@ -721,7 +795,7 @@ fn section_aliases_preserve_the_parent_and_child_records() {
             "--harness",
             "openai/codex/cli",
             "--task",
-            "P",
+            "gh:illusion-tech/demo#13",
         ],
     );
     json_in(
@@ -737,7 +811,7 @@ fn section_aliases_preserve_the_parent_and_child_records() {
         assert_eq!(summary["total_runs"], 1);
         assert_eq!(summary["total_tasks"], 1);
         let rebuilt = json_in(&root, "org", &["--json", "sync", "rebuild"]);
-        assert_eq!(rebuilt["events_ingested"], 2);
+        assert_eq!(rebuilt["events_ingested"], 3);
         for key in ["org/PRS", "org/RUNS", "org/TASKS"] {
             let doctor = json_in(&root, key, &["--json", "report", "doctor"]);
             assert_eq!(
@@ -749,7 +823,7 @@ fn section_aliases_preserve_the_parent_and_child_records() {
         }
         let validation = json_in(&root, "org", &["--json", "validate"]);
         assert_eq!(validation["files_checked"], 6);
-        assert_eq!(validation["events_checked"], 2);
+        assert_eq!(validation["events_checked"], 3);
     };
     check();
 
@@ -927,7 +1001,13 @@ fn cloned_records_can_use_a_unique_historical_spelling() {
         &root,
         "Org/Demo",
         &[
-            "--json", "sync", "task", "--issue", "7", "--task", "issue#7",
+            "--json",
+            "sync",
+            "task",
+            "--issue",
+            "7",
+            "--task",
+            "gh:illusion-tech/demo#7",
         ],
     );
     // 旧版在不区分大小写的文件系统上保留了调用方的拼写。Git 只跟踪实际目录。
@@ -1004,14 +1084,21 @@ fn invalid_repo_components_are_rejected_before_writes() {
     ] {
         for args in [
             pr.as_slice(),
-            &["sync", "task", "--issue", "1", "--task", "issue#1"],
+            &[
+                "sync",
+                "task",
+                "--issue",
+                "1",
+                "--task",
+                "gh:illusion-tech/demo#1",
+            ],
             &["run", "start", "--harness", "openai/codex/cli"],
         ] {
             let out = command_in(&root, key, args);
             assert!(!out.status.success(), "{key} {args:?}: {out:?}");
         }
     }
-    assert!(!root.join("data").exists());
+    assert!(!root.join("data/v1/repos").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1051,6 +1138,7 @@ fn misplaced_prs_stop_validation_rebuild_and_doctor() {
 #[test]
 fn v1_validation_requires_a_count_or_explicit_null() {
     let root = temp_dir("validate-rework");
+    super::support::declare(&root, "demo");
     let dir = root.join("data/v1/repos/demo/prs/0000-0999");
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pr-1.json");

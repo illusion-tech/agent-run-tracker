@@ -2,7 +2,7 @@
 
 Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories.
 
-Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). Run events carry `schema_version = 2`.
+Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). Run events carry `schema_version = 3`.
 
 ## Capabilities (v0.2)
 
@@ -19,6 +19,7 @@ Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design
 - **Canonical model IDs in reports**: records keep the model name upstream wrote (`raw_model_id`); reports name each model by its canonical ID from the model registry, whichever harness reached it, and list unregistered models. See [architecture section 3.4](docs/architecture.md).
 - **Registered harness and model IDs**: the `agent-run-registry` crate holds the canonical harness IDs (`<publisher>/<product>/<surface>`) and model IDs (`<lab>/<model>`) for `art` and for every project that checks them. `run start` and `run restore` accept only a harness ID that the registry holds exactly, and `art validate` rejects a Run that names another. See [Harness and Model Registries](docs/registry.md).
 - **Deterministic Rebase SHA Backfill**: two-step `original_oid -> main_oid` mapping from the final queued PR head commit sequence; updates both `primary_author` and `contributing` links and fails closed on ambiguity/squash.
+- **Work items**: a Run links one or more work items (`gh:<owner>/<repo>#<number>`) at the start or with `run link-task` before its end, and cannot end without one. Each dataset records the work items of the repository that `data/v1/datasets.json` in the data repository declares; every writer and `art validate` refuse others. Reports count a Run of several work items whole under each. See [Work items](docs/cli-design.md#work-items).
 - **Public dataset checks** screen run events before append. Validate the entire data root, including PR and task records, and review the diff before sharing. `art validate --base <REV>` also checks that a change only appends to the Run files a Git commit holds and removes none of its records. SQLite is a disposable local index.
 
 ## Command Tree
@@ -31,6 +32,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
   run
     start                  Start a run, write run_started JSONL, set worktree active run
     status                 Show the active run bound to the current Git worktree
+    link-task              Link work items to the active/specified run before its end
     link-commit            Link a Git commit OID (default: HEAD) to the active/specified run
     end                    End a run from its saved start (explicit --run keeps the pointer)
     clear-ended <RUN_ID>   Verify the saved end and release the matching worktree pointer

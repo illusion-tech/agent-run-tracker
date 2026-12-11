@@ -55,13 +55,7 @@ fn sample_provenance(source: &str, mode: MetricMode, scope: MetricScope) -> Prov
     }
 }
 
-fn run_started(
-    run_id: &str,
-    parent_run_id: Option<&str>,
-    session_id: &str,
-    task_id: &str,
-    role: RunRole,
-) -> EventEnvelope {
+fn run_started(run_id: &str, parent_run_id: Option<&str>, role: RunRole) -> EventEnvelope {
     EventEnvelope {
         schema_version: EVENT_SCHEMA_VERSION,
         ingest_event_id: RecordKey::ArtCli {
@@ -74,8 +68,6 @@ fn run_started(
         recorded_at_ms: Some(1_000),
         payload: EventPayload::RunStarted {
             parent_run_id: parent_run_id.map(str::to_string),
-            session_id: session_id.to_string(),
-            task_id: Some(task_id.to_string()),
             role,
             harness_id: "openai/codex/cli".to_string(),
             harness_version: "0.1.0".to_string(),
@@ -88,6 +80,10 @@ fn run_started(
             },
         },
     }
+}
+
+fn task_linked(run_id: &str, task_id: &str) -> EventEnvelope {
+    support::linked(run_id, task_id)
 }
 
 /// 验收 1：同一会话交错出现多模型/多维度累计快照时，按完整 `counter_stream_key` 分别求差，
@@ -152,13 +148,10 @@ fn codex_jsonl_reimport_and_item_lifecycle_are_idempotent() {
     assert_eq!(events.len(), 3, "1 tool_call + 2 turn.completed");
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[run_started(
-        &run_id,
-        None,
-        "sess-codex",
-        task_id,
-        RunRole::Implementation,
-    )])
+    db.ingest_events(&[
+        run_started(&run_id, None, RunRole::Implementation),
+        task_linked(&run_id, task_id),
+    ])
     .unwrap();
     assert_eq!(db.ingest_events(&events).unwrap(), 3);
     // 重复导入同一日志必须完全幂等（新增 0 条）
@@ -183,7 +176,7 @@ fn codex_jsonl_reimport_and_item_lifecycle_are_idempotent() {
 fn claude_code_normalizes_input_dedups_message_blocks_and_parent_child_scopes() {
     let parent_run = encode_run_id(1_700_000_000_200, [2; 10]).unwrap();
     let child_run = encode_run_id(1_700_000_000_250, [3; 10]).unwrap();
-    let task_id = "gh:illusion-tech/laneflow#1683-claude";
+    let task_id = "gh:illusion-tech/laneflow#1684";
     let categories = |uncached: u64, read: u64, write: u64, output: u64| {
         serde_json::json!({
             "input_tokens": uncached, "cache_read_input_tokens": read,
@@ -229,20 +222,10 @@ fn claude_code_normalizes_input_dedups_message_blocks_and_parent_child_scopes() 
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
-        run_started(
-            &parent_run,
-            None,
-            "sess-cc",
-            task_id,
-            RunRole::Implementation,
-        ),
-        run_started(
-            &child_run,
-            Some(&parent_run),
-            "sess-cc",
-            task_id,
-            RunRole::Research,
-        ),
+        run_started(&parent_run, None, RunRole::Implementation),
+        task_linked(&parent_run, task_id),
+        run_started(&child_run, Some(&parent_run), RunRole::Research),
+        task_linked(&child_run, task_id),
     ])
     .unwrap();
     db.ingest_events(&parent_events).unwrap();
@@ -273,11 +256,12 @@ fn concurrent_tool_intervals_compute_cumulative_and_active_union() {
 fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
     let run_fail = encode_run_id(1_700_000_000_300, [4; 10]).unwrap();
     let run_review = encode_run_id(1_700_000_000_350, [5; 10]).unwrap();
-    let task_id = "gh:illusion-tech/laneflow#1683-null";
+    let task_id = "gh:illusion-tech/laneflow#1685";
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[
-        run_started(&run_fail, None, "s1", task_id, RunRole::Implementation),
+        run_started(&run_fail, None, RunRole::Implementation),
+        task_linked(&run_fail, task_id),
         EventEnvelope {
             schema_version: EVENT_SCHEMA_VERSION,
             ingest_event_id: RecordKey::ArtCli {
@@ -306,7 +290,8 @@ fn failed_and_no_commit_runs_preserve_null_usage_and_coverage() {
                 },
             },
         },
-        run_started(&run_review, None, "s2", task_id, RunRole::Review),
+        run_started(&run_review, None, RunRole::Review),
+        task_linked(&run_review, task_id),
         EventEnvelope {
             schema_version: EVENT_SCHEMA_VERSION,
             ingest_event_id: RecordKey::ArtCli {
@@ -544,7 +529,7 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
 #[test]
 fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
     let run_id = encode_run_id(1_700_000_000_500, [8; 10]).unwrap();
-    let task_id = "gh:illusion-tech/laneflow#1683-rebuild";
+    let task_id = "gh:illusion-tech/laneflow#1686";
 
     // 违规：私人实付账单 + 绝对路径 + prompt 键
     let bad_event = EventEnvelope {
@@ -589,7 +574,14 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
         &data_root,
         "laneflow",
         "2026-12",
-        &run_started(&run_id, None, "s-ok", task_id, RunRole::Implementation),
+        &run_started(&run_id, None, RunRole::Implementation),
+    )
+    .unwrap();
+    append_event_to_run_file(
+        &data_root,
+        "laneflow",
+        "2026-12",
+        &task_linked(&run_id, task_id),
     )
     .unwrap();
     append_event_to_run_file(
@@ -626,7 +618,7 @@ fn redaction_blocks_sensitive_payloads_and_sqlite_rebuilds_idempotently() {
     let report = validate_data_repo(&data_root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.files_checked, 1);
-    assert_eq!(report.events_checked, 2);
+    assert_eq!(report.events_checked, 3);
 
     let repo_dir = data_root.join("data/v1/repos/laneflow");
     let db_path = data_root.join("telemetry.db");
@@ -823,13 +815,10 @@ fn antigravity_transcript_normalizes_usage_model_effort_latency_and_parallel_too
     // 写入 SQLite 验证累计与并行并集耗时、总 token 以及重复导入幂等
     let mut db = TelemetryDb::open_in_memory().unwrap();
     let task_id = "gh:illusion-tech/agent-run-tracker#2";
-    db.ingest_events(&[run_started(
-        &run_id,
-        None,
-        "sess-ag",
-        task_id,
-        RunRole::Research,
-    )])
+    db.ingest_events(&[
+        run_started(&run_id, None, RunRole::Research),
+        task_linked(&run_id, task_id),
+    ])
     .unwrap();
     assert_eq!(db.ingest_events(&events).unwrap(), events.len());
     // 幂等重导
@@ -1023,7 +1012,7 @@ fn antigravity_review_regressions_missing_usage_decimal_model_and_quoted_marker(
 #[test]
 fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
     let run_id = encode_run_id(1_700_000_000_900, [9; 10]).unwrap();
-    let task_id = "gh:illusion-tech/agent-run-tracker#44";
+    let task_id = "gh:illusion-tech/laneflow#1687";
 
     let fixture_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode-session");
@@ -1206,13 +1195,14 @@ fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
         &data_root,
         "laneflow",
         "2026-12",
-        &run_started(
-            &run_id,
-            None,
-            "sess-mcode",
-            task_id,
-            RunRole::Implementation,
-        ),
+        &run_started(&run_id, None, RunRole::Implementation),
+    )
+    .unwrap();
+    append_event_to_run_file(
+        &data_root,
+        "laneflow",
+        "2026-12",
+        &task_linked(&run_id, task_id),
     )
     .unwrap();
     for event in &events {
@@ -1220,17 +1210,14 @@ fn mcode_session_publishes_partitioned_usage_and_reimports_idempotently() {
     }
     let report = validate_data_repo(&data_root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(report.events_checked, 9);
+    assert_eq!(report.events_checked, 10);
 
     // 重复导入幂等。
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[run_started(
-        &run_id,
-        None,
-        "sess-mcode",
-        task_id,
-        RunRole::Implementation,
-    )])
+    db.ingest_events(&[
+        run_started(&run_id, None, RunRole::Implementation),
+        task_linked(&run_id, task_id),
+    ])
     .unwrap();
     assert_eq!(db.ingest_events(&events).unwrap(), events.len());
     assert_eq!(db.ingest_events(&events).unwrap(), 0);
@@ -1294,7 +1281,7 @@ fn mcode_identity_survives_a_log_rewritten_in_place() {
 #[test]
 fn mcode_inherited_history_is_not_counted_twice() {
     let run_id = encode_run_id(1_700_000_001_300, [5; 10]).unwrap();
-    let task_id = "gh:illusion-tech/agent-run-tracker#44-replay";
+    let task_id = "gh:illusion-tech/agent-run-tracker#45";
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mcode-session/messages.jsonl");
     let raw = fs::read_to_string(&fixture).expect("read the MCode fixture");
@@ -1342,13 +1329,10 @@ fn mcode_inherited_history_is_not_counted_twice() {
     assert_eq!(fork.events.len(), parent.events.len() + 1);
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[run_started(
-        &run_id,
-        None,
-        "sess-mcode",
-        task_id,
-        RunRole::Implementation,
-    )])
+    db.ingest_events(&[
+        run_started(&run_id, None, RunRole::Implementation),
+        task_linked(&run_id, task_id),
+    ])
     .unwrap();
     assert_eq!(
         db.ingest_events(&parent.events).unwrap(),
@@ -1363,7 +1347,7 @@ fn mcode_inherited_history_is_not_counted_twice() {
 #[test]
 fn other_sources_keep_the_sum_of_their_tool_intervals() {
     let run_id = encode_run_id(1_700_000_001_200, [7; 10]).unwrap();
-    let task_id = "gh:illusion-tech/agent-run-tracker#44-other-source";
+    let task_id = "gh:illusion-tech/agent-run-tracker#46";
     let request = RecordKey::ClaudeTranscript(TranscriptRecord::Message("msg_other_1".into()));
     let request_id = request.entity(&run_id);
     let mut events = vec![EventEnvelope {
@@ -1430,13 +1414,10 @@ fn other_sources_keep_the_sum_of_their_tool_intervals() {
     }
 
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[run_started(
-        &run_id,
-        None,
-        "sess-other",
-        task_id,
-        RunRole::Implementation,
-    )])
+    db.ingest_events(&[
+        run_started(&run_id, None, RunRole::Implementation),
+        task_linked(&run_id, task_id),
+    ])
     .unwrap();
     db.ingest_events(&events).unwrap();
     let summary = db.task_summary(task_id).unwrap();
@@ -1451,6 +1432,7 @@ fn append_event_to_run_file(
     month: &str,
     event: &agent_run_tracker::schema::EventEnvelope,
 ) -> Result<std::path::PathBuf, String> {
+    support::declare_repository(root, repo, "gh:illusion-tech/laneflow");
     agent_run_tracker::write::DataRepo::new(root)
         .append(
             agent_run_tracker::write::RunRef {
@@ -1469,7 +1451,7 @@ fn append_event_to_run_file(
 #[test]
 fn mcode_request_end_stays_unknown_in_the_projection() {
     let run_id = encode_run_id(1_700_000_001_400, [8; 10]).unwrap();
-    let task_id = "gh:illusion-tech/agent-run-tracker#44-unknown-end";
+    let task_id = "gh:illusion-tech/agent-run-tracker#47";
     let raw = format!(
         "{}\n",
         serde_json::json!({
@@ -1520,13 +1502,10 @@ fn mcode_request_end_stays_unknown_in_the_projection() {
     let path = dir.join("cache.sqlite");
     {
         let mut db = TelemetryDb::open(&path).unwrap();
-        db.ingest_events(&[run_started(
-            &run_id,
-            None,
-            "sess-mcode-end",
-            task_id,
-            RunRole::Implementation,
-        )])
+        db.ingest_events(&[
+            run_started(&run_id, None, RunRole::Implementation),
+            task_linked(&run_id, task_id),
+        ])
         .unwrap();
         db.ingest_events(&parsed.events).unwrap();
     }
@@ -1548,7 +1527,7 @@ fn mcode_request_end_stays_unknown_in_the_projection() {
 #[test]
 fn mcode_interrupted_reply_publishes_no_exact_usage_in_the_projection() {
     let run_id = encode_run_id(1_700_000_001_500, [9; 10]).unwrap();
-    let task_id = "gh:illusion-tech/agent-run-tracker#44-interrupted";
+    let task_id = "gh:illusion-tech/agent-run-tracker#48";
     let reply = |response_id: &str, stop_reason: &str| {
         serde_json::json!({
             "message_id": format!("msg_{response_id}"),
@@ -1613,13 +1592,10 @@ fn mcode_interrupted_reply_publishes_no_exact_usage_in_the_projection() {
     let path = dir.join("cache.sqlite");
     {
         let mut db = TelemetryDb::open(&path).unwrap();
-        db.ingest_events(&[run_started(
-            &run_id,
-            None,
-            "sess-mcode-int",
-            task_id,
-            RunRole::Implementation,
-        )])
+        db.ingest_events(&[
+            run_started(&run_id, None, RunRole::Implementation),
+            task_linked(&run_id, task_id),
+        ])
         .unwrap();
         db.ingest_events(&parsed.events).unwrap();
     }

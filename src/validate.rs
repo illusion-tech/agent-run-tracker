@@ -12,15 +12,73 @@ use serde_json::Value;
 
 use crate::identity;
 use crate::layout::{
-    ReadLayout, Section, SourceError, is_pr_source, repo_sources, repos_dir, run_source_repo,
+    ReadLayout, Section, SourceError, is_pr_source, repo_location, repo_sources, repos_dir,
+    run_source_repo,
 };
 use crate::redaction::{
     check_raw_public_event_json, check_raw_public_pr_json, check_raw_public_task_json,
 };
 use crate::rules::{AnchorRegistry, ClaimRegistry, RunChecker, record_violations};
 use crate::run_id::validate_run_id;
-use crate::schema::{EventEnvelope, SCHEMA_VERSION, TaskClosureRecord};
+use crate::schema::{EventEnvelope, EventPayload, SCHEMA_VERSION, TaskClosureRecord};
 use crate::store::parse_pr_source;
+use crate::work_item::{DATASETS_FILE, Datasets, parse_work_item, work_item_violation};
+
+/// The datasets of the data repository and the work items their records
+/// name.
+struct WorkItems {
+    /// The declaration; `None` when the data repository has none, and the
+    /// whole check is off when it is invalid.
+    datasets: Result<Option<Datasets>, ()>,
+    /// The datasets that hold records, so that each undeclared one is
+    /// reported once.
+    seen: std::collections::BTreeSet<String>,
+}
+
+impl WorkItems {
+    fn load(root: &Path, report: &mut ValidationReport) -> Self {
+        let datasets = Datasets::load(root).map_err(|err| report.errors.push(err));
+        Self {
+            datasets,
+            seen: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Note a record of dataset `key`.
+    fn record(&mut self, key: &str) {
+        self.seen.insert(key.to_owned());
+    }
+
+    /// Why `task_id` cannot be a work item of dataset `key`. An undeclared
+    /// dataset is reported once, by [`Self::finish`].
+    fn check(&mut self, key: &str, task_id: &str) -> Option<crate::rules::Violation> {
+        self.record(key);
+        match &self.datasets {
+            Ok(datasets) => work_item_violation(datasets.as_ref(), key, task_id)
+                .filter(|violation| violation.code != "dataset_undeclared"),
+            Err(()) => parse_work_item(task_id)
+                .err()
+                .map(|message| crate::rules::Violation {
+                    code: "invalid_work_item",
+                    message,
+                }),
+        }
+    }
+
+    /// Report each dataset that holds records and is not declared.
+    fn finish(self, report: &mut ValidationReport) {
+        let Ok(datasets) = self.datasets else {
+            return;
+        };
+        for key in self.seen {
+            if datasets.as_ref().and_then(|d| d.work_items(&key)).is_none() {
+                report.errors.push(format!(
+                    "{DATASETS_FILE}: 数据集 `{key}` 有记录但未声明工作项所属的仓库，例如 \"{key}\": {{\"work_items\": \"gh:<owner>/<repo>\"}} (dataset_undeclared)"
+                ));
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ValidationReport {
@@ -58,6 +116,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             return Ok(report);
         }
     };
+    let mut work_items = WorkItems::load(root, &mut report);
     let mut claims = ClaimRegistry::default();
     let mut anchors = AnchorRegistry::default();
     // A Run has one file, in any repository or month.
@@ -66,9 +125,16 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
 
     for file in sources.runs {
         report.files_checked += 1;
-        if let Err(err) = run_source_repo(&mut layout, &file) {
-            report.errors.push(err);
-        }
+        let dataset = match run_source_repo(&mut layout, &file).and_then(repo_location) {
+            Ok((_, key)) => {
+                work_items.record(&key);
+                Some(key)
+            }
+            Err(err) => {
+                report.errors.push(err);
+                None
+            }
+        };
         let expected_run_id = file
             .file_stem()
             .and_then(|s| s.to_str())
@@ -155,6 +221,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             {
                 found.extend(anchors.insert(&provenance.source, anchor, &file));
             }
+            if let (Some(key), EventPayload::TaskLinked { task_id }) = (&dataset, &event.payload) {
+                found.extend(work_items.check(key, task_id));
+            }
             run.push(line_no, &event);
             for violation in found {
                 // 原始 JSON 阶段已报告的脱敏问题不重复列出。
@@ -207,8 +276,20 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     ));
                 }
             }
-            if let Err(err) = parse_pr_source(&mut layout, &file, &content) {
-                report.errors.push(err);
+            match parse_pr_source(&mut layout, &file, &content) {
+                Ok(record) => {
+                    work_items.record(&record.repo);
+                    if let Some(violation) = record
+                        .task_id
+                        .as_deref()
+                        .and_then(|task_id| work_items.check(&record.repo, task_id))
+                    {
+                        report
+                            .errors
+                            .push(format!("{}: {violation}", file.display()));
+                    }
+                }
+                Err(err) => report.errors.push(err),
             }
         } else {
             if let Err(violations) = check_raw_public_task_json(&raw_val) {
@@ -237,6 +318,12 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                                 tasks_dir.display()
                             ));
                         }
+                        let key = source.key.clone();
+                        if let Some(violation) = work_items.check(&key, &rec.task_id) {
+                            report
+                                .errors
+                                .push(format!("{}: {violation}", file.display()));
+                        }
                     }
                     Err(err) => report.errors.push(format!("{}: {err}", file.display())),
                 },
@@ -246,6 +333,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             }
         }
     }
+    work_items.finish(&mut report);
 
     Ok(report)
 }

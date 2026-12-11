@@ -22,7 +22,7 @@ use crate::identity::{
 use crate::redaction::check_public_redaction;
 use crate::schema::{
     CounterStreamKey, DesktopCreditKind, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload,
-    MetricMode, MetricScope, Provenance,
+    MetricMode, MetricScope, Provenance, upgrade_hint,
 };
 
 /// One broken invariant, with a stable code for tooling and tests.
@@ -189,8 +189,9 @@ fn event_version(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Vio
         out.push(Violation::new(
             "unsupported_schema_version",
             format!(
-                "schema_version {} 不受支持，当前为 {EVENT_SCHEMA_VERSION}；请从原始日志重新采集该 Run",
-                event.schema_version
+                "schema_version {} 不受支持，当前为 {EVENT_SCHEMA_VERSION}；{}",
+                event.schema_version,
+                upgrade_hint(event.schema_version)
             ),
         ));
     }
@@ -476,15 +477,17 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
         },
         RecordKey::ArtCli { run: owner, event } => {
             owner == run
-                && matches!(
-                    (event, payload),
+                && match (event, payload) {
                     (ArtCliEvent::RunStarted, EventPayload::RunStarted { .. })
-                        | (ArtCliEvent::RunEnded, EventPayload::RunEnded { .. })
-                        | (
-                            ArtCliEvent::CommitLinked { .. },
-                            EventPayload::CommitLinked { .. }
-                        )
-                )
+                    | (ArtCliEvent::RunEnded, EventPayload::RunEnded { .. })
+                    | (ArtCliEvent::CommitLinked { .. }, EventPayload::CommitLinked { .. }) => true,
+                    // A link names the work item its identity names.
+                    (
+                        ArtCliEvent::TaskLinked { task_id: named },
+                        EventPayload::TaskLinked { task_id },
+                    ) => named == task_id,
+                    _ => false,
+                }
         }
     };
     if !fits {
@@ -574,6 +577,10 @@ pub struct RunChecker {
     evidence: Vec<(usize, EventEnvelope)>,
     /// The source of the records of each anchor in the file.
     anchor_sources: HashMap<String, String>,
+    /// The line of `run_ended`, once read.
+    ended: Option<usize>,
+    /// Whether a `task_linked` record was read.
+    linked: bool,
     violations: Vec<(usize, Violation)>,
 }
 
@@ -586,6 +593,8 @@ impl RunChecker {
             desktop_revisions: Vec::new(),
             evidence: Vec::new(),
             anchor_sources: HashMap::new(),
+            ended: None,
+            linked: false,
             violations: Vec::new(),
         }
     }
@@ -655,6 +664,20 @@ impl RunChecker {
         match &event.payload {
             EventPayload::DesktopUsage { .. } => self.desktop_revisions.push(event.clone()),
             EventPayload::SourceAnchorEvidence { .. } => self.evidence.push((line, event.clone())),
+            EventPayload::RunEnded { .. } => {
+                self.ended.get_or_insert(line);
+            }
+            // Work items are linked before the end, so an ended Run never
+            // gains one.
+            EventPayload::TaskLinked { task_id } => {
+                self.linked = true;
+                if self.ended.is_some() {
+                    found.push(Violation::new(
+                        "work_item_after_end",
+                        format!("Run 已结束，不能再关联工作项 `{task_id}`"),
+                    ));
+                }
+            }
             _ => {}
         }
         self.violations
@@ -696,6 +719,17 @@ impl RunChecker {
         if let Err(err) = validate_desktop_usage_history(&self.desktop_revisions) {
             self.violations
                 .push((0, Violation::new("invalid_desktop_usage", err)));
+        }
+        if let Some(line) = self.ended
+            && !self.linked
+        {
+            self.violations.push((
+                line,
+                Violation::new(
+                    "run_without_work_item",
+                    "已结束的 Run 没有关联任何工作项；结束前用 `art run link-task --task <ID>` 关联",
+                ),
+            ));
         }
         self.violations
     }

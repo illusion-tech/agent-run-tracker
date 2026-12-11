@@ -196,7 +196,8 @@ it twice. Stop on conflicts.
 ## Finish once
 
 Recheck `art --json run status` in the original worktree. Require the saved
-destination, month, run ID, session ID and start time to match. If the
+destination, month, run ID and start time to match, and `task_ids` to hold
+every work item of the Run; link a missing one with `run link-task` first. If the
 pointer is missing, unreadable or different, **do not end the run**.
 Set `$status` to the actual outcome, one of `succeeded`, `failed`,
 `cancelled`, `aborted` or `incomplete`. Choose **one** end command.

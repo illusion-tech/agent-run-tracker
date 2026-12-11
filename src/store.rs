@@ -55,9 +55,10 @@ pub(crate) fn require_event_version(
         return Ok(());
     }
     Err(format!(
-        "{} 第 {line} 行为 schema_version {}，当前仅支持 {EVENT_SCHEMA_VERSION}；请从原始日志重新采集该 Run (unsupported_schema_version)",
+        "{} 第 {line} 行为 schema_version {}，当前仅支持 {EVENT_SCHEMA_VERSION}；{} (unsupported_schema_version)",
         file.display(),
-        event.schema_version
+        event.schema_version,
+        crate::schema::upgrade_hint(event.schema_version)
     ))
 }
 
@@ -96,7 +97,11 @@ pub(crate) fn parse_pr_source(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RunListRow {
     pub run_id: String,
-    pub task_id: Option<String>,
+    /// The work items the Run links, sorted by ID.
+    pub task_ids: Vec<String>,
+    /// Whether the Run links more than one work item: a report of one of
+    /// them lists it whole, and its usage is not split among them.
+    pub shared: bool,
     pub role: String,
     pub status: Option<String>,
     pub completeness: Option<String>,
@@ -120,6 +125,9 @@ pub struct PrReworkSummary {
 pub struct TaskSummary {
     pub task_id: String,
     pub total_runs: usize,
+    /// Runs that also link other work items. Their usage counts whole here
+    /// and in the report of each of those work items.
+    pub shared_runs: usize,
     pub complete_runs: usize,
     pub failed_or_cancelled_runs: usize,
     pub no_commit_runs: usize,
@@ -207,7 +215,7 @@ pub struct PrReworkGap {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CompletenessGap {
     pub run_id: String,
-    pub task_id: Option<String>,
+    pub task_ids: Vec<String>,
     pub completeness: String,
     pub gap_reason: Option<String>,
 }
@@ -230,7 +238,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 21;
+const CACHE_SCHEMA_VERSION: u32 = 22;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -407,8 +415,6 @@ impl TelemetryDb {
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
                     parent_run_id TEXT,
-                    session_id TEXT NOT NULL,
-                    task_id TEXT,
                     role TEXT NOT NULL,
                     harness_id TEXT NOT NULL,
                     harness_version TEXT NOT NULL,
@@ -419,6 +425,13 @@ impl TelemetryDb {
                     completeness TEXT,
                     gap_reason TEXT
                 );
+                -- The work items each Run links; a Run may link several.
+                CREATE TABLE IF NOT EXISTS run_tasks (
+                    run_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    PRIMARY KEY (run_id, task_id)
+                );
+                CREATE INDEX IF NOT EXISTS run_tasks_by_task ON run_tasks (task_id);
                 CREATE TABLE IF NOT EXISTS requests (
                     request_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
@@ -1015,8 +1028,6 @@ impl TelemetryDb {
         match &event.payload {
             EventPayload::RunStarted {
                 parent_run_id,
-                session_id,
-                task_id,
                 role,
                 harness_id,
                 harness_version,
@@ -1027,13 +1038,11 @@ impl TelemetryDb {
                 self.conn
                     .execute(
                         "INSERT INTO runs (
-                            run_id, parent_run_id, session_id, task_id, role,
+                            run_id, parent_run_id, role,
                             harness_id, harness_version, started_at_ms, completeness, gap_reason
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                         ON CONFLICT(run_id) DO UPDATE SET
                             parent_run_id = excluded.parent_run_id,
-                            session_id = excluded.session_id,
-                            task_id = excluded.task_id,
                             role = excluded.role,
                             harness_id = excluded.harness_id,
                             harness_version = excluded.harness_version,
@@ -1041,8 +1050,6 @@ impl TelemetryDb {
                         params![
                             event.run_id,
                             parent_run_id,
-                            session_id,
-                            task_id,
                             format!("{role:?}").to_lowercase(),
                             harness_id,
                             harness_version,
@@ -1052,6 +1059,14 @@ impl TelemetryDb {
                         ],
                     )
                     .map_err(|err| format!("写入 run_started 失败: {err}"))?;
+            }
+            EventPayload::TaskLinked { task_id } => {
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO run_tasks (run_id, task_id) VALUES (?1, ?2)",
+                        params![event.run_id, task_id],
+                    )
+                    .map_err(|err| format!("写入工作项关联失败: {err}"))?;
             }
             EventPayload::RunEnded {
                 status,
@@ -1707,20 +1722,25 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT r.run_id, r.task_id, r.role, r.status, r.coverage, r.coverage_reason,
+                "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
+                                   FROM run_tasks t WHERE t.run_id = r.run_id),
+                        r.role, r.status, r.coverage, r.coverage_reason,
                         r.run_wall_time_ms,
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits
                  FROM run_coverage r
-                 WHERE (?1 IS NULL OR r.task_id = ?1)
+                 WHERE (?1 IS NULL OR EXISTS (
+                           SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
                    AND (?2 IS NULL OR r.status = ?2)
                  ORDER BY r.run_id ASC",
             )
             .map_err(|err| format!("准备 list_runs 查询失败: {err}"))?;
         let rows = stmt
             .query_map(params![task_filter, status_filter], |row| {
+                let task_ids = split_task_ids(row.get(1)?);
                 Ok(RunListRow {
                     run_id: row.get(0)?,
-                    task_id: row.get(1)?,
+                    shared: task_ids.len() > 1,
+                    task_ids,
                     role: row.get(2)?,
                     status: row.get(3)?,
                     completeness: row.get(4)?,
@@ -1761,7 +1781,7 @@ impl TelemetryDb {
             .conn
             .query_row(
                 "SELECT COUNT(*) FROM (
-                     SELECT task_id FROM runs UNION SELECT task_id FROM pr_reviews
+                     SELECT task_id FROM run_tasks UNION SELECT task_id FROM pr_reviews
                  ) WHERE task_id IS NOT NULL AND task_id <> ''",
                 [],
                 |r| r.get(0),
@@ -1847,17 +1867,19 @@ impl TelemetryDb {
         let mut gap_stmt = self
             .conn
             .prepare(
-                "SELECT run_id, task_id, COALESCE(coverage, 'unknown'), coverage_reason
-                 FROM run_coverage
-                 WHERE coverage IS NULL OR coverage != 'complete'
-                 ORDER BY run_id ASC",
+                "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
+                                   FROM run_tasks t WHERE t.run_id = r.run_id),
+                        COALESCE(r.coverage, 'unknown'), r.coverage_reason
+                 FROM run_coverage r
+                 WHERE r.coverage IS NULL OR r.coverage != 'complete'
+                 ORDER BY r.run_id ASC",
             )
             .map_err(|err| format!("查询缺口失败: {err}"))?;
         let completeness_gaps = gap_stmt
             .query_map([], |row| {
                 Ok(CompletenessGap {
                     run_id: row.get(0)?,
-                    task_id: row.get(1)?,
+                    task_ids: split_task_ids(row.get(1)?),
                     completeness: row.get(2)?,
                     gap_reason: row.get(3)?,
                 })
@@ -1933,6 +1955,17 @@ impl TelemetryDb {
         })
     }
 
+    /// The work items that `run_id` links, in order.
+    fn run_task_ids(&self, run_id: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT task_id FROM run_tasks WHERE run_id = ?1 ORDER BY task_id")
+            .map_err(|err| format!("准备工作项关联查询失败: {err}"))?;
+        stmt.query_map([run_id], |row| row.get(0))
+            .and_then(Iterator::collect::<Result<Vec<String>, _>>)
+            .map_err(|err| format!("读取工作项关联失败: {err}"))
+    }
+
     /// 按 Task 汇总质量/投入/耗时与覆盖率（严格执行父子作用域互斥与 null 语义保留）。
     pub fn task_summary(&self, task_id: &str) -> Result<TaskSummary, String> {
         #[derive(Debug)]
@@ -1952,7 +1985,9 @@ impl TelemetryDb {
             .prepare(
                 "SELECT run_id, parent_run_id, role, status, coverage, coverage_reason,
                         run_wall_time_ms, gap_reason
-                 FROM run_coverage WHERE task_id = ?1 ORDER BY run_id ASC",
+                 FROM run_coverage
+                 WHERE run_id IN (SELECT run_id FROM run_tasks WHERE task_id = ?1)
+                 ORDER BY run_id ASC",
             )
             .map_err(|err| format!("准备 runs 查询失败: {err}"))?;
 
@@ -2296,9 +2331,11 @@ impl TelemetryDb {
                 ));
             }
 
+            let task_ids = self.run_task_ids(&r.run_id)?;
             run_list.push(RunListRow {
                 run_id: r.run_id.clone(),
-                task_id: Some(task_id.to_string()),
+                shared: task_ids.len() > 1,
+                task_ids,
                 role: r.role.clone(),
                 status: r.status.clone(),
                 completeness: r.completeness.clone(),
@@ -2327,6 +2364,7 @@ impl TelemetryDb {
             task_id: task_id.to_string(),
             pr_rework: self.pr_rework_summary(Some(task_id))?,
             total_runs: runs.len(),
+            shared_runs: run_list.iter().filter(|run| run.shared).count(),
             complete_runs,
             failed_or_cancelled_runs,
             no_commit_runs,
@@ -2498,6 +2536,14 @@ pub fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> 
         }
     }
     Ok(())
+}
+
+/// The work items of a Run as `group_concat` joins them. A work item ID
+/// holds no comma.
+fn split_task_ids(joined: Option<String>) -> Vec<String> {
+    joined
+        .map(|text| text.split(',').map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 fn completeness_str(c: Completeness) -> &'static str {

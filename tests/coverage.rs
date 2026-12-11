@@ -4,14 +4,14 @@ mod support;
 
 use agent_run_tracker::schema::EventEnvelope;
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
-use support::{Message, message, run, started, started_under, temp};
+use support::{Message, linked, message, run, started, started_under, task, temp};
 
 fn project(batches: &[&[EventEnvelope]]) -> TaskSummary {
     let mut db = TelemetryDb::open_in_memory().unwrap();
     for batch in batches {
         db.ingest_events(batch).unwrap();
     }
-    db.task_summary("t").unwrap()
+    db.task_summary(&task(9)).unwrap()
 }
 
 fn observed(s: &TaskSummary) -> (Option<u64>, Option<u64>) {
@@ -30,8 +30,10 @@ fn has(s: &TaskSummary, code: &str) -> bool {
 fn a_subagent_of_a_run_and_a_child_run_are_alternatives() {
     let (parent, child) = (run(1), run(2));
     let head = [
-        started(&parent, "t"),
-        started_under(&child, Some(&parent), "t"),
+        started(&parent),
+        linked(&parent, &task(9)),
+        started_under(&child, Some(&parent)),
+        linked(&child, &task(9)),
     ];
     // The parent's own message and its subagent's message state 14/5 for
     // its tree; the child Run states 4/3, which may be any part of it.
@@ -59,7 +61,12 @@ fn a_subagent_of_a_run_and_a_child_run_are_alternatives() {
 #[test]
 fn a_transcript_run_reports_its_requests_and_no_exact_totals() {
     let (a, b) = (run(4), run(5));
-    let head = [started(&a, "t"), started(&b, "t")];
+    let head = [
+        started(&a),
+        linked(&a, &task(9)),
+        started(&b),
+        linked(&b, &task(9)),
+    ];
     let s = project(&[
         &head,
         &[message("M1", 0, 7, 3).request(&a)],
@@ -89,7 +96,7 @@ fn schema(path: &std::path::Path) -> Vec<(String, String, Option<String>)> {
 #[test]
 fn a_cache_of_the_previous_layout_is_rebuilt_in_place() {
     let a = run(6);
-    let head = [started(&a, "t")];
+    let head = [started(&a), linked(&a, &task(9))];
     let batch = [
         message("M1", 0, 7, 3).request(&a),
         message("M2", 10, 5, 1).request(&a),
@@ -121,7 +128,7 @@ fn a_cache_of_the_previous_layout_is_rebuilt_in_place() {
     let mut db = TelemetryDb::open(&path).unwrap();
     db.ingest_events(&head).unwrap();
     db.ingest_events(&batch).unwrap();
-    let s = db.task_summary("t").unwrap();
+    let s = db.task_summary(&task(9)).unwrap();
     assert_eq!(observed(&s), (Some(12), Some(4)));
     drop(db);
     // Nothing of the previous layout remains: the schema is that of a new
