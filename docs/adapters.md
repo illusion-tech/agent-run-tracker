@@ -1,6 +1,6 @@
 # Harness Adapter Guide
 
-Versioned adapters translate raw harness logs or telemetry streams into normalized, redacted `schema_version = 2` `EventEnvelope` records (see architecture section 6).
+Versioned adapters translate raw harness logs or telemetry streams into normalized, redacted `schema_version = 3` `EventEnvelope` records (see architecture section 6).
 
 Each source has a page of its own, named after its source ID. This page
 lists the sources and points to the rules that hold for every source; the
