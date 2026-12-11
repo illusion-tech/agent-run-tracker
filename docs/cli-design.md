@@ -317,7 +317,11 @@ or if events were split across files. Never edit the pointer to bypass a check.
   - `--since-ms` and `--until-ms` select requests by their creation time (`message.timestamp`), both inclusive; the tool calls a selected request announced follow it, even when their result lies beyond the upper bound. The log holds no reply-completion time, so a window drawn around a reply selects nothing. Preview and import report `pending_tools`, the announced calls that have no result yet. Step bounds are rejected.
   - The session anchor is the `sessionId` of the session `manifest.json` next to the log; an anchor that contradicts it fails validation. Records publish no anchor: identity does not depend on the session.
   - Every record is keyed by the upstream ID that survives a rewrite of the history — a request by its `responseId`, a tool by its `toolCallId`, a child call by its own ID — so a log that grows, is rebuilt by compaction or is inherited by a fork keeps the identity of the records already imported. A reply without a `responseId` fails validation with `missing_response_id`, and two replies with one `responseId` with `duplicate_response_id`.
-- `art ingest inspect <codex|claude-code|antigravity|mcode> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
+- `art ingest zcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
+  - Reads the usage tables of a ZCode session store (`<data-dir>/db/db.sqlite`), opened read-only in one read transaction, for sessions written by engine 0.16.9 or later; section 1.5 of the [adapter guide](adapters.md) states recognition, the engine range and the mapping. `--source-anchor` names the `session.id` to import and is required (`missing_source_anchor`); only its digest is published. A file that is no such store fails with `unsupported_zcode_store`, a session of an older engine with `unsupported_engine_version`, and a row that cannot be read as the contract maps it with `invalid_zcode_row`.
+  - `--since-ms` and `--until-ms` select whole turns by the time of the prompt that began each, both inclusive; every request and tool call of a selected turn follows it, and a request with no turn is selected by its own start. An open turn has no start point until the engine ends it: nothing of it is published while the session may still grow, and `--finalize` takes the earliest `started_at` among its rows. Preview and import report `open_turns`, `pending_tools`, `unplaced_tools`, `unreconciled_turns` and `question_wait_ms`. Step bounds are rejected.
+  - Every record is keyed by the upstream ID alone, a request by its `logical_request_id` with `attempt_index` and a tool call by its `tool_call_id`, so a record belongs to one Run in the whole data repository. A request whose `computed_total_tokens` differs from input plus output fails validation with `zcode_usage_mismatch`, and a tool call whose `duration_ms` exceeds its span with `tool_duration_exceeds_span`.
+- `art ingest inspect <codex|claude-code|claude-code-otel|antigravity|mcode|zcode> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
 
 Both Codex commands identify the `source`. A nonempty unrecognized or mixed
 log fails validation with exit code 2. A recognized log with no completed
@@ -326,7 +330,8 @@ events can succeed. Desktop supports inclusive ordinal bounds and
 and `--counter-start`. Antigravity uses step/time bounds. Claude Code uses
 inclusive time bounds on the start of each request; see
 [Range import](adapters.md#range-import). MiniMax Code uses inclusive time
-bounds on the creation time of each request.
+bounds on the creation time of each request. ZCode uses inclusive time
+bounds on the start of each turn.
 See [Desktop import and replay](adapters.md#codex-desktop) for the range,
 baseline and pending-tool rules.
 

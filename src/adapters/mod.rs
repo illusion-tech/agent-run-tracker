@@ -6,6 +6,7 @@ pub mod claude_otlp;
 pub mod claude_transcript;
 pub mod codex;
 pub mod mcode;
+pub mod zcode;
 
 use crate::identity::PublicAnchor;
 

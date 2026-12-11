@@ -1,0 +1,138 @@
+{
+  "base_ms": 1797000000000,
+  "session_id": "sess_fixture_0001",
+  "note": "The totals the fixture states for its ended turns, as turn_usage holds them, and whether the rows of each add up to it. turn_j is open until turn-ended.sql is applied and then states the total at the end of this file.",
+  "turns": [
+    {
+      "turn_id": "turn_a",
+      "started_at_ms": 1797000000000,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 1,
+      "input_tokens": 1000,
+      "output_tokens": 120,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_b",
+      "started_at_ms": 1797000009900,
+      "status": "completed",
+      "model_request_count": 2,
+      "tool_call_count": 2,
+      "input_tokens": 1600,
+      "output_tokens": 150,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_c",
+      "started_at_ms": 1797000019990,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 0,
+      "input_tokens": 300,
+      "output_tokens": 20,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_d",
+      "started_at_ms": 1797000029990,
+      "status": "cancelled",
+      "model_request_count": 1,
+      "tool_call_count": 0,
+      "input_tokens": 10,
+      "output_tokens": 1,
+      "reconciles": false
+    },
+    {
+      "turn_id": "turn_e",
+      "started_at_ms": 1797000029995,
+      "status": "completed",
+      "model_request_count": 2,
+      "tool_call_count": 0,
+      "input_tokens": 200,
+      "output_tokens": 20,
+      "reconciles": false
+    },
+    {
+      "turn_id": "turn_f",
+      "started_at_ms": 1797000039980,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 0,
+      "input_tokens": 150,
+      "output_tokens": 10,
+      "reconciles": false
+    },
+    {
+      "turn_id": "turn_g",
+      "started_at_ms": 1797000049950,
+      "status": "completed",
+      "model_request_count": 5,
+      "tool_call_count": 0,
+      "input_tokens": 1039,
+      "output_tokens": 104,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_h",
+      "started_at_ms": 1797000059950,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 6,
+      "input_tokens": 50,
+      "output_tokens": 5,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_i",
+      "started_at_ms": 1797000069950,
+      "status": "completed",
+      "model_request_count": 2,
+      "tool_call_count": 0,
+      "input_tokens": 20,
+      "output_tokens": 2,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_k",
+      "started_at_ms": 1797000089950,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 6,
+      "input_tokens": 80,
+      "output_tokens": 8,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_l",
+      "started_at_ms": 1797000100000,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 1,
+      "input_tokens": 10,
+      "output_tokens": 1,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_q",
+      "started_at_ms": 1797000109950,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 1,
+      "input_tokens": 60,
+      "output_tokens": 6,
+      "reconciles": true
+    },
+    {
+      "turn_id": "turn_j",
+      "started_at_ms": 1797000079960,
+      "status": "completed",
+      "model_request_count": 1,
+      "tool_call_count": 3,
+      "input_tokens": 70,
+      "output_tokens": 7,
+      "reconciles": true,
+      "after": "turn-ended.sql"
+    }
+  ]
+}

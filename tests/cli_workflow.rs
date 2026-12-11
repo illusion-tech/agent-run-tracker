@@ -30,6 +30,8 @@ mod schema_v2;
 mod validate;
 #[path = "cli_workflow/validate_base.rs"]
 mod validate_base;
+#[path = "cli_workflow/zcode.rs"]
+mod zcode;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

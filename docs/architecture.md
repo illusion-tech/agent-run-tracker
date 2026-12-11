@@ -25,7 +25,9 @@ src/
 │   ├── claude_code.rs # Claude Code entry: recognizes a session transcript
 │   ├── claude_transcript.rs # Claude Code session transcript mapping
 │   ├── claude_otlp.rs # Claude Code OTel log events (OTLP/JSON lines)
-│   └── antigravity.rs # Antigravity transcript JSONL
+│   ├── antigravity.rs # Antigravity transcript JSONL
+│   ├── mcode.rs       # MiniMax Code session log mapping
+│   └── zcode.rs       # ZCode session store: usage tables, read-only
 ├── git_sync.rs        # Deterministic two-step PR -> main SHA backfill (supports SHA-1 & SHA-256)
 ├── git_dir.rs         # Git directory and HEAD discovery, asking Git outside the default rules
 ├── write.rs           # The data-repo write transaction: locks, staging, claims, append

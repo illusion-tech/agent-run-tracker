@@ -23,6 +23,8 @@ pub const CLAUDE_OTLP: &str = "claude_code_otlp";
 pub const ANTIGRAVITY: &str = "antigravity_transcript";
 /// MiniMax Code (MCode) 本地会话日志。
 pub const MCODE_SESSION: &str = "minimax_code_session_jsonl";
+/// ZCode 本地会话库（`<data-dir>/db/db.sqlite`）的用量表。
+pub const ZCODE_SESSION: &str = "zcode_session_store";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
@@ -230,6 +232,16 @@ pub enum McodePart {
     ChildToolAt { index: u64 },
 }
 
+/// ZCode 会话库用量表中的一条记录：一次请求尝试或一次工具调用。
+/// 记录只由上游自己的 ID 锚定，见 [`RecordKey::Zcode`]：会话 anchor 与轮次都不参与。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZcodePart {
+    /// 一次逻辑请求的一次尝试，由逻辑请求 ID 与尝试序号锚定。
+    Request { attempt_index: u64 },
+    /// 一次工具调用，由上游 toolCallId 锚定。
+    Tool,
+}
+
 /// Lifecycle records that ART itself writes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ArtCliEvent {
@@ -264,6 +276,14 @@ pub enum RecordKey {
     Mcode {
         native_id: String,
         part: McodePart,
+    },
+    /// A record of a ZCode session store, keyed by its upstream ID alone:
+    /// a request by its logical request ID with the index of its attempt, a
+    /// tool call by its call ID. Neither the session anchor nor the turn
+    /// takes part.
+    Zcode {
+        native_id: String,
+        part: ZcodePart,
     },
     ArtCli {
         run: String,
@@ -329,6 +349,7 @@ impl RecordKey {
             Self::ClaudeOtlp(_) => CLAUDE_OTLP,
             Self::Antigravity { .. } => ANTIGRAVITY,
             Self::Mcode { .. } => MCODE_SESSION,
+            Self::Zcode { .. } => ZCODE_SESSION,
             Self::ArtCli { .. } => ART_CLI,
             Self::AnchorEvidence(_) => ANCHOR_EVIDENCE,
         }
@@ -342,9 +363,11 @@ impl RecordKey {
             | Self::Antigravity { anchor, .. } => Some(anchor),
             // MCode 的身份只由上游稳定 ID 决定：会话 anchor 不参与，
             // fork 继承的历史与父会话才是同一条记录。
+            // ZCode 同理：记录携带会话摘要，但摘要只是佐证，不参与身份。
             Self::ClaudeTranscript(_)
             | Self::ClaudeOtlp(_)
             | Self::Mcode { .. }
+            | Self::Zcode { .. }
             | Self::ArtCli { .. }
             | Self::AnchorEvidence(_) => None,
         }
@@ -364,6 +387,7 @@ impl RecordKey {
             Self::CodexCli { .. } => true,
             Self::Antigravity { part, .. } => *part == AntigravityPart::Request,
             Self::Mcode { part, .. } => *part == McodePart::Request,
+            Self::Zcode { part, .. } => matches!(part, ZcodePart::Request { .. }),
             Self::ArtCli { .. } | Self::AnchorEvidence(_) => false,
         }
     }
@@ -449,6 +473,12 @@ impl RecordKey {
                     "child".into(),
                     index.to_string(),
                 ],
+            },
+            Self::Zcode { native_id, part } => match part {
+                ZcodePart::Request { attempt_index } => {
+                    vec!["req".into(), escape(native_id), attempt_index.to_string()]
+                }
+                ZcodePart::Tool => vec!["tool".into(), escape(native_id)],
             },
             Self::ArtCli { run, event } => match event {
                 ArtCliEvent::RunStarted => vec![run.clone(), "run_started".into()],
@@ -594,6 +624,19 @@ impl RecordKey {
                         "resp:<id>|call:<id>|child:<id>|call:<id>:child:<i>",
                     ));
                 }
+            },
+            ZCODE_SESSION => match segments.as_slice() {
+                ["req", id, attempt] => Self::Zcode {
+                    native_id: unescape(id)?,
+                    part: ZcodePart::Request {
+                        attempt_index: number(attempt)?,
+                    },
+                },
+                ["tool", id] => Self::Zcode {
+                    native_id: unescape(id)?,
+                    part: ZcodePart::Tool,
+                },
+                _ => return Err(grammar(value, "req:<id>:<attempt>|tool:<id>")),
             },
             ART_CLI => match segments.as_slice() {
                 [run, "run_started"] => Self::ArtCli {
@@ -773,6 +816,18 @@ mod tests {
                 native_id: "call_fixture_0001".into(),
                 part: McodePart::ChildToolAt { index: 2 },
             },
+            RecordKey::Zcode {
+                native_id: "req_fixture_0001".into(),
+                part: ZcodePart::Request { attempt_index: 1 },
+            },
+            RecordKey::Zcode {
+                native_id: "req_fixture_0002:%".into(),
+                part: ZcodePart::Request { attempt_index: 0 },
+            },
+            RecordKey::Zcode {
+                native_id: "call_fixture_0001".into(),
+                part: ZcodePart::Tool,
+            },
             RecordKey::ArtCli {
                 run,
                 event: ArtCliEvent::CommitLinked {
@@ -826,6 +881,14 @@ mod tests {
             format!("{MCODE_SESSION}:msg:E"),
             format!("{MCODE_SESSION}:resp:E:tool:1"),
             format!("{MCODE_SESSION}:call:E:child:01"),
+            format!("{ZCODE_SESSION}:req:E:01"),
+            format!("{ZCODE_SESSION}:req:E:child"),
+            format!("{ZCODE_SESSION}:req:E"),
+            format!("{ZCODE_SESSION}:req:"),
+            format!("{ZCODE_SESSION}:tool:"),
+            format!("{ZCODE_SESSION}:tool:E:1"),
+            format!("{ZCODE_SESSION}:call:E"),
+            format!("{ZCODE_SESSION}:req:E%3a:0"),
         ] {
             assert!(RecordKey::decode(&bad).is_err(), "{bad}");
         }

@@ -12,6 +12,7 @@ Keep `$log` private. Match the export format as well as the harness name.
 | `claude-code` | Claude Code session transcript (`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files | Import the session file and each subagent file separately. Select this Run by inclusive millisecond bounds when the session spans several Runs. The transcript misses some API calls, so totals stay lower bounds. |
 | `antigravity` | Antigravity transcript JSONL | Select request groups using the step or timestamp bounds recorded for this run. |
 | `mcode` | MiniMax Code session log (`<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<session>/messages.jsonl`) | The session ID comes from the `manifest.json` next to the log; it is checked, not published. Select this Run by inclusive millisecond bounds on the creation time of each request. The log holds the replies of one session only, so the totals of the process stay lower bounds. |
+| `zcode` | ZCode session store (`<data-dir>/db/db.sqlite`), opened read-only | `--source-anchor` names the session to import and is required; only its digest is published. Select this Run by inclusive millisecond bounds on the start of each turn. A turn that is still open publishes nothing until the engine ends it, so the totals of the Run stay lower bounds. |
 
 A desktop session file need not match a CLI export. Releases before `v0.3.0`
 predate Codex Desktop support. Check `art ingest codex --help` for
@@ -165,6 +166,24 @@ them deferred; add `--finalize` to both commands only after it has ended.
 
 ```sh
 art --json ingest mcode --file "$log" --since-ms "$start" --until-ms "$end"
+```
+
+For ZCode, the source is the session store itself: one SQLite database
+that holds every session of the user, so keep the file private.
+`--source-anchor` names the session to import and is required; only its
+digest is published. Save the start time of the prompt that began this
+Run's first and last turn. The bounds select whole turns by that start,
+both inclusive, and a request with no turn is selected by its own start.
+A turn that is still open is counted in `open_turns` and publishes nothing
+until the engine ends it, so import the same range again later; add
+`--finalize` to both commands only after the session has ended.
+
+```sh
+art --json ingest inspect zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
+```
+
+```sh
+art --json ingest zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
 
 Verify the returned `run_id`, `events_written` and
