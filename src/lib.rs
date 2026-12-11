@@ -1,6 +1,7 @@
 //! `agent-run-tracker` (`art`) 核心库：供 CLI 与集成测试共用。
 
 pub mod adapters;
+pub mod baseline;
 mod cache_file;
 mod cache_layouts;
 mod catalog;

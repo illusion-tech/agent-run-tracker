@@ -38,6 +38,7 @@ src/
 ├── layout.rs          # Data-repo layout, business repos and section directories
 ├── model.rs           # Canonical model IDs of reports, from the model registry
 ├── fs_atomic.rs       # Atomic file replacement and the operating-system ingest lock
+├── baseline.rs        # Append-only check of a data repository against a Git baseline commit
 └── validate.rs        # Full data-repository validator over the shared rule set
 ```
 
@@ -193,6 +194,10 @@ takes precedence.
   or counter-stream comparison reads it.
 - Run JSONL is append-only. The writer skips an identical record and rejects
   a different record under the same identity. It never rewrites a record.
+  A data repository receives Git commits instead: `art validate --base <REV>`
+  (`baseline.rs`) is where it checks the rule, against a baseline commit. A
+  Run file the commit holds must begin with the bytes it held, and a Run
+  file or PR or task record it holds must stay at its path.
 - Baselines, coverage and deduplication are decided when reading. The result
   is independent of line order, batch boundaries and database reopening.
 - Each invariant has one definition. The writer, `art validate` and the
