@@ -1,4 +1,4 @@
-# Schema v2 Identity Mapping
+# Identity mapping
 This table applies the identity model in
 [architecture section 6](../architecture.md#6-identity-and-write-model-schema-v3).
 Identities and counter streams follow it. The sources and range import entries

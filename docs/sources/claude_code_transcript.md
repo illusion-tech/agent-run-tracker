@@ -27,17 +27,16 @@ Desktop and the interactive CLI both write it, with no setup.
 Claude Code writes one session transcript per session, plus one file per
 subagent under the session's `subagents/` directory. Desktop and the CLI write
 the same format. `art ingest claude-code` recognizes it as the source
-`claude_code_transcript`, version `claude-code-transcript-0.1`, judged record
-by record. A record belongs to the transcript when it has a `type`, names no
-`session_id` and carries `sessionId`; a `user` or `assistant` record also
-carries `uuid` and `parentUuid`. The file history entries
-(`file-history-snapshot`, `file-history-delta`) are the only transcript records
-without `sessionId`, and they carry no `uuid`. Every other record is foreign
-(the start of this page). Supported engines write no other record without
-`sessionId`; a record type that a later engine adds without it fails with a
-diagnostic naming its type rather than being read silently. A file that holds
-only file history entries so far is a transcript and publishes nothing yet.
-Whether `api-request` records are present plays no part.
+`claude_code_transcript`, judged record by record. A record belongs to the
+transcript when it has a `type`, names no `session_id` and carries `sessionId`;
+a `user` or `assistant` record also carries `uuid` and `parentUuid`. The file
+history entries (`file-history-snapshot`, `file-history-delta`) are the only
+transcript records without `sessionId`, and they carry no `uuid`. Every other
+record is foreign (the start of this page). Supported engines write no other
+record without `sessionId`; a record type that a later engine adds without it
+fails with a diagnostic naming its type rather than being read silently. A file
+that holds only file history entries so far is a transcript and publishes
+nothing yet. Whether `api-request` records are present plays no part.
 
 ART serves LaneFlow and supports the engines LaneFlow runs, not every
 release: the supported range starts at Claude Code engine 2.1.335. A file
