@@ -14,6 +14,7 @@ Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design
 - **Deterministic Rebase SHA Backfill**: two-step `original_oid -> main_oid` mapping from the final queued PR head commit sequence; updates both `primary_author` and `contributing` links and fails closed on ambiguity/squash.
 - **Work items**: a Run links one or more work items (`gh:<owner>/<repo>#<number>`) at the start or with `run link-task` before its end, and cannot end without one. Each dataset records the work items of the repository that `data/v1/datasets.json` in the data repository declares; every writer and `art validate` refuse others. Reports count a Run of several work items whole under each. See [Work items](docs/cli-design.md#work-items).
 - **Public dataset checks** screen run events before append. Validate the entire data root, including PR and task records, and review the diff before sharing. `art validate --base <REV>` also checks that a change only appends to the Run files a Git commit holds and removes none of its records. SQLite is a disposable local index.
+- **Publication**: `art publish --task <TASK_ID> --via pr|push` sends the Runs of a work item, with its PR and task records, to the remote of the data repository from a temporary worktree, after the same validation and baseline check as the data repository's CI; the working tree of the data repository stays as it is. `--via pr --auto-merge` opens one pull request per work item and turns on its auto-merge for the pushed commit. `git` and `gh` use the existing login; ART reads no token. See [Publication](docs/cli-design.md#publication-art-publish).
 
 ## Command Tree
 
@@ -49,6 +50,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     doctor                 Find run gaps, unresolved commits and unknown PR rework counts
   validate [DATA_REPO]     Validate JSONL schema, redaction rules, and ingest_event_id uniqueness;
                            --base <REV> also checks append-only changes against a commit
+  publish                  Publish the records of a work item or Run to the data repository's remote
 ```
 
 ## Quick start

@@ -91,6 +91,29 @@ publishing. Exit `1` means that the
 baseline or the Git working tree could not be checked, which is not a pass.
 Local validation does not grant permission to share.
 
+## Publish authorized records
+
+If `art --help` lists `publish` and the project authorized publication,
+publish a task after its runs ended and its PR or task record was synced.
+Preview first; the preview fetches and writes nothing.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via pr --dry-run
+art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via pr --auto-merge
+```
+
+Review `files` in the preview: every path must belong to the task, and
+`base_current: false` means the remote moved since the last fetch. Use the
+`--via` and `--auto-merge` choices of project policy; add
+`--merge-method` only where the data repository has no merge queue.
+`published: false` with every file `unchanged` means that the remote already
+holds the records. Exit `2` names a run that has not ended, a run without a
+work item, or a published record that was rewritten: fix the cause instead
+of retrying. Exit `1` with a `commit` but no `pull_request`, or a pull
+request without auto-merge, means the push happened; report the PR URL
+instead of publishing again. The command never changes the working tree of
+the data repository and reads no token.
+
 ## Handle errors locally
 
 | Exit | Action |

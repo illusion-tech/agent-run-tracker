@@ -5,6 +5,28 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+### Highlights
+
+- **Publishing records** (#61). `art publish --task <TASK_ID>` or
+  `--run <RUN_ID>` sends the records of a work item, or of a Run, to the
+  remote of the data repository: every Run that links the work item,
+  shared Runs included, with its PR and task records. It fetches the
+  baseline branch (`origin` and its default branch unless `--remote` and
+  `--base-branch` say otherwise) and works in a temporary worktree, so the
+  branch, index and files of the data repository stay as they are. Files
+  equal to the baseline are not published again; a Run that has not ended
+  or links no work item, or a change that rewrites a published record, is
+  refused before anything is pushed, after the same validation and
+  baseline check as `art validate --base`. `--via push` pushes to the
+  baseline branch; `--via pr` pushes the branch of the unit
+  (`art/<dataset>/task-<number>` or `art/<dataset>/<run_id>`) and opens or
+  reuses its pull request, and `--auto-merge` turns on auto-merge for the
+  pushed commit, with `--merge-method` where no merge queue decides.
+  `--dry-run` lists the files and their differences without any Git write.
+  `git` and `gh` use the login the user already has; ART reads no token.
+
 ## 0.5.0
 
 ### Highlights

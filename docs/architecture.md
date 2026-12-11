@@ -42,6 +42,7 @@ src/
 ├── fs_atomic.rs       # Atomic file replacement and the operating-system ingest lock
 ├── baseline.rs        # Append-only check of a data repository against a Git baseline commit
 ├── work_item.rs       # Work item IDs and the dataset declaration of a data repository
+├── publish.rs         # Publication of a work item or Run to the remote of a data repository
 └── validate.rs        # Full data-repository validator over the shared rule set
 ```
 
@@ -775,3 +776,38 @@ checks the whole data repo without the catalog.
   reports its usage as missing after the upgrade and, once the transcript
   is collected again into it, each request and tool once; a retired record
   in another business repository changes no report (`tests/retired.rs`).
+
+## 7. Publication (`publish.rs`)
+
+`art publish` sends the records of one work item, or of one Run, to the
+remote of the data repository. Collecting, ending a Run and `sync` never
+publish; a project that does not share its records never calls it.
+
+- **Selection.** A work item selects every Run file of the dataset that
+  links it, shared Runs included, with the PR and task records whose
+  `task_id` names it; a Run selects its file. Every selected Run must have
+  ended and link a work item. Each file is read once, and those bytes are
+  compared, checked and committed.
+- **The working tree stays.** Several agents may write to one data
+  repository, which also holds records not yet published, so publishing
+  never changes its branch, index or files. It fetches the baseline branch
+  of the remote, adds a detached worktree of that commit in the system
+  temporary directory, copies only the files that differ from the baseline
+  into it, and removes it afterwards.
+- **The baseline decides.** A file equal to the baseline, line ends aside,
+  is not published again; when every file is, there is nothing to publish.
+  A Run file must extend the records the baseline holds. In the temporary
+  worktree, the full validation and the baseline check of section 6.1 run
+  on exactly what the commit would hold, so a publication passes the
+  checks that the data repository's CI runs, and a rewritten record stops
+  it before anything is pushed.
+- **One branch per unit.** Through a pull request, a unit always uses the
+  same branch, replaced with a lease on the head that was read just before,
+  and the open pull request of that branch is reused. Auto-merge is turned
+  on for the commit that was pushed, so a later push is never merged
+  unseen.
+- **No credentials in ART.** `git` pushes and `gh`, behind the `Forge`
+  interface, opens pull requests and turns on auto-merge, each with the
+  login the user already has. A dry run fetches nothing and writes nothing,
+  locally or remotely; it compares with the remote-tracking branch and says
+  whether the remote has moved since.

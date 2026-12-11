@@ -31,6 +31,10 @@ use agent_run_tracker::config::{
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
+use agent_run_tracker::publish::{
+    FileStatus, GhCli, MergeMethod, Report as PublishReport, Request as PublishRequest, Unit, Via,
+    publish,
+};
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::rules::harness_violation;
 use agent_run_tracker::run_id::{generate_run_id, validate_run_id};
@@ -158,6 +162,59 @@ enum Commands {
         #[arg(long, value_name = "REV")]
         base: Option<String>,
     },
+
+    /// 把一个工作项或一个 Run 的记录发布到数据仓的远端：在临时 worktree 中对照远端基线校验后提交，再推送或开 PR。数据仓当前的工作树不变。
+    Publish {
+        /// 发布关联该工作项的全部 Run 文件（含同时关联其他工作项的 Run），以及该工作项的 PR 与 Task 记录。
+        #[arg(
+            long,
+            value_name = "TASK_ID",
+            conflicts_with = "run",
+            required_unless_present = "run"
+        )]
+        task: Option<String>,
+
+        /// 只发布这个 Run 的文件。
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+
+        /// 发布方式：pr 推送本发布单位的分支并开 PR；push 直接推送到基线分支。
+        #[arg(long, value_enum)]
+        via: CliVia,
+
+        /// 开出或复用 PR 后打开自动合并，并绑定推送的提交（仅 --via pr）。
+        #[arg(long)]
+        auto_merge: bool,
+
+        /// 自动合并的方式；数据仓有合并队列时可省略。
+        #[arg(long, value_enum, requires = "auto_merge")]
+        merge_method: Option<CliMergeMethod>,
+
+        /// 数据仓的远端名称。
+        #[arg(long, default_value = "origin")]
+        remote: String,
+
+        /// 基线分支，缺省取远端的默认分支。
+        #[arg(long)]
+        base_branch: Option<String>,
+
+        /// 只列出将要发布的文件及其与基线的差异：不抓取、不建分支、不推送，基线取本地的远端跟踪分支。
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliVia {
+    Pr,
+    Push,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliMergeMethod {
+    Merge,
+    Rebase,
+    Squash,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -825,6 +882,61 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
         Commands::Report { action } => handle_report(action, &cfg, &opts),
+
+        Commands::Publish {
+            task,
+            run,
+            via,
+            auto_merge,
+            merge_method,
+            remote,
+            base_branch,
+            dry_run,
+        } => {
+            let data_repo = resolve_data_repo(opts.data_repo.as_deref(), &cfg)?;
+            if opts.json {
+                require_utf8_path(&data_repo, "数据仓")?;
+            }
+            let dataset = repo_key(
+                &repos_dir(&data_repo),
+                &resolve_repo_name(opts.repo.as_deref(), &cfg),
+            )?;
+            let unit = match (task, run) {
+                (Some(task), _) => Unit::Task(task),
+                (None, Some(run)) => Unit::Run(run),
+                (None, None) => {
+                    return Err(CliError::Validation("需要 --task 或 --run".to_owned()));
+                }
+            };
+            let request = PublishRequest {
+                root: &data_repo,
+                dataset: &dataset,
+                unit,
+                via: match via {
+                    CliVia::Pr => Via::Pr,
+                    CliVia::Push => Via::Push,
+                },
+                auto_merge,
+                merge_method: merge_method.map(|method| match method {
+                    CliMergeMethod::Merge => MergeMethod::Merge,
+                    CliMergeMethod::Rebase => MergeMethod::Rebase,
+                    CliMergeMethod::Squash => MergeMethod::Squash,
+                }),
+                remote: &remote,
+                base_branch: base_branch.as_deref(),
+                dry_run,
+            };
+            let report = publish(&request, &mut GhCli)?;
+            if opts.json {
+                let mut value = serde_json::to_value(&report)
+                    .map_err(|err| format!("序列化发布结果失败: {err}"))?;
+                value["ok"] = json!(true);
+                println!("{value}");
+            } else if !opts.quiet {
+                render_publish(&report);
+            }
+            Ok(())
+        }
 
         Commands::Validate { root, base } => {
             let explicit = root.as_deref().or(opts.data_repo.as_deref());
@@ -2433,6 +2545,48 @@ fn handle_report(
             }
             Ok(())
         }
+    }
+}
+
+fn render_publish(report: &PublishReport) {
+    let unit = report
+        .task
+        .as_deref()
+        .or(report.run.as_deref())
+        .unwrap_or_default();
+    let base = format!("{}/{} ({})", report.remote, report.base_branch, report.base);
+    if !report.has_changes() {
+        println!("Nothing to publish: {unit} is already in {base}");
+    } else if report.dry_run {
+        println!("Dry run: {unit} would be published against {base}");
+        if report.base_current == Some(false) {
+            println!("  note    : the remote branch moved; fetch for an exact comparison");
+        }
+    } else {
+        println!("Published {unit} against {base}");
+    }
+    for file in &report.files {
+        let status = match file.status {
+            FileStatus::Added => "added",
+            FileStatus::Appended => "appended",
+            FileStatus::Updated => "updated",
+            FileStatus::Unchanged => "unchanged",
+        };
+        println!("  {status:<9} {}", file.path);
+    }
+    if let (Some(branch), true) = (&report.branch, report.has_changes()) {
+        println!("  branch  : {branch}");
+    }
+    if let Some(commit) = &report.commit {
+        println!("  commit  : {commit}");
+    }
+    if let Some(pr) = &report.pull_request {
+        println!(
+            "  PR      : {} ({}{})",
+            pr.url,
+            if pr.created { "opened" } else { "reused" },
+            if pr.auto_merge { ", auto-merge on" } else { "" }
+        );
     }
 }
 

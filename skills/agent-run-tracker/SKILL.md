@@ -134,7 +134,9 @@ stop and reconcile the returned record before retrying.
   active pointer. Keep unknown metrics `null`. A successful task can have
   partial telemetry.
 - [Validate, sync and report](references/reconciliation.md) for PRs,
-  tasks without PRs, cache rebuilds, errors and recovery.
+  tasks without PRs, cache rebuilds, errors and recovery, and
+  [publish authorized records](references/reconciliation.md#publish-authorized-records)
+  with `art publish`.
 
 Keep raw logs, prompts, messages, tool output, command arguments, absolute
 paths, accounts, secrets and actual bills out of shared records. Use short,

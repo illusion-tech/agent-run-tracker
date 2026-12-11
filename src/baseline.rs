@@ -212,7 +212,7 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
 /// LF to a file that a checkout may have written with CRLF, and Git may
 /// convert either on the way. A CR that ends `base` is a line end whose LF
 /// has not been written yet.
-fn extends(base: &[u8], current: &[u8]) -> bool {
+pub(crate) fn extends(base: &[u8], current: &[u8]) -> bool {
     let mut base = records(base);
     if base.last() == Some(&b'\r') {
         base.pop();
@@ -221,7 +221,7 @@ fn extends(base: &[u8], current: &[u8]) -> bool {
 }
 
 /// `bytes` without the CR of each CRLF.
-fn records(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn records(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     for (i, &byte) in bytes.iter().enumerate() {
         if byte != b'\r' || bytes.get(i + 1) != Some(&b'\n') {
@@ -231,7 +231,7 @@ fn records(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)
@@ -250,7 +250,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     })
 }
 
-fn git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(git(dir, args)?).map_err(|err| format!("git 输出不是 UTF-8: {err}"))
 }
 
