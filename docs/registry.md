@@ -140,10 +140,11 @@ that resells it.
   never adds another spelling of a registered model.
 - `aliases`: each has an `alias`, its `canonical_id` and a `source`. The
   `canonical_model_id` of the models.dev provider catalog
-  (`https://models.dev/catalog.json?type=all`) can support a mapping; a prefix that a tool adds is registered alias by alias, never
-  stripped globally. An alias is unique without regard to ASCII case, never
-  equals a registered ID, and names a registered target. In a strict lookup
-  an alias is only a candidate, never a valid value; in reports it names the
+  (`https://models.dev/catalog.json?type=all`) can support a mapping; a
+  prefix that a tool adds is registered alias by alias, never stripped
+  globally. An alias is unique and never equals a registered ID, both without
+  regard to ASCII case, and names a registered target. In a strict lookup an
+  alias is only a candidate, never a valid value; in reports it names the
   model of an observed name (architecture section 3.4).
 
 ### 3.3 Registering or Refreshing Models

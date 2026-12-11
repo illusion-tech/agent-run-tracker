@@ -356,9 +356,13 @@ mod model {
         second["canonical_id"] = serde_json::json!("lab/model-1-fast");
         file["aliases"].as_array_mut().unwrap().push(second);
         assert!(parse(&file).is_err());
-        let mut file = fixture();
-        file["aliases"][0]["alias"] = serde_json::json!("lab/model-1-fast");
-        assert!(parse(&file).is_err());
+        // An alias never equals a registered ID, also in another case: the
+        // ID would shadow the alias's target.
+        for alias in ["lab/model-1-fast", "LAB/MODEL-1-FAST", "Lab/Model-1"] {
+            let mut file = fixture();
+            file["aliases"][0]["alias"] = serde_json::json!(alias);
+            assert!(parse(&file).is_err(), "{alias}");
+        }
         let mut file = fixture();
         file["aliases"][0]["source"] = serde_json::json!("");
         assert!(parse(&file).is_err());
