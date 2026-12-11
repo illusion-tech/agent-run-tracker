@@ -5,7 +5,7 @@
 //! runs, but a data repository receives Git commits. Against a baseline
 //! commit, [`check_against_base`] requires that every Run file and every PR
 //! or task record under `data/v1` that the commit holds is still at its
-//! path, and that a Run file still begins with the bytes the commit held.
+//! path, and that a Run file still begins with the records the commit held.
 //! PR and task records may change, since `sync pr` and `sync task` rewrite
 //! them in place. Files the commit does not hold are left to the full
 //! validation.
@@ -13,10 +13,13 @@
 //! The working tree is compared, not a commit, so a check before committing
 //! sees what would be committed. Git decides which files changed, from the
 //! index as `git diff-index` does, and reads the baseline content as a
-//! checkout would write it (`git cat-file --filters`), so line ending
-//! conversion and other filters apply to both sides alike. As in the full
-//! validation, a Run file is a regular file whose name ends in `.jsonl` and
-//! a record is one whose name ends in `.json`; other entries are not held.
+//! checkout would write it (`git cat-file --filters`), so content filters
+//! apply to both sides alike. Line ends are compared as records are read:
+//! the CR before an LF belongs to no record, so a file the writer extended
+//! with LF after a CRLF checkout, or whose line ends Git converted, still
+//! holds its records. As in the full validation, a Run file is a regular
+//! file whose name ends in `.jsonl` and a record is one whose name ends in
+//! `.json`; other entries are not held.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -162,9 +165,9 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
                 )?;
                 let current = fs::read(top.join(path))
                     .map_err(|err| format!("读取 {} 失败: {err}", shown.display()))?;
-                if !current.starts_with(&base) {
+                if !extends(&base, &current) {
                     violations.push(format!(
-                        "{}: 基线中的记录被改写或删除，文件不再以基线内容开头 (run_record_rewritten)",
+                        "{}: 基线中的记录被改写或删除，文件不再以基线中的记录开头 (run_record_rewritten)",
                         shown.display()
                     ));
                 }
@@ -177,6 +180,32 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
         base_oid,
         violations,
     })
+}
+
+/// Whether `current` holds the records of `base` and only adds to them.
+///
+/// Records are read line by line, so the CR that ends a line belongs to no
+/// record and is dropped on both sides: the writer appends lines ending in
+/// LF to a file that a checkout may have written with CRLF, and Git may
+/// convert either on the way. A CR that ends `base` is a line end whose LF
+/// has not been written yet.
+fn extends(base: &[u8], current: &[u8]) -> bool {
+    let mut base = records(base);
+    if base.last() == Some(&b'\r') {
+        base.pop();
+    }
+    records(current).starts_with(&base)
+}
+
+/// `bytes` without the CR of each CRLF.
+fn records(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte != b'\r' || bytes.get(i + 1) != Some(&b'\n') {
+            out.push(byte);
+        }
+    }
+    out
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -200,4 +229,29 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 
 fn git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(git(dir, args)?).map_err(|err| format!("git 输出不是 UTF-8: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extends;
+
+    #[test]
+    fn line_ends_do_not_change_records() {
+        // A CRLF checkout extended with LF, and LF records read back as CRLF.
+        assert!(extends(b"a\r\nb\r\n", b"a\r\nb\nc\n"));
+        assert!(extends(b"a\r\nb\r\n", b"a\nb\nc\n"));
+        assert!(extends(b"a\nb\n", b"a\r\nb\r\nc\r\n"));
+        // A line whose LF is not written yet.
+        assert!(extends(b"a\r\nb\r", b"a\r\nb\r\nc\n"));
+        assert!(extends(b"", b"a\n"));
+    }
+
+    #[test]
+    fn changed_or_missing_records_are_not_extensions() {
+        assert!(!extends(b"a\r\nb\r\n", b"a\r\nc\r\n"));
+        assert!(!extends(b"a\r\nb\r\n", b"a\r\n"));
+        assert!(!extends(b"a\nb\n", b"b\na\n"));
+        // A CR inside a record is part of it.
+        assert!(!extends(b"a\rb\n", b"ab\n"));
+    }
 }

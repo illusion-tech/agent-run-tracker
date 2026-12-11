@@ -196,7 +196,7 @@ takes precedence.
   a different record under the same identity. It never rewrites a record.
   A data repository receives Git commits instead: `art validate --base <REV>`
   (`baseline.rs`) is where it checks the rule, against a baseline commit. A
-  Run file the commit holds must begin with the bytes it held, and a Run
+  Run file the commit holds must begin with the records it held, and a Run
   file or PR or task record it holds must stay at its path.
 - Baselines, coverage and deduplication are decided when reading. The result
   is independent of line order, batch boundaries and database reopening.
