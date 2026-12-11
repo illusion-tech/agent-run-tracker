@@ -4,6 +4,10 @@ This document describes the internal architecture of `agent-run-tracker` (`art`)
 
 ## 1. Module Layout
 
+The workspace also holds `registry/`, the `agent-run-registry` crate: the
+harness and model registries, their integrity rules and strict lookup
+([Harness and Model Registries](registry.md)).
+
 ```text
 src/
 ├── main.rs            # `art` CLI entry point, clap definitions, terminal renderers, exit codes
@@ -142,11 +146,12 @@ the registry does not hold, such as a harness's own name for an internal
 call (`codex-auto-review`); whether such a model is acceptable is the
 consumer's decision.
 
-The registry is `data/model-registry.json`: canonical IDs taken from
-models.dev (MIT), local registrations and aliases, each with its source. It
-is the file that LaneFlow keeps in `xtask/data/model-registry.json`, copied
-unchanged; refresh it by copying LaneFlow's file. A registry change changes
-reports only, never records.
+The registry is the model registry of the `agent-run-registry` crate
+(`registry/`): canonical IDs taken from models.dev (MIT), local
+registrations and aliases, each with its source. [Harness and Model
+Registries](registry.md) states how a model is registered and how the
+snapshot is refreshed. A registry change changes reports only, never
+records.
 
 ## 4. Redaction Gate (`redaction.rs`)
 
