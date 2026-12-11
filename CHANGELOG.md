@@ -72,6 +72,11 @@ are described on their GitHub Release pages.
   for every source. The text moved without a change; a reference to a
   numbered section of the old guide, such as section 1.2, now leads to a
   page.
+- **The Skill has a page per source** (#65). `references/ingestion.md`
+  keeps the steps that every import shares and the end of the run, and
+  leads to `references/sources/<source_id>.md`, which states where the
+  file of the source is, how a Run is selected in it and its commands.
+  `SKILL.md` and the two reference files keep their names.
 
 ### Upgrading
 
