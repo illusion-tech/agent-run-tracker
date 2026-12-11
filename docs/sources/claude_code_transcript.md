@@ -1,4 +1,4 @@
-# Claude Code session transcript
+# `claude_code_transcript` (`src/adapters/claude_transcript.rs`, `adapter_version = "claude-code-transcript-0.1"`)
 Claude Code is imported from its session transcript, described below. The OTel
 logs that Claude Code exports are a source of their own
 ([Claude Code OTel logs](claude_code_otlp.md)), imported with
@@ -22,9 +22,7 @@ session is imported through one of the two sources.
 
   Nothing needs to be deleted. Importing the original session transcript and its subagent files into the same Run restores the observed usage, and the retired records keep counting for nothing. A Run whose transcript is lost or written by an engine older than 2.1.335 stays as it is: its usage is reported as unknown, never as a complete zero.
 
-`src/adapters/claude_transcript.rs`, `adapter_version =
-"claude-code-transcript-0.1"`. Desktop and the interactive CLI both write
-it, with no setup.
+Desktop and the interactive CLI both write it, with no setup.
 
 Claude Code writes one session transcript per session, plus one file per
 subagent under the session's `subagents/` directory. Desktop and the CLI write
@@ -171,20 +169,18 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   import, before writes, with `contradicted_usage` when that unit is
   selected, so a range that leaves a continued session's carried records
   out imports the session's own requests.
-- **Pending units**: a selected unit is pending while its request, or any
-  of its tools, is not yet published. A request is published once it is
-  complete (section
-  [Claude Code session transcript](#claude-code-session-transcript),
-  completion); each tool is published once its result exists and its
-  request is published, never before the request. A tool may therefore
-  follow its request, so one unit can be published in parts by successive
-  imports of its range, but a result written before the message is
-  complete waits with it: until then the unit counts one pending request
-  and one pending tool. An unanswered attempt is complete once its resend
-  is written, so only the last attempt of a chain of resends stays pending
-  while the session grows; the attempt keeps its own start point, whichever
-  range holds its resend. Preview and import report the selected units
-  still pending as `pending_requests` and `pending_tools`.
+- **Pending units**: a selected unit is pending while its request, or any of
+  its tools, is not yet published. A request is published once it is complete,
+  as stated above); each tool is published once its result exists and its
+  request is published, never before the request. A tool may therefore follow
+  its request, so one unit can be published in parts by successive imports of
+  its range, but a result written before the message is complete waits with it:
+  until then the unit counts one pending request and one pending tool. An
+  unanswered attempt is complete once its resend is written, so only the last
+  attempt of a chain of resends stays pending while the session grows; the
+  attempt keeps its own start point, whichever range holds its resend. Preview
+  and import report the selected units still pending as `pending_requests` and
+  `pending_tools`.
 - **A Run that ends with pending units**: a caller that ends a Run while
   any unit that an earlier import into the Run reported pending, in any
   file and any range, has not been reported published since declares the

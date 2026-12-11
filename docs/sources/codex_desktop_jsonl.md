@@ -1,8 +1,7 @@
-# Codex Desktop
+# `codex_desktop_jsonl` (`src/adapters/codex/desktop.rs`, `adapter_version = "codex-desktop-0.1"`)
 `art ingest codex` also recognizes the native JSONL for `openai/codex/desktop`.
-The source is `codex_desktop_jsonl`, version `codex-desktop-0.1`. Check
-`ingest codex --help` for ordinal options. Releases before `v0.3.0` predate
-this adapter and can silently accept a Desktop log with zero events.
+Check `ingest codex --help` for ordinal options. Releases before `v0.3.0`
+predate this adapter and can silently accept a Desktop log with zero events.
 
 ```sh
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"

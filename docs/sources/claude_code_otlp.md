@@ -1,8 +1,7 @@
-# Claude Code OTel logs
-`src/adapters/claude_otlp.rs`, `adapter_version = "claude-code-otlp-0.1"`. The
-source is `claude_code_otlp`: the log events that Claude Code exports through
-OpenTelemetry. It is not the retired source `claude_code_otel`, which read
-flattened records that Claude Code never exports
+# `claude_code_otlp` (`src/adapters/claude_otlp.rs`, `adapter_version = "claude-code-otlp-0.1"`)
+The source is `claude_code_otlp`: the log events that Claude Code exports
+through OpenTelemetry. It is not the retired source `claude_code_otel`, which
+read flattened records that Claude Code never exports
 ([Claude Code session transcript](claude_code_transcript.md), retired sources).
 
 ## Capture
