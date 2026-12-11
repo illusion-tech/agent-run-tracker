@@ -357,6 +357,18 @@ Every import:
 - `art sync rebuild [--db <PATH>]`
   - Deletes and idempotently rebuilds the local SQLite derived cache from JSONL/JSON source files.
 
+### Publication (`art publish`)
+
+- `art publish (--task <TASK_ID> | --run <RUN_ID>) --via <pr|push> [--auto-merge [--merge-method <merge|rebase|squash>]] [--remote <NAME>] [--base-branch <BRANCH>] [--dry-run]`
+  - Publishes the records of one unit to the remote of the data repository ([architecture section 7](architecture.md#7-publication-publishrs)). `--task` selects every Run file of the dataset that links the work item, Runs that link other work items too included, with the PR and task records of the work item; `--run` selects one Run file. A selected Run that has not ended (`run_not_ended`) or links no work item (`run_without_work_item`) is refused, as is a unit that selects nothing.
+  - The remote is `origin` and the baseline its default branch unless `--remote` and `--base-branch` name others. The baseline branch is fetched, and the files that differ from it are copied into a temporary worktree of that commit and staged by their paths; the working tree, index and branch of the data repository do not change. A Run file must extend the records the baseline holds (`run_record_rewritten`). In the temporary worktree, `art validate` and the check of `--base` run on exactly what will be committed, and any violation stops the publication with exit code `2` before anything is pushed.
+  - A file equal to the baseline, line ends aside, is `unchanged` and not published again; when every file is, the command reports that there is nothing to publish and exits `0`. Other files are `added`, `appended` (a Run file) or `updated` (a PR or task record that `sync` rewrote).
+  - The commit message and the title of a pull request are `data(<dataset>): record <work item or Run ID>`, with the published files in the body. `--via push` pushes the commit to the baseline branch; a remote that moved since the fetch rejects it, and the command can run again. `--via pr` pushes the branch of the unit, `art/<dataset>/task-<number>` or `art/<dataset>/<run_id>`, replacing it only while it still names what was read just before, then reuses the open pull request of that branch or opens one with `gh`.
+  - `--auto-merge` (with `--via pr` only) turns on auto-merge for the pull request, bound to the pushed commit (`gh pr merge --auto --match-head-commit`). A data repository with a merge queue needs no `--merge-method`; without one, give it, or the pull request stays open without auto-merge and the command fails with exit code `1`. Whether and when the pull request merges is for the rules of the data repository.
+  - `git` and `gh` use the login the user already has; ART reads no token. `--via pr` needs `gh` installed and logged in to the host of the remote, which is checked before anything is pushed, and supports GitHub remotes only. Publishing from a fork is not supported: without push access to the data repository, the push fails and records are submitted from a fork by hand.
+  - `--dry-run` lists the files and how each differs from the baseline, without fetching, creating a worktree or branch, or pushing. It compares with the local remote-tracking branch and reports in `base_current` whether that is still what the remote names.
+  - `--json` reports `dataset`, `task` or `run`, `via`, `dry_run`, `remote`, `base_branch`, `base` (the baseline commit), `files` (each with `path` relative to the data root, `kind` of `run`, `pr` or `task`, and `status`), `published`, `branch`, `commit` and `pull_request` (`number`, `url`, `created`, `auto_merge`).
+
 ### Reporting & Diagnostics (`art report`)
 
 - `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution keyed by canonical model ID with `unregistered_models` (architecture section 3.4), logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown. A Run that links several work items counts whole in the report of each of them, never split; `shared_runs` counts those Runs, and each row of `runs` carries `task_ids` and `shared`.
@@ -433,8 +445,8 @@ change to it as no appended data.
 | Exit Code | Meaning | Typical Causes |
 | --- | --- | --- |
 | `0` | Command completed | Check coverage, mapping and validation counts separately. A root without `data/v1` can pass with zero files. |
-| `1` | Runtime error | Missing data root or active run, unreadable input, Git or SQLite error, a `validate --base` revision that names no commit |
-| `2` | Validation failure or argument parsing error | Invalid ID, conflicting events, redaction violation, a published record rewritten or removed against `validate --base`, or invalid option value |
+| `1` | Runtime error | Missing data root or active run, unreadable input, Git or SQLite error, a `validate --base` revision that names no commit, a rejected push or a `gh` failure in `publish` |
+| `2` | Validation failure or argument parsing error | Invalid ID, conflicting events, redaction violation, a published record rewritten or removed against `validate --base` or `publish`, a Run not ready to publish, or invalid option value |
 
 With `--json`, application errors have a `kind` of `runtime` or `validation`
 on stderr. Argument parsing can fail before JSON handling. Check the diagnostic
