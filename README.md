@@ -60,7 +60,7 @@ Check `art --version`. If the CLI is missing, follow the
 Releases from `v0.3.2` are also published to crates.io:
 
 ```sh
-cargo install agent-run-tracker --version 0.5.0 --locked
+cargo install agent-run-tracker --version 0.5.1 --locked
 ```
 
 To build an approved commit instead, use Git to check it out, then run
@@ -82,7 +82,7 @@ You can read it directly without installing a Skill.
 
 ## Install the Agent Skill
 
-The Skill targets `art 0.5.0`.
+The Skill targets `art 0.5.1`.
 Set `$rev` to a reviewed full commit ID **containing the Skill** and `$src`
 to a new absolute checkout path. For a release, use the commit its tag
 points to. Reuse the verified checkout if you just installed the CLI.
