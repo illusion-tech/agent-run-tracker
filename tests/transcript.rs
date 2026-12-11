@@ -5,7 +5,7 @@ use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 use agent_run_tracker::schema::{EventEnvelope, EventPayload, MetricScope, RunStatus};
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
 use serde_json::{Value, json};
-use support::{append, run, started, temp};
+use support::{append, linked, run, started, task, temp};
 
 const VERSION: &str = "2.1.335";
 
@@ -101,7 +101,7 @@ fn project(batches: &[&[EventEnvelope]]) -> TaskSummary {
     for batch in batches {
         db.ingest_events(batch).unwrap();
     }
-    db.task_summary("t").unwrap()
+    db.task_summary(&task(9)).unwrap()
 }
 
 fn request_count(summary: &TaskSummary) -> usize {
@@ -133,21 +133,21 @@ fn a_message_is_the_same_however_the_log_is_cut() {
         (Some(9), Some(ms(4)), Some(4000), RunStatus::Succeeded)
     );
 
-    let root = started(&id, "t");
-    let once = project(&[std::slice::from_ref(&root), &full]);
-    let twice = project(&[std::slice::from_ref(&root), &prefix, &full]);
+    let root = [started(&id), linked(&id, &task(9))];
+    let once = project(&[&root, &full]);
+    let twice = project(&[&root, &prefix, &full]);
     for summary in [&once, &twice] {
         transcript_only(summary);
     }
 
     // A rebuild from the data repo gives the same.
     let dir = temp("transcript-rebuild");
-    append(&dir, "demo", &id, &[root]).unwrap();
+    append(&dir, "demo", &id, &root).unwrap();
     append(&dir, "demo", &id, &prefix).unwrap();
     append(&dir, "demo", &id, &full).unwrap();
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.load_repo_dir(&support::repo_dir(&dir, "demo")).unwrap();
-    let rebuilt = db.task_summary("t").unwrap();
+    let rebuilt = db.task_summary(&task(9)).unwrap();
     transcript_only(&rebuilt);
 }
 
@@ -219,8 +219,8 @@ fn finalize_publishes_a_message_that_ends_the_file() {
             .as_deref()
             .is_some_and(|g| g.contains("missing_terminal_record"))
     );
-    let root = started(&id, "t");
-    let alone = project(&[std::slice::from_ref(&root), &done]);
+    let root = [started(&id), linked(&id, &task(9))];
+    let alone = project(&[&root, &done]);
     assert_eq!(alone.observed_output_tokens, Some(6));
     assert_eq!(alone.output_tokens, None);
 }
@@ -409,8 +409,8 @@ fn an_unanswered_subagent_attempt_is_no_summary() {
     lost["isSidechain"] = json!(true);
     let events = parse(&id, &[api_request("A1", 0), sub, lost], true).unwrap();
     assert_eq!(requests(&events).len(), 2);
-    let root = started(&id, "t");
-    let summary = project(&[std::slice::from_ref(&root), &events]);
+    let root = [started(&id), linked(&id, &task(9))];
+    let summary = project(&[&root, &events]);
     assert_eq!(summary.run_level_usage_summaries, 0);
     assert_eq!(request_count(&summary), 2);
 }
@@ -424,7 +424,7 @@ fn a_tool_is_published_with_its_request() {
         result("U2", "T", 3),
         prompt("U3", 4),
     ];
-    let root = started(&id, "t");
+    let root = [started(&id), linked(&id, &task(9))];
     // Every cut, and the SQLite projection of it: a tool is never written
     // before its request, so a written tool always proves the transcript.
     for end in 0..=whole.len() {
@@ -451,7 +451,7 @@ fn a_tool_is_published_with_its_request() {
         // Cut after the tool result: the message still waits, and so does
         // its tool.
         assert_eq!(tools.len(), usize::from(end == whole.len()), "cut {end}");
-        let summary = project(&[std::slice::from_ref(&root), &events]);
+        let summary = project(&[&root, &events]);
         assert_eq!(summary.tool_logical_calls, tools.len(), "cut {end}");
         if !tools.is_empty() {
             assert!(!summary.request_count_known, "cut {end}");

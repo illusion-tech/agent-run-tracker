@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Barrier;
 use std::thread;
@@ -7,6 +7,7 @@ use std::thread;
 use agent_run_tracker::config::{
     ActiveRunLock, clear_active_run, load_active_run, save_active_run,
 };
+use agent_run_tracker::work_item::DATASETS_FILE;
 use serde_json::Value;
 
 use super::{art_bin, run_git, temp_dir};
@@ -49,6 +50,8 @@ impl Workspace {
     }
 
     fn start(&self, cwd: &Path, task: &str) -> Output {
+        self.declare(cwd);
+        let task = work_item(task);
         self.run(
             cwd,
             &[
@@ -56,11 +59,29 @@ impl Workspace {
                 "--harness",
                 "openai/codex/cli",
                 "--task",
-                task,
+                &task,
                 "--year-month",
                 MONTH,
             ],
         )
+    }
+
+    /// Declare the work items of dataset `demo` in the data root that `art`
+    /// resolves from `cwd`. A root that cannot hold the declaration, or one
+    /// relative to another drive, is left for `art` to refuse.
+    fn declare(&self, cwd: &Path) {
+        if !self.data.is_absolute()
+            && matches!(self.data.components().next(), Some(Component::Prefix(_)))
+        {
+            return;
+        }
+        let root = cwd.join(&self.data);
+        let _ = fs::create_dir_all(root.join("data/v1")).and_then(|()| {
+            fs::write(
+                root.join(DATASETS_FILE),
+                r#"{"schema_version":1,"datasets":{"demo":{"work_items":"gh:example/demo"}}}"#,
+            )
+        });
     }
 
     fn pointer(&self) -> PathBuf {
@@ -76,6 +97,22 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// The work item that a test label names; any other text stays as given.
+fn work_item(label: &str) -> String {
+    let number = match label {
+        "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "task" => 5,
+        "original" => 6,
+        "next" => 7,
+        "safe" => 8,
+        _ => return label.to_owned(),
+    };
+    format!("gh:example/demo#{number}")
 }
 
 fn success(out: Output) -> Value {
@@ -205,7 +242,7 @@ fn noncanonical_run_months_are_diagnosed_instead_of_disappearing() {
             let message = if args[0] == "validate" {
                 assert_eq!(out.status.code(), Some(2), "{out:?}");
                 let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-                assert_eq!(v["events_checked"], 2);
+                assert_eq!(v["events_checked"], 3);
                 v["errors"][0].as_str().unwrap().to_owned()
             } else {
                 assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -219,8 +256,8 @@ fn noncanonical_run_months_are_diagnosed_instead_of_disappearing() {
         }
         fs::rename(misplaced, &file).unwrap();
     }
-    assert_eq!(success(command(&["validate"]))["events_checked"], 2);
-    assert_eq!(success(command(&["sync", "rebuild"]))["events_ingested"], 2);
+    assert_eq!(success(command(&["validate"]))["events_checked"], 3);
+    assert_eq!(success(command(&["sync", "rebuild"]))["events_ingested"], 3);
     assert_eq!(success(command(&["report", "summary"]))["total_runs"], 1);
 }
 
@@ -274,7 +311,7 @@ fn migrated_split_month_pointer_requires_the_unique_closed_original_run() {
         &file,
         String::from_utf8(closed.clone())
             .unwrap()
-            .replace("original", "different"),
+            .replace(r#""role":"implementation""#, r#""role":"review""#),
     )
     .unwrap();
     refused();
@@ -333,7 +370,7 @@ fn malformed_pointer_is_preserved_and_no_run_is_started() {
     );
     assert!(clear_active_run(&w.tree).is_err());
     assert_eq!(fs::read(&pointer).unwrap(), b"{broken");
-    assert!(!w.data.exists());
+    assert!(!w.data.join("data/v1/repos").exists());
 }
 
 #[test]
@@ -344,7 +381,7 @@ fn start_without_a_git_directory_fails_before_writing_data() {
     assert!(out.stdout.is_empty());
     let err: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(err["kind"], "runtime");
-    assert!(!w.data.exists());
+    assert!(!w.data.join("data/v1/repos").exists());
 }
 
 #[test]
@@ -360,7 +397,7 @@ fn start_requires_a_worktree_not_a_bare_repo_or_git_metadata_directory() {
         assert_eq!(err["kind"], "runtime");
         assert!(err["error"].as_str().unwrap().contains("工作树"));
         assert!(!dir.join("art").exists());
-        assert!(!w.data.exists());
+        assert!(!w.data.join("data/v1/repos").exists());
     }
 }
 
@@ -371,7 +408,7 @@ fn unusable_pointer_directory_prevents_start_and_allows_retry_after_repair() {
     fs::write(&blocker, b"fixture").unwrap();
     start_refused(w.start(&w.tree, "task"));
     assert_eq!(fs::read(&blocker).unwrap(), b"fixture");
-    assert!(!w.data.exists());
+    assert!(!w.data.join("data/v1/repos").exists());
     fs::remove_file(blocker).unwrap();
     let started = success(w.start(&w.tree, "task"));
     assert_eq!(
@@ -386,7 +423,18 @@ fn late_activation_failure_rolls_back_the_new_record() {
     // 在初始空闲检查之后，让创建 Run 目录的步骤占用指针路径。
     // 无需依赖操作系统权限或调度时序即可触发发布失败。
     w.data = w.pointer();
-    let msg = start_refused(w.start(&w.tree, "one"));
+    // Without a work item: the data root, which is the pointer path, holds
+    // no declaration before the start.
+    let msg = start_refused(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            "openai/codex/cli",
+            "--year-month",
+            MONTH,
+        ],
+    ));
     assert!(msg.contains("已撤回"), "{msg}");
     assert!(w.pointer().is_dir());
     assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 0);
@@ -412,7 +460,7 @@ fn held_worktree_lock_refuses_start_and_implicit_end_without_writing() {
         let _lock = ActiveRunLock::acquire(&w.tree).unwrap();
         start_refused(w.start(&w.tree, "one"));
         assert!(!w.pointer().exists());
-        assert!(!w.data.exists());
+        assert!(!w.data.join("data/v1/repos").exists());
     }
     let started = success(w.start(&w.tree, "one"));
     let file = started["jsonl_path"].as_str().unwrap();
@@ -422,7 +470,7 @@ fn held_worktree_lock_refuses_start_and_implicit_end_without_writing() {
     {
         let lock = ActiveRunLock::acquire(&w.tree).unwrap();
         let mut different = lock.load().unwrap().unwrap();
-        different.session_id.push_str("-different");
+        different.harness_version.push_str("-different");
         assert!(lock.clear(&different).is_err());
         assert_eq!(w.run(&w.tree, &end).status.code(), Some(1));
         assert!(clear_active_run(&w.tree).is_err());
@@ -465,10 +513,10 @@ fn competing_starts_in_one_worktree_create_only_the_winning_run() {
     let winner = &winners[0];
     let active = success(w.run(&w.tree, &["status"]));
     assert_eq!(active["active"]["run_id"], winner["run_id"]);
-    assert_eq!(active["active"]["task_id"], winner["task_id"]);
+    assert_eq!(active["task_ids"], winner["task_ids"]);
     assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 1);
-    let event: Value =
-        serde_json::from_slice(&fs::read(winner["jsonl_path"].as_str().unwrap()).unwrap()).unwrap();
+    let text = fs::read_to_string(winner["jsonl_path"].as_str().unwrap()).unwrap();
+    let event: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     assert_eq!(event["event_type"], "run_started");
     assert_eq!(event["run_id"], winner["run_id"]);
 }
@@ -563,7 +611,7 @@ fn local_explicit_end_can_be_reconciled_without_rewriting_the_terminal_event() {
     let file = first["jsonl_path"].as_str().unwrap();
     let original = fs::read(file).unwrap();
     let end: Value =
-        serde_json::from_slice(original.split(|b| *b == b'\n').nth(1).unwrap()).unwrap();
+        serde_json::from_slice(original.split(|b| *b == b'\n').nth(2).unwrap()).unwrap();
     let cleanup = success(w.run(&w.tree, &["end", "--status", "succeeded"]));
     assert_eq!(cleanup["already_ended"], true);
     assert_eq!(cleanup["status"], end["status"]);
@@ -641,7 +689,9 @@ fn invalid_or_ambiguous_records_never_release_the_pointer() {
         ],
     ));
     let original = fs::read_to_string(file).unwrap();
-    let (start, end) = original.trim_end().split_once('\n').unwrap();
+    let [start, link, end] = original.lines().collect::<Vec<_>>()[..] else {
+        panic!("{original}");
+    };
     let alter = |line: &str, field: &str, value: Value| {
         let mut event: Value = serde_json::from_str(line).unwrap();
         event[field] = value;
@@ -652,24 +702,25 @@ fn invalid_or_ambiguous_records_never_release_the_pointer() {
         format!("{start}\n{original}"),
         format!("{original}{end}\n"),
         format!("{original}{{broken"),
-        format!("{start}\n{}", alter(end, "run_id", "other".into())),
-        format!("{start}\n{}", alter(end, "ingest_event_id", "other".into())),
+        format!("{start}\n{link}\n{}", alter(end, "run_id", "other".into())),
+        format!(
+            "{start}\n{link}\n{}",
+            alter(end, "ingest_event_id", "other".into())
+        ),
     ];
     let early = alter(end, "ended_at_ms", 0.into());
     invalid.push(format!(
-        "{start}\n{}",
+        "{start}\n{link}\n{}",
         alter(&early, "recorded_at_ms", 0.into())
     ));
     for (field, value) in [
-        ("session_id", "different".into()),
-        ("task_id", Value::Null),
         ("role", "review".into()),
         ("harness_id", "different".into()),
         ("harness_version", "different".into()),
         ("started_at_ms", 0.into()),
         ("schema_version", 1.into()),
     ] {
-        invalid.push(format!("{}\n{end}", alter(start, field, value)));
+        invalid.push(format!("{}\n{link}\n{end}", alter(start, field, value)));
     }
     for record in invalid {
         fs::write(file, &record).unwrap();
@@ -752,13 +803,15 @@ fn clock_rollback_refuses_end_without_writes_and_allows_retry() {
     let start = fs::read(file).unwrap();
     let pointer = fs::read(w.pointer()).unwrap();
     // 只移动夹具的起点，不改变系统时钟，也不依赖 sleep。
-    let mut event: Value = serde_json::from_slice(&start).unwrap();
+    let text = String::from_utf8(start.clone()).unwrap();
+    let (first, links) = text.split_once('\n').unwrap();
+    let mut event: Value = serde_json::from_str(first).unwrap();
     let mut active: Value = serde_json::from_slice(&pointer).unwrap();
     let future = active["started_at_ms"].as_i64().unwrap() + 600_000;
     active["started_at_ms"] = future.into();
     event["started_at_ms"] = future.into();
     event["recorded_at_ms"] = future.into();
-    let later_start = format!("{event}\n");
+    let later_start = format!("{event}\n{links}");
     let later_pointer = active.to_string();
     fs::write(file, &later_start).unwrap();
     fs::write(w.pointer(), &later_pointer).unwrap();
@@ -947,8 +1000,9 @@ fn retargeting_a_symlink_cannot_redirect_implicit_writes() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[1]["event_type"], "commit_linked");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[1]["event_type"], "task_linked");
+    assert_eq!(events[2]["event_type"], "commit_linked");
     assert_eq!(fs::read_dir(b.join("new")).unwrap().count(), 0);
 }
 
@@ -1017,7 +1071,12 @@ fn explicit_end_accepts_another_producer_but_pointer_cleanup_requires_cli_record
     let id = run["run_id"].as_str().unwrap();
     let file = run["jsonl_path"].as_str().unwrap();
     let pointer = fs::read(w.pointer()).unwrap();
-    let mut start: EventEnvelope = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let records: Vec<EventEnvelope> = fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [mut start, link] = <[EventEnvelope; 2]>::try_from(records).unwrap();
     // Only the CLI writes Run boundaries under its own producer instance.
     let agent_run_tracker::schema::EventPayload::RunStarted { provenance, .. } = &mut start.payload
     else {
@@ -1032,11 +1091,11 @@ fn explicit_end_accepts_another_producer_but_pointer_cleanup_requires_cli_record
                 month: MONTH,
                 run_id: &start.run_id,
             },
-            std::slice::from_ref(&start),
+            &[start.clone(), link],
         )
         .unwrap();
     let validation = validate_data_repo(&w.data).unwrap();
-    assert_eq!(validation.events_checked, 1);
+    assert_eq!(validation.events_checked, 2);
     assert!(validation.errors.is_empty());
     let before = fs::read(file).unwrap();
     let end = success(w.run(
@@ -1073,7 +1132,7 @@ fn a_prepared_append_requires_the_unchanged_original_even_for_duplicates() {
     let file = Path::new(first["jsonl_path"].as_str().unwrap());
     let original = fs::read_to_string(file).unwrap();
     let pointer = fs::read(w.pointer()).unwrap();
-    let start: EventEnvelope = serde_json::from_str(&original).unwrap();
+    let start: EventEnvelope = serde_json::from_str(original.lines().next().unwrap()).unwrap();
     let link = EventEnvelope {
         ingest_event_id: agent_run_tracker::identity::RecordKey::ArtCli {
             run: id.to_owned(),
@@ -1129,9 +1188,10 @@ fn implicit_links_reject_empty_records_and_mismatched_starts() {
     let file = run["jsonl_path"].as_str().unwrap();
     let pointer = fs::read(w.pointer()).unwrap();
     let original = fs::read_to_string(file).unwrap();
-    let mut other: Value = serde_json::from_str(&original).unwrap();
-    other["session_id"] = "different".into();
-    for text in [String::new(), other.to_string()] {
+    let (first, links) = original.split_once('\n').unwrap();
+    let mut other: Value = serde_json::from_str(first).unwrap();
+    other["role"] = "review".into();
+    for text in [String::new(), format!("{other}\n{links}")] {
         fs::write(file, &text).unwrap();
         let output = w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -1263,6 +1323,7 @@ fn a_git_dir_whose_name_ends_in_a_space_keeps_its_own_run() {
         trees.push((tree, w.root.join(meta), head));
     }
     let (tree, meta, head) = &trees[1];
+    w.declare(tree);
     // Without discovery variables, so that discovery runs in process.
     let out = Command::new(art_bin())
         .current_dir(tree)
@@ -1278,7 +1339,7 @@ fn a_git_dir_whose_name_ends_in_a_space_keeps_its_own_run() {
             "--harness",
             "openai/codex/cli",
             "--task",
-            "two",
+            &work_item("two"),
             "--year-month",
             MONTH,
         ])

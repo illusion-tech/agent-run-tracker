@@ -85,8 +85,9 @@ art --json validate "$data" --base "$base"
 ```
 
 Require `base` in the output to name that commit. A violation means that a
-published record was rewritten or a published file was removed or moved:
-restore it from the baseline instead of publishing. Exit `1` means that the
+published record was rewritten, a published file was removed or moved, or
+the dataset declaration changed: restore it from the baseline instead of
+publishing. Exit `1` means that the
 baseline or the Git working tree could not be checked, which is not a pass.
 Local validation does not grant permission to share.
 
@@ -105,8 +106,9 @@ text local. Never bypass a failed check by changing an ID.
 
 Locate the original JSONL file under the approved data root. Verify
 `$repo`, `$month` and `$run` against its path. Find the single matching
-`run_started` event and check the task and harness. Read its `session_id`
-and `started_at_ms`. Stop if the record is missing or ambiguous.
+`run_started` event and check its harness and the `task_linked` records of
+the Run. Read its `started_at_ms`. Stop if the record is missing or
+ambiguous.
 Explicit `--run` bypasses the active destination and defaults to the current
 UTC month if `--year-month` is omitted.
 

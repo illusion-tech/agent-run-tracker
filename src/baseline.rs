@@ -8,7 +8,9 @@
 //! path, and that a Run file still begins with the records the commit held.
 //! PR and task records may change, since `sync pr` and `sync task` rewrite
 //! them in place. Files the commit does not hold are left to the full
-//! validation.
+//! validation. The declaration of the datasets (`data/v1/datasets.json`)
+//! decides what the data repository accepts, so any change to it, added,
+//! edited or removed, is no appended data.
 //!
 //! The working tree is compared, not a commit, so a check before committing
 //! sees what would be committed. Git decides which files changed, from the
@@ -24,6 +26,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::work_item::DATASETS_FILE;
 
 /// The outcome of [`check_against_base`].
 #[derive(Debug)]
@@ -107,6 +111,7 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
         ],
     )?;
 
+    let declaration = format!("{prefix}{DATASETS_FILE}");
     let mut violations = Vec::new();
     let mut fields = raw.split(|byte| *byte == 0);
     while let Some(meta) = fields.next().filter(|meta| !meta.is_empty()) {
@@ -126,16 +131,34 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
             continue;
         };
         let shown = root.join(path.strip_prefix(prefix.as_str()).unwrap_or(path));
-        match *status {
-            // Files the baseline does not hold.
-            "A" => continue,
-            "D" | "M" | "T" => {}
-            _ => {
-                return Err(format!(
-                    "{}: 状态 {status} 无法对照基线核对，例如存在未解决的合并冲突",
+        if !matches!(*status, "A" | "D" | "M" | "T") {
+            return Err(format!(
+                "{}: 状态 {status} 无法对照基线核对，例如存在未解决的合并冲突",
+                shown.display()
+            ));
+        }
+        // The declaration of the datasets decides what the data repository
+        // accepts: a change to it is no added data.
+        if path == declaration {
+            let same = *status == "M"
+                && records(&git(
+                    &top,
+                    &["cat-file", "--filters", &format!("{base_oid}:{path}")],
+                )?) == records(
+                    &fs::read(top.join(path))
+                        .map_err(|err| format!("读取 {} 失败: {err}", shown.display()))?,
+                );
+            if !same {
+                violations.push(format!(
+                    "{}: 数据集声明与基线不同，声明的变更不是追加的数据 (datasets_changed)",
                     shown.display()
                 ));
             }
+            continue;
+        }
+        // Files the baseline does not hold.
+        if *status == "A" {
+            continue;
         }
         // Only regular files of the baseline are held.
         if !matches!(*base_mode, "100644" | "100755") {

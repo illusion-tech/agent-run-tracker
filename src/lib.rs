@@ -22,4 +22,5 @@ pub mod schema;
 pub mod store;
 pub mod usage;
 pub mod validate;
+pub mod work_item;
 pub mod write;

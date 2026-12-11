@@ -42,6 +42,7 @@ use agent_run_tracker::store::{
     DoctorReport, GlobalSummary, PrReworkSummary, RunListRow, TaskSummary, TelemetryDb,
 };
 use agent_run_tracker::validate::validate_data_repo;
+use agent_run_tracker::work_item::{Datasets, parse_work_item, work_item_violation};
 use agent_run_tracker::write::{
     CommitReport, DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file,
     write_pr_sync_file, write_task_closure_file,
@@ -245,9 +246,9 @@ enum CliAdapterKind {
 enum RunCommand {
     /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
     Start {
-        /// 关联工作项 ID（如 `gh:illusion-tech/laneflow#1684`）。
-        #[arg(long)]
-        task: Option<String>,
+        /// 关联工作项 ID（如 `gh:illusion-tech/laneflow#1684`），可重复给出；开工时没有的可之后用 `run link-task` 补充，结束前至少关联一个。
+        #[arg(long = "task", value_name = "TASK_ID")]
+        task: Vec<String>,
         /// 运行角色。
         #[arg(long, value_enum, default_value_t = CliRunRole::Implementation)]
         role: CliRunRole,
@@ -260,9 +261,6 @@ enum RunCommand {
         /// 可选父 Run ID（子 Agent 场景）。
         #[arg(long)]
         parent: Option<String>,
-        /// 会话 ID（缺省时自动生成）。
-        #[arg(long)]
-        session: Option<String>,
         /// 目标年月分桶（`YYYY-MM`，缺省按当前 UTC 日期计算）。
         #[arg(long)]
         year_month: Option<String>,
@@ -270,6 +268,19 @@ enum RunCommand {
 
     /// 查看当前 worktree 的活动 Run 上下文。
     Status,
+
+    /// 为当前（或指定）Run 追加关联工作项。只增不删：已关联的工作项不重复写入，Run 结束后拒绝新的关联。
+    LinkTask {
+        /// 工作项 ID（如 `gh:illusion-tech/laneflow#1742`），可重复给出。
+        #[arg(long = "task", value_name = "TASK_ID", required = true)]
+        task: Vec<String>,
+        /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
+        #[arg(long)]
+        run: Option<String>,
+        /// 显式指定年月分桶（显式传 --run 时必填）。
+        #[arg(long)]
+        year_month: Option<String>,
+    },
 
     /// 将提交关联到当前（或指定）Run。
     LinkCommit {
@@ -323,12 +334,9 @@ enum RunCommand {
         /// 原 Run 的年月分桶（`YYYY-MM`）。
         #[arg(long)]
         year_month: String,
-        /// 原会话 ID。
-        #[arg(long)]
-        session: String,
-        /// 原工作项 ID。
-        #[arg(long)]
-        task: Option<String>,
+        /// 原 Run 关联的工作项 ID，可重复给出，至少一个。
+        #[arg(long = "task", value_name = "TASK_ID", required = true)]
+        task: Vec<String>,
         /// 原运行角色。
         #[arg(long, value_enum)]
         role: CliRunRole,
@@ -884,10 +892,67 @@ fn execute(cli: Cli) -> Result<(), CliError> {
 
 /// 两个目录可能位于不同文件系统。先写新记录，最后发布指针。
 /// 发布失败时仍持有两把锁，只撤回本次新建的 JSONL。
+/// Check that `task_id` is a work item of dataset `repo` in the data
+/// repository at `root`, as the writer and `validate` do.
+fn check_dataset_work_item(root: &Path, repo: &str, task_id: &str) -> Result<(), CliError> {
+    let datasets = Datasets::load(root).map_err(CliError::Validation)?;
+    match work_item_violation(datasets.as_ref(), repo, task_id) {
+        Some(violation) => Err(CliError::Validation(violation.to_string())),
+        None => Ok(()),
+    }
+}
+
+/// Work item IDs from the command line, each checked and once, in order.
+fn work_item_ids(tasks: Vec<String>) -> Result<Vec<String>, CliError> {
+    let mut ids: Vec<String> = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        parse_work_item(&task).map_err(CliError::Validation)?;
+        if !ids.contains(&task) {
+            ids.push(task);
+        }
+    }
+    Ok(ids)
+}
+
+/// The record that links `task_id` to `run_id`. It carries no time, so
+/// linking a work item again writes the same record, which the writer skips.
+fn task_linked(run_id: &str, task_id: &str) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: RecordKey::ArtCli {
+            run: run_id.to_owned(),
+            event: ArtCliEvent::TaskLinked {
+                task_id: task_id.to_owned(),
+            },
+        }
+        .encode(),
+        native_event_id: None,
+        run_id: run_id.to_owned(),
+        recorded_at_ms: None,
+        payload: EventPayload::TaskLinked {
+            task_id: task_id.to_owned(),
+        },
+    }
+}
+
+/// The work items that the Run file at `path` links, in file order.
+fn linked_tasks(path: &Path) -> Result<Vec<String>, CliError> {
+    let text = fs::read_to_string(path)
+        .map_err(|err| CliError::Runtime(format!("读取 {} 失败: {err}", path.display())))?;
+    Ok(text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<EventEnvelope>(line).ok())
+        .filter_map(|event| match event.payload {
+            EventPayload::TaskLinked { task_id } => Some(task_id),
+            _ => None,
+        })
+        .collect())
+}
+
 fn persist_run_start(
     worktree: &ActiveRunLock,
     active: &ActiveRun,
-    event: &EventEnvelope,
+    events: &[EventEnvelope],
 ) -> Result<(PathBuf, PathBuf), CliError> {
     let repo = DataRepo::new(&active.data_repo);
     let mut txn = repo.begin(
@@ -898,7 +963,7 @@ fn persist_run_start(
         },
         RunOpen::Create,
     )?;
-    txn.stage(std::slice::from_ref(event))?;
+    txn.stage(events)?;
     // 提交后仍持有数据仓与 Run 的锁，直到指针发布或撤回完成。
     let committed = txn.commit()?;
     let record = committed.report();
@@ -934,12 +999,12 @@ fn handle_run(
             harness,
             harness_version,
             parent,
-            session,
             year_month,
         } => {
             if let Some(violation) = harness_violation(&harness) {
                 return Err(CliError::Validation(violation.to_string()));
             }
+            let tasks = work_item_ids(task)?;
             if let Some(ref p) = parent {
                 validate_run_id(p).map_err(CliError::Validation)?;
             }
@@ -953,11 +1018,14 @@ fn handle_run(
                 &repos_dir(&requested),
                 &resolve_repo_name(cli.repo.as_deref(), cfg),
             )?;
+            // Refuse a work item before anything is created.
+            for task in &tasks {
+                check_dataset_work_item(&requested, &repo, task)?;
+            }
             let data_repo = prepare_start_root(&requested)?;
             let run_id = generate_run_id()?;
             let started_at_ms = now_ms();
             let ym = year_month.unwrap_or_else(|| utc_year_month(started_at_ms));
-            let session_id = session.unwrap_or_else(|| format!("sess_{run_id}"));
             let base_oid = current_head_oid(cwd);
             let run_role: RunRole = role.into();
 
@@ -973,8 +1041,6 @@ fn handle_run(
                 recorded_at_ms: Some(started_at_ms),
                 payload: EventPayload::RunStarted {
                     parent_run_id: parent,
-                    session_id: session_id.clone(),
-                    task_id: task.clone(),
                     role: run_role,
                     harness_id: harness.clone(),
                     harness_version: harness_version.clone(),
@@ -994,10 +1060,10 @@ fn handle_run(
                 },
             };
 
+            let mut events = vec![event];
+            events.extend(tasks.iter().map(|task| task_linked(&run_id, task)));
             let active = ActiveRun {
                 run_id: run_id.clone(),
-                session_id: session_id.clone(),
-                task_id: task.clone(),
                 role: run_role,
                 harness_id: harness.clone(),
                 harness_version,
@@ -1006,7 +1072,7 @@ fn handle_run(
                 repo,
                 data_repo,
             };
-            let (jsonl_path, ctx_path) = persist_run_start(&worktree, &active, &event)?;
+            let (jsonl_path, ctx_path) = persist_run_start(&worktree, &active, &events)?;
 
             if cli.json {
                 println!(
@@ -1014,8 +1080,7 @@ fn handle_run(
                     json!({
                         "ok": true,
                         "run_id": run_id,
-                        "session_id": session_id,
-                        "task_id": task,
+                        "task_ids": tasks,
                         "base_oid": base_oid,
                         "jsonl_path": jsonl_path,
                         "trailer": format!("Agent-Run: {run_id}"),
@@ -1023,8 +1088,13 @@ fn handle_run(
                 );
             } else if !cli.quiet {
                 println!("Started {run_id}");
-                if let Some(ref t) = task {
-                    println!("  task     : {t}");
+                for task in &tasks {
+                    println!("  task     : {task}");
+                }
+                if tasks.is_empty() {
+                    println!(
+                        "  task     : none; link one before the end: art run link-task --task <ID>"
+                    );
                 }
                 println!("  harness  : {harness}");
                 if let Some(ref oid) = base_oid {
@@ -1038,17 +1108,67 @@ fn handle_run(
 
         RunCommand::Status => {
             let active = load_active_run(cwd)?;
+            // The work items come from the Run file; none when it cannot be read.
+            let tasks = active.as_ref().and_then(|a| {
+                resolve_run_file(&a.data_repo, &a.repo, &a.year_month, &a.run_id)
+                    .ok()
+                    .and_then(|path| linked_tasks(&path).ok())
+            });
             if cli.json {
-                println!("{}", json!({ "active": active }));
+                println!("{}", json!({ "active": active, "task_ids": tasks }));
             } else if let Some(a) = active {
                 let elapsed = u64::try_from((now_ms() - a.started_at_ms).max(0)).unwrap_or(0);
                 println!("Active run : {}", a.run_id);
-                println!("  task     : {}", a.task_id.as_deref().unwrap_or("n/a"));
+                match tasks.as_deref() {
+                    Some([]) => println!(
+                        "  tasks    : none; link one before the end: art run link-task --task <ID>"
+                    ),
+                    Some(tasks) => println!("  tasks    : {}", tasks.join(", ")),
+                    None => println!("  tasks    : unknown (Run file unreadable)"),
+                }
                 println!("  harness  : {}", a.harness_id);
                 println!("  elapsed  : {}", format_ms(elapsed));
                 println!("  trailer  : Agent-Run: {}", a.run_id);
             } else {
                 println!("No active run in current worktree.");
+            }
+            Ok(())
+        }
+
+        RunCommand::LinkTask {
+            task,
+            run,
+            year_month,
+        } => {
+            let tasks = work_item_ids(task)?;
+            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            if cli.json {
+                require_utf8_path(&target.root, "数据仓")?;
+            }
+            for task in &tasks {
+                check_dataset_work_item(&target.root, &target.repo, task)?;
+            }
+            let events: Vec<EventEnvelope> = tasks
+                .iter()
+                .map(|task| task_linked(&target.id, task))
+                .collect();
+            let report = target.append(&events, || Ok(()))?;
+            let linked = linked_tasks(&report.path)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "run_id": target.id,
+                        "task_ids": linked,
+                        "written": report.written,
+                        "skipped_duplicates": report.skipped_duplicates,
+                        "path": report.path,
+                    })
+                );
+            } else if !cli.quiet {
+                println!("Linked {} -> {}", tasks.join(", "), target.id);
+                println!("  tasks    : {}", linked.join(", "));
             }
             Ok(())
         }
@@ -1125,7 +1245,6 @@ fn handle_run(
         RunCommand::Restore {
             run,
             year_month,
-            session,
             task,
             role,
             harness,
@@ -1145,8 +1264,7 @@ fn handle_run(
             run_restore::Identity {
                 run_id: run,
                 year_month,
-                session_id: session,
-                task_id: task,
+                task_ids: work_item_ids(task)?,
                 role: role.into(),
                 harness_id: harness,
                 harness_version,
@@ -1168,6 +1286,9 @@ fn handle_run(
         }
 
         RunCommand::List { task, status, db } => {
+            if let Some(task) = &task {
+                parse_work_item(task).map_err(CliError::Validation)?;
+            }
             let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
@@ -2155,6 +2276,9 @@ fn handle_sync(
             if cli.json {
                 require_utf8_path(&data_repo, "数据仓")?;
             }
+            if let Some(task) = &task {
+                check_dataset_work_item(&data_repo, &repo, task)?;
+            }
             let repo_dir = git_repo.unwrap_or_else(|| cwd.to_path_buf());
             let pr_commits = read_git_commits(&repo_dir, &pr_range)?;
             let main_commits = read_git_commits(&repo_dir, &main_range)?;
@@ -2203,6 +2327,7 @@ fn handle_sync(
             if cli.json {
                 require_utf8_path(&data_repo, "数据仓")?;
             }
+            check_dataset_work_item(&data_repo, &repo, &task)?;
             let record = TaskClosureRecord {
                 schema_version: SCHEMA_VERSION,
                 repo: repo.clone(),
@@ -2256,6 +2381,7 @@ fn handle_report(
 
     match action {
         ReportCommand::Task { task_id, db } => {
+            parse_work_item(&task_id).map_err(CliError::Validation)?;
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let summary = store.task_summary(&task_id)?;
             if cli.json {
@@ -2321,6 +2447,12 @@ fn render_task_summary(s: &TaskSummary) {
         "Quality  : runs={} failed_or_cancelled={} no_commit={}",
         s.total_runs, s.failed_or_cancelled_runs, s.no_commit_runs
     );
+    if s.shared_runs > 0 {
+        println!(
+            "Shared   : {} runs also link other work items; their usage counts whole here",
+            s.shared_runs
+        );
+    }
     render_pr_rework(&s.pr_rework);
     println!(
         "Requests : observed_per_request={} run_level_summaries={} cumulative_turn_snapshots={} (count_known={} latency_known={})",
@@ -2392,12 +2524,12 @@ fn render_run_table(rows: &[RunListRow]) {
         return;
     }
     println!(
-        "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}",
+        "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}  TASKS",
         "RUN ID", "ROLE", "STATUS", "COMPLETE", "COMMITS", "WALL"
     );
     for r in rows {
         println!(
-            "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}",
+            "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}  {}{}",
             r.run_id,
             r.role,
             r.status.as_deref().unwrap_or("active"),
@@ -2405,7 +2537,13 @@ fn render_run_table(rows: &[RunListRow]) {
             r.commit_count,
             r.wall_time_ms
                 .map(format_ms)
-                .unwrap_or_else(|| "n/a".into())
+                .unwrap_or_else(|| "n/a".into()),
+            if r.task_ids.is_empty() {
+                "none".to_owned()
+            } else {
+                r.task_ids.join(", ")
+            },
+            if r.shared { "  (shared)" } else { "" }
         );
     }
 }

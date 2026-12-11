@@ -292,6 +292,7 @@ mod support;
 #[test]
 fn a_reader_that_cannot_read_a_file_never_withdraws_its_claims() {
     let root = temp("withdraw");
+    support::declare(&root, "demo");
     let repo = DataRepo::new(&root);
     let (a, b, c) = (run(1), run(2), run(3));
     repo.append(target(&a), &message_record(&a, "MX")).unwrap();
@@ -328,6 +329,7 @@ fn a_reader_never_changes_the_claims_a_writer_checks() {
     // caught mid-replacement: half a line, a whole first line, or empty.
     for cut in ["half line", "line end", "empty"] {
         let root = temp("replaced");
+        support::declare(&root, "demo");
         let repo = DataRepo::new(&root);
         let (a, b, c) = (run(1), run(2), run(3));
         repo.append(target(&a), &message_record(&a, "M0")).unwrap();

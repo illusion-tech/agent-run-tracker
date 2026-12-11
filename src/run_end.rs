@@ -322,8 +322,6 @@ fn recorded_lifecycle(
         };
         match event.payload {
             EventPayload::RunStarted {
-                session_id,
-                task_id,
                 role,
                 harness_id,
                 harness_version,
@@ -336,9 +334,7 @@ fn recorded_lifecycle(
                     || event.ingest_event_id == end_key
                     || (clearing && !from_cli(&start_key, started_at_ms, &provenance))
                     || active.is_some_and(|a| {
-                        session_id != a.session_id
-                            || task_id != a.task_id
-                            || role != a.role
+                        role != a.role
                             || harness_id != a.harness_id
                             || harness_version != a.harness_version
                             || started_at_ms != a.started_at_ms

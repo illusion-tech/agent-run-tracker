@@ -41,6 +41,7 @@ src/
 ├── model.rs           # Canonical model IDs of reports, from the model registry
 ├── fs_atomic.rs       # Atomic file replacement and the operating-system ingest lock
 ├── baseline.rs        # Append-only check of a data repository against a Git baseline commit
+├── work_item.rs       # Work item IDs and the dataset declaration of a data repository
 └── validate.rs        # Full data-repository validator over the shared rule set
 ```
 
@@ -181,7 +182,7 @@ When a PR is merged via rebase (linear history), commit SHAs change between the 
    - **Squash / ambiguity / unmatched**: Fails closed—leaves `main_oid = null` and records an explicit `unresolved_reason` surfaced by `art report doctor`.
 3. Works identically on both SHA-1 (40-hex) and SHA-256 (64-hex) Git repositories.
 
-## 6. Identity and Write Model (Schema v2)
+## 6. Identity and Write Model (Schema v3)
 
 This section is the design tracked by issue #16. Sections 6.1 to 6.5 and
 6.8 are implemented. Sections 6.6 and 6.7 are still targets. Where sections
@@ -282,6 +283,13 @@ canonical encoding:
 - Anchor evidence (below) is encoded as `anchor_evidence:` followed by the
   identity it corroborates. No source is named `anchor_evidence`, so evidence
   never shares a key with an upstream record.
+- The records that ART itself writes for a Run are of source `art_cli`:
+  `art_cli:<run>:run_started`, `art_cli:<run>:run_ended`,
+  `art_cli:<run>:task:<work item>` and `art_cli:<run>:commit:<oid>`. A work
+  item segment is escaped as upstream text, so
+  `gh:illusion-tech/laneflow#1742` is written
+  `gh%3Aillusion-tech/laneflow#1742`, and it must name a work item
+  (section 6.5).
 
 #### Claims
 
@@ -561,6 +569,31 @@ The event model separates three kinds of usage record.
 
 These kinds replace exemptions keyed by source name.
 
+**Work item links.** A Run names the work items it works on in
+`task_linked` records, one per work item, never in `run_started`. A work
+item is a GitHub issue, or a pull request without one, written
+`gh:<owner>/<repo>#<number>`. A
+Run links one or several work items, declared at the start or added
+later, and an ended Run links at least one (`run_without_work_item`).
+Links are only added, and only before the end (`work_item_after_end`): the
+record carries no time, so linking a work item again writes the same
+record, which the writer skips. Reports count a Run of several work items
+whole under each of them and once in a summary.
+
+A dataset, the repository key under `data/v1/repos`, records the work
+items of one repository. The data repository declares it in
+`data/v1/datasets.json`, so every reader checks the same rule without
+configuration of its own: a work item of another repository
+(`work_item_elsewhere`) or a dataset without a declaration
+(`dataset_undeclared`) fails in the writer, in `art validate` and for the
+`task_id` of PR and task records alike (CLI section 4, Work items). The
+declaration is maintained by hand and is no record; a change to it is no
+appended data (section 6.1).
+
+`run_started` names no session. The harness session that a Run's records
+come from is their source anchor (section 6.2), which binds records to a
+Run through claims; an ART-generated session ID would state nothing more.
+
 ### 6.6 In-place Range Import
 
 Every adapter imports a bounded range of its upstream log in place, using
@@ -575,7 +608,32 @@ upstream usage by one record only.
 
 ### 6.7 Schema Version and Existing Data
 
-v2 records use `schema_version = 2`. ART v2 does not read or write v1 run
+v3 records use `schema_version = 3`. v3 changes only how a Run names its
+work items: `run_started` no longer carries `session_id` or `task_id`, and
+each work item is a `task_linked` record (section 6.5). Every other record
+keeps its v2 shape, so v2 records are converted, not collected again. ART
+reads no v2 record and ships no converter; the maintainers of the data
+repository convert it once, in a separate copy:
+
+1. Write `data/v1/datasets.json` with the repository of each dataset.
+2. In every Run file, set `schema_version` to 3 on every record, records
+   of retired sources included, and remove `session_id` and `task_id` from
+   `run_started`.
+3. For a `task_id` that was not null, insert right after `run_started`
+   one record, the `task_id` escaped in its identity as in section 6.2:
+
+   ```json
+   {"schema_version":3,"ingest_event_id":"art_cli:<run>:task:<escaped task_id>","native_event_id":null,"run_id":"<run>","recorded_at_ms":null,"event_type":"task_linked","task_id":"<task_id>"}
+   ```
+
+   A Run without a work item of its dataset's repository is no record of
+   that dataset: move it out of the data repository rather than invent a
+   link.
+4. Run `art validate` (not `--base`, since every record changes), compare
+   the reports with the copy taken before, and only then replace the
+   published files in one change.
+
+v2 records used `schema_version = 2`. ART v2 does not read or write v1 run
 records and ships no migration tool. Existing Runs are collected again from
 their private upstream logs. A Run whose upstream log is no longer available,
 or is written by an engine outside the supported range, is listed in the v2
@@ -586,12 +644,12 @@ A Run is collected again under its original identity, since commit trailers
 and PR records name its ID. Work in a separate copy of the data repository:
 
 1. Read the identity and outcome from the v1 `run_started` and `run_ended`:
-   the Run ID and month, session, task, role, harness and its version,
+   the Run ID and month, work item, role, harness and its version,
    parent, `base_oid`, start and end times, status, completeness, gap
    reason and known wait. ART does not read them; the operator does.
 2. Delete the v1 Run file, then rebuild the ended Run with
-   `art run restore`, which writes `run_started` and `run_ended` with these
-   values (CLI section 4).
+   `art run restore`, which writes `run_started`, the work item links and
+   `run_ended` with these values (CLI section 4).
 3. Import each private log with `--run` and the log bounds saved for it
    or verified in it, never the Run's start and end: the request that
    started the Run usually began before `started_at_ms`, and a range

@@ -69,7 +69,9 @@ fn line(id: &str, commit: char) -> String {
     format!("{event}\n")
 }
 
+/// The path of a Run file of dataset `demo`, which this declares.
 fn run_path(data: &Path, month: &str, id: &str) -> PathBuf {
+    super::support::declare(data, "demo");
     data.join(format!("data/v1/repos/demo/runs/{month}/{id}.jsonl"))
 }
 
@@ -102,6 +104,7 @@ fn append_with_writer(data: &Path, month: &str, id: &str, commits: &str) -> Path
 }
 
 fn pr_path(data: &Path) -> PathBuf {
+    super::support::declare(data, "demo");
     data.join("data/v1/repos/demo/prs/0000-0999/pr-13.json")
 }
 
@@ -116,6 +119,7 @@ fn write_pr(data: &Path, rounds: Option<u32>) {
 }
 
 fn task_path(data: &Path) -> PathBuf {
+    super::support::declare(data, "demo");
     data.join("data/v1/repos/demo/tasks/0000-0999/task-42.json")
 }
 
@@ -123,7 +127,7 @@ fn write_task(data: &Path, status: &str) {
     let path = task_path(data);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let record = json!({
-        "schema_version": 1, "repo": "demo", "task_id": "gh:demo/demo#42",
+        "schema_version": 1, "repo": "demo", "task_id": "gh:illusion-tech/demo#42",
         "status": status, "recorded_at_ms": 1
     });
     fs::write(path, record.to_string()).unwrap();
@@ -275,7 +279,7 @@ fn a_record_left_on_disk_but_untracked_is_removed() {
         write_run(&root, "2026-11", RUN, "a");
         write_pr(&root, None);
         let base = commit(&root, "seed");
-        run_git(&root, &["rm", "-q", "--cached", "-r", "data"]);
+        run_git(&root, &["rm", "-q", "--cached", "-r", "data/v1/repos"]);
 
         let errors = fails(
             validate(&root, &["--base", &base]),
@@ -287,6 +291,46 @@ fn a_record_left_on_disk_but_untracked_is_removed() {
         assert!(
             errors.iter().all(|e| e.contains("未被 Git 跟踪")),
             "{errors:#?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// The declaration of the datasets decides what the data repository
+/// accepts: added, edited or removed, it is no appended data. Writing the
+/// same bytes again changes nothing.
+#[test]
+fn a_changed_declaration_is_no_appended_data() {
+    for format in FORMATS {
+        let root = repo("declaration", format);
+        write_run(&root, "2026-11", RUN, "a");
+        let declaration = root.join("data/v1/datasets.json");
+        let original = fs::read(&declaration).unwrap();
+        fs::remove_file(&declaration).unwrap();
+        let undeclared = commit(&root, "undeclared");
+        fs::write(&declaration, &original).unwrap();
+        // As a commit would hold it: Git compares the files it tracks.
+        run_git(&root, &["add", "-A"]);
+        fails(
+            validate(&root, &["--base", &undeclared]),
+            &[("datasets.json", "datasets_changed")],
+        );
+
+        let base = commit(&root, "seed");
+        fs::write(&declaration, &original).unwrap();
+        passes(validate(&root, &["--base", &base]), &base);
+        super::support::declare(&root, "other");
+        fails(
+            validate(&root, &["--base", &base]),
+            &[("datasets.json", "datasets_changed")],
+        );
+        fs::remove_file(&declaration).unwrap();
+        fails(
+            validate(&root, &["--base", &base]),
+            &[
+                ("datasets.json", "datasets_changed"),
+                ("datasets.json", "dataset_undeclared"),
+            ],
         );
         fs::remove_dir_all(root).unwrap();
     }

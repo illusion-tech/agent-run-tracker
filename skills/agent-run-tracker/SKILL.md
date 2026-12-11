@@ -76,12 +76,20 @@ version, and `claude --version` reports the installed CLI, which may differ
 from the engine of a Desktop session. For ZCode it is the core version that
 wrote the session, such as `0.18.4`: the `version` of the session's row in
 the session store, and not the Desktop app version. An import never fills it
-in from the store. Omit `--harness-version` if unknown and `--task` if
-unassigned. Choose `implementation`, `review`, `research`, `verification` or
-`triage` for `$role`.
+in from the store. Omit `--harness-version` if unknown. Choose
+`implementation`, `review`, `research`, `verification` or `triage` for
+`$role`.
+
+A work item is a GitHub issue, or a pull request without one, written
+`gh:<owner>/<repo>#<number>`. It must belong to the repository that the
+data repository declares for `$repo` in `data/v1/datasets.json`; ART refuses
+any other and never edits the declaration. Pass `--task` once for each work
+item known at the start. Work items done together in one Run, such as a
+batch of small issues, all link to that Run.
 
 1. Run `art --json run status`. Only start if the command succeeds and
-   `active` is `null`. Resume an existing run only when its ID, task, harness,
+   `active` is `null`. Resume an existing run only when its ID, work items
+   (`task_ids`), harness,
    role, repository and data root match the intended work. On conflict, stop.
    Never end someone else's run or edit `<git-dir>/art/active-run.json`.
    If your run already ended, [check the remaining pointer](references/reconciliation.md#clear-a-pointer-after-end).
@@ -103,7 +111,7 @@ art --repo "$repo" --data-repo "$data" --json run start --task "$task" --role "$
 art --json run status
 ```
 
-Keep `run_id`, `year_month`, `session_id` and `started_at_ms` locally for
+Keep `run_id`, `year_month`, the work item IDs and `started_at_ms` locally for
 [recovery](references/reconciliation.md#recover-a-saved-run). IDs are `run_` plus
 26 lowercase Crockford Base32 digits, with the first in `0`–`7` and no
 `i`, `l`, `o` or `u`. If the pointer is missing or differs after start,
@@ -111,6 +119,10 @@ stop and reconcile the returned record before retrying.
 
 ## Record and verify
 
+- Link each work item that joins the Run later with
+  `art --json run link-task --task "$task"` before the end. Links are only
+  added; a repeated link changes nothing. `art run end` refuses a Run
+  without a work item, and an ended Run takes no new one.
 - Recheck the active run before writing. For each real commit, link its
   verified original OID with `art --json run link-commit --oid "$oid"`.
   Add `--role contributing` for a supporting run. Use the returned

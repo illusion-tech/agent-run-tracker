@@ -561,7 +561,12 @@ fn walk_sources(
         .ok_or_else(|| "缺少 data/v1 目录".to_owned())?;
     let mut unreadable = Vec::new();
     let skipped = tolerant.then_some(&mut unreadable);
+    // The declaration of the datasets is no record.
+    let datasets = layout.root.join(crate::work_item::DATASETS_FILE);
     let _ = visit_sources(layout.root, repo, repo.unwrap_or(data), skipped, |path| {
+        if path == datasets {
+            return Ok(ControlFlow::Continue(()));
+        }
         if path.extension().is_some_and(|ext| ext == "json") {
             // 保留本仓错放的 PR，包括 tasks 下的记录或多嵌套一层的文件。
             sources.records.push(path);

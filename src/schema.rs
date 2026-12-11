@@ -8,8 +8,20 @@ use serde_json::Value;
 /// PR and Task record contract version.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Run event contract version. v2 derives identity from upstream facts only.
-pub const EVENT_SCHEMA_VERSION: u32 = 2;
+/// Run event contract version. v2 derives identity from upstream facts only;
+/// v3 links work items through `task_linked` records and drops the session
+/// that `run_started` named.
+pub const EVENT_SCHEMA_VERSION: u32 = 3;
+
+/// What to do with records of event schema `version`, which ART no longer
+/// reads.
+pub fn upgrade_hint(version: u32) -> &'static str {
+    if version == 2 {
+        "v2 记录按 docs/architecture.md §6.7 转换为 v3"
+    } else {
+        "请从原始日志重新采集该 Run"
+    }
+}
 
 /// Public form of a source anchor: the upstream conversation, thread or
 /// session ID, or an explicit `--source-anchor`. Only a digest is published,
@@ -367,8 +379,6 @@ fn removed_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(),
 pub enum EventPayload {
     RunStarted {
         parent_run_id: Option<String>,
-        session_id: String,
-        task_id: Option<String>,
         role: RunRole,
         harness_id: String,
         harness_version: String,
@@ -465,6 +475,10 @@ pub enum EventPayload {
         record_id: String,
         provenance: Provenance,
     },
+    /// A work item that the Run works on. A Run links each of its work items
+    /// once, declared at the start or added before its end, and never
+    /// removes one.
+    TaskLinked { task_id: String },
     CommitLinked {
         original_oid: String,
         #[serde(default)]
@@ -486,7 +500,7 @@ impl EventPayload {
             | Self::DesktopUsage { provenance, .. }
             | Self::SourceAnchorEvidence { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
-            Self::CommitLinked { .. } => None,
+            Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
         }
     }
 }
@@ -500,7 +514,7 @@ impl EventPayload {
             | Self::DesktopUsage { provenance, .. }
             | Self::SourceAnchorEvidence { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
-            Self::CommitLinked { .. } => None,
+            Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
         }
     }
 }

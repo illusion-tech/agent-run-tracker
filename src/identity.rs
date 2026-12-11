@@ -247,7 +247,13 @@ pub enum ZcodePart {
 pub enum ArtCliEvent {
     RunStarted,
     RunEnded,
-    CommitLinked { original_oid: String },
+    /// A work item of the Run, by its ID (`crate::work_item`).
+    TaskLinked {
+        task_id: String,
+    },
+    CommitLinked {
+        original_oid: String,
+    },
 }
 
 /// The identity of one record in the data repository.
@@ -483,6 +489,9 @@ impl RecordKey {
             Self::ArtCli { run, event } => match event {
                 ArtCliEvent::RunStarted => vec![run.clone(), "run_started".into()],
                 ArtCliEvent::RunEnded => vec![run.clone(), "run_ended".into()],
+                ArtCliEvent::TaskLinked { task_id } => {
+                    vec![run.clone(), "task".into(), escape(task_id)]
+                }
                 ArtCliEvent::CommitLinked { original_oid } => {
                     vec![run.clone(), "commit".into(), original_oid.clone()]
                 }
@@ -647,6 +656,14 @@ impl RecordKey {
                     run: run_segment(run)?,
                     event: ArtCliEvent::RunEnded,
                 },
+                [run, "task", id] => {
+                    let task_id = unescape(id)?;
+                    crate::work_item::parse_work_item(&task_id).map_err(invalid)?;
+                    Self::ArtCli {
+                        run: run_segment(run)?,
+                        event: ArtCliEvent::TaskLinked { task_id },
+                    }
+                }
                 [run, "commit", oid]
                     if !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()) =>
                 {
@@ -657,7 +674,12 @@ impl RecordKey {
                         },
                     }
                 }
-                _ => return Err(grammar(value, "<run>:run_started|run_ended|commit:<oid>")),
+                _ => {
+                    return Err(grammar(
+                        value,
+                        "<run>:run_started|run_ended|task:<work item>|commit:<oid>",
+                    ));
+                }
             },
             retired if RETIRED_SOURCES.contains(&retired) => {
                 return Err(IdentityError(format!(
@@ -827,6 +849,12 @@ mod tests {
             RecordKey::Zcode {
                 native_id: "call_fixture_0001".into(),
                 part: ZcodePart::Tool,
+            },
+            RecordKey::ArtCli {
+                run: run.clone(),
+                event: ArtCliEvent::TaskLinked {
+                    task_id: "gh:illusion-tech/laneflow#1742".into(),
+                },
             },
             RecordKey::ArtCli {
                 run,

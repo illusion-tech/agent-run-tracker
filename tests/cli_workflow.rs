@@ -26,10 +26,13 @@ mod registry;
 mod run_restore;
 #[path = "cli_workflow/schema_v2.rs"]
 mod schema_v2;
+mod support;
 #[path = "cli_workflow/validate.rs"]
 mod validate;
 #[path = "cli_workflow/validate_base.rs"]
 mod validate_base;
+#[path = "cli_workflow/work_items.rs"]
+mod work_items;
 #[path = "cli_workflow/zcode.rs"]
 mod zcode;
 
@@ -71,6 +74,13 @@ fn run_art(cwd: &Path, config_path: &Path, args: &[&str]) -> std::process::Outpu
 
 /// An empty Git repository in `dir`, in Git's on-disk layout, without
 /// starting a Git process.
+/// Declare the datasets that the tests write to: `demo` records work items
+/// of `gh:illusion-tech/demo`, `laneflow` of `gh:illusion-tech/laneflow`.
+fn declare_datasets(data_repo: &Path) {
+    support::declare_repository(data_repo, "demo", "gh:illusion-tech/demo");
+    support::declare_repository(data_repo, "laneflow", "gh:illusion-tech/laneflow");
+}
+
 fn init_empty_repo(dir: &Path) {
     let git = dir.join(".git");
     fs::create_dir_all(git.join("objects")).unwrap();
@@ -107,6 +117,7 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     let db_path = tmp.join("cache.sqlite");
     fs::create_dir_all(&git_repo).unwrap();
     fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
 
     // Initialize isolated git repository with an initial commit.
     run_git(&git_repo, &["init", "-b", "main"]);
@@ -155,7 +166,7 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
             "run",
             "start",
             "--task",
-            "issue#42",
+            "gh:illusion-tech/demo#42",
             "--role",
             "implementation",
             "--harness",
@@ -289,7 +300,7 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
             "--main-range",
             "main..feat/42",
             "--task",
-            "issue#42",
+            "gh:illusion-tech/demo#42",
             "--rework-rounds",
             "1",
         ],
@@ -304,7 +315,15 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
         &git_repo,
         &config_path,
         &[
-            "--json", "sync", "task", "--issue", "42", "--task", "issue#42", "--status", "closed",
+            "--json",
+            "sync",
+            "task",
+            "--issue",
+            "42",
+            "--task",
+            "gh:illusion-tech/demo#42",
+            "--status",
+            "closed",
         ],
     );
     assert!(
@@ -325,7 +344,13 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     let out = run_art(
         &git_repo,
         &config_path,
-        &["--json", "run", "list", "--task", "issue#42"],
+        &[
+            "--json",
+            "run",
+            "list",
+            "--task",
+            "gh:illusion-tech/demo#42",
+        ],
     );
     assert!(out.status.success());
     let list_json: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -334,7 +359,7 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     let out = run_art(
         &git_repo,
         &config_path,
-        &["--json", "report", "task", "issue#42"],
+        &["--json", "report", "task", "gh:illusion-tech/demo#42"],
     );
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -345,10 +370,14 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     assert_eq!(task_json["effort_distribution"]["openai/gpt-5.4[high]"], 1);
 
     // Human-readable report should also succeed cleanly.
-    let out = run_art(&git_repo, &config_path, &["report", "task", "issue#42"]);
+    let out = run_art(
+        &git_repo,
+        &config_path,
+        &["report", "task", "gh:illusion-tech/demo#42"],
+    );
     assert!(out.status.success());
     let task_text = String::from_utf8_lossy(&out.stdout);
-    assert!(task_text.contains("Task: issue#42"));
+    assert!(task_text.contains("Task: gh:illusion-tech/demo#42"));
 
     let out = run_art(&git_repo, &config_path, &["--json", "report", "summary"]);
     assert!(out.status.success());
@@ -397,7 +426,7 @@ fn validate_returns_exit_code_2_on_redaction_violation() {
     fs::create_dir_all(&run_dir).unwrap();
 
     // Write an unredacted JSONL line with a secret-like token and billed_actual directly to disk.
-    let bad_event = r#"{"schema_version":2,"ingest_event_id":"bad:1","native_event_id":null,"run_id":"run_01k6z8f7q2w9x4m3n5p6q7r8s9","recorded_at_ms":1712000000000,"event_type":"run_ended","status":"failed","ended_at_ms":1712000005000,"run_wall_time_ms":5000,"cost_usd":1.23,"cost_basis":"billed_actual","provenance":{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"leaked sk-1234567890abcdefghij","adapter_version":"0.2.0"}}"#;
+    let bad_event = r#"{"schema_version":3,"ingest_event_id":"bad:1","native_event_id":null,"run_id":"run_01k6z8f7q2w9x4m3n5p6q7r8s9","recorded_at_ms":1712000000000,"event_type":"run_ended","status":"failed","ended_at_ms":1712000005000,"run_wall_time_ms":5000,"cost_usd":1.23,"cost_basis":"billed_actual","provenance":{"source":"test","producer_instance_id":"p1","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"leaked sk-1234567890abcdefghij","adapter_version":"0.2.0"}}"#;
     fs::write(
         run_dir.join("run_01k6z8f7q2w9x4m3n5p6q7r8s9.jsonl"),
         format!("{bad_event}\n"),
@@ -438,12 +467,10 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
         run_id: run_id.to_string(),
         recorded_at_ms: Some(1_000),
         payload: EventPayload::RunStarted {
-            task_id: Some("issue#99".to_string()),
             parent_run_id: None,
             role: RunRole::Implementation,
             harness_id: "openai/codex/cli".to_string(),
             harness_version: "0.1.0".to_string(),
-            session_id: "sess_persist".to_string(),
             base_oid: None,
             service_tier: None,
             started_at_ms: 1_000,
@@ -552,21 +579,24 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
     };
 
     // Persist JSONL source of truth.
-    for ev in [&started, &req1, &req2, &ended] {
+    let task = support::task(99);
+    let linked = support::linked(run_id, &task);
+    for ev in [&started, &linked, &req1, &req2, &ended] {
         append_event_to_run_file(&data_repo, "demo", "2026-04", ev).unwrap();
     }
 
     // Process 1: ingest start + req1 into disk SQLite, then drop connection.
     {
         let mut db = TelemetryDb::open(&db_path).unwrap();
-        db.ingest_events(&[started.clone(), req1.clone()]).unwrap();
+        db.ingest_events(&[started.clone(), linked, req1.clone()])
+            .unwrap();
     }
 
     // Process 2: reopen disk SQLite and ingest req2 + end.
     let incremental_summary = {
         let mut db = TelemetryDb::open(&db_path).unwrap();
         db.ingest_events(&[req2.clone(), ended.clone()]).unwrap();
-        db.task_summary("issue#99").unwrap()
+        db.task_summary(&task).unwrap()
     };
 
     // Compare against a clean in-memory rebuild from JSONL.
@@ -574,7 +604,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
     fresh
         .load_repo_dir(&data_repo.join("data/v1/repos/demo"))
         .unwrap();
-    let rebuilt_summary = fresh.task_summary("issue#99").unwrap();
+    let rebuilt_summary = fresh.task_summary(&task).unwrap();
 
     assert_eq!(incremental_summary.input_tokens, Some(1_600));
     assert_eq!(incremental_summary.output_tokens, Some(450));
@@ -590,6 +620,7 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     let db_path = tmp.join("cache.sqlite");
     fs::create_dir_all(&git_repo).unwrap();
     fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
 
     run_git(&git_repo, &["init", "-b", "main"]);
     run_git(&git_repo, &["config", "user.name", "Test Agent"]);
@@ -647,7 +678,7 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
             "run",
             "start",
             "--task",
-            "issue#1683",
+            "gh:illusion-tech/demo#1683",
             "--role",
             "implementation",
             "--harness",
@@ -698,7 +729,7 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
             "run",
             "start",
             "--task",
-            "issue#1683",
+            "gh:illusion-tech/demo#1683",
             "--role",
             "implementation",
             "--harness",
@@ -835,7 +866,7 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     let out = run_art(
         &git_repo,
         &config_path,
-        &["--json", "report", "task", "issue#1683"],
+        &["--json", "report", "task", "gh:illusion-tech/demo#1683"],
     );
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -853,6 +884,7 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     let db_path = tmp.join("cache.sqlite");
     fs::create_dir_all(&git_repo).unwrap();
     fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
 
     run_git(&git_repo, &["init", "-b", "main"]);
     run_git(&git_repo, &["config", "user.name", "Test Agent"]);
@@ -911,7 +943,7 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
             "run",
             "start",
             "--task",
-            "issue#1683-multi",
+            "gh:illusion-tech/demo#1684",
             "--role",
             "implementation",
             "--harness",
@@ -1022,7 +1054,7 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     let out = run_art(
         &git_repo,
         &config_path,
-        &["--json", "report", "task", "issue#1683-multi"],
+        &["--json", "report", "task", "gh:illusion-tech/demo#1684"],
     );
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1102,6 +1134,7 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
     let db_path = tmp.join("cache.sqlite");
     fs::create_dir_all(&git_repo).unwrap();
     fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
 
     run_git(&git_repo, &["init", "-b", "main"]);
     run_git(&git_repo, &["config", "user.name", "Test Agent"]);
@@ -1123,7 +1156,7 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
             "run",
             "start",
             "--task",
-            "issue#1683-retry",
+            "gh:illusion-tech/demo#1685",
             "--role",
             "implementation",
             "--harness",
@@ -1302,7 +1335,7 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
             "demo",
             "report",
             "task",
-            "issue#1683-retry",
+            "gh:illusion-tech/demo#1685",
             "--db",
             db_path.to_str().unwrap(),
         ],
@@ -1321,6 +1354,7 @@ fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
     run_git(&git_repo, &["init"]);
     let data_repo = root.join("data-repo");
     fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
     let config_path = root.join("art-config.json");
     let db_path = root.join("telemetry.db");
 
@@ -1373,7 +1407,7 @@ fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
             "run",
             "start",
             "--task",
-            "gh:illusion-tech/agent-run-tracker#2",
+            "gh:illusion-tech/laneflow#2",
             "--role",
             "implementation",
             "--harness",
@@ -1480,7 +1514,7 @@ fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
             "laneflow",
             "report",
             "task",
-            "gh:illusion-tech/agent-run-tracker#2",
+            "gh:illusion-tech/laneflow#2",
             "--db",
             db_path.to_str().unwrap(),
         ],
@@ -1505,6 +1539,7 @@ fn antigravity_growing_transcript_incremental_ingest_matches_full_ingest() {
     run_git(&git_repo, &["init"]);
     let data_repo = root.join("data-repo");
     fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
     let config_path = root.join("art-config.json");
     let db_path = root.join("telemetry.db");
 
@@ -1529,7 +1564,7 @@ fn antigravity_growing_transcript_incremental_ingest_matches_full_ingest() {
             "run",
             "start",
             "--task",
-            "gh:illusion-tech/agent-run-tracker#3-growing",
+            "gh:illusion-tech/laneflow#5",
             "--role",
             "implementation",
             "--harness",
@@ -1681,7 +1716,7 @@ fn antigravity_growing_transcript_incremental_ingest_matches_full_ingest() {
             "laneflow",
             "report",
             "task",
-            "gh:illusion-tech/agent-run-tracker#3-growing",
+            "gh:illusion-tech/laneflow#5",
             "--db",
             db_path.to_str().unwrap(),
         ],
@@ -1711,6 +1746,7 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
     run_git(&git_repo, &["init"]);
     let data_repo = root.join("data-repo");
     fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
     let config_path = root.join("art-config.json");
     let db_path = root.join("telemetry.db");
 
@@ -1750,7 +1786,7 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
             "run",
             "start",
             "--task",
-            "gh:illusion-tech/agent-run-tracker#3-multi",
+            "gh:illusion-tech/laneflow#3",
             "--role",
             "implementation",
             "--harness",
@@ -1824,7 +1860,7 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
             "run",
             "start",
             "--task",
-            "gh:illusion-tech/agent-run-tracker#3-missing-usage",
+            "gh:illusion-tech/laneflow#4",
             "--role",
             "implementation",
             "--harness",
@@ -1898,7 +1934,7 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
             "laneflow",
             "report",
             "task",
-            "gh:illusion-tech/agent-run-tracker#3-multi",
+            "gh:illusion-tech/laneflow#3",
             "--db",
             db_path.to_str().unwrap(),
         ],
@@ -1924,7 +1960,7 @@ fn antigravity_multi_source_same_step_and_missing_usage_coverage() {
             "laneflow",
             "report",
             "task",
-            "gh:illusion-tech/agent-run-tracker#3-missing-usage",
+            "gh:illusion-tech/laneflow#4",
             "--db",
             db_path.to_str().unwrap(),
         ],
@@ -2008,6 +2044,7 @@ fn append_event_to_run_file(
     month: &str,
     event: &agent_run_tracker::schema::EventEnvelope,
 ) -> Result<std::path::PathBuf, String> {
+    support::declare(root, repo);
     agent_run_tracker::write::DataRepo::new(root)
         .append(
             agent_run_tracker::write::RunRef {
@@ -2032,10 +2069,13 @@ fn a_db_path_that_is_not_an_art_cache_keeps_its_bytes() {
     let config_path = root.join("art-config.json");
     // A Run file passed as the cache by mistake.
     let mistaken = root.join("run.jsonl");
-    let bytes = br#"{"schema_version":2,"ingest_event_id":"x"}
+    let bytes = br#"{"schema_version":3,"ingest_event_id":"x"}
 "#;
     fs::write(&mistaken, bytes).unwrap();
-    for command in [&["sync", "rebuild"][..], &["report", "task", "t"][..]] {
+    for command in [
+        &["sync", "rebuild"][..],
+        &["report", "task", "gh:illusion-tech/demo#1"][..],
+    ] {
         let mut args = vec![
             "--json",
             "--data-repo",
@@ -2068,6 +2108,7 @@ fn antigravity_model_names_are_split_only_when_unregistered() {
     run_git(&git_repo, &["init"]);
     let data = root.join("data-repo");
     fs::create_dir_all(&data).unwrap();
+    declare_datasets(&data);
     let config = root.join("art-config.json");
     let path = antigravity_transcript(&root, "conv-models");
     let step = |i: u32, model: &str| {
@@ -2104,7 +2145,7 @@ fn antigravity_model_names_are_split_only_when_unregistered() {
         "run",
         "start",
         "--task",
-        "demo",
+        "gh:illusion-tech/demo#1",
         "--harness",
         "google/antigravity/desktop",
     ]);
@@ -2137,7 +2178,7 @@ fn antigravity_model_names_are_split_only_when_unregistered() {
     art(&["run", "end", "--status", "succeeded"]);
     art(&["validate"]);
     for report in [
-        art(&["report", "task", "demo"]),
+        art(&["report", "task", "gh:illusion-tech/demo#1"]),
         art(&["report", "summary"]),
     ] {
         let text = report.to_string();
@@ -2176,6 +2217,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 fn run_ended_has_no_usage_summary_and_preview_nulls_stay_valid() {
     let root = temp_dir("run-ended-fields");
     init_empty_repo(&root);
+    declare_datasets(&root.join("data"));
     let config = root.join("config.json");
     let art = |args: &[&str]| {
         let mut all = vec!["--data-repo", "data", "--repo", "demo", "--json"];
@@ -2186,7 +2228,7 @@ fn run_ended_has_no_usage_summary_and_preview_nulls_stay_valid() {
         "run",
         "start",
         "--task",
-        "demo",
+        "gh:illusion-tech/demo#1",
         "--harness",
         "openai/codex/cli",
     ]);
@@ -2211,7 +2253,13 @@ fn run_ended_has_no_usage_summary_and_preview_nulls_stay_valid() {
     let preview =
         rewrite(r#""usage_summary":null,"raw_usage":null,"cost_usd":null,"cost_basis":null"#);
     assert!(preview.status.success(), "{preview:?}");
-    let report = art(&["report", "task", "demo", "--db", "cache.sqlite"]);
+    let report = art(&[
+        "report",
+        "task",
+        "gh:illusion-tech/demo#1",
+        "--db",
+        "cache.sqlite",
+    ]);
     assert!(report.status.success(), "{report:?}");
     for extra in [
         r#""usage_summary":{"input_tokens":1}"#,
@@ -2229,7 +2277,13 @@ fn run_ended_has_no_usage_summary_and_preview_nulls_stay_valid() {
         // A report or a rebuild never reads past it either: the value states
         // usage that no report reads, so leaving it out would undercount.
         for args in [
-            &["report", "task", "demo", "--db", "fresh.sqlite"][..],
+            &[
+                "report",
+                "task",
+                "gh:illusion-tech/demo#1",
+                "--db",
+                "fresh.sqlite",
+            ][..],
             &["report", "summary", "--db", "fresh.sqlite"],
             &["sync", "rebuild", "--db", "fresh.sqlite"],
         ] {
@@ -2242,7 +2296,7 @@ fn run_ended_has_no_usage_summary_and_preview_nulls_stay_valid() {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
-                all.contains("已从 run_ended 移除") && all.contains("第 2 行"),
+                all.contains("已从 run_ended 移除") && all.contains("第 3 行"),
                 "{extra} {args:?}: {all}"
             );
         }

@@ -24,7 +24,7 @@ use agent_run_tracker::schema::{
 use agent_run_tracker::store::TelemetryDb;
 use agent_run_tracker::validate::validate_data_repo;
 use serde_json::{Value, json};
-use support::{append, run, started, temp, zcode_sql, zcode_store};
+use support::{append, linked, run, started, task, temp, zcode_sql, zcode_store};
 
 /// The time every time of the fixture is an offset from.
 const T0: i64 = 1_797_000_000_000;
@@ -628,8 +628,14 @@ fn zcode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     // The records pass the rule set of the data repository, and a replay of
     // the same range writes nothing.
     let root = temp("zcode-data-repo");
-    let task = "gh:illusion-tech/agent-run-tracker#48";
-    append(&root, "demo", &run_id, &[started(&run_id, task)]).unwrap();
+    let task = &task(48);
+    append(
+        &root,
+        "demo",
+        &run_id,
+        &[started(&run_id), linked(&run_id, task)],
+    )
+    .unwrap();
     let first = append(&root, "demo", &run_id, events).unwrap();
     assert_eq!((first.written, first.skipped_duplicates), (35, 0));
     let report = validate_data_repo(&root).unwrap();
@@ -641,7 +647,8 @@ fn zcode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     // The Run's totals are lower bounds: the store does not prove that it
     // holds every request. Each request keeps its exact usage.
     let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&[started(&run_id, task)]).unwrap();
+    db.ingest_events(&[started(&run_id), linked(&run_id, task)])
+        .unwrap();
     assert_eq!(db.ingest_events(events).unwrap(), 35);
     assert_eq!(db.ingest_events(events).unwrap(), 0);
     let summary = db.task_summary(task).unwrap();
@@ -791,7 +798,7 @@ fn zcode_bounds_select_whole_turns_by_the_time_of_the_prompt() {
     // nothing, and both pass the rules of the data repository together.
     let root = temp("zcode-ranges");
     for (run_id, parsed) in [(&first, &before), (&second, &after)] {
-        append(&root, "demo", run_id, &[started(run_id, "t")]).unwrap();
+        append(&root, "demo", run_id, &[started(run_id)]).unwrap();
         let written = append(&root, "demo", run_id, &parsed.events).unwrap();
         assert_eq!(
             (written.written, written.skipped_duplicates),
@@ -959,7 +966,7 @@ fn zcode_open_turn_and_synthetic_calls_wait_for_the_store_to_settle() {
 
     // A replay of the same range publishes each record once only.
     let root = temp("zcode-replay");
-    append(&root, "demo", &plain, &[started(&plain, "t")]).unwrap();
+    append(&root, "demo", &plain, &[started(&plain)]).unwrap();
     let written = append(&root, "demo", &plain, &settled.events).unwrap();
     assert_eq!((written.written, written.skipped_duplicates), (40, 0));
     let again = append(&root, "demo", &plain, &settled.events).unwrap();
@@ -971,7 +978,7 @@ fn zcode_open_turn_and_synthetic_calls_wait_for_the_store_to_settle() {
     // What `--finalize` published is what that Run keeps: the settled row is
     // another content under the same identity.
     let root = temp("zcode-finalized");
-    append(&root, "demo", &final_run, &[started(&final_run, "t")]).unwrap();
+    append(&root, "demo", &final_run, &[started(&final_run)]).unwrap();
     let written = append(&root, "demo", &final_run, &finalized.events).unwrap();
     assert_eq!(written.written, 40);
     let settled_again = selected_for(&final_run, &settled_store, whole);

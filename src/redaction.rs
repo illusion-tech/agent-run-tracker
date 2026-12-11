@@ -37,8 +37,6 @@ const ENVELOPE_BASE_KEYS: &[&str] = &[
 
 const RUN_STARTED_KEYS: &[&str] = &[
     "parent_run_id",
-    "session_id",
-    "task_id",
     "role",
     "harness_id",
     "harness_version",
@@ -106,6 +104,8 @@ const DESKTOP_USAGE_KEYS: &[&str] = &[
 ];
 
 const SOURCE_ANCHOR_EVIDENCE_KEYS: &[&str] = &["record_id", "provenance"];
+
+const TASK_LINKED_KEYS: &[&str] = &["task_id"];
 
 const COMMIT_LINKED_KEYS: &[&str] = &[
     "original_oid",
@@ -218,6 +218,7 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         Some("request_completed") => REQUEST_COMPLETED_KEYS,
         Some("desktop_usage") => DESKTOP_USAGE_KEYS,
         Some("tool_call_completed") => TOOL_CALL_COMPLETED_KEYS,
+        Some("task_linked") => TASK_LINKED_KEYS,
         Some("commit_linked") => COMMIT_LINKED_KEYS,
         Some("source_anchor_evidence") => SOURCE_ANCHOR_EVIDENCE_KEYS,
         Some(other) => {

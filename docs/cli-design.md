@@ -140,7 +140,7 @@ is for Git to say), or the walk would cross a file system boundary. A `.git`
 file and `commondir` are read as Git reads them: only the line terminators
 at the end are removed, so a path keeps its trailing spaces.
 
-- Stores `run_id`, `session_id`, `task_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`.
+- Stores `run_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`. The work items of the Run are records of its file, not of the pointer.
 - Start creates the data root if needed, resolves links and `..`, and uses the resulting canonical path for both the JSONL and the pointer. Changing a link or removing the original working directory cannot redirect the active run. An optional `--data-repo` must still resolve to the saved directory.
 - On Windows, start rejects drive-relative paths such as `C:records`. Use an absolute path or a relative path without a drive letter.
 - Check `art --json run status` before and after starting. If a run is active, verify ownership and resume it or use a separate worktree. Never end an unrelated run to free the pointer.
@@ -216,8 +216,8 @@ art --json run status
 ```
 
 Cleanup requires one matching `run_started` and one subsequent `run_ended`
-in the saved Run file. It verifies the ID, session, task, role, harness,
-version and start time. An open run, different pointer or ambiguous record
+in the saved Run file. It verifies the ID, role, harness, version and
+start time. An open run, different pointer or ambiguous record
 stops cleanup. Success returns `already_ended: true` with the saved
 `status`, `ended_at_ms` and `wall_time_ms`. The JSONL is unchanged.
 Verify `active` is null before starting again.
@@ -272,31 +272,36 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 - `art init --data-repo <PATH> [--repo <NAME>] [--db <PATH>]` — replaces the selected user config. Omitted `--repo` defaults to `laneflow`. Explicit flags on other commands allow use without `init`.
 - `art new-id` — generates a contract-compliant `run_<26-char lowercase Crockford Base32 ULID>`.
-- `art validate [DATA_REPO] [--base <REV>]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, and a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)).
-  - `--base <REV>` then compares the data repository with the Git commit that `<REV>` names, the append-only rule of [Run files](architecture.md#61-principles) where a data repository receives commits. Every Run file under `data/v1` that the commit holds must still be at its path and begin with the records the commit held (`run_record_rewritten`, `run_file_removed`); every PR or task record it holds must still be at its path (`record_file_removed`), while its content may change, since `sync pr` and `sync task` rewrite records in place. Files the commit does not hold are subject to the full validation only.
+- `art validate [DATA_REPO] [--base <REV>]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)), and the work items of each dataset ([Work items](#work-items)).
+  - `--base <REV>` then compares the data repository with the Git commit that `<REV>` names, the append-only rule of [Run files](architecture.md#61-principles) where a data repository receives commits. Every Run file under `data/v1` that the commit holds must still be at its path and begin with the records the commit held (`run_record_rewritten`, `run_file_removed`); every PR or task record it holds must still be at its path (`record_file_removed`), while its content may change, since `sync pr` and `sync task` rewrite records in place. The declaration of the datasets decides what the data repository accepts, so adding, editing or removing `data/v1/datasets.json` is no appended data (`datasets_changed`); the same content with other line ends is unchanged. Files the commit does not hold are subject to the full validation only.
   - The working tree is compared through the index, as `git diff-index` does, so a check before committing sees what would be committed: a file left on disk but no longer tracked counts as removed. The baseline content is read as a checkout writes it (`git cat-file --filters`), so content filters apply to both sides. Line ends are compared as records are read: the CR before an LF belongs to no record, so a file that the writer extends with LF after a CRLF checkout, or whose line ends Git converted, still holds its records, while a changed or removed record fails in either line end. Only regular files whose names end in `.jsonl` or `.json` are held, as the full validation reads only those.
   - Violations are listed with the errors of the full validation and fail with exit code `2`; `--json` adds `base`, the full object name of the commit. A revision that names no commit, a data root outside a Git working tree or a Git failure is a runtime error with exit code `1`, never a pass. Data repository CI passes the base commit of the pull request or merge group.
 
 ### Run Lifecycle (`art run`)
 
-- `art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>] [--task <TASK_ID>] [--parent <RUN_ID>] [--session <ID>] [--year-month <YYYY-MM>]`
+- `art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>] [--task <TASK_ID>]... [--parent <RUN_ID>] [--year-month <YYYY-MM>]`
   - Roles: `implementation`, `review`, `research`, `verification`, `triage`.
-  - Requires an idle Git worktree. Records `run_started` with the current `HEAD` as `base_oid` when available.
+  - Requires an idle Git worktree. Records `run_started` with the current `HEAD` as `base_oid` when available, then one `task_linked` record for each distinct `--task`. Work items not known at the start are linked later with `run link-task`; the Run needs at least one before it ends.
+  - Each `--task` is checked as in [Work items](#work-items) before anything is created; a malformed or foreign work item, or a dataset without a declaration, fails with exit code `2`.
   - `--harness` must be an ID that the harness registry holds exactly ([Harness and Model Registries](registry.md)). Anything else fails with exit code `2` and `unregistered_harness` before any write; case variants and hint targets are named as candidates, never accepted.
-- `art run status` — displays the current worktree active run (or `{"active": null}` with `--json`).
+- `art run status` — displays the current worktree active run (or `{"active": null}` with `--json`). `task_ids` lists the work items its file links, or is `null` when the file cannot be read.
+- `art run link-task --task <TASK_ID>... [--run <RUN_ID>] [--year-month <YYYY-MM>]`
+  - Links work items to the active Run, or to the Run that `--run` names. Links are only added, never removed. A work item the Run already links is the same record and is skipped (`skipped_duplicates`); `task_ids` lists every work item of the Run afterwards.
+  - An ended Run takes no new work item (`work_item_after_end`, exit code `2`).
 - `art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Defaults `--oid` to current `HEAD` and `--role` to `primary-author`.
 - `art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Status can be `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
+  - A Run that links no work item cannot end (`run_without_work_item`, exit code `2`); link one with `run link-task` and end again.
   - Completeness can be `complete` (the default even without an import), `partial` or `unknown`. Supply a non-sensitive gap reason for missing data.
   - `run_ended` records how the Run ended, never its usage or cost. Tokens and the estimated cost come from `art report task <TASK_ID>`, which adds them up from the records of the Task's Runs each time it is built; `report summary` gives cross-task counts and the model distribution, not tokens or cost.
 - `art run clear-ended <RUN_ID>` — clear the matching pointer of a verified ended run in this worktree.
-- `art run restore --run <RUN_ID> --year-month <YYYY-MM> --session <ID> --role <ROLE> --harness <ID> --harness-version <VER> --started-at-ms <MS> --ended-at-ms <MS> --status <STATUS> [--task <TASK_ID>] [--parent <RUN_ID>] [--base-oid <SHA>] [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>]`
+- `art run restore --run <RUN_ID> --year-month <YYYY-MM> --task <TASK_ID>... --role <ROLE> --harness <ID> --harness-version <VER> --started-at-ms <MS> --ended-at-ms <MS> --status <STATUS> [--parent <RUN_ID>] [--base-oid <SHA>] [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>]`
   - Rebuilds an ended Run under its original identity, so a Run whose records ART no longer reads keeps the ID that commit trailers and PR records name when it is collected again (architecture section 6.7).
-  - Creates the Run file and writes `run_started` and `run_ended` with the given values in one transaction; each event's `recorded_at_ms` is its start or end. It reads and writes no worktree pointer.
+  - Creates the Run file and writes `run_started`, one `task_linked` record for each work item and `run_ended` with the given values in one transaction; the start and end record their own times as `recorded_at_ms`. It reads and writes no worktree pointer.
   - Fails with exit code `2` and writes nothing when `--harness` is not registered exactly (`unregistered_harness`), when the Run file exists, when a file of the same Run exists in another repository or month (`run_recorded_elsewhere`) or when the end precedes the start.
   - Requests, tools and commit links follow with `art ingest ... --run` and `art run link-commit --run`, as for any ended Run.
-- `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index.
+- `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index. Each row carries the Run's `task_ids` and `shared`, true when it links more than one work item; `--task` selects the Runs that link that work item.
 
 ### Log Ingestion (`art ingest`)
 
@@ -311,7 +316,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
   - Writes are **idempotent and conflict-checked by `ingest_event_id`** at the JSONL layer: events already present in `<run_id>.jsonl` with identical content are skipped (`events_skipped_duplicate`), while a same-key collision with different content fails closed with exit code `2` without mutating disk. A replay compares upstream facts only: the producer is ignored, and a record without an anchor matches the same record with one.
   - Each record belongs to one Run in the whole data repo, and so does each upstream message of a per-request delta. A record or message already present in another Run, in any business repo, fails with `record_owned_by_other_run`. A Run has one file: a write that would create a Run file while a file of the same Run exists in another business repo or month fails with `run_recorded_elsewhere`, so check `--repo` and `--year-month` with an explicit `--run`. Library writers follow the same checks.
   - All writes hold the data-repo ingest lock `<data-repo>/.art/ingest.lock`, an operating-system file lock that a crashed process releases automatically. A second import waits up to 30 seconds and then fails. Claims of other Runs are checked against the rebuildable local catalog `.art/catalog.sqlite`, which reparses only Run files that changed; a write fails when part of the data repository cannot be read. A Run started by the CLI keeps its locks until the active Run pointer is published or the new file is withdrawn. The `.art/` directory ignores itself and is never published.
-  - A Run file with `schema_version = 1` events fails with `unsupported_schema_version` before any write and in `sync rebuild`. Collect that Run again from its private log.
+  - A Run file with events of an earlier `schema_version` fails with `unsupported_schema_version` before any write and in `sync rebuild`. Convert v2 records as [architecture section 6.7](architecture.md#67-recollecting-records-that-art-no-longer-reads) describes; collect a v1 Run again from its private log.
   - Adapter input problems (missing or contradicting anchors, a missing `--execution-id`, unparsable records) exit `2` with `kind = validation`; unreadable files exit `1` with `kind = runtime`.
 - `art ingest mcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
   - `--since-ms` and `--until-ms` select requests by their creation time (`message.timestamp`), both inclusive; the tool calls a selected request announced follow it, even when their result lies beyond the upper bound. The log holds no reply-completion time, so a window drawn around a reply selects nothing. Preview and import report `pending_tools`, the announced calls that have no result yet. Step bounds are rejected.
@@ -346,13 +351,14 @@ baseline and pending-tool rules.
   - In schema v1, `review_rework_rounds` is a required key with a `null` or unsigned 32-bit integer value. Earlier builds, including the `v0.2.1` release, defaulted to `0`. Reports count stored zeros as zero rounds. Only review history can distinguish an old default from a confirmed zero. Update readers and validators that require an integer before sharing records with `null`.
 - `art sync task --issue <N> --task <TASK_ID> [--status closed] [--note <TEXT>]`
   - Records closure metadata for non-PR tasks (e.g., research/review issues) into `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<N>.json`.
+  - `sync pr --task` and `sync task --task` check the work item as in [Work items](#work-items) before writing.
 - `art sync rebuild [--db <PATH>]`
   - Deletes and idempotently rebuilds the local SQLite derived cache from JSONL/JSON source files.
 
 ### Reporting & Diagnostics (`art report`)
 
-- `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution keyed by canonical model ID with `unregistered_models` (architecture section 3.4), logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown.
-- `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution, keyed by canonical model ID, with `unregistered_models`. `total_tasks` counts distinct nonempty task IDs across runs and synced PRs.
+- `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution keyed by canonical model ID with `unregistered_models` (architecture section 3.4), logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown. A Run that links several work items counts whole in the report of each of them, never split; `shared_runs` counts those Runs, and each row of `runs` carries `task_ids` and `shared`.
+- `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution, keyed by canonical model ID, with `unregistered_models`. Each Run counts once. `total_tasks` counts distinct nonempty work items across Run links and synced PRs.
 - `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task), and models that requests name but the model registry does not hold (`unregistered_models`), to register.
 
 A partial request or logical tool call makes the Run's effective coverage
@@ -377,6 +383,45 @@ also includes unassigned PRs in the selected repository.
 
 For a rework rate over known outcomes, the denominator is
 `zero_round_prs + reworked_prs`. The rate is undefined if this is zero.
+
+### Work items
+
+A work item is a GitHub issue, or a pull request without one, named
+`gh:<owner>/<repo>#<number>`: an owner and repository name as GitHub
+spells them and a positive number without leading zeros, for example
+`gh:illusion-tech/laneflow#1742`. A Run links each of its work items once,
+with `run start --task`, `run link-task` or `run restore --task`, and an
+ended Run links at least one. One Run may link several work items worked
+on together; `report task` then counts it whole under each of them.
+
+A dataset, the repository key under `data/v1/repos`, records the work
+items of one repository, which the data repository declares in
+`data/v1/datasets.json`:
+
+```json
+{
+  "schema_version": 1,
+  "datasets": {
+    "laneflow": { "work_items": "gh:illusion-tech/laneflow" }
+  }
+}
+```
+
+A key is the dataset's directory name as written, and other fields are
+refused. Every writer and `art validate` apply the same checks:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_work_item` | The work item is not `gh:<owner>/<repo>#<number>` |
+| `work_item_elsewhere` | The work item belongs to another repository than the one declared for the dataset |
+| `dataset_undeclared` | The dataset holds records, or a write targets it, but the declaration names no repository for it; validation reports it once per dataset |
+| `invalid_datasets` | The declaration cannot be read as above |
+| `run_without_work_item` | An ended Run links no work item |
+| `work_item_after_end` | A work item is linked after the end of the Run |
+
+The declaration belongs to the maintainers of the data repository: ART
+writes records, never the declaration, and `validate --base` treats a
+change to it as no appended data.
 
 ## 5. Exit Code Contract
 

@@ -45,7 +45,7 @@ fn reverse_rebuild(paths: &[&Path]) -> Value {
     }
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&events).unwrap();
-    serde_json::to_value(db.task_summary("demo").unwrap()).unwrap()
+    serde_json::to_value(db.task_summary(super::DEMO).unwrap()).unwrap()
 }
 
 #[test]
@@ -395,7 +395,7 @@ fn request_metadata_merges_across_order_and_updates_without_counting_twice() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     older.ingest_events(&events).unwrap();
-    let updated = serde_json::to_value(older.task_summary("demo").unwrap()).unwrap();
+    let updated = serde_json::to_value(older.task_summary(super::DEMO).unwrap()).unwrap();
     assert_eq!(updated["effort_distribution"], task["effort_distribution"]);
     assert_eq!(usage_result(&updated), usage_result(&task));
     let original = fs::read_to_string(&test.run).unwrap();

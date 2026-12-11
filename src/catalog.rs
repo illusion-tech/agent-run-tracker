@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 8;
+const CATALOG_VERSION: u32 = 9;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -849,7 +849,7 @@ mod tests {
             value.to_string()
         };
         let ended = serde_json::json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "ingest_event_id": format!("art_cli:{run}:run_ended"),
             "native_event_id": null,
             "run_id": run,
@@ -906,6 +906,19 @@ mod tests {
                 "run ended, removed summary",
                 with_ended(&|v| v["usage_summary"] = serde_json::json!({"input_tokens": 1})),
             ),
+            (
+                "task linked",
+                serde_json::json!({
+                    "schema_version": 3,
+                    "ingest_event_id": format!("art_cli:{run}:task:gh%3Aillusion-tech/demo#1"),
+                    "native_event_id": null,
+                    "run_id": run,
+                    "recorded_at_ms": null,
+                    "event_type": "task_linked",
+                    "task_id": "gh:illusion-tech/demo#1"
+                })
+                .to_string(),
+            ),
             ("identity only", r#"{"ingest_event_id":"X"}"#.to_owned()),
             ("not JSON", "{".to_owned()),
         ];
@@ -914,7 +927,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            8,
+            9,
             vec![
                 (
                     "reading",
@@ -943,6 +956,10 @@ mod tests {
                 (
                     "run ended, removed summary",
                     "claims=[] anchors=[] streams=[] unclassified=true",
+                ),
+                (
+                    "task linked",
+                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:task:gh%3Aillusion-tech/demo#1] anchors=[] streams=[] unclassified=false",
                 ),
                 (
                     "identity only",
@@ -991,7 +1008,7 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let line = |extra: &str| {
             format!(
-                r#"{{"schema_version":2,"ingest_event_id":"art_cli:{run}:run_ended","native_event_id":null,"run_id":"{run}","recorded_at_ms":10,"event_type":"run_ended","status":"succeeded","ended_at_ms":10,"run_wall_time_ms":9,"known_wait_time_ms":null,{extra}"provenance":{{"source":"art_cli","producer_instance_id":"{run}","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"test"}}}}"#
+                r#"{{"schema_version":3,"ingest_event_id":"art_cli:{run}:run_ended","native_event_id":null,"run_id":"{run}","recorded_at_ms":10,"event_type":"run_ended","status":"succeeded","ended_at_ms":10,"run_wall_time_ms":9,"known_wait_time_ms":null,{extra}"provenance":{{"source":"art_cli","producer_instance_id":"{run}","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"test"}}}}"#
             ) + "
 "
         };

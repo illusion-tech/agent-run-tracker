@@ -34,8 +34,11 @@ use crate::rules::{
     RunChecker, Violation, anchor_source_conflict, describe, owned_elsewhere, record_violations,
 };
 use crate::run_id::validate_run_id;
-use crate::schema::{EVENT_SCHEMA_VERSION, EventEnvelope, PrSyncRecord, TaskClosureRecord};
+use crate::schema::{
+    EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, PrSyncRecord, TaskClosureRecord,
+};
 use crate::store::parse_pr_source;
+use crate::work_item::{Datasets, work_item_violation};
 
 /// Why a write did not happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +193,9 @@ impl DataRepo {
 struct OpenRun {
     path: PathBuf,
     run_id: String,
+    /// The data repository and the dataset the Run belongs to.
+    root: PathBuf,
+    repo: String,
     contents: String,
     existed: bool,
     mode: RunOpen,
@@ -251,10 +257,11 @@ impl OpenRun {
             })?;
             if event.schema_version != EVENT_SCHEMA_VERSION {
                 return Err(WriteError::Validation(format!(
-                    "{} 第 {} 行为 schema_version {}，当前仅支持 {EVENT_SCHEMA_VERSION}；请从原始日志重新采集该 Run (unsupported_schema_version)",
+                    "{} 第 {} 行为 schema_version {}，当前仅支持 {EVENT_SCHEMA_VERSION}；{} (unsupported_schema_version)",
                     path.display(),
                     idx + 1,
-                    event.schema_version
+                    event.schema_version,
+                    crate::schema::upgrade_hint(event.schema_version)
                 )));
             }
             known.insert(event.ingest_event_id.clone(), records.len());
@@ -263,6 +270,8 @@ impl OpenRun {
         Ok(Self {
             path,
             run_id: target.run_id.to_owned(),
+            root: root.to_owned(),
+            repo: target.repo.to_owned(),
             contents,
             existed,
             mode,
@@ -354,8 +363,21 @@ impl<'r> RunTxn<'r> {
     /// a recorded fact, or claims what another Run holds.
     pub fn stage(&mut self, events: &[EventEnvelope]) -> Result<StageReport, WriteError> {
         let open = &self.run;
+        // A work item belongs to the repository that the data repository
+        // declares for the dataset.
+        let links = events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::TaskLinked { .. }));
+        let datasets = if links {
+            Datasets::load(&open.root).map_err(WriteError::Validation)?
+        } else {
+            None
+        };
         for (idx, event) in events.iter().enumerate() {
             let mut violations = record_violations(event);
+            if let EventPayload::TaskLinked { task_id } = &event.payload {
+                violations.extend(work_item_violation(datasets.as_ref(), &open.repo, task_id));
+            }
             // Records of a retired source stay where earlier versions wrote
             // them; no new one is written.
             if let Some(source) = identity::retired_source(&event.ingest_event_id) {

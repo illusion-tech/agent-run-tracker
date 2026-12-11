@@ -43,6 +43,7 @@ impl Cli {
     fn new() -> Self {
         let root = temp_dir("claude-range");
         init_empty_repo(&root);
+        super::declare_datasets(&root.join("data"));
         Self { root }
     }
 
@@ -63,7 +64,7 @@ impl Cli {
             "run",
             "start",
             "--task",
-            "t",
+            "gh:illusion-tech/demo#1",
             "--harness",
             "anthropic/claude-code/desktop",
         ]);

@@ -14,10 +14,16 @@ struct Desktop {
     run: PathBuf,
 }
 
+/// The work items of the tests, of the repository that `Desktop::new`
+/// declares for dataset `demo`.
+const DEMO: &str = "gh:illusion-tech/demo#1";
+const NEXT: &str = "gh:illusion-tech/demo#2";
+
 impl Desktop {
     fn new() -> Self {
         let root = temp_dir("desktop");
         init_empty_repo(&root);
+        super::support::declare(&root.join("data"), "demo");
         let mut test = Self {
             root,
             run: PathBuf::new(),
@@ -27,7 +33,7 @@ impl Desktop {
     }
 
     fn start_run(&mut self) {
-        self.start_task_run("demo");
+        self.start_task_run(DEMO);
     }
 
     fn start_task_run(&mut self, task: &str) {
@@ -88,7 +94,7 @@ impl Desktop {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let mut db = TelemetryDb::open_in_memory().unwrap();
         db.load_repo_dir(&data.join("data/v1/repos/demo")).unwrap();
-        serde_json::to_value(db.task_summary("demo").unwrap()).unwrap()
+        serde_json::to_value(db.task_summary(DEMO).unwrap()).unwrap()
     }
 
     fn write(&self, source: &str) {
@@ -112,7 +118,7 @@ impl Drop for Desktop {
 
 const INSPECT: &[&str] = &["ingest", "inspect", "codex", "--file", "private.jsonl"];
 const IMPORT: &[&str] = &["ingest", "codex", "--file", "private.jsonl"];
-const TASK: &[&str] = &["report", "task", "demo"];
+const TASK: &[&str] = &["report", "task", DEMO];
 
 fn options<'a>(cmd: &[&'a str], flags: &[&'a str]) -> Vec<&'a str> {
     [cmd, flags].concat()
@@ -132,7 +138,7 @@ fn desktop_response_and_its_snapshot_count_once_on_import_and_rebuild() {
     assert_eq!(dry["source"], "codex_desktop_jsonl");
     assert_eq!(dry["requests"], 1);
     assert_eq!(dry["tools"], 1);
-    assert_eq!(test.events().len(), 1);
+    assert_eq!(test.events().len(), 2);
     let ingest = options(IMPORT, &["--finalize"]);
     assert_eq!(test.json(&ingest)["events_written"], 3);
     let before = fs::read(&test.run).unwrap();
@@ -160,7 +166,7 @@ fn desktop_response_and_its_snapshot_count_once_on_import_and_rebuild() {
     test.json(&["validate"]);
     assert_eq!(
         test.json(&["sync", "rebuild", "--db", "cache.sqlite"])["events_ingested"],
-        5
+        6
     );
     let report = test.json(TASK);
     assert_eq!(report["single_model_requests"], 1);
@@ -523,10 +529,10 @@ fn native_search_is_counted_and_unmapped_native_tools_leave_a_coverage_gap() {
             .contains("missing_timestamp")
     );
     assert_eq!(test.json(IMPORT)["events_written"], 2);
-    assert_eq!(test.events()[1]["tool_name"], "web_search");
-    assert_eq!(test.events()[1]["status"], "succeeded");
-    assert!(test.events()[1]["started_at_ms"].is_null());
-    assert!(test.events()[1]["native_item_id"].is_null());
+    assert_eq!(test.events()[2]["tool_name"], "web_search");
+    assert_eq!(test.events()[2]["status"], "succeeded");
+    assert!(test.events()[2]["started_at_ms"].is_null());
+    assert!(test.events()[2]["native_item_id"].is_null());
     assert_eq!(test.json(TASK)["tool_logical_calls"], 1);
 
     let unsupported = r#"{"ordinal":1,"type":"response_item","payload":{"type":"image_generation_call","id":"SECRET-image","status":"completed","revised_prompt":"SECRET-prompt","result":"SECRET-result"}}
@@ -668,7 +674,7 @@ fn final_cumulative_evidence_cannot_be_added_to_the_responses_it_covers() {
         assert_eq!(report["output_tokens"], 6, "{mode}");
         assert_eq!(report["single_model_requests"], 2, "{mode}");
         assert_eq!(test.json(IMPORT)["events_written"], 0, "{mode}");
-        let records = if mode == "slices" { 5 } else { 4 };
+        let records = if mode == "slices" { 6 } else { 5 };
         assert_eq!(test.json(&["validate"])["events_checked"], records);
         assert_eq!(
             test.json(&["sync", "rebuild", "--db", "test.sqlite"])["events_ingested"],
@@ -853,7 +859,7 @@ fn late_resumed_responses_cannot_retract_another_runs_net_usage() {
             let mut db = agent_run_tracker::store::TelemetryDb::open_in_memory().unwrap();
             db.ingest_events(&events).unwrap();
             assert_eq!(
-                usage_result(&serde_json::to_value(db.task_summary("demo").unwrap()).unwrap()),
+                usage_result(&serde_json::to_value(db.task_summary(DEMO).unwrap()).unwrap()),
                 usage_result(&expected)
             );
 
@@ -887,8 +893,7 @@ fn growing_source_cannot_invalidate_another_runs_exact_usage() {
             r#"{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}"#,
         ];
         let source = lines.join("\n");
-        for (suffix_task, suffix_start, expected_observed) in
-            [("demo", 4, (7, 2)), ("next", 3, (5, 1))]
+        for (suffix_task, suffix_start, expected_observed) in [(DEMO, 4, (7, 2)), (NEXT, 3, (5, 1))]
         {
             for visible in 3..=5 {
                 let mut test = Desktop::new();
@@ -1497,7 +1502,7 @@ fn a_late_response_can_resolve_an_existing_gap_without_a_positive_summary() {
         db.ingest_events(&order).unwrap();
         order.reverse();
         assert_eq!(db.ingest_events(&order).unwrap(), 0);
-        let report = db.task_summary("demo").unwrap();
+        let report = db.task_summary(DEMO).unwrap();
         assert_eq!(report.total_tokens, Some(15));
         assert_eq!(report.single_model_requests, 2);
         assert!(report.request_count_known);
@@ -1673,7 +1678,7 @@ fn assert_import_equivalence(source: &str, first: usize, last: usize) -> Value {
                 .collect();
             let mut db = TelemetryDb::open_in_memory().unwrap();
             db.ingest_events(&reversed).unwrap();
-            let rebuilt = serde_json::to_value(db.task_summary("demo").unwrap()).unwrap();
+            let rebuilt = serde_json::to_value(db.task_summary(DEMO).unwrap()).unwrap();
             assert_eq!(
                 usage_result(&rebuilt),
                 expected,
@@ -1838,7 +1843,7 @@ fn growing_snapshot_replay_does_not_copy_previous_credits() {
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&reversed).unwrap();
     assert_eq!(
-        usage_result(&serde_json::to_value(db.task_summary("demo").unwrap()).unwrap()),
+        usage_result(&serde_json::to_value(db.task_summary(DEMO).unwrap()).unwrap()),
         usage_result(&expected)
     );
 }
@@ -1874,14 +1879,18 @@ fn desktop_usage_delta_extends_a_legacy_snapshot_in_either_file_order() {
     let lines: Vec<_> = current.lines().collect();
     fs::write(
         &test.run,
-        format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1]),
+        format!("{}\n{}\n{}\n{}\n", lines[0], lines[1], lines[3], lines[2]),
     )
     .unwrap();
     test.json(&["validate"]);
     assert_eq!(test.json(IMPORT)["events_written"], 0);
     assert_eq!(test.json(TASK)["total_tokens"], 6);
 
-    fs::write(&test.run, format!("{}\n{}\n", lines[0], lines[2])).unwrap();
+    fs::write(
+        &test.run,
+        format!("{}\n{}\n{}\n", lines[0], lines[1], lines[3]),
+    )
+    .unwrap();
     assert_eq!(test.command(&["validate"]).status.code(), Some(2));
     assert_eq!(test.command(IMPORT).status.code(), Some(2));
 }
@@ -1964,7 +1973,7 @@ fn ambiguous_usage_in_the_prefix_does_not_block_a_tool_only_range() {
     assert_eq!(inspect["tools"], 1);
     assert_eq!(inspect["requests"], 0);
     assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 2);
-    assert_eq!(test.events()[1]["status"], "succeeded");
+    assert_eq!(test.events()[2]["status"], "succeeded");
     assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 0);
 }
 
@@ -2018,7 +2027,7 @@ fn a_tool_only_import_checks_actual_claims_of_an_earlier_run() {
             assert_eq!(old_task["single_model_requests"], previous_requests);
 
             test.write(&complete);
-            test.start_task_run("next");
+            test.start_task_run(NEXT);
             let before = fs::read(&test.run).unwrap();
             let range = &["--from-ordinal", "4", "--to-ordinal", "4"];
             let inspect = test.json(&options(INSPECT, range));
@@ -2042,7 +2051,7 @@ fn a_tool_only_import_checks_actual_claims_of_an_earlier_run() {
             let rebuilt_old = test.json(&options(TASK, &["--db", "tools.sqlite"]));
             assert_eq!(usage_result(&rebuilt_old), usage_result(&old_task));
             assert_eq!(rebuilt_old["tool_logical_calls"], previous_tools);
-            let rebuilt_new = test.json(&["report", "task", "next", "--db", "tools.sqlite"]);
+            let rebuilt_new = test.json(&["report", "task", NEXT, "--db", "tools.sqlite"]);
             assert_eq!(rebuilt_new["tool_logical_calls"], u64::from(!exact));
             assert!(rebuilt_new["total_tokens"].is_null());
         }
@@ -2241,7 +2250,7 @@ fn legacy_mcp_completion_supplies_terminal_evidence_for_the_same_call() {
         test.write(&format!("{call}\n{end}\n{output}"));
         let flags = &["--to-ordinal", "0"];
         assert_eq!(test.json(&options(IMPORT, flags))["events_written"], 2);
-        assert_eq!(test.events()[1]["status"], expected);
+        assert_eq!(test.events()[2]["status"], expected);
         assert_eq!(test.json(TASK)["tool_logical_calls"], 1);
         let before = fs::read_to_string(&test.run).unwrap();
         assert!(!before.contains("SECRET"));

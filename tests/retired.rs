@@ -14,19 +14,19 @@ use agent_run_tracker::schema::{
 };
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
 use agent_run_tracker::validate::validate_data_repo;
-use support::{append, reading, repo_dir, run, run_file, started, temp};
+use support::{append, linked, reading, repo_dir, run, run_file, started, task, temp};
 
 /// The tool record written when the transcript below was read as
 /// stream-json.
-const STREAM_TOOL: &str = r#"{"schema_version":2,"ingest_event_id":"claude_code_stream_json:tool:T","native_event_id":"T","run_id":"RUN","recorded_at_ms":1796724003000,"event_type":"tool_call_completed","tool_call_id":"RUN:claude_code_stream_json:tool:T","native_item_id":"T","request_id":null,"parent_tool_call_id":null,"tool_name":"Read","tool_category":"claude_tool","status":"succeeded","attempt_count":1,"started_at_ms":1796724002000,"ended_at_ms":1796724003000,"provenance":{"source":"claude_code_stream_json","producer_instance_id":"prod_01m9bbkfmsapkmv03m9f32320w","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"claude-code-0.4"}}"#;
+const STREAM_TOOL: &str = r#"{"schema_version":3,"ingest_event_id":"claude_code_stream_json:tool:T","native_event_id":"T","run_id":"RUN","recorded_at_ms":1796724003000,"event_type":"tool_call_completed","tool_call_id":"RUN:claude_code_stream_json:tool:T","native_item_id":"T","request_id":null,"parent_tool_call_id":null,"tool_name":"Read","tool_category":"claude_tool","status":"succeeded","attempt_count":1,"started_at_ms":1796724002000,"ended_at_ms":1796724003000,"provenance":{"source":"claude_code_stream_json","producer_instance_id":"prod_01m9bbkfmsapkmv03m9f32320w","metric_mode":"delta","scope":"run_self","completeness":"complete","adapter_version":"claude-code-0.4"}}"#;
 
 /// An OTel delta imported without a session, and the anchor evidence that
 /// its import with `--source-anchor S` appended.
-const OTEL_DELTA: &str = r#"{"schema_version":2,"ingest_event_id":"claude_code_otel:id:e1","native_event_id":"e1","run_id":"RUN","recorded_at_ms":null,"event_type":"request_completed","request_id":"RUN:claude_code_otel:id:e1","native_message_id":null,"model_id":"claude","raw_model_id":"claude","effort":{"configured_effort":null,"requested_effort":null,"reported_effort":null},"status":"succeeded","started_at_ms":null,"ended_at_ms":null,"request_latency_ms":null,"usage":{"input_tokens":null,"uncached_input_tokens":3,"cache_read_input_tokens":null,"cache_write_input_tokens":null,"output_tokens":2,"reasoning_output_tokens":null},"raw_usage":{"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"output_tokens":2,"reasoning_output_tokens":null,"uncached_input_tokens":3},"cost_usd":null,"cost_basis":null,"counter_stream":null,"provenance":{"source":"claude_code_otel","producer_instance_id":"prod_01m9bdw5dcr6bw93yghgg5gqmc","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"missing_timestamp","adapter_version":"claude-code-0.4"}}"#;
-const OTEL_EVIDENCE: &str = r#"{"schema_version":2,"ingest_event_id":"anchor_evidence:claude_code_otel:id:e1","native_event_id":null,"run_id":"RUN","recorded_at_ms":null,"event_type":"source_anchor_evidence","record_id":"claude_code_otel:id:e1","provenance":{"source":"claude_code_otel","producer_instance_id":"prod_01m9bdw5dcr6bw93yghgg5gqmc","source_anchor":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"missing_timestamp","adapter_version":"claude-code-0.4"}}"#;
+const OTEL_DELTA: &str = r#"{"schema_version":3,"ingest_event_id":"claude_code_otel:id:e1","native_event_id":"e1","run_id":"RUN","recorded_at_ms":null,"event_type":"request_completed","request_id":"RUN:claude_code_otel:id:e1","native_message_id":null,"model_id":"claude","raw_model_id":"claude","effort":{"configured_effort":null,"requested_effort":null,"reported_effort":null},"status":"succeeded","started_at_ms":null,"ended_at_ms":null,"request_latency_ms":null,"usage":{"input_tokens":null,"uncached_input_tokens":3,"cache_read_input_tokens":null,"cache_write_input_tokens":null,"output_tokens":2,"reasoning_output_tokens":null},"raw_usage":{"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"output_tokens":2,"reasoning_output_tokens":null,"uncached_input_tokens":3},"cost_usd":null,"cost_basis":null,"counter_stream":null,"provenance":{"source":"claude_code_otel","producer_instance_id":"prod_01m9bdw5dcr6bw93yghgg5gqmc","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"missing_timestamp","adapter_version":"claude-code-0.4"}}"#;
+const OTEL_EVIDENCE: &str = r#"{"schema_version":3,"ingest_event_id":"anchor_evidence:claude_code_otel:id:e1","native_event_id":null,"run_id":"RUN","recorded_at_ms":null,"event_type":"source_anchor_evidence","record_id":"claude_code_otel:id:e1","provenance":{"source":"claude_code_otel","producer_instance_id":"prod_01m9bdw5dcr6bw93yghgg5gqmc","source_anchor":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","metric_mode":"delta","scope":"run_self","completeness":"partial","gap_reason":"missing_timestamp","adapter_version":"claude-code-0.4"}}"#;
 
 /// A cumulative OTel reading of session S.
-const OTEL_READING: &str = r#"{"schema_version":2,"ingest_event_id":"claude_code_otel:id:c1","native_event_id":"c1","run_id":"RUN","recorded_at_ms":100,"event_type":"request_completed","request_id":"RUN:claude_code_otel:id:c1","native_message_id":null,"model_id":"claude","raw_model_id":"claude","effort":{"configured_effort":null,"requested_effort":null,"reported_effort":null},"status":"succeeded","started_at_ms":null,"ended_at_ms":100,"request_latency_ms":null,"usage":{"input_tokens":null,"uncached_input_tokens":5,"cache_read_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":null},"raw_usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":null,"uncached_input_tokens":5},"cost_usd":null,"cost_basis":null,"counter_stream":{"source":"claude_code_otel","source_anchor":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","scope":"run_self","owner_id":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","metric_name":"claude_code.token.usage","dimensions_canonical":{"model":"claude"},"counter_start_time":"1"},"provenance":{"source":"claude_code_otel","producer_instance_id":"prod_01m9bdw5k9txswx4ja3k96h9f9","source_anchor":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","metric_mode":"cumulative_snapshot","scope":"run_self","completeness":"partial","gap_reason":"missing_timestamp","adapter_version":"claude-code-0.4"}}"#;
+const OTEL_READING: &str = r#"{"schema_version":3,"ingest_event_id":"claude_code_otel:id:c1","native_event_id":"c1","run_id":"RUN","recorded_at_ms":100,"event_type":"request_completed","request_id":"RUN:claude_code_otel:id:c1","native_message_id":null,"model_id":"claude","raw_model_id":"claude","effort":{"configured_effort":null,"requested_effort":null,"reported_effort":null},"status":"succeeded","started_at_ms":null,"ended_at_ms":100,"request_latency_ms":null,"usage":{"input_tokens":null,"uncached_input_tokens":5,"cache_read_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":null},"raw_usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":null,"uncached_input_tokens":5},"cost_usd":null,"cost_basis":null,"counter_stream":{"source":"claude_code_otel","source_anchor":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","scope":"run_self","owner_id":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","metric_name":"claude_code.token.usage","dimensions_canonical":{"model":"claude"},"counter_start_time":"1"},"provenance":{"source":"claude_code_otel","producer_instance_id":"prod_01m9bdw5k9txswx4ja3k96h9f9","source_anchor":"src_bf43c74fd6bfa8bb7e97d1c3c3ccbbfb","metric_mode":"cumulative_snapshot","scope":"run_self","completeness":"partial","gap_reason":"missing_timestamp","adapter_version":"claude-code-0.4"}}"#;
 
 /// A session transcript of engine `VERSION`: one request with one tool of
 /// 1,000 ms and 9 output tokens.
@@ -77,7 +77,7 @@ fn ended(run: &str) -> EventEnvelope {
 /// A Run of task `t` in `repo` that an earlier version wrote: its ART
 /// records, then the given lines of retired sources.
 fn earlier_run(root: &Path, repo: &str, id: &str, end: bool, lines: &[&str]) {
-    let mut head = vec![started(id, "t")];
+    let mut head = vec![started(id), linked(id, &task(9))];
     if end {
         head.push(ended(id));
     }
@@ -108,7 +108,7 @@ fn report_by_batches(root: &Path, repo: &str, id: &str) -> TaskSummary {
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(first).unwrap();
     db.ingest_events(rest).unwrap();
-    db.task_summary("t").unwrap()
+    db.task_summary(&task(9)).unwrap()
 }
 
 fn requests(s: &TaskSummary) -> usize {
@@ -138,7 +138,7 @@ fn collect_again(root: &Path, id: &str) {
     assert_eq!((replay.written, replay.skipped_duplicates), (0, 2));
     let checked = validate_data_repo(root).unwrap();
     assert!(checked.errors.is_empty(), "{:?}", checked.errors);
-    let s = report(root, "demo", "t");
+    let s = report(root, "demo", &task(9));
     assert_eq!(requests(&s), 1);
     assert_eq!(s.tool_logical_calls, 1);
     assert_eq!(s.tool_cumulative_time_ms, 1000);
@@ -168,7 +168,7 @@ fn a_run_with_retired_records_has_missing_usage_until_collected_again() {
             checked.notices
         );
         // The retired tool is no tool of the Run.
-        let s = report(&root, "demo", "t");
+        let s = report(&root, "demo", &task(9));
         assert_eq!(requests(&s), 0);
         assert_eq!(s.tool_logical_calls, 0);
         assert_eq!(s.observed_output_tokens, None);
@@ -193,7 +193,7 @@ fn a_transcript_of_an_older_engine_leaves_the_run_as_it_was() {
     assert!(err.contains("unsupported_engine_version"), "{err}");
     assert_eq!(std::fs::read(&file).unwrap(), before);
     // The Run still reports its usage as missing, never as complete zero.
-    assert_missing(&report(&root, "demo", "t"));
+    assert_missing(&report(&root, "demo", &task(9)));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -219,7 +219,7 @@ fn retired_otel_records_and_their_anchor_evidence_are_no_usage() {
             "{:?}",
             checked.notices
         );
-        let s = report(&root, "demo", "t");
+        let s = report(&root, "demo", &task(9));
         assert_eq!(requests(&s), 0);
         assert_eq!(s.observed_output_tokens, None);
         assert_missing(&s);
@@ -232,7 +232,7 @@ fn retired_otel_records_and_their_anchor_evidence_are_no_usage() {
 fn the_writer_writes_no_new_retired_record() {
     let id = run(1);
     let root = temp("retired-writer");
-    append(&root, "demo", &id, &[started(&id, "t")]).unwrap();
+    append(&root, "demo", &id, &[started(&id), linked(&id, &task(9))]).unwrap();
     for line in [STREAM_TOOL, OTEL_DELTA, OTEL_READING] {
         let record: EventEnvelope = serde_json::from_str(&line.replace("RUN", &id)).unwrap();
         let err = append(&root, "demo", &id, &[record]).unwrap_err();
@@ -249,17 +249,25 @@ fn a_retired_reading_in_another_business_repo_changes_no_report() {
         &root,
         "other",
         &a,
-        &[started(&a, "a"), reading(&a, "first", 100, 10, 1)],
+        &[
+            started(&a),
+            linked(&a, &task(1)),
+            reading(&a, "first", 100, 10, 1),
+        ],
     )
     .unwrap();
     append(
         &root,
         "demo",
         &b,
-        &[started(&b, "b"), reading(&b, "later", 200, 15, 2)],
+        &[
+            started(&b),
+            linked(&b, &task(2)),
+            reading(&b, "later", 200, 15, 2),
+        ],
     )
     .unwrap();
-    let before = report(&root, "demo", "b");
+    let before = report(&root, "demo", &task(2));
     // Whatever shape a retired reading has, even one that would make a
     // current reading suspect of belonging to any stream, it is no reading.
     let mut keyless: serde_json::Value = serde_json::from_str(OTEL_READING).unwrap();
@@ -269,7 +277,7 @@ fn a_retired_reading_in_another_business_repo_changes_no_report() {
         .replace("claude_code_otel:id:c1", "claude_code_otel:id:c2");
     earlier_run(&root, "other", &c, true, &[OTEL_READING, &keyless]);
     assert_eq!(
-        format!("{:?}", report(&root, "demo", "b")),
+        format!("{:?}", report(&root, "demo", &task(2))),
         format!("{before:?}")
     );
     // Without the catalog, the direct scan reads the same.
@@ -278,7 +286,7 @@ fn a_retired_reading_in_another_business_repo_changes_no_report() {
     std::fs::rename(&state, &saved).unwrap();
     std::fs::write(&state, "not a directory").unwrap();
     assert_eq!(
-        format!("{:?}", report(&root, "demo", "b")),
+        format!("{:?}", report(&root, "demo", &task(2))),
         format!("{before:?}")
     );
     std::fs::remove_file(&state).unwrap();
@@ -428,7 +436,7 @@ fn a_preview_run_with_model_id_is_recovered_by_collecting_its_requests_again() {
     for line in [OTEL_DELTA, OTEL_EVIDENCE, OTEL_READING] {
         assert!(text.contains(&line.replace("RUN", &id)));
     }
-    let s = report(&root, "demo", "t");
+    let s = report(&root, "demo", &task(9));
     assert_eq!(requests(&s), 1);
     assert_eq!(s.observed_output_tokens, Some(9));
     assert_missing(&s);

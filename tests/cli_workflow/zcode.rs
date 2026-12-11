@@ -7,10 +7,7 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-#[path = "../support/mod.rs"]
-mod support;
-
-use super::{art_bin, init_empty_repo, run_art, temp_dir};
+use super::{art_bin, init_empty_repo, run_art, support, temp_dir};
 
 /// The time every time of the fixture is an offset from.
 const T0: i64 = 1_797_000_000_000;
@@ -25,6 +22,7 @@ impl Cli {
     fn new() -> Self {
         let root = temp_dir("zcode-cli");
         init_empty_repo(&root);
+        super::declare_datasets(&root.join("data"));
         Self { root }
     }
 
@@ -46,7 +44,7 @@ impl Cli {
             "run",
             "start",
             "--task",
-            "t",
+            "gh:illusion-tech/demo#1",
             "--harness",
             "z-ai/zcode/desktop",
             "--harness-version",
@@ -415,7 +413,10 @@ fn zcode_refuses_what_it_cannot_read() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(error["kind"], "runtime", "{error}");
-    assert!(!cli.root.join("data").exists(), "nothing was written");
+    assert!(
+        !cli.root.join("data/data/v1/repos").exists(),
+        "nothing was written"
+    );
 }
 
 /// The preview prints its diagnostics in text as well.
