@@ -550,7 +550,7 @@ fn replay(
                 return Err(mismatch(&event.ingest_event_id));
             }
             return Err(WriteError::Validation(format!(
-                "ingest_event_id 冲突: `{}` 已存在但内容不一致（同一上游记录内容不一致：请检查是否改写了原日志或误用了 --source-anchor）",
+                "ingest_event_id 冲突: `{}` 已存在但内容不一致（同一上游记录内容不一致：请检查是否改写了原日志或误用了 --source-anchor） (conflicting_record)",
                 event.ingest_event_id
             )));
         }

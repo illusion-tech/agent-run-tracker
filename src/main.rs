@@ -21,7 +21,7 @@ use serde_json::json;
 use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
-use agent_run_tracker::adapters::{antigravity, claude_code, claude_otlp, codex, mcode};
+use agent_run_tracker::adapters::{antigravity, claude_code, claude_otlp, codex, mcode, zcode};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
@@ -233,6 +233,7 @@ enum CliAdapterKind {
     ClaudeCodeOtel,
     Antigravity,
     Mcode,
+    Zcode,
 }
 
 #[derive(Subcommand)]
@@ -513,6 +514,31 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 ZCode 本地会话库的用量表（`<data-dir>/db/db.sqlite`，只读打开）并幂等追加到对应 Run 文件。
+    Zcode {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
+        #[arg(long)]
+        producer_id: Option<String>,
+        /// 要导入的会话 `session.id`。会话库存有用户的所有会话，必填；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
+        /// 可选：按轮次起点（用户提示时间）筛选 `>= since_ms` 的整轮（Unix 毫秒，含边界）。轮内的请求与工具随轮次走。
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// 可选：按轮次起点筛选 `<= until_ms` 的整轮（Unix 毫秒，含边界）。
+        #[arg(long)]
+        until_ms: Option<i64>,
+        /// 仅用于已停止发送请求的会话：发布未结束轮次已有的记录，仍在运行的工具按未知状态、不带时间落盘。
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
     /// 只解析与脱敏预检，不落盘（dry-run）。
     Inspect {
         #[arg(value_enum)]
@@ -528,7 +554,7 @@ enum IngestCommand {
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
-        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。
+        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。ZCode 必填：要导入的会话 `session.id`。
         #[arg(long)]
         source_anchor: Option<String>,
         /// Codex Desktop 起始序号（含）。
@@ -543,13 +569,13 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻筛选 `>= since_ms` 的请求。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `>= since_ms` 的请求。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻筛选 `<= until_ms` 的请求。
+        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 按请求起点、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `<= until_ms` 的请求。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录或 Antigravity 日志，与导入时一致。
+        /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录、Antigravity 日志或 ZCode 会话，与导入时一致。
         #[arg(long, default_value_t = false)]
         finalize: bool,
     },
@@ -1369,6 +1395,8 @@ struct IngestResult<'a> {
     claude: Option<&'a TranscriptPending>,
     #[serde(flatten)]
     otel: Option<&'a claude_otlp::Diagnostics>,
+    #[serde(flatten)]
+    zcode: Option<&'a zcode::Diagnostics>,
 }
 
 /// 一次解析发布的记录条数：请求、顶层工具与编排子调用。
@@ -1418,6 +1446,16 @@ fn print_otel_diagnostics(diag: &claude_otlp::Diagnostics) {
     println!("  suspected lost events : {}", diag.suspected_lost_events);
     println!("  unidentified requests : {}", diag.unidentified_requests);
     println!("  orphan tools          : {}", diag.orphan_tools);
+}
+
+/// Selected turns and calls that a ZCode import left unpublished, and what
+/// its rows state beside the records.
+fn print_zcode_diagnostics(diag: &zcode::Diagnostics) {
+    println!("  open turns        : {}", diag.open_turns);
+    println!("  pending tools     : {}", diag.pending_tools);
+    println!("  unplaced tools    : {}", diag.unplaced_tools);
+    println!("  unreconciled turns: {}", diag.unreconciled_turns);
+    println!("  question wait ms  : {:?}", diag.question_wait_ms);
 }
 
 fn print_codex_diagnostics(diag: &codex::Diagnostics) {
@@ -1474,6 +1512,7 @@ struct SourceOutput {
     pending: Option<TranscriptPending>,
     otel: Option<claude_otlp::Diagnostics>,
     mcode: Option<mcode::Pending>,
+    zcode: Option<zcode::Diagnostics>,
 }
 
 impl CliAdapterKind {
@@ -1484,6 +1523,7 @@ impl CliAdapterKind {
             Self::ClaudeCodeOtel => "claude-code-otel",
             Self::Antigravity => "antigravity",
             Self::Mcode => "mcode",
+            Self::Zcode => "zcode",
         }
     }
 }
@@ -1518,6 +1558,7 @@ fn read_source(
                 pending: None,
                 otel: None,
                 mcode: None,
+                zcode: None,
             })
         }
         CliAdapterKind::ClaudeCode => {
@@ -1539,6 +1580,7 @@ fn read_source(
                 pending: Some(parsed.pending),
                 otel: None,
                 mcode: None,
+                zcode: None,
             })
         }
         CliAdapterKind::ClaudeCodeOtel => {
@@ -1560,6 +1602,7 @@ fn read_source(
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
                 mcode: None,
+                zcode: None,
             })
         }
         CliAdapterKind::Antigravity => {
@@ -1587,6 +1630,7 @@ fn read_source(
                 pending: None,
                 otel: None,
                 mcode: None,
+                zcode: None,
             })
         }
         CliAdapterKind::Mcode => {
@@ -1613,6 +1657,33 @@ fn read_source(
                 pending: None,
                 otel: None,
                 mcode: Some(parsed.pending),
+                zcode: None,
+            })
+        }
+        CliAdapterKind::Zcode => {
+            // Open first: an unreadable file is a runtime error before any
+            // check of the store.
+            fs::File::open(log.file)
+                .map_err(|err| format!("无法打开 ZCode 会话库 ({})", err.kind()))?;
+            let parsed = zcode::parse(
+                run_id,
+                producer_id,
+                log.source_anchor,
+                log.file,
+                &zcode::ZcodeFilter {
+                    since_ms: selection.since_ms,
+                    until_ms: selection.until_ms,
+                    finalize: selection.finalize,
+                },
+            )
+            .map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                events: parsed.events,
+                codex: None,
+                pending: None,
+                otel: None,
+                mcode: None,
+                zcode: Some(parsed.diagnostics),
             })
         }
     }
@@ -1640,6 +1711,7 @@ fn ingest_log(
         pending,
         otel,
         mcode,
+        zcode,
     } = read_source(&log, run_id, &effective_producer_id, true)?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
@@ -1692,6 +1764,7 @@ fn ingest_log(
                 codex: codex.as_ref(),
                 claude: pending.as_ref(),
                 otel: otel.as_ref(),
+                zcode: zcode.as_ref(),
             })
         );
     } else if !cli.quiet {
@@ -1700,6 +1773,9 @@ fn ingest_log(
         }
         if let Some(mcode_pending) = &mcode {
             print_mcode_pending(mcode_pending);
+        }
+        if let Some(diagnostics) = &zcode {
+            print_zcode_diagnostics(diagnostics);
         }
         if stats.skipped_duplicates > 0 {
             println!(
@@ -1862,6 +1938,32 @@ fn handle_ingest(
             ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
+        IngestCommand::Zcode {
+            file,
+            run,
+            producer_id,
+            source_anchor,
+            since_ms,
+            until_ms,
+            finalize,
+            year_month,
+        } => {
+            let log = SourceLog {
+                adapter: CliAdapterKind::Zcode,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    since_ms,
+                    until_ms,
+                    finalize,
+                    ..Selection::default()
+                },
+            };
+            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+        }
+
         IngestCommand::Inspect {
             adapter,
             file,
@@ -1909,6 +2011,11 @@ fn handle_ingest(
                         "MiniMax Code 请用 --since-ms 和 --until-ms".into(),
                     ));
                 }
+                CliAdapterKind::Zcode if from_step.is_some() || to_step.is_some() => {
+                    return Err(CliError::Validation(
+                        "ZCode 请用 --since-ms 和 --until-ms".into(),
+                    ));
+                }
                 _ => {}
             }
             let log = SourceLog {
@@ -1933,6 +2040,7 @@ fn handle_ingest(
                 pending,
                 otel,
                 mcode,
+                zcode,
             } = read_source(&log, &run, &producer_id, false)?;
             let mut violations = Vec::new();
             for ev in &events {
@@ -1965,6 +2073,7 @@ fn handle_ingest(
                         codex: diagnostics.as_ref(),
                         claude: pending.as_ref(),
                         otel: otel.as_ref(),
+                        zcode: zcode.as_ref(),
                     })
                 );
             } else {
@@ -1983,6 +2092,9 @@ fn handle_ingest(
                 }
                 if let Some(mcode_pending) = &mcode {
                     print_mcode_pending(mcode_pending);
+                }
+                if let Some(diagnostics) = &zcode {
+                    print_zcode_diagnostics(diagnostics);
                 }
                 if violations.is_empty() {
                     println!("  redaction : PASS (0 violations)");

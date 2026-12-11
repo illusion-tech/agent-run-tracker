@@ -9,6 +9,21 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **ZCode session store** (#48). `art ingest zcode` and
+  `art ingest inspect zcode` read the usage tables of the session store
+  that ZCode keeps on the local machine (`<data-dir>/db/db.sqlite`),
+  opened read-only in one read transaction, for sessions written by
+  engine 0.16.9 or later. They publish one request per attempt of a
+  logical request and one tool call per call, keyed by the upstream ID
+  alone: a record belongs to one Run in the whole data repository. A
+  turn is published once the engine has ended it, and an open turn
+  under `--finalize`. A tool call states the time the tool itself ran.
+  Preview and import compare each turn with the engine's own total and
+  report `open_turns`, `pending_tools`, `unplaced_tools`,
+  `unreconciled_turns` and `question_wait_ms`. `--since-ms` and
+  `--until-ms` select whole turns by the time of the prompt that began
+  each. A Run with ZCode requests has the coverage gap
+  `transcript_unrecorded_calls`.
 - **Harness and model registries** (#55). ART now holds the registries of
   canonical harness IDs (`<publisher>/<product>/<surface>`) and model IDs
   (`<lab>/<model>`), in the new crate `agent-run-registry` that other
@@ -28,6 +43,10 @@ are described on their GitHub Release pages.
   registry does not hold exactly, and `art validate` fails a Run whose
   `run_started` names one (`unregistered_harness`). Register a missing
   harness in ART before a Run names it.
+- `art validate` of 0.4.0 and earlier rejects the records of the source
+  `zcode_session_store` as unknown (`invalid_identity`), so a data
+  repository that holds them needs a validator of this version or later,
+  in its CI too.
 
 ## 0.4.0
 

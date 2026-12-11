@@ -201,6 +201,34 @@ pub fn repo_dir(root: &Path, repo: &str) -> PathBuf {
     root.join(format!("data/v1/repos/{repo}"))
 }
 
+/// The SQL of the synthetic ZCode session store of
+/// `tests/fixtures/zcode-session/`, by file name.
+pub fn zcode_sql(name: &str) -> &'static str {
+    match name {
+        "schema.sql" => include_str!("../fixtures/zcode-session/schema.sql"),
+        "rows.sql" => include_str!("../fixtures/zcode-session/rows.sql"),
+        "turn-ended.sql" => include_str!("../fixtures/zcode-session/turn-ended.sql"),
+        "real-result.sql" => include_str!("../fixtures/zcode-session/real-result.sql"),
+        other => panic!("no SQL file `{other}` in the ZCode fixture"),
+    }
+}
+
+/// Build the synthetic ZCode session store in `dir` from its schema and its
+/// rows, run `more` SQL after them, and give its path. The store is closed
+/// before the path is returned.
+pub fn zcode_store(dir: &Path, more: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("db.sqlite");
+    let _ = std::fs::remove_file(&path);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection.execute_batch(zcode_sql("schema.sql")).unwrap();
+    connection.execute_batch(zcode_sql("rows.sql")).unwrap();
+    if !more.is_empty() {
+        connection.execute_batch(more).unwrap();
+    }
+    path
+}
+
 /// Keeps a file unreadable for every other opener until dropped: a denied
 /// permission on Unix, an exclusive share mode on Windows. `effective`
 /// tells whether the platform enforces it, which it does not for root.

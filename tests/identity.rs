@@ -3,9 +3,12 @@
 use agent_run_tracker::adapters::antigravity::parse_antigravity_jsonl;
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
+use agent_run_tracker::adapters::zcode::{self, ZcodeFilter};
 use agent_run_tracker::schema::{EventEnvelope, EventPayload, public_source_anchor};
 
 mod support;
+
+use support::{temp, zcode_sql, zcode_store};
 
 const RUN: &str = "run_01k6z8f7q2w9x4m3n5p6q7r8s9";
 
@@ -184,4 +187,114 @@ fn executions_of_one_thread_keep_distinct_identities() {
 
     let err = parse_codex_jsonl(RUN, None, "prod_a", None, "0", CODEX).unwrap_err();
     assert!(err.contains("missing_execution_id"), "{err}");
+}
+
+#[test]
+fn zcode_records_are_keyed_by_their_upstream_ids_alone() {
+    const OTHER_RUN: &str = "run_01k6z8f7q2w9x4m3n5p6q7r8t0";
+    const T0: i64 = 1_797_000_000_000;
+    let dir = temp("identity-zcode");
+    let store = zcode_store(&dir, "");
+    let parse = |run: &str, producer: &str, filter: &ZcodeFilter| {
+        identities(
+            &zcode::parse(run, producer, Some("sess_fixture_0001"), &store, filter)
+                .unwrap()
+                .events,
+        )
+    };
+    let base = parse(RUN, "prod_a", &ZcodeFilter::default());
+    assert_eq!(base.len(), 35);
+    // Neither the producer nor the bounds of a range take part: two adjacent
+    // ranges give the records of the whole session, each once.
+    assert_eq!(parse(RUN, "prod_b", &ZcodeFilter::default()), base);
+    let until = Some(T0 + 100_020);
+    let (before, after) = (
+        parse(
+            RUN,
+            "prod_c",
+            &ZcodeFilter {
+                until_ms: until,
+                ..ZcodeFilter::default()
+            },
+        ),
+        parse(
+            RUN,
+            "prod_c",
+            &ZcodeFilter {
+                since_ms: until,
+                ..ZcodeFilter::default()
+            },
+        ),
+    );
+    assert_eq!(before.len() + after.len(), base.len());
+    assert!(before.iter().chain(&after).all(|id| base.contains(id)));
+    // The session, its digest and the producer are no part of an identity;
+    // two attempts of one logical request are two records.
+    for (ingest, entity) in &base {
+        assert!(
+            ingest.starts_with("zcode_session_store:")
+                && entity.starts_with("run_01k6z8f7q2w9x4m3n5p6q7r8s9:zcode_session_store:"),
+            "{ingest}"
+        );
+        assert!(!ingest.contains("src_"));
+        assert!(!ingest.contains("sess_fixture_0001"));
+        assert!(!ingest.contains("prod_"));
+    }
+    assert!(
+        base.iter()
+            .any(|(ingest, _)| ingest == "zcode_session_store:req:req_i1:0")
+    );
+    assert!(
+        base.iter()
+            .any(|(ingest, _)| ingest == "zcode_session_store:req:req_i1:1")
+    );
+    // The same records of another Run keep their identities and name the
+    // entities of that Run.
+    let other = parse(OTHER_RUN, "prod_a", &ZcodeFilter::default());
+    assert_eq!(
+        base.iter()
+            .map(|(ingest, _)| ingest.as_str())
+            .collect::<Vec<_>>(),
+        other
+            .iter()
+            .map(|(ingest, _)| ingest.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(base.iter().zip(&other).all(|(a, b)| a.1 != b.1));
+    // A turn ends and a real result lands: every earlier record keeps its
+    // identity, and the store holds five more.
+    let settled = zcode_store(
+        &dir.join("settled"),
+        &format!(
+            "{}\n{}",
+            zcode_sql("turn-ended.sql"),
+            zcode_sql("real-result.sql")
+        ),
+    );
+    let later = identities(
+        &zcode::parse(
+            RUN,
+            "prod_d",
+            Some("sess_fixture_0001"),
+            &settled,
+            &ZcodeFilter::default(),
+        )
+        .unwrap()
+        .events,
+    );
+    assert_eq!(later.len(), 40);
+    assert!(base.iter().all(|id| later.contains(id)));
+    // The digest of the session is published with each record.
+    let public = public_source_anchor("zcode_session_store", "sess_fixture_0001");
+    let event = &zcode::parse(
+        RUN,
+        "prod_a",
+        Some("sess_fixture_0001"),
+        &store,
+        &ZcodeFilter::default(),
+    )
+    .unwrap()
+    .events[0];
+    assert_eq!(event.source_anchor(), Some(public.as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
 }

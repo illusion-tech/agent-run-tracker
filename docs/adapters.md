@@ -941,6 +941,11 @@ structure is read from the migration list rather than from a version: on
 the measured machine the engine went through eight core versions in four
 months.
 
+A row of the selected session that cannot be read as this section maps it,
+such as a value of another type where the row should state a time or a
+count, an empty `logical_request_id` or `tool_call_id`, or a negative
+`attempt_index`, fails before writes with `invalid_zcode_row`.
+
 The engine is named by `session.version`, the core version that wrote the
 session, such as `0.18.4`. The store records no version of the Desktop app.
 A session row without a version fails before writes with
@@ -978,8 +983,8 @@ such as a child that ended before it sent one, publishes nothing.
 | `model_usage` row with `status` `completed` and every token count zero | A request with status `succeeded` and unknown usage (`missing_usage`). A completed request always reads its prompt; the four such rows of the measured stores all state the `finish_reason` `other`, a column the adapter does not read. |
 | `model_usage` row in a status the contract does not name | A request with status `incomplete`, no usage and the gap `unknown_request_status`. |
 | `tool_usage` row | One tool call, keyed by `tool_call_id`, which is also `native_event_id` and `native_item_id`. The record states the time the tool itself ran: its start is `time_to_first_output_ms` before `completed_at`, its length is `duration_ms` and its end is that much later (Timing). `request_id` and `parent_tool_call_id` stay `null`: the store links a call to its turn and to no request. `tool_name` as written, `attempt_count = 1`, since the store states no retry of a tool. |
-| `tool_usage` row with `time_to_first_output_ms` absent or below `duration_ms`, or with `status` `error` or `cancelled` and both zero | A call whose place in time the store does not state: the record has no start and no end, is left out of the tool times, and is counted in `unplaced_tools`. The rule is judged on the row as it stands when it is read. In a later read 5 completed calls are such, all tools of an MCP server, and so is every one of the 384 calls that ended in an error. |
-| `tool_usage` row with `status` `running` | Pending while the session may still grow; `--finalize` publishes it with status `unknown` and no times (Ranges). |
+| `tool_usage` row with `time_to_first_output_ms` absent or below `duration_ms`, or with `status` `error` or `cancelled` and both zero | A call whose place in time the store does not state: the record has no start and no end, carries the gap `missing_timestamp`, is left out of the tool times, and is counted in `unplaced_tools`. The rule is judged on the row as it stands when it is read. In a later read 5 completed calls are such, all tools of an MCP server, and so is every one of the 384 calls that ended in an error. |
+| `tool_usage` row with `status` `running` | Pending while the session may still grow; `--finalize` publishes it with status `unknown`, the gap `missing_tool_result` and no times (Ranges). |
 | `tool_usage` row with `status` `error` and `error_type` `stream_recovery_interrupted_tool` | Pending while the session may still grow, in an ended turn too: the engine gave the call a synthetic result when a model stream broke, and the real result replaces it in the row when it lands (Completion). The status is judged together with the error type, since a real result that succeeds leaves the error type in the row. `--finalize` publishes it as it stands. |
 | `tool_usage` row with `status` `completed` | A call with status `succeeded`. |
 | `tool_usage` row with `status` `error` | `error_type` `tool_timeout` is `timed_out`; `tool_cancelled` and `permission_denied` are `cancelled`, since the call was called off or refused before it ran; anything else is `failed`. |
@@ -1061,9 +1066,12 @@ such as a child that ended before it sent one, publishes nothing.
   both zero. A real result that fails or is called off after it replaces
   the error type and the end of the row but adds no running time, so the
   row cannot be told from a call that never ran, which states the same
-  two zeros. Such a record carries no start and no end, and preview and
-  import count it in `unplaced_tools`, judged on the row as it stands
-  when it is read. The wait itself is not published. Preview and import
+  two zeros. Such a record carries no start and no end, declares the gap
+  `missing_timestamp`, and is counted by preview and import in
+  `unplaced_tools`, judged on the row as it stands when it is read. A
+  request whose row states no `completed_at` or no `duration_ms` publishes
+  a null end or a null latency with the same gap. The wait itself is not
+  published. Preview and import
   report, as `question_wait_ms`, the time between the issuing of the
   `AskUserQuestion` calls and the start of their execution. It holds a
   wait for a free slot when other calls were issued with the question,
@@ -1196,7 +1204,7 @@ alike. The unit is a turn.
   the median and by 8.2 s at most in the measured stores, so a turn
   ranged by the start of its first request would move to another Run
   once it ended. An open turn is therefore pending, and `--finalize`
-  takes for it the earliest `started_at` among its requests (Pending
+  takes for it the earliest `started_at` among its rows (Pending
   records). No request of a turn starts after the next turn of its
   session begins. A bound that falls inside a turn therefore selects the
   whole turn or none of it: the turn belongs to the Run whose range
@@ -1217,11 +1225,13 @@ alike. The unit is a turn.
   ended turn too: it is published once its real result has replaced the
   synthetic one. `--finalize` states that the selected session will send
   no more requests. It publishes what each open turn holds, with the
-  earliest `started_at` among its requests as the turn's start point, a
-  tool call still `running` with status `unknown` and no times, and a
-  row still in the synthetic state as it stands. Before then preview and
-  import count the selected turns still open as `open_turns` and the
-  selected calls still pending as `pending_tools`. Nothing is declared
+  earliest `started_at` among its rows as the turn's start point, a tool
+  call still `running` with status `unknown`, the gap `missing_tool_result`
+  and no times, and a row still in the synthetic state as it stands.
+  Before then preview and import count the selected turns still open as
+  `open_turns` and the selected calls still pending as `pending_tools`. A
+  bound judges an open turn that has not ended by that same start point.
+  Nothing is declared
   at `art run end` for them: the Run's totals are lower bounds in any
   case (`transcript_unrecorded_calls`).
 - **Collecting a range again**: the target Run is chosen as for any
@@ -1236,11 +1246,11 @@ alike. The unit is a turn.
 
 #### Coverage proof
 
-The fixture is a synthetic store, built by the test under
-`tests/fixtures/zcode-session/` from SQL statements, together with the turn
-totals it states. Its tables and rows carry text that must never reach a
-record in every column the adapter does not read. A test imports the store
-and requires:
+The fixture is a synthetic store: SQL statements under
+`tests/fixtures/zcode-session/`, from which each test builds the store in
+a temporary directory, together with the turn totals it states. Its tables
+and rows carry text that must never reach a record in every column the
+adapter does not read. A test imports the store and requires:
 
 - each request and each tool call once, and once only after a replay of
   the same range;

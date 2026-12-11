@@ -28,6 +28,8 @@ mod run_restore;
 mod schema_v2;
 #[path = "cli_workflow/validate.rs"]
 mod validate;
+#[path = "cli_workflow/zcode.rs"]
+mod zcode;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
