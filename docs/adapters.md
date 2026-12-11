@@ -900,7 +900,268 @@ names the session.
 Content, thinking, tool arguments, the local paths in `details`, command
 arguments, stdout and stderr never reach a record.
 
-## 1.5 Schema v2 Identity Mapping
+### 1.5 `zcode_session_store` (`src/adapters/zcode.rs`, `adapter_version = "zcode-session-store-0.1"`)
+
+The source is `zcode_session_store`: the usage tables of the session store
+that ZCode keeps on the local machine. It is designed in #48.
+
+#### The store
+
+ZCode has no export of its usage that keeps every request: its per-request
+records rotate after a few files, and its event log keeps seven days. It
+keeps one SQLite database per user, `<data-dir>/db/db.sqlite`, which the
+engine writes while a session runs. An import opens it read-only, in one
+read transaction, so that the selection, the reconciliation and the records
+it publishes are one state of the store. Four tables hold usage, and the
+adapter queries no other table and no column outside this list:
+
+| Table | One row is | Columns read |
+| --- | --- | --- |
+| `session` | one session | `id`, `version` |
+| `turn_usage` | one turn, written when the turn ends | `session_id`, `turn_id`, `status`, `started_at`, `model_request_count`, `tool_call_count`, `input_tokens`, `output_tokens` |
+| `model_usage` | one logical request | `session_id`, `turn_id`, `logical_request_id`, `query_source`, `model_id`, `variant`, `status`, `started_at`, `completed_at`, `duration_ms`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `computed_total_tokens`, `provider_total_tokens`, `retry_count` |
+| `tool_usage` | one tool call | `session_id`, `turn_id`, `tool_call_id`, `tool_name`, `side_effect_scope`, `status`, `error_type`, `started_at`, `completed_at`, `duration_ms` |
+
+A turn is one user prompt and everything the engine did for it. Times are
+milliseconds since the Unix epoch.
+
+Prompts, messages, tool arguments and results, titles, directories, error
+messages and the provider an account uses are columns of other tables or of
+these rows, and never reach a record.
+
+#### Recognition and engine
+
+A file belongs to the source when its `schema_migration` table names
+`0010_usage_observability`, the migration of engine 0.15.0 that introduced
+the three usage tables, and the four tables hold the columns above. Any
+other file fails before writes with `unsupported_zcode_store`. The
+structure is read from the migration list rather than from a version: on
+the measured machine the engine went through eight core versions in four
+months.
+
+The engine is named by `session.version`, the core version that wrote the
+session, such as `0.18.4`. The store records no version of the Desktop app.
+A session row without a version fails before writes with
+`missing_engine_version`. The supported range starts at engine 0.16.9, the
+oldest whose sessions hold request rows in the measured stores; a session
+of an older engine fails before writes with `unsupported_engine_version`.
+As for the other sources, `harness_version` is what `art run start`
+declares and an import never fills it from the store. For
+`z-ai/zcode/desktop` the caller declares the core version.
+
+#### Session
+
+The store holds every session of the user, so an import names one:
+`--source-anchor` gives its `session.id` and is required
+(`missing_source_anchor`), and a value that names no session fails with
+`source_anchor_mismatch`. Records of other sessions are not read. Only the
+digest of the session is published, in the namespace of this source.
+
+A subagent is a session of its own, and so is any other session that
+another one started: `session.parent_id` names the session that started it,
+and its requests and tool calls are rows of that session, not of its
+parent's. Each session is imported into its own Run. The Run of
+a child names the Run of its parent through `art run start --parent`;
+nothing in a record states the relation. A session without request rows,
+such as a child that ended before it sent one, publishes nothing.
+
+#### Mapping
+
+| Native evidence | Stored data |
+| --- | --- |
+| `model_usage` row | One request, keyed by `logical_request_id`, which is also `native_event_id`; no `native_message_id`. `started_at` and `completed_at` are its start and end, and `duration_ms` is `request_latency_ms`. `model_id` is `raw_model_id`, as written. `scope` is `run_self`, `metric_mode` is a delta, and there is no counter stream. The store states no cost, so `cost_usd` and `cost_basis` stay `null`. |
+| `model_usage` row with `variant` | `variant` is `requested_effort`, as written: the word depends on the model family, `max` and `low` for GLM and `enabled` and `disabled` for the thinking switch of LongCat. `configured_effort` and `reported_effort` stay `null`. |
+| `model_usage` row with `status` `cancelled` or `error` | A request with status `cancelled` or `failed` and unknown usage (`gap_reason = "missing_usage"`): the engine stores zero tokens for a request that did not complete, which states nothing. Its times are kept. |
+| `model_usage` row with `status` `completed` and every token count zero | A request with status `succeeded` and unknown usage (`missing_usage`). A completed request always reads its prompt; the four such rows of the measured stores all state the `finish_reason` `other`, a column the adapter does not read. |
+| `model_usage` row in a status the contract does not name | A request with status `incomplete`, no usage and the gap `unknown_request_status`. |
+| `tool_usage` row | One tool call, keyed by `tool_call_id`, which is also `native_event_id` and `native_item_id`. `completed_at` is its end, and its start is `duration_ms` earlier (Timing). `request_id` and `parent_tool_call_id` stay `null`: the store links a call to its turn and to no request. `tool_name` as written, `attempt_count = 1`, since the store states no retry of a tool. |
+| `tool_usage` row with `status` `running` | Pending while the session may still grow; `--finalize` publishes it with status `unknown` and no times (Ranges). |
+| `tool_usage` row in any other status | `completed` is `succeeded`. `error` records by `error_type`: `tool_timeout` as `timed_out`; `tool_cancelled` and `permission_denied` as `cancelled`, since the call was called off or refused before it ran; anything else as `failed`. A status the contract does not name is `unknown`, with the gap `unknown_tool_status`. |
+
+- **Identity**: a record is keyed by its upstream ID alone, a request by its
+  `logical_request_id` and a tool call by its `tool_call_id`. Neither the
+  session anchor nor the turn takes part. Both IDs are unique across
+  sessions in the measured stores, 17,765 call IDs and 15,623 request IDs,
+  none twice and none in two sessions, and the store copies no row from one
+  session into another. An ID is therefore one record in the whole data
+  repository: a record belongs to one Run only, and a record owned by
+  another Run is refused (`record_owned_by_other_run`).
+- **Query source**: `query_source` is not mapped. Every request counts,
+  whether the main loop (`main_turn`), a subagent (`subagent`, in the
+  child's own session), a compaction (`compact`) or the call that writes
+  the session title (`session_title`) sent it. The last two are no part of
+  a turn's total in `turn_usage`, but they carry a `turn_id` and follow
+  their turn like any request. The measured stores hold 45 title calls and
+  13 compactions beside 15,596 other requests.
+- **Retries**: one row is one logical request. The engine retries a failed
+  attempt on its own and counts the attempts in `retry_count`; it keeps no
+  record of an attempt, `attempt_index` being always 0. The request's usage
+  is what the engine states for the call as a whole, and its start is that
+  of the logical request. `retry_count` is not published.
+- **Usage**: `input_tokens` is the prompt as the engine normalized it,
+  cache reads included, and maps to `input_tokens`; `cache_read_input_tokens`
+  and `output_tokens` keep their names. `uncached_input_tokens` stays
+  absent, as for Codex: the engine derives the total from the provider's
+  figures and discloses no uncached count of its own. The source declares
+  no input semantics and follows the constraints that hold for every
+  source. `cache_creation_input_tokens` and `reasoning_tokens` are published
+  only when they are not zero: the provider of the measured GLM sessions
+  returns `input_tokens`, `cache_read_input_tokens` and `output_tokens` and
+  nothing else, so a zero in these two columns is the default of an absent
+  field, never a disclosed zero. `raw_usage` holds numbers only: the token
+  counts as above, a zero that stands for an absent field left out,
+  `computed_total_tokens`, and `provider_total_tokens` when the row states
+  it.
+- **The engine's total**: `computed_total_tokens` equals input plus output
+  on every measured row. A selected request whose total differs from that
+  sum fails the import before writes with `zcode_usage_mismatch`, since the
+  columns no longer mean what this contract maps.
+- **Timing**: a request starts at `started_at` and ends at `completed_at`;
+  on every measured row `duration_ms` is their difference, and it is what
+  `request_latency_ms` states. A tool call is dated twice. `started_at` is
+  when the engine issued the call, `completed_at` when it ended, and
+  `duration_ms` the time the tool itself ran. Between the issue and that
+  time lies a wait, for a free slot of execution, a permission prompt or a
+  person's answer, which the store does not label. In the measured stores
+  the wait is 12 ms at the median and 63 ms at the 90th percentile,
+  `AskUserQuestion` runs 5 ms and waits 44 s at the median, and in the two
+  guarded sessions it exceeds 10 s for 53 of 847 calls. The record takes
+  `completed_at` as its end and `duration_ms` as its duration, so a wait
+  never counts as tool time. A selected call whose `duration_ms` exceeds
+  its span fails the import before writes with
+  `tool_duration_exceeds_span`. The wait itself is not published: preview
+  and import report the time `AskUserQuestion` calls waited for an answer
+  as `question_wait_ms`, which a caller may declare with
+  `art run end --known-wait-ms`. A permission prompt leaves no mark at all,
+  `approval_status` being `none` on every measured call, so permission
+  waits are neither reported nor mapped.
+- **Tool category**: a name with the prefix `mcp__` is a tool of an MCP
+  server whatever its scope, and so is a name without the prefix and
+  without a `side_effect_scope`, such as `webReader` and `analyze_image`,
+  since every built-in tool states a scope. Both record as `mcp_call`. The
+  built-in tools record by name as for MiniMax Code: `Bash` is
+  `shell_exec`, `Read` is `file_read`, `Edit` and `Write` are `file_write`,
+  `WebFetch` and `WebSearch` are `web_fetch`, `Agent` is `subagent_spawn`
+  and `Skill` is `skill_load`. Any other name is `zcode_tool`.
+- **A call that starts a subagent**: `Agent` states the time the engine
+  waited for the subagent when it waited, and a few hundred milliseconds
+  when it did not: of 39 measured calls, 19 waited. The subagent's own
+  requests and tool calls are records of its session and of its Run.
+- **Completion**: every request row of the measured stores states an end,
+  `completed`, `cancelled` or `error`: the engine writes the row when the
+  request ends and does not rewrite it. A request is therefore complete
+  when it is read, and only a tool call still `running` is pending.
+- **Duplicates**: records with the same identity and the same content are
+  one record, and different content under one identity fails before writes
+  with `conflicting_record`.
+- **Coverage**: the store does not prove that it holds every request the
+  engine sent. Of 704 completed turns in the measured stores, 9 hold no
+  request row at all, 3 hold a different number of rows than their own
+  total, and 15 hold every row and still add up to less. A Run with ZCode
+  requests therefore has the coverage gap `transcript_unrecorded_calls`,
+  as a Run of a session transcript or of MiniMax Code: each request keeps
+  its exact usage and latency, while the Run's exact totals and its request
+  count stay unknown, and its totals are lower bounds.
+- **Reconciliation**: `turn_usage` is the engine's own total of a turn. An
+  import compares each selected turn that has one with its rows: the number
+  of requests, the sums of input and output tokens and the number of tool
+  calls, leaving `session_title` and `compact` requests out as the engine
+  does. A turn that differs is counted in `unreconciled_turns`; preview and
+  import report the count and change no record. The comparison shows what
+  the store holds beside the engine's totals. It is no coverage verdict,
+  since nothing states that a turn's total is complete either.
+
+#### Measured coverage
+
+The contract rests on the stores of one Windows machine, read on
+2026-12-11 with Desktop 4.2.0 and engine 0.18.4: 205 sessions, written by
+engines 0.16.3 to 0.18.4, with request rows from 2026-10-14 on.
+
+| Measure | Count |
+| --- | ---: |
+| Sessions; subagent children, and those with request rows | 205; 97, 41 |
+| Requests, of which `completed`, `cancelled`, `error` | 15,665; 15,571, 61, 33 |
+| Tool calls, of which `completed`, `error`, still running | 17,810; 17,429, 380, 1 |
+| Turns, of which `completed`, `cancelled`, `error` | 824; 704, 99, 21 |
+| Completed turns whose request count equals their rows | 692 of 704 |
+| Completed turns whose input and output sums equal their rows | 677 of 704 |
+| Completed turns whose tool count equals their rows | 704 of 704 |
+| Request rows whose `duration_ms` is their span | all |
+| Completed tool calls whose `duration_ms` is their span | 0 of 17,449 |
+| Rows with cache creation above zero | 0 |
+| Rows with reasoning tokens above zero | 838, all `LongCat-2.5` |
+| Requests that ended `completed` with every token count zero | 4 |
+
+#### Ranges
+
+`art ingest zcode` and `art ingest inspect zcode` take `--since-ms` and
+`--until-ms`, times in milliseconds since the Unix epoch, both inclusive
+and each optional, as for the other sources. Preview and import apply them
+alike. The unit is a turn.
+
+- **Unit**: a range selects whole turns, and each selected turn brings
+  every request and tool call of its own. A request cannot be a unit: the
+  store links a tool call to its turn and to no request, and in the
+  measured stores another request starts between the end of the latest
+  completed one and the start of 2,364 of 17,820 calls, the longest such
+  interval being 43 hours.
+- **Start point**: a turn's start point is the `started_at` of its
+  `turn_usage` row, the time of the user prompt that began it. A turn with
+  no such row yet takes the earliest `started_at` among its requests. In
+  the measured stores the prompt precedes the first request of its turn by
+  50 ms at the median and by 8.2 s at most, and no request of a turn starts
+  after the next turn of its session begins. A bound that falls inside a
+  turn therefore selects the whole turn or none of it: the turn belongs to
+  the Run whose range holds its start, whatever the time of its later
+  records.
+- **The whole session is read, the selection is written**: recognition, the
+  supported engine range, the session, the reconciliation and the links
+  between rows are judged on the whole session as for an import without
+  bounds, so a range never makes acceptable a store that the whole import
+  rejects for what it is, and a selected turn gives the same records that
+  the whole import gives. The checks of the write, duplicates in the target
+  Run and records owned by another Run (`record_owned_by_other_run`), apply
+  only to the records this import publishes.
+- **Pending records**: a tool call whose `status` is `running` stays
+  pending while the session may still grow, so that a replay never changes
+  an already published record. `--finalize` states that the selected
+  session will send no more requests, and publishes it with status
+  `unknown` and no times. Preview and import report the selected calls
+  still pending as `pending_tools`.
+- **Turns still open**: a turn with no `turn_usage` row has not ended. The
+  records it holds so far are published like any other, and a later import
+  of the same range publishes the rest; importing the range of a Run that
+  has ended names it with `--run`. Such a turn counts in `open_turns` until
+  the engine ends it. Nothing is declared at `art run end` for it: the
+  Run's totals are lower bounds in any case (`transcript_unrecorded_calls`).
+- **Collecting a range again**: the target Run is chosen as for any import,
+  by `--run` or the active Run of the worktree, never by the range.
+  Adjacent Runs of one session use bounds that do not overlap.
+
+#### Coverage proof
+
+The fixture is a synthetic store, built by the test under
+`tests/fixtures/zcode-session/` from SQL statements, together with the turn
+totals it states. Its tables and rows carry text that must never reach a
+record in every column the adapter does not read. A test imports the store
+and requires:
+
+- each request and each tool call once, and once only after a replay of
+  the same range;
+- for every turn whose rows are complete, a request count, an input, an
+  output and a tool count equal to its `turn_usage` row;
+- a turn with no request row, a turn with one row missing and a turn whose
+  rows add up to less than its total, each to be counted in
+  `unreconciled_turns`;
+- a cancelled request, an error request and a zero-token request to carry
+  `missing_usage` and no usage field;
+- a tool call whose span holds a wait to publish its own running time
+  only;
+- a bound inside a turn to select the whole turn or none of it;
+- no fragment of the planted text, no session ID and no column outside the
+  table above in any record.
+
+## 1.6 Schema v2 Identity Mapping
 
 This table applies the identity model in
 [architecture section 6](architecture.md#6-identity-and-write-model-schema-v2).
@@ -915,6 +1176,7 @@ entries marked "new" and the summary and revision kinds are still targets.
 | `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 | `minimax_code_session_jsonl` | None published; the session ID in `manifest.json` only checks `--source-anchor` | Requests by `responseId`; tools by `toolCallId`; child calls by `child_tool_call_id`, else the parent call ID and index | None (delta records) | `--since-ms` / `--until-ms` by request creation time |
+| `zcode_session_store` | `session.id`, named by `--source-anchor` | Requests by `logical_request_id`; tools by `tool_call_id` | None (delta records) | `--since-ms` / `--until-ms` by turn start |
 
 - Codex Desktop metadata refinements become revisions of the response record.
 - Without an anchor in the log, `--source-anchor` is required.
@@ -922,14 +1184,17 @@ entries marked "new" and the summary and revision kinds are still targets.
   the session ID in `manifest.json` only checks that `--source-anchor` names the
   same session, and the identity is the upstream native ID alone, so history a
   fork inherits matches the record of its parent session.
+- A ZCode record is keyed by its upstream ID alone and carries the digest of
+  its session as its anchor (section 1.5).
 - An identity that names a native ID binds it. A transcript request keyed
   by `message.id` carries the same `native_message_id`; a tool keyed by its
   `tool_use` ID carries it in `native_event_id`. A record is located by
   logical ordinal only when the upstream log gives it no native event ID.
 - A cumulative counter's `owner_id` is its source anchor.
 - A MiniMax Code session log records the model replies of one session, not
-  every API call of the process, so a Run that holds its requests has the
-  coverage gap `transcript_unrecorded_calls` (section 1.4).
+  every API call of the process, and a ZCode session store does not prove
+  that it holds every request, so a Run that holds their requests has the
+  coverage gap `transcript_unrecorded_calls` (sections 1.4 and 1.5).
 - `claude_code_stream_json` and `claude_code_otel` are retired sources
   (section 1.2): their records are no usage and mark their Run's usage as
   missing.
