@@ -983,7 +983,7 @@ such as a child that ended before it sent one, publishes nothing.
 | `tool_usage` row with `status` `error` and `error_type` `stream_recovery_interrupted_tool` | Pending while the session may still grow, in an ended turn too: the engine gave the call a synthetic result when a model stream broke, and the real result replaces it in the row when it lands (Completion). The status is judged together with the error type, since a real result that succeeds leaves the error type in the row. `--finalize` publishes it as it stands. |
 | `tool_usage` row with `status` `completed` | A call with status `succeeded`. |
 | `tool_usage` row with `status` `error` | `error_type` `tool_timeout` is `timed_out`; `tool_cancelled` and `permission_denied` are `cancelled`, since the call was called off or refused before it ran; anything else is `failed`. |
-| `tool_usage` row with `status` `cancelled` | A call with status `cancelled`. The engine states the status when the error that ended the call is a cancellation; a call that is settled again states `error` with `tool_cancelled` instead, so the measured stores hold no such row. |
+| `tool_usage` row with `status` `cancelled` | A call with status `cancelled`. The engine writes the status when the error that ended the call is a cancellation and no later settlement writes the row again: a call that is settled again states `error` with `tool_cancelled`, as all 43 such calls of the measured stores do, which hold no row with the status `cancelled`. |
 | `tool_usage` row in a status the contract does not name | A call with status `unknown`, the gap `unknown_tool_status`, and no start and no end. The engine states four statuses: `running`, `completed`, `error` and `cancelled`. |
 
 - **Identity**: a record is keyed by its upstream ID alone, a request by
@@ -1269,11 +1269,12 @@ and requires:
   after its turn has ended, then to be published once its real result
   has replaced the synthetic one, and once only after a replay of the
   same range;
-- a call whose real result failed after a synthetic one had taken its
-  place and one whose real result was called off, each read for the
-  first time in its final state, to carry no start and no end and to
-  count in `unplaced_tools`, the called-off one with status `cancelled`,
-  and a repeated import to publish the same records;
+- a call whose real result failed with `tool_execution_failed` after a
+  synthetic one had taken its place, and one whose real result was
+  called off with `tool_cancelled` and leaves the status `cancelled`:
+  each read for the first time in its final state, to carry no start and
+  no end and to count in `unplaced_tools`, and a repeated import to
+  publish the same records;
 - a bound inside a turn to select the whole turn or none of it;
 - a completed title request with no `turn_id` to be selected by its own
   start in a bounded import and published once only after a replay;
