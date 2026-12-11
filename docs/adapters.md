@@ -978,9 +978,9 @@ such as a child that ended before it sent one, publishes nothing.
 | `model_usage` row with `status` `completed` and every token count zero | A request with status `succeeded` and unknown usage (`missing_usage`). A completed request always reads its prompt; the four such rows of the measured stores all state the `finish_reason` `other`, a column the adapter does not read. |
 | `model_usage` row in a status the contract does not name | A request with status `incomplete`, no usage and the gap `unknown_request_status`. |
 | `tool_usage` row | One tool call, keyed by `tool_call_id`, which is also `native_event_id` and `native_item_id`. The record states the time the tool itself ran: its start is `time_to_first_output_ms` before `completed_at`, its length is `duration_ms` and its end is that much later (Timing). `request_id` and `parent_tool_call_id` stay `null`: the store links a call to its turn and to no request. `tool_name` as written, `attempt_count = 1`, since the store states no retry of a tool. |
-| `tool_usage` row with `time_to_first_output_ms` absent or below `duration_ms` | A call whose place in time the store does not state: the record has no start and no end, is left out of the tool times, and is counted in `unplaced_tools`. The 5 such calls of a later read are all tools of an MCP server. |
+| `tool_usage` row with `time_to_first_output_ms` absent or below `duration_ms`, or with `status` `error` and both zero | A call whose place in time the store does not state: the record has no start and no end, is left out of the tool times, and is counted in `unplaced_tools`. The rule is judged on the row as it stands when it is read. In a later read 5 completed calls are such, all tools of an MCP server, and so is every one of the 384 calls that ended in an error. |
 | `tool_usage` row with `status` `running` | Pending while the session may still grow; `--finalize` publishes it with status `unknown` and no times (Ranges). |
-| `tool_usage` row with `error_type` `stream_recovery_interrupted_tool` | Pending while the session may still grow, in an ended turn too: the engine gave the call a synthetic result when a model stream broke, and the real result replaces it in the row when it lands (Completion). `--finalize` publishes it as it stands. |
+| `tool_usage` row with `status` `error` and `error_type` `stream_recovery_interrupted_tool` | Pending while the session may still grow, in an ended turn too: the engine gave the call a synthetic result when a model stream broke, and the real result replaces it in the row when it lands (Completion). The status is judged together with the error type, since a real result that succeeds leaves the error type in the row. `--finalize` publishes it as it stands. |
 | `tool_usage` row in any other status | `completed` is `succeeded`. `error` records by `error_type`: `tool_timeout` as `timed_out`; `tool_cancelled` and `permission_denied` as `cancelled`, since the call was called off or refused before it ran; anything else as `failed`. A status the contract does not name is `unknown`, with the gap `unknown_tool_status`. |
 
 - **Identity**: a record is keyed by its upstream ID alone, a request by
@@ -1049,13 +1049,19 @@ such as a child that ended before it sent one, publishes nothing.
   prompt or a person's answer, which the store does not label. In the
   measured stores the wait is 12 ms at the median and 63 ms at the 90th
   percentile, `AskUserQuestion` runs 5 ms and waits 44 s at the median,
-  and in the two guarded sessions it exceeds 10 s for 53 of 847 calls. A
-  selected call whose `duration_ms` exceeds its span fails the import
+  and in the two guarded sessions it exceeds 10 s for 53 of 847 calls.
+  A selected call whose `duration_ms` exceeds its span fails the import
   before writes with `tool_duration_exceeds_span`. A call whose
   `time_to_first_output_ms` is absent or shorter than `duration_ms` has
-  no stated place: its record carries no start and no end, and preview
-  and import count it in `unplaced_tools`. The wait itself is not
-  published. Preview and import report, as `question_wait_ms`, the time
+  no stated place, and so has a call that ended in an error with both
+  zero. The engine writes a synthetic result with both zero. A real
+  result that fails after it replaces the error type and the end of the
+  row but adds no running time, so the row cannot be told from a call
+  that never ran, which states the same two zeros. Such a record carries
+  no start and no end, and preview and import count it in
+  `unplaced_tools`, judged on the row as it stands when it is read. The
+  wait itself is not published. Preview and import report, as
+  `question_wait_ms`, the time
   between the issuing of the `AskUserQuestion` calls and the start of
   their execution. It holds a wait for a free slot when other calls were
   issued with the question, so the caller decides whether to declare it
@@ -1096,13 +1102,15 @@ such as a child that ended before it sent one, publishes nothing.
   when its result lands it replaces the synthetic one in the row,
   whatever the state of the turn by then. The store marks the synthetic
   state: the row states `error` with the `error_type`
-  `stream_recovery_interrupted_tool`. Such a row is pending until it
-  states another status (Ranges). In the measured stores no request and
-  no tool call of an ended turn ends after the turn, except a call that
-  writes the session title, which the engine sends once the turn has
-  ended and writes once, and no row states that error type. A turn is
-  therefore published when it has ended, an open turn is pending, and so
-  is a call in the synthetic state.
+  `stream_recovery_interrupted_tool`. Such a row is pending until
+  another status or another error type replaces that state (Ranges): a
+  real result that succeeds leaves the error type in the row, and one
+  that fails leaves both timing columns zero (Timing). In the measured
+  stores no request and no tool call of an ended turn ends after the
+  turn, except a call that writes the session title, which the engine
+  sends once the turn has ended and writes once, and no row states that
+  error type. A turn is therefore published when it has ended, an open
+  turn is pending, and so is a call in the synthetic state.
 - **Duplicates**: records with the same identity and the same content are
   one record, and different content under one identity fails before writes
   with `conflicting_record`.
@@ -1153,6 +1161,8 @@ engines 0.16.3 to 0.18.4, with request rows from 2026-10-14 on.
 | Requests and tool calls of an ended turn that end after it | 45 title calls, and no other |
 | Completed calls whose start, `time_to_first_output_ms` before `completed_at`, equals the execution start the conversation store keeps (same read) | 17,789 of 17,789 |
 | Completed calls with `time_to_first_output_ms` absent or below `duration_ms` (same read) | 5, all tools of an MCP server |
+| Calls that ended in an error with the column below `duration_ms`, and with both zero (same read) | 285, and 99 |
+| Error rows with both zero whose own execution window in the conversation store is empty (same read) | 99 of 99 |
 | Tool rows stating `stream_recovery_interrupted_tool` (same read) | 0 |
 | Requests with no `turn_id` (same read) | 0 |
 
@@ -1255,6 +1265,10 @@ and requires:
   after its turn has ended, then to be published once its real result
   has replaced the synthetic one, and once only after a replay of the
   same range;
+- a call whose real result failed after a synthetic one had taken its
+  place, read for the first time in its final state, to carry no start
+  and no end and to count in `unplaced_tools`, and a repeated import to
+  publish the same record;
 - a bound inside a turn to select the whole turn or none of it;
 - a completed title request with no `turn_id` to be selected by its own
   start in a bounded import and published once only after a replay;
