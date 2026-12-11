@@ -171,7 +171,7 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   out imports the session's own requests.
 - **Pending units**: a selected unit is pending while its request, or any of
   its tools, is not yet published. A request is published once it is complete,
-  as stated above); each tool is published once its result exists and its
+  as stated above; each tool is published once its result exists and its
   request is published, never before the request. A tool may therefore follow
   its request, so one unit can be published in parts by successive imports of
   its range, but a result written before the message is complete waits with it:
