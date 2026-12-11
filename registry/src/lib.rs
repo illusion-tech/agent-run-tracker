@@ -295,7 +295,7 @@ impl ModelRegistry {
             if !clean_text(&entry.alias)
                 || entry.source.trim().is_empty()
                 || !aliases.insert(entry.alias.to_ascii_lowercase())
-                || ids.contains(&entry.alias)
+                || ids.iter().any(|id| id.eq_ignore_ascii_case(&entry.alias))
                 || !ids.contains(&entry.canonical_id)
             {
                 return Err(RegistryError::model(format!(
