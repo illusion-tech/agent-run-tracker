@@ -83,7 +83,9 @@ in from the store. Omit `--harness-version` if unknown. Choose
 A work item is a GitHub issue, or a pull request without one, written
 `gh:<owner>/<repo>#<number>`. It must belong to the repository that the
 data repository declares for `$repo` in `data/v1/datasets.json`; ART refuses
-any other and never edits the declaration. Pass `--task` once for each work
+any other and never edits the declaration. Without that declaration, ART
+writes nothing to `$repo`, even a Run started without a work item: ask the
+maintainers of the data repository to add it. Pass `--task` once for each work
 item known at the start. Work items done together in one Run, such as a
 batch of small issues, all link to that Run.
 

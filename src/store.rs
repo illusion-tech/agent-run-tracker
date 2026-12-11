@@ -251,6 +251,7 @@ const DERIVED_TABLES: &[&str] = &[
     "counter_observations",
     "anchor_evidence",
     "runs",
+    "run_tasks",
     "requests",
     "tool_calls",
     "desktop_usage",
@@ -2570,5 +2571,31 @@ fn run_status_str(s: RunStatus) -> &'static str {
         RunStatus::Cancelled => "cancelled",
         RunStatus::Aborted => "aborted",
         RunStatus::Incomplete => "incomplete",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DERIVED_TABLES, TelemetryDb};
+
+    /// Every table of the projection is derived and cleared when a business
+    /// repo is loaded, so nothing of an earlier load remains.
+    #[test]
+    fn every_projection_table_is_cleared_on_reload() {
+        let db = TelemetryDb::open_in_memory().unwrap();
+        let mut tables: Vec<String> = db
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut derived: Vec<String> = DERIVED_TABLES.iter().map(|t| (*t).to_owned()).collect();
+        tables.sort();
+        derived.sort();
+        assert_eq!(tables, derived);
     }
 }

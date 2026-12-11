@@ -87,6 +87,7 @@ fn write_run(data: &Path, month: &str, id: &str, commits: &str) -> PathBuf {
 /// Add records as ART does, through its writer: the bytes already in the
 /// file stay, and each new record ends in LF.
 fn append_with_writer(data: &Path, month: &str, id: &str, commits: &str) -> PathBuf {
+    super::support::declare(data, "demo");
     let events: Vec<EventEnvelope> = commits
         .chars()
         .map(|c| serde_json::from_str(line(id, c).trim_end()).unwrap())

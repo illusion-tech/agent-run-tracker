@@ -149,6 +149,21 @@ impl Datasets {
     }
 }
 
+/// Why dataset `key` cannot hold records: the declaration of the data
+/// repository does not name the repository of its work items. Every write
+/// to a dataset requires it, with or without a work item.
+pub fn dataset_violation(datasets: Option<&Datasets>, key: &str) -> Option<Violation> {
+    datasets
+        .and_then(|d| d.work_items(key))
+        .is_none()
+        .then(|| Violation {
+            code: "dataset_undeclared",
+            message: format!(
+                "数据集 `{key}` 未在 {DATASETS_FILE} 中声明工作项所属的仓库，例如 {{\"schema_version\": 1, \"datasets\": {{\"{key}\": {{\"work_items\": \"gh:<owner>/<repo>\"}}}}}}"
+            ),
+        })
+}
+
 /// Why `task_id` cannot be a work item of dataset `key`, given the
 /// declaration of the data repository.
 pub fn work_item_violation(
@@ -166,13 +181,7 @@ pub fn work_item_violation(
         }
     };
     let Some(declared) = datasets.and_then(|d| d.work_items(key)) else {
-        return Some(Violation {
-            code: "dataset_undeclared",
-            message: format!(
-                "数据集 `{key}` 未在 {DATASETS_FILE} 中声明工作项所属的仓库，例如 {{\"schema_version\": 1, \"datasets\": {{\"{key}\": {{\"work_items\": \"{}\"}}}}}}",
-                item.repository
-            ),
-        });
+        return dataset_violation(datasets, key);
     };
     (declared != item.repository).then(|| Violation {
         code: "work_item_elsewhere",

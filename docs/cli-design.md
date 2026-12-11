@@ -408,7 +408,10 @@ items of one repository, which the data repository declares in
 ```
 
 A key is the dataset's directory name as written, and other fields are
-refused. Every writer and `art validate` apply the same checks:
+refused. Only a declared dataset takes records: every write needs the
+declaration, with or without a work item, so a data repository holds it
+before the first Run starts. Every writer and `art validate` apply the
+same checks:
 
 | Code | Meaning |
 | --- | --- |

@@ -584,9 +584,10 @@ A dataset, the repository key under `data/v1/repos`, records the work
 items of one repository. The data repository declares it in
 `data/v1/datasets.json`, so every reader checks the same rule without
 configuration of its own: a work item of another repository
-(`work_item_elsewhere`) or a dataset without a declaration
-(`dataset_undeclared`) fails in the writer, in `art validate` and for the
-`task_id` of PR and task records alike (CLI section 4, Work items). The
+(`work_item_elsewhere`) fails in the writer, in `art validate` and for the
+`task_id` of PR and task records alike, and a dataset without a
+declaration (`dataset_undeclared`) takes no record at all, linked or not
+(CLI section 4, Work items). The
 declaration is maintained by hand and is no record; a change to it is no
 appended data (section 6.1).
 

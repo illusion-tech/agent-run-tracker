@@ -419,26 +419,61 @@ fn unusable_pointer_directory_prevents_start_and_allows_retry_after_repair() {
 
 #[test]
 fn late_activation_failure_rolls_back_the_new_record() {
-    let mut w = Workspace::new("publish");
     // 在初始空闲检查之后，让创建 Run 目录的步骤占用指针路径。
     // 无需依赖操作系统权限或调度时序即可触发发布失败。
-    w.data = w.pointer();
-    // Without a work item: the data root, which is the pointer path, holds
-    // no declaration before the start.
-    let msg = start_refused(w.run(
+    // The data root holds its declaration before the start, so it cannot be
+    // the pointer path itself. The Git directory lies in the data repository
+    // instead, and the dataset key leads through it to the pointer path.
+    let w = Workspace::new("publish");
+    let git_dir = w.data.join("data/v1/repos/git");
+    fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+    fs::remove_dir_all(w.tree.join(".git")).unwrap();
+    run_git(
         &w.tree,
         &[
+            "init",
+            "--template=",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            git_dir.to_str().unwrap(),
+        ],
+    );
+    let key = "git/art/active-run.json";
+    let pointer = git_dir.join("art/active-run.json");
+    fs::write(
+        w.data.join(DATASETS_FILE),
+        format!(
+            r#"{{"schema_version":1,"datasets":{{"{key}":{{"work_items":"gh:example/demo"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let out = w
+        .command(&w.tree)
+        .args(["--repo", key, "--data-repo"])
+        .arg(&w.data)
+        .args([
+            "run",
             "start",
             "--harness",
             "openai/codex/cli",
+            "--task",
+            "gh:example/demo#1",
             "--year-month",
             MONTH,
-        ],
-    ));
+        ])
+        .output()
+        .unwrap();
+    let msg = start_refused(out);
     assert!(msg.contains("已撤回"), "{msg}");
-    assert!(w.pointer().is_dir());
-    assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 0);
-    assert!(!w.pointer().with_extension("json.lock").exists());
+    assert!(pointer.is_dir());
+    assert_eq!(
+        fs::read_dir(pointer.join("runs").join(MONTH))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!pointer.with_extension("json.lock").exists());
 }
 
 #[test]
