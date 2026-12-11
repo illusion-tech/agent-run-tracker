@@ -22,6 +22,7 @@ use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
 use agent_run_tracker::adapters::{antigravity, claude_code, claude_otlp, codex, mcode, zcode};
+use agent_run_tracker::baseline::check_against_base;
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
@@ -149,6 +150,10 @@ enum Commands {
         /// 数据仓根目录。省略时依次取 --data-repo、非空 ART_DATA_REPO、用户默认值和当前目录。
         #[arg(value_name = "DATA_REPO")]
         root: Option<PathBuf>,
+
+        /// 再对照这个 Git 提交检查：其中已有的 Run 文件只能追加，已有的 Run 文件与 PR、Task 记录不能删除或移动。
+        #[arg(long, value_name = "REV")]
+        base: Option<String>,
     },
 }
 
@@ -811,44 +816,55 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
         Commands::Report { action } => handle_report(action, &cfg, &opts),
 
-        Commands::Validate { root } => {
+        Commands::Validate { root, base } => {
             let explicit = root.as_deref().or(opts.data_repo.as_deref());
             let target = configured_data_repo(explicit, &cfg).unwrap_or_else(|| PathBuf::from("."));
-            let report = validate_data_repo(&target)?;
+            let mut report = validate_data_repo(&target)?;
+            // The baseline check runs even when the full validation found
+            // errors, so that every violation is listed at once.
+            let base_oid = match base.as_deref() {
+                Some(rev) => {
+                    let check = check_against_base(&target, rev)?;
+                    report.errors.extend(check.violations);
+                    Some(check.base_oid)
+                }
+                None => None,
+            };
+            let json_report = |ok: bool| {
+                let mut value = json!({
+                    "ok": ok,
+                    "files_checked": report.files_checked,
+                    "events_checked": report.events_checked,
+                    "errors": report.errors,
+                    "notices": report.notices,
+                });
+                if let Some(oid) = &base_oid {
+                    value["base"] = json!(oid);
+                }
+                value
+            };
             if report.errors.is_empty() {
                 if opts.json {
-                    println!(
-                        "{}",
-                        json!({
-                            "ok": true,
-                            "files_checked": report.files_checked,
-                            "events_checked": report.events_checked,
-                            "errors": [],
-                            "notices": report.notices,
-                        })
-                    );
+                    println!("{}", json_report(true));
                 } else if !opts.quiet {
                     for notice in &report.notices {
                         eprintln!("注意: {notice}");
                     }
-                    println!(
-                        "validate ok: files={}, events={}",
-                        report.files_checked, report.events_checked
-                    );
+                    match &base_oid {
+                        Some(oid) => println!(
+                            "validate ok: files={}, events={}, base={oid}",
+                            report.files_checked, report.events_checked
+                        ),
+                        None => println!(
+                            "validate ok: files={}, events={}",
+                            report.files_checked, report.events_checked
+                        ),
+                    }
                 }
                 Ok(())
             } else {
                 if opts.json {
-                    println!(
-                        "{}",
-                        json!({
-                            "ok": false,
-                            "files_checked": report.files_checked,
-                            "events_checked": report.events_checked,
-                            "errors": report.errors,
-                            "notices": report.notices,
-                        })
-                    );
+                    println!("{}", json_report(false));
                 } else {
                     for notice in &report.notices {
                         eprintln!("注意: {notice}");

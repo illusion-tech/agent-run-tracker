@@ -272,7 +272,10 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 - `art init --data-repo <PATH> [--repo <NAME>] [--db <PATH>]` — replaces the selected user config. Omitted `--repo` defaults to `laneflow`. Explicit flags on other commands allow use without `init`.
 - `art new-id` — generates a contract-compliant `run_<26-char lowercase Crockford Base32 ULID>`.
-- `art validate [DATA_REPO]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, and a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)).
+- `art validate [DATA_REPO] [--base <REV>]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, and a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)).
+  - `--base <REV>` then compares the data repository with the Git commit that `<REV>` names, the append-only rule of [Run files](architecture.md#61-principles) where a data repository receives commits. Every Run file under `data/v1` that the commit holds must still be at its path and begin with the records the commit held (`run_record_rewritten`, `run_file_removed`); every PR or task record it holds must still be at its path (`record_file_removed`), while its content may change, since `sync pr` and `sync task` rewrite records in place. Files the commit does not hold are subject to the full validation only.
+  - The working tree is compared through the index, as `git diff-index` does, so a check before committing sees what would be committed: a file left on disk but no longer tracked counts as removed. The baseline content is read as a checkout writes it (`git cat-file --filters`), so content filters apply to both sides. Line ends are compared as records are read: the CR before an LF belongs to no record, so a file that the writer extends with LF after a CRLF checkout, or whose line ends Git converted, still holds its records, while a changed or removed record fails in either line end. Only regular files whose names end in `.jsonl` or `.json` are held, as the full validation reads only those.
+  - Violations are listed with the errors of the full validation and fail with exit code `2`; `--json` adds `base`, the full object name of the commit. A revision that names no commit, a data root outside a Git working tree or a Git failure is a runtime error with exit code `1`, never a pass. Data repository CI passes the base commit of the pull request or merge group.
 
 ### Run Lifecycle (`art run`)
 
@@ -380,8 +383,8 @@ For a rework rate over known outcomes, the denominator is
 | Exit Code | Meaning | Typical Causes |
 | --- | --- | --- |
 | `0` | Command completed | Check coverage, mapping and validation counts separately. A root without `data/v1` can pass with zero files. |
-| `1` | Runtime error | Missing data root or active run, unreadable input, Git or SQLite error |
-| `2` | Validation failure or argument parsing error | Invalid ID, conflicting events, redaction violation or invalid option value |
+| `1` | Runtime error | Missing data root or active run, unreadable input, Git or SQLite error, a `validate --base` revision that names no commit |
+| `2` | Validation failure or argument parsing error | Invalid ID, conflicting events, redaction violation, a published record rewritten or removed against `validate --base`, or invalid option value |
 
 With `--json`, application errors have a `kind` of `runtime` or `validation`
 on stderr. Argument parsing can fail before JSON handling. Check the diagnostic

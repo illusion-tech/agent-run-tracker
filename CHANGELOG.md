@@ -36,6 +36,18 @@ are described on their GitHub Release pages.
   is refreshed, which adds `minimax/MiniMax-M4` among others.
 - `art report doctor` lists the models that requests name but the model
   registry does not hold (`unregistered_models`), to register.
+- **Checking a data repository against a Git baseline** (#59).
+  `art validate --base <REV>` also compares the data repository with the
+  commit that `<REV>` names: every Run file under `data/v1` that the commit
+  holds must still be at its path and begin with the records it held, and
+  every PR or task record it holds must still be at its path
+  (`run_record_rewritten`, `run_file_removed`, `record_file_removed`, exit
+  code `2`). Line ends are compared as records are read, so the LF that the
+  writer appends after a CRLF checkout is no rewrite. Data repository CI can
+  pass the base of a pull request, so that a change that is otherwise
+  consistent cannot rewrite or remove a published record. A revision that
+  names no commit, or a data root outside a Git working tree, is a runtime
+  error; without `--base`, validation is unchanged.
 
 ### Upgrading
 

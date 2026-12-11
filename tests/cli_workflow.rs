@@ -28,6 +28,8 @@ mod run_restore;
 mod schema_v2;
 #[path = "cli_workflow/validate.rs"]
 mod validate;
+#[path = "cli_workflow/validate_base.rs"]
+mod validate_base;
 #[path = "cli_workflow/zcode.rs"]
 mod zcode;
 
