@@ -5,6 +5,30 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+### Highlights
+
+- **Harness and model registries** (#55). ART now holds the registries of
+  canonical harness IDs (`<publisher>/<product>/<surface>`) and model IDs
+  (`<lab>/<model>`), in the new crate `agent-run-registry` that other
+  projects depend on to check the same IDs; the harness registry comes from
+  LaneFlow. `docs/registry.md` states the registration rules: a declared ID
+  must be registered exactly, and a case variant, display name, alias or
+  hint is only a candidate. An ID is usable from the release that includes
+  it.
+- `minimax/minimax-code/desktop` is registered, and the models.dev snapshot
+  is refreshed, which adds `minimax/MiniMax-M4` among others.
+- `art report doctor` lists the models that requests name but the model
+  registry does not hold (`unregistered_models`), to register.
+
+### Upgrading
+
+- `art run start` and `art run restore` refuse a harness ID that the
+  registry does not hold exactly, and `art validate` fails a Run whose
+  `run_started` names one (`unregistered_harness`). Register a missing
+  harness in ART before a Run names it.
+
 ## 0.4.0
 
 ### Highlights

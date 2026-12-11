@@ -272,13 +272,14 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 - `art init --data-repo <PATH> [--repo <NAME>] [--db <PATH>]` — replaces the selected user config. Omitted `--repo` defaults to `laneflow`. Explicit flags on other commands allow use without `init`.
 - `art new-id` — generates a contract-compliant `run_<26-char lowercase Crockford Base32 ULID>`.
-- `art validate [DATA_REPO]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, and global `ingest_event_id` uniqueness.
+- `art validate [DATA_REPO]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, and a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)).
 
 ### Run Lifecycle (`art run`)
 
 - `art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>] [--task <TASK_ID>] [--parent <RUN_ID>] [--session <ID>] [--year-month <YYYY-MM>]`
   - Roles: `implementation`, `review`, `research`, `verification`, `triage`.
   - Requires an idle Git worktree. Records `run_started` with the current `HEAD` as `base_oid` when available.
+  - `--harness` must be an ID that the harness registry holds exactly ([Harness and Model Registries](registry.md)). Anything else fails with exit code `2` and `unregistered_harness` before any write; case variants and hint targets are named as candidates, never accepted.
 - `art run status` — displays the current worktree active run (or `{"active": null}` with `--json`).
 - `art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Defaults `--oid` to current `HEAD` and `--role` to `primary-author`.
@@ -290,7 +291,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 - `art run restore --run <RUN_ID> --year-month <YYYY-MM> --session <ID> --role <ROLE> --harness <ID> --harness-version <VER> --started-at-ms <MS> --ended-at-ms <MS> --status <STATUS> [--task <TASK_ID>] [--parent <RUN_ID>] [--base-oid <SHA>] [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>]`
   - Rebuilds an ended Run under its original identity, so a Run whose records ART no longer reads keeps the ID that commit trailers and PR records name when it is collected again (architecture section 6.7).
   - Creates the Run file and writes `run_started` and `run_ended` with the given values in one transaction; each event's `recorded_at_ms` is its start or end. It reads and writes no worktree pointer.
-  - Fails with exit code `2` and writes nothing when the Run file exists, when a file of the same Run exists in another repository or month (`run_recorded_elsewhere`) or when the end precedes the start.
+  - Fails with exit code `2` and writes nothing when `--harness` is not registered exactly (`unregistered_harness`), when the Run file exists, when a file of the same Run exists in another repository or month (`run_recorded_elsewhere`) or when the end precedes the start.
   - Requests, tools and commit links follow with `art ingest ... --run` and `art run link-commit --run`, as for any ended Run.
 - `art run list [--task <TASK_ID>] [--status <STATUS>] [--db <PATH>]` — lists historical runs from a freshly built index.
 
@@ -344,7 +345,7 @@ baseline and pending-tool rules.
 
 - `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution keyed by canonical model ID with `unregistered_models` (architecture section 3.4), logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown.
 - `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution, keyed by canonical model ID, with `unregistered_models`. `total_tasks` counts distinct nonempty task IDs across runs and synced PRs.
-- `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) and PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task).
+- `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task), and models that requests name but the model registry does not hold (`unregistered_models`), to register.
 
 A partial request or logical tool call makes the Run's effective coverage
 partial in all three reports and `run list`, even after `run end` declares

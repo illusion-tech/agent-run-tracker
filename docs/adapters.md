@@ -936,7 +936,9 @@ entries marked "new" and the summary and revision kinds are still targets.
 
 ## 2. Adding a New Harness Adapter
 
-Use the following checklist when implementing another adapter.
+A Run can name a harness only by its registered ID, so register the
+harness first ([Harness and Model Registries](registry.md)). Then use the
+following checklist when implementing another adapter.
 
 1. **Create `src/adapters/<harness>.rs`** with explicit constants:
    - `SOURCE_NAME`: stable snake_case identifier (e.g., `"gemini_cli_jsonl"`).

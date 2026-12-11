@@ -10,8 +10,10 @@ registered, exactly as the registry spells it. A case variant, a display name,
 an alias or a hint is never accepted in its place, and a check never rewrites
 a value; it can only point to candidates that the declarer must verify.
 
-The registries are versioned with ART, embedded in the build and read without
-network access, so every check of one release sees the same data. A
+The registries are `registry/data/harness-registry.json` and
+`registry/data/model-registry.json`, in the `agent-run-registry` crate of
+this repository. They are versioned with ART, embedded in the build and read
+without network access, so every check of one release sees the same data. A
 registration reaches a consumer through the next ART release that the
 consumer adopts.
 
@@ -102,8 +104,8 @@ prove which session, model or tool was actually used.
    order, and review the candidates of the product's ambiguous names when
    adding a surface. Never register another canonical spelling of a surface,
    and never infer a surface from the names in old commits.
-4. Run the tests and open a pull request. The ID becomes usable with the
-   release that includes it.
+4. Run `cargo test --locked -p agent-run-registry` and open a pull request.
+   The ID becomes usable with the release that includes it.
 5. When a product is renamed or a source stops working, update the sources
    in a pull request and keep the ID. An ID that published Runs name stays
    registered. Removing any other ID also removes or revises the hints that
@@ -157,8 +159,8 @@ that resells it.
    or that published records name, becomes a local registration with its
    source; it is never mapped to another model. Review the aliases whose
    target disappears.
-4. Run the tests and open a pull request. The ID becomes usable with the
-   release that includes it.
+4. Run `cargo test --locked -p agent-run-registry` and open a pull request.
+   The ID becomes usable with the release that includes it.
 
 Data source: [models.dev](https://github.com/anomalyco/models.dev) (MIT).
 

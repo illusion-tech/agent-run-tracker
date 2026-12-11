@@ -66,8 +66,10 @@ Do not replace an existing executable without permission.
 
 ## Start or resume
 
-Set the quoted variables in each command to verified values. Use the actual
-harness and entry point. For Claude Code, `--harness-version` is the engine
+Set the quoted variables in each command to verified values. Use the
+registered ID of the actual harness and entry point: `art run start` refuses
+any other value and names candidates only, which you verify before choosing
+one. For Claude Code, `--harness-version` is the engine
 version: the `version` of the latest record in this session's transcript
 that names one, read before `art run start`. It is not the Desktop app
 version, and `claude --version` reports the installed CLI, which may differ
