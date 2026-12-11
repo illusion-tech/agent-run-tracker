@@ -108,8 +108,8 @@ data repository (architecture section 6.2, one source per anchor).
   `api_error` is written once, after the engine gives up. An OTel request
   is therefore one call that the engine completed or gave up on, never an
   attempt. The same session imported from its transcript counts more
-  requests: the transcript also publishes unanswered attempts (section
-  1.2).
+  requests: the transcript also publishes unanswered attempts
+  ([Claude Code session transcript](claude_code_transcript.md), completion).
 - **Requests without an ID**: an `api_request` or `api_error` that states
   neither `request_id` nor `client_request_id` cannot be identified across
   imports. It is not published, the diagnostics count it, and the import
