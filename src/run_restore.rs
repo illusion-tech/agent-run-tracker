@@ -5,6 +5,7 @@ use std::path::Path;
 use agent_run_tracker::config::UserConfig;
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
+use agent_run_tracker::rules::harness_violation;
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -42,6 +43,9 @@ pub(super) fn restore(
     ended_at_ms: i64,
 ) -> Result<(), CliError> {
     let id = identity.run_id.clone();
+    if let Some(violation) = harness_violation(&identity.harness_id) {
+        return Err(CliError::Validation(violation.to_string()));
+    }
     validate_run_id(&id).map_err(CliError::Validation)?;
     if let Some(parent) = &identity.parent_run_id {
         validate_run_id(parent).map_err(CliError::Validation)?;

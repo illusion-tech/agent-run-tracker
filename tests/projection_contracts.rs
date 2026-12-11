@@ -43,7 +43,7 @@ fn started(run: &str) -> EventEnvelope {
             session_id: format!("sess_{run}"),
             task_id: Some("t".to_owned()),
             role: RunRole::Implementation,
-            harness_id: "demo/test/cli".to_owned(),
+            harness_id: "openai/codex/cli".to_owned(),
             harness_version: "0".to_owned(),
             base_oid: None,
             service_tier: None,

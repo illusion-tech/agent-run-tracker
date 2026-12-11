@@ -88,6 +88,11 @@ fn reports_name_canonical_models_while_records_keep_upstream_names() {
         .collect();
     assert_eq!(found, expected);
     assert_eq!(global.unregistered_models, ["codex-auto-review"]);
+    // `art report doctor` lists it as a model to register.
+    assert_eq!(
+        db.doctor_report().unwrap().unregistered_models,
+        ["codex-auto-review"]
+    );
 }
 
 /// A provider-qualified name, or one that is not ASCII, passes every

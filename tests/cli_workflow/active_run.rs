@@ -54,7 +54,7 @@ impl Workspace {
             &[
                 "start",
                 "--harness",
-                "demo/test/cli",
+                "openai/codex/cli",
                 "--task",
                 task,
                 "--year-month",
@@ -121,7 +121,13 @@ fn invalid_months_are_rejected_before_creating_or_changing_a_run() {
     ] {
         rejected(w.run(
             &w.tree,
-            &["start", "--harness", "demo/test/cli", "--year-month", month],
+            &[
+                "start",
+                "--harness",
+                "openai/codex/cli",
+                "--year-month",
+                month,
+            ],
         ));
         assert!(!w.pointer().exists() && !w.data.exists());
     }
@@ -1085,7 +1091,7 @@ fn a_prepared_append_requires_the_unchanged_original_even_for_duplicates() {
         },
         ..start.clone()
     };
-    let other = original.replace("demo/test/cli", "demo/test/new");
+    let other = original.replace("openai/codex/cli", "openai/codex/web");
     assert_ne!(original, other);
     assert_eq!(original.len(), other.len());
     let repo = DataRepo::new(&w.data);
@@ -1270,7 +1276,7 @@ fn a_git_dir_whose_name_ends_in_a_space_keeps_its_own_run() {
             "run",
             "start",
             "--harness",
-            "demo/test/cli",
+            "openai/codex/cli",
             "--task",
             "two",
             "--year-month",

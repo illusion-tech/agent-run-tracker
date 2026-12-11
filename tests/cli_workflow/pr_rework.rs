@@ -332,7 +332,7 @@ fn namespaced_keys_read_legacy_prs_and_round_trip_tasks_and_runs() {
     run(&[
         "--json", "sync", "task", "--issue", "7", "--task", "issue#7",
     ]);
-    run(&["--json", "run", "start", "--harness", "demo/test/cli"]);
+    run(&["--json", "run", "start", "--harness", "openai/codex/cli"]);
     run(&["--json", "run", "end", "--status", "succeeded"]);
     assert_eq!(run(&["--json", "validate"])["files_checked"], 3);
     run(&["--json", "sync", "rebuild"]);
@@ -358,7 +358,7 @@ fn a_repository_named_runs_keeps_its_events_out_of_the_parent_index() {
             "run",
             "start",
             "--harness",
-            "demo/test/cli",
+            "openai/codex/cli",
             "--task",
             "C",
         ],
@@ -410,7 +410,14 @@ fn section_links_to_a_data_repo_archive_survive_reads_and_backfill() {
     art(&root, &["sync", "task", "--task", "P", "--issue", "13"]);
     art(
         &root,
-        &["run", "start", "--harness", "demo/test/cli", "--task", "P"],
+        &[
+            "run",
+            "start",
+            "--harness",
+            "openai/codex/cli",
+            "--task",
+            "P",
+        ],
     );
     art(&root, &["run", "end", "--status", "succeeded"]);
     let validation = json_in(&root, "demo", &["--json", "validate"]);
@@ -582,7 +589,7 @@ fn empty_overlapping_run_and_task_archives_refuse_creation() {
     symlink(&child, repo.join("tasks")).unwrap();
     symlink(&parent, repo.join("runs")).unwrap();
     for args in [
-        &["run", "start", "--harness", "demo/test/cli"][..],
+        &["run", "start", "--harness", "openai/codex/cli"][..],
         &["sync", "task", "--task", "P", "--issue", "13"],
         &["validate"],
         &["report", "summary"],
@@ -627,7 +634,7 @@ fn selected_archive_reports_do_not_require_access_to_other_repositories() {
             "run",
             "start",
             "--harness",
-            "demo/test/cli",
+            "openai/codex/cli",
             "--task",
             "P",
         ],
@@ -712,7 +719,7 @@ fn section_aliases_preserve_the_parent_and_child_records() {
             "run",
             "start",
             "--harness",
-            "demo/test/cli",
+            "openai/codex/cli",
             "--task",
             "P",
         ],
@@ -998,7 +1005,7 @@ fn invalid_repo_components_are_rejected_before_writes() {
         for args in [
             pr.as_slice(),
             &["sync", "task", "--issue", "1", "--task", "issue#1"],
-            &["run", "start", "--harness", "demo/test/cli"],
+            &["run", "start", "--harness", "openai/codex/cli"],
         ] {
             let out = command_in(&root, key, args);
             assert!(!out.status.success(), "{key} {args:?}: {out:?}");
