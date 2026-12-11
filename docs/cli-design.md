@@ -307,7 +307,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 - `art ingest codex --file <PATH> [--run <RUN_ID>] [--execution-id <ID>] [--producer-id <ID>] [--counter-start <STR>] [--source-anchor <ID>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]`
 - `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
-  - `--since-ms` and `--until-ms` select requests by their start point, both inclusive; replies, tools and their results follow the start. Preview and import report `pending_requests` and `pending_tools`, the selected requests and tools not yet published ([Range import](sources/claude_code_transcript.md#range-import)). Step bounds are rejected.
+  - `--since-ms` and `--until-ms` select requests by their start point, both inclusive; replies, tools and their results follow the start. Preview and import report `pending_requests` and `pending_tools`, the selected requests and tools not yet published ([Range import](sources/ranges.md)). Step bounds are rejected.
 - `art ingest claude-code-otel --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <SESSION_ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
   - Reads a file of OTLP/JSON log lines that a local receiver wrote. `--source-anchor` names the `session.id` to import and is required when the file holds several sessions. Bounds select requests by their `event.timestamp`; a tool follows the request it names. Preview and import report `pending_tools` and the diagnostics `skipped_signal_lines`, `suspected_lost_events`, `unidentified_requests` and `orphan_tools` ([Claude Code OTel logs](sources/claude_code_otlp.md)).
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]`
@@ -334,7 +334,7 @@ events can succeed. Desktop supports inclusive ordinal bounds and
 `--finalize`. The CLI format rejects these options and uses `--execution-id`
 and `--counter-start`. Antigravity uses step/time bounds. Claude Code uses
 inclusive time bounds on the start of each request; see
-[Range import](sources/claude_code_transcript.md#range-import). MiniMax Code uses inclusive time
+[Range import](sources/ranges.md). MiniMax Code uses inclusive time
 bounds on the creation time of each request. ZCode uses inclusive time
 bounds on the start of each turn.
 See [Desktop import and replay](sources/codex_desktop_jsonl.md) for the range,

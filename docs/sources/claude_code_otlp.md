@@ -184,8 +184,8 @@ show the same agreement before the source supports it.
 
 ## Ranges
 
-`--since-ms` and `--until-ms` apply as for the transcript, and preview and
-import apply them alike. The unit is a request with every tool whose
+`--since-ms` and `--until-ms` apply as for every source ([Range
+import](ranges.md)). The unit is a request with every tool whose
 `request_id` names it. Its start point is the request's `event.timestamp`.
 A tool follows its request whatever its own time. Two states of a tool
 without its request are kept apart:
@@ -204,8 +204,8 @@ without its request are kept apart:
   unpublished, the diagnostics name it, and its Run still has
   `otel_delivery_unconfirmed`.
 
-As for the transcript, the whole session is read and only the selection is
-written. Adjacent Runs of one session use bounds that do not overlap.
+The whole session is read and only the selection is written, as for every
+source ([Range import](ranges.md)).
 
 ## Coverage proof
 
