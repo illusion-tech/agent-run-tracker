@@ -73,7 +73,10 @@ one. For Claude Code, `--harness-version` is the engine
 version: the `version` of the latest record in this session's transcript
 that names one, read before `art run start`. It is not the Desktop app
 version, and `claude --version` reports the installed CLI, which may differ
-from the engine of a Desktop session. Omit `--harness-version` if unknown and `--task` if
+from the engine of a Desktop session. For ZCode it is the core version that
+wrote the session, such as `0.18.4`: the `version` of the session's row in
+the session store, and not the Desktop app version. An import never fills it
+in from the store. Omit `--harness-version` if unknown and `--task` if
 unassigned. Choose `implementation`, `review`, `research`, `verification` or
 `triage` for `$role`.
 
@@ -91,6 +94,8 @@ unassigned. Choose `implementation`, `review`, `research`, `verification` or
    first request, which comes before `art run start`: the time of the prompt
    that began the task, or, when one prompt serves several tasks, the
    verified start of the task's first request.
+   For ZCode, it is the start of the task's first turn, the time of the
+   prompt that began it: a range selects whole turns.
    Start once and verify the returned ID and destination against the active run.
 
 ```sh
