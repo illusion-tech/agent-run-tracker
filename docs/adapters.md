@@ -20,7 +20,10 @@ command reference is
 | [`zcode_session_store`](sources/zcode_session_store.md) | `zcode-session-store-0.1` | The usage tables of the ZCode session store, `db.sqlite` | `art ingest zcode` | `--since-ms` / `--until-ms` by the start of each turn |
 
 `art ingest inspect` takes the same command and options and previews an
-import without writing.
+import without writing. `tests/source_pages.rs` checks the table against
+the code: every source under `src/adapters` has its page, the title of the
+page states the adapter version of the code, and the table names the
+source with that version.
 
 ## Rules that hold for every source
 
