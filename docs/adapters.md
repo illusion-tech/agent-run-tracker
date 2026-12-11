@@ -1032,9 +1032,16 @@ such as a child that ended before it sent one, publishes nothing.
   `tool_duration_exceeds_span`. The wait itself is not published: preview
   and import report the time `AskUserQuestion` calls waited for an answer
   as `question_wait_ms`, which a caller may declare with
-  `art run end --known-wait-ms`. A permission prompt leaves no mark at all,
-  `approval_status` being `none` on every measured call, so permission
-  waits are neither reported nor mapped.
+  `art run end --known-wait-ms`. A permission prompt is not labelled
+  either. The engine measures the wait and sends it with the tool
+  result, but stores neither: while the call waits, `approval_status`
+  reads `requested` and then `allowed`, and the write that completes
+  the call sets it back to `none`, so it is `none` on every completed
+  call. The wait stays in the span of the row, where nothing tells it
+  from a wait for a free slot. In the check one call, issued 4 ms after
+  an approved call and with no prompt of its own, waited 15.6 s beside
+  that call's 15.5 s. Permission waits are therefore neither reported
+  nor mapped. A refusal is kept: the call ends with `permission_denied`.
 - **Tool category**: a name with the prefix `mcp__` is a tool of an MCP
   server whatever its scope, and so is a name without the prefix and
   without a `side_effect_scope`, such as `webReader` and `analyze_image`,
