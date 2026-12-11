@@ -24,8 +24,16 @@ are described on their GitHub Release pages.
   (`art/<dataset>/task-<number>` or `art/<dataset>/<run_id>`) and opens or
   reuses its pull request, and `--auto-merge` turns on auto-merge for the
   pushed commit, with `--merge-method` where no merge queue decides.
+  The remote heads are fixed before any file is read, so a publication
+  that lands in between makes the older one fail instead of being
+  replaced, and records that the branch of the unit holds and the data
+  repository lacks stop the publication (`unit_branch_ahead`). A section
+  linked to an archive publishes at the path Git tracks. The report gives
+  the auto-merge and merge queue state that the forge reports, and an
+  error after the push keeps the branch, commit and pull request it knows.
   `--dry-run` lists the files and their differences without any Git write.
-  `git` and `gh` use the login the user already has; ART reads no token.
+  `git` and `gh` use the login the user already has, every `gh` call names
+  the host of the remote, and ART reads no token.
 
 ## 0.5.0
 

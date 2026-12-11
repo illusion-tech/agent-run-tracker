@@ -787,7 +787,9 @@ publish; a project that does not share its records never calls it.
   links it, shared Runs included, with the PR and task records whose
   `task_id` names it; a Run selects its file. Every selected Run must have
   ended and link a work item. Each file is read once, and those bytes are
-  compared, checked and committed.
+  compared, checked and committed. A file is checked at its path through
+  the layout, and compared and committed at the path Git tracks, which
+  differs where a section links to an archive.
 - **The working tree stays.** Several agents may write to one data
   repository, which also holds records not yet published, so publishing
   never changes its branch, index or files. It fetches the baseline branch
@@ -802,12 +804,25 @@ publish; a project that does not share its records never calls it.
   checks that the data repository's CI runs, and a rewritten record stops
   it before anything is pushed.
 - **One branch per unit.** Through a pull request, a unit always uses the
-  same branch, replaced with a lease on the head that was read just before,
-  and the open pull request of that branch is reused. Auto-merge is turned
-  on for the commit that was pushed, so a later push is never merged
-  unseen.
+  same branch, and the open pull request of that branch is reused. Its head
+  is fetched before any file is read and is the lease of the push, so a
+  publication that lands in between makes the older push fail instead of
+  being replaced. Whatever the branch changed since it left the baseline
+  must survive: its Run files must be extended by the files published now,
+  and its other files must be in the baseline already, so records pushed
+  from another clone are never dropped. A branch that already holds the
+  files is not pushed again.
+- **Auto-merge.** It is turned on only while the head of the pull request
+  is the commit of the publication. Once on, it stays on for later pushes
+  of anyone with write access, so later publications of the unit merge
+  too once their checks pass; the report gives the state the forge
+  reports, not the one requested.
+- **Errors after the push.** Once a commit is pushed, a failure keeps the
+  report of what was done, and says when whether a pull request is open is
+  not known.
 - **No credentials in ART.** `git` pushes and `gh`, behind the `Forge`
   interface, opens pull requests and turns on auto-merge, each with the
-  login the user already has. A dry run fetches nothing and writes nothing,
+  login the user already has; every `gh` call names the host of the
+  remote. A dry run fetches nothing and writes nothing,
   locally or remotely; it compares with the remote-tracking branch and says
   whether the remote has moved since.
