@@ -75,8 +75,11 @@ that names one, read before `art run start`. It is not the Desktop app
 version, and `claude --version` reports the installed CLI, which may differ
 from the engine of a Desktop session. For ZCode it is the core version that
 wrote the session, such as `0.18.4`: the `version` of the session's row in
-the session store, and not the Desktop app version. An import never fills it
-in from the store. Omit `--harness-version` if unknown. Choose
+the session store, and not the Desktop app version. For OpenCode it is the
+version that wrote the session, such as `2.4.6`: the `version` of the
+session's row in the session store, and not the installed CLI version. An
+import never fills it in from the store. Omit `--harness-version` if
+unknown. Choose
 `implementation`, `review`, `research`, `verification` or `triage` for
 `$role`.
 
@@ -106,6 +109,8 @@ batch of small issues, all link to that Run.
    verified start of the task's first request.
    For ZCode, it is the start of the task's first turn, the time of the
    prompt that began it: a range selects whole turns.
+   For OpenCode, it is the `seq` of the task's first message in the
+   session store: a range selects whole messages by `seq`.
    Start once and verify the returned ID and destination against the active run.
 
 ```sh

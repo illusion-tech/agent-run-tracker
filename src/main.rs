@@ -21,7 +21,9 @@ use serde_json::json;
 use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
-use agent_run_tracker::adapters::{antigravity, claude_code, claude_otlp, codex, mcode, zcode};
+use agent_run_tracker::adapters::{
+    antigravity, claude_code, claude_otlp, codex, mcode, opencode, zcode,
+};
 use agent_run_tracker::baseline::check_against_base;
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
@@ -311,6 +313,7 @@ enum CliAdapterKind {
     Antigravity,
     Mcode,
     Zcode,
+    Opencode,
 }
 
 #[derive(Subcommand)]
@@ -623,6 +626,31 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 OpenCode 本地会话库（`<data-dir>/opencode.db`，只读打开）并幂等追加到对应 Run 文件。
+    Opencode {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
+        #[arg(long)]
+        producer_id: Option<String>,
+        /// 要导入的会话 ID（`ses_…`）。会话库存有用户的所有会话，必填；只发布其摘要。
+        #[arg(long)]
+        source_anchor: Option<String>,
+        /// 可选：按消息 `seq` 筛选 `>= from_seq` 的消息（含边界），其工具调用随消息走。
+        #[arg(long)]
+        from_seq: Option<u64>,
+        /// 可选：按消息 `seq` 筛选 `<= to_seq` 的消息（含边界）。
+        #[arg(long)]
+        to_seq: Option<u64>,
+        /// 仅用于已停止发送请求的会话：按现状发布在途消息与仍在运行的工具（后者按未知状态、不带时间落盘）。
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
     /// 只解析与脱敏预检，不落盘（dry-run）。
     Inspect {
         #[arg(value_enum)]
@@ -653,6 +681,12 @@ enum IngestCommand {
         /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
         #[arg(long)]
         to_step: Option<u64>,
+        /// 可选：OpenCode 适配器按消息 `seq` 筛选 `>= from_seq` 的消息（含边界）。
+        #[arg(long)]
+        from_seq: Option<u64>,
+        /// 可选：OpenCode 适配器按消息 `seq` 筛选 `<= to_seq` 的消息（含边界）。
+        #[arg(long)]
+        to_seq: Option<u64>,
         /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `>= since_ms` 的请求。
         #[arg(long)]
         since_ms: Option<i64>,
@@ -1686,6 +1720,8 @@ struct IngestResult<'a> {
     otel: Option<&'a claude_otlp::Diagnostics>,
     #[serde(flatten)]
     zcode: Option<&'a zcode::Diagnostics>,
+    #[serde(flatten)]
+    opencode: Option<&'a opencode::Diagnostics>,
 }
 
 /// 一次解析发布的记录条数：请求、顶层工具与编排子调用。
@@ -1747,6 +1783,15 @@ fn print_zcode_diagnostics(diag: &zcode::Diagnostics) {
     println!("  question wait ms  : {:?}", diag.question_wait_ms);
 }
 
+/// Selected messages and calls that an OpenCode import left unpublished.
+fn print_opencode_diagnostics(diag: &opencode::Diagnostics) {
+    println!("  pending messages  : {}", diag.pending_messages);
+    println!("  pending tools     : {}", diag.pending_tools);
+    if diag.subagent_session {
+        println!("  subagent session  : its Run names its parent through `art run start --parent`");
+    }
+}
+
 fn print_codex_diagnostics(diag: &codex::Diagnostics) {
     println!("  source    : {}", diag.source.unwrap_or("empty"));
     if let (Some(first), Some(last)) = (diag.first_ordinal, diag.last_ordinal) {
@@ -1769,6 +1814,8 @@ struct Selection {
     to_ordinal: Option<u64>,
     from_step: Option<u64>,
     to_step: Option<u64>,
+    from_seq: Option<u64>,
+    to_seq: Option<u64>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     finalize: bool,
@@ -1802,6 +1849,7 @@ struct SourceOutput {
     otel: Option<claude_otlp::Diagnostics>,
     mcode: Option<mcode::Pending>,
     zcode: Option<zcode::Diagnostics>,
+    opencode: Option<opencode::Diagnostics>,
 }
 
 impl CliAdapterKind {
@@ -1813,6 +1861,7 @@ impl CliAdapterKind {
             Self::Antigravity => "antigravity",
             Self::Mcode => "mcode",
             Self::Zcode => "zcode",
+            Self::Opencode => "opencode",
         }
     }
 }
@@ -1848,6 +1897,7 @@ fn read_source(
                 otel: None,
                 mcode: None,
                 zcode: None,
+                opencode: None,
             })
         }
         CliAdapterKind::ClaudeCode => {
@@ -1870,6 +1920,7 @@ fn read_source(
                 otel: None,
                 mcode: None,
                 zcode: None,
+                opencode: None,
             })
         }
         CliAdapterKind::ClaudeCodeOtel => {
@@ -1892,6 +1943,7 @@ fn read_source(
                 otel: Some(parsed.diagnostics),
                 mcode: None,
                 zcode: None,
+                opencode: None,
             })
         }
         CliAdapterKind::Antigravity => {
@@ -1920,6 +1972,7 @@ fn read_source(
                 otel: None,
                 mcode: None,
                 zcode: None,
+                opencode: None,
             })
         }
         CliAdapterKind::Mcode => {
@@ -1947,6 +2000,7 @@ fn read_source(
                 otel: None,
                 mcode: Some(parsed.pending),
                 zcode: None,
+                opencode: None,
             })
         }
         CliAdapterKind::Zcode => {
@@ -1973,6 +2027,34 @@ fn read_source(
                 otel: None,
                 mcode: None,
                 zcode: Some(parsed.diagnostics),
+                opencode: None,
+            })
+        }
+        CliAdapterKind::Opencode => {
+            // Open first: an unreadable file is a runtime error before any
+            // check of the store.
+            fs::File::open(log.file)
+                .map_err(|err| format!("无法打开 OpenCode 会话库 ({})", err.kind()))?;
+            let parsed = opencode::parse(
+                run_id,
+                producer_id,
+                log.source_anchor,
+                log.file,
+                &opencode::OcFilter {
+                    from_seq: selection.from_seq,
+                    to_seq: selection.to_seq,
+                    finalize: selection.finalize,
+                },
+            )
+            .map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                events: parsed.events,
+                codex: None,
+                pending: None,
+                otel: None,
+                mcode: None,
+                zcode: None,
+                opencode: Some(parsed.diagnostics),
             })
         }
     }
@@ -2001,6 +2083,7 @@ fn ingest_log(
         otel,
         mcode,
         zcode,
+        opencode,
     } = read_source(&log, run_id, &effective_producer_id, true)?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
@@ -2054,6 +2137,7 @@ fn ingest_log(
                 claude: pending.as_ref(),
                 otel: otel.as_ref(),
                 zcode: zcode.as_ref(),
+                opencode: opencode.as_ref(),
             })
         );
     } else if !cli.quiet {
@@ -2065,6 +2149,9 @@ fn ingest_log(
         }
         if let Some(diagnostics) = &zcode {
             print_zcode_diagnostics(diagnostics);
+        }
+        if let Some(diagnostics) = &opencode {
+            print_opencode_diagnostics(diagnostics);
         }
         if stats.skipped_duplicates > 0 {
             println!(
@@ -2253,6 +2340,32 @@ fn handle_ingest(
             ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
+        IngestCommand::Opencode {
+            file,
+            run,
+            producer_id,
+            source_anchor,
+            from_seq,
+            to_seq,
+            finalize,
+            year_month,
+        } => {
+            let log = SourceLog {
+                adapter: CliAdapterKind::Opencode,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    from_seq,
+                    to_seq,
+                    finalize,
+                    ..Selection::default()
+                },
+            };
+            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+        }
+
         IngestCommand::Inspect {
             adapter,
             file,
@@ -2265,6 +2378,8 @@ fn handle_ingest(
             to_ordinal,
             from_step,
             to_step,
+            from_seq,
+            to_seq,
             since_ms,
             until_ms,
             finalize,
@@ -2305,6 +2420,16 @@ fn handle_ingest(
                         "ZCode 请用 --since-ms 和 --until-ms".into(),
                     ));
                 }
+                CliAdapterKind::Opencode
+                    if from_step.is_some()
+                        || to_step.is_some()
+                        || since_ms.is_some()
+                        || until_ms.is_some() =>
+                {
+                    return Err(CliError::Validation(
+                        "OpenCode 请用 --from-seq 和 --to-seq".into(),
+                    ));
+                }
                 _ => {}
             }
             let log = SourceLog {
@@ -2318,6 +2443,8 @@ fn handle_ingest(
                     to_ordinal,
                     from_step,
                     to_step,
+                    from_seq,
+                    to_seq,
                     since_ms,
                     until_ms,
                     finalize,
@@ -2330,6 +2457,7 @@ fn handle_ingest(
                 otel,
                 mcode,
                 zcode,
+                opencode,
             } = read_source(&log, &run, &producer_id, false)?;
             let mut violations = Vec::new();
             for ev in &events {
@@ -2363,6 +2491,7 @@ fn handle_ingest(
                         claude: pending.as_ref(),
                         otel: otel.as_ref(),
                         zcode: zcode.as_ref(),
+                        opencode: opencode.as_ref(),
                     })
                 );
             } else {
@@ -2384,6 +2513,9 @@ fn handle_ingest(
                 }
                 if let Some(diagnostics) = &zcode {
                     print_zcode_diagnostics(diagnostics);
+                }
+                if let Some(diagnostics) = &opencode {
+                    print_opencode_diagnostics(diagnostics);
                 }
                 if violations.is_empty() {
                     println!("  redaction : PASS (0 violations)");

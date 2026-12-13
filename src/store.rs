@@ -557,16 +557,17 @@ impl TelemetryDb {
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
                         UNION
                         -- A session transcript does not record every API call
-                        -- of the process, and a ZCode session store does not
-                        -- prove that it holds every request: their requests
-                        -- are exact, the usage of the Run is only a lower
-                        -- bound.
+                        -- of the process, and a ZCode or OpenCode session
+                        -- store does not prove that it holds every request:
+                        -- their requests are exact, the usage of the Run is
+                        -- only a lower bound.
                         SELECT DISTINCT run_id, 'transcript_unrecorded_calls'
                         FROM projected_requests
                         WHERE source IN (
                             'claude_code_transcript',
                             'minimax_code_session_jsonl',
-                            'zcode_session_store'
+                            'zcode_session_store',
+                            'opencode_session_store'
                         )
                         UNION
                         -- Nothing in an OTel log proves that every exported

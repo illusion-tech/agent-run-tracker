@@ -273,6 +273,36 @@ pub fn zcode_store(dir: &Path, more: &str) -> PathBuf {
     path
 }
 
+/// The SQL of the synthetic OpenCode session store of
+/// `tests/fixtures/opencode-session/`, by file name.
+pub fn opencode_sql(name: &str) -> &'static str {
+    match name {
+        "schema.sql" => include_str!("../fixtures/opencode-session/schema.sql"),
+        "rows.sql" => include_str!("../fixtures/opencode-session/rows.sql"),
+        "msg-settled.sql" => include_str!("../fixtures/opencode-session/msg-settled.sql"),
+        "call-ended.sql" => include_str!("../fixtures/opencode-session/call-ended.sql"),
+        other => panic!("no SQL file `{other}` in the OpenCode fixture"),
+    }
+}
+
+/// Build the synthetic OpenCode session store in `dir` from its schema and
+/// its rows, run `more` SQL after them, and give its path. The store is
+/// closed before the path is returned.
+pub fn opencode_store(dir: &Path, more: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("opencode.db");
+    let _ = std::fs::remove_file(&path);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(opencode_sql("schema.sql"))
+        .unwrap();
+    connection.execute_batch(opencode_sql("rows.sql")).unwrap();
+    if !more.is_empty() {
+        connection.execute_batch(more).unwrap();
+    }
+    path
+}
+
 /// Keeps a file unreadable for every other opener until dropped: a denied
 /// permission on Unix, an exclusive share mode on Windows. `effective`
 /// tells whether the platform enforces it, which it does not for root.

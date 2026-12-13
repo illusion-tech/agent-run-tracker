@@ -25,6 +25,8 @@ pub const ANTIGRAVITY: &str = "antigravity_transcript";
 pub const MCODE_SESSION: &str = "minimax_code_session_jsonl";
 /// ZCode 本地会话库（`<data-dir>/db/db.sqlite`）的用量表。
 pub const ZCODE_SESSION: &str = "zcode_session_store";
+/// OpenCode 本地会话库（`opencode.db`）的会话、消息与 part。
+pub const OPENCODE_SESSION: &str = "opencode_session_store";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
@@ -242,6 +244,17 @@ pub enum ZcodePart {
     Tool,
 }
 
+/// OpenCode 会话库中的一条记录：一次模型回复或一次工具调用。
+/// 记录只由上游自己的 ID 锚定，见 [`RecordKey::Opencode`]：会话 anchor 与承载记录的
+/// 消息都不再参与工具的身份，fork 继承的历史因此仍是同一条记录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpencodePart {
+    /// 一次模型回复，由消息 ID 锚定。
+    Request,
+    /// 一次工具调用，由调用 ID 锚定。
+    Tool,
+}
+
 /// Lifecycle records that ART itself writes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ArtCliEvent {
@@ -290,6 +303,14 @@ pub enum RecordKey {
     Zcode {
         native_id: String,
         part: ZcodePart,
+    },
+    /// A record of an OpenCode session store, keyed by its upstream ID alone:
+    /// a request by its message ID, a tool call by its call ID. Neither the
+    /// session anchor nor the message that carries a tool takes part, so a
+    /// history a fork copied stays the same record.
+    Opencode {
+        native_id: String,
+        part: OpencodePart,
     },
     ArtCli {
         run: String,
@@ -356,6 +377,7 @@ impl RecordKey {
             Self::Antigravity { .. } => ANTIGRAVITY,
             Self::Mcode { .. } => MCODE_SESSION,
             Self::Zcode { .. } => ZCODE_SESSION,
+            Self::Opencode { .. } => OPENCODE_SESSION,
             Self::ArtCli { .. } => ART_CLI,
             Self::AnchorEvidence(_) => ANCHOR_EVIDENCE,
         }
@@ -370,10 +392,12 @@ impl RecordKey {
             // MCode 的身份只由上游稳定 ID 决定：会话 anchor 不参与，
             // fork 继承的历史与父会话才是同一条记录。
             // ZCode 同理：记录携带会话摘要，但摘要只是佐证，不参与身份。
+            // OpenCode 同理：fork 继承的历史与父会话才是同一条记录。
             Self::ClaudeTranscript(_)
             | Self::ClaudeOtlp(_)
             | Self::Mcode { .. }
             | Self::Zcode { .. }
+            | Self::Opencode { .. }
             | Self::ArtCli { .. }
             | Self::AnchorEvidence(_) => None,
         }
@@ -394,6 +418,7 @@ impl RecordKey {
             Self::Antigravity { part, .. } => *part == AntigravityPart::Request,
             Self::Mcode { part, .. } => *part == McodePart::Request,
             Self::Zcode { part, .. } => matches!(part, ZcodePart::Request { .. }),
+            Self::Opencode { part, .. } => *part == OpencodePart::Request,
             Self::ArtCli { .. } | Self::AnchorEvidence(_) => false,
         }
     }
@@ -485,6 +510,10 @@ impl RecordKey {
                     vec!["req".into(), escape(native_id), attempt_index.to_string()]
                 }
                 ZcodePart::Tool => vec!["tool".into(), escape(native_id)],
+            },
+            Self::Opencode { native_id, part } => match part {
+                OpencodePart::Request => vec!["req".into(), escape(native_id)],
+                OpencodePart::Tool => vec!["tool".into(), escape(native_id)],
             },
             Self::ArtCli { run, event } => match event {
                 ArtCliEvent::RunStarted => vec![run.clone(), "run_started".into()],
@@ -646,6 +675,17 @@ impl RecordKey {
                     part: ZcodePart::Tool,
                 },
                 _ => return Err(grammar(value, "req:<id>:<attempt>|tool:<id>")),
+            },
+            OPENCODE_SESSION => match segments.as_slice() {
+                ["req", id] => Self::Opencode {
+                    native_id: unescape(id)?,
+                    part: OpencodePart::Request,
+                },
+                ["tool", id] => Self::Opencode {
+                    native_id: unescape(id)?,
+                    part: OpencodePart::Tool,
+                },
+                _ => return Err(grammar(value, "req:<id>|tool:<id>")),
             },
             ART_CLI => match segments.as_slice() {
                 [run, "run_started"] => Self::ArtCli {
@@ -850,6 +890,14 @@ mod tests {
                 native_id: "call_fixture_0001".into(),
                 part: ZcodePart::Tool,
             },
+            RecordKey::Opencode {
+                native_id: "msg_fixture_0001".into(),
+                part: OpencodePart::Request,
+            },
+            RecordKey::Opencode {
+                native_id: "call_fixture_0001:%".into(),
+                part: OpencodePart::Tool,
+            },
             RecordKey::ArtCli {
                 run: run.clone(),
                 event: ArtCliEvent::TaskLinked {
@@ -917,6 +965,15 @@ mod tests {
             format!("{ZCODE_SESSION}:tool:E:1"),
             format!("{ZCODE_SESSION}:call:E"),
             format!("{ZCODE_SESSION}:req:E%3a:0"),
+            format!("{OPENCODE_SESSION}:req:"),
+            format!("{OPENCODE_SESSION}:tool:"),
+            format!("{OPENCODE_SESSION}:req:E:0"),
+            format!("{OPENCODE_SESSION}:req:E:tool:1"),
+            format!("{OPENCODE_SESSION}:tool:E:1"),
+            format!("{OPENCODE_SESSION}:call:E"),
+            format!("{OPENCODE_SESSION}:msg:E"),
+            format!("{OPENCODE_SESSION}:req:E%3a"),
+            OPENCODE_SESSION.to_owned(),
         ] {
             assert!(RecordKey::decode(&bad).is_err(), "{bad}");
         }

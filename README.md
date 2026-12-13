@@ -8,7 +8,7 @@ Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design
 
 - **Worktree-scoped CLI** with an active run in `<git-dir>/art/active-run.json`, optional user defaults, structured `--json` output and `--quiet` mode. See [configuration and exit codes](docs/cli-design.md) for command-specific behavior.
 - **Stable Run ID (`run_<26-char lowercase Crockford Base32 ULID>`)**: strictly enforces the 128-bit upper bound (`0`–`7` leading character) and 48-bit millisecond timestamp + 80-bit CSPRNG layout.
-- **Versioned harness adapters**: seven sources, Codex CLI and Codex Desktop, Claude Code transcripts and OTel logs, Antigravity, MiniMax Code and ZCode. The [adapter guide](docs/adapters.md) lists them with the adapter version of each and leads to the page of every source.
+- **Versioned harness adapters**: eight sources, Codex CLI and Codex Desktop, Claude Code transcripts and OTel logs, Antigravity, MiniMax Code, ZCode and OpenCode. The [adapter guide](docs/adapters.md) lists them with the adapter version of each and leads to the page of every source.
 - **Canonical model IDs in reports**: records keep the model name upstream wrote (`raw_model_id`); reports name each model by its canonical ID from the model registry, whichever harness reached it, and list unregistered models. See [architecture section 3.4](docs/architecture.md).
 - **Registered harness and model IDs**: the `agent-run-registry` crate holds the canonical harness IDs (`<publisher>/<product>/<surface>`) and model IDs (`<lab>/<model>`) for `art` and for every project that checks them. `run start` and `run restore` accept only a harness ID that the registry holds exactly, and `art validate` rejects a Run that names another. See [Harness and Model Registries](docs/registry.md).
 - **Deterministic Rebase SHA Backfill**: two-step `original_oid -> main_oid` mapping from the final queued PR head commit sequence; updates both `primary_author` and `contributing` links and fails closed on ambiguity/squash.
@@ -39,6 +39,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     antigravity            Import Antigravity transcript JSONL into the active/specified run
     mcode                  Import MiniMax Code session JSONL into the active/specified run
     zcode                  Import the usage tables of a ZCode session store into the active/specified run
+    opencode               Import the sessions of an OpenCode session store into the active/specified run
     inspect                Dry-run parse & redaction check without writing to disk
   sync
     pr                     Backfill PR -> main SHA mapping into prs/<bucket>/pr-<n>.json
