@@ -5,7 +5,7 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.5.2
 
 ### Highlights
 
@@ -25,8 +25,9 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
-- This release reads and writes the same data as 0.5.1. A Run that ended with
-  `missing_response_records` keeps that gap.
+- 0.5.2 reads and writes the same data as 0.5.1, so a data repository and
+  its writers can move to it one at a time, without converting any Run. A
+  Run that ended with `missing_response_records` keeps that gap.
 
 ## 0.5.1
 
