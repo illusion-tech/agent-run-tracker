@@ -315,7 +315,8 @@ reads, what its bounds select and what preview and import report.
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads an [Antigravity transcript](sources/antigravity_transcript.md).
 - `art ingest mcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads a [MiniMax Code session log](sources/minimax_code_session_jsonl.md).
 - `art ingest zcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads the usage tables of a [ZCode session store](sources/zcode_session_store.md); `--source-anchor` names the session and is required.
-- `art ingest inspect <codex|claude-code|claude-code-otel|antigravity|mcode|zcode> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
+- `art ingest opencode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-seq <N>] [--to-seq <M>] [--finalize] [--year-month <YYYY-MM>]` reads the sessions, messages and parts of an [OpenCode session store](sources/opencode_session_store.md); `--source-anchor` names the session and is required.
+- `art ingest inspect <codex|claude-code|claude-code-otel|antigravity|mcode|zcode|opencode> --file <PATH>` checks parsed events for redaction violations without appending them. Use the same range and finalization options for preview and import.
 
 Both Codex commands identify the `source`. A nonempty unrecognized or mixed
 log fails validation with exit code 2. A recognized log with no completed

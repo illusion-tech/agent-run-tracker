@@ -18,6 +18,8 @@ mod active_run;
 mod claude_range;
 #[path = "cli_workflow/codex_desktop.rs"]
 mod codex_desktop;
+#[path = "cli_workflow/opencode.rs"]
+mod opencode;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
 #[path = "cli_workflow/publish.rs"]

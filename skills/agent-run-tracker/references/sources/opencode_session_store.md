@@ -1,0 +1,25 @@
+# OpenCode session store
+
+`art ingest opencode` reads an OpenCode session store
+(`<data-dir>/opencode.db`), opened read-only. Select this Run by inclusive
+message bounds on `seq`: `--from-seq` is the `seq` of the task's first
+message, `--to-seq` that of its last. A message that is still streaming
+publishes nothing until it settles, so the totals of the Run stay lower
+bounds.
+
+For OpenCode, the source is the session store itself: one SQLite database
+that holds every session of the user, so keep the file private.
+`--source-anchor` names the session to import and is required; only its
+digest is published. A session that a parent started (a subagent session)
+imports into its own Run, started with `art run start --parent`. A message
+that is still streaming is counted in `pending_messages` and publishes
+nothing until it settles, so import the same range again later; add
+`--finalize` to both commands only after the session has ended.
+
+```sh
+art --json ingest inspect opencode --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
+```
+
+```sh
+art --json ingest opencode --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
+```

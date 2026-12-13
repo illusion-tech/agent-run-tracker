@@ -20,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT, MCODE_SESSION};
+use crate::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT, MCODE_SESSION, OPENCODE_SESSION};
 use crate::schema::NormalizedUsage;
 
 pub const INPUT: usize = 0;
@@ -90,7 +90,7 @@ impl Semantics {
 
     pub fn of(source: &str) -> Self {
         match source {
-            CLAUDE_TRANSCRIPT | CLAUDE_OTLP | MCODE_SESSION => Self {
+            CLAUDE_TRANSCRIPT | CLAUDE_OTLP | MCODE_SESSION | OPENCODE_SESSION => Self {
                 input: Input::Partition,
             },
             _ => Self::ANY,

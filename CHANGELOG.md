@@ -5,6 +5,24 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+### Highlights
+
+- **OpenCode session store** (#78). `art ingest opencode` and
+  `art ingest inspect opencode` read the sessions, messages and parts of
+  the session store that OpenCode keeps on the local machine
+  (`<data-dir>/opencode.db`), opened read-only in one read transaction,
+  for sessions written by OpenCode 2.0.0 or later. They publish one
+  request per assistant message and one tool call per call, keyed by the
+  upstream ID alone, and read the two part layouts of the store, the rows
+  of `session_part` and the inline `content[]` of older sessions. Usage
+  follows the partition semantics of `tokens.input`, the uncached input,
+  so `input_tokens` is the three input categories. A message publishes
+  once it settles, a call once it ends, and both under `--finalize`.
+  `--from-seq` and `--to-seq` select whole messages by `seq`. A Run with
+  OpenCode requests has the coverage gap `transcript_unrecorded_calls`.
+
 ## 0.5.2
 
 ### Highlights

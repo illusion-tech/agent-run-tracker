@@ -14,7 +14,8 @@ states what its unit is, where a unit starts and when a unit is pending:
 - [ZCode](zcode_session_store.md#ranges): a turn.
 
 [Antigravity](antigravity_transcript.md) selects request groups by step
-bounds or by time and [Codex Desktop](codex_desktop_jsonl.md) by ordinal, as
+bounds or by time, [Codex Desktop](codex_desktop_jsonl.md) by ordinal, and
+[OpenCode](opencode_session_store.md#ranges) by the `seq` of a message, as
 their pages state.
 
 ## Bounds

@@ -22,6 +22,7 @@ the source before the first preview.
 | `antigravity` | [Antigravity transcript JSONL](sources/antigravity_transcript.md) |
 | `mcode` | [MiniMax Code session log](sources/minimax_code_session_jsonl.md) |
 | `zcode` | [ZCode session store](sources/zcode_session_store.md) |
+| `opencode` | [OpenCode session store](sources/opencode_session_store.md) |
 
 ## Inspect before writing
 

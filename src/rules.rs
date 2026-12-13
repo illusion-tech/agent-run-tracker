@@ -16,8 +16,8 @@ use crate::adapters::codex::{
     desktop_request_identity, desktop_request_with_metadata, validate_desktop_usage_history,
 };
 use crate::identity::{
-    ArtCliEvent, Claim, DesktopRecord, McodePart, OtlpRecord, PublicAnchor, RecordKey,
-    TranscriptRecord, ZcodePart, retired_source,
+    ArtCliEvent, Claim, DesktopRecord, McodePart, OpencodePart, OtlpRecord, PublicAnchor,
+    RecordKey, TranscriptRecord, ZcodePart, retired_source,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -385,6 +385,11 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
             }
             ZcodePart::Tool => native == Some(native_id.as_str()) && message_id.is_none(),
         },
+        // OpenCode：请求由消息 ID 锚定，工具由自己的调用 ID 锚定；承载工具的
+        // 消息不参与工具的身份，因此不发布 native_message_id。
+        RecordKey::Opencode { native_id, .. } => {
+            native == Some(native_id.as_str()) && message_id.is_none()
+        }
         _ => return,
     };
     if !bound {
@@ -474,6 +479,11 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
         RecordKey::Zcode { part, .. } => match part {
             ZcodePart::Request { .. } => matches!(payload, EventPayload::RequestCompleted { .. }),
             ZcodePart::Tool => matches!(payload, EventPayload::ToolCallCompleted { .. }),
+        },
+        // 每种 OpenCode 记录只对应一种记录类别。
+        RecordKey::Opencode { part, .. } => match part {
+            OpencodePart::Request => matches!(payload, EventPayload::RequestCompleted { .. }),
+            OpencodePart::Tool => matches!(payload, EventPayload::ToolCallCompleted { .. }),
         },
         RecordKey::ArtCli { run: owner, event } => {
             owner == run
