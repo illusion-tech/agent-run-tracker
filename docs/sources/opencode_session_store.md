@@ -1,33 +1,34 @@
 # `opencode_session_store` (`src/adapters/opencode.rs`, `adapter_version = "opencode-session-store-0.1"`)
 The source is `opencode_session_store`: the session store that OpenCode
-keeps on the local machine. It is designed in #78.
+keeps on the local machine. It is designed in #78, whose measurement and
+design are revised by the source review of PR #79 against OpenCode v2.5.1.
 
 ## The store
 
 OpenCode keeps one SQLite database per user, `<data-dir>/opencode.db`, which
 the engine writes while a session runs. An import opens it read-only, in one
 read transaction, so that recognition and the records it publishes are one
-state of the store. One state is not a settled one: a message still
-streaming, or a call that has not ended, may still change (Completion). Two
-tables always hold what the adapter reads, and a third holds the parts of a
-session since the engine split them out:
+state of it. One state is not a settled one: a message still streaming, or a
+call that has not ended, may still change (Completion). Two tables always
+hold what the adapter reads, and a third holds the parts of a session since
+the engine split them out:
 
 | Table | One row is | Columns read |
 | --- | --- | --- |
-| `session_v2` | one session | `id`, `version` |
-| `session_message` | one message of a session | `id`, `type`, `seq`, `data`, of its `model.id`, `finish`, `rawFinish`, `error.type`, `cost`, `tokens` and `time` |
+| `session_v2` | one session | `id`, `parent_id`, `fork_session_id`, `fork_boundary`, `version` |
+| `session_message` | one message of a session | `id`, `type`, `seq`, `data`, of its `model.id`, `finish`, `error.type`, `tokens` and `time` |
 | `session_part` | one part of a message, when the session writes parts in rows | `message_id`, `type`, `data`, of its tool `id`, `name`, `state.status`, `state.error.type` and `time` |
 
 Times are milliseconds since the Unix epoch. Prompts, message text, tool
 arguments and results, titles, directories, `metadata`, `share_url`,
-`providerID` and error messages are columns or JSON members the adapter does
-not read, and never reach a record. The measured store of one machine holds
-two layouts of a message's parts, split by the engine version that wrote the
-session: sessions up to 2.1.4 hold them inline in the `content[]` of the
-message `data`, sessions from 2.4.1 hold them in `session_part` rows. The
-item shape is the same in both. A message with rows in `session_part` reads
-those; one without reads its inline `content[]`. The two never hold the same
-message.
+`providerID`, `cost` and error messages are columns or JSON members the
+adapter does not read, and never reach a record. The measured store of one
+machine holds two layouts of a message's parts, split by the engine version
+that wrote the session: sessions up to 2.1.4 hold them inline in the
+`content[]` of the message `data`, sessions from 2.4.1 hold them in
+`session_part` rows. The item shape is the same in both. A message with rows
+in `session_part` reads those; one without reads its inline `content[]`. The
+two never hold the same message.
 
 ## Recognition and engine
 
@@ -40,10 +41,8 @@ and hold the columns above. A file of the V1 message model of OpenCode 1.x
 other schemas and are refused the same way: only `opencode.db` is read.
 
 A row that cannot be read as this section maps it, such as a `data` column
-that is not JSON, a message ID or call ID that is empty, a count that is not
-a non-negative number, or a negative cost, fails before writes with
-`invalid_opencode_row`. A usage that contradicts itself, such as a reasoning
-count above its output, fails before writes with `opencode_usage_mismatch`.
+that is not JSON, a message ID or call ID that is empty, or a count that is
+not a non-negative number, fails before writes with `invalid_opencode_row`.
 
 The engine is named by `session_v2.version`, the version that wrote the
 session, such as `2.4.6`. A session row without a version fails before
@@ -66,17 +65,31 @@ session that started it, and its messages and tool calls are rows of that
 session, not of its parent's. Each session is imported into its own Run. The
 Run of a child names the Run of its parent through `art run start --parent`;
 nothing in a record states the relation. Preview and import report a session
-with a parent as `subagent_session`. A forked session names its origin in
-`fork_session_id`, which the adapter does not read: the history a fork
-copied holds the same message and call IDs, so it is the same record
-wherever it is imported, and a second import of it is refused as owned by
-another Run (`record_owned_by_other_run`).
+with a parent as `subagent_session`.
+
+A fork is a session of its own too: `fork_session_id` names the session it
+was forked from and `fork_boundary` names the message of that session the
+fork kept history through. The engine copies that history into the fork under
+**new message IDs**, keeping the original `seq`, times and `data`, while the
+tool calls it copies keep their original call IDs
+(`SessionProjector.projectFork`, OpenCode v2.5.1). A copied history therefore
+cannot be recognized by its identity, and importing it again would count its
+usage twice and rebind its calls' request links. A copied message is
+recognized by its ID: the engine builds it as the fork event's ID plus `_`
+and the copied `seq` (`SessionMessage.ID.fromEvent(event.id) + "_" + seq`),
+while a message the engine created itself is `msg_` plus an ascending
+identifier that holds no underscore. **Copied history is not published**: it
+belongs to the Run of the session it was copied from. Only the messages the
+fork adds of its own are published. Preview and import report a fork as
+`forked_session` and count the copied messages a selection holds as
+`copied_history`; a selection that holds only copied history publishes
+nothing.
 
 ## Mapping
 
 | Native evidence | Stored data |
 | --- | --- |
-| assistant message | One request, keyed by the message ID, which is also `native_event_id`; there is no `native_message_id`. `time.created` and `time.completed` are its start and end, and their difference is `request_latency_ms` (`Timing`). `model.id` is `raw_model_id`, as written; `model.providerID` is not read. `scope` is `run_self`, `metric_mode` is a delta, and there is no counter stream. `cost` is `cost_usd` with `cost_basis = sdk_estimated`, an estimate of the client. |
+| assistant message | One request, keyed by the message ID, which is also `native_event_id`; there is no `native_message_id`. `time.created` and `time.streamed` are its start and end, and their difference is `request_latency_ms` (`Timing`). `model.id` is `raw_model_id`, as written; `model.providerID` is not read. `scope` is `run_self`, `metric_mode` is a delta, and there is no counter stream. |
 | assistant message with `finish` `stop`, `tool-calls` or `length` | A request with status `succeeded`. |
 | assistant message with `finish` `error` and `error.type` `aborted` | A request with status `aborted`: the person interrupted the reply. |
 | assistant message with `finish` `error` and any other `error.type`, such as `provider.transport` | A request with status `failed`. The error message is not read. |
@@ -84,7 +97,7 @@ another Run (`record_owned_by_other_run`).
 | assistant message with a `finish` the contract does not name and no error | A request with status `incomplete` and the gap `unknown_request_status`. The engine stamps `stop`, `tool-calls`, `error` and `length`; no measured message is such. |
 | assistant message without `finish` | A request still running, or one the engine never settled: pending while the session may still grow, and under `--finalize` published with status `incomplete`, the gap `missing_request_end` and its start time only (Ranges). |
 | assistant message with `tokens` | The usage below. |
-| assistant message without `tokens`, such as one that ended in an error | Unknown usage (`gap_reason = "missing_usage"`): the engine stamps tokens once the reply completes, and a failed reply states none. |
+| assistant message whose `tokens` counts are all zero or absent | Unknown usage (`gap_reason = "missing_usage"`): the engine writes zero for every count a provider left out (`SessionUsage.tokens`), which states nothing. |
 | `tool` item, inline or in `session_part` | One tool call, keyed by its call ID, which is also `native_event_id` and `native_item_id`; `request_id` is the entity of the request of its message. `time.created` and `time.completed` are its start and end (`Timing`). `tool_name` as written, `attempt_count = 1`, since the engine writes no retry of a call. |
 | `tool` item with `state.status` `completed` | A call with status `succeeded`. |
 | `tool` item with `state.status` `error` and `state.error.type` `aborted` | A call with status `cancelled`. |
@@ -95,65 +108,96 @@ another Run (`record_owned_by_other_run`).
 
 - **Identity**: a record is keyed by its upstream ID alone, a request by its
   message ID and a tool call by its call ID. Neither the session anchor nor
-  the message that carries a call takes part. A history a fork copied
-  therefore stays one record (Session). An ID is one record in the whole
-  data repository: a record belongs to one Run only, and a record owned by
-  another Run is refused (`record_owned_by_other_run`). Records with the
-  same identity and the same content are one record; different content under
-  one identity fails before writes with `conflicting_record`.
-- **Usage**: `tokens.input` is the uncached input of the reply, disjoint
-  from `tokens.cache.read` and `tokens.cache.write`, so the source declares
-  the partition semantics of Claude Code and MiniMax Code
-  ([usage](../architecture.md)): `uncached_input_tokens` is `input`,
-  `cache_read_input_tokens` and `cache_write_input_tokens` keep their names,
-  and `input_tokens` is the three of them. `tokens.output` and
-  `tokens.reasoning` map to `output_tokens` and `reasoning_output_tokens`,
-  of which the latter is part of the former. A member the message does not
-  state stays unknown, and a count is never guessed. `raw_usage` holds the
-  token counts as above and numbers only: a member left out states nothing. The measurement below proves the
-  semantics on one provider: per session the message sums equal the token
-  rollups `session_v2` keeps, cache reads included, while `input` sums far
-  below the cache reads (3.2 M against 339 M in the largest session), which
-  cannot hold if `input` included them. The semantics of a provider whose
-  `input` includes its cache reads is an open question of #78 and unmeasured.
+  the message that carries a call takes part. A fork's copied history holds
+  new message IDs and is not published (Session), so nothing of it is
+  counted twice. An ID is one record in the whole data repository: a record
+  belongs to one Run only, and a record owned by another Run is refused
+  (`record_owned_by_other_run`). Records with the same identity and the same
+  content are one record; different content under one identity fails before
+  writes with `conflicting_record`.
+- **Usage**: only the output side of a reply is published. The engine stores
+  `tokens.output` as the **visible** output, the total minus the reasoning,
+  and `tokens.reasoning` beside it (`SessionUsage.tokens` of OpenCode v2.5.1
+  takes `Usage.visibleOutputTokens`). The two are disjoint components of the
+  total output, so `output_tokens` is their sum and
+  `reasoning_output_tokens` is `tokens.reasoning`, published when it is above
+  zero (a stored zero is the default of a count a provider left out). A
+  message that states only one of the two keeps the total unknown. The
+  regression of a reply whose reasoning exceeds its visible output, such as
+  `output = 2, reasoning = 8` under a total of 10, is a normal request.
+- **Input usage is not published**: the stored input counts are not always
+  the provider's metered usage. Before writing, the engine runs
+  `contextSizedTokens` (`SessionUsage.record` of OpenCode v2.5.1): when the
+  effective context size differs from the prompt, it adds the difference to
+  `input` or scales `input` and `cache` to fit. The official tests cover both
+  directions: a metered input of 240,000 stored as 120,000 (Anthropic server
+  fallback) and 60,000 stored as 250,000 (Google Interactions). The message
+  keeps no `contextTokens` flag, so neither an exact value nor a lower bound
+  is recoverable. `input_tokens`, `uncached_input_tokens`,
+  `cache_read_input_tokens` and `cache_write_input_tokens` therefore stay
+  unknown on every request of this source, each request declares the gap
+  `input_usage_unproven`, and the stored counts are kept in `raw_usage` as
+  numbers only, as evidence of what the store states and not as metered
+  usage. The output counts are not touched by that adjustment and are
+  published as above. The source declares no input semantics
+  ([usage](../architecture.md)).
+- **Cost is not published**: the engine writes `cost` either from what the
+  provider said it charged (`Usage.cost.source = "provider"`, an actual
+  charge) or from the model catalog's estimate, and the message keeps no
+  source flag (`SessionUsage.record`). A record therefore states no
+  `cost_usd` and no `cost_basis`, and no amount reaches `raw_usage`: an
+  actual charge must not pass as an estimate in a public record. A
+  recomputation from a price list is a later source version's work.
 - **Effort**: the three layers stay null. `model.variant` is `default` on
   every measured message and states no effort, and the store holds no
   service tier.
-- **Timing**: a request starts at `time.created` and ends at
-  `time.completed`; their difference is `request_latency_ms`. The end
-  stamps when the stream closes and can follow `time.streamed` by the
-  settlement of the reply; no measured message states an end before its
-  start. A call is dated by `time.created` and `time.completed`, which span
-  the call from its issue to its end, a wait for a free execution slot
-  included: unlike ZCode, the store states no execution start of its own,
-  and `ran` is the time the engine began running the call, which this
-  version does not read. A request without `time.completed`, or a call that
-  has not ended, publishes no end and no latency with the gap
-  `missing_timestamp`.
-- **Tool category**: the built-in tools record by name as for ZCode:
-  `shell` is `shell_exec`, `read` is `file_read`, `write`, `edit` and
-  `patch` are `file_write`, `grep`, `glob` and `list` are `search`,
-  `webfetch` and `websearch` are `web_fetch`, `subagent` and `task` are
-  `subagent_spawn`, and `skill` is `skill_load`. A name that carries `__`,
-  the shape in which the engine names a tool of an MCP server, records as
-  `mcp_call`; the naming of MCP tools is unmeasured on the machines of the
-  measurement below, which hold none. Any other name is `opencode_tool`.
+- **Timing**: a request starts at `time.created` and ends when the provider
+  response body ended, `time.streamed`, which the engine writes before it
+  settles the tools of the step (`SessionMessage.Assistant.time`). Their
+  difference is `request_latency_ms`. `time.completed` comes after the step
+  waited for its tools, captured a snapshot and published `Step.Ended`, so
+  it is not the latency of a model request: a reply that streamed in 10
+  seconds and then ran a tool for 120 states 130 seconds between `created`
+  and `completed`. `completed` only confirms that the message has settled
+  (Completion). A message without `time.streamed` publishes no end and no
+  latency, with the gap `missing_timestamp`. A tool call keeps its own span,
+  `time.created` to `time.completed`, which starts when the engine issued
+  the call and includes a wait for a free execution slot.
+- **Tool category**: the built-in tools record by name as for ZCode: `shell`
+  is `shell_exec`, `read` is `file_read`, `write`, `edit` and `patch` are
+  `file_write`, `grep`, `glob` and `list` are `search`, `webfetch` and
+  `websearch` are `web_fetch`, `subagent` and `task` are `subagent_spawn`,
+  and `skill` is `skill_load`. An MCP tool's name is the registry's effective
+  name, `<namespace>_<tool>` with a single underscore
+  (`McpTool.name`, `effectiveName`, OpenCode v2.5.1), such as the
+  `direct_echo` and `context_7_resolve_library_id` of the official tests; a
+  name in that shape that is neither built in nor of OpenCode's own
+  `opencode_` tool namespace records as `mcp_call`. Names of OpenCode's own
+  tool plugins, `opencode_` plus their name, and any other name outside the
+  built-in catalog record as `opencode_tool`. **What the store cannot prove**:
+  the tool item keeps only the effective name and drops the registry
+  namespace (`message-updater.ts` writes `id`, `name`, `state` and `time`; no
+  tool record of the measured store carries a namespace), so a custom plugin
+  tool whose own name holds underscores is indistinguishable from an MCP
+  call and is counted as one. The bound is over-count of `mcp_call`, never
+  under-count of the built-ins.
 - **Completion**: the parts of a message settle when the reply completes,
   but a call can outlive it: a message states its `finish` when the model
   stream ends, and its calls run afterwards. A call still `running` or
   `pending` is therefore pending even in a finalized message, and a message
-  without `finish` holds everything of it back (Ranges). A message is
-  published once, by the import that first sees it settled; a later import
-  of the same range publishes the calls that have ended since, and a replay
-  that changes nothing writes nothing.
+  without `finish` holds everything of it back (Ranges). `time.completed`
+  marks the message as settled for that judgement; it is not the request's
+  end (`Timing`). A message is published once, by the import that first sees
+  it settled; a later import of the same range publishes the calls that have
+  ended since, and a replay that changes nothing writes nothing.
 - **Coverage**: the store does not prove that it holds everything the
   engine counted: the token rollups of `session_v2` exceed the sums of the
   message rows in the measured sessions that were still running, and
   nothing states that a session holds every request the engine sent. A Run
   with OpenCode requests therefore has the coverage gap
   `transcript_unrecorded_calls`, as a Run of a session transcript, of
-  MiniMax Code or of ZCode: each request keeps its exact usage and latency,
-  while the Run's exact totals stay unknown and are lower bounds.
+  MiniMax Code or of ZCode: each request keeps its exact output usage and
+  latency, while the Run's exact totals stay unknown and are lower bounds.
 
 ## Measured coverage
 
@@ -169,11 +213,14 @@ sessions, 3,561 messages and 248 part rows.
 | Errors by `error.type`: `provider.transport`, `aborted` | 55, 4 |
 | Tool items, in `session_part` rows / inline `content[]` | 248 / 3,918 |
 | Tool `state.status`: `completed`, `error`, `running` | 3,984, 72, 1 |
-| Tool names | `shell` 3,934, `read` 26, `grep` 18, `glob` 6, `write` 4, `webfetch` 4, `websearch` 3, `subagent` 1, `skill` 1 (measured subset) |
+| Tool items carrying a registry `namespace` | 0 of 4,166 |
 | Sessions whose message token sums equal the `session_v2` rollups exactly | 12 of 30; every other session was still running, and each differs only by the messages it held in flight |
 | Messages whose `tokens.input` is below `tokens.cache.read` | every message with a cache read |
 | Rows with `fork_session_id` | 0 |
 | Messages in both layouts at once | 0 |
+
+The fork rule rests on the official copy implementation
+(`projector.ts`), not on a measured fork: the measured store holds none.
 
 ## Ranges
 
@@ -188,7 +235,9 @@ a message.
   monotonic counter with gaps, so two bounds never overlap and a message
   falls in one range or the other.
 - **Start point**: a message is selected by its own `seq`, which the engine
-  stamps when the message is created and never rewrites.
+  stamps when the message is created and never rewrites. A fork keeps the
+  `seq` of the history it copied, so a bound never separates a copy from the
+  original: the copy is not published whatever the bound names (Session).
 - **The whole session is read, the selection is written**: recognition, the
   supported engine range and the session are judged on the whole session, as
   for every source ([Range import](ranges.md)), and a selected message gives
@@ -201,10 +250,10 @@ a message.
   `incomplete`, the gap `missing_request_end` and the start time it has, and
   a call still running with status `unknown`, the gap `missing_tool_result`
   and no times. Before then preview and import count the selected messages
-  still pending as `pending_messages` and every call they leave unpublished,
-  of pending messages and of settled ones, as `pending_tools`. Nothing is
-  declared at `art run end` for them: the Run's totals are lower bounds in
-  any case (`transcript_unrecorded_calls`).
+  still pending as `pending_messages`, every call they leave unpublished as
+  `pending_tools`, and the copied messages of a fork as `copied_history`.
+  Nothing is declared at `art run end` for them: the Run's totals are lower
+  bounds in any case (`transcript_unrecorded_calls`).
 - **Collecting a range again**: a later import of the same range publishes
   what was pending: the messages that have settled since and the calls that
   have ended since. A message is pending while it streams, whatever process
@@ -226,13 +275,26 @@ requires:
 - a request and its call to state the request as the call's `request_id`;
 - a request with `finish` `stop`, one with `tool-calls`, one with `error`
   and `provider.transport`, one with `error` and `aborted` and one with
-  `length`, each with the status and the usage above;
+  `length`, each with the status above;
+- a reply whose reasoning exceeds its visible output, such as
+  `output = 2, reasoning = 8`, to publish the total output 10 and the
+  reasoning 8, not to fail;
+- a request whose stored input counts come from the two context-sizing
+  scenarios of the official tests to publish no input field and to declare
+  `input_usage_unproven`, with its stored counts in `raw_usage` only;
 - a request without `tokens` to carry `missing_usage` and no usage field;
-- the usage of a request to state the input total as the three input
-  categories, with the subsets the message states and none it does not;
+- no `cost_usd`, no `cost_basis` and no amount in any record;
 - a call with `completed`, one with `error` and one with `error` and
   `aborted`, each with its own status, and a call without its end to carry
   no start and no end and the gap `missing_timestamp`;
+- a reply whose stream ended long before its tool did to publish the
+  request latency the stream states, not the step;
+- the MCP naming entry `direct_echo` and `context_7_resolve_library_id` to
+  record as `mcp_call`, `opencode_read_mcp_resource` as `opencode_tool`, and
+  a built-in name as its own category;
+- a forked session with a copied plain-text history and a copied tool
+  history to publish none of the copies and every message the fork added,
+  and a replay to write nothing again;
 - a message still streaming to publish nothing until it settles, then its
   request and its calls, once only after a replay;
 - a settled message holding a call still running to publish the request and

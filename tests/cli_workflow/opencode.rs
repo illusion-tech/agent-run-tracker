@@ -116,14 +116,16 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
         json!({
             "ok": true,
             "dry_run": true,
-            "events": 11,
-            "requests": 6,
-            "tools": 5,
+            "events": 21,
+            "requests": 11,
+            "tools": 10,
             "child_tools": 0,
             "redaction_violations": [],
             "pending_messages": 1,
             "pending_tools": 3,
             "subagent_session": false,
+            "forked_session": false,
+            "copied_history": 0,
         })
     );
     let import = cli.json(&[
@@ -141,11 +143,13 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "adapter": "opencode",
             "run_id": run,
             "producer_id": import["producer_id"],
-            "events_written": 11,
+            "events_written": 21,
             "events_skipped_duplicate": 0,
             "pending_messages": 1,
             "pending_tools": 3,
             "subagent_session": false,
+            "forked_session": false,
+            "copied_history": 0,
         })
     );
     let replay = cli.json(&[
@@ -162,15 +166,15 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             replay["events_skipped_duplicate"].clone(),
             replay["producer_id"].clone()
         ),
-        (json!(0), json!(11), import["producer_id"].clone())
+        (json!(0), json!(21), import["producer_id"].clone())
     );
     let out = cli.art(&["validate"]);
     assert!(out.status.success(), "{out:?}");
     // The file of the Run holds every record once, names the source of each,
     // and neither the planted text nor the session.
     let text = fs::read_to_string(&file).unwrap();
-    assert_eq!(count(&text, r#""event_type":"request_completed""#), 6);
-    assert_eq!(count(&text, r#""event_type":"tool_call_completed""#), 5);
+    assert_eq!(count(&text, r#""event_type":"request_completed""#), 11);
+    assert_eq!(count(&text, r#""event_type":"tool_call_completed""#), 10);
     assert_eq!(
         count(
             &text,
@@ -217,7 +221,7 @@ fn ranges_go_to_adjacent_runs_and_are_collected_once() {
         "--from-seq",
         "30",
     ];
-    assert_eq!(cli.json(&late)["events_written"], 6);
+    assert_eq!(cli.json(&late)["events_written"], 16);
     assert_eq!(cli.json(&early)["events_written"], 0);
     assert_eq!(cli.json(&late)["events_written"], 0);
     // A message and its calls fall in one Run or the other.
@@ -270,7 +274,7 @@ fn finalize_publishes_a_streaming_message_as_it_stands() {
             import["pending_messages"].clone(),
             import["pending_tools"].clone(),
         ),
-        (json!(15), json!(0), json!(0))
+        (json!(25), json!(0), json!(0))
     );
     // The message settled: its settled content is another content under an
     // identity the Run already holds.
@@ -314,7 +318,7 @@ fn a_later_import_publishes_what_was_pending() {
             first["pending_messages"].clone(),
             first["pending_tools"].clone(),
         ),
-        (json!(11), json!(1), json!(3))
+        (json!(21), json!(1), json!(3))
     );
     // The message settles and its running call ends, in the same file.
     let grown = cli.store("store", support::opencode_sql("msg-settled.sql"));
@@ -336,7 +340,7 @@ fn a_later_import_publishes_what_was_pending() {
             later["pending_messages"].clone(),
             later["pending_tools"].clone(),
         ),
-        (json!(3), json!(11), json!(0), json!(1))
+        (json!(3), json!(21), json!(0), json!(1))
     );
     let again = cli.json(&[
         "ingest",
@@ -351,7 +355,7 @@ fn a_later_import_publishes_what_was_pending() {
             again["events_written"].clone(),
             again["events_skipped_duplicate"].clone()
         ),
-        (json!(0), json!(14))
+        (json!(0), json!(24))
     );
     let out = cli.art(&["validate"]);
     assert!(out.status.success(), "{out:?}");
@@ -390,6 +394,20 @@ fn opencode_refuses_what_it_cannot_read() {
         times.contains("--from-seq") && times.contains("--to-seq"),
         "{times}"
     );
+
+    // The message bounds of OpenCode are refused on every other source, in
+    // the preview as in the import.
+    let foreign = cli.art(&[
+        "ingest",
+        "inspect",
+        "claude-code",
+        "--file",
+        store.as_str(),
+        "--from-seq",
+        "10",
+    ]);
+    let error = validation_error(foreign);
+    assert!(error.contains("消息序号筛选仅适用于 OpenCode"), "{error}");
 
     let other = cli.root.join("other.sqlite");
     fs::write(&other, b"not a database").unwrap();
@@ -449,6 +467,7 @@ fn text_output_names_what_the_import_leaves() {
     for line in [
         "pending messages  : 1",
         "pending tools     : 3",
+        "copied history    : 0",
         "redaction : PASS (0 violations)",
     ] {
         assert!(text.contains(line), "{line}\n{text}");
