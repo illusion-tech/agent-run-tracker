@@ -1019,27 +1019,98 @@ fn only_the_last_attempt_of_a_resend_chain_waits() {
     assert_eq!(done.events.len(), 3);
 }
 
+/// The harness sends the requests of a line one at a time, so the next one
+/// shows that it no longer waits for the attempt before.
 #[test]
-fn a_later_request_that_is_not_a_resend_proves_nothing() {
+fn the_next_request_of_a_line_completes_an_unanswered_attempt() {
     let a = run(1);
-    for later in [
-        // The next request of the turn sends a different request.
+    let mut without_digest = api("S", "A2", S00 + 1);
+    without_digest["base"] = json!("A1");
+    for next in [
+        // It continues the attempt with another request.
         sent("S", "A2", Some("A1"), "E", S00 + 1),
-        // Another attempt with the same digest that does not continue it.
-        sent("S", "A2", Some("X"), "D", S00 + 1),
+        without_digest,
+        // It starts a new chain, `base` null or left out.
+        sent("S", "A2", None, "E", S00 + 1),
+        api("S", "A2", S00 + 1),
     ] {
-        let records = vec![sent("S", "A1", None, "D", S58), later];
+        let mut records = vec![sent("S", "A1", Some("P"), "D", S58), next];
+        // The last attempt still waits.
+        let open = parse(&a, &log(&records), None, None, false);
+        assert_eq!(open.pending, pending(1, 0), "{}", records[1]);
+        assert_eq!(open.events.len(), 1);
+        assert_eq!(
+            attempt_status(&open.events, "A1"),
+            Some(RunStatus::Incomplete)
+        );
+        // Once it is answered nothing waits, and a finalized import of the
+        // same records publishes the same events.
+        records.push(reply("S", "M", "A2", S00 + 2, None));
+        records.push(progress("S", S00 + 3));
+        let answered = parse(&a, &log(&records), None, None, false);
+        assert_eq!(answered.pending, pending(0, 0));
+        let stopped = parse(&a, &log(&records), None, None, true);
+        assert_eq!(
+            serde_json::to_value(&answered.events).unwrap(),
+            serde_json::to_value(&stopped.events).unwrap()
+        );
+        assert_eq!(answered.events.len(), 2);
+    }
+}
+
+/// Every attempt of a chain is complete once a new chain starts: the next
+/// request names each but the last, and the new chain follows that one.
+#[test]
+fn a_new_chain_completes_the_whole_chain_before_it() {
+    let a = run(1);
+    let records = vec![
+        sent("S", "A1", None, "D", S58),
+        sent("S", "A2", Some("A1"), "D", S00),
+        sent("S", "A3", Some("A2"), "E", S00 + 1),
+        sent("S", "B1", None, "F", S00 + 2),
+    ];
+    let parsed = parse(&a, &log(&records), None, None, false);
+    assert_eq!(parsed.pending, pending(1, 0));
+    let published: Vec<_> = parsed
+        .events
+        .iter()
+        .filter_map(|e| e.native_event_id.as_deref())
+        .collect();
+    assert_eq!(published, ["A1", "A2", "A3"]);
+}
+
+#[test]
+fn a_request_outside_the_line_proves_nothing() {
+    let a = run(1);
+    let first = || {
+        let mut record = sent("S", "A1", None, "D", S58);
+        record["querySource"] = json!("sdk");
+        record
+    };
+    let next = |session: &str, base: Option<&str>| {
+        let mut record = sent(session, "A2", base, "D", S00 + 1);
+        record["querySource"] = json!("sdk");
+        record
+    };
+    let with = |mut record: Value, field: &str, value: &str| {
+        record[field] = json!(value);
+        record
+    };
+    for later in [
+        // It continues an attempt that the file does not hold.
+        next("S", Some("X")),
+        // Another agent, or another source of queries, starts a chain.
+        with(next("S", None), "agentId", "agent-1"),
+        with(next("S", None), "querySource", "side"),
+        // A fork copies an attempt that the parent session may still answer.
+        next("T", None),
+        next("T", Some("A1")),
+    ] {
+        let records = vec![first(), later];
         let parsed = parse(&a, &log(&records), None, None, false);
-        assert_eq!(parsed.pending, pending(2, 0));
+        assert_eq!(parsed.pending, pending(2, 0), "{}", records[1]);
         assert!(parsed.events.is_empty());
     }
-    // Without a digest nothing shows that the same request was sent.
-    let mut first = api("S", "A1", S58);
-    first["base"] = json!(null);
-    let mut second = api("S", "A2", S00 + 1);
-    second["base"] = json!("A1");
-    let parsed = parse(&a, &log(&[first, second]), None, None, false);
-    assert_eq!(parsed.pending, pending(2, 0));
 }
 
 #[test]

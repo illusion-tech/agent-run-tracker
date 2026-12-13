@@ -242,13 +242,17 @@ fn an_unanswered_attempt_stays_incomplete() {
         retried,
         prompt("U2", 5),
     ];
-    // While the log grows the attempt may still be answered.
-    let growing = parse(&id, &lines, false).unwrap();
-    assert_eq!(requests(&growing).len(), 1);
-    let done = parse(&id, &lines, true).unwrap();
-    let mut statuses: Vec<RunStatus> = requests(&done).iter().map(|e| facts(e).3).collect();
-    statuses.sort_by_key(|s| format!("{s:?}"));
-    assert_eq!(statuses, vec![RunStatus::Incomplete, RunStatus::Succeeded]);
+    // While the log grows the attempt may still be answered; the error names
+    // no attempt.
+    let growing = parse(&id, &lines[..2], false).unwrap();
+    assert!(requests(&growing).is_empty());
+    // The next request completes it, and the error still proves no outcome.
+    for finalize in [false, true] {
+        let done = parse(&id, &lines, finalize).unwrap();
+        let mut statuses: Vec<RunStatus> = requests(&done).iter().map(|e| facts(e).3).collect();
+        statuses.sort_by_key(|s| format!("{s:?}"));
+        assert_eq!(statuses, vec![RunStatus::Incomplete, RunStatus::Succeeded]);
+    }
 }
 
 #[test]

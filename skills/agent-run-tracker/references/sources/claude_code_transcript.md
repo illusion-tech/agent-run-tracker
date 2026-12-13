@@ -56,11 +56,13 @@ Without bounds, drop both options from both commands.
 Each Claude Code preview and import reports `pending_requests` and
 `pending_tools`: requests in the range whose reply is not complete, and
 tools without a result yet or whose request is not yet published, even when
-the result is written. An attempt that Claude Code resent after it got no
-response is complete and does not count; releases up to `v0.3.1` count it
-until `--finalize`. A count speaks only for that file and range. Keep the
-last count of every file and range imported into this Run, and import the
-same file with the same bounds again after the pending records are written.
+the result is written. An attempt that got no response is complete and does
+not count once Claude Code has written the next request of the session,
+whatever that one sends; releases up to `v0.5.1` require that it sends the
+same request again, and count the attempt until `--finalize` otherwise. A
+count speaks only for that file and range. Keep the last count of every file
+and range imported into this Run, and import the same file with the same
+bounds again after the pending records are written.
 When [ending the run](../ingestion.md#finish-once), declare complete
 coverage only if every file and range has reported zero since its last
 nonzero count. If any still reports pending records, for example because the
