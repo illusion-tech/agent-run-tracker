@@ -11,8 +11,8 @@ use agent_run_tracker::identity::{OpencodePart, RecordKey};
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::rules::record_violations;
 use agent_run_tracker::schema::{
-    CostBasis, EventEnvelope, EventPayload, MetricMode, MetricScope, NormalizedUsage, Provenance,
-    RunStatus, ToolStatus, public_source_anchor,
+    EventEnvelope, EventPayload, MetricMode, MetricScope, NormalizedUsage, Provenance, RunStatus,
+    ToolStatus, public_source_anchor,
 };
 use agent_run_tracker::store::TelemetryDb;
 use agent_run_tracker::validate::validate_data_repo;
@@ -193,7 +193,9 @@ fn nothing_unread(events: &[EventEnvelope]) {
         assert!(!value.contains("ses_fixture"), "{value}");
         assert!(!value.contains("msg_fix_other"), "{value}");
         assert!(!value.contains("call_other"), "{value}");
-        // Members the adapter does not read, by where they live.
+        // Members the adapter does not read, by where they live: text,
+        // providerID, titles, directories, raw finishes and the amounts the
+        // store may hold.
         for member in [
             "providerID",
             "displayText",
@@ -202,9 +204,10 @@ fn nothing_unread(events: &[EventEnvelope]) {
             "directory",
             "slug",
             "firstToken",
-            "streamed",
-            "error.message",
             "rawFinish",
+            "error.message",
+            "9.99",
+            "0.25",
         ] {
             assert!(!value.contains(member), "{value}");
         }
@@ -220,10 +223,10 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     let parsed = selected(&fixture.store, OcFilter::default());
     let events = &parsed.events;
 
-    // Six requests and five calls of the selected session. The streaming
+    // Eleven requests and ten calls of the selected session. The streaming
     // message holds a request and two calls back, a settled message holds
     // one call back, and the other sessions are never read.
-    assert_eq!(events.len(), 11);
+    assert_eq!(events.len(), 21);
     assert_eq!(
         ids(events),
         [
@@ -238,6 +241,16 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             "call_fix_tool_failed",
             "msg_fix_req_length",
             "msg_fix_settled_running",
+            "msg_fix_req_think",
+            "msg_fix_ctx_fallback",
+            "msg_fix_ctx_google",
+            "msg_fix_stream_early",
+            "call_fix_tool_slow",
+            "msg_fix_mcp_names",
+            "call_fix_mcp_direct",
+            "call_fix_mcp_ctx",
+            "call_fix_plugin_own",
+            "call_fix_custom_plain",
         ]
     );
     assert_eq!(
@@ -246,6 +259,8 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             pending_messages: 1,
             pending_tools: 3,
             subagent_session: false,
+            forked_session: false,
+            copied_history: 0,
         }
     );
 
@@ -266,11 +281,16 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             EventPayload::RequestCompleted {
                 request_id,
                 native_message_id,
+                cost_usd,
+                cost_basis,
                 provenance,
                 ..
             } => {
                 assert_eq!(*request_id, key.entity(&run_id));
                 assert_eq!(native_message_id, &None);
+                // The message's cost may be an actual charge: no amount and
+                // no basis is published.
+                assert!(cost_usd.is_none() && cost_basis.is_none());
                 assert!(matches!(
                     key,
                     RecordKey::Opencode {
@@ -333,8 +353,9 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
         &Some(request_entity(&run_id, "msg_fix_req_toolcalls"))
     );
 
-    // Coverage proof: `finish` `stop` with the usage and the cost the
-    // message states. `input_tokens` is the three input categories.
+    // Coverage proof: `finish` `stop`. The request ends when the response
+    // body ended (`time.streamed`), and the total output is the visible
+    // output plus the reasoning. The input fields stay unknown.
     let stop = request_of(events, "msg_fix_req_stop");
     assert_eq!(stop.status, RunStatus::Succeeded);
     assert_eq!(
@@ -343,16 +364,16 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             stop.ended_at_ms,
             stop.request_latency_ms
         ),
-        (Some(T0 + 100), Some(T0 + 1_600), Some(1_500))
+        (Some(T0 + 100), Some(T0 + 1_500), Some(1_400))
     );
     assert_eq!(
         *stop.usage,
         NormalizedUsage {
-            input_tokens: Some(305),
-            uncached_input_tokens: Some(100),
-            cache_read_input_tokens: Some(200),
-            cache_write_input_tokens: Some(5),
-            output_tokens: Some(50),
+            input_tokens: None,
+            uncached_input_tokens: None,
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: None,
+            output_tokens: Some(60),
             reasoning_output_tokens: Some(10),
         }
     );
@@ -363,13 +384,11 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             "cacheRead": 200, "cacheWrite": 5,
         }))
     );
-    assert_eq!(gaps_of(stop.provenance), None);
+    assert_eq!(gaps_of(stop.provenance), Some("input_usage_unproven"));
     let EventPayload::RequestCompleted {
         raw_model_id,
         effort,
         observed_usage,
-        cost_usd,
-        cost_basis,
         ..
     } = &event(events, "msg_fix_req_stop").payload
     else {
@@ -382,24 +401,13 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             && effort.reported_effort.is_none()
     );
     assert!(observed_usage.is_none());
-    assert_eq!(cost_usd, &Some(0.25));
-    assert_eq!(cost_basis, &Some(CostBasis::SdkEstimated));
 
     // Coverage proof: `tool-calls` is a success, and a zero the message
-    // states is disclosed, never guessed.
+    // states is never published as zero.
     let tool_calls = request_of(events, "msg_fix_req_toolcalls");
     assert_eq!(tool_calls.status, RunStatus::Succeeded);
-    assert_eq!(
-        *tool_calls.usage,
-        NormalizedUsage {
-            input_tokens: Some(160),
-            uncached_input_tokens: Some(60),
-            cache_read_input_tokens: Some(100),
-            cache_write_input_tokens: Some(0),
-            output_tokens: Some(40),
-            reasoning_output_tokens: Some(0),
-        }
-    );
+    assert_eq!(tool_calls.usage.output_tokens, Some(40));
+    assert_eq!(tool_calls.usage.reasoning_output_tokens, None);
     assert_eq!(
         tool_calls.raw_usage,
         Some(&json!({
@@ -407,12 +415,6 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             "cacheRead": 100, "cacheWrite": 0,
         }))
     );
-    let EventPayload::RequestCompleted { cost_usd, .. } =
-        &event(events, "msg_fix_req_toolcalls").payload
-    else {
-        unreachable!("a request");
-    };
-    assert_eq!(cost_usd, &Some(0.0));
 
     // Coverage proof: a request without `tokens` carries `missing_usage` and
     // no usage field; `error` with `provider.transport` is a failure without
@@ -441,35 +443,82 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             aborted.ended_at_ms,
             aborted.request_latency_ms
         ),
-        (Some(T0 + 5_000), Some(T0 + 5_200), Some(200))
+        (Some(T0 + 5_000), Some(T0 + 5_100), Some(100))
     );
     assert_eq!(*aborted.usage, NormalizedUsage::default());
     assert_eq!(gaps_of(aborted.provenance), Some("missing_usage"));
 
-    // Coverage proof: `length` is a success, and a cost the message leaves
-    // null states nothing.
+    // Coverage proof: `length` is a success.
     let length = request_of(events, "msg_fix_req_length");
     assert_eq!(length.status, RunStatus::Succeeded);
+    assert_eq!(length.usage.output_tokens, Some(25));
+    assert_eq!(length.usage.reasoning_output_tokens, Some(5));
+
+    // Coverage proof: a reply whose reasoning exceeds its visible output is
+    // a normal request, and its total output is the two components summed.
+    let think = request_of(events, "msg_fix_req_think");
+    assert_eq!(think.status, RunStatus::Succeeded);
+    assert_eq!(think.usage.output_tokens, Some(10));
+    assert_eq!(think.usage.reasoning_output_tokens, Some(8));
     assert_eq!(
-        *length.usage,
-        NormalizedUsage {
-            input_tokens: Some(10),
-            uncached_input_tokens: Some(10),
-            cache_read_input_tokens: Some(0),
-            cache_write_input_tokens: Some(0),
-            output_tokens: Some(20),
-            reasoning_output_tokens: Some(5),
-        }
+        (
+            think.started_at_ms,
+            think.ended_at_ms,
+            think.request_latency_ms
+        ),
+        (Some(T0 + 9_000), Some(T0 + 9_500), Some(500))
     );
-    let EventPayload::RequestCompleted {
-        cost_usd,
-        cost_basis,
-        ..
-    } = &event(events, "msg_fix_req_length").payload
-    else {
-        unreachable!("a request");
-    };
-    assert!(cost_usd.is_none() && cost_basis.is_none());
+
+    // Coverage proof: the two context-sizing scenarios of the official tests
+    // publish no input field and declare `input_usage_unproven`; the stored
+    // counts stay in `raw_usage` only.
+    for (native_id, stored) in [
+        (
+            "msg_fix_ctx_fallback",
+            json!({"input": 30000, "output": 500, "reasoning": 0, "cacheRead": 90000, "cacheWrite": 0}),
+        ),
+        (
+            "msg_fix_ctx_google",
+            json!({"input": 100000, "output": 500, "reasoning": 0, "cacheRead": 150000, "cacheWrite": 0}),
+        ),
+    ] {
+        let request = request_of(events, native_id);
+        assert_eq!(request.status, RunStatus::Succeeded, "{native_id}");
+        assert_eq!(
+            (
+                request.usage.input_tokens,
+                request.usage.uncached_input_tokens,
+                request.usage.cache_read_input_tokens,
+                request.usage.cache_write_input_tokens
+            ),
+            (None, None, None, None),
+            "{native_id}"
+        );
+        assert_eq!(request.usage.output_tokens, Some(500), "{native_id}");
+        assert_eq!(
+            gaps_of(request.provenance),
+            Some("input_usage_unproven"),
+            "{native_id}"
+        );
+        assert_eq!(request.raw_usage, Some(&stored), "{native_id}");
+    }
+
+    // Coverage proof: the stream ended long before the tool did, so the
+    // request latency is the stream's, not the step's.
+    let early = request_of(events, "msg_fix_stream_early");
+    assert_eq!(
+        (
+            early.started_at_ms,
+            early.ended_at_ms,
+            early.request_latency_ms
+        ),
+        (Some(T0 + 12_000), Some(T0 + 22_000), Some(10_000))
+    );
+    let slow = tool_of(events, "call_fix_tool_slow");
+    assert_eq!(
+        (slow.started_at_ms, slow.ended_at_ms),
+        (Some(T0 + 22_100), Some(T0 + 142_000))
+    );
 
     // Coverage proof: a call with `completed`, one with `error`, one with
     // `error` and `aborted`, each with its own status and its own span.
@@ -488,18 +537,10 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
         (abort.name, abort.category, abort.status),
         ("read", "file_read", ToolStatus::Cancelled)
     );
-    assert_eq!(
-        (abort.started_at_ms, abort.ended_at_ms),
-        (Some(T0 + 1_000), Some(T0 + 1_100))
-    );
     let error = tool_of(events, "call_fix_tool_failed");
     assert_eq!(
         (error.name, error.category, error.status),
         ("webfetch", "web_fetch", ToolStatus::Failed)
-    );
-    assert_eq!(
-        (error.started_at_ms, error.ended_at_ms),
-        (Some(T0 + 6_200), Some(T0 + 6_300))
     );
 
     // Coverage proof: a call without its end carries no start and no end and
@@ -511,6 +552,27 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     );
     assert_eq!((notime.started_at_ms, notime.ended_at_ms), (None, None));
     assert_eq!(gaps_of(notime.provenance), Some("missing_timestamp"));
+
+    // Coverage proof: the real names of the official MCP tests record as
+    // `mcp_call`, OpenCode's own tool-plugin namespace does not, and a name
+    // without the namespace shape states no origin.
+    for (native_id, name, category) in [
+        ("call_fix_mcp_direct", "direct_echo", "mcp_call"),
+        (
+            "call_fix_mcp_ctx",
+            "context_7_resolve_library_id",
+            "mcp_call",
+        ),
+        (
+            "call_fix_plugin_own",
+            "opencode_read_mcp_resource",
+            "opencode_tool",
+        ),
+        ("call_fix_custom_plain", "webReader", "opencode_tool"),
+    ] {
+        let tool = tool_of(events, native_id);
+        assert_eq!((tool.name, tool.category), (name, category), "{native_id}");
+    }
 
     // The records pass the rule set of the data repository, and a replay of
     // the same range writes nothing.
@@ -524,19 +586,20 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     )
     .unwrap();
     let first = append(&root, "demo", &run_id, events).unwrap();
-    assert_eq!((first.written, first.skipped_duplicates), (11, 0));
+    assert_eq!((first.written, first.skipped_duplicates), (21, 0));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let again = append(&root, "demo", &run_id, events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 11));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 21));
     let _ = fs::remove_dir_all(&root);
 
     // The Run's totals are lower bounds: the store does not prove that it
-    // holds every request. Each request keeps its exact usage.
+    // holds every request. Each request keeps its exact output usage and no
+    // input at all.
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[started(&run_id), linked(&run_id, work)])
         .unwrap();
-    assert_eq!(db.ingest_events(events).unwrap(), 11);
+    assert_eq!(db.ingest_events(events).unwrap(), 21);
     assert_eq!(db.ingest_events(events).unwrap(), 0);
     let summary = db.task_summary(work).unwrap();
     assert_eq!((summary.input_tokens, summary.output_tokens), (None, None));
@@ -545,12 +608,12 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             summary.observed_input_tokens,
             summary.observed_output_tokens
         ),
-        (Some(480), Some(115))
+        (None, Some(1_165))
     );
-    assert_eq!(summary.tool_logical_calls, 5);
-    // Four calls state where they ran: 600 + 100 + 500 + 100.
-    assert_eq!(summary.tool_cumulative_time_ms, 1_300);
-    assert_eq!(summary.tool_active_time_ms, 1_300);
+    assert_eq!(summary.tool_logical_calls, 10);
+    // Nine calls state where they ran: 600 + 100 + 500 + 100 + 119,900 + 50 × 4.
+    assert_eq!(summary.tool_cumulative_time_ms, 121_400);
+    assert_eq!(summary.tool_active_time_ms, 121_400);
     assert!(
         summary
             .coverage_warnings
@@ -602,6 +665,54 @@ fn opencode_layouts_give_the_same_records() {
     assert!(rows_request.raw_usage.is_some() && inline_request.raw_usage.is_some());
 }
 
+/// Coverage proof: a fork's copied history publishes nothing — a plain-text
+/// copy and a copy whose calls keep the call IDs of the original — and every
+/// message the fork added itself.
+#[test]
+fn opencode_a_fork_publishes_no_copied_history() {
+    let fixture = Fixture::new("fork");
+    let fork = read(
+        &fixture.store,
+        &run(9),
+        Some("ses_fixture_fork"),
+        OcFilter::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fork.diagnostics,
+        Diagnostics {
+            pending_messages: 0,
+            pending_tools: 0,
+            subagent_session: false,
+            forked_session: true,
+            copied_history: 2,
+        }
+    );
+    assert_eq!(
+        ids(&fork.events),
+        ["msg_fix_fork_new", "call_fix_fork_tool"]
+    );
+    // The copy holds the usage and the cost of the original; the fork's own
+    // request is the only one counted here.
+    assert_eq!(fork.events.len(), 2);
+    let request = request_of(&fork.events, "msg_fix_fork_new");
+    assert_eq!(request.usage.output_tokens, Some(4));
+
+    // The probe of the review: the parent session's request and the fork's
+    // own never double-count, and the copied call's ID is not claimed again.
+    let parent = selected_for(&run(8), &fixture.store, OcFilter::default());
+    let root = temp("opencode-fork");
+    append(&root, "demo", &run(8), &[started(&run(8))]).unwrap();
+    append(&root, "demo", &run(9), &[started(&run(9))]).unwrap();
+    let written = append(&root, "demo", &run(8), &parent.events).unwrap();
+    assert_eq!((written.written, written.skipped_duplicates), (21, 0));
+    let written = append(&root, "demo", &run(9), &fork.events).unwrap();
+    assert_eq!((written.written, written.skipped_duplicates), (2, 0));
+    let report = validate_data_repo(&root).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Coverage proof: a streaming message publishes nothing until it settles,
 /// then its request and its calls, once only after a replay; a call that
 /// ends later is published by a later import.
@@ -610,7 +721,7 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     let fixture = Fixture::new("pending");
     let run_id = run(3);
     let base = selected_for(&run_id, &fixture.store, OcFilter::default());
-    assert_eq!(base.events.len(), 11);
+    assert_eq!(base.events.len(), 21);
     assert_eq!(
         (
             base.diagnostics.pending_messages,
@@ -627,7 +738,7 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     // import of the same range publishes them, and a replay writes nothing.
     let settled = fixture.variant("msg-settled", opencode_sql("msg-settled.sql"));
     let grown = selected_for(&run_id, &settled, OcFilter::default());
-    assert_eq!(grown.events.len(), 14);
+    assert_eq!(grown.events.len(), 24);
     assert_eq!(
         (
             grown.diagnostics.pending_messages,
@@ -638,13 +749,14 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     let request = request_of(&grown.events, "msg_fix_req_pending");
     assert_eq!(request.status, RunStatus::Succeeded);
     assert_eq!(
-        (request.started_at_ms, request.ended_at_ms),
-        (Some(T0 + 7_000), Some(T0 + 7_400))
+        (
+            request.started_at_ms,
+            request.ended_at_ms,
+            request.request_latency_ms
+        ),
+        (Some(T0 + 7_000), Some(T0 + 7_300), Some(300))
     );
-    assert_eq!(
-        (request.usage.input_tokens, request.usage.output_tokens),
-        (Some(8), Some(8))
-    );
+    assert_eq!(request.usage.output_tokens, Some(8));
     for native_id in ["call_fix_tool_running", "call_fix_tool_done"] {
         let tool = tool_of(&grown.events, native_id);
         assert_eq!(tool.status, ToolStatus::Succeeded, "{native_id}");
@@ -653,11 +765,11 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     let root = temp("opencode-settle");
     append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
     let written = append(&root, "demo", &run_id, &base.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (11, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (21, 0));
     let more = append(&root, "demo", &run_id, &grown.events).unwrap();
-    assert_eq!((more.written, more.skipped_duplicates), (3, 11));
+    assert_eq!((more.written, more.skipped_duplicates), (3, 21));
     let again = append(&root, "demo", &run_id, &grown.events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 14));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 24));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let _ = fs::remove_dir_all(&root);
@@ -667,7 +779,7 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     // it has ended.
     let ended = fixture.variant("call-ended", opencode_sql("call-ended.sql"));
     let complete = selected_for(&run_id, &ended, OcFilter::default());
-    assert_eq!(complete.events.len(), 12);
+    assert_eq!(complete.events.len(), 22);
     assert_eq!(complete.diagnostics.pending_tools, 2);
     let tool = tool_of(&complete.events, "call_fix_tool_pending2");
     assert_eq!(tool.status, ToolStatus::Succeeded);
@@ -692,7 +804,7 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
             ..OcFilter::default()
         },
     );
-    assert_eq!(finalized.events.len(), 15);
+    assert_eq!(finalized.events.len(), 25);
     assert_eq!(
         (
             finalized.diagnostics.pending_messages,
@@ -724,10 +836,6 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
     assert_eq!(gaps_of(running.provenance), Some("missing_tool_result"));
     let done = tool_of(&finalized.events, "call_fix_tool_done");
     assert_eq!(done.status, ToolStatus::Succeeded);
-    assert_eq!(
-        (done.started_at_ms, done.ended_at_ms),
-        (Some(T0 + 7_200), Some(T0 + 7_300))
-    );
     let pending = tool_of(&finalized.events, "call_fix_tool_pending2");
     assert_eq!(pending.status, ToolStatus::Unknown);
     assert_eq!(gaps_of(pending.provenance), Some("missing_tool_result"));
@@ -735,9 +843,9 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
     let root = temp("opencode-finalize");
     append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
     let written = append(&root, "demo", &run_id, &finalized.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (15, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (25, 0));
     let again = append(&root, "demo", &run_id, &finalized.events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 15));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 25));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 
@@ -801,6 +909,16 @@ fn opencode_bounds_select_whole_messages_by_seq() {
             "call_fix_tool_failed",
             "msg_fix_req_length",
             "msg_fix_settled_running",
+            "msg_fix_req_think",
+            "msg_fix_ctx_fallback",
+            "msg_fix_ctx_google",
+            "msg_fix_stream_early",
+            "call_fix_tool_slow",
+            "msg_fix_mcp_names",
+            "call_fix_mcp_direct",
+            "call_fix_mcp_ctx",
+            "call_fix_plugin_own",
+            "call_fix_custom_plain",
         ]
     );
 
@@ -825,7 +943,7 @@ fn opencode_bounds_select_whole_messages_by_seq() {
     let written = append(&root, "demo", &run_early, &early.events).unwrap();
     assert_eq!((written.written, written.skipped_duplicates), (5, 0));
     let written = append(&root, "demo", &run_late, &late.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (6, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (16, 0));
     let again = append(&root, "demo", &run_early, &early.events).unwrap();
     assert_eq!(again.written, 0);
     let again = append(&root, "demo", &run_late, &late.events).unwrap();
@@ -915,7 +1033,7 @@ fn opencode_refuses_what_it_cannot_read_as_the_contract_maps() {
     // A store missing a column the adapter reads.
     let no_seq = fixture.plain(
         "no-seq.db",
-        "CREATE TABLE session_v2 (id text, parent_id text, version text); \
+        "CREATE TABLE session_v2 (id text, parent_id text, fork_session_id text, fork_boundary text, version text); \
          CREATE TABLE session_message (id text, session_id text, type text, data text);",
     );
     let error = refused(&no_seq, Some(SESSION), OcFilter::default());
@@ -932,14 +1050,7 @@ fn opencode_refuses_what_it_cannot_read_as_the_contract_maps() {
     let error = refused(&conflict, Some(SESSION), OcFilter::default());
     assert!(error.contains("conflicting_record"), "{error}");
 
-    // A usage that contradicts itself, and a count that is not a number.
-    let broken = fixture.variant(
-        "broken",
-        "UPDATE session_message SET data = replace(data, '\"reasoning\":10', '\"reasoning\":500') \
-         WHERE id = 'msg_fix_req_stop';",
-    );
-    let error = refused(&broken, Some(SESSION), OcFilter::default());
-    assert!(error.contains("opencode_usage_mismatch"), "{error}");
+    // A count that is not a number, and a data column that is not JSON.
     let words = fixture.variant(
         "words",
         "UPDATE session_message SET data = replace(data, '\"input\":100', '\"input\":\"many\"') \
@@ -947,8 +1058,6 @@ fn opencode_refuses_what_it_cannot_read_as_the_contract_maps() {
     );
     let error = refused(&words, Some(SESSION), OcFilter::default());
     assert!(error.contains("invalid_opencode_row"), "{error}");
-
-    // A data column that is not JSON.
     let unparsable = fixture.variant(
         "unparsable",
         "UPDATE session_message SET data = 'not json' WHERE id = 'msg_fix_req_stop';",

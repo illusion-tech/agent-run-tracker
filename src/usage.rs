@@ -20,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT, MCODE_SESSION, OPENCODE_SESSION};
+use crate::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT, MCODE_SESSION};
 use crate::schema::NormalizedUsage;
 
 pub const INPUT: usize = 0;
@@ -90,9 +90,13 @@ impl Semantics {
 
     pub fn of(source: &str) -> Self {
         match source {
-            CLAUDE_TRANSCRIPT | CLAUDE_OTLP | MCODE_SESSION | OPENCODE_SESSION => Self {
+            CLAUDE_TRANSCRIPT | CLAUDE_OTLP | MCODE_SESSION => Self {
                 input: Input::Partition,
             },
+            // `opencode_session_store` publishes no input fields at all: its
+            // stored input counts may be context-sized rather than metered
+            // (`docs/sources/opencode_session_store.md`), so it states no
+            // input semantics.
             _ => Self::ANY,
         }
     }

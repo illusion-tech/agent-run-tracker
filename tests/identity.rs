@@ -313,7 +313,7 @@ fn opencode_records_are_keyed_by_their_upstream_ids_alone() {
         )
     };
     let base = parse(RUN, "prod_a", &OcFilter::default());
-    assert_eq!(base.len(), 11);
+    assert_eq!(base.len(), 21);
     // Neither the producer nor the bounds of a range take part: two adjacent
     // ranges give the records of the whole session, each once.
     assert_eq!(parse(RUN, "prod_b", &OcFilter::default()), base);
@@ -383,7 +383,7 @@ fn opencode_records_are_keyed_by_their_upstream_ids_alone() {
         .unwrap()
         .events,
     );
-    assert_eq!(later.len(), 14);
+    assert_eq!(later.len(), 24);
     assert!(base.iter().all(|id| later.contains(id)));
     // The digest of the session is published with each record.
     let public = public_source_anchor("opencode_session_store", "ses_fixture_0001");

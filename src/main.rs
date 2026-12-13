@@ -1787,8 +1787,12 @@ fn print_zcode_diagnostics(diag: &zcode::Diagnostics) {
 fn print_opencode_diagnostics(diag: &opencode::Diagnostics) {
     println!("  pending messages  : {}", diag.pending_messages);
     println!("  pending tools     : {}", diag.pending_tools);
+    println!("  copied history    : {}", diag.copied_history);
     if diag.subagent_session {
         println!("  subagent session  : its Run names its parent through `art run start --parent`");
+    }
+    if diag.forked_session {
+        println!("  forked session    : copied history belongs to the Run of its origin");
     }
 }
 
@@ -2391,6 +2395,11 @@ fn handle_ingest(
                 return Err(CliError::Validation(
                     "序号筛选仅适用于 Codex Desktop".into(),
                 ));
+            }
+            if !matches!(adapter, CliAdapterKind::Opencode)
+                && (from_seq.is_some() || to_seq.is_some())
+            {
+                return Err(CliError::Validation("消息序号筛选仅适用于 OpenCode".into()));
             }
             match adapter {
                 CliAdapterKind::Codex

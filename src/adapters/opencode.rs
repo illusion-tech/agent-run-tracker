@@ -1,10 +1,10 @@
 //! OpenCode 会话库适配器（adapter_version = "opencode-session-store-0.1"）。
 //!
-//! 契约见 `docs/sources/opencode_session_store.md`（#78）。
+//! 契约见 `docs/sources/opencode_session_store.md`（#78，修订见 PR #79 评审）。
 //! - 输入是 OpenCode 的本地会话库 `<data-dir>/opencode.db`。导入只读打开它，在一个读
 //!   事务里读完全部所需的行，识别与发布的记录因此是库的同一个状态。
 //! - 只查三张表的契约列：`session_v2`、`session_message` 与（存在的）`session_part`；
-//!   对话正文、工具参数与结果、标题、目录、元数据、providerID 与错误消息都不读，
+//!   对话正文、工具参数与结果、标题、目录、元数据、providerID、费用与错误消息都不读，
 //!   也就到不了记录。
 //! - 识别：`session_v2` 与 `session_message` 及其列齐全才接受，否则
 //!   `unsupported_opencode_store`；只有 V1 表的库（OpenCode 1.x）报
@@ -12,14 +12,19 @@
 //!   支持范围从 2.0.0 起；`harness_version` 仍由 `art run start` 声明，导入不回填。
 //! - 库里有用户的所有会话：`--source-anchor` 指定要导入的会话（`ses_…`），必填，只发布
 //!   它的摘要。身份只由原生 ID 决定：请求用消息 ID，工具用调用 ID。
+//! - fork 为复制历史生成新消息 ID（保留原 seq/时间/data），复制的 part 保留原调用 ID：
+//!   复制历史不发布（它属于来源会话的 Run），只发布 fork 之后的原创消息。复制行由
+//!   fork 复制构造的 ID 形状识别（`<fork 事件 ID>_<原 seq>`）。
 //! - 范围单位是消息，按 `session_message.seq` 选中、含端点。在途的 assistant 消息
 //!   （还没有 `finish`）整条待定，`--finalize` 时才按现状发布；`pending`/`running`
 //!   的工具同样待定。
-//! - part 有两种布局：会话拆表后写 `session_part`，拆表前内联在消息的 `content[]`；
-//!   一个消息有 part 行时读行，没有时读内联，两种布局的 item 形状一致。
-//! - 用量是 Partition 语义：`tokens.input` 是纯未缓存输入，与 `cache.read`、
-//!   `cache.write` 互不重叠，输入总量是三者之和；`tokens.reasoning` 是输出的子集。
-//!   没有 `tokens` 的消息用量全部未知并声明 `missing_usage`。
+//! - 用量只有输出侧可证明：`tokens.output` 是不含推理的可见输出（`SessionUsage.tokens`
+//!   取 `visibleOutputTokens`），与 `tokens.reasoning` 互不重叠，总输出是两者之和。
+//!   输入三量会被 `contextSizedTokens` 按上下文大小调整、不是计量用量，且消息不保留
+//!   判别标志：输入四字段一律未知，声明 `input_usage_unproven`，库值只留 `raw_usage`。
+//!   费用无来源标志（可能是 provider 实付），一律不发布。
+//! - 请求延迟按 `time.streamed`（provider 响应体结束、工具收尾前）计算；
+//!   `time.completed` 只用于确认消息已稳定。
 //! - Run 的总量只报下界：来源级缺口 transcript_unrecorded_calls。
 
 use std::collections::{HashMap, HashSet};
@@ -31,8 +36,8 @@ use serde_json::{Map, Value};
 use crate::identity::{OPENCODE_SESSION, OpencodePart, PublicAnchor, RecordKey};
 use crate::model::UNKNOWN;
 use crate::schema::{
-    Completeness, CostBasis, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload,
-    MetricMode, MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
+    Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
 };
 
 pub const SOURCE_NAME: &str = OPENCODE_SESSION;
@@ -44,7 +49,16 @@ pub const MIN_ENGINE: (u64, u64, u64) = (2, 0, 0);
 /// The columns the adapter requires. No query names a column outside this
 /// list.
 const COLUMNS: [(&str, &[&str]); 3] = [
-    ("session_v2", &["id", "parent_id", "version"]),
+    (
+        "session_v2",
+        &[
+            "id",
+            "parent_id",
+            "fork_session_id",
+            "fork_boundary",
+            "version",
+        ],
+    ),
     (
         "session_message",
         &["id", "session_id", "type", "seq", "data"],
@@ -55,7 +69,8 @@ const COLUMNS: [(&str, &[&str]); 3] = [
     ),
 ];
 
-const SQL_SESSION: &str = "SELECT version, parent_id FROM session_v2 WHERE id = ?1";
+const SQL_SESSION: &str =
+    "SELECT version, parent_id, fork_session_id FROM session_v2 WHERE id = ?1";
 const SQL_MESSAGES: &str = "SELECT id, type, seq, data FROM session_message \
      WHERE session_id = ?1 ORDER BY seq, id";
 const SQL_PARTS: &str = "SELECT message_id, ordinal, type, data FROM session_part \
@@ -95,6 +110,11 @@ pub struct Diagnostics {
     /// session): its Run names the Run of its parent through
     /// `art run start --parent`.
     pub subagent_session: bool,
+    /// The selected session was forked from another one.
+    pub forked_session: bool,
+    /// Copied fork history the selection holds. It is never published: it
+    /// belongs to the Run of the session it was copied from.
+    pub copied_history: usize,
 }
 
 /// What one import of a session store publishes, and what it reports.
@@ -111,6 +131,17 @@ struct MessageRow {
     kind: String,
     seq: i64,
     data: Value,
+}
+
+impl MessageRow {
+    /// Whether the message is history a fork copied. The engine builds a
+    /// copy's ID from the fork event's ID and the copied `seq`
+    /// (`SessionMessage.ID.fromEvent(event.id) + "_" + seq`), while a message
+    /// the engine created itself is `msg_` plus an ascending identifier that
+    /// holds no underscore.
+    fn copied(&self) -> bool {
+        self.id.ends_with(&format!("_{}", self.seq))
+    }
 }
 
 /// One tool item of a message, from `session_part` or inline `content[]`.
@@ -153,22 +184,24 @@ pub fn parse(
         .transaction()
         .map_err(|err| format!("无法读取 OpenCode 会话库: {err}"))?;
     let parts_layout = recognize(&store)?;
-    let (version, subagent_session) = session_row(&store, session)?;
-    if engine(&version).is_none_or(|engine| engine < MIN_ENGINE) {
+    let session = session_row(&store, session)?;
+    if engine(&session.version).is_none_or(|engine| engine < MIN_ENGINE) {
         let (major, minor, patch) = MIN_ENGINE;
         return Err(format!(
-            "会话由 OpenCode {version} 写出，支持范围从 {major}.{minor}.{patch} 起 (unsupported_engine_version)"
+            "会话由 OpenCode {} 写出，支持范围从 {major}.{minor}.{patch} 起 (unsupported_engine_version)",
+            session.version
         ));
     }
-    let anchor = PublicAnchor::derive(SOURCE_NAME, session);
+    let anchor = PublicAnchor::derive(SOURCE_NAME, &session.id);
 
     let messages = distinct(
-        read_rows(&store, SQL_MESSAGES, session, MessageRow::of_row)?,
+        read_rows(&store, SQL_MESSAGES, &session.id, MessageRow::of_row)?,
         |message| message.id.clone(),
     )?;
     // Tool items, by the message that carries them: rows of `session_part`
-    // when the message has any, otherwise its inline `content[]`.
-    let items = tool_items(&store, session, parts_layout, &messages)?;
+    // when the message has any, otherwise its inline `content[]`. Copied fork
+    // history brings none: it is never published.
+    let items = tool_items(&store, &session.id, parts_layout, &messages)?;
 
     let context = Context {
         run_id,
@@ -176,9 +209,22 @@ pub fn parse(
         anchor: &anchor,
     };
     let mut parsed = Parsed::default();
-    parsed.diagnostics.subagent_session = subagent_session;
+    parsed.diagnostics.subagent_session = session.subagent;
+    parsed.diagnostics.forked_session = session.forked;
     for message in &messages {
-        if message.kind != "assistant" || !filter.selects(seq_of(message)) {
+        if message.kind != "assistant" {
+            continue;
+        }
+        // Copied fork history belongs to the Run of the session it was copied
+        // from: the copy holds new message IDs and would count its usage
+        // twice, and the calls it copies keep the call IDs of the original.
+        if message.copied() {
+            if filter.selects(seq_of(message)) {
+                parsed.diagnostics.copied_history += 1;
+            }
+            continue;
+        }
+        if !filter.selects(seq_of(message)) {
             continue;
         }
         let tools = items
@@ -198,7 +244,7 @@ pub fn parse(
             parsed.events.push(context.tool(message, tool)?);
         }
     }
-    // File order is time order; a request comes before a calls of one time.
+    // File order is time order; a request comes before the calls of one time.
     parsed.events.sort_by_key(|event| event.recorded_at_ms);
     Ok(parsed)
 }
@@ -260,7 +306,8 @@ impl ToolItem {
 }
 
 /// Whether an assistant message has ended: the engine stamped the way it
-/// finished, or a completion time.
+/// finished, or a completion time. `time.completed` confirms the message
+/// settled; it is not the request's end (`Timing` of the contract page).
 fn finalized(message: &MessageRow) -> bool {
     message.data.get("finish").is_some() || millis(message.data.get("time"), "completed").is_some()
 }
@@ -280,9 +327,9 @@ fn millis(time: Option<&Value>, key: &str) -> Option<i64> {
     time?.get(key)?.as_i64()
 }
 
-/// The tool items of every message, by message ID. A message with rows of
-/// `session_part` reads those; one without reads its inline `content[]`. The
-/// two layouts never hold the same message.
+/// The tool items of every published message, by message ID. A message with
+/// rows of `session_part` reads those; one without reads its inline
+/// `content[]`. The two layouts never hold the same message.
 fn tool_items(
     store: &Transaction<'_>,
     session: &str,
@@ -312,18 +359,16 @@ fn tool_items(
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(unreadable)?
         };
-        let with_rows: HashSet<String> = rows
-            .iter()
-            .map(|(message_id, _)| message_id.clone())
-            .collect();
+        let mut with_rows: HashSet<String> = HashSet::new();
         for (message_id, item) in rows {
             if item.call_id.is_empty() {
                 continue;
             }
+            with_rows.insert(message_id.clone());
             out.entry(message_id).or_default().push(item);
         }
         for message in messages {
-            if !with_rows.contains(message.id.as_str()) {
+            if !message.copied() && !with_rows.contains(message.id.as_str()) {
                 let inline = inline_tools(message);
                 if !inline.is_empty() {
                     out.insert(message.id.clone(), inline);
@@ -332,12 +377,21 @@ fn tool_items(
         }
     } else {
         for message in messages {
+            if message.copied() {
+                continue;
+            }
             let inline = inline_tools(message);
             if !inline.is_empty() {
                 out.insert(message.id.clone(), inline);
             }
         }
     }
+    // Copied fork history brings no records, so its calls cannot conflict.
+    out.retain(|message_id, _| {
+        messages
+            .iter()
+            .any(|message| message.id == *message_id && !message.copied())
+    });
     for items in out.values_mut() {
         items.sort_by(|a, b| a.call_id.cmp(&b.call_id));
     }
@@ -472,23 +526,37 @@ fn recognize(store: &Transaction<'_>) -> Result<bool, String> {
     exists(TABLE, "session_part")
 }
 
-/// The version that wrote `session` and whether another session started it,
-/// as its `session_v2` row states them.
-fn session_row(store: &Transaction<'_>, session: &str) -> Result<(String, bool), String> {
-    let row: Option<(Option<String>, Option<String>)> = store
-        .query_row(SQL_SESSION, [session], |row| Ok((row.get(0)?, row.get(1)?)))
+/// The facts the `session_v2` row of the selected session states.
+struct SessionRow {
+    id: String,
+    version: String,
+    /// Another session started it (a subagent session).
+    subagent: bool,
+    /// It was forked from another session.
+    forked: bool,
+}
+
+/// The version that wrote `session`, whether another session started it and
+/// whether it was forked, as its `session_v2` row states them.
+fn session_row(store: &Transaction<'_>, session: &str) -> Result<SessionRow, String> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = store
+        .query_row(SQL_SESSION, [session], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()
         .map_err(|err| format!("无法读取 OpenCode 会话库: {err}"))?;
-    let (version, parent) = row.ok_or_else(|| {
+    let (version, parent, fork) = row.ok_or_else(|| {
         "--source-anchor 在会话库里没有对应的会话 (source_anchor_mismatch)".to_owned()
     })?;
     let version = version
         .filter(|version| !version.trim().is_empty())
         .ok_or_else(|| "会话没有记录写入它的版本 (missing_engine_version)".to_owned())?;
-    Ok((
+    Ok(SessionRow {
+        id: session.to_owned(),
         version,
-        parent.is_some_and(|parent| !parent.trim().is_empty()),
-    ))
+        subagent: parent.is_some_and(|parent| !parent.trim().is_empty()),
+        forked: fork.is_some_and(|fork| !fork.trim().is_empty()),
+    })
 }
 
 fn engine(text: &str) -> Option<(u64, u64, u64)> {
@@ -522,10 +590,16 @@ fn map_run_status(message: &MessageRow) -> (RunStatus, Option<&'static str>) {
 }
 
 /// The category of a tool call by its name. No argument is read.
+///
+/// The name is the registry's effective name. The store keeps only that name
+/// and drops the registry namespace, so the evidence is layered: the
+/// built-in catalog is provable, `opencode_` is OpenCode's own tool-plugin
+/// namespace, and a name in the MCP naming entry `<namespace>_<tool>`
+/// (`McpTool.name`, a single underscore) that is neither records as
+/// `mcp_call`. A custom plugin tool whose own name holds underscores is
+/// indistinguishable from an MCP call and counts as one; the bound is
+/// over-count of `mcp_call`, never under-count of the built-ins.
 fn classify_tool_category(name: &str) -> &'static str {
-    if name.starts_with("mcp__") || name.contains("__") {
-        return "mcp_call";
-    }
     match name {
         "shell" => "shell_exec",
         "read" => "file_read",
@@ -534,29 +608,31 @@ fn classify_tool_category(name: &str) -> &'static str {
         "webfetch" | "websearch" => "web_fetch",
         "subagent" | "task" => "subagent_spawn",
         "skill" => "skill_load",
+        _ if name.starts_with("opencode_") => "opencode_tool",
+        _ if name.contains('_') => "mcp_call",
         _ => "opencode_tool",
     }
 }
 
 /// The usage of one message and the numbers it states.
 ///
-/// `tokens.input` is the uncached input, disjoint from `cache.read` and
-/// `cache.write`; the input total is the three of them. A message without
-/// `tokens` states no usage: the fields are unknown and the record declares
-/// `missing_usage`.
+/// Only the output side is provable. The engine stores `tokens.output` as the
+/// visible output, the total minus the reasoning, and `tokens.reasoning`
+/// beside it, so the total output is their sum. The stored input counts may
+/// be context-sized rather than metered (`SessionUsage.record`), and the
+/// message keeps no flag to tell: every input field stays unknown and the
+/// record declares `input_usage_unproven`. A zero count is the default of a
+/// count a provider left out (`SessionUsage.tokens`), so nothing is
+/// published as zero.
 ///
 /// # Errors
-/// A count that is not a non-negative number, or a subset above the count it
-/// is part of, means the JSON no longer says what this contract maps
-/// (`opencode_usage_mismatch`).
+/// A count that is not a non-negative number means the JSON no longer says
+/// what this contract maps (`invalid_opencode_row`).
 fn request_usage(
     message: &MessageRow,
     gaps: &mut Vec<&'static str>,
 ) -> Result<(NormalizedUsage, Option<Value>), String> {
     let id = &message.id;
-    let mismatch = |what: &str| {
-        format!("OpenCode 会话库里消息 `{id}` 的用量自相矛盾：{what} (opencode_usage_mismatch)")
-    };
     let Some(tokens) = message.data.get("tokens") else {
         gaps.push("missing_usage");
         return Ok((NormalizedUsage::default(), None));
@@ -573,46 +649,49 @@ fn request_usage(
         }
     };
     let cache = tokens.get("cache");
-    let input = count(tokens.get("input"), "输入")?;
-    let output = count(tokens.get("output"), "输出")?;
-    let reasoning = count(tokens.get("reasoning"), "推理")?;
-    let cache_read = count(cache.and_then(|cache| cache.get("read")), "缓存读取")?;
-    let cache_write = count(cache.and_then(|cache| cache.get("write")), "缓存写入")?;
-    let input_tokens = match (input, cache_read, cache_write) {
-        (Some(input), Some(read), Some(write)) => Some(
-            input
-                .checked_add(read)
-                .and_then(|sum| sum.checked_add(write))
-                .ok_or_else(|| mismatch("输入总量溢出"))?,
+    let stored = [
+        ("input", count(tokens.get("input"), "输入")?),
+        ("output", count(tokens.get("output"), "输出")?),
+        ("reasoning", count(tokens.get("reasoning"), "推理")?),
+        (
+            "cacheRead",
+            count(cache.and_then(|cache| cache.get("read")), "缓存读取")?,
         ),
-        _ => None,
-    };
+        (
+            "cacheWrite",
+            count(cache.and_then(|cache| cache.get("write")), "缓存写入")?,
+        ),
+    ];
+    if stored
+        .iter()
+        .all(|(_, count)| count.is_none_or(|count| count == 0))
+    {
+        gaps.push("missing_usage");
+        return Ok((NormalizedUsage::default(), None));
+    }
+    let visible = stored[1].1.unwrap_or(0);
+    let reasoning = stored[2].1.unwrap_or(0);
+    let output_tokens = (visible + reasoning > 0).then_some(visible + reasoning);
     let mut raw = Map::new();
-    for (name, value) in [
-        ("input", input),
-        ("output", output),
-        ("reasoning", reasoning),
-        ("cacheRead", cache_read),
-        ("cacheWrite", cache_write),
-    ] {
+    for (name, value) in stored {
         if let Some(value) = value {
             raw.insert(name.to_owned(), Value::from(value));
         }
     }
-    if input.is_none() && output.is_none() && cache_read.is_none() && cache_write.is_none() {
-        gaps.push("missing_usage");
-    }
+    // The stored input counts are evidence of what the store states, not
+    // metered usage: the fields stay unknown.
+    gaps.push("input_usage_unproven");
     let usage = NormalizedUsage {
-        input_tokens,
-        uncached_input_tokens: input,
-        cache_read_input_tokens: cache_read,
-        cache_write_input_tokens: cache_write,
-        output_tokens: output,
-        reasoning_output_tokens: reasoning,
+        input_tokens: None,
+        uncached_input_tokens: None,
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+        output_tokens,
+        reasoning_output_tokens: (reasoning > 0).then_some(reasoning),
     };
-    usage
-        .validate_subset_invariants()
-        .map_err(|err| mismatch(&err))?;
+    usage.validate_subset_invariants().map_err(|err| {
+        format!("OpenCode 会话库里消息 `{id}` 的用量自相矛盾：{err} (opencode_usage_mismatch)")
+    })?;
     Ok((usage, Some(Value::Object(raw))))
 }
 
@@ -642,7 +721,11 @@ impl Context<'_> {
     }
 
     /// One model reply, as the message states it. The message ID is the
-    /// identity of the request.
+    /// identity of the request. The request ends when the provider response
+    /// body ended (`time.streamed`), before the step settled its tools;
+    /// `time.completed` only confirms the message settled. The message's
+    /// `cost` is never published: it may be an actual charge and states no
+    /// source.
     fn request(&self, message: &MessageRow) -> Result<EventEnvelope, String> {
         if message.id.is_empty() {
             return Err("OpenCode 会话库里有一条消息缺少 ID (invalid_opencode_row)".to_owned());
@@ -655,37 +738,24 @@ impl Context<'_> {
         let mut gaps: Vec<&str> = status_gap.into_iter().collect();
         let (usage, raw_usage) = request_usage(message, &mut gaps)?;
         let created = millis(message.data.get("time"), "created");
-        let completed = millis(message.data.get("time"), "completed");
-        if completed.is_none() {
+        let streamed = millis(message.data.get("time"), "streamed");
+        if streamed.is_none() {
             gaps.push("missing_timestamp");
         }
-        let latency = match (created, completed) {
-            (Some(created), Some(completed)) if completed >= created => {
-                u64::try_from(completed - created).ok()
+        let latency = match (created, streamed) {
+            (Some(created), Some(streamed)) if streamed >= created => {
+                u64::try_from(streamed - created).ok()
             }
             _ => None,
-        };
-        let cost = match message.data.get("cost") {
-            None | Some(Value::Null) => None,
-            Some(cost) => {
-                let cost = cost
-                    .as_f64()
-                    .filter(|cost| cost.is_finite() && *cost >= 0.0)
-                    .ok_or_else(|| {
-                        format!(
-                            "OpenCode 会话库里消息 `{}` 的费用不是非负数 (invalid_opencode_row)",
-                            message.id
-                        )
-                    })?;
-                Some(cost)
-            }
         };
         Ok(EventEnvelope {
             schema_version: EVENT_SCHEMA_VERSION,
             ingest_event_id: key.encode(),
             native_event_id: Some(message.id.clone()),
             run_id: self.run_id.to_owned(),
-            recorded_at_ms: completed.or(created),
+            recorded_at_ms: streamed
+                .or_else(|| millis(message.data.get("time"), "completed"))
+                .or(created),
             payload: EventPayload::RequestCompleted {
                 request_id: key.entity(self.run_id),
                 native_message_id: None,
@@ -703,15 +773,15 @@ impl Context<'_> {
                 effort: EffortTriple::default(),
                 status,
                 started_at_ms: created,
-                ended_at_ms: completed,
+                ended_at_ms: streamed,
                 request_latency_ms: latency,
                 run_api_duration_ms: None,
                 run_duration_ms: None,
                 usage,
                 observed_usage: None,
                 raw_usage: raw_usage.map(Box::new),
-                cost_usd: cost,
-                cost_basis: cost.map(|_| CostBasis::SdkEstimated),
+                cost_usd: None,
+                cost_basis: None,
                 counter_stream: None,
                 provenance: self.provenance(&gaps),
             },
@@ -795,7 +865,7 @@ mod tests {
             data["error"] = serde_json::json!({"type": error});
         }
         MessageRow {
-            id: "msg_1".into(),
+            id: "msg_abc123".into(),
             kind: "assistant".into(),
             seq: 1,
             data,
@@ -863,7 +933,8 @@ mod tests {
     }
 
     #[test]
-    fn a_category_comes_from_the_name() {
+    fn a_category_comes_from_the_evidence_layers() {
+        // The built-in catalog.
         assert_eq!(classify_tool_category("shell"), "shell_exec");
         assert_eq!(classify_tool_category("read"), "file_read");
         assert_eq!(classify_tool_category("write"), "file_write");
@@ -876,9 +947,39 @@ mod tests {
         assert_eq!(classify_tool_category("subagent"), "subagent_spawn");
         assert_eq!(classify_tool_category("task"), "subagent_spawn");
         assert_eq!(classify_tool_category("skill"), "skill_load");
+        // The naming entry of the official MCP tests, a single underscore.
+        assert_eq!(classify_tool_category("direct_echo"), "mcp_call");
+        assert_eq!(
+            classify_tool_category("context_7_resolve_library_id"),
+            "mcp_call"
+        );
+        // OpenCode's own tool-plugin namespace is not an MCP server.
+        assert_eq!(
+            classify_tool_category("opencode_read_mcp_resource"),
+            "opencode_tool"
+        );
+        assert_eq!(
+            classify_tool_category("opencode_list_mcp_events"),
+            "opencode_tool"
+        );
+        // A name without the namespace shape states no origin.
+        assert_eq!(classify_tool_category("webReader"), "opencode_tool");
         assert_eq!(classify_tool_category("question"), "opencode_tool");
-        assert_eq!(classify_tool_category("mcp__node_repl__js"), "mcp_call");
-        assert_eq!(classify_tool_category("github__issue_read"), "mcp_call");
+    }
+
+    #[test]
+    fn a_copy_of_a_fork_is_recognized_by_the_id_its_copy_gets() {
+        let mut copy = message(Some("stop"), None);
+        copy.id = "msg_evtfork_7".into();
+        copy.seq = 7;
+        assert!(copy.copied());
+        // The message the engine created itself: `msg_` and an ascending
+        // identifier that holds no underscore.
+        assert!(!message(Some("stop"), None).copied());
+        let mut odd = message(Some("stop"), None);
+        odd.id = "msg_26f72d263001lFT1JQlgeblnDy".into();
+        odd.seq = 355;
+        assert!(!odd.copied());
     }
 
     #[test]
@@ -917,27 +1018,40 @@ mod tests {
     }
 
     #[test]
-    fn the_input_total_is_the_three_parts() {
+    fn the_total_output_is_the_visible_output_plus_the_reasoning() {
         let mut message = message(Some("stop"), None);
         message.data["tokens"] = serde_json::json!({
-            "input": 10, "output": 5, "reasoning": 2, "cache": {"read": 30, "write": 7},
+            "input": 10, "output": 2, "reasoning": 8, "cache": {"read": 30, "write": 7},
         });
         let mut gaps = Vec::new();
         let (usage, raw) = request_usage(&message, &mut gaps).unwrap();
-        assert!(gaps.is_empty());
-        assert_eq!(usage.input_tokens, Some(47));
-        assert_eq!(usage.uncached_input_tokens, Some(10));
-        assert_eq!(usage.cache_read_input_tokens, Some(30));
-        assert_eq!(usage.cache_write_input_tokens, Some(7));
-        assert_eq!(usage.output_tokens, Some(5));
-        assert_eq!(usage.reasoning_output_tokens, Some(2));
+        assert_eq!(gaps, ["input_usage_unproven"]);
+        assert_eq!(usage.output_tokens, Some(10));
+        assert_eq!(usage.reasoning_output_tokens, Some(8));
+        // The input fields stay unknown: the stored counts may be
+        // context-sized rather than metered.
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.uncached_input_tokens, None);
+        assert_eq!(usage.cache_read_input_tokens, None);
+        assert_eq!(usage.cache_write_input_tokens, None);
         assert_eq!(
             raw,
             Some(serde_json::json!({
-                "input": 10, "output": 5, "reasoning": 2,
+                "input": 10, "output": 2, "reasoning": 8,
                 "cacheRead": 30, "cacheWrite": 7,
             }))
         );
+    }
+
+    #[test]
+    fn a_zero_count_states_nothing() {
+        let mut message = message(Some("stop"), None);
+        message.data["tokens"] = serde_json::json!({
+            "input": 5, "output": 7, "reasoning": 0, "cache": {"read": 0, "write": 0},
+        });
+        let (usage, _) = request_usage(&message, &mut Vec::new()).unwrap();
+        assert_eq!(usage.output_tokens, Some(7));
+        assert_eq!(usage.reasoning_output_tokens, None);
     }
 
     #[test]
@@ -954,14 +1068,24 @@ mod tests {
     }
 
     #[test]
+    fn every_zero_count_states_no_usage() {
+        let mut message = message(Some("stop"), None);
+        message.data["tokens"] = serde_json::json!({
+            "input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0},
+        });
+        let mut gaps = Vec::new();
+        let (usage, raw) = request_usage(&message, &mut gaps).unwrap();
+        assert_eq!(gaps, ["missing_usage"]);
+        assert_eq!(usage, NormalizedUsage::default());
+        // Every count is the default of an absent field: nothing is disclosed.
+        assert_eq!(raw, None);
+    }
+
+    #[test]
     fn a_count_that_is_not_a_number_is_refused() {
         let mut words = message(Some("stop"), None);
         words.data["tokens"] = serde_json::json!({"input": "many", "output": 1});
         let err = request_usage(&words, &mut Vec::new()).unwrap_err();
         assert!(err.contains("(invalid_opencode_row)"));
-        let mut overlap = message(Some("stop"), None);
-        overlap.data["tokens"] = serde_json::json!({"input": 1, "output": 1, "reasoning": 5, "cache": {"read": 0, "write": 0}});
-        let err = request_usage(&overlap, &mut Vec::new()).unwrap_err();
-        assert!(err.contains("(opencode_usage_mismatch)"));
     }
 }

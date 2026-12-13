@@ -9,19 +9,25 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
-- **OpenCode session store** (#78). `art ingest opencode` and
-  `art ingest inspect opencode` read the sessions, messages and parts of
-  the session store that OpenCode keeps on the local machine
+- **OpenCode session store** (#78, source review in #79). `art ingest
+  opencode` and `art ingest inspect opencode` read the sessions, messages
+  and parts of the session store that OpenCode keeps on the local machine
   (`<data-dir>/opencode.db`), opened read-only in one read transaction,
   for sessions written by OpenCode 2.0.0 or later. They publish one
   request per assistant message and one tool call per call, keyed by the
   upstream ID alone, and read the two part layouts of the store, the rows
-  of `session_part` and the inline `content[]` of older sessions. Usage
-  follows the partition semantics of `tokens.input`, the uncached input,
-  so `input_tokens` is the three input categories. A message publishes
-  once it settles, a call once it ends, and both under `--finalize`.
-  `--from-seq` and `--to-seq` select whole messages by `seq`. A Run with
-  OpenCode requests has the coverage gap `transcript_unrecorded_calls`.
+  of `session_part` and the inline `content[]` of older sessions. Only the
+  output side of the usage is published: `tokens.output` is the visible
+  output and `tokens.reasoning` sits beside it, so the total output is
+  their sum; the stored input counts may be context-sized rather than
+  metered and stay unknown (`input_usage_unproven`), and `cost` may be an
+  actual charge and is never published. A request ends when the provider
+  response body ended (`time.streamed`), before the step settled its
+  tools. The history a fork copied holds new message IDs and is not
+  published. A message publishes once it settles, a call once it ends, and
+  both under `--finalize`. `--from-seq` and `--to-seq` select whole
+  messages by `seq`. A Run with OpenCode requests has the coverage gap
+  `transcript_unrecorded_calls`.
 
 ## 0.5.2
 
