@@ -17,6 +17,11 @@ are described on their GitHub Release pages.
   progress. The attempt is published as `incomplete`, the same record that
   `--finalize` gives. The last attempt of a session, and an attempt that a
   forked session copied from its parent, still wait.
+- **Model registry**. Refreshed from models.dev. Five IDs are new:
+  `openai/gpt-6.3-astra`, `openai/gpt-6.3-astra-healthcare`,
+  `openai/gpt-6.1-terra-healthcare`, `openai/gpt-6-luna-healthcare` and
+  `thinkingmachines/inkling-2-mini-base`. No ID was removed, and the
+  harness registry is unchanged.
 
 ### Upgrading
 
