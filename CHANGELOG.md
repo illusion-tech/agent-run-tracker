@@ -5,6 +5,24 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+### Highlights
+
+- **Unanswered Claude Code attempts** (#57). An attempt that got no
+  response no longer counts as pending once its session has sent the next
+  request, also when that request differs from the attempt or starts a new
+  chain. Until now only a resend of the same request completed it, so a Run
+  could end with `missing_response_records` although no request was in
+  progress. The attempt is published as `incomplete`, the same record that
+  `--finalize` gives. The last attempt of a session, and an attempt that a
+  forked session copied from its parent, still wait.
+
+### Upgrading
+
+- This release reads and writes the same data as 0.5.1. A Run that ended with
+  `missing_response_records` keeps that gap.
+
 ## 0.5.1
 
 ### Highlights
