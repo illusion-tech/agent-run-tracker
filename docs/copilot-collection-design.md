@@ -1295,6 +1295,18 @@ forwarding、轮转和故障恢复样本。
 - 确定 field-level evidence merge
 - 扩展 schema/rules/write/store/coverage 设计
 
+当前实现已落地以下公开记录基础：
+
+- `copilot_primary`：session anchor 的唯一 meter/key scheme registration；
+- `copilot_unit_ownership`：unit start digest 到 ART Run 的公开 claim；
+- `copilot_call_alias`：canonical call 与 session-scoped strong alias 的一对一关系；
+- `copilot_field_evidence`：不可变 numeric/text field evidence；
+- `copilot_session:<anchor>:call:<digest>`：canonical request 的 immutable
+  `ingest_event_id`。
+
+writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record identity。
+这些事件目前仍需由后续 reader 显式构造；inspect probe 不会写出。
+
 验收：顺序变化、unknown-to-known refinement、迟到 evidence 与重建不会改变最终事实。
 
 ### Phase 2：Harness 与 OTLP infrastructure

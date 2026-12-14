@@ -11,10 +11,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use crate::identity::COPILOT_SESSION;
 use crate::identity::PublicAnchor;
 
-/// The accounting source shared by every Copilot observation channel.
-pub const COPILOT_SESSION: &str = "copilot_session";
 /// The OTel reader channel; it is never a public accounting source.
 pub const COPILOT_OTEL: &str = "copilot_otel";
 /// The persisted session journal reader channel.
@@ -29,6 +28,16 @@ pub enum PrimaryMeter {
     Otel,
     SessionJournal,
     Sdk,
+}
+
+impl PrimaryMeter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Otel => "otel",
+            Self::SessionJournal => "session_journal",
+            Self::Sdk => "sdk",
+        }
+    }
 }
 
 /// The fixed key grammar of one primary meter generation.
@@ -48,6 +57,10 @@ impl KeyScheme {
             Self::JournalAccountingV1 => PrimaryMeter::SessionJournal,
             Self::SdkApiCallV1 => PrimaryMeter::Sdk,
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        key_scheme_name(self)
     }
 }
 
@@ -290,7 +303,7 @@ impl CopilotCallKey {
     }
 }
 
-fn key_scheme_name(scheme: KeyScheme) -> &'static str {
+const fn key_scheme_name(scheme: KeyScheme) -> &'static str {
     match scheme {
         KeyScheme::OtelResponseIdV1 => "otel_response_id_v1",
         KeyScheme::OtelTraceSpanV1 => "otel_trace_span_v1",
@@ -397,6 +410,16 @@ pub enum UnitKind {
     AgentInvocation,
 }
 
+impl UnitKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interaction => "interaction",
+            Self::Turn => "turn",
+            Self::AgentInvocation => "agent_invocation",
+        }
+    }
+}
+
 /// A stable, opaque ownership key for one unit start point.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CopilotUnitKey {
@@ -496,11 +519,70 @@ pub enum FieldSemantic {
     ResolvedModel,
 }
 
+impl FieldSemantic {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InputTokens => "input_tokens",
+            Self::OutputTokens => "output_tokens",
+            Self::CacheReadTokens => "cache_read_tokens",
+            Self::CacheWriteTokens => "cache_write_tokens",
+            Self::ReasoningTokens => "reasoning_tokens",
+            Self::RequestedModel => "requested_model",
+            Self::ResolvedModel => "resolved_model",
+        }
+    }
+
+    pub const fn is_numeric(self) -> bool {
+        matches!(
+            self,
+            Self::InputTokens
+                | Self::OutputTokens
+                | Self::CacheReadTokens
+                | Self::CacheWriteTokens
+                | Self::ReasoningTokens
+        )
+    }
+}
+
 /// Known value and its exactness for a non-negative integer field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NumericConstraint {
     pub lower_bound: Option<u64>,
     pub exact: Option<u64>,
+}
+
+/// The immutable value of one semantic Copilot field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FieldEvidenceValue {
+    Numeric {
+        lower_bound: Option<u64>,
+        exact: Option<u64>,
+    },
+    Text {
+        value: String,
+    },
+}
+
+impl FieldEvidenceValue {
+    pub const fn numeric(value: NumericConstraint) -> Self {
+        Self::Numeric {
+            lower_bound: value.lower_bound,
+            exact: value.exact,
+        }
+    }
+
+    pub fn text(value: &str) -> Result<Self, CopilotContractError> {
+        if value.trim().is_empty() || value.chars().any(char::is_control) {
+            return Err(CopilotContractError::new(
+                "copilot_invalid_text_evidence",
+                "text field evidence 不能为空或包含控制字符",
+            ));
+        }
+        Ok(Self::Text {
+            value: value.to_owned(),
+        })
+    }
 }
 
 impl NumericConstraint {

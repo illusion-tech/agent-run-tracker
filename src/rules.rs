@@ -16,8 +16,8 @@ use crate::adapters::codex::{
     desktop_request_identity, desktop_request_with_metadata, validate_desktop_usage_history,
 };
 use crate::identity::{
-    ArtCliEvent, Claim, DesktopRecord, McodePart, OpencodePart, OtlpRecord, PublicAnchor,
-    RecordKey, TranscriptRecord, ZcodePart, retired_source,
+    ArtCliEvent, Claim, CopilotRecord, DesktopRecord, McodePart, OpencodePart, OtlpRecord,
+    PublicAnchor, RecordKey, TranscriptRecord, ZcodePart, retired_source,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -71,6 +71,7 @@ const RECORD_RULES: &[RecordRule] = &[
     native_binding,
     entity_binding,
     record_kind,
+    copilot_binding,
     usage_invariants,
     cost_estimate,
     cost_basis_pairing,
@@ -397,6 +398,7 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
         RecordKey::Opencode { native_id, .. } => {
             native == Some(native_id.as_str()) && message_id.is_none()
         }
+        RecordKey::Copilot { .. } => native.is_none() && message_id.is_none(),
         _ => return,
     };
     if !bound {
@@ -492,6 +494,21 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             OpencodePart::Request => matches!(payload, EventPayload::RequestCompleted { .. }),
             OpencodePart::Tool => matches!(payload, EventPayload::ToolCallCompleted { .. }),
         },
+        RecordKey::Copilot { record, .. } => match record {
+            CopilotRecord::Primary => matches!(payload, EventPayload::CopilotPrimary { .. }),
+            CopilotRecord::Call { .. } => {
+                matches!(payload, EventPayload::RequestCompleted { .. })
+            }
+            CopilotRecord::Alias { .. } => {
+                matches!(payload, EventPayload::CopilotCallAlias { .. })
+            }
+            CopilotRecord::FieldEvidence { .. } => {
+                matches!(payload, EventPayload::CopilotFieldEvidence { .. })
+            }
+            CopilotRecord::UnitOwnership { .. } => {
+                matches!(payload, EventPayload::CopilotUnitOwnership { .. })
+            }
+        },
         RecordKey::ArtCli { run: owner, event } => {
             owner == run
                 && match (event, payload) {
@@ -523,6 +540,80 @@ fn usage_invariants(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<
     };
     if let Some(Err(err)) = usage.map(crate::schema::NormalizedUsage::validate_subset_invariants) {
         out.push(Violation::new("usage_invariant", err));
+    }
+}
+
+fn copilot_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Violation>) {
+    let Some(RecordKey::Copilot { record, .. }) = key else {
+        return;
+    };
+    let valid = match (record, &event.payload) {
+        (
+            CopilotRecord::Primary,
+            EventPayload::CopilotPrimary {
+                primary_meter,
+                key_scheme,
+                ..
+            },
+        ) => key_scheme.meter() == *primary_meter,
+        (
+            CopilotRecord::UnitOwnership { unit },
+            EventPayload::CopilotUnitOwnership { unit_digest, .. },
+        ) => unit == unit_digest,
+        (
+            CopilotRecord::Alias { alias },
+            EventPayload::CopilotCallAlias {
+                alias_namespace,
+                alias_digest,
+                call_digest,
+                ..
+            },
+        ) => {
+            alias == alias_digest
+                && crate::identity::valid_copilot_digest(call_digest, "call_")
+                && matches!(
+                    alias_namespace.as_str(),
+                    "response_id" | "accounting_usage" | "trace_span"
+                )
+        }
+        (
+            CopilotRecord::FieldEvidence { call, evidence },
+            EventPayload::CopilotFieldEvidence {
+                call_digest,
+                evidence_digest,
+                field,
+                value,
+                ..
+            },
+        ) => {
+            call == call_digest
+                && evidence == evidence_digest
+                && match (field, value) {
+                    (
+                        numeric_field,
+                        crate::copilot::FieldEvidenceValue::Numeric { lower_bound, exact },
+                    ) if numeric_field.is_numeric() => {
+                        exact.is_none_or(|value| lower_bound == &Some(value))
+                            && exact
+                                .zip(*lower_bound)
+                                .is_none_or(|(exact, lower)| exact >= lower)
+                    }
+                    (
+                        crate::copilot::FieldSemantic::RequestedModel
+                        | crate::copilot::FieldSemantic::ResolvedModel,
+                        crate::copilot::FieldEvidenceValue::Text { value },
+                    ) => !value.trim().is_empty() && !value.chars().any(char::is_control),
+                    _ => false,
+                }
+        }
+        (CopilotRecord::Call { .. }, EventPayload::RequestCompleted { .. }) => true,
+        _ => true,
+    };
+    if !valid {
+        out.push(Violation::new(
+            "copilot_contract_binding",
+            "Copilot record identity 与 payload contract 不一致",
+        ));
     }
 }
 
