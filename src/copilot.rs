@@ -202,6 +202,40 @@ pub struct CopilotCallKey {
     key_scheme: KeyScheme,
 }
 
+/// The immutable primary identity of one Copilot tool execution.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CopilotToolKey {
+    anchor: PublicAnchor,
+    digest: CopilotDigest,
+}
+
+impl CopilotToolKey {
+    /// Derives a stable tool key from a verified source-local `toolCallId`.
+    pub fn tool_call(
+        anchor: &PublicAnchor,
+        tool_call_id: &str,
+    ) -> Result<Self, CopilotContractError> {
+        if tool_call_id.is_empty() {
+            return Err(CopilotContractError::new(
+                "copilot_missing_tool_identity",
+                "verified toolCallId 不能为空",
+            ));
+        }
+        Ok(Self {
+            anchor: anchor.clone(),
+            digest: CopilotDigest::derive("tool_", &[anchor.as_str(), "tool_call", tool_call_id]),
+        })
+    }
+
+    pub fn anchor(&self) -> &PublicAnchor {
+        &self.anchor
+    }
+
+    pub fn digest(&self) -> &CopilotDigest {
+        &self.digest
+    }
+}
+
 impl CopilotCallKey {
     /// Creates an OTel response-ID call key for a registered primary.
     pub fn otel_response(

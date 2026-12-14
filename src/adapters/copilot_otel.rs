@@ -11,14 +11,14 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::copilot::{
-    COPILOT_SESSION, CallAlias, CopilotCallKey, CopilotUnitKey, FieldEvidenceId,
+    COPILOT_SESSION, CallAlias, CopilotCallKey, CopilotToolKey, CopilotUnitKey, FieldEvidenceId,
     FieldEvidenceValue, FieldSemantic, KeyScheme, NumericConstraint, PrimaryMeter,
     PrimaryRegistration, UnitKind,
 };
 use crate::identity::{CopilotRecord, PublicAnchor, RecordKey};
 use crate::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
-    MetricScope, NormalizedUsage, Provenance, RunStatus,
+    MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
 };
 
 pub const SOURCE_NAME: &str = "copilot_otel";
@@ -108,12 +108,28 @@ struct Invocation {
     root: bool,
 }
 
+#[derive(Clone, Debug)]
+struct ToolExecution {
+    conversation: Option<String>,
+    trace: String,
+    parent_span: Option<String>,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    tool_category: Option<String>,
+    model_call_span: Option<String>,
+    model_call_response: Option<String>,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    status: TerminalStatus,
+}
+
 /// A parsed file whose raw identifiers remain private to the reader.
 #[derive(Clone, Debug, Default)]
 pub struct Parsed {
     pub diagnostics: Diagnostics,
     calls: Vec<Call>,
     invocations: Vec<Invocation>,
+    tools: Vec<ToolExecution>,
 }
 
 impl Parsed {
@@ -219,6 +235,8 @@ impl Parsed {
         ));
 
         let mut owned_units = BTreeSet::new();
+        let mut calls_by_span: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
+        let mut calls_by_response: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
         for call in &self.calls {
             let roots: Vec<&Invocation> = self
                 .invocations
@@ -287,6 +305,7 @@ impl Parsed {
                     call: call_key.digest().as_str().to_owned(),
                 },
             };
+            let request_id = record.entity(run_id);
             let scope = if call.parent_span.as_deref() == Some(invocation.span.as_str()) {
                 MetricScope::RunSelf
             } else {
@@ -306,7 +325,7 @@ impl Parsed {
                 run_id,
                 record.clone(),
                 EventPayload::RequestCompleted {
-                    request_id: record.entity(run_id),
+                    request_id: request_id.clone(),
                     native_message_id: None,
                     raw_model_id: call
                         .resolved_model
@@ -335,6 +354,25 @@ impl Parsed {
                     ),
                 },
             ));
+            if let Some(existing) =
+                calls_by_span.insert(call.span.clone(), (request_id.clone(), scope))
+                && existing != (request_id.clone(), scope)
+            {
+                return Err(
+                    "Copilot chat span ID 在同一文件中重复但指向多个事实 (copilot_duplicate_span_id)"
+                        .into(),
+                );
+            }
+            if let Some(response) = call.response.as_deref()
+                && let Some(existing) =
+                    calls_by_response.insert(response.to_owned(), (request_id.clone(), scope))
+                && existing != (request_id.clone(), scope)
+            {
+                return Err(
+                    "Copilot response ID 在同一文件中重复但指向多个事实 (copilot_duplicate_response_id)"
+                        .into(),
+                );
+            }
 
             let channel_record = format!("otel:chat:{}:{}", call.trace, call.span);
             let evidence_target = EvidenceTarget {
@@ -394,6 +432,106 @@ impl Parsed {
                         MetricScope::Request,
                         Completeness::Complete,
                         None,
+                    ),
+                },
+            ));
+        }
+
+        for tool in &self.tools {
+            if tool.conversation.as_deref() != Some(source_session) {
+                return Err(
+                    "Copilot execute_tool 的 source session 与所选会话不一致 (copilot_tool_source_session_mismatch)"
+                        .into(),
+                );
+            }
+            let tool_call_id = tool.tool_call_id.as_deref().ok_or(
+                "Copilot execute_tool 缺少 gen_ai.tool.call.id (copilot_missing_tool_call_id)",
+            )?;
+            let tool_name = tool
+                .tool_name
+                .as_deref()
+                .ok_or("Copilot execute_tool 缺少 gen_ai.tool.name (copilot_missing_tool_name)")?;
+            let roots: Vec<&Invocation> = self
+                .invocations
+                .iter()
+                .filter(|invocation| {
+                    invocation.root
+                        && invocation.trace == tool.trace
+                        && invocation.conversation.as_deref() == Some(source_session)
+                })
+                .collect();
+            if roots.len() != 1 {
+                return Err(format!(
+                    "Copilot execute_tool 必须关联一个已验证的 root invoke_agent，实际为 {} 个 (copilot_unverified_tool_invocation)",
+                    roots.len()
+                ));
+            }
+            let root = roots[0];
+            let from_span = tool
+                .model_call_span
+                .as_deref()
+                .and_then(|span| calls_by_span.get(span));
+            let from_response = tool
+                .model_call_response
+                .as_deref()
+                .and_then(|response| calls_by_response.get(response));
+            if let (Some(left), Some(right)) = (from_span, from_response)
+                && left.0 != right.0
+            {
+                return Err(
+                    "Copilot tool 的 model_call span/response 指向不同 request (copilot_tool_request_conflict)"
+                        .into(),
+                );
+            }
+            let relation = from_response.or(from_span);
+            let scope = relation.map(|(_, scope)| *scope).unwrap_or_else(|| {
+                if tool.parent_span.as_deref() == Some(root.span.as_str()) {
+                    MetricScope::RunSelf
+                } else {
+                    MetricScope::RunTree
+                }
+            });
+            let tool_key =
+                CopilotToolKey::tool_call(&anchor, tool_call_id).map_err(|err| err.to_string())?;
+            let record = RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Tool {
+                    tool: tool_key.digest().as_str().to_owned(),
+                },
+            };
+            let status = match tool.status {
+                TerminalStatus::Succeeded => ToolStatus::Succeeded,
+                TerminalStatus::Failed => ToolStatus::Failed,
+                TerminalStatus::Cancelled => ToolStatus::Cancelled,
+                TerminalStatus::Pending | TerminalStatus::Unknown => ToolStatus::Unknown,
+            };
+            events.push(event(
+                run_id,
+                record.clone(),
+                EventPayload::ToolCallCompleted {
+                    tool_call_id: record.entity(run_id),
+                    native_item_id: None,
+                    request_id: relation.map(|(request, _)| request.clone()),
+                    parent_tool_call_id: None,
+                    tool_name: tool_name.to_owned(),
+                    tool_category: tool
+                        .tool_category
+                        .clone()
+                        .unwrap_or_else(|| "unknown".into()),
+                    status,
+                    attempt_count: 1,
+                    started_at_ms: tool.started_at_ms,
+                    ended_at_ms: tool.ended_at_ms,
+                    provenance: provenance(
+                        producer_instance_id,
+                        &anchor,
+                        scope,
+                        if status == ToolStatus::Unknown {
+                            Completeness::Partial
+                        } else {
+                            Completeness::Complete
+                        },
+                        (status == ToolStatus::Unknown).then_some("interrupted_usage"),
                     ),
                 },
             ));
@@ -541,6 +679,14 @@ fn count(object: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
     }
 }
 
+fn signed_number(object: &serde_json::Map<String, Value>, key: &str) -> Option<i64> {
+    match object.get(key)? {
+        Value::Number(value) => value.as_i64(),
+        Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
 fn time_ms(record: &Value, key: &str) -> Option<i64> {
     let parts = record.get(key)?.as_array()?;
     let seconds = parts.first()?.as_i64()?;
@@ -602,6 +748,45 @@ fn terminal_status(record: &Value, attrs: &serde_json::Map<String, Value>) -> Te
     } else {
         TerminalStatus::Unknown
     }
+}
+
+fn tool_terminal_status(record: &Value, attrs: &serde_json::Map<String, Value>) -> TerminalStatus {
+    if record.get("endTime").is_none() {
+        return TerminalStatus::Pending;
+    }
+    if attrs
+        .get("github.copilot.cancelled")
+        .or_else(|| attrs.get("gen_ai.cancelled"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return TerminalStatus::Cancelled;
+    }
+    if let Some(code) = signed_number(attrs, "process.exit.code") {
+        return if code == 0 {
+            TerminalStatus::Succeeded
+        } else {
+            TerminalStatus::Failed
+        };
+    }
+    if string(attrs, "error.type").is_some()
+        || record
+            .get("status")
+            .and_then(|status| status.get("code"))
+            .and_then(Value::as_i64)
+            == Some(2)
+    {
+        return TerminalStatus::Failed;
+    }
+    if record
+        .get("status")
+        .and_then(|status| status.get("code"))
+        .and_then(Value::as_i64)
+        == Some(1)
+    {
+        return TerminalStatus::Succeeded;
+    }
+    TerminalStatus::Unknown
 }
 
 fn is_content_key(key: &str) -> bool {
@@ -674,6 +859,29 @@ fn parse_invocation(record: &Value, attrs: &serde_json::Map<String, Value>) -> O
             .get("gen_ai.agent.invocation.root")
             .and_then(Value::as_bool)
             == Some(true),
+    })
+}
+
+fn parse_tool(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<ToolExecution> {
+    if string(attrs, "gen_ai.operation.name") != Some("execute_tool") {
+        return None;
+    }
+    Some(ToolExecution {
+        conversation: string(attrs, "gen_ai.conversation.id").map(str::to_owned),
+        trace: record.get("traceId")?.as_str()?.to_owned(),
+        parent_span: record
+            .get("parentSpanId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        tool_call_id: string(attrs, "gen_ai.tool.call.id").map(str::to_owned),
+        tool_name: string(attrs, "gen_ai.tool.name").map(str::to_owned),
+        tool_category: string(attrs, "gen_ai.tool.type").map(str::to_owned),
+        model_call_span: string(attrs, "github.copilot.model_call.span_id").map(str::to_owned),
+        model_call_response: string(attrs, "github.copilot.model_call.response_id")
+            .map(str::to_owned),
+        started_at_ms: time_ms(record, "startTime"),
+        ended_at_ms: time_ms(record, "endTime"),
+        status: tool_terminal_status(record, attrs),
     })
 }
 
@@ -755,7 +963,12 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                             parsed.invocations.push(invocation);
                         }
                     }
-                    Some("execute_tool") => parsed.diagnostics.tool_spans += 1,
+                    Some("execute_tool") => {
+                        parsed.diagnostics.tool_spans += 1;
+                        if let Some(tool) = parse_tool(&record, attrs) {
+                            parsed.tools.push(tool);
+                        }
+                    }
                     Some("chat") => {
                         let call = parse_call(&record, attrs).ok_or_else(|| {
                             format!(
@@ -882,5 +1095,39 @@ mod tests {
         assert!(!public.contains("call-a"));
         assert!(!public.contains("interaction-a"));
         assert!(!public.contains("trace-a"));
+    }
+
+    #[test]
+    fn tool_span_uses_verified_tool_id_and_explicit_request_relation() {
+        let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/tool-otel.jsonl");
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.call_count(), 2);
+        assert_eq!(parsed.diagnostics.tool_spans, 1);
+        let events = parsed
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d6f8", "producer")
+            .unwrap();
+        let request_ids: BTreeSet<&str> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::RequestCompleted { request_id, .. } => Some(request_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tools: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ToolCallCompleted {
+                    request_id, status, ..
+                } => Some((request_id.as_deref(), status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].1, &ToolStatus::Succeeded);
+        assert!(
+            tools[0]
+                .0
+                .is_some_and(|request| request_ids.contains(request))
+        );
     }
 }
