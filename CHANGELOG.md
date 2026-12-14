@@ -5,7 +5,7 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.6.0
 
 ### Highlights
 
@@ -18,8 +18,7 @@ are described on their GitHub Release pages.
 - **Read-only selection preview** (#82, #83). `art ingest inspect`
   reports observed model counts, engine version evidence and actual
   source boundaries in `identity` and `range`. The Skill shows how to
-  verify an authorized selection before recording. These changes require
-  no migration of Run files or caches.
+  verify an authorized selection before recording.
 - **OpenCode session store** (#78, source review in #79). `art ingest
   opencode` and `art ingest inspect opencode` read the sessions, messages
   and parts of the session store that OpenCode keeps on the local machine
@@ -39,6 +38,23 @@ are described on their GitHub Release pages.
   both under `--finalize`. `--from-seq` and `--to-seq` select whole
   messages by `seq`. A Run with OpenCode requests has the coverage gap
   `transcript_unrecorded_calls`.
+
+### Upgrading
+
+- Existing Run files and derived caches need no migration. Before sharing
+  the first OpenCode records, upgrade the data repository's validator and
+  readers to 0.6.0 so they recognize `opencode_session_store`. Existing
+  records retain their meaning under the forward upgrade policy (#85).
+- Use `art` and `agent-run-registry` 0.6.0 together. The registered IDs
+  and aliases are unchanged from 0.5.2. For the matching Skill, use
+  [the versioned instructions](https://github.com/illusion-tech/agent-run-tracker/tree/v0.6.0/skills/agent-run-tracker)
+  and keep the entire `references/` directory with them.
+- Consumers of `art --json ingest inspect` should allow the new
+  `identity` and `range` fields. Rust clients matching `RecordKey`
+  exhaustively need to handle `RecordKey::Opencode`. Check struct
+  literals and exhaustive patterns for the new `preview` field on
+  `claude_transcript::Parsed`, `claude_otlp::Parsed`, `zcode::Parsed`
+  and `codex::Diagnostics`.
 
 ## 0.5.2
 
