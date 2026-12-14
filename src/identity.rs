@@ -27,6 +27,8 @@ pub const MCODE_SESSION: &str = "minimax_code_session_jsonl";
 pub const ZCODE_SESSION: &str = "zcode_session_store";
 /// OpenCode 本地会话库（`opencode.db`）的会话、消息与 part。
 pub const OPENCODE_SESSION: &str = "opencode_session_store";
+/// Canonical accounting source for every GitHub Copilot observation channel.
+pub const COPILOT_SESSION: &str = "copilot_session";
 pub const ART_CLI: &str = "art_cli";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
@@ -278,6 +280,21 @@ pub enum OpencodePart {
     Tool,
 }
 
+/// Digest-only public record identities within one Copilot session anchor.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CopilotRecord {
+    /// The one primary meter registration of this session.
+    Primary,
+    /// The canonical accounting fact of one actual call attempt.
+    Call { call: String },
+    /// One strong alias mapping to one canonical call.
+    Alias { alias: String },
+    /// One immutable semantic field observation of one canonical call.
+    FieldEvidence { call: String, evidence: String },
+    /// The one Run ownership claim of one start-point unit.
+    UnitOwnership { unit: String },
+}
+
 /// Lifecycle records that ART itself writes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ArtCliEvent {
@@ -334,6 +351,11 @@ pub enum RecordKey {
     Opencode {
         native_id: String,
         part: OpencodePart,
+    },
+    /// A canonical Copilot accounting or contract record.
+    Copilot {
+        anchor: PublicAnchor,
+        record: CopilotRecord,
     },
     ArtCli {
         run: String,
@@ -401,6 +423,7 @@ impl RecordKey {
             Self::Mcode { .. } => MCODE_SESSION,
             Self::Zcode { .. } => ZCODE_SESSION,
             Self::Opencode { .. } => OPENCODE_SESSION,
+            Self::Copilot { .. } => COPILOT_SESSION,
             Self::ArtCli { .. } => ART_CLI,
             Self::AnchorEvidence(_) => ANCHOR_EVIDENCE,
         }
@@ -411,7 +434,8 @@ impl RecordKey {
         match self {
             Self::CodexCli { anchor, .. }
             | Self::CodexDesktop { anchor, .. }
-            | Self::Antigravity { anchor, .. } => Some(anchor),
+            | Self::Antigravity { anchor, .. }
+            | Self::Copilot { anchor, .. } => Some(anchor),
             // MCode 的身份只由上游稳定 ID 决定：会话 anchor 不参与，
             // fork 继承的历史与父会话才是同一条记录。
             // ZCode 同理：记录携带会话摘要，但摘要只是佐证，不参与身份。
@@ -442,6 +466,11 @@ impl RecordKey {
             Self::Mcode { part, .. } => *part == McodePart::Request,
             Self::Zcode { part, .. } => matches!(part, ZcodePart::Request { .. }),
             Self::Opencode { part, .. } => *part == OpencodePart::Request,
+            Self::Copilot {
+                record: CopilotRecord::Call { .. },
+                ..
+            } => true,
+            Self::Copilot { .. } => false,
             Self::ArtCli { .. } | Self::AnchorEvidence(_) => false,
         }
     }
@@ -540,6 +569,30 @@ impl RecordKey {
                 OpencodePart::Request => vec!["req".into(), escape(native_id)],
                 OpencodePart::Tool => vec!["tool".into(), escape(native_id)],
             },
+            Self::Copilot { anchor, record } => {
+                let mut out = vec![anchor.to_string()];
+                match record {
+                    CopilotRecord::Primary => out.push("primary".into()),
+                    CopilotRecord::Call { call } => {
+                        out.extend(["call".into(), call.clone()]);
+                    }
+                    CopilotRecord::Alias { alias } => {
+                        out.extend(["alias".into(), alias.clone()]);
+                    }
+                    CopilotRecord::FieldEvidence { call, evidence } => {
+                        out.extend([
+                            "call".into(),
+                            call.clone(),
+                            "evidence".into(),
+                            evidence.clone(),
+                        ]);
+                    }
+                    CopilotRecord::UnitOwnership { unit } => {
+                        out.extend(["unit".into(), unit.clone(), "ownership".into()]);
+                    }
+                }
+                out
+            }
             Self::ArtCli { run, event } => match event {
                 ArtCliEvent::RunStarted => vec![run.clone(), "run_started".into()],
                 ArtCliEvent::RunEnded => vec![run.clone(), "run_ended".into()],
@@ -719,6 +772,37 @@ impl RecordKey {
                 },
                 _ => return Err(grammar(value, "req:<id>|tool:<id>")),
             },
+            COPILOT_SESSION => {
+                let (anchor, tail) = segments
+                    .split_first()
+                    .ok_or_else(|| grammar(value, "<anchor>:…"))?;
+                let record = match tail {
+                    ["primary"] => CopilotRecord::Primary,
+                    ["call", call] => CopilotRecord::Call {
+                        call: copilot_digest(call, "call_")?,
+                    },
+                    ["alias", alias] => CopilotRecord::Alias {
+                        alias: copilot_digest(alias, "alias_")?,
+                    },
+                    ["call", call, "evidence", evidence] => CopilotRecord::FieldEvidence {
+                        call: copilot_digest(call, "call_")?,
+                        evidence: copilot_digest(evidence, "evidence_")?,
+                    },
+                    ["unit", unit, "ownership"] => CopilotRecord::UnitOwnership {
+                        unit: copilot_digest(unit, "unit_")?,
+                    },
+                    _ => {
+                        return Err(grammar(
+                            value,
+                            "<anchor>:primary|call:<digest>|alias:<digest>|unit:<digest>:ownership|call:<digest>:evidence:<digest>",
+                        ));
+                    }
+                };
+                Self::Copilot {
+                    anchor: PublicAnchor::parse(anchor)?,
+                    record,
+                }
+            }
             ART_CLI => match segments.as_slice() {
                 [run, "run_started"] => Self::ArtCli {
                     run: run_segment(run)?,
@@ -789,6 +873,20 @@ impl RecordKey {
 
 fn grammar(value: &str, expected: &str) -> IdentityError {
     invalid(format_args!("`{value}` 不符合格式 {expected}"))
+}
+
+fn copilot_digest(value: &str, prefix: &str) -> Result<String, IdentityError> {
+    if is_digest(prefix, value) {
+        Ok(value.to_owned())
+    } else {
+        Err(invalid(format_args!(
+            "Copilot digest 必须是 {prefix} 加 32 位小写十六进制摘要"
+        )))
+    }
+}
+
+pub(crate) fn valid_copilot_digest(value: &str, prefix: &str) -> bool {
+    is_digest(prefix, value)
 }
 
 /// A claim a record makes in the whole data repository. A claim belongs to
@@ -931,6 +1029,35 @@ mod tests {
             RecordKey::Opencode {
                 native_id: "call_fixture_0001:%".into(),
                 part: OpencodePart::Tool,
+            },
+            RecordKey::Copilot {
+                anchor: anchor(),
+                record: CopilotRecord::Primary,
+            },
+            RecordKey::Copilot {
+                anchor: anchor(),
+                record: CopilotRecord::Call {
+                    call: "call_11111111111111111111111111111111".into(),
+                },
+            },
+            RecordKey::Copilot {
+                anchor: anchor(),
+                record: CopilotRecord::Alias {
+                    alias: "alias_22222222222222222222222222222222".into(),
+                },
+            },
+            RecordKey::Copilot {
+                anchor: anchor(),
+                record: CopilotRecord::FieldEvidence {
+                    call: "call_11111111111111111111111111111111".into(),
+                    evidence: "evidence_33333333333333333333333333333333".into(),
+                },
+            },
+            RecordKey::Copilot {
+                anchor: anchor(),
+                record: CopilotRecord::UnitOwnership {
+                    unit: "unit_44444444444444444444444444444444".into(),
+                },
             },
             RecordKey::ArtCli {
                 run: run.clone(),
