@@ -266,3 +266,58 @@ fn copilot_phase0_probes_are_inspect_only_and_redacted() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn copilot_explicit_otel_ingest_requires_run_and_is_idempotent() {
+    let root = temp_dir("ingest-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/copilot-cli-1.0.125/otel.jsonl");
+    let config = root.join("config.json");
+    let base = [
+        "--data-repo",
+        data_repo.to_str().unwrap(),
+        "--repo",
+        "demo",
+        "ingest",
+        "copilot-otel",
+        "--file",
+        fixture.to_str().unwrap(),
+        "--year-month",
+        "2026-12",
+    ];
+
+    let missing_run = run_art(&root, &config, &base);
+    assert_eq!(missing_run.status.code(), Some(2));
+
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4d6f8";
+    let mut args = vec!["--json"];
+    args.extend(base);
+    args.extend(["--run", run]);
+    let imported = run_art(&root, &config, &args);
+    assert!(imported.status.success(), "{imported:?}");
+    let result: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert!(result["events_written"].as_u64().unwrap() > 1);
+    assert_eq!(result["events_skipped_duplicate"], 0);
+
+    let replayed = run_art(&root, &config, &args);
+    assert!(replayed.status.success(), "{replayed:?}");
+    let replay: Value = serde_json::from_slice(&replayed.stdout).unwrap();
+    assert_eq!(replay["events_written"], 0);
+    assert!(replay["events_skipped_duplicate"].as_u64().unwrap() > 1);
+
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run}.jsonl")),
+    )
+    .unwrap();
+    assert!(public.contains("\"event_type\":\"copilot_primary\""));
+    assert!(public.contains("\"event_type\":\"copilot_unit_ownership\""));
+    assert!(public.contains("\"event_type\":\"request_completed\""));
+    assert!(!public.contains("session-fixture-a"));
+    assert!(!public.contains("call-fixture-a"));
+    let _ = fs::remove_dir_all(root);
+}
