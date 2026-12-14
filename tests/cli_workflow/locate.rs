@@ -610,7 +610,7 @@ fn unreadable_session_prevents_a_partial_search_from_reporting_unique() {
         };
         #[cfg(unix)]
         {
-            fs::set_permissions(&other, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
             // A privileged test user may still be able to read the file.
             if fs::File::open(&other).is_ok() {
                 continue;
