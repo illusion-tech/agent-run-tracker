@@ -27,6 +27,121 @@ fn validation_error(out: Output) -> String {
 }
 
 #[test]
+fn discover_offline_without_reading_config_or_touching_a_worktree() {
+    let cwd = temp_dir("registry-offline");
+    // Reading this directory as a config file would fail.
+    let run = |args: &[&str]| super::run_art(&cwd, &cwd, args);
+    let out = run(&[
+        "--json",
+        "registry",
+        "lookup",
+        "--harness",
+        "MiniMax Code",
+        "--model",
+        "MiniMax-M4",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["registry_version"], agent_run_registry::VERSION);
+    assert_eq!(row["harness"]["match"], "hint");
+    assert_eq!(
+        row["harness"]["candidates"],
+        serde_json::json!(["minimax/minimax-code/desktop"])
+    );
+    assert_eq!(row["model"]["match"], "short_name");
+    assert_eq!(
+        row["model"]["candidates"],
+        serde_json::json!(["minimax/MiniMax-M4"])
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("openai/"));
+    let out = run(&[
+        "registry",
+        "check",
+        "--harness",
+        "minimax/minimax-code/desktop",
+        "--model",
+        "minimax/MiniMax-M4",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .matches("[valid]")
+            .count(),
+        2
+    );
+    assert_eq!(fs::read_dir(&cwd).unwrap().count(), 0);
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[test]
+fn lookup_classifies_candidates_and_bounds_only_fragment_results() {
+    let cwd = temp_dir("registry-discovery");
+    for (flag, input, kind, count) in [
+        ("--harness", "Codex", "hint", 4),
+        ("--harness", "Dex Desk", "fragment", 1),
+        ("--harness", "OPENAI/CODEX/CLI", "case_variant", 1),
+        ("--model", "minimax/MiniMax-M4", "exact", 1),
+        ("--model", "kimi-code/k3", "alias", 1),
+        ("--model", "gpt", "fragment", 10),
+        ("--model", "missing/name", "unknown", 0),
+    ] {
+        let out = command(&cwd)
+            .args(["registry", "lookup", flag, input])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let field = &row[&flag[2..]];
+        assert_eq!(field["match"], kind, "{row}");
+        assert_eq!(field["valid"], kind == "exact");
+        assert_eq!(field["refine"].is_string(), count == 10);
+        let ids = field["candidates"].as_array().unwrap();
+        assert_eq!(ids.len(), count, "{row}");
+        assert!(ids.windows(2).all(|w| w[0].as_str() < w[1].as_str()));
+    }
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[test]
+fn registry_check_reports_both_fields_even_on_failure() {
+    let cwd = temp_dir("registry-check");
+    for (harness, model, ok_h, ok_m, n) in [
+        ("Codex", "minimax/MiniMax-M4", false, true, 0),
+        ("openai/codex/cli", "MiniMax-M4", true, false, 1),
+        ("Codex", "kimi-code/k3", false, false, 1),
+        ("OPENAI/CODEX/CLI", "GPT-6", false, false, 0),
+        ("openai/codex/cli", "unknown/model", true, false, 0),
+    ] {
+        let out = command(&cwd)
+            .args(["registry", "check", "--harness", harness, "--model", model])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let row: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(row["ok"], false);
+        assert_eq!(row["harness"]["valid"], ok_h);
+        assert_eq!(row["model"]["valid"], ok_m);
+        assert_eq!(row["model"]["candidates"].as_array().unwrap().len(), n);
+        if harness == "Codex" {
+            assert_eq!(row["harness"]["candidates"].as_array().unwrap().len(), 4);
+        }
+    }
+    for mode in ["lookup", "check"] {
+        validation_error(command(&cwd).args(["registry", mode]).output().unwrap());
+    }
+    let out = command(&cwd)
+        .args(["registry", "check", "--model", "minimax/MiniMax-M4"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(row.get("harness").is_none());
+    assert_eq!(row["model"]["valid"], true);
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[test]
 fn start_refuses_unregistered_harnesses_and_only_names_candidates() {
     let cwd = temp_dir("registry-start");
     run_git(&cwd, &["init", "--template=", "-b", "main"]);
