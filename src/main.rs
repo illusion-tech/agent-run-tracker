@@ -33,7 +33,8 @@ use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
 use agent_run_tracker::adapters::{
-    antigravity, claude_code, claude_otlp, codex, mcode, opencode, zcode,
+    antigravity, claude_code, claude_otlp, codex, copilot_otel, copilot_session, mcode, opencode,
+    zcode,
 };
 use agent_run_tracker::baseline::check_against_base;
 use agent_run_tracker::config::{
@@ -368,6 +369,8 @@ enum CliAdapterKind {
     Codex,
     ClaudeCode,
     ClaudeCodeOtel,
+    CopilotOtel,
+    CopilotSession,
     Antigravity,
     Mcode,
     Zcode,
@@ -2259,6 +2262,8 @@ struct SourceOutput {
     mcode: Option<mcode::Pending>,
     zcode: Option<zcode::Diagnostics>,
     opencode: Option<opencode::Diagnostics>,
+    copilot_otel: Option<copilot_otel::Diagnostics>,
+    copilot_session: Option<copilot_session::Diagnostics>,
 }
 
 impl CliAdapterKind {
@@ -2267,6 +2272,8 @@ impl CliAdapterKind {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude-code",
             Self::ClaudeCodeOtel => "claude-code-otel",
+            Self::CopilotOtel => "copilot-otel",
+            Self::CopilotSession => "copilot-session",
             Self::Antigravity => "antigravity",
             Self::Mcode => "mcode",
             Self::Zcode => "zcode",
@@ -2355,6 +2362,20 @@ fn read_source(
                 events: parsed.events,
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
+                ..SourceOutput::default()
+            })
+        }
+        CliAdapterKind::CopilotOtel => {
+            let parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                copilot_otel: Some(parsed.diagnostics),
+                ..SourceOutput::default()
+            })
+        }
+        CliAdapterKind::CopilotSession => {
+            let parsed = copilot_session::parse(&read()?).map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                copilot_session: Some(parsed.diagnostics),
                 ..SourceOutput::default()
             })
         }
@@ -2485,6 +2506,8 @@ fn ingest_log(
         mcode,
         zcode,
         opencode,
+        copilot_otel: _,
+        copilot_session: _,
         preview: _,
     } = read_source(
         &log,
@@ -2876,6 +2899,21 @@ fn handle_ingest(
                         "--to-seq",
                     )));
                 }
+                CliAdapterKind::CopilotOtel | CliAdapterKind::CopilotSession
+                    if from_ordinal.is_some()
+                        || to_ordinal.is_some()
+                        || from_step.is_some()
+                        || to_step.is_some()
+                        || from_seq.is_some()
+                        || to_seq.is_some()
+                        || since_ms.is_some()
+                        || until_ms.is_some()
+                        || finalize =>
+                {
+                    return Err(CliError::Validation(
+                        "Copilot Phase 0 probe 只检查完整文件，不支持区间或 --finalize".into(),
+                    ));
+                }
                 _ => {}
             }
             let snapshot = located.recheck(adapter, source_anchor.as_deref())?;
@@ -2906,6 +2944,8 @@ fn handle_ingest(
                 mcode,
                 zcode,
                 opencode,
+                copilot_otel,
+                copilot_session,
             } = read_source(
                 &log,
                 &run,
@@ -2957,6 +2997,12 @@ fn handle_ingest(
                     fields["pending_tools"] = json!(mcode_pending.pending_tools);
                     fields["incomplete_tail"] = json!(mcode_pending.incomplete_tail);
                 }
+                if let Some(probe) = &copilot_otel {
+                    fields["phase0_copilot_otel"] = json!(probe);
+                }
+                if let Some(probe) = &copilot_session {
+                    fields["phase0_copilot_session"] = json!(probe);
+                }
                 println!(
                     "{}",
                     json!(IngestResult {
@@ -2979,6 +3025,20 @@ fn handle_ingest(
                 }
                 if let Some(pending) = &pending {
                     print_pending(cli.lang, pending);
+                }
+                if let Some(probe) = &copilot_otel {
+                    println!(
+                        "Phase 0 Copilot OTel probe (inspect-only): {}",
+                        serde_json::to_string_pretty(probe)
+                            .expect("serializing Copilot OTel diagnostics cannot fail")
+                    );
+                }
+                if let Some(probe) = &copilot_session {
+                    println!(
+                        "Phase 0 Copilot session probe (inspect-only): {}",
+                        serde_json::to_string_pretty(probe)
+                            .expect("serializing Copilot session diagnostics cannot fail")
+                    );
                 }
                 if let Some(diag) = &otel {
                     print_otel_diagnostics(cli.lang, diag);

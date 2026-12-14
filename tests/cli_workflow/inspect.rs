@@ -213,3 +213,56 @@ fn otlp_uses_the_event_timestamp_even_when_a_duration_is_available() {
     assert_eq!(dry["range"]["last_request_at_ms"], 1_796_925_939_666_i64);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn copilot_phase0_probes_are_inspect_only_and_redacted() {
+    let root = temp_dir("inspect-copilot-phase0");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/copilot-cli-1.0.125");
+
+    let otel = json_at(
+        &root,
+        &[
+            "ingest",
+            "inspect",
+            "copilot-otel",
+            "--file",
+            fixtures.join("otel.jsonl").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(otel["events"], 0);
+    assert_eq!(otel["requests"], 0);
+    assert_eq!(otel["phase0_copilot_otel"]["chat_spans"], 1);
+    assert_eq!(otel["phase0_copilot_otel"]["response_id_calls"], 1);
+    assert_eq!(
+        otel["phase0_copilot_otel"]["calls"][0]["model_resolution"],
+        "different"
+    );
+    let otel_text = otel.to_string();
+    assert!(!otel_text.contains("call-fixture-a"));
+    assert!(!otel_text.contains("session-fixture-a"));
+    assert!(!otel_text.contains("interaction-fixture-a"));
+
+    let journal = json_at(
+        &root,
+        &[
+            "ingest",
+            "inspect",
+            "copilot-session",
+            "--file",
+            fixtures.join("session-events.jsonl").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(journal["events"], 0);
+    assert_eq!(journal["phase0_copilot_session"]["usage_records"], 1);
+    assert_eq!(journal["phase0_copilot_session"]["matched_api_call_ids"], 1);
+    assert_eq!(
+        journal["phase0_copilot_session"]["shutdown_usage_watermarks"],
+        1
+    );
+    let journal_text = journal.to_string();
+    assert!(!journal_text.contains("call-fixture-a"));
+    assert!(!journal_text.contains("session-fixture-a"));
+    assert!(!journal_text.contains("message-fixture-a"));
+
+    let _ = fs::remove_dir_all(root);
+}

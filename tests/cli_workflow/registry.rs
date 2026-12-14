@@ -229,6 +229,14 @@ fn capabilities_separate_known_sources_unavailable_surfaces_and_bad_ids() {
     assert_eq!(claude.as_array().unwrap().len(), 2);
     assert_eq!(claude[0]["adapter"], "claude-code");
     assert_eq!(claude[1]["adapter"], "claude-code-otel");
+    for harness in ["github/copilot/cli", "github/copilot/desktop"] {
+        let copilot = get(harness);
+        assert_eq!(copilot.as_array().unwrap().len(), 2);
+        assert_eq!(copilot[0]["adapter"], "copilot-otel");
+        assert_eq!(copilot[0]["inspect_only"], true);
+        assert_eq!(copilot[1]["adapter"], "copilot-session");
+        assert_eq!(copilot[1]["inspect_only"], true);
+    }
     let ag = get("google/antigravity/desktop");
     assert_eq!(ag[0]["ranges"][0]["start"], "--from-step");
     assert_eq!(ag[0]["ranges"][1]["start"], "--since-ms");
