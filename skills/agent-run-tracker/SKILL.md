@@ -15,17 +15,15 @@ unclear, pause tracking and continue the underlying task.
 
 ## Check or install the CLI
 
-Use the CLI and Skill from the same release or reviewed revision. Check
-`art --version` and the relevant subcommand's `--help`. Development builds
-may share a version string with a published binary. The published 0.5.2
-lacks the registry and capabilities commands. If a needed command is
-missing, use an approved build containing it. Never start a Run to test an ID.
+This Skill targets `art 0.6.0`. Use the CLI and Skill from the same release
+or reviewed revision. Check `art --version` and the relevant subcommand's
+`--help`. A development build can share a version string with a published
+binary. Never start a Run to test an ID.
 
-For an authorized install from crates.io, set `$art_version` to the numeric
-version of the approved release containing these commands.
+For an authorized install of this release from crates.io, run
 
 ```sh
-cargo install agent-run-tracker --version "$art_version" --locked
+cargo install agent-run-tracker --version 0.6.0 --locked
 art --version
 ```
 

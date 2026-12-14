@@ -67,12 +67,12 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
 
 Check `art --version`. If the CLI is missing, follow the
 [installation steps](skills/agent-run-tracker/SKILL.md#check-or-install-the-cli).
-For an approved release, set `$art_version` to its numeric version. The
-registry and capability queries below require a build containing these
-commands. Published 0.5.2 predates them.
+The examples below target `art 0.6.0`. To install this release from
+crates.io when approved, run
 
 ```sh
-cargo install agent-run-tracker --version "$art_version" --locked
+cargo install agent-run-tracker --version 0.6.0 --locked
+art --version
 ```
 
 To build an approved commit instead, use Git to check it out, then run
@@ -121,7 +121,8 @@ You can read it directly without installing a Skill.
 
 ## Install the Agent Skill
 
-Use the Skill and CLI from the same release or approved commit.
+Use the Skill from `v0.6.0` with `art 0.6.0`, or build and install both
+from the same approved commit.
 Set `$rev` to a reviewed full commit ID **containing the Skill** and `$src`
 to a new absolute checkout path. For a release, use the commit its tag
 points to. Reuse the verified checkout if you just installed the CLI.
