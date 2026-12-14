@@ -1,0 +1,181 @@
+use super::{Text, field};
+use agent_run_tracker::store::{
+    CompletenessGap, DoctorReport, PrReworkGap, RunListRow, TelemetryDb, UnresolvedCommit,
+};
+
+fn text(pretty: bool) -> Text {
+    let mut text = Text::new(pretty);
+    text.color = false;
+    text
+}
+
+fn run(id: &str, status: &str, reason: Option<&str>) -> RunListRow {
+    RunListRow {
+        run_id: id.into(),
+        role: "review".into(),
+        status: Some(status.into()),
+        completeness: Some(
+            if reason.is_some() {
+                "partial"
+            } else {
+                "complete"
+            }
+            .into(),
+        ),
+        gap_reason: reason.map(String::from),
+        task_ids: vec![],
+        shared: false,
+        commit_count: 0,
+        wall_time_ms: None,
+    }
+}
+
+#[test]
+fn failure_and_missing_evidence_are_distinct_and_do_not_depend_on_row_order() {
+    let db = TelemetryDb::open_in_memory().unwrap();
+    let mut s = db.task_summary("gh:example/widget#42").unwrap();
+    s.runs = vec![
+        run("run_a", "succeeded", Some("common")),
+        run("run_b", "succeeded", Some("common")),
+        run("run_c", "succeeded", Some("rare")),
+        run("run_d", "aborted", None),
+    ];
+    s.total_runs = 4;
+    s.complete_runs = 1;
+    s.failed_or_cancelled_runs = 1;
+    s.uncertain_coverage = true;
+    s.coverage_warnings = vec![
+        "run `run_a`: common".into(),
+        "run `run_b`: common".into(),
+        "run `run_c`: rare".into(),
+        "missing_initial_baseline: no baseline".into(),
+        "coverage_choice_truncated: details".into(),
+        "partial_subtree_coverage: parent A".into(),
+        "partial_subtree_coverage: parent B".into(),
+        "future warning".into(),
+    ];
+    let compact = text(false).task(&s);
+    assert!(compact.contains("status=aborted coverage=complete"));
+    assert!(compact.contains("status=succeeded coverage=partial gap=rare"));
+    assert!(!compact.contains("run_b"));
+    assert!(compact.contains("group=2 message="));
+    for pretty in [false, true] {
+        let a = text(pretty).task(&s);
+        s.runs.reverse();
+        assert_eq!(text(pretty).task(&s), a);
+        for detail in [
+            "6/8",
+            "missing_initial_baseline",
+            "coverage_choice_truncated",
+            "partial_subtree_coverage",
+            "future warning",
+            "--json",
+        ] {
+            assert!(a.contains(detail), "{a}");
+        }
+    }
+}
+
+#[test]
+fn one_run_level_reading_never_turns_into_one_request_or_a_latency() {
+    let db = TelemetryDb::open_in_memory().unwrap();
+    let mut s = db.task_summary("gh:example/widget#42").unwrap();
+    s.total_runs = 1;
+    s.complete_runs = 1;
+    s.runs.push(run("complete", "succeeded", None));
+    s.run_level_usage_summaries = 1;
+    s.coverage_warnings.push("No per-request records".into());
+    s.observed_run_api_duration_ms = Some(1602);
+    s.observed_estimated_cost_usd = Some(0.0);
+    s.input_tokens = Some(0);
+    s.observed_input_tokens = Some(0);
+    s.observed_output_tokens = Some(6);
+    let c = text(false).task(&s);
+    assert!(c.contains("total=unknown input=0 output=unknown"));
+    assert!(c.contains("input_tokens=0 output_tokens=6"));
+    assert!(c.contains("count=unknown per_request_latency=unknown"));
+    assert!(c.contains("single_request=0 snapshots=0 run_level=1"));
+    assert!(c.contains("total_ms=unknown observed_ms=1602"));
+    assert!(c.contains("total_usd=unknown observed_usd=0"));
+    assert!(c.contains("No per-request records"));
+    assert!(!c.contains("--json"));
+    let p = text(true).task(&s);
+    assert!(p.contains("1,602 ms observed") && p.contains("per-request latency unknown"));
+    assert!(p.contains("0 USD observed") && p.contains("No per-request records"));
+    s.request_count_known = true;
+    s.single_model_requests = 2;
+    s.run_level_usage_summaries = 0;
+    s.run_api_duration_ms = Some(1602);
+    let c = text(false).task(&s);
+    assert!(c.contains("count=2 per_request_latency=unknown"));
+    assert!(c.contains("total_ms=1602 observed_ms=1602"));
+}
+
+#[test]
+fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
+    let mut d = DoctorReport {
+        completeness_gaps: vec![],
+        unresolved_commits: vec![],
+        missing_rework_rounds: vec![],
+        unregistered_models: vec![],
+    };
+    for i in 0..3 {
+        d.completeness_gaps.push(CompletenessGap {
+            run_id: format!("gap_{i}"),
+            task_ids: vec![],
+            completeness: "partial".into(),
+            gap_reason: None,
+        });
+        d.unresolved_commits.push(UnresolvedCommit {
+            run_id: format!("commit_{i}"),
+            original_oid: "0".repeat(40),
+            pr_number: None,
+            unresolved_reason: None,
+        });
+        d.missing_rework_rounds.push(PrReworkGap {
+            repo: "demo".into(),
+            pr_number: i + 1,
+            task_id: None,
+        });
+        d.unregistered_models.push(format!("model_{i}"));
+    }
+    d.unregistered_models[0] = "model_0\nRun | status=failed\x1b[31m".into();
+    for pretty in [false, true] {
+        let output = text(pretty).doctor(&d);
+        for fragment in ["gap_0", "commit_0", "demo#1", "model_0", "unknown"] {
+            assert!(output.contains(fragment), "{output}");
+        }
+        for fragment in ["gap_2", "commit_2", "demo#3", "model_2", "\x1b", "\nRun |"] {
+            assert!(!output.contains(fragment), "{output}");
+        }
+        assert_eq!(output.matches("2/3").count(), 4);
+        assert_eq!(output.matches("--json").count(), 1);
+    }
+    assert_eq!(field("a b"), r#""a b""#);
+}
+
+#[test]
+fn model_counts_are_bounded_and_ordered_by_count_then_name() {
+    let db = TelemetryDb::open_in_memory().unwrap();
+    let mut s = db.global_summary().unwrap();
+    for (name, n) in [("z", 10), ("b", 4), ("a", 4), ("c", 1)] {
+        s.model_effort_requests.insert(name.to_owned(), n);
+    }
+    s.unregistered_models = vec!["a".into(), "b".into(), "c".into()];
+    s.total_requests = 19;
+    let c = text(false).summary(&s);
+    assert!(c.contains("shown=3/4") && c.contains("shown=2/3"));
+    assert!(c.find("model_effort=z").unwrap() < c.find("model_effort=a").unwrap());
+    assert!(c.find("model_effort=a").unwrap() < c.find("model_effort=b").unwrap());
+    assert!(!c.contains("model_effort=c"));
+    assert_eq!(c.matches("--json").count(), 1);
+    let mut color = text(true);
+    color.color = true;
+    let ansi = color.summary(&s);
+    assert!(ansi.contains("\x1b["));
+    let mut plain = ansi;
+    for code in ["1;36", "1;34", "1;33", "0"] {
+        plain = plain.replace(&format!("\x1b[{code}m"), "");
+    }
+    assert_eq!(plain, text(true).summary(&s));
+}

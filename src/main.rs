@@ -9,6 +9,7 @@ mod capabilities;
 mod inspect;
 mod locate;
 mod registry;
+mod report;
 mod run_end;
 mod run_restore;
 
@@ -48,9 +49,7 @@ use agent_run_tracker::schema::{
     CommitLinkRole, Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
     MetricScope, PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
-use agent_run_tracker::store::{
-    DoctorReport, GlobalSummary, PrReworkSummary, RunListRow, TaskSummary, TelemetryDb,
-};
+use agent_run_tracker::store::{RunListRow, TelemetryDb};
 use agent_run_tracker::validate::validate_data_repo;
 use agent_run_tracker::work_item::{
     Datasets, dataset_violation, parse_work_item, work_item_violation,
@@ -172,6 +171,9 @@ enum Commands {
 
     /// 质量、投入、交付速度与覆盖率统计报告。
     Report {
+        /// 分区显示终端报告，保留与默认简洁文本相同的重点明细。
+        #[arg(long, global = true, conflicts_with = "json")]
+        pretty: bool,
         #[command(subcommand)]
         action: ReportCommand,
     },
@@ -1018,7 +1020,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
         Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
-        Commands::Report { action } => handle_report(action, &cfg, &opts),
+        Commands::Report { action, pretty } => handle_report(action, pretty, &cfg, &opts),
 
         Commands::Publish {
             task,
@@ -2783,9 +2785,16 @@ fn handle_sync(
 
 fn handle_report(
     action: ReportCommand,
+    pretty: bool,
     cfg: &UserConfig,
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
+    // A global flag can be parsed at a different command level by clap.
+    if pretty && cli.json {
+        return Err(CliError::Validation(
+            "--pretty 与 --json 不能同时使用".into(),
+        ));
+    }
     let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
     let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
 
@@ -2800,7 +2809,7 @@ fn handle_report(
                     serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
                 );
             } else {
-                render_task_summary(&summary);
+                print!("{}", report::Text::new(pretty).task(&summary));
             }
             Ok(())
         }
@@ -2814,7 +2823,7 @@ fn handle_report(
                     serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
                 );
             } else {
-                render_global_summary(&summary);
+                print!("{}", report::Text::new(pretty).summary(&summary));
             }
             Ok(())
         }
@@ -2828,7 +2837,7 @@ fn handle_report(
                     serde_json::to_string_pretty(&doctor).map_err(|e| e.to_string())?
                 );
             } else {
-                render_doctor_report(&doctor);
+                print!("{}", report::Text::new(pretty).doctor(&doctor));
             }
             Ok(())
         }
@@ -2885,99 +2894,6 @@ fn render_publish(report: &PublishReport) {
     }
 }
 
-fn render_task_summary(s: &TaskSummary) {
-    let pct = if s.total_runs == 0 {
-        0.0
-    } else {
-        (s.complete_runs as f64 / s.total_runs as f64) * 100.0
-    };
-    println!("Task: {}", s.task_id);
-    println!("--------------------------------------------------------------------");
-    println!(
-        "Coverage : {}/{} runs complete ({pct:.1}%){}",
-        s.complete_runs,
-        s.total_runs,
-        if s.uncertain_coverage {
-            "  [UNCERTAIN]"
-        } else {
-            ""
-        }
-    );
-    println!(
-        "Quality  : runs={} failed_or_cancelled={} no_commit={}",
-        s.total_runs, s.failed_or_cancelled_runs, s.no_commit_runs
-    );
-    if s.shared_runs > 0 {
-        println!(
-            "Shared   : {} runs also link other work items; their usage counts whole here",
-            s.shared_runs
-        );
-    }
-    render_pr_rework(&s.pr_rework);
-    println!(
-        "Requests : observed_per_request={} run_level_summaries={} cumulative_turn_snapshots={} (count_known={} latency_known={})",
-        s.single_model_requests,
-        s.run_level_usage_summaries,
-        s.cumulative_turn_snapshots,
-        s.request_count_known,
-        s.request_latency_known
-    );
-    if let Some(observed) = s.observed_run_api_duration_ms {
-        println!(
-            "Run API  : run_api_duration_ms={} (observed={observed}; run-level aggregate, not per-request latency)",
-            format_opt_u64(s.run_api_duration_ms)
-        );
-    }
-    if let Some(observed) = s.observed_estimated_cost_usd {
-        let complete = s
-            .estimated_cost_usd
-            .map_or_else(|| "n/a".to_owned(), |cost| format!("${cost:.6}"));
-        println!("Cost Est : {complete} (observed=${observed:.6}; sdk_estimated)");
-    }
-    println!(
-        "Tokens   : input={} (observed={}, cache_read={}, cache_write={})",
-        format_opt_u64(s.input_tokens),
-        format_opt_u64(s.observed_input_tokens),
-        format_opt_u64(s.cache_read_input_tokens),
-        format_opt_u64(s.cache_write_input_tokens)
-    );
-    println!(
-        "           output={} (observed={}, reasoning={})  total={}",
-        format_opt_u64(s.output_tokens),
-        format_opt_u64(s.observed_output_tokens),
-        format_opt_u64(s.reasoning_output_tokens),
-        format_opt_u64(s.total_tokens)
-    );
-    if !s.coverage_warnings.is_empty() {
-        println!("Warnings :");
-        for w in &s.coverage_warnings {
-            println!("  - {w}");
-        }
-    }
-    if !s.effort_distribution.is_empty() {
-        let dist: Vec<String> = s
-            .effort_distribution
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        println!("Effort   : {}", dist.join(", "));
-    }
-    if !s.unregistered_models.is_empty() {
-        println!("Unregistered models: {}", s.unregistered_models.join(", "));
-    }
-    println!(
-        "Tools    : calls={} (attempts={})  cumulative={}  active_union={}",
-        s.tool_logical_calls,
-        s.tool_total_attempts,
-        format_ms(s.tool_cumulative_time_ms),
-        format_ms(s.tool_active_time_ms)
-    );
-    if !s.runs.is_empty() {
-        println!();
-        render_run_table(&s.runs);
-    }
-}
-
 fn render_run_table(rows: &[RunListRow]) {
     if rows.is_empty() {
         println!("No runs found.");
@@ -3005,87 +2921,5 @@ fn render_run_table(rows: &[RunListRow]) {
             },
             if r.shared { "  (shared)" } else { "" }
         );
-    }
-}
-
-fn render_pr_rework(s: &PrReworkSummary) {
-    println!(
-        "PR rework: zero_round_prs={} reworked_prs={} unknown_prs={} observed_rounds={}",
-        s.zero_round_prs,
-        s.reworked_prs,
-        s.unknown_prs,
-        format_opt_u64(s.observed_rounds)
-    );
-}
-
-fn render_global_summary(s: &GlobalSummary) {
-    let pct = if s.total_runs == 0 {
-        0.0
-    } else {
-        (s.complete_runs as f64 / s.total_runs as f64) * 100.0
-    };
-    println!("Global Summary");
-    println!("--------------------------------------------------------------------");
-    println!("Tasks    : {}", s.total_tasks);
-    render_pr_rework(&s.pr_rework);
-    println!(
-        "Runs     : {} (complete={}/{} [{pct:.1}%], failed_or_cancelled={})",
-        s.total_runs, s.complete_runs, s.total_runs, s.failed_or_cancelled_runs
-    );
-    println!(
-        "Activity : requests={}  tool_calls={}",
-        s.total_requests, s.total_tool_calls
-    );
-    if !s.model_effort_requests.is_empty() {
-        println!("Models   :");
-        for (k, v) in &s.model_effort_requests {
-            println!("  {k:<40} {v} reqs");
-        }
-    }
-    if !s.unregistered_models.is_empty() {
-        println!("Unregistered models: {}", s.unregistered_models.join(", "));
-    }
-}
-
-fn render_doctor_report(d: &DoctorReport) {
-    let total = d.completeness_gaps.len()
-        + d.unresolved_commits.len()
-        + d.missing_rework_rounds.len()
-        + d.unregistered_models.len();
-    if total == 0 {
-        println!("Doctor ok: 0 data gaps, 0 unresolved commits, 0 unregistered models.");
-        return;
-    }
-    println!("Data gaps ({total} items)");
-    for pr in &d.missing_rework_rounds {
-        println!(
-            "  [gap]        {}#{}  review_rework_rounds=unknown  task={}",
-            pr.repo,
-            pr.pr_number,
-            pr.task_id.as_deref().unwrap_or("unassigned")
-        );
-    }
-    for g in &d.completeness_gaps {
-        println!(
-            "  [gap]        {}  completeness={}  reason={}",
-            g.run_id,
-            g.completeness,
-            g.gap_reason.as_deref().unwrap_or("unspecified")
-        );
-    }
-    for u in &d.unresolved_commits {
-        let pr = u
-            .pr_number
-            .map(|n| format!("pr#{n}"))
-            .unwrap_or_else(|| "pr#?".to_string());
-        println!(
-            "  [unresolved] {pr}  run={}  original={}  reason={}",
-            u.run_id,
-            &u.original_oid[..u.original_oid.len().min(12)],
-            u.unresolved_reason.as_deref().unwrap_or("pending_sync")
-        );
-    }
-    for model in &d.unregistered_models {
-        println!("  [register]   model={model}  see docs/registry.md");
     }
 }

@@ -104,9 +104,20 @@ After installation, the report works offline.
 }
 ```
 
-Look for `Coverage : 1/2 runs complete (50.0%)  [UNCERTAIN]` and
-`missing_response_records`. In the run table, the review row shows
-`succeeded` under `STATUS` and `partial` under `COMPLETE`.
+Check that one of the two runs is complete. The review succeeded but
+its coverage is partial. Look for `missing_response_records`.
+
+In a build from this checkout, the default report puts the status,
+coverage and reason on the same line.
+
+```text
+Run        | id=run_01m9t077rddcfmcdtb0rk6btyv role=review status=succeeded coverage=partial gap=missing_response_records
+```
+
+If `art report task --help` lists `--pretty`, append it to the sample
+command for a grouped terminal view. Both text views show selected runs.
+For the complete result, use `art --json` with the same arguments, omitting
+`--pretty`. See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
 
 ## Connect a project
 

@@ -32,6 +32,8 @@ mod preflight;
 mod publish;
 #[path = "cli_workflow/registry.rs"]
 mod registry;
+#[path = "cli_workflow/reports.rs"]
+mod reports;
 #[path = "cli_workflow/run_restore.rs"]
 mod run_restore;
 #[path = "cli_workflow/schema_v2.rs"]
@@ -396,7 +398,9 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     );
     assert!(out.status.success());
     let task_text = String::from_utf8_lossy(&out.stdout);
-    assert!(task_text.contains("Task: gh:illusion-tech/demo#42"));
+    assert!(task_text.starts_with("Task       | id=gh:illusion-tech/demo#42"));
+    assert!(task_text.contains("total=1300 input=1000 output=300"));
+    assert!(task_text.contains("coverage=partial gap=missing_timestamp"));
 
     let out = run_art(&git_repo, &config_path, &["--json", "report", "summary"]);
     assert!(out.status.success());

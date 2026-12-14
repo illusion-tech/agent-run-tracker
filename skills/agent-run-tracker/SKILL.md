@@ -9,7 +9,9 @@ For setup, see [Install the Agent Skill](references/installation.md).
 For IDs alone, [check the registry](#check-identity-offline) and stop there.
 For a Run status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
-without starting a run. Installing this Skill grants no permission to record or
+without starting a run. Read the default text for a summary. Use `--json`
+directly for full evidence, exact fields or workflow decisions.
+Installing this Skill grants no permission to record or
 publish. Leave consent, commit conventions and external issue creation to the
 project. If tracking is declined, skip it. If authorization or destination is
 unclear, pause tracking and continue the underlying task.

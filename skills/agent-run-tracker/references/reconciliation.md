@@ -58,16 +58,36 @@ These commands can delete and recreate an existing SQLite file. When no
 `--db "$cache"` to each query with a verified disposable, private path
 dedicated to this project. Never point it at source data or a shared database.
 
+Choose the report you need. Omit the task report for an unassigned run.
+For a quick read, use the default text.
+
 ```sh
-art --repo "$repo" --data-repo "$data" --json report task "$task"
-art --repo "$repo" --data-repo "$data" --json report summary
-art --repo "$repo" --data-repo "$data" --json report doctor
+art --repo "$repo" --data-repo "$data" report task "$task"
+art --repo "$repo" --data-repo "$data" report summary
+art --repo "$repo" --data-repo "$data" report doctor
 ```
 
-Omit the task report for an unassigned run. Verify the run count and coverage.
-Inspect `completeness_gaps`, `unresolved_commits` and `missing_rework_rounds`
-even on exit 0. Check older zero counts against review history before
-using them in rework statistics.
+Check the expected Run count, coverage and warnings. A successful Run can
+have partial coverage. Keep observations separate from unknown totals.
+Model records can include snapshots. Check older zero rework counts against
+review history. On builds that list `--pretty` in report help, it groups the
+same selection for a person reading a terminal.
+
+For exact identifiers, all rows, a field omitted from text (such as Run
+wall time), or a decision that drives a later action, go straight to JSON.
+Choose one command and preserve any verified `--db "$cache"` argument.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" report task "$task"
+art --json --repo "$repo" --data-repo "$data" report summary
+art --json --repo "$repo" --data-repo "$data" report doctor
+```
+
+Check the exit code before parsing stdout. Even on exit 0 inspect
+`completeness_gaps`, `unresolved_commits`, `missing_rework_rounds` and
+`unregistered_models` in the doctor report. A second query reads the
+current files again. For a single snapshot keep the initial JSON.
+
 Only if a persistent index is needed, rebuild at an approved disposable path.
 
 ```sh
