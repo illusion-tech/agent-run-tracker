@@ -13,6 +13,12 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+/// Version of the embedded registries, even when used outside the ART CLI.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+mod lookup;
+pub use lookup::{Lookup, MatchKind};
+
 const HARNESS_JSON: &str = include_str!("../data/harness-registry.json");
 const MODEL_JSON: &str = include_str!("../data/model-registry.json");
 

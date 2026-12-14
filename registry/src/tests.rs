@@ -293,6 +293,10 @@ mod model {
             .push(serde_json::json!("other/model-1"));
         let registry = parse(&file).unwrap();
         assert_eq!(
+            registry.lookup("model-1").candidates,
+            ["lab/model-1", "other/model-1"]
+        );
+        assert_eq!(
             candidates(registry.check("model-1")),
             ["lab/model-1", "other/model-1"]
         );

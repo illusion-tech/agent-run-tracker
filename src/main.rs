@@ -5,6 +5,7 @@
 //! - `1`：运行时 / IO / 参数错误
 //! - `2`：契约或公开脱敏校验失败
 
+mod registry;
 mod run_end;
 mod run_restore;
 
@@ -141,6 +142,12 @@ enum Commands {
 
     /// 生成一个新的符合契约 §3.1 规范的 `run_<26 位小写 ULID>`。
     NewId,
+
+    /// 离线查询或校验执行框架与模型 ID，无需配置或数据仓。
+    Registry {
+        #[command(subcommand)]
+        action: registry::Command,
+    },
 
     /// Run 生命周期管理（自动感知当前 Git worktree 的活动 Run）。
     Run {
@@ -766,7 +773,17 @@ enum ReportCommand {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) if err.use_stderr() && env::args_os().any(|arg| arg == "--json") => {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "kind": "validation", "error": err.to_string()})
+            );
+            return ExitCode::from(2);
+        }
+        Err(err) => err.exit(),
+    };
     let json_mode = cli.json;
     match execute(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -886,7 +903,10 @@ fn load_db_for_query(
 
 fn execute(cli: Cli) -> Result<(), CliError> {
     let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
-    let cfg = load_user_config()?;
+    let cfg = match &cli.command {
+        Commands::Registry { .. } => UserConfig::default(),
+        _ => load_user_config()?,
+    };
     let opts = GlobalOpts {
         data_repo: cli.data_repo,
         repo: cli.repo,
@@ -939,6 +959,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        Commands::Registry { action } => registry::execute(action, &opts),
         Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
         Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),

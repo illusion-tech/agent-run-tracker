@@ -124,6 +124,24 @@ A nonempty `ART_CONFIG` selects the config file. Otherwise `art` uses
 }
 ```
 
+<a id="registry"></a>
+### Registry discovery and checks
+
+`art registry lookup` and `art registry check` accept `--harness <VALUE>`,
+`--model <VALUE>`, or both. They use the [bundled registries](registry.md)
+without reading local settings or writing data. With `--json` the result
+includes `registry_version` and only the requested fields. Each field
+reports `input`, `valid` (exact ID), and `candidates`.
+
+- Lookup returns 0 even for an unknown value. Its `match` is `exact`,
+  `hint`, `alias`, `short_name`, `case_variant`, `fragment` or `unknown`.
+  An exact lookup includes the ID. Fragment search ignores ASCII case,
+  returns up to ten IDs and includes `refine` when more match.
+- Check reports only strict corrections. If either value fails, the JSON
+  error on stderr includes the results for both fields. Success writes
+  to stdout. Invalid declarations and usage errors exit 2. Failure to
+  load a registry exits 1.
+
 ## 3. Worktree Active Run Pointer
 
 `art run start` finds the Git directory of the current worktree, as

@@ -30,6 +30,25 @@ A strict lookup reports candidates from case-insensitive matches of
 registered IDs, from hints (harnesses) and from aliases and model names
 without their lab (models). It lists every candidate and never picks one.
 
+### Query the embedded registries
+
+```sh
+art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
+art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
+```
+
+The first example finds a harness hint and a model short name. Check the
+actual session before using the exact spellings in the second example.
+Both commands accept either option alone. Neither needs a worktree, ART
+configuration, a data repository or a network connection. Compare
+`registry_version` with the release pinned by the consuming project.
+
+Only `exact` is valid for a declaration. Lookup reports all strict
+suggestions in ID order. Where an alias also matches a short name, the
+reason is `alias` and both sets of IDs are included. Without suggestions,
+lookup can search a fragment of an ID or harness display name. A fragment
+of a family name never selects a model. See the [CLI output](cli-design.md#registry).
+
 ## 2. Harness Registry
 
 ### 2.1 IDs
