@@ -559,6 +559,19 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 显式导入 GitHub Copilot 本地 OTel file exporter 的一个完整 session 文件。
+    CopilotOtel {
+        #[arg(long)]
+        file: PathBuf,
+        /// Copilot ownership 不从当前 active Run 推断；显式指定目标 Run。
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        producer_id: Option<String>,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
     /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
     Antigravity {
         #[arg(long)]
@@ -2361,7 +2374,15 @@ fn read_source(
         }
         CliAdapterKind::CopilotOtel => {
             let parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
+            let events = if importing {
+                parsed
+                    .events(run_id, producer_id)
+                    .map_err(CliError::Validation)?
+            } else {
+                Vec::new()
+            };
             Ok(SourceOutput {
+                events,
                 copilot_otel: Some(parsed.diagnostics),
                 ..SourceOutput::default()
             })
@@ -2695,6 +2716,23 @@ fn handle_ingest(
                 },
             };
             ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+        }
+
+        IngestCommand::CopilotOtel {
+            file,
+            run,
+            producer_id,
+            year_month,
+        } => {
+            let log = SourceLog {
+                adapter: CliAdapterKind::CopilotOtel,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: None,
+                selection: Selection::default(),
+            };
+            ingest_log(log, (Some(run), year_month, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::Antigravity {

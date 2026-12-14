@@ -80,7 +80,7 @@ source；它们必须归并后由一个 canonical Copilot source 写出唯一事
 
 - 已登记 `github/copilot/desktop`
 - 已登记 `github/copilot/cli`
-- 已增加 `copilot-otel` 与 `copilot-session` Phase 0 inspect-only reader
+- 已增加 `copilot-otel` 显式 OTel ingest 与 `copilot-session` Phase 0 inspect-only reader
 - `src/capabilities.rs` 已列出两种 Copilot observation capability
 - 两个 reader 当前都不生成 `RequestCompleted`、primary registration 或 claim
 - 已有 `claude_code_otlp` adapter，但它只读取 Claude Code 的 OTLP log records
@@ -134,8 +134,8 @@ service.name = claude-code | claude-code-desktop
 
 service.name = github-copilot
   -> copilot-art.jsonl
-  -> art ingest inspect copilot-otel   # 当前 Phase 0
-  -> art ingest copilot-otel           # Phase 3 发布后
+  -> art ingest inspect copilot-otel   # read-only preview
+  -> art ingest copilot-otel --run …   # explicit OTel-primary ingest
 ```
 
 不要让现有 Claude adapter 直接读取混合文件。它会将非 Claude scope 视为 foreign record。共享 Collector 后应在 sink 层分流，而不是在 ART parser 内猜测信号所属产品。
@@ -218,14 +218,15 @@ source。归并后的公开 facts 使用统一 canonical Copilot accounting sour
 
 ### 6.1 CLI 形式
 
-当前 Phase 0 只支持整文件 inspect：
+当前支持整文件 inspect：
 
 ```sh
 art --json ingest inspect copilot-otel \
   --file "$otel_log"
 ```
 
-Phase 3 的显式导入目标（尚未开放）：
+显式导入要求一个完整 source session、已验证的 root `invoke_agent`、以及显式
+`--run`：
 
 ```sh
 art --json ingest copilot-otel \
@@ -1250,8 +1251,9 @@ response/tool/usage 即使晚于 range upper bound 也沿用原 Run。
   相同，interaction/message/event ID 各自不同；
 - `session.usage_checkpoint` 与 `session.shutdown` 是 aggregate/reconciliation，
   不是逐 call delta；
-- 脱敏 fixture 位于 `tests/fixtures/copilot-cli-1.0.125/`，`copilot-otel` 与
-  `copilot-session` 只支持 `ingest inspect`，不会发布 ART fact。
+- 脱敏 fixture 位于 `tests/fixtures/copilot-cli-1.0.125/`；`copilot-otel`
+  inspect 只读，显式 ingest 生成 canonical OTel-primary facts；`copilot-session`
+  仍只支持 `ingest inspect`。
 
 这只固定了 1.0.125 CLI 的已验证行为，不代替 App、SDK、retry、subagent、abort、
 forwarding、轮转和故障恢复样本。
@@ -1318,12 +1320,15 @@ writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record iden
 
 ### Phase 3：`copilot_otel`
 
-- 解析 `invoke_agent` / `chat` / `execute_tool`
-- request/tool identity
+- [x] 解析 `invoke_agent` / `chat`
+- [x] canonical request identity、primary registration 与 unit ownership
 - token/cache/reasoning
 - subagent scope
-- range preview/import
+- [x] full-session preview/import
 - replay idempotency
+
+当前首版只计模型 request；`execute_tool` 仍作为后续 fixture gate，不从 `invoke_agent`
+汇总推导工具。journal secondary 仍只校验，不自动补字段或补调用。
 
 ### Phase 4：session event 回填
 

@@ -233,7 +233,7 @@ fn capabilities_separate_known_sources_unavailable_surfaces_and_bad_ids() {
         let copilot = get(harness);
         assert_eq!(copilot.as_array().unwrap().len(), 2);
         assert_eq!(copilot[0]["adapter"], "copilot-otel");
-        assert_eq!(copilot[0]["inspect_only"], true);
+        assert_eq!(copilot[0]["inspect_only"], false);
         assert_eq!(copilot[1]["adapter"], "copilot-session");
         assert_eq!(copilot[1]["inspect_only"], true);
     }
