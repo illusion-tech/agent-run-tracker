@@ -4,6 +4,11 @@ Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizin
 
 Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). Run events carry `schema_version = 3`.
 
+ART keeps no compatibility with its historical versions and migrates
+forward only: releases may break, upgrades are migrations and rebuilds,
+and harness formats are read at their named generations. See
+[compatibility](docs/compatibility.md).
+
 ## Capabilities
 
 - **Worktree-scoped CLI** with an active run in `<git-dir>/art/active-run.json`, optional user defaults, structured `--json` output and `--quiet` mode. See [configuration and exit codes](docs/cli-design.md) for command-specific behavior.
@@ -156,6 +161,7 @@ instruction like this.
 - [Architecture & Data Flow (`docs/architecture.md`)](docs/architecture.md) — JSONL source-of-truth vs. derived SQLite cache, `counter_stream_baselines` persistence, redaction gate, and rebase SHA backfill.
 - [Harness and Model Registries (`docs/registry.md`)](docs/registry.md) — canonical harness and model IDs, where they are checked, and how to register one.
 - [Harness Adapter Guide (`docs/adapters.md`)](docs/adapters.md) — the sources with the adapter version of each, a page per source with its contract, the rules the sources share (range import, identity mapping), and how to add a source.
+- [Compatibility (`docs/compatibility.md`)](docs/compatibility.md) — no compatibility with historical versions: releases may break, upgrades migrate forward only, and harness formats are read at their named generations.
 - [Upstream Telemetry Contract](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md) — normative event schema and redaction redlines maintained in `illusion-tech/laneflow`.
 
 ## License
