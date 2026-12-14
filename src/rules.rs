@@ -505,6 +505,9 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             CopilotRecord::FieldEvidence { .. } => {
                 matches!(payload, EventPayload::CopilotFieldEvidence { .. })
             }
+            CopilotRecord::Tool { .. } => {
+                matches!(payload, EventPayload::ToolCallCompleted { .. })
+            }
             CopilotRecord::UnitOwnership { .. } => {
                 matches!(payload, EventPayload::CopilotUnitOwnership { .. })
             }
@@ -607,6 +610,7 @@ fn copilot_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec
                 }
         }
         (CopilotRecord::Call { .. }, EventPayload::RequestCompleted { .. }) => true,
+        (CopilotRecord::Tool { .. }, EventPayload::ToolCallCompleted { .. }) => true,
         _ => true,
     };
     if !valid {

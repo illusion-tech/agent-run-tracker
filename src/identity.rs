@@ -291,6 +291,8 @@ pub enum CopilotRecord {
     Alias { alias: String },
     /// One immutable semantic field observation of one canonical call.
     FieldEvidence { call: String, evidence: String },
+    /// One canonical tool execution, keyed by verified toolCallId.
+    Tool { tool: String },
     /// The one Run ownership claim of one start-point unit.
     UnitOwnership { unit: String },
 }
@@ -587,6 +589,9 @@ impl RecordKey {
                             evidence.clone(),
                         ]);
                     }
+                    CopilotRecord::Tool { tool } => {
+                        out.extend(["tool".into(), tool.clone()]);
+                    }
                     CopilotRecord::UnitOwnership { unit } => {
                         out.extend(["unit".into(), unit.clone(), "ownership".into()]);
                     }
@@ -788,13 +793,16 @@ impl RecordKey {
                         call: copilot_digest(call, "call_")?,
                         evidence: copilot_digest(evidence, "evidence_")?,
                     },
+                    ["tool", tool] => CopilotRecord::Tool {
+                        tool: copilot_digest(tool, "tool_")?,
+                    },
                     ["unit", unit, "ownership"] => CopilotRecord::UnitOwnership {
                         unit: copilot_digest(unit, "unit_")?,
                     },
                     _ => {
                         return Err(grammar(
                             value,
-                            "<anchor>:primary|call:<digest>|alias:<digest>|unit:<digest>:ownership|call:<digest>:evidence:<digest>",
+                            "<anchor>:primary|call:<digest>|tool:<digest>|alias:<digest>|unit:<digest>:ownership|call:<digest>:evidence:<digest>",
                         ));
                     }
                 };
@@ -1057,6 +1065,12 @@ mod tests {
                 anchor: anchor(),
                 record: CopilotRecord::UnitOwnership {
                     unit: "unit_44444444444444444444444444444444".into(),
+                },
+            },
+            RecordKey::Copilot {
+                anchor: anchor(),
+                record: CopilotRecord::Tool {
+                    tool: "tool_55555555555555555555555555555555".into(),
                 },
             },
             RecordKey::ArtCli {

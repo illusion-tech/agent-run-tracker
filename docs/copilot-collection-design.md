@@ -1251,6 +1251,9 @@ response/tool/usage 即使晚于 range upper bound 也沿用原 Run。
   相同，interaction/message/event ID 各自不同；
 - `session.usage_checkpoint` 与 `session.shutdown` 是 aggregate/reconciliation，
   不是逐 call delta；
+- 第二个 1.0.125 工具样本证明：一个 interaction 可包含两个 chat call 与一个
+  tool；`execute_tool` 具有 `gen_ai.tool.call.id`，并显式关联产生它的
+  model call span/response；`UNSET + endTime + process.exit.code=0` 可判为成功；
 - 脱敏 fixture 位于 `tests/fixtures/copilot-cli-1.0.125/`；`copilot-otel`
   inspect 只读，显式 ingest 生成 canonical OTel-primary facts；`copilot-session`
   仍只支持 `ingest inspect`。
@@ -1322,8 +1325,9 @@ writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record iden
 
 - [x] 解析 `invoke_agent` / `chat`
 - [x] canonical request identity、primary registration 与 unit ownership
-- token/cache/reasoning
+- [x] token/cache/reasoning
 - subagent scope
+- [x] verified `execute_tool`（`toolCallId` + explicit model call relation）
 - [x] full-session preview/import
 - replay idempotency
 
