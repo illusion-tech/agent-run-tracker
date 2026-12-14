@@ -2,7 +2,7 @@
 //! (adapter_version = "minimax-code-session-0.3")。
 //!
 //! 输入格式：MCode 运行时的会话目录
-//! <data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<时间戳>-session_<id>/ 下的
+//! `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<时间戳>-session_<id>/` 下的
 //! messages.jsonl，每行一条消息；同目录的 manifest.json 给出该会话的
 //! sessionId，即上游会话标识。
 //!

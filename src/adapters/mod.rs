@@ -7,6 +7,7 @@ pub mod claude_transcript;
 pub mod codex;
 pub mod mcode;
 pub mod opencode;
+pub mod preview;
 pub mod zcode;
 
 use crate::identity::PublicAnchor;

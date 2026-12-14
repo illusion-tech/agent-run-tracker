@@ -99,6 +99,26 @@ fn requests(file: &Path) -> usize {
         .count()
 }
 
+#[test]
+fn versions_and_starts_follow_only_the_selected_requests() {
+    let cli = Cli::new();
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:02.000Z").replace("2.1.335", "2.1.336"),
+        api("B-req", "2026-12-08T10:00:03.000Z"),
+        reply("B", "B-req", "2026-12-08T10:00:04.000Z"),
+        progress("2026-12-08T10:00:05.000Z"),
+    ]);
+    let args = ["ingest", "inspect", "claude-code", "--file", &file];
+    let both = cli.json(&args);
+    assert_eq!(both["identity"]["harness_version"], Value::Null);
+    assert_eq!(both["identity"]["version_reason"], "conflict");
+    let later = cli.json(&[&args[..], &["--since-ms", &T.to_string()]].concat());
+    assert_eq!(later["identity"]["harness_version"], "2.1.335");
+    assert_eq!(later["range"]["first_request_at_ms"], T + 3000);
+    assert_eq!(later["range"]["last_request_at_ms"], T + 3000);
+}
+
 /// A range of an ended Run is collected again with `--run`, while another
 /// Run is active, and the active Run's file stays as it was.
 #[test]
@@ -186,6 +206,8 @@ fn preview_and_import_agree_on_a_range() {
     let late = T.to_string();
     let range = ["--file", file.as_str(), "--since-ms", late.as_str()];
     let preview = cli.json(&[&["ingest", "inspect", "claude-code"][..], &range].concat());
+    assert_eq!(preview["range"]["first_request_at_ms"], Value::Null);
+    assert_eq!(preview["identity"]["observed_models"], json!([]));
     assert_eq!(
         (
             preview["requests"].clone(),

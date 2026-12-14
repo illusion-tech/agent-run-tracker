@@ -6,6 +6,7 @@
 //! - `2`：契约或公开脱敏校验失败
 
 mod capabilities;
+mod inspect;
 mod registry;
 mod run_end;
 mod run_restore;
@@ -666,7 +667,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
-    /// 只解析与脱敏预检，不落盘（dry-run）。
+    /// 预览所选区间的请求、模型、引擎版本、实际边界与脱敏结果，不落盘（dry-run）。
     Inspect {
         #[arg(value_enum)]
         adapter: CliAdapterKind,
@@ -1878,7 +1879,9 @@ struct SourceLog<'a> {
 }
 
 /// What a source read from a log: its events and what it reports beside them.
+#[derive(Default)]
 struct SourceOutput {
+    preview: agent_run_tracker::adapters::preview::Evidence,
     events: Vec<EventEnvelope>,
     codex: Option<codex::Diagnostics>,
     pending: Option<TranscriptPending>,
@@ -1917,7 +1920,7 @@ fn read_source(
     let selection = &log.selection;
     match log.adapter {
         CliAdapterKind::Codex => {
-            let (events, diagnostics) = read_codex(
+            let (events, mut diagnostics) = read_codex(
                 log.file,
                 run_id,
                 log.execution_id,
@@ -1927,13 +1930,10 @@ fn read_source(
                 importing,
             )?;
             Ok(SourceOutput {
+                preview: std::mem::take(&mut diagnostics.preview),
                 events,
                 codex: Some(diagnostics),
-                pending: None,
-                otel: None,
-                mcode: None,
-                zcode: None,
-                opencode: None,
+                ..SourceOutput::default()
             })
         }
         CliAdapterKind::ClaudeCode => {
@@ -1950,13 +1950,10 @@ fn read_source(
             )
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
+                preview: parsed.preview,
                 events: parsed.events,
-                codex: None,
                 pending: Some(parsed.pending),
-                otel: None,
-                mcode: None,
-                zcode: None,
-                opencode: None,
+                ..SourceOutput::default()
             })
         }
         CliAdapterKind::ClaudeCodeOtel => {
@@ -1973,13 +1970,11 @@ fn read_source(
             )
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
+                preview: parsed.preview,
                 events: parsed.events,
-                codex: None,
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
-                mcode: None,
-                zcode: None,
-                opencode: None,
+                ..SourceOutput::default()
             })
         }
         CliAdapterKind::Antigravity => {
@@ -2003,12 +1998,7 @@ fn read_source(
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
                 events,
-                codex: None,
-                pending: None,
-                otel: None,
-                mcode: None,
-                zcode: None,
-                opencode: None,
+                ..SourceOutput::default()
             })
         }
         CliAdapterKind::Mcode => {
@@ -2031,12 +2021,8 @@ fn read_source(
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
                 events: parsed.events,
-                codex: None,
-                pending: None,
-                otel: None,
                 mcode: Some(parsed.pending),
-                zcode: None,
-                opencode: None,
+                ..SourceOutput::default()
             })
         }
         CliAdapterKind::Zcode => {
@@ -2057,13 +2043,10 @@ fn read_source(
             )
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
+                preview: parsed.preview,
                 events: parsed.events,
-                codex: None,
-                pending: None,
-                otel: None,
-                mcode: None,
                 zcode: Some(parsed.diagnostics),
-                opencode: None,
+                ..SourceOutput::default()
             })
         }
         CliAdapterKind::Opencode => {
@@ -2084,13 +2067,10 @@ fn read_source(
             )
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
+                preview: parsed.preview,
                 events: parsed.events,
-                codex: None,
-                pending: None,
-                otel: None,
-                mcode: None,
-                zcode: None,
                 opencode: Some(parsed.diagnostics),
+                ..SourceOutput::default()
             })
         }
     }
@@ -2120,6 +2100,7 @@ fn ingest_log(
         mcode,
         zcode,
         opencode,
+        preview: _,
     } = read_source(&log, run_id, &effective_producer_id, true)?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
@@ -2493,6 +2474,7 @@ fn handle_ingest(
                 },
             };
             let SourceOutput {
+                preview,
                 events,
                 codex: diagnostics,
                 pending,
@@ -2511,10 +2493,20 @@ fn handle_ingest(
             if let Some(diag) = &diagnostics {
                 requests -= diag.usage_summaries;
             }
+            let report = inspect::describe(
+                &log,
+                diagnostics.as_ref(),
+                &events,
+                preview,
+                violations.is_empty(),
+            );
+            debug_assert_eq!(report.request_count(), requests);
             if cli.json {
                 let mut fields = json!({
                     "ok": violations.is_empty(),
                     "dry_run": true,
+                    "identity": report.identity,
+                    "range": report.range,
                     "events": events.len(),
                     "requests": requests,
                     "tools": tools,
@@ -2541,6 +2533,7 @@ fn handle_ingest(
                 println!("  requests  : {requests}");
                 println!("  tools     : {tools}");
                 println!("  child tools : {child_tools}");
+                report.print();
                 if let Some(diag) = &diagnostics {
                     print_codex_diagnostics(diag);
                 }

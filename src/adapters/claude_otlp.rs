@@ -67,6 +67,7 @@ pub struct Diagnostics {
 /// What one import of an OTel log publishes, and what it leaves pending.
 #[derive(Debug, Default)]
 pub struct Parsed {
+    pub preview: super::preview::Evidence,
     pub events: Vec<EventEnvelope>,
     pub pending: Pending,
     pub diagnostics: Diagnostics,
@@ -452,8 +453,11 @@ pub fn parse(
 
     let mut out = Vec::new();
     let mut pending = Pending::default();
+    let mut preview = super::preview::Evidence::default();
     for (event, key) in requests.values() {
         if filter.selects(event.at_ms) {
+            preview.observe_version(event.text("app.version"));
+            preview.time(Some(event.at_ms));
             out.push(ctx.request(event, key));
         }
     }
@@ -507,6 +511,7 @@ pub fn parse(
         }
     }
     Ok(Parsed {
+        preview,
         events: out,
         pending,
         diagnostics,

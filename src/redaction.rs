@@ -186,7 +186,7 @@ const REQUEST_COMPLETED_KEYS_SINCE_RETIRED: &[&str] = &["observed_usage"];
 
 /// The redaction scan and field whitelist of a record of a retired source,
 /// whose shape is frozen: the whitelist of the last version that wrote such
-/// records (see [`RETIRED_REQUEST_COMPLETED_KEYS`]).
+/// records (see `RETIRED_REQUEST_COMPLETED_KEYS`).
 ///
 /// # Errors
 /// Returns the violations found.

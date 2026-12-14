@@ -114,6 +114,15 @@ arguments, stdout and stderr never reach a record.
 
 ## Range import
 
+[Preview](../cli-design.md#preview-identity-and-selection) reports the
+earliest and latest selected assistant message timestamps in
+`range.first_request_at_ms` and `range.last_request_at_ms`. A later tool
+result cannot extend them. The raw name in `identity.observed_models` comes
+from `message.model` (for example, `MiniMax-M4` maps to
+`minimax/MiniMax-M4`). The `api` field identifies the protocol. Neither it
+nor the manifest's schema version identifies the engine, so
+`identity.harness_version` is null.
+
 `art ingest mcode` and `art ingest inspect mcode` take the bounds of
 [Range import](ranges.md) and select by the **creation time** of a request:
 `message.timestamp` is set when the assistant message object is created,

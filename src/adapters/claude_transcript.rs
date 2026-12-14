@@ -73,6 +73,7 @@ pub struct Pending {
 /// What one import of a transcript publishes, and what it leaves pending.
 #[derive(Debug, Default)]
 pub struct Parsed {
+    pub preview: super::preview::Evidence,
     pub events: Vec<EventEnvelope>,
     pub pending: Pending,
 }
@@ -513,21 +514,25 @@ pub fn parse_with_filter(
     // A unit starts at its `api-request` when the file holds one, else at
     // the earliest record of its message; the whole file has been read, so
     // the range only chooses what is published.
-    let mut selected: HashMap<&str, bool> = HashMap::new();
+    let mut selected: HashMap<&str, Option<i64>> = HashMap::new();
     for (id, message) in &messages {
         let start = match message.request_ref.as_deref().and_then(|r| attempts.get(r)) {
             Some(attempt) => attempt.at_ms,
             None => message.first_at_ms,
         };
-        selected.insert(id.as_str(), filter.selects(start)?);
+        if filter.selects(start)? {
+            selected.insert(id.as_str(), start);
+        }
     }
+    let mut preview = super::preview::Evidence::default();
+    let version_at = |position: usize| records[position].get("version").and_then(Value::as_str);
     let mut out: Vec<(usize, EventEnvelope)> = Vec::new();
     let mut pending = Pending::default();
     let mut published: HashSet<&str> = HashSet::new();
     for (id, message) in &messages {
-        if !selected[id.as_str()] {
+        let Some(&start) = selected.get(id.as_str()) else {
             continue;
-        }
+        };
         if let Some(err) = &message.contradiction {
             return Err(format!(
                 "消息 {id} 的用量自相矛盾：{err}。续接会话会沿用上一会话末尾的记录，若它是其中之一，请以本会话自己写入的首条提示为起点带范围导入 (contradicted_usage)"
@@ -543,6 +548,13 @@ pub fn parse_with_filter(
         }
         published.insert(id.as_str());
         let attempt = message.request_ref.as_deref().and_then(|r| attempts.get(r));
+        preview.time(start);
+        for &position in &message.positions {
+            preview.observe_version(version_at(position));
+        }
+        if let Some(attempt) = attempt {
+            preview.observe_version(version_at(attempt.position));
+        }
         out.push((message.positions[0], ctx.request(id, message, attempt)));
     }
     let passed = passed(&attempts);
@@ -551,6 +563,8 @@ pub fn parse_with_filter(
             continue;
         }
         if finalize || passed.contains(id.as_str()) {
+            preview.time(attempt.at_ms);
+            preview.observe_version(version_at(attempt.position));
             out.push((attempt.position, ctx.attempt(id, attempt)));
         } else {
             pending.pending_requests += 1;
@@ -560,11 +574,7 @@ pub fn parse_with_filter(
     // so a written tool always has its request; it follows its request into
     // whichever range holds the request's start.
     for (id, tool) in &tools {
-        if !selected
-            .get(tool.message.as_str())
-            .copied()
-            .unwrap_or(false)
-        {
+        if !selected.contains_key(tool.message.as_str()) {
             continue;
         }
         if finalize || (tool.result.is_some() && published.contains(tool.message.as_str())) {
@@ -578,6 +588,7 @@ pub fn parse_with_filter(
             .then_with(|| a.1.ingest_event_id.cmp(&b.1.ingest_event_id))
     });
     Ok(Parsed {
+        preview,
         events: out.into_iter().map(|(_, event)| event).collect(),
         pending,
     })

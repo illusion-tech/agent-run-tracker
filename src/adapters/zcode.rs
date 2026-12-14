@@ -172,6 +172,7 @@ pub struct Diagnostics {
 /// What one import of a session store publishes, and what it reports.
 #[derive(Debug, Default)]
 pub struct Parsed {
+    pub preview: super::preview::Evidence,
     pub events: Vec<EventEnvelope>,
     pub diagnostics: Diagnostics,
 }
@@ -441,34 +442,40 @@ pub fn parse(
         anchor: &anchor,
     };
     let mut parsed = Parsed::default();
+    parsed.preview.observe_version(Some(&version));
     for (key, unit) in units {
-        let selected = match &key {
+        let start = match &key {
             // A row that names no turn is a unit of its own, by its own start.
-            UnitKey::Alone(_) => unit.earliest_start().is_none_or(|at| filter.selects(at)),
+            UnitKey::Alone(_) => unit.earliest_start(),
             // A turn is selected by the time of the prompt that began it.
-            UnitKey::Turn(_) if unit.ended() => unit
-                .turn
-                .as_ref()
-                .is_some_and(|turn| filter.selects(turn.started_at)),
+            UnitKey::Turn(_) if unit.ended() => unit.turn.as_ref().map(|turn| turn.started_at),
             // An open turn has no start point yet, and the engine may still
             // rewrite its rows: nothing of it is published before
             // `--finalize`, which states that the session has stopped. Its
             // calls that are pending on their own are counted like the rest.
             UnitKey::Turn(_) => {
-                let in_range = unit.earliest_start().is_none_or(|at| filter.selects(at));
+                let start = unit.earliest_start();
                 if !filter.finalize {
-                    if in_range {
+                    if start.is_none_or(|at| filter.selects(at)) {
                         parsed.diagnostics.open_turns += 1;
                         parsed.diagnostics.pending_tools +=
                             unit.tools.iter().filter(|tool| tool.pending()).count();
                     }
                     continue;
                 }
-                in_range
+                start
             }
         };
-        if !selected {
+        if start.is_some_and(|at| !filter.selects(at)) {
             continue;
+        }
+        if !unit.requests.is_empty()
+            || unit
+                .tools
+                .iter()
+                .any(|tool| filter.finalize || !tool.pending())
+        {
+            parsed.preview.time(start);
         }
         for request in &unit.requests {
             parsed.events.push(context.request(request)?);

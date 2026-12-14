@@ -37,6 +37,7 @@ pub(super) struct Line<'a> {
 #[derive(Deserialize)]
 struct Session {
     id: Option<String>,
+    cli_version: Option<serde_json::Value>,
     #[serde(default)]
     missing_initial_baseline: bool,
 }
@@ -216,6 +217,7 @@ enum ToolKey {
 }
 
 pub(super) struct Rollout<'a> {
+    preview: crate::adapters::preview::Evidence,
     run: &'a str,
     producer: &'a str,
     anchor: AnchorResolver,
@@ -249,6 +251,7 @@ impl<'a> Rollout<'a> {
         filter: &'a DesktopFilter,
     ) -> Self {
         Self {
+            preview: crate::adapters::preview::Evidence::default(),
             run,
             producer,
             anchor: AnchorResolver::new(SOURCE_NAME, explicit_anchor),
@@ -287,6 +290,9 @@ impl<'a> Rollout<'a> {
         self.numbered = Some(line.ordinal.is_some());
         self.first.get_or_insert(ordinal);
         self.last = Some(ordinal);
+        if self.filter.includes(ordinal) {
+            self.preview.position(ordinal);
+        }
         Ok(ordinal)
     }
 
@@ -319,6 +325,12 @@ impl<'a> Rollout<'a> {
         match kind {
             "session_meta" => {
                 let session: Session = decode(payload, ordinal)?;
+                self.preview.observe_version(
+                    session
+                        .cli_version
+                        .as_ref()
+                        .map(|v| v.as_str().unwrap_or_default()),
+                );
                 self.resumed |= session.missing_initial_baseline;
                 check_session(&mut self.native_session, session.id.clone(), self.producer)?;
                 check_session(&mut self.session, session.id, self.producer)?;
@@ -850,6 +862,7 @@ impl<'a> Rollout<'a> {
         }
         diag.first_ordinal = self.first;
         diag.last_ordinal = self.last;
+        diag.preview = std::mem::take(&mut self.preview);
         for (key, call) in &self.calls {
             if self.filter.includes(call.at.ordinal) {
                 if self.filter.finalize || call.has_publishable_result(key) {

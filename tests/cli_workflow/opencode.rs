@@ -118,6 +118,14 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "dry_run": true,
             "events": 23,
             "requests": 11,
+            "identity": {
+                "source": "opencode_session_store",
+                "harness_version": "2.4.6", "version_reason": null,
+                "registry_version": agent_run_registry::VERSION,
+                "observed_models": [{"raw_model_id": "mimo-v2.6-pro", "canonical_id": "xiaomi/mimo-v2.6-pro", "registered": true, "requests": 11}],
+                "unattributed_requests": 0
+            },
+            "range": {"requested": {}, "unit": "message", "inclusive": true, "first_seq": 10, "last_seq": 120},
             "tools": 12,
             "child_tools": 0,
             "redaction_violations": [],
@@ -221,7 +229,12 @@ fn ranges_go_to_adjacent_runs_and_are_collected_once() {
         "--from-seq",
         "30",
     ];
-    assert_eq!(cli.json(&late)["events_written"], 18);
+    let dry = cli.json(&[&["ingest", "inspect"][..], &late[1..]].concat());
+    assert_eq!(dry["range"]["requested"], json!({"from_seq": 30}));
+    assert_eq!(dry["range"]["first_seq"], 30);
+    assert_eq!(dry["range"]["last_seq"], 120);
+    assert_eq!(dry["events"], 18);
+    assert_eq!(cli.json(&late)["events_written"], dry["events"]);
     assert_eq!(cli.json(&early)["events_written"], 0);
     assert_eq!(cli.json(&late)["events_written"], 0);
     // A message and its calls fall in one Run or the other.

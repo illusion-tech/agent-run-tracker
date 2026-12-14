@@ -120,6 +120,7 @@ pub struct Diagnostics {
 /// What one import of a session store publishes, and what it reports.
 #[derive(Debug, Default)]
 pub struct Parsed {
+    pub preview: super::preview::Evidence,
     pub events: Vec<EventEnvelope>,
     pub diagnostics: Diagnostics,
 }
@@ -209,6 +210,7 @@ pub fn parse(
         anchor: &anchor,
     };
     let mut parsed = Parsed::default();
+    parsed.preview.observe_version(Some(&session.version));
     parsed.diagnostics.subagent_session = session.subagent;
     parsed.diagnostics.forked_session = session.forked;
     for message in &messages {
@@ -236,6 +238,7 @@ pub fn parse(
             continue;
         }
         parsed.events.push(context.request(message)?);
+        parsed.preview.position(seq_of(message));
         for tool in tools {
             if tool.pending() && !filter.finalize {
                 parsed.diagnostics.pending_tools += 1;

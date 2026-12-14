@@ -28,6 +28,9 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
 
   init                     Write default data_repo / repo / db cache path to user config
   new-id                   Generate a contract-compliant Run ID (run_<ulid>)
+  registry
+    lookup                 Find registered harness and model IDs by name
+    check                  Check exact harness and model IDs
   run
     start                  Start a run, write run_started JSONL, set worktree active run
     status                 Show the active run bound to the current Git worktree
@@ -38,6 +41,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     restore                Rebuild an ended Run under its original ID to collect it again
     list                   List runs (filterable by --task / --status)
   ingest
+    capabilities           List supported log formats and ranges for a registered harness
     codex                  Import Codex Desktop or CLI JSONL into the active/specified run
     claude-code            Import Claude Code JSONL log into the active/specified run
     claude-code-otel       Import Claude Code OTLP/JSON log lines into the active/specified run
@@ -45,7 +49,7 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
     mcode                  Import MiniMax Code session JSONL into the active/specified run
     zcode                  Import the usage tables of a ZCode session store into the active/specified run
     opencode               Import the sessions of an OpenCode session store into the active/specified run
-    inspect                Dry-run parse & redaction check without writing to disk
+    inspect                Preview models, engine version, bounds and redaction without writing
   sync
     pr                     Backfill PR -> main SHA mapping into prs/<bucket>/pr-<n>.json
     task                   Record no-PR task closure state into tasks/<bucket>/task-<n>.json

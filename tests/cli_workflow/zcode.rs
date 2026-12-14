@@ -120,6 +120,14 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "dry_run": true,
             "events": 35,
             "requests": 19,
+            "identity": {
+                "source": "zcode_session_store",
+                "harness_version": "0.18.4", "version_reason": null,
+                "registry_version": agent_run_registry::VERSION,
+                "observed_models": [{"raw_model_id": "GLM-5.4", "canonical_id": "zhipuai/glm-5.4", "registered": true, "requests": 19}],
+                "unattributed_requests": 0
+            },
+            "range": {"requested": {}, "unit": "turn", "inclusive": true, "first_turn_at_ms": T0, "last_turn_at_ms": T0 + 200_000, "missing_times": 0},
             "tools": 16,
             "child_tools": 0,
             "redaction_violations": [],
