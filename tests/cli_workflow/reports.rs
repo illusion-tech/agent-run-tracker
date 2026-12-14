@@ -1,0 +1,225 @@
+//! One set of public synthetic events exercises the real CLI in all modes.
+use super::{run_art, temp_dir};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+};
+
+const TASK: &str = "gh:example/widget#42";
+const IMPL: &str = "run_01m9t0761tqytddpqpf3y53tbg";
+const REVIEW: &str = "run_01m9t077rddcfmcdtb0rk6btyv";
+const DIR: &str = "data/v1/repos/demo/runs/2026-12";
+const DEMO: &str = "examples/first-report";
+
+fn fixture() -> PathBuf {
+    let d = temp_dir("report-views");
+    fs::create_dir_all(d.join(DIR)).unwrap();
+    fs::copy(
+        Path::new(DEMO).join("data/v1/datasets.json"),
+        d.join("data/v1/datasets.json"),
+    )
+    .unwrap();
+    d
+}
+
+fn sample(id: &str) -> String {
+    fs::read_to_string(Path::new(DEMO).join(DIR).join(format!("{id}.jsonl"))).unwrap()
+}
+
+fn put(d: &Path, id: &str, text: &str) {
+    fs::write(d.join(DIR).join(format!("{id}.jsonl")), text).unwrap();
+}
+
+fn cli(d: &Path, args: &[&str]) -> Output {
+    let mut opts = vec!["--data-repo", ".", "--repo", "demo"];
+    opts.extend_from_slice(args);
+    run_art(d, &d.join("config.json"), &opts)
+}
+
+fn output(d: &Path, args: &[&str]) -> String {
+    let o = cli(d, args);
+    assert!(o.status.success() && o.stderr.is_empty(), "{args:?} {o:?}");
+    let s = String::from_utf8(o.stdout).unwrap();
+    assert!(!s.contains('\x1b'), "redirected {args:?}: {s}");
+    s
+}
+
+fn views(d: &Path, kind: &str) -> (Value, String, String) {
+    let mut args = vec!["report", kind];
+    if kind == "task" {
+        args.push(TASK);
+    }
+    let compact = output(d, &args);
+    args.push("--pretty");
+    let pretty = output(d, &args);
+    args.pop();
+    args.insert(0, "--json");
+    let full = output(d, &args);
+    let value = serde_json::from_str(&full).unwrap();
+    (value, compact, pretty)
+}
+
+#[test]
+fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
+    let d = fixture();
+    put(&d, IMPL, &sample(IMPL));
+    put(&d, REVIEW, &sample(REVIEW));
+    let (j, c, p) = views(&d, "task");
+    assert_eq!(j["total_tokens"], Value::Null);
+    assert_eq!(j["request_count_known"], false);
+    assert_eq!(j["observed_input_tokens"], 1200);
+    assert!(
+        c.contains("complete_runs=1/2 uncertain=true")
+            && c.contains("total=unknown input=unknown output=unknown")
+    );
+    assert!(
+        c.contains("input_tokens=1200 output_tokens=300")
+            && c.contains("count=unknown per_request_latency=unknown")
+    );
+    assert!(c.contains("single_request=0 snapshots=1 run_level=0"));
+    assert!(c.lines().any(|line| line.contains(REVIEW)
+        && line.contains(
+            "role=review status=succeeded coverage=partial gap=missing_response_records"
+        )));
+    assert!(
+        p.contains("1,200 input tokens")
+            && p.contains("300 output tokens")
+            && p.contains("[UNCERTAIN]")
+    );
+    assert!(p.contains("succeeded / partial") && p.contains("└─ missing_response_records"));
+    for text in [&c, &p] {
+        assert_eq!(text.matches(REVIEW).count(), 1);
+        assert!(!text.contains("--json"));
+    }
+    let (j, c, p) = views(&d, "summary");
+    assert_eq!(j["total_requests"], 1);
+    assert!(c.contains("model_records=1 (may include snapshots)"));
+    assert!(p.contains("may include snapshots"));
+    let (j, c, p) = views(&d, "doctor");
+    assert!(j["unresolved_commits"][0]["unresolved_reason"].is_null());
+    assert!(c.contains("reason=unknown") && p.contains("reason unknown"));
+    assert!(c.contains("missing_rework=0 unregistered=0"));
+}
+
+#[test]
+fn empty_zero_and_shared_are_different_even_without_individual_requests() {
+    let d = fixture();
+    let (j, c, p) = views(&d, "task");
+    assert!(j["total_tokens"].is_null() && c.contains("total=unknown"));
+    assert!(c.contains("runs=0") && p.contains("no runs"));
+    assert!(!p.contains('%'));
+    let mut lines = Vec::new();
+    for line in sample(IMPL).lines() {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        if event["event_type"] == "request_completed" {
+            for k in ["usage", "raw_usage"] {
+                for value in event[k]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                    .filter(|v| !v.is_null())
+                {
+                    *value = json!(0);
+                }
+            }
+        }
+        lines.push(event.to_string());
+        if event["event_type"] == "task_linked" {
+            lines.push(line.replace("widget#42", "widget#43"));
+        }
+    }
+    put(&d, IMPL, &(lines.join("\n") + "\n"));
+    let (j, c, p) = views(&d, "task");
+    assert_eq!(j["shared_runs"], 1);
+    assert_eq!(j["total_tokens"], 0);
+    assert!(c.contains("total=0 input=0 output=0") && c.contains("count=unknown"));
+    assert!(c.contains("per_task=whole global=once") && c.contains("shared=true"));
+    assert!(p.contains("0 total") && p.contains("whole per task, once globally"));
+    let (j, c, _) = views(&d, "summary");
+    assert_eq!(j["total_tasks"], 2);
+    assert!(c.contains("tasks=2 unique_runs=1"));
+}
+
+#[test]
+fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
+    let d = fixture();
+    put(&d, IMPL, &sample(IMPL));
+    let review = sample(REVIEW);
+    for i in 0..99 {
+        let id = format!("run_01m9t077rddcfmcdtb0r{i:06}");
+        let mut text = review.replace(REVIEW, &id);
+        if i == 98 {
+            text = text
+                .replace("succeeded", "failed")
+                .replace("missing_response_records", "missing_request_latency");
+        }
+        put(&d, &id, &text);
+        if i == 1 || i == 2 {
+            let (_, c, p) = views(&d, "task");
+            assert_eq!(c.contains("insert --json"), i == 2);
+            assert_eq!(p.contains("replace --pretty with --json"), i == 2);
+            let (_, c, p) = views(&d, "doctor");
+            assert_eq!(c.contains("insert --json"), i == 2);
+            assert_eq!(p.contains("replace --pretty with --json"), i == 2);
+        }
+    }
+    let (j, c, p) = views(&d, "task");
+    assert_eq!(j["runs"].as_array().unwrap().len(), 100);
+    assert_eq!(j["coverage_warnings"].as_array().unwrap().len(), 99);
+    assert_eq!(c.lines().filter(|line| line.starts_with("Run ")).count(), 3);
+    assert!(c.contains("shown=3/100") && c.contains("shown=2/99"));
+    assert!(p.contains("3/100 shown") && p.contains("warnings 2/99 shown"));
+    let rare = "run_01m9t077rddcfmcdtb0r000098";
+    for text in [&c, &p] {
+        assert!(text.find(rare).unwrap() < text.find(IMPL).unwrap());
+        assert!(
+            text.contains("missing_request_latency") && text.contains("missing_response_records")
+        );
+        assert_eq!(text.matches("--json").count(), 1);
+    }
+    let (j, c, p) = views(&d, "doctor");
+    assert_eq!(j["completeness_gaps"].as_array().unwrap().len(), 99);
+    assert!(c.contains("items=100 coverage=99 unresolved=1"));
+    for text in [&c, &p] {
+        assert!(text.contains(rare) && text.contains(IMPL));
+        assert!(text.contains("2/99") && text.contains("--json"));
+        assert!(!text.contains("failed"));
+    }
+    assert_eq!(
+        output(&d, &["report", "doctor", "--json"]),
+        output(&d, &["--json", "report", "doctor"])
+    );
+}
+
+#[test]
+fn report_format_flags_are_scoped_and_errors_stay_on_stderr() {
+    let d = fixture();
+    for args in [
+        &["--json", "report", "summary", "--pretty"][..],
+        &["report", "--pretty", "doctor", "--json"],
+        &["report", "task", TASK, "--pretty", "--json"],
+        &["--json", "run", "list", "--pretty"],
+        &["--json", "report", "task", "invalid"],
+    ] {
+        let out = cli(&d, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["kind"],
+            "validation"
+        );
+    }
+    assert_eq!(
+        output(&d, &["report", "--pretty", "summary"]),
+        output(&d, &["--quiet", "report", "summary", "--pretty"])
+    );
+    let out = cli(&d, &["--json", "report", "doctor", "--db", "."]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()["kind"],
+        "runtime"
+    );
+}

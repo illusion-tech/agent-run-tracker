@@ -82,8 +82,17 @@ art --version
 }
 ```
 
-在输出中找到 `Coverage : 1/2 runs complete (50.0%)  [UNCERTAIN]` 和
-`missing_response_records`。再看运行表中的评审行，`STATUS` 列显示 `succeeded`，`COMPLETE` 列显示 `partial`。
+检查两次运行中是否有一次记录完整。评审运行执行成功，但只有部分覆盖，缺口原因为 `missing_response_records`。
+
+从当前源码构建的 CLI 默认在同一行显示执行状态、覆盖情况与原因。
+
+```text
+Run        | id=run_01m9t077rddcfmcdtb0rk6btyv role=review status=succeeded coverage=partial gap=missing_response_records
+```
+
+如果 `art report task --help` 列出 `--pretty`，可在示例命令末尾加上该选项，按分区阅读终端报告。
+两种文本都只展示有代表性的运行。需要完整结果时，去掉 `--pretty`，在 `art` 后加上 `--json`，其余参数保持不变。
+详见[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
 
 ## 接入项目
 

@@ -1,0 +1,398 @@
+//! Text rendering for the three read-only reports. Selection, counts and
+//! drill-down hints are shared. JSON bypasses this module entirely.
+
+mod select;
+mod task;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fmt::Display;
+use std::io::{self, IsTerminal};
+
+use agent_run_tracker::store::{DoctorReport, GlobalSummary, PrReworkSummary};
+use select::{DIAGNOSTICS, MODELS};
+
+const BLUE: &str = "1;34";
+const CYAN: &str = "1;36";
+const WARN: &str = "1;33";
+const BAD: &str = "1;31";
+const GOOD: &str = "1;32";
+
+pub(super) struct Text {
+    pretty: bool,
+    color: bool,
+    omitted: bool,
+    lines: Vec<String>,
+}
+
+// A value from a data repository must not start a new row, emit an escape
+// sequence or make its own words look like more key=value fields.
+fn field(value: &str) -> String {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '|' | '"' | '=' | '\\'))
+    {
+        format!("{value:?}")
+    } else {
+        value.to_owned()
+    }
+}
+
+impl Text {
+    pub(super) fn new(pretty: bool) -> Self {
+        Self {
+            pretty,
+            color: pretty && env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal(),
+            omitted: false,
+            lines: Vec::new(),
+        }
+    }
+
+    fn paint(&self, color: &str, value: impl Display) -> String {
+        if self.color {
+            format!("\x1b[{color}m{value}\x1b[0m")
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn number(&self, value: impl Display) -> String {
+        let digits = value.to_string();
+        if !self.pretty {
+            return digits;
+        }
+        let mut grouped = String::new();
+        for (i, c) in digits.char_indices() {
+            if i != 0 && (digits.len() - i).is_multiple_of(3) {
+                grouped.push(',');
+            }
+            grouped.push(c);
+        }
+        grouped
+    }
+
+    fn quantity(&self, count: impl Display, noun: &str) -> String {
+        let n = self.number(count);
+        let suffix = if n == "1" { "" } else { "s" };
+        format!("{n} {noun}{suffix}")
+    }
+
+    fn optional(&self, value: Option<u64>) -> String {
+        value.map_or_else(|| self.paint(WARN, "unknown"), |n| self.number(n))
+    }
+
+    fn title(&mut self, name: &str, value: impl Display) {
+        self.lines.push(format!(
+            "{}  /  {}  {value}",
+            self.paint(CYAN, "ART"),
+            self.paint(BLUE, name)
+        ));
+    }
+
+    fn row(&mut self, name: &str, value: impl Display) {
+        self.lines.push(if self.pretty {
+            format!("{name:<16}{value}")
+        } else {
+            format!("{name:<10} | {value}")
+        });
+    }
+
+    fn section(&mut self, name: &str, value: impl Display) {
+        if self.pretty {
+            self.lines.push(format!(
+                "\n{} ──────── {value}",
+                self.paint(BLUE, name.to_ascii_uppercase())
+            ));
+        } else {
+            self.row(name, value);
+        }
+    }
+
+    fn shown(&mut self, shown: usize, total: usize) -> String {
+        self.omitted |= shown < total;
+        if self.pretty {
+            format!("{}/{} shown", self.number(shown), self.number(total))
+        } else {
+            format!("shown={shown}/{total}")
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.omitted {
+            if self.pretty {
+                self.lines.push(format!(
+                    "\n{}  replace --pretty with --json",
+                    self.paint(CYAN, "→ Full details")
+                ));
+            } else {
+                self.row("Details", "insert --json immediately after art");
+            }
+        }
+        self.lines.push(String::new());
+        self.lines.join("\n")
+    }
+
+    fn coverage(&mut self, complete: usize, total: usize, failed: usize, uncertain: Option<bool>) {
+        if total == 0 {
+            self.row(
+                "Coverage",
+                if self.pretty {
+                    "no runs in this selection"
+                } else {
+                    "runs=0"
+                },
+            );
+        } else if self.pretty {
+            let count = format!("{} failed or cancelled", self.number(failed));
+            let count = if failed > 0 {
+                self.paint(BAD, count)
+            } else {
+                count
+            };
+            self.row(
+                "Coverage",
+                format!(
+                    "{} / {} complete  ·  {count}",
+                    self.number(complete),
+                    self.quantity(total, "run")
+                ),
+            );
+        } else {
+            let extra = match uncertain {
+                Some(flag) => format!("uncertain={flag}"),
+                None => format!("failed_or_cancelled={failed}"),
+            };
+            self.row(
+                "Coverage",
+                format!("complete_runs={complete}/{total} {extra}"),
+            );
+        }
+    }
+
+    fn rework(&mut self, p: &PrReworkSummary) {
+        let value = if p.zero_round_prs + p.reworked_prs + p.unknown_prs == 0 {
+            if self.pretty {
+                "no synced PRs"
+            } else {
+                "synced_prs=0"
+            }
+            .to_owned()
+        } else if self.pretty {
+            format!(
+                "{} zero rounds  ·  {} reworked  ·  {} unknown  ·  {} observed rounds",
+                self.number(p.zero_round_prs),
+                self.number(p.reworked_prs),
+                self.number(p.unknown_prs),
+                self.optional(p.observed_rounds)
+            )
+        } else {
+            format!(
+                "zero_round_prs={} reworked_prs={} unknown_prs={} observed_rounds={}",
+                p.zero_round_prs,
+                p.reworked_prs,
+                p.unknown_prs,
+                super::format_opt_u64(p.observed_rounds)
+            )
+        };
+        self.row("PR rework", value);
+    }
+
+    fn unregistered(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let shown = self.shown(names.len().min(DIAGNOSTICS), names.len());
+        if self.pretty {
+            self.section("Unregistered models", self.paint(WARN, shown));
+        } else {
+            self.row("Register", format!("unregistered_models {shown}"));
+        }
+        for name in names.iter().take(DIAGNOSTICS) {
+            let name = field(name);
+            if self.pretty {
+                self.row("! Register", self.paint(WARN, name));
+            } else {
+                self.row("Register", format!("model={name}"));
+            }
+        }
+    }
+
+    fn models(&mut self, records: &BTreeMap<String, usize>) {
+        let mut rows: Vec<_> = records.iter().collect();
+        rows.sort_by_key(|(name, count)| (std::cmp::Reverse(**count), *name));
+        if rows.len() > MODELS {
+            let shown = self.shown(MODELS, rows.len());
+            self.section("Models", shown);
+        }
+        for (model, count) in rows.into_iter().take(MODELS) {
+            let model = field(model);
+            if self.pretty {
+                self.row(
+                    "Model",
+                    format!("{model}  ·  {}", self.quantity(count, "record")),
+                );
+            } else {
+                self.row("Model", format!("model_effort={model} records={count}"));
+            }
+        }
+    }
+
+    pub(super) fn summary(mut self, s: &GlobalSummary) -> String {
+        if self.pretty {
+            self.title(
+                "SUMMARY",
+                format!(
+                    "{}  ·  {}",
+                    self.quantity(s.total_tasks, "work item"),
+                    self.quantity(s.total_runs, "unique run")
+                ),
+            );
+        } else {
+            self.row(
+                "Summary",
+                format!("tasks={} unique_runs={}", s.total_tasks, s.total_runs),
+            );
+        }
+        self.coverage(
+            s.complete_runs,
+            s.total_runs,
+            s.failed_or_cancelled_runs,
+            None,
+        );
+        self.unregistered(&s.unregistered_models);
+        if self.pretty {
+            self.section("Activity", "each run counted once");
+            self.row(
+                "Model records",
+                format!("{}  (may include snapshots)", self.number(s.total_requests)),
+            );
+            self.row("Tool calls", self.number(s.total_tool_calls));
+        } else {
+            self.row(
+                "Activity",
+                format!(
+                    "model_records={} (may include snapshots) tool_calls={}",
+                    s.total_requests, s.total_tool_calls
+                ),
+            );
+        }
+        self.rework(&s.pr_rework);
+        self.models(&s.model_effort_requests);
+        self.finish()
+    }
+
+    pub(super) fn doctor(mut self, d: &DoctorReport) -> String {
+        let gaps = d.completeness_gaps.len();
+        let commits = d.unresolved_commits.len();
+        let prs = d.missing_rework_rounds.len();
+        let models = d.unregistered_models.len();
+        let total = gaps + commits + prs + models;
+        if self.pretty {
+            self.title("DOCTOR", self.quantity(total, "item"));
+            for (name, n) in [
+                ("Coverage gaps", gaps),
+                ("Unresolved commits", commits),
+                ("Missing rework rounds", prs),
+                ("Unregistered models", models),
+            ] {
+                let count = self.number(n);
+                self.lines.push(if n > 0 {
+                    self.paint(WARN, format!("! {name:<26}{count}"))
+                } else {
+                    format!("· {name:<26}0")
+                });
+            }
+        } else {
+            self.row(
+                "Doctor",
+                format!(
+                    "items={total} coverage={gaps} unresolved={commits} missing_rework={prs} unregistered={models}"
+                ),
+            );
+        }
+        if gaps > 0 {
+            let rows = select::examples(
+                &d.completeness_gaps,
+                DIAGNOSTICS,
+                |g| (0, (&g.completeness, &g.gap_reason)),
+                |g| &g.run_id,
+            );
+            let shown = self.shown(rows.len(), gaps);
+            self.section("Coverage", shown);
+            for g in rows {
+                let reason = field(g.gap_reason.as_deref().unwrap_or("unknown"));
+                let group = d
+                    .completeness_gaps
+                    .iter()
+                    .filter(|r| r.completeness == g.completeness && r.gap_reason == g.gap_reason)
+                    .count();
+                if self.pretty {
+                    self.lines.push(format!(
+                        "! {}  ·  {}\n  └─ {}  × {}",
+                        g.run_id,
+                        field(&g.completeness),
+                        self.paint(WARN, reason),
+                        self.number(group)
+                    ));
+                } else {
+                    self.row(
+                        "Gap",
+                        format!(
+                            "id={} coverage={} gap={reason} group={group}",
+                            g.run_id,
+                            field(&g.completeness)
+                        ),
+                    );
+                }
+            }
+        }
+        if commits > 0 {
+            let rows = select::examples(
+                &d.unresolved_commits,
+                DIAGNOSTICS,
+                |c| (0, &c.unresolved_reason),
+                |c| (&c.run_id, &c.original_oid),
+            );
+            let shown = self.shown(rows.len(), commits);
+            self.section("Commits", shown);
+            for c in rows {
+                let oid = field(&c.original_oid.chars().take(12).collect::<String>());
+                let reason = field(c.unresolved_reason.as_deref().unwrap_or("unknown"));
+                let pr = self.optional(c.pr_number);
+                if self.pretty {
+                    self.lines.push(format!(
+                        "! {}  ·  commit {oid}\n  └─ PR {pr}  ·  reason {reason}",
+                        c.run_id
+                    ));
+                } else {
+                    self.row(
+                        "Unresolved",
+                        format!("id={} oid={oid} pr={pr} reason={reason}", c.run_id),
+                    );
+                }
+            }
+        }
+        if prs > 0 {
+            let shown = self.shown(prs.min(DIAGNOSTICS), prs);
+            self.section("PR rework", shown);
+            for p in d.missing_rework_rounds.iter().take(DIAGNOSTICS) {
+                let pr = format!("{}#{}", field(&p.repo), p.pr_number);
+                let task = field(p.task_id.as_deref().unwrap_or("unassigned"));
+                if self.pretty {
+                    self.lines
+                        .push(format!("! {pr}  ·  {task}  ·  rounds unknown"));
+                } else {
+                    self.row(
+                        "Missing",
+                        format!("pr={pr} review_rework_rounds=unknown task={task}"),
+                    );
+                }
+            }
+        }
+        self.unregistered(&d.unregistered_models);
+        self.finish()
+    }
+}

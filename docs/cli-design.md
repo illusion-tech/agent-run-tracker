@@ -545,16 +545,64 @@ use the same file, source options and bounds for an authorized import.
 
 ### Reporting & Diagnostics (`art report`)
 
-Use the default text to read a report. For scripts and CI, pass `--json`
-and check the [exit code](#5-exit-code-contract) before parsing stdout.
-In a task report, `complete_runs` and `total_runs` count runs. They do
-not measure the share of usage captured. Check `uncertain_coverage`,
-`coverage_warnings` and each run's `completeness` and `gap_reason`.
-A missing total is `null` in JSON and `n/a` in text.
+Use the default Compact text to read a report. Each row has a fixed
+label, a `|` separator and named fields. The spacing helps scanning.
+For terminal presentation append `--pretty` after the report command.
+It groups the same rows, adds status symbols and separates thousands.
+Only Pretty can use ANSI colors, and only on a terminal without
+`NO_COLOR`. Width and redirection never change selection or totals.
 
-- `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution keyed by canonical model ID with `unregistered_models` (architecture section 3.4), logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown. A Run that links several work items counts whole in the report of each of them, never split; `shared_runs` counts those Runs, and each row of `runs` carries `task_ids` and `shared`.
-- `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution, keyed by canonical model ID, with `unregistered_models`. Each Run counts once. `total_tasks` counts distinct nonempty work items across Run links and synced PRs.
-- `art report doctor [--db <PATH>]` — lists runs with non-`complete` coverage (`completeness_gaps`), commit links missing `main_oid` (`unresolved_commits`) PRs with unknown rework counts (`missing_rework_rounds`, identified by repository, PR number and optional task), and models that requests name but the model registry does not hold (`unregistered_models`), to register.
+Check the destination and [cache path](../skills/agent-run-tracker/references/reconciliation.md)
+first. Pass any verified `--db <PATH>` to every query. Choose one form.
+
+```sh
+art --repo "$repo" --data-repo "$data" report task "$task"
+art --repo "$repo" --data-repo "$data" report summary --pretty
+art --repo "$repo" --data-repo "$data" report doctor
+```
+
+For a script, CI, every row or an exact field such as `wall_time_ms`,
+request JSON on the first query. Insert `--json` immediately after
+`art`, removing `--pretty` if present. Combining them is a validation
+error (exit 2). Check the [exit code](#5-exit-code-contract) before
+parsing stdout. Rerunning a report reads the data again.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" report task "$task"
+art --json --repo "$repo" --data-repo "$data" report summary
+art --json --repo "$repo" --data-repo "$data" report doctor
+```
+
+Both text views show counts before selecting examples. A shown fraction
+counts displayed items over all items in that collection. Follow the
+details hint for the complete JSON. Model distributions show the top
+three entries by count, with ties broken by name. Unregistered models
+are listed separately, up to two. An empty selection does not establish
+that the data root is correct. Compare validation and Run counts against
+expectations even on exit 0.
+
+- **Task** shows up to three Runs, prioritizing failures, cancellations,
+  aborts and incomplete evidence. Distinct, rare problems get preference
+  over repeated examples. Each row keeps its full ID, role, status,
+  effective coverage and gap. Repeated warnings show representatives.
+  Check `uncertain_coverage` and `coverage_warnings` independently.
+  The fraction `complete_runs / total_runs` measures Run coverage only.
+  Under each work item a shared Run counts whole. In JSON `shared_runs`
+  counts these Runs and `runs` includes `task_ids` and `shared`.
+  Unknown token totals are `null` in JSON and `unknown` in text.
+  Separate request records, cumulative snapshots and Run summaries.
+  Check `request_count_known` and `request_latency_known` before using
+  counts or latencies. Run API time is an aggregate in ms. Tool attempts,
+  logical calls, cumulative time and active union time have distinct fields.
+- **Summary** counts each Run once. `total_tasks` counts distinct nonempty
+  work items across Run links and synced PRs. `total_requests` sums the
+  records in `model_effort_requests`. These can include snapshots, so the
+  displayed model record count alone cannot establish actual request count.
+- **Doctor** counts items, which can overlap on one Run. It shows up to two
+  examples per category. Check all four arrays even on success
+  (`completeness_gaps`, `unresolved_commits`, `missing_rework_rounds`,
+  `unregistered_models`). An unresolved commit with no recorded reason
+  has an unknown cause. Use JSON for full original OIDs.
 
 A partial request or logical tool call makes the Run's effective coverage
 partial in all three reports and `run list`, even after `run end` declares
@@ -574,7 +622,7 @@ also includes unassigned PRs in the selected repository.
 | `zero_round_prs` | PRs with a recorded count of zero |
 | `reworked_prs` | PRs with a positive count |
 | `unknown_prs` | PRs whose count is `null` |
-| `observed_rounds` | Sum of known counts, or `null` (`n/a` in text) if none are known |
+| `observed_rounds` | Sum of known counts, or `null` (`n/a` in Compact, `unknown` in Pretty) if none are known. With no synced PRs the text shows just that fact. |
 
 For a rework rate over known outcomes, the denominator is
 `zero_round_prs + reworked_prs`. The rate is undefined if this is zero.
