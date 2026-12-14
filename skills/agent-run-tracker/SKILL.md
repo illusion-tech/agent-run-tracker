@@ -5,6 +5,7 @@ description: Use art to look up and check harness and model IDs offline, discove
 
 # Agent Run Tracker
 
+For setup, see [Install the Agent Skill](references/installation.md).
 For IDs alone, [check the registry](#check-identity-offline) and stop there.
 For a Run status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
@@ -27,8 +28,9 @@ cargo install agent-run-tracker --version 0.6.0 --locked
 art --version
 ```
 
-A crates.io package records no source commit, because Cargo cannot read
-this repository's SHA-256 history. If the project requires a reviewed
+A crates.io package records no source commit because of
+[Cargo's SHA-256 Git limitation](https://github.com/rust-lang/cargo/issues/14942).
+If the project requires a reviewed
 commit, build it instead: use Git with SHA-256 support and Cargo. Set `$rev`
 to the approved full commit ID and `$src` to a new absolute checkout path
 outside the business and data repositories. Stop on any error.

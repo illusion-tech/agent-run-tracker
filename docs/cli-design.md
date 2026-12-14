@@ -293,10 +293,22 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 ## 4. Command Tree
 
+| Reference | Commands and options |
+| --- | --- |
+| [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate` |
+| [`registry`](#registry) | `lookup`, `check` |
+| [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `clear-ended`, `restore`, `list` |
+| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `antigravity`, `mcode`, `zcode`, `opencode` |
+| [`sync`](#synchronization-art-sync) | `pr`, `task`, `rebuild` |
+| [`report`](#reporting--diagnostics-art-report) | `task`, `summary`, `doctor` |
+| [`publish`](#publication-art-publish) | Use `--via pr` or `--via push` |
+
 ### Top-Level Setup & Validation
 
 - `art init --data-repo <PATH> [--repo <NAME>] [--db <PATH>]` — replaces the selected user config. Omitted `--repo` defaults to `laneflow`. Explicit flags on other commands allow use without `init`.
-- `art new-id` — generates a contract-compliant `run_<26-char lowercase Crockford Base32 ULID>`.
+- `art new-id` — generates `run_` followed by 26 lowercase Crockford Base32 digits.
+  The ULID encodes a 48-bit UTC millisecond timestamp and 80 cryptographically
+  random bits. A first digit above `7` would exceed 128 bits and is rejected.
 - `art validate [DATA_REPO] [--base <REV>]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)), and the work items of each dataset ([Work items](#work-items)).
   - `--base <REV>` then compares the data repository with the Git commit that `<REV>` names, the append-only rule of [Run files](architecture.md#61-principles) where a data repository receives commits. Every Run file under `data/v1` that the commit holds must still be at its path and begin with the records the commit held (`run_record_rewritten`, `run_file_removed`); every PR or task record it holds must still be at its path (`record_file_removed`), while its content may change, since `sync pr` and `sync task` rewrite records in place. The declaration of the datasets decides what the data repository accepts, so adding, editing or removing `data/v1/datasets.json` is no appended data (`datasets_changed`); the same content with other line ends is unchanged. Files the commit does not hold are subject to the full validation only.
   - The working tree is compared through the index, as `git diff-index` does, so a check before committing sees what would be committed: a file left on disk but no longer tracked counts as removed. The baseline content is read as a checkout writes it (`git cat-file --filters`), so content filters apply to both sides. Line ends are compared as records are read: the CR before an LF belongs to no record, so a file that the writer extends with LF after a CRLF checkout, or whose line ends Git converted, still holds its records, while a changed or removed record fails in either line end. Only regular files whose names end in `.jsonl` or `.json` are held, as the full validation reads only those.
@@ -478,6 +490,13 @@ use the same file, source options and bounds for an authorized import.
   - An error after the push still exits `1`, and with `--json` its object on stderr also holds the fields above as far as they are known: `published`, `branch`, `commit` and `pull_request`. `pull_request_unknown: true` means that a lookup or an attempt to open the pull request failed without an answer, so whether the branch has an open pull request is not known. Publishing again is safe in every case: it pushes nothing when the branch already holds the files, and reuses an open pull request.
 
 ### Reporting & Diagnostics (`art report`)
+
+Use the default text to read a report. For scripts and CI, pass `--json`
+and check the [exit code](#5-exit-code-contract) before parsing stdout.
+In a task report, `complete_runs` and `total_runs` count runs. They do
+not measure the share of usage captured. Check `uncertain_coverage`,
+`coverage_warnings` and each run's `completeness` and `gap_reason`.
+A missing total is `null` in JSON and `n/a` in text.
 
 - `art report task <TASK_ID> [--db <PATH>]` — task-level token totals (preserving `n/a` when unknown), model/effort distribution keyed by canonical model ID with `unregistered_models` (architecture section 3.4), logical vs. attempt tool counts, cumulative vs. active union tool time, coverage/completeness, and per-run breakdown. A Run that links several work items counts whole in the report of each of them, never split; `shared_runs` counts those Runs, and each row of `runs` carries `task_ids` and `shared`.
 - `art report summary [--db <PATH>]` — cross-task aggregate counts and model/effort request distribution, keyed by canonical model ID, with `unregistered_models`. Each Run counts once. `total_tasks` counts distinct nonempty work items across Run links and synced PRs.
