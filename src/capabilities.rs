@@ -129,9 +129,9 @@ const SOURCES: &[Source] = &[
         required_args: &["--file"],
         ranges: &[],
         version_source: Some("session.start.data.copilotVersion"),
-        guidance: "Phase 0 inspect-only；只识别 usage/accounting ID 与 assistant message 关联，不读取内容字段。",
+        guidance: "ingest 仅作既有 OTel primary 的 reconciliation；要求 --run，不写 request/usage，也不切换 primary。",
         pending_fields: &[],
-        inspect_only: true,
+        inspect_only: false,
     },
     Source {
         harnesses: &["google/antigravity/desktop"],

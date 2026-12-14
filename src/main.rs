@@ -573,6 +573,17 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 用既有 OTel primary 校验一个 Copilot session journal；不写计量 fact。
+    CopilotSession {
+        #[arg(long)]
+        file: PathBuf,
+        /// 必须显式指定包含或共享该 session 公共 primary/facts 的 Run。
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
     /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
     Antigravity {
         #[arg(long)]
@@ -2641,6 +2652,71 @@ fn ingest_log(
     Ok(())
 }
 
+fn reconcile_copilot_session(
+    file: &Path,
+    run: String,
+    year_month: Option<String>,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let raw =
+        fs::read_to_string(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+    let parsed = copilot_session::parse(&raw).map_err(CliError::Validation)?;
+    let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+    let anchor = parsed.source_anchor().map_err(CliError::Validation)?;
+    let repo = DataRepo::new(&target.root);
+    let txn = repo.begin(
+        RunRef {
+            repo: &target.repo,
+            month: &target.month,
+            run_id: &target.id,
+        },
+        RunOpen::Existing,
+    )?;
+    let mut contents = vec![txn.contents().to_owned()];
+    contents.extend(txn.records_with_anchor(COPILOT_SESSION, anchor.as_str())?);
+    drop(txn);
+
+    let mut existing_events = Vec::new();
+    for contents in &contents {
+        for (index, line) in contents.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event = serde_json::from_str::<EventEnvelope>(line).map_err(|err| {
+                CliError::Validation(format!(
+                    "解析已有 Copilot Run 第 {} 行失败: {err}",
+                    index + 1
+                ))
+            })?;
+            existing_events.push(event);
+        }
+    }
+    let report = parsed
+        .reconcile(&existing_events)
+        .map_err(CliError::Validation)?;
+    if cli.json {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "dry_run": true,
+                "adapter": "copilot-session",
+                "run_id": target.id,
+                "events_written": 0,
+                "reconciliation": report,
+            })
+        );
+    } else if !cli.quiet {
+        println!(
+            "Copilot session reconciliation: {} journal calls, {} matched OTel calls, {} OTel calls without usage",
+            report.journal_calls, report.matched_primary_calls, report.primary_calls_without_usage
+        );
+    }
+    Ok(())
+}
+
 fn handle_ingest(
     action: IngestCommand,
     cwd: &Path,
@@ -2746,6 +2822,12 @@ fn handle_ingest(
             };
             ingest_log(log, (Some(run), year_month, producer_id), cwd, cfg, cli)
         }
+
+        IngestCommand::CopilotSession {
+            file,
+            run,
+            year_month,
+        } => reconcile_copilot_session(&file, run, year_month, cwd, cfg, cli),
 
         IngestCommand::Antigravity {
             file,

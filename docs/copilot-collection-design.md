@@ -80,9 +80,9 @@ source；它们必须归并后由一个 canonical Copilot source 写出唯一事
 
 - 已登记 `github/copilot/desktop`
 - 已登记 `github/copilot/cli`
-- 已增加 `copilot-otel` 显式 OTel ingest 与 `copilot-session` Phase 0 inspect-only reader
+- 已增加 `copilot-otel` 显式 ingest 与 `copilot-session` reconciliation-only reader
 - `src/capabilities.rs` 已列出两种 Copilot observation capability
-- 两个 reader 当前都不生成 `RequestCompleted`、primary registration 或 claim
+- `copilot-otel` 只在显式 ingest 时生成公开事实；`copilot-session` 永不直接计量
 - 已有 `claude_code_otlp` adapter，但它只读取 Claude Code 的 OTLP log records
 - 已有可安装的 `agent-run-tracker` Skill，可由 Copilot App/CLI 发现
 - 写入和 validate 已实施同一 public anchor 只允许一个 source 的保护
@@ -1256,7 +1256,7 @@ response/tool/usage 即使晚于 range upper bound 也沿用原 Run。
   model call span/response；`UNSET + endTime + process.exit.code=0` 可判为成功；
 - 脱敏 fixture 位于 `tests/fixtures/copilot-cli-1.0.125/`；`copilot-otel`
   inspect 只读，显式 ingest 生成 canonical OTel-primary facts；`copilot-session`
-  仍只支持 `ingest inspect`。
+  inspect 只读，ingest 只做 OTel-primary reconciliation。
 
 这只固定了 1.0.125 CLI 的已验证行为，不代替 App、SDK、retry、subagent、abort、
 forwarding、轮转和故障恢复样本。
@@ -1331,12 +1331,12 @@ writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record iden
 - [x] full-session preview/import
 - replay idempotency
 
-当前首版只计模型 request；`execute_tool` 仍作为后续 fixture gate，不从 `invoke_agent`
-汇总推导工具。journal secondary 仍只校验，不自动补字段或补调用。
+当前首版计模型 request 与 verified `execute_tool`；不从 `invoke_agent`
+汇总推导工具。journal secondary 只校验，不自动补字段或补调用。
 
 ### Phase 4：session event 回填
 
-- `session.usage_record`
+- [x] `session.usage_record` 与 OTel primary reconciliation
 - `session.shutdown` reconciliation
 - pending/active tail
 - crash/resume

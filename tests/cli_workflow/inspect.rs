@@ -320,6 +320,29 @@ fn copilot_explicit_otel_ingest_requires_run_and_is_idempotent() {
     assert!(!public.contains("session-fixture-a"));
     assert!(!public.contains("call-fixture-a"));
 
+    let journal = fixture.parent().unwrap().join("session-events.jsonl");
+    let journal_args = [
+        "--json",
+        "--data-repo",
+        data_repo.to_str().unwrap(),
+        "--repo",
+        "demo",
+        "ingest",
+        "copilot-session",
+        "--file",
+        journal.to_str().unwrap(),
+        "--year-month",
+        "2026-12",
+        "--run",
+        run,
+    ];
+    let reconciled = run_art(&root, &config, &journal_args);
+    assert!(reconciled.status.success(), "{reconciled:?}");
+    let reconciliation: Value = serde_json::from_slice(&reconciled.stdout).unwrap();
+    assert_eq!(reconciliation["events_written"], 0);
+    assert_eq!(reconciliation["reconciliation"]["journal_calls"], 1);
+    assert_eq!(reconciliation["reconciliation"]["matched_primary_calls"], 1);
+
     let second_file = root.join("copilot-second-range.jsonl");
     let second = fs::read_to_string(&fixture)
         .unwrap()

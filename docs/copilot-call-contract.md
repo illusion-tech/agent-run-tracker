@@ -794,6 +794,11 @@ record ID、alias/evidence ID 和 unit ID 只保存固定前缀的摘要。`sche
 `rules.rs`、`write.rs`、`catalog.rs`、`store.rs` 和 redaction whitelist 共享同一
 identity/claim 约束；SQLite 只索引公开事实，不是唯一防重状态。
 
+`art ingest copilot-session` 当前只允许 against 已存在的 OTel primary 做
+reconciliation。它读取同一 source anchor 的所有公开 Run facts，要求支持
+generation 的 accounting usage ID 对应 canonical request 或公开 response alias；
+若 secondary 发现未解释调用则拒绝，且命令固定写入 0 个事件。
+
 ## 20. Minimal first release
 
 为控制风险，推荐第一版限制为：
