@@ -592,13 +592,14 @@ fn map_run_status(message: &MessageRow) -> (RunStatus, Option<&'static str>) {
 /// The category of a tool call by its name. No argument is read.
 ///
 /// The name is the registry's effective name. The store keeps only that name
-/// and drops the registry namespace, so the evidence is layered: the
-/// built-in catalog is provable, `opencode_` is OpenCode's own tool-plugin
-/// namespace, and a name in the MCP naming entry `<namespace>_<tool>`
-/// (`McpTool.name`, a single underscore) that is neither records as
-/// `mcp_call`. A custom plugin tool whose own name holds underscores is
-/// indistinguishable from an MCP call and counts as one; the bound is
-/// over-count of `mcp_call`, never under-count of the built-ins.
+/// and drops the registry namespace (`message-updater.ts` writes `id`, `name`,
+/// `state` and `time`), so it holds no evidence of where a call outside the
+/// built-in catalog came from: the official plugin tests register plain
+/// plugin tools named `shell_like` and `plain_typed`, which are
+/// indistinguishable from the MCP naming entry `<namespace>_<tool>`. A call
+/// the store cannot attribute records as `opencode_tool` and keeps its name
+/// as written; nothing is classified as `mcp_call` without source evidence,
+/// and no name shape is guessed to stand for one.
 fn classify_tool_category(name: &str) -> &'static str {
     match name {
         "shell" => "shell_exec",
@@ -608,8 +609,6 @@ fn classify_tool_category(name: &str) -> &'static str {
         "webfetch" | "websearch" => "web_fetch",
         "subagent" | "task" => "subagent_spawn",
         "skill" => "skill_load",
-        _ if name.starts_with("opencode_") => "opencode_tool",
-        _ if name.contains('_') => "mcp_call",
         _ => "opencode_tool",
     }
 }
@@ -669,9 +668,17 @@ fn request_usage(
         gaps.push("missing_usage");
         return Ok((NormalizedUsage::default(), None));
     }
-    let visible = stored[1].1.unwrap_or(0);
-    let reasoning = stored[2].1.unwrap_or(0);
-    let output_tokens = (visible + reasoning > 0).then_some(visible + reasoning);
+    let visible = stored[1].1;
+    let reasoning = stored[2].1;
+    // The total output is the two components summed, provable only when the
+    // message states both: a message that states one of them keeps the total
+    // unknown.
+    let output_tokens = match (visible, reasoning) {
+        (Some(visible), Some(reasoning)) => {
+            (visible + reasoning > 0).then_some(visible + reasoning)
+        }
+        _ => None,
+    };
     let mut raw = Map::new();
     for (name, value) in stored {
         if let Some(value) = value {
@@ -687,7 +694,7 @@ fn request_usage(
         cache_read_input_tokens: None,
         cache_write_input_tokens: None,
         output_tokens,
-        reasoning_output_tokens: (reasoning > 0).then_some(reasoning),
+        reasoning_output_tokens: reasoning.filter(|reasoning| *reasoning > 0),
     };
     usage.validate_subset_invariants().map_err(|err| {
         format!("OpenCode 会话库里消息 `{id}` 的用量自相矛盾：{err} (opencode_usage_mismatch)")
@@ -933,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn a_category_comes_from_the_evidence_layers() {
+    fn a_category_names_the_builtins_and_leaves_the_rest_generic() {
         // The built-in catalog.
         assert_eq!(classify_tool_category("shell"), "shell_exec");
         assert_eq!(classify_tool_category("read"), "file_read");
@@ -947,22 +954,21 @@ mod tests {
         assert_eq!(classify_tool_category("subagent"), "subagent_spawn");
         assert_eq!(classify_tool_category("task"), "subagent_spawn");
         assert_eq!(classify_tool_category("skill"), "skill_load");
-        // The naming entry of the official MCP tests, a single underscore.
-        assert_eq!(classify_tool_category("direct_echo"), "mcp_call");
+        // The store holds no source evidence: the MCP naming entry of the
+        // official tests and the plain plugin tools of the official plugin
+        // tests are indistinguishable, and all of them record generically
+        // with their names kept.
+        assert_eq!(classify_tool_category("direct_echo"), "opencode_tool");
         assert_eq!(
             classify_tool_category("context_7_resolve_library_id"),
-            "mcp_call"
+            "opencode_tool"
         );
-        // OpenCode's own tool-plugin namespace is not an MCP server.
+        assert_eq!(classify_tool_category("shell_like"), "opencode_tool");
+        assert_eq!(classify_tool_category("plain_typed"), "opencode_tool");
         assert_eq!(
             classify_tool_category("opencode_read_mcp_resource"),
             "opencode_tool"
         );
-        assert_eq!(
-            classify_tool_category("opencode_list_mcp_events"),
-            "opencode_tool"
-        );
-        // A name without the namespace shape states no origin.
         assert_eq!(classify_tool_category("webReader"), "opencode_tool");
         assert_eq!(classify_tool_category("question"), "opencode_tool");
     }
@@ -1052,6 +1058,20 @@ mod tests {
         let (usage, _) = request_usage(&message, &mut Vec::new()).unwrap();
         assert_eq!(usage.output_tokens, Some(7));
         assert_eq!(usage.reasoning_output_tokens, None);
+    }
+
+    #[test]
+    fn a_message_that_states_one_output_component_keeps_the_total_unknown() {
+        let mut only_visible = message(Some("stop"), None);
+        only_visible.data["tokens"] = serde_json::json!({"input": 5, "output": 7});
+        let (usage, _) = request_usage(&only_visible, &mut Vec::new()).unwrap();
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.reasoning_output_tokens, None);
+        let mut only_reasoning = message(Some("stop"), None);
+        only_reasoning.data["tokens"] = serde_json::json!({"input": 5, "reasoning": 8});
+        let (usage, _) = request_usage(&only_reasoning, &mut Vec::new()).unwrap();
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.reasoning_output_tokens, Some(8));
     }
 
     #[test]

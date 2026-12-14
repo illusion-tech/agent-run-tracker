@@ -116,9 +116,9 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
         json!({
             "ok": true,
             "dry_run": true,
-            "events": 21,
+            "events": 23,
             "requests": 11,
-            "tools": 10,
+            "tools": 12,
             "child_tools": 0,
             "redaction_violations": [],
             "pending_messages": 1,
@@ -143,7 +143,7 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "adapter": "opencode",
             "run_id": run,
             "producer_id": import["producer_id"],
-            "events_written": 21,
+            "events_written": 23,
             "events_skipped_duplicate": 0,
             "pending_messages": 1,
             "pending_tools": 3,
@@ -166,7 +166,7 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             replay["events_skipped_duplicate"].clone(),
             replay["producer_id"].clone()
         ),
-        (json!(0), json!(21), import["producer_id"].clone())
+        (json!(0), json!(23), import["producer_id"].clone())
     );
     let out = cli.art(&["validate"]);
     assert!(out.status.success(), "{out:?}");
@@ -174,7 +174,7 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
     // and neither the planted text nor the session.
     let text = fs::read_to_string(&file).unwrap();
     assert_eq!(count(&text, r#""event_type":"request_completed""#), 11);
-    assert_eq!(count(&text, r#""event_type":"tool_call_completed""#), 10);
+    assert_eq!(count(&text, r#""event_type":"tool_call_completed""#), 12);
     assert_eq!(
         count(
             &text,
@@ -221,7 +221,7 @@ fn ranges_go_to_adjacent_runs_and_are_collected_once() {
         "--from-seq",
         "30",
     ];
-    assert_eq!(cli.json(&late)["events_written"], 16);
+    assert_eq!(cli.json(&late)["events_written"], 18);
     assert_eq!(cli.json(&early)["events_written"], 0);
     assert_eq!(cli.json(&late)["events_written"], 0);
     // A message and its calls fall in one Run or the other.
@@ -274,7 +274,7 @@ fn finalize_publishes_a_streaming_message_as_it_stands() {
             import["pending_messages"].clone(),
             import["pending_tools"].clone(),
         ),
-        (json!(25), json!(0), json!(0))
+        (json!(27), json!(0), json!(0))
     );
     // The message settled: its settled content is another content under an
     // identity the Run already holds.
@@ -318,7 +318,7 @@ fn a_later_import_publishes_what_was_pending() {
             first["pending_messages"].clone(),
             first["pending_tools"].clone(),
         ),
-        (json!(21), json!(1), json!(3))
+        (json!(23), json!(1), json!(3))
     );
     // The message settles and its running call ends, in the same file.
     let grown = cli.store("store", support::opencode_sql("msg-settled.sql"));
@@ -340,7 +340,7 @@ fn a_later_import_publishes_what_was_pending() {
             later["pending_messages"].clone(),
             later["pending_tools"].clone(),
         ),
-        (json!(3), json!(21), json!(0), json!(1))
+        (json!(3), json!(23), json!(0), json!(1))
     );
     let again = cli.json(&[
         "ingest",
@@ -355,7 +355,7 @@ fn a_later_import_publishes_what_was_pending() {
             again["events_written"].clone(),
             again["events_skipped_duplicate"].clone()
         ),
-        (json!(0), json!(24))
+        (json!(0), json!(26))
     );
     let out = cli.art(&["validate"]);
     assert!(out.status.success(), "{out:?}");

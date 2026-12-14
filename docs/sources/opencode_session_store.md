@@ -167,20 +167,18 @@ nothing.
   is `shell_exec`, `read` is `file_read`, `write`, `edit` and `patch` are
   `file_write`, `grep`, `glob` and `list` are `search`, `webfetch` and
   `websearch` are `web_fetch`, `subagent` and `task` are `subagent_spawn`,
-  and `skill` is `skill_load`. An MCP tool's name is the registry's effective
-  name, `<namespace>_<tool>` with a single underscore
-  (`McpTool.name`, `effectiveName`, OpenCode v2.5.1), such as the
-  `direct_echo` and `context_7_resolve_library_id` of the official tests; a
-  name in that shape that is neither built in nor of OpenCode's own
-  `opencode_` tool namespace records as `mcp_call`. Names of OpenCode's own
-  tool plugins, `opencode_` plus their name, and any other name outside the
-  built-in catalog record as `opencode_tool`. **What the store cannot prove**:
-  the tool item keeps only the effective name and drops the registry
+  and `skill` is `skill_load`. Every other call records as `opencode_tool`
+  and keeps its name as written. **What the store cannot prove**: the tool
+  item keeps only the effective name of the registry and drops the registry
   namespace (`message-updater.ts` writes `id`, `name`, `state` and `time`; no
-  tool record of the measured store carries a namespace), so a custom plugin
-  tool whose own name holds underscores is indistinguishable from an MCP
-  call and is counted as one. The bound is over-count of `mcp_call`, never
-  under-count of the built-ins.
+  tool record of the measured store carries a namespace), so it holds no
+  evidence of where a call outside the built-in catalog came from. The
+  official tests show the ambiguity in both directions: the MCP naming entry
+  `direct_echo` and `context_7_resolve_library_id` (`McpTool.name`, a single
+  underscore) and plain plugin tools named `shell_like` and `plain_typed`
+  are indistinguishable shapes in the store. No call is classified as
+  `mcp_call` without source evidence, and no name shape stands for one; a
+  later source version may classify when the store carries that evidence.
 - **Completion**: the parts of a message settle when the reply completes,
   but a call can outlive it: a message states its `finish` when the model
   stream ends, and its calls run afterwards. A call still `running` or
@@ -289,8 +287,10 @@ requires:
   no start and no end and the gap `missing_timestamp`;
 - a reply whose stream ended long before its tool did to publish the
   request latency the stream states, not the step;
-- the MCP naming entry `direct_echo` and `context_7_resolve_library_id` to
-  record as `mcp_call`, `opencode_read_mcp_resource` as `opencode_tool`, and
+- the real names of the official MCP tests (`direct_echo`,
+  `context_7_resolve_library_id`) and of the official plugin tests
+  (`shell_like`, `plain_typed`) to keep their names and record as
+  `opencode_tool`, with no name shape guessed to stand for an MCP call, and
   a built-in name as its own category;
 - a forked session with a copied plain-text history and a copied tool
   history to publish none of the copies and every message the fork added,

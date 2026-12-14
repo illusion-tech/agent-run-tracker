@@ -223,10 +223,10 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     let parsed = selected(&fixture.store, OcFilter::default());
     let events = &parsed.events;
 
-    // Eleven requests and ten calls of the selected session. The streaming
-    // message holds a request and two calls back, a settled message holds
-    // one call back, and the other sessions are never read.
-    assert_eq!(events.len(), 21);
+    // Eleven requests and twelve calls of the selected session. The
+    // streaming message holds a request and two calls back, a settled
+    // message holds one call back, and the other sessions are never read.
+    assert_eq!(events.len(), 23);
     assert_eq!(
         ids(events),
         [
@@ -251,6 +251,8 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             "call_fix_mcp_ctx",
             "call_fix_plugin_own",
             "call_fix_custom_plain",
+            "call_fix_plugin_shell_like",
+            "call_fix_plugin_plain_typed",
         ]
     );
     assert_eq!(
@@ -553,26 +555,33 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     assert_eq!((notime.started_at_ms, notime.ended_at_ms), (None, None));
     assert_eq!(gaps_of(notime.provenance), Some("missing_timestamp"));
 
-    // Coverage proof: the real names of the official MCP tests record as
-    // `mcp_call`, OpenCode's own tool-plugin namespace does not, and a name
-    // without the namespace shape states no origin.
-    for (native_id, name, category) in [
-        ("call_fix_mcp_direct", "direct_echo", "mcp_call"),
-        (
-            "call_fix_mcp_ctx",
-            "context_7_resolve_library_id",
-            "mcp_call",
-        ),
-        (
-            "call_fix_plugin_own",
-            "opencode_read_mcp_resource",
-            "opencode_tool",
-        ),
-        ("call_fix_custom_plain", "webReader", "opencode_tool"),
+    // Coverage proof: the real names of the official MCP tests and of the
+    // official plugin tests keep their names and record generically: the
+    // store holds no source evidence, so nothing is classified as MCP.
+    for native_id in [
+        "call_fix_mcp_direct",
+        "call_fix_mcp_ctx",
+        "call_fix_plugin_own",
+        "call_fix_custom_plain",
+        "call_fix_plugin_shell_like",
+        "call_fix_plugin_plain_typed",
     ] {
         let tool = tool_of(events, native_id);
-        assert_eq!((tool.name, tool.category), (name, category), "{native_id}");
+        assert_eq!(tool.category, "opencode_tool", "{native_id}");
     }
+    assert_eq!(tool_of(events, "call_fix_mcp_direct").name, "direct_echo");
+    assert_eq!(
+        tool_of(events, "call_fix_mcp_ctx").name,
+        "context_7_resolve_library_id"
+    );
+    assert_eq!(
+        tool_of(events, "call_fix_plugin_shell_like").name,
+        "shell_like"
+    );
+    assert_eq!(
+        tool_of(events, "call_fix_plugin_plain_typed").name,
+        "plain_typed"
+    );
 
     // The records pass the rule set of the data repository, and a replay of
     // the same range writes nothing.
@@ -586,11 +595,11 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     )
     .unwrap();
     let first = append(&root, "demo", &run_id, events).unwrap();
-    assert_eq!((first.written, first.skipped_duplicates), (21, 0));
+    assert_eq!((first.written, first.skipped_duplicates), (23, 0));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let again = append(&root, "demo", &run_id, events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 21));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 23));
     let _ = fs::remove_dir_all(&root);
 
     // The Run's totals are lower bounds: the store does not prove that it
@@ -599,7 +608,7 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[started(&run_id), linked(&run_id, work)])
         .unwrap();
-    assert_eq!(db.ingest_events(events).unwrap(), 21);
+    assert_eq!(db.ingest_events(events).unwrap(), 23);
     assert_eq!(db.ingest_events(events).unwrap(), 0);
     let summary = db.task_summary(work).unwrap();
     assert_eq!((summary.input_tokens, summary.output_tokens), (None, None));
@@ -610,10 +619,10 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
         ),
         (None, Some(1_165))
     );
-    assert_eq!(summary.tool_logical_calls, 10);
-    // Nine calls state where they ran: 600 + 100 + 500 + 100 + 119,900 + 50 × 4.
-    assert_eq!(summary.tool_cumulative_time_ms, 121_400);
-    assert_eq!(summary.tool_active_time_ms, 121_400);
+    assert_eq!(summary.tool_logical_calls, 12);
+    // Eleven calls state where they ran: 600 + 100 + 500 + 100 + 119,900 + 50 × 6.
+    assert_eq!(summary.tool_cumulative_time_ms, 121_500);
+    assert_eq!(summary.tool_active_time_ms, 121_500);
     assert!(
         summary
             .coverage_warnings
@@ -705,7 +714,7 @@ fn opencode_a_fork_publishes_no_copied_history() {
     append(&root, "demo", &run(8), &[started(&run(8))]).unwrap();
     append(&root, "demo", &run(9), &[started(&run(9))]).unwrap();
     let written = append(&root, "demo", &run(8), &parent.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (21, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (23, 0));
     let written = append(&root, "demo", &run(9), &fork.events).unwrap();
     assert_eq!((written.written, written.skipped_duplicates), (2, 0));
     let report = validate_data_repo(&root).unwrap();
@@ -721,7 +730,7 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     let fixture = Fixture::new("pending");
     let run_id = run(3);
     let base = selected_for(&run_id, &fixture.store, OcFilter::default());
-    assert_eq!(base.events.len(), 21);
+    assert_eq!(base.events.len(), 23);
     assert_eq!(
         (
             base.diagnostics.pending_messages,
@@ -738,7 +747,7 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     // import of the same range publishes them, and a replay writes nothing.
     let settled = fixture.variant("msg-settled", opencode_sql("msg-settled.sql"));
     let grown = selected_for(&run_id, &settled, OcFilter::default());
-    assert_eq!(grown.events.len(), 24);
+    assert_eq!(grown.events.len(), 26);
     assert_eq!(
         (
             grown.diagnostics.pending_messages,
@@ -765,11 +774,11 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     let root = temp("opencode-settle");
     append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
     let written = append(&root, "demo", &run_id, &base.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (21, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (23, 0));
     let more = append(&root, "demo", &run_id, &grown.events).unwrap();
-    assert_eq!((more.written, more.skipped_duplicates), (3, 21));
+    assert_eq!((more.written, more.skipped_duplicates), (3, 23));
     let again = append(&root, "demo", &run_id, &grown.events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 24));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 26));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let _ = fs::remove_dir_all(&root);
@@ -779,7 +788,7 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     // it has ended.
     let ended = fixture.variant("call-ended", opencode_sql("call-ended.sql"));
     let complete = selected_for(&run_id, &ended, OcFilter::default());
-    assert_eq!(complete.events.len(), 22);
+    assert_eq!(complete.events.len(), 24);
     assert_eq!(complete.diagnostics.pending_tools, 2);
     let tool = tool_of(&complete.events, "call_fix_tool_pending2");
     assert_eq!(tool.status, ToolStatus::Succeeded);
@@ -804,7 +813,7 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
             ..OcFilter::default()
         },
     );
-    assert_eq!(finalized.events.len(), 25);
+    assert_eq!(finalized.events.len(), 27);
     assert_eq!(
         (
             finalized.diagnostics.pending_messages,
@@ -843,9 +852,9 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
     let root = temp("opencode-finalize");
     append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
     let written = append(&root, "demo", &run_id, &finalized.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (25, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (27, 0));
     let again = append(&root, "demo", &run_id, &finalized.events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 25));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 27));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 
@@ -919,6 +928,8 @@ fn opencode_bounds_select_whole_messages_by_seq() {
             "call_fix_mcp_ctx",
             "call_fix_plugin_own",
             "call_fix_custom_plain",
+            "call_fix_plugin_shell_like",
+            "call_fix_plugin_plain_typed",
         ]
     );
 
@@ -943,7 +954,7 @@ fn opencode_bounds_select_whole_messages_by_seq() {
     let written = append(&root, "demo", &run_early, &early.events).unwrap();
     assert_eq!((written.written, written.skipped_duplicates), (5, 0));
     let written = append(&root, "demo", &run_late, &late.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (16, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (18, 0));
     let again = append(&root, "demo", &run_early, &early.events).unwrap();
     assert_eq!(again.written, 0);
     let again = append(&root, "demo", &run_late, &late.events).unwrap();
