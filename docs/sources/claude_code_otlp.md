@@ -183,6 +183,11 @@ show the same agreement before the source supports it.
 
 ## Ranges
 
+[Preview](../cli-design.md#preview-identity-and-selection) takes
+`app.version` and the request bounds from selected API events. It uses
+`event.timestamp` directly, without subtracting the reported duration.
+Standalone tools contribute no model or request time.
+
 `--since-ms` and `--until-ms` apply as for every source ([Range
 import](ranges.md)). The unit is a request with every tool whose
 `request_id` names it. Its start point is the request's `event.timestamp`.

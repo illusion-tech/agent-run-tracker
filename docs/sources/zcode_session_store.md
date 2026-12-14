@@ -277,6 +277,11 @@ engines 0.16.3 to 0.18.4, with request rows from 2026-10-14 on.
 
 ## Ranges
 
+[Preview](../cli-design.md#preview-identity-and-selection) reads the
+selected session's `session.version`. The first and last turn bounds use
+the start of each unit that publishes records. For a standalone row or
+a finalized open turn that is the earliest row time.
+
 `art ingest zcode` and `art ingest inspect zcode` take the bounds of
 [Range import](ranges.md). Preview and import apply them alike. The unit is
 a turn.

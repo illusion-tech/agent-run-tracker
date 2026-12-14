@@ -1,0 +1,195 @@
+//! A read-only projection of the records the source selected for import.
+use std::collections::BTreeMap;
+
+use agent_run_tracker::adapters::{codex, preview::Evidence};
+use agent_run_tracker::identity::{
+    ANTIGRAVITY, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_DESKTOP, MCODE_SESSION, OPENCODE_SESSION,
+    RecordKey, ZCODE_SESSION,
+};
+use agent_run_tracker::model;
+use agent_run_tracker::schema::{EventEnvelope, EventPayload, MetricScope};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{Selection, SourceLog, capabilities};
+
+#[derive(Serialize)]
+struct Observed<'a> {
+    raw_model_id: Option<&'a str>,
+    canonical_id: Option<String>,
+    registered: bool,
+    requests: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct Identity<'a> {
+    source: Option<&'static str>,
+    registry_version: &'static str,
+    harness_version: Option<String>,
+    version_reason: Option<&'static str>,
+    observed_models: Vec<Observed<'a>>,
+    unattributed_requests: usize,
+}
+
+pub(super) struct Report<'a> {
+    pub identity: Identity<'a>,
+    pub range: Value,
+}
+
+impl Report<'_> {
+    pub fn request_count(&self) -> usize {
+        self.identity.unattributed_requests
+            + self
+                .identity
+                .observed_models
+                .iter()
+                .map(|m| m.requests)
+                .sum::<usize>()
+    }
+
+    pub fn print(&self) {
+        let id = &self.identity;
+        if let Some(version) = &id.harness_version {
+            println!("  harness version : {version}");
+        } else {
+            println!(
+                "  harness version : unknown ({})",
+                id.version_reason.unwrap_or("missing")
+            );
+        }
+        for model in &id.observed_models {
+            println!(
+                "  model     : {} -> {} ({} requests)",
+                model.raw_model_id.unwrap_or("[withheld]"),
+                model.canonical_id.as_deref().unwrap_or("unregistered"),
+                model.requests
+            );
+        }
+        println!("  unattributed requests : {}", id.unattributed_requests);
+        println!("  range     : {}", self.range);
+    }
+}
+
+pub(super) fn describe<'a>(
+    log: &SourceLog<'_>,
+    codex: Option<&codex::Diagnostics>,
+    events: &'a [EventEnvelope],
+    mut evidence: Evidence,
+    redaction_passed: bool,
+) -> Report<'a> {
+    let format = capabilities::preview_format(log.adapter, codex.and_then(|diag| diag.source));
+    let source = format.map(|(source, _)| source);
+    let unit = format.and_then(|(_, unit)| unit);
+    let version = if redaction_passed {
+        evidence.version()
+    } else {
+        Err("redaction")
+    };
+    let harness_version = version.ok().map(str::to_owned);
+    let version_reason = version.err();
+    let mut groups = BTreeMap::new();
+    let mut unattributed_requests = 0;
+    for event in events {
+        let EventPayload::RequestCompleted {
+            raw_model_id,
+            started_at_ms,
+            provenance,
+            ..
+        } = &event.payload
+        else {
+            continue;
+        };
+        let origin = provenance.source.as_str();
+        // A Desktop usage summary uses the request envelope, but describes
+        // the Run. A context model on that envelope is not an observation.
+        if origin == CODEX_DESKTOP && provenance.scope == MetricScope::RunSelf {
+            continue;
+        }
+        if matches!(origin, MCODE_SESSION | ANTIGRAVITY) {
+            evidence.time(*started_at_ms);
+        }
+        if origin == ANTIGRAVITY
+            && let Ok(RecordKey::Antigravity { step, .. }) =
+                RecordKey::decode(&event.ingest_event_id)
+        {
+            evidence.position(step);
+        }
+        let raw = raw_model_id.as_str();
+        if !redaction_passed
+            || raw.trim().is_empty()
+            || raw.trim().eq_ignore_ascii_case(model::UNKNOWN)
+        {
+            unattributed_requests += 1;
+            continue;
+        }
+        let resolved = model::canonical(origin, raw);
+        // Free-form unknown names can be prompts or native IDs even when
+        // public-event redaction finds no credential or absolute path.
+        let visible =
+            resolved.registered && raw == raw.trim() && !raw.chars().any(char::is_control);
+        let raw_model_id = visible.then_some(raw);
+        let canonical_id = resolved.registered.then_some(resolved.id);
+        let key = (raw_model_id, canonical_id.clone());
+        groups
+            .entry(key)
+            .or_insert(Observed {
+                raw_model_id,
+                canonical_id,
+                registered: resolved.registered,
+                requests: 0,
+            })
+            .requests += 1;
+    }
+    Report {
+        identity: Identity {
+            source,
+            registry_version: agent_run_registry::VERSION,
+            harness_version,
+            version_reason,
+            observed_models: groups.into_values().collect(),
+            unattributed_requests,
+        },
+        range: bounds(&log.selection, source, unit, &evidence),
+    }
+}
+
+fn bounds(
+    selection: &Selection,
+    source: Option<&str>,
+    unit: Option<&str>,
+    evidence: &Evidence,
+) -> Value {
+    let mut requested = json!({
+        "since_ms": selection.since_ms, "until_ms": selection.until_ms,
+        "from_ordinal": selection.from_ordinal, "to_ordinal": selection.to_ordinal,
+        "from_step": selection.from_step, "to_step": selection.to_step,
+        "from_seq": selection.from_seq, "to_seq": selection.to_seq,
+    });
+    if let Some(fields) = requested.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    let mut range = json!({
+        "unit": unit, "inclusive": unit.map(|_| true), "requested": requested,
+    });
+    let position = match source {
+        Some(CODEX_DESKTOP) => Some("ordinal"),
+        Some(OPENCODE_SESSION) => Some("seq"),
+        Some(ANTIGRAVITY) => Some("step"),
+        _ => None,
+    };
+    if let Some(key) = position {
+        range[format!("first_{key}")] = json!(evidence.positions.map(|(first, _)| first));
+        range[format!("last_{key}")] = json!(evidence.positions.map(|(_, last)| last));
+    }
+    let time = match source {
+        Some(MCODE_SESSION | CLAUDE_TRANSCRIPT | CLAUDE_OTLP | ANTIGRAVITY) => Some("request"),
+        Some(ZCODE_SESSION) => Some("turn"),
+        _ => None,
+    };
+    if let Some(key) = time {
+        range[format!("first_{key}_at_ms")] = json!(evidence.times.map(|(first, _)| first));
+        range[format!("last_{key}_at_ms")] = json!(evidence.times.map(|(_, last)| last));
+        range["missing_times"] = json!(evidence.missing_times);
+    }
+    range
+}

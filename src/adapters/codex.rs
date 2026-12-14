@@ -136,6 +136,8 @@ pub(crate) fn source_anchor(provenance: &Provenance) -> &str {
 /// Non-sensitive diagnostics shared by preview and import.
 #[derive(Debug, Default, Serialize)]
 pub struct Diagnostics {
+    #[serde(skip)]
+    pub preview: super::preview::Evidence,
     pub source: Option<&'static str>,
     pub first_ordinal: Option<u64>,
     pub last_ordinal: Option<u64>,

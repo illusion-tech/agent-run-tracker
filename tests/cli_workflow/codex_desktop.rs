@@ -189,7 +189,7 @@ fn desktop_response_and_its_snapshot_count_once_on_import_and_rebuild() {
 fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_arrive_later() {
     let test = Desktop::new();
     // Every private value is synthetic, including all native join keys.
-    let prefix = r#"{"ordinal":7,"type":"session_meta","payload":{"id":"SECRET-session","account":"SECRET-account","cwd":"/tmp/SECRET-work"}}
+    let prefix = r#"{"ordinal":7,"type":"session_meta","payload":{"id":"SECRET-session","cli_version":"0.151.2","account":"SECRET-account","cwd":"/tmp/SECRET-work"}}
 {"ordinal":8,"type":"turn_context","payload":{"turn_id":"SECRET-turn","model":"gpt-demo","effort":"low","cwd":"C:\\SECRET-work"}}
 {"ordinal":9,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"cached_input_tokens":10,"output_tokens":20,"reasoning_output_tokens":5}}}}
 {"ordinal":10,"type":"response_item","payload":{"type":"function_call","call_id":"SECRET-old","name":"unselected"}}
@@ -210,6 +210,11 @@ fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_ar
     assert_eq!(initial["pending_tools"], 2);
     assert_eq!(initial["incomplete_tail"], true);
     assert_eq!(initial["last_ordinal"], 18);
+    assert_eq!(initial["first_ordinal"], 7);
+    assert_eq!(initial["identity"]["harness_version"], "0.151.2");
+    assert_eq!(initial["range"]["first_ordinal"], 11);
+    assert_eq!(initial["range"]["last_ordinal"], 18);
+    assert!(!initial.to_string().contains("SECRET"));
     let written = test.json(&import);
     assert_eq!(written["events_written"], 3);
     assert_eq!(written["pending_tools"], 2);
@@ -497,6 +502,13 @@ fn a_fresh_session_counts_the_uncovered_part_of_its_first_snapshot() {
     assert_eq!(partial["observed_output_tokens"], 3);
     let summary = test.json(&options(INSPECT, &["--from-ordinal", "2"]));
     assert_eq!(summary["usage_summaries"], 1);
+    assert_eq!(summary["requests"], 0);
+    assert_eq!(summary["identity"]["unattributed_requests"], 0);
+    assert_eq!(
+        summary["identity"]["observed_models"],
+        serde_json::json!([])
+    );
+    assert_eq!(summary["range"]["first_ordinal"], 2);
     assert!(
         !summary["gap_reasons"]
             .to_string()

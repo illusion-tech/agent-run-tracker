@@ -167,6 +167,21 @@ const SOURCES: &[Source] = &[
     },
 ];
 
+/// The format must be detected by the reader when an adapter accepts more
+/// than one. An empty Codex log has no known format.
+pub(super) fn preview_format(
+    adapter: CliAdapterKind,
+    detected: Option<&str>,
+) -> Option<(&'static str, Option<&'static str>)> {
+    SOURCES
+        .iter()
+        .find(|s| {
+            s.adapter == adapter.name()
+                && (!matches!(adapter, CliAdapterKind::Codex) || detected == Some(s.source))
+        })
+        .map(|s| (s.source, s.ranges.first().map(|r| r.unit)))
+}
+
 pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> {
     let registry = agent_run_registry::harnesses().map_err(|e| CliError::Runtime(e.to_string()))?;
     let mut report = json!({

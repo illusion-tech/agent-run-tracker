@@ -1,0 +1,215 @@
+//! Observe only what an import would publish from the same selection.
+use std::fs;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::{declare_datasets, init_empty_repo, run_art, temp_dir};
+
+fn json_at(root: &Path, args: &[&str]) -> Value {
+    let out = run_art(
+        root,
+        &root.join("config.json"),
+        &[&["--json"][..], args].concat(),
+    );
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+const MCODE: &[&str] = &["ingest", "inspect", "mcode", "--file", "messages.jsonl"];
+
+fn message(at: i64, name: Option<&str>) -> String {
+    json!({"message_id":format!("msg_{at}"), "turn_id":"t", "message":{
+        "role":"assistant", "timestamp":at, "model":name, "api":"test-protocol",
+        "responseId":format!("resp_{at}"), "stopReason":"stop",
+        "content":[{"type":"text","text":"private prompt"}]
+    }})
+    .to_string()
+}
+
+#[test]
+fn mcode_range_includes_both_endpoints_and_keeps_late_tool_results() {
+    let root = temp_dir("inspect-mcode");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode-session");
+    fs::copy(fixture.join("manifest.json"), root.join("manifest.json")).unwrap();
+    let source = fs::read_to_string(fixture.join("messages.jsonl")).unwrap();
+    let input = format!(
+        "{}\n{}\n{{\"unfinished\":",
+        message(1, Some("gpt-5.4")),
+        source
+    );
+    fs::write(root.join("messages.jsonl"), &input).unwrap();
+    let bounds = ["--since-ms", "1767225601000", "--until-ms", "1767225621000"];
+    let dry = json_at(&root, &[MCODE, &bounds].concat());
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["requests"], 2);
+    assert_eq!(dry["tools"], 3);
+    assert_eq!(dry["pending_tools"], 0);
+    assert_eq!(dry["incomplete_tail"], true);
+    assert_eq!(
+        dry["identity"],
+        json!({
+            "source":"minimax_code_session_jsonl", "registry_version":agent_run_registry::VERSION,
+            "harness_version":null, "version_reason":"missing", "unattributed_requests":0,
+            "observed_models":[{"raw_model_id":"MiniMax-M4","canonical_id":"minimax/MiniMax-M4","registered":true,"requests":2}]
+        })
+    );
+    assert_eq!(
+        dry["range"],
+        json!({
+            "unit":"request", "inclusive":true, "missing_times":0,
+            "requested":{"since_ms":1_767_225_601_000_i64,"until_ms":1_767_225_621_000_i64},
+            "first_request_at_ms":1_767_225_601_000_i64, "last_request_at_ms":1_767_225_621_000_i64
+        })
+    );
+    assert!(!dry.to_string().contains("mvs_"));
+    let empty = json_at(
+        &root,
+        &[
+            MCODE,
+            &["--since-ms", "1767225621001", "--until-ms", "1767225649999"],
+        ]
+        .concat(),
+    );
+    assert_eq!(empty["requests"], 0);
+    assert_eq!(empty["identity"]["observed_models"], json!([]));
+    assert_eq!(empty["range"]["first_request_at_ms"], Value::Null);
+    assert_eq!(empty["range"]["last_request_at_ms"], Value::Null);
+    let tail = json_at(&root, &[MCODE, &["--since-ms", "1767225650000"]].concat());
+    assert_eq!(tail["pending_tools"], 1);
+    assert_eq!(tail["requests"], 1);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.join("messages.jsonl")).unwrap(),
+        input
+    );
+
+    init_empty_repo(&root);
+    declare_datasets(&root.join("data"));
+    let opts = &["--data-repo", "data", "--repo", "demo"][..];
+    json_at(
+        &root,
+        &[
+            opts,
+            &[
+                "run",
+                "start",
+                "--task",
+                "gh:illusion-tech/demo#1",
+                "--harness",
+                "minimax/minimax-code/desktop",
+            ],
+        ]
+        .concat(),
+    );
+    let imported = json_at(
+        &root,
+        &[
+            opts,
+            &["ingest", "mcode", "--file", "messages.jsonl"],
+            &bounds,
+        ]
+        .concat(),
+    );
+    assert_eq!(imported["events_written"], dry["events"]);
+    assert_eq!(imported["incomplete_tail"], dry["incomplete_tail"]);
+    assert!(imported.get("identity").is_none() && imported.get("range").is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn group_by_observed_spelling_and_account_for_unknown_and_missing_models() {
+    let root = temp_dir("inspect-models");
+    let input = [
+        message(3, Some("MiniMax-M4")),
+        message(2, Some("minimax/MiniMax-M4")),
+        message(4, Some("gpt-5.4")),
+        message(1, None),
+        message(6, Some("gpt-99-unknown")),
+        message(5, Some("mvs_private_session")),
+        message(7, Some("private prompt --private-arg")),
+    ]
+    .join("\n");
+    fs::write(root.join("messages.jsonl"), input).unwrap();
+    let dry = json_at(&root, MCODE);
+    assert_eq!(dry["requests"], 7);
+    assert_eq!(dry["range"]["first_request_at_ms"], 1);
+    assert_eq!(dry["range"]["last_request_at_ms"], 7);
+    assert_eq!(dry["identity"]["unattributed_requests"], 1);
+    assert_eq!(
+        dry["identity"]["observed_models"],
+        json!([
+            {"raw_model_id":null, "canonical_id":null,"registered":false,"requests":3},
+            {"raw_model_id":"MiniMax-M4","canonical_id":"minimax/MiniMax-M4","registered":true,"requests":1},
+            {"raw_model_id":"gpt-5.4","canonical_id":"openai/gpt-5.4","registered":true,"requests":1},
+            {"raw_model_id":"minimax/MiniMax-M4","canonical_id":"minimax/MiniMax-M4","registered":true,"requests":1}
+        ])
+    );
+    let human = run_art(&root, &root.join("config.json"), MCODE);
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("MiniMax-M4 -> minimax/MiniMax-M4"));
+    for secret in ["private", "mvs_", "test-protocol", "gpt-99-unknown"] {
+        assert!(!dry.to_string().contains(secret) && !text.contains(secret));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn redaction_failure_suppresses_identity_and_unsafe_versions_are_never_echoed() {
+    let root = temp_dir("inspect-redaction");
+    let config = root.join("config.json");
+    let bad = [
+        message(1, Some("MiniMax-M4")),
+        message(2, Some("/home/private/command")),
+    ]
+    .join("\n");
+    fs::write(root.join("messages.jsonl"), bad).unwrap();
+    let out = run_art(&root, &config, &[&["--json"][..], MCODE].concat());
+    assert_eq!(out.status.code(), Some(2));
+    let dry: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!dry["redaction_violations"].as_array().unwrap().is_empty());
+    assert_eq!(dry["identity"]["observed_models"], json!([]));
+    assert_eq!(dry["identity"]["version_reason"], "redaction");
+    assert!(!dry.to_string().contains("private"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private"));
+    for version in [json!("1.2.3+private"), json!({"path":"/home/private"})] {
+        let log =
+            json!({"type":"session_meta", "payload":{"id":"private_id","cli_version":version}});
+        fs::write(root.join("session.jsonl"), log.to_string()).unwrap();
+        let preview = json_at(
+            &root,
+            &["ingest", "inspect", "codex", "--file", "session.jsonl"],
+        );
+        assert_eq!(preview["identity"]["version_reason"], "invalid");
+        assert_eq!(preview["identity"]["harness_version"], Value::Null);
+        assert!(!preview.to_string().contains("private"));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn otlp_uses_the_event_timestamp_even_when_a_duration_is_available() {
+    let root = temp_dir("inspect-otel");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude_code_otel/session.otlp.jsonl");
+    let dry = json_at(
+        &root,
+        &[
+            "ingest",
+            "inspect",
+            "claude-code-otel",
+            "--file",
+            fixture.to_str().unwrap(),
+            "--since-ms",
+            "1796925939666",
+            "--until-ms",
+            "1796925939666",
+        ],
+    );
+    assert_eq!(dry["requests"], 1);
+    assert_eq!(dry["identity"]["harness_version"], "2.1.340");
+    assert_eq!(dry["range"]["first_request_at_ms"], 1_796_925_939_666_i64);
+    assert_eq!(dry["range"]["last_request_at_ms"], 1_796_925_939_666_i64);
+    let _ = fs::remove_dir_all(root);
+}

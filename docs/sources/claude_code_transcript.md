@@ -170,6 +170,11 @@ declares.
 
 ## Range import
 
+[Preview](../cli-design.md#preview-identity-and-selection) uses the same
+start point for its request bounds. It checks `version` across the attempt
+and message records of each published request. Conflicting versions give
+a null engine version. Out-of-range and pending requests add no evidence.
+
 `art ingest claude-code` and `art ingest inspect claude-code` take the
 bounds of [Range import](ranges.md). Preview and import apply them alike.
 

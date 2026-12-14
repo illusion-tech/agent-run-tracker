@@ -8,6 +8,12 @@ art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordin
 art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
+[Preview](../cli-design.md#preview-identity-and-selection) reports
+`session_meta.payload.cli_version` when consistent. The top-level ordinals
+describe the entire log. The ordinals under `range` describe only complete
+lines inside the selection, including context. Usage summaries add no
+requests to `identity.observed_models`.
+
 Use one private session file, including its earlier records. Both bounds are
 inclusive. Without bounds the entire session is eligible. Save disjoint
 ranges for separate Runs. Positions come from strictly increasing `ordinal`

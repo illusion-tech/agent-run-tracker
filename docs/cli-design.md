@@ -384,6 +384,55 @@ Every import:
 - A Run file with events of an earlier `schema_version` fails with `unsupported_schema_version` before any write and in `sync rebuild`. Convert v2 records as [architecture section 6.7](architecture.md#67-schema-version-and-existing-data) describes; collect a v1 Run again from its private log.
 - Adapter input problems (missing or contradicting anchors, a missing `--execution-id`, unparsable records) exit `2` with `kind = validation`; unreadable files exit `1` with `kind = runtime`.
 
+#### Preview identity and selection
+
+```sh
+art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
+```
+
+The preview reports what the same import would offer for writing, before
+duplicate and ownership checks. It opens no Run and changes no stored
+event. It cannot decide which model a commit should declare.
+
+- `identity.source` identifies the detected format. An empty Codex file can
+  leave it unknown. `registry_version` identifies the bundled registry.
+- `identity.observed_models` groups requests by the spelling observed in
+  the log. [Report rules](architecture.md#34-model-ids-modelrs) resolve
+  `canonical_id`. For example, `MiniMax-M4` and `minimax/MiniMax-M4` stay in
+  separate rows with the same registered ID. Here `registered` describes
+  the resolved ID. Check a declaration with `registry check`.
+- Unknown or ambiguous names can contain arbitrary private text. They
+  share a row with both IDs null and `registered: false`. The original log
+  and import keep their spelling. Only registry-backed spellings without
+  surrounding whitespace or control characters can be displayed.
+  Missing names and the `unknown` sentinel count toward
+  `identity.unattributed_requests`. Add this number to the rows' `requests`
+  to recover the top-level request count. Tools, pending requests and
+  Desktop usage summaries contribute nothing to that count.
+- `identity.harness_version` is an observed three-part numeric engine
+  version. When null, `version_reason` is `missing` (no evidence),
+  `conflict` (different versions), `invalid` (unsafe or unsupported text)
+  or `redaction` (a public-event check failed). A redaction failure also
+  withholds every model and counts all requests as unattributed. Existing
+  source checks still reject logs that require a missing or unsupported
+  engine. Session-level evidence may be available even for an empty range.
+- `range.requested` holds only supplied bounds. `unit` names the source's
+  selection unit. Bounds are inclusive where supported. The corresponding
+  `first_*` and `last_*` fields are the minimum and maximum observed
+  positions, null when empty. Time fields use Unix milliseconds, with
+  `missing_times` counting units that have no usable timestamp.
+
+| Source | Actual bounds in `range` | Version evidence |
+|---|---|---|
+| Codex CLI | Whole execution, null unit and inclusivity | None |
+| Codex Desktop | `first_ordinal`, `last_ordinal` of selected complete log records | Session metadata `payload.cli_version` |
+| Claude Code transcript | `first_request_at_ms`, `last_request_at_ms` from the attempt, or the first message record when there is no attempt | `version` on the selected requests' records |
+| Claude Code OTLP | Request bounds from `api_request` event timestamps | Selected events' `app.version` |
+| MiniMax Code | Request bounds from `message.timestamp` | None |
+| Antigravity | `first_step`, `last_step` and request bounds from published planner responses | None |
+| ZCode | `first_turn_at_ms`, `last_turn_at_ms` from published units | `session.version` |
+| OpenCode | `first_seq`, `last_seq` of published assistant messages | `session_v2.version` |
+
 ### Synchronization (`art sync`)
 
 - `art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>] [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]`

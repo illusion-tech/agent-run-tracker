@@ -222,6 +222,10 @@ The fork rule rests on the official copy implementation
 
 ## Ranges
 
+[Preview](../cli-design.md#preview-identity-and-selection) reads the
+selected session's `session_v2.version`. Its `range.first_seq` and
+`range.last_seq` exclude copied history and messages still pending.
+
 `art ingest opencode` and `art ingest inspect opencode` take the bounds of
 [Range import](ranges.md). Preview and import apply them alike. The unit is
 a message.

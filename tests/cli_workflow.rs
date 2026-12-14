@@ -18,6 +18,8 @@ mod active_run;
 mod claude_range;
 #[path = "cli_workflow/codex_desktop.rs"]
 mod codex_desktop;
+#[path = "cli_workflow/inspect.rs"]
+mod inspect;
 #[path = "cli_workflow/opencode.rs"]
 mod opencode;
 #[path = "cli_workflow/pr_rework.rs"]
@@ -233,6 +235,15 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     assert_eq!(inspect_json["dry_run"], true);
     assert_eq!(inspect_json["requests"], 1);
     assert_eq!(inspect_json["tools"], 1);
+    assert_eq!(inspect_json["identity"]["source"], "codex_cli_jsonl");
+    assert_eq!(
+        inspect_json["identity"]["observed_models"][0]["canonical_id"],
+        "openai/gpt-5.4"
+    );
+    assert_eq!(
+        inspect_json["range"],
+        serde_json::json!({"unit":null,"inclusive":null,"requested":{}})
+    );
 
     // 6. art ingest codex (uses active run automatically)
     let out = run_art(
@@ -1397,6 +1408,16 @@ fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
     assert_eq!(inspect_json["ok"], true);
     assert_eq!(inspect_json["requests"], 1);
     assert_eq!(inspect_json["tools"], 2);
+    assert_eq!(inspect_json["range"]["first_step"], 1);
+    assert_eq!(inspect_json["range"]["last_step"], 1);
+    assert_eq!(
+        inspect_json["range"]["first_request_at_ms"],
+        1_796_351_970_000_i64
+    );
+    assert_eq!(
+        inspect_json["identity"]["observed_models"][0]["canonical_id"],
+        "google/gemini-4-neon"
+    );
 
     // 2. Start run with google/antigravity/desktop
     let out = run_art(
