@@ -323,6 +323,29 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 ### Log Ingestion (`art ingest`)
 
+```sh
+art --json ingest capabilities --harness minimax/minimax-code/desktop
+```
+
+Use the exact registered ID of the main surface. This read-only command
+needs no configuration, repository, installed harness, credentials or log.
+It reports `art_version`, `registry_version`, `harness_id` and `supported`.
+An unregistered ID exits 2 with strict candidates. A registered surface
+without a matching source exits 0 with `supported: false` and empty
+`sources`. A registry load error exits 1.
+
+Each entry of `sources` names the adapter, source format, required flags
+and inclusive range selectors. An empty `ranges` means the format has no
+range selector. Read `guidance` for conditional requirements such as a
+session anchor. Check the actual export before choosing a source. In
+particular, choose one Claude Code export per session. OpenCode requires
+access to the local session store even for a web or IDE surface.
+
+`version_source` identifies an evidence field when available. An unknown
+version can be omitted at Run start. Preview the same range using
+`art ingest inspect <adapter>` and check the indicated `pending_fields`.
+Capability discovery establishes only which formats this build can read.
+
 Each command reads the file of one source into `--run <RUN_ID>` or the
 active Run of the worktree. The page of the source states what the command
 reads, what its bounds select and what preview and import report.

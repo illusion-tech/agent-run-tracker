@@ -1,0 +1,278 @@
+//! Which sources this CLI can inspect, independently of the local machine.
+use agent_run_tracker::identity::{
+    ANTIGRAVITY, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_CLI, CODEX_DESKTOP, MCODE_SESSION,
+    OPENCODE_SESSION, ZCODE_SESSION,
+};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{CliAdapterKind, CliError, GlobalOpts, WriteError};
+
+#[derive(Serialize)]
+struct Range {
+    unit: &'static str,
+    basis: &'static str,
+    start: &'static str,
+    end: &'static str,
+    inclusive: bool,
+}
+
+impl Range {
+    const fn millis(unit: &'static str, basis: &'static str) -> Self {
+        Self {
+            unit,
+            basis,
+            start: "--since-ms",
+            end: "--until-ms",
+            inclusive: true,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Source {
+    // A source is available only for the listed surfaces. Never infer one by
+    // matching the publisher or by observing a product's CLI on PATH.
+    #[serde(skip)]
+    harnesses: &'static [&'static str],
+    adapter: &'static str,
+    source: &'static str,
+    format: &'static str,
+    required_args: &'static [&'static str],
+    ranges: &'static [Range],
+    version_source: Option<&'static str>,
+    guidance: &'static str,
+    pending_fields: &'static [&'static str],
+}
+
+const CLAUDE: &[&str] = &["anthropic/claude-code/cli", "anthropic/claude-code/desktop"];
+const STORE_ARGS: &[&str] = &["--file", "--source-anchor"];
+const SOURCES: &[Source] = &[
+    Source {
+        harnesses: &["openai/codex/cli"],
+        adapter: CliAdapterKind::Codex.name(),
+        source: CODEX_CLI,
+        format: "Codex CLI exec JSONL",
+        required_args: &["--file", "--execution-id"],
+        ranges: &[],
+        version_source: None,
+        guidance: "每次 exec 输出使用独立且稳定的 --execution-id，缺 thread.started 时给 --source-anchor。只读整份专用输出。",
+        pending_fields: &[],
+    },
+    Source {
+        harnesses: &["openai/codex/desktop"],
+        adapter: CliAdapterKind::Codex.name(),
+        source: CODEX_DESKTOP,
+        format: "Codex Desktop session JSONL",
+        required_args: &["--file"],
+        ranges: &[Range {
+            unit: "record",
+            basis: "ordinal",
+            start: "--from-ordinal",
+            end: "--to-ordinal",
+            inclusive: true,
+        }],
+        version_source: Some("session_meta.payload.cli_version"),
+        guidance: "保留区间前缀作为累计基线。缺原生会话身份时给 --source-anchor。区分请求与用量汇总。",
+        pending_fields: &["pending_tools", "incomplete_tail"],
+    },
+    Source {
+        harnesses: CLAUDE,
+        adapter: CliAdapterKind::ClaudeCode.name(),
+        source: CLAUDE_TRANSCRIPT,
+        format: "Claude Code transcript JSONL",
+        required_args: &["--file"],
+        ranges: &[Range::millis(
+            "request",
+            "api-request or first message record",
+        )],
+        version_source: Some("version"),
+        guidance: "选会话转录或 OTel 日志其中之一。转录按请求起点选择，子会话文件需单独预览。",
+        pending_fields: &["pending_requests", "pending_tools"],
+    },
+    Source {
+        harnesses: CLAUDE,
+        adapter: CliAdapterKind::ClaudeCodeOtel.name(),
+        source: CLAUDE_OTLP,
+        format: "Claude Code OTLP JSON logs",
+        required_args: &["--file"],
+        ranges: &[Range::millis("request", "api_request event.timestamp")],
+        version_source: Some("app.version"),
+        guidance: "使用从会话开始采集的 OTel 日志。多会话文件须给 --source-anchor。勿与同会话转录混用。",
+        pending_fields: &["pending_requests", "pending_tools", "orphan_tools"],
+    },
+    Source {
+        harnesses: &["google/antigravity/desktop"],
+        adapter: CliAdapterKind::Antigravity.name(),
+        source: ANTIGRAVITY,
+        format: "Antigravity transcript JSONL",
+        required_args: &["--file"],
+        ranges: &[
+            Range {
+                unit: "request_group",
+                basis: "step_index",
+                start: "--from-step",
+                end: "--to-step",
+                inclusive: true,
+            },
+            Range::millis("request_group", "PLANNER_RESPONSE.created_at_ms"),
+        ],
+        version_source: None,
+        guidance: "原生目录之外的副本须给 --source-anchor。缺工具结果的末尾请求组可能推迟到下一次预览。",
+        pending_fields: &[],
+    },
+    Source {
+        harnesses: &["minimax/minimax-code/desktop"],
+        adapter: CliAdapterKind::Mcode.name(),
+        source: MCODE_SESSION,
+        format: "MiniMax Code messages.jsonl",
+        required_args: &["--file"],
+        ranges: &[Range::millis("request", "message.timestamp")],
+        version_source: None,
+        guidance: "用相邻 manifest.json 的 sessionId 核对会话。按请求创建时间选择，工具随请求归属。",
+        pending_fields: &["pending_tools", "incomplete_tail"],
+    },
+    Source {
+        harnesses: &["z-ai/zcode/desktop"],
+        adapter: CliAdapterKind::Zcode.name(),
+        source: ZCODE_SESSION,
+        format: "ZCode db.sqlite",
+        required_args: STORE_ARGS,
+        ranges: &[Range::millis("turn", "user prompt time")],
+        version_source: Some("session.version"),
+        guidance: "用 --source-anchor 选择会话。按用户提示时间选择整轮，留意尚未结束的轮次。",
+        pending_fields: &["open_turns", "pending_tools"],
+    },
+    Source {
+        harnesses: &[
+            "anomalyco/opencode/cli",
+            "anomalyco/opencode/desktop",
+            "anomalyco/opencode/ide-extension",
+            "anomalyco/opencode/web",
+        ],
+        adapter: CliAdapterKind::Opencode.name(),
+        source: OPENCODE_SESSION,
+        format: "OpenCode opencode.db",
+        required_args: STORE_ARGS,
+        ranges: &[Range {
+            unit: "message",
+            basis: "seq",
+            start: "--from-seq",
+            end: "--to-seq",
+            inclusive: true,
+        }],
+        version_source: Some("session_v2.version"),
+        guidance: "仅适用于可访问的本地会话库。用 --source-anchor 选择会话，工具随消息归属。",
+        pending_fields: &["pending_messages", "pending_tools"],
+    },
+];
+
+pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> {
+    let registry = agent_run_registry::harnesses().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let mut report = json!({
+        "art_version": env!("CARGO_PKG_VERSION"),
+        "registry_version": agent_run_registry::VERSION,
+        "harness_id": harness,
+    });
+    if let Err(err) = registry.check(harness) {
+        report["candidates"] = json!(err.candidates);
+        return Err(CliError::Detailed(
+            WriteError::Validation(err.to_string()),
+            report,
+        ));
+    }
+    let sources: Vec<_> = SOURCES
+        .iter()
+        .filter(|s| s.harnesses.contains(&harness))
+        .collect();
+    let guidance = "按实际文件格式选来源，先用 art ingest inspect <adapter> 预览相同区间。活动日志不加 --finalize。版本未知可省略 --harness-version。";
+    if opts.json {
+        report["ok"] = json!(true);
+        report["supported"] = json!(!sources.is_empty());
+        report["sources"] = json!(sources);
+        report["harness_version_required"] = json!(false);
+        if !sources.is_empty() {
+            report["preview"] = json!(guidance);
+        }
+        println!("{report}");
+    } else if !opts.quiet {
+        println!(
+            "art {} / agent-run-registry {}  {harness}",
+            env!("CARGO_PKG_VERSION"),
+            agent_run_registry::VERSION
+        );
+        if sources.is_empty() {
+            println!("已登记，当前构建没有匹配的采集来源。");
+            return Ok(());
+        }
+        for s in sources {
+            println!(
+                "{} ({})  art ingest inspect {} {}",
+                s.source,
+                s.format,
+                s.adapter,
+                s.required_args.join(" ")
+            );
+            for r in s.ranges {
+                println!(
+                    "  {} ({}): {} … {}（含两端）",
+                    r.unit, r.basis, r.start, r.end
+                );
+            }
+            println!("  版本来源: {}", s.version_source.unwrap_or("未知"));
+            if !s.pending_fields.is_empty() {
+                println!("  注意: {}", s.pending_fields.join(", "));
+            }
+            println!("  {}", s.guidance);
+        }
+        println!("{guidance}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, ValueEnum};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn declared_sources_agree_with_both_parsers_and_the_registry() {
+        let cli = crate::Cli::command();
+        let ingest = cli.find_subcommand("ingest").unwrap();
+        let inspect = ingest.find_subcommand("inspect").unwrap();
+        let registry = agent_run_registry::harnesses().unwrap();
+        let mut sources = BTreeSet::new();
+        for s in SOURCES {
+            assert!(sources.insert(s.source));
+            assert!(!s.harnesses.is_empty());
+            assert!(s.harnesses.iter().all(|id| registry.contains(id)));
+            let import = ingest.find_subcommand(s.adapter).unwrap();
+            for flag in s
+                .required_args
+                .iter()
+                .copied()
+                .chain(s.ranges.iter().flat_map(|r| [r.start, r.end]))
+            {
+                for command in [import, inspect] {
+                    assert!(
+                        command
+                            .get_arguments()
+                            .any(|arg| arg.get_long() == flag.strip_prefix("--")),
+                        "{} missing {flag} for {}",
+                        command.get_name(),
+                        s.source
+                    );
+                }
+            }
+        }
+        let adapters: BTreeSet<_> = CliAdapterKind::value_variants()
+            .iter()
+            .map(|kind| kind.to_possible_value().unwrap().get_name().to_owned())
+            .collect();
+        assert_eq!(
+            adapters,
+            SOURCES.iter().map(|s| s.adapter.to_owned()).collect()
+        );
+    }
+}

@@ -181,6 +181,80 @@ fn start_refuses_unregistered_harnesses_and_only_names_candidates() {
 }
 
 #[test]
+fn capabilities_separate_known_sources_unavailable_surfaces_and_bad_ids() {
+    let cwd = temp_dir("ingest-capabilities");
+    let probe = |id: &str| {
+        let out = super::run_art(
+            &cwd,
+            &cwd,
+            &["--json", "ingest", "capabilities", "--harness", id],
+        );
+        let code = out.status.code().unwrap();
+        let row: Value =
+            serde_json::from_slice(if code == 0 { &out.stdout } else { &out.stderr }).unwrap();
+        assert_eq!(row["harness_id"], id);
+        assert_eq!(row["registry_version"], agent_run_registry::VERSION);
+        assert_eq!(row["art_version"], env!("CARGO_PKG_VERSION"));
+        (code, row)
+    };
+    let get = |id: &str| {
+        let (code, row) = probe(id);
+        assert_eq!(code, 0, "{row}");
+        assert_eq!(row["harness_version_required"], false);
+        assert_eq!(row["supported"], true);
+        row["sources"].clone()
+    };
+    let mini = get("minimax/minimax-code/desktop");
+    assert_eq!(mini[0]["adapter"], "mcode");
+    assert_eq!(mini[0]["source"], "minimax_code_session_jsonl");
+    assert!(
+        mini[0]["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("manifest.json")
+    );
+    assert_eq!(
+        mini[0]["ranges"][0],
+        serde_json::json!({
+            "unit":"request","basis":"message.timestamp","inclusive":true,"start":"--since-ms","end":"--until-ms"
+        })
+    );
+    let cli = get("openai/codex/cli");
+    assert_eq!(cli[0]["ranges"], serde_json::json!([]));
+    assert_eq!(cli[0]["required_args"][1], "--execution-id");
+    let desktop = get("openai/codex/desktop");
+    assert_eq!(desktop[0]["ranges"][0]["start"], "--from-ordinal");
+    assert_ne!(desktop[0]["source"], cli[0]["source"]);
+    let claude = get("anthropic/claude-code/desktop");
+    assert_eq!(claude.as_array().unwrap().len(), 2);
+    assert_eq!(claude[0]["adapter"], "claude-code");
+    assert_eq!(claude[1]["adapter"], "claude-code-otel");
+    let ag = get("google/antigravity/desktop");
+    assert_eq!(ag[0]["ranges"][0]["start"], "--from-step");
+    assert_eq!(ag[0]["ranges"][1]["start"], "--since-ms");
+    let zcode = get("z-ai/zcode/desktop");
+    assert_eq!(zcode[0]["ranges"][0]["unit"], "turn");
+    assert_eq!(zcode[0]["required_args"][1], "--source-anchor");
+    assert_eq!(
+        get("anomalyco/opencode/cli")[0]["ranges"][0]["start"],
+        "--from-seq"
+    );
+    let (code, web) = probe("openai/codex/web");
+    assert_eq!(code, 0);
+    assert_eq!(web["supported"], false);
+    assert_eq!(web["sources"], serde_json::json!([]));
+    for (id, count) in [("Codex", 4), ("missing/tool/ide", 0)] {
+        let (code, row) = probe(id);
+        assert_eq!(code, 2);
+        assert_eq!(row["kind"], "validation");
+        assert_eq!(row["candidates"].as_array().unwrap().len(), count);
+        assert!(row.get("supported").is_none());
+    }
+    assert_eq!(fs::read_dir(&cwd).unwrap().count(), 0);
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[test]
 fn validate_refuses_a_run_that_names_an_unregistered_harness() {
     let cwd = temp_dir("registry-validate");
     run_git(&cwd, &["init", "--template=", "-b", "main"]);

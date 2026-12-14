@@ -5,6 +5,7 @@
 //! - `1`：运行时 / IO / 参数错误
 //! - `2`：契约或公开脱敏校验失败
 
+mod capabilities;
 mod registry;
 mod run_end;
 mod run_restore;
@@ -472,6 +473,13 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum IngestCommand {
+    /// 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
+    Capabilities {
+        /// 已登记的完整执行框架 ID，例如 minimax/minimax-code/desktop。
+        #[arg(long)]
+        harness: String,
+    },
+
     /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
     Codex {
         #[arg(long)]
@@ -904,7 +912,10 @@ fn load_db_for_query(
 fn execute(cli: Cli) -> Result<(), CliError> {
     let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
     let cfg = match &cli.command {
-        Commands::Registry { .. } => UserConfig::default(),
+        Commands::Registry { .. }
+        | Commands::Ingest {
+            action: IngestCommand::Capabilities { .. },
+        } => UserConfig::default(),
         _ => load_user_config()?,
     };
     let opts = GlobalOpts {
@@ -1878,7 +1889,7 @@ struct SourceOutput {
 }
 
 impl CliAdapterKind {
-    fn name(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude-code",
@@ -2203,6 +2214,7 @@ fn handle_ingest(
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     match action {
+        IngestCommand::Capabilities { harness } => capabilities::execute(&harness, cli),
         IngestCommand::Codex {
             file,
             run,
