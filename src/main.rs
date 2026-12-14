@@ -1755,6 +1755,11 @@ fn active_data_root(
     Ok(root)
 }
 
+enum CodexUsage {
+    Project,
+    Defer,
+}
+
 fn read_codex(
     reader: impl std::io::BufRead,
     run: &str,
@@ -1762,12 +1767,13 @@ fn read_codex(
     (producer, source_anchor): (&str, Option<&str>),
     counter_start: &str,
     filter: &codex::DesktopFilter,
-    importing: bool,
+    usage: CodexUsage,
 ) -> Result<(Vec<EventEnvelope>, codex::Diagnostics), CliError> {
-    let read = if importing {
-        codex::read_codex_for_import
-    } else {
-        codex::read_codex_jsonl
+    // Both readers are read-only. The deferred reader validates the native
+    // records without attributing cumulative usage to an assumed range.
+    let read = match usage {
+        CodexUsage::Project => codex::read_codex_jsonl,
+        CodexUsage::Defer => codex::read_codex_for_import,
     };
     read(
         run,
@@ -1946,13 +1952,12 @@ impl CliAdapterKind {
     }
 }
 
-/// The one entry from preview and import into each source, so both read a
-/// log the same way.
+/// Share source readers across lookup, preview and import.
 fn read_source(
     log: &SourceLog<'_>,
     run_id: &str,
     producer_id: &str,
-    importing: bool,
+    codex_usage: CodexUsage,
     snapshot: Option<&str>,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
@@ -1980,7 +1985,7 @@ fn read_source(
                 (producer_id, log.source_anchor),
                 log.counter_start,
                 &selection.desktop(),
-                importing,
+                codex_usage,
             )?;
             Ok(SourceOutput {
                 preview: std::mem::take(&mut diagnostics.preview),
@@ -2158,7 +2163,13 @@ fn ingest_log(
         zcode,
         opencode,
         preview: _,
-    } = read_source(&log, run_id, &effective_producer_id, true, None)?;
+    } = read_source(
+        &log,
+        run_id,
+        &effective_producer_id,
+        CodexUsage::Defer,
+        None,
+    )?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
         |txn| {
@@ -2548,7 +2559,14 @@ fn handle_ingest(
                 mcode,
                 zcode,
                 opencode,
-            } = read_source(&log, &run, &producer_id, false, snapshot.as_deref()).map_err(|e| {
+            } = read_source(
+                &log,
+                &run,
+                &producer_id,
+                CodexUsage::Project,
+                snapshot.as_deref(),
+            )
+            .map_err(|e| {
                 if snapshot.is_some() {
                     locate::Error::InvalidLog.into()
                 } else {

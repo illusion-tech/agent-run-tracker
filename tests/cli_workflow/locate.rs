@@ -145,6 +145,18 @@ impl Lab {
         args.extend(s.bounds);
         self.call(&args, Some(selection), code)
     }
+    fn manual(&self, s: Source, path: &Path, code: i32) -> Value {
+        let mut args = vec![
+            "inspect",
+            s.adapter,
+            "--file",
+            path.to_str().unwrap(),
+            "--source-anchor",
+            ID,
+        ];
+        args.extend(s.bounds);
+        self.call(&args, None, code)
+    }
 }
 
 #[test]
@@ -167,16 +179,7 @@ fn all_three_surfaces_match_manual_previews_even_when_a_different_session_is_new
         assert_eq!(Path::new(hit["local"]["file"].as_str().unwrap()), path);
         assert_eq!(hit["match_count"], 1);
         let located = lab.inspect(s, &hit, 0);
-        let mut args = vec![
-            "inspect",
-            s.adapter,
-            "--file",
-            path.to_str().unwrap(),
-            "--source-anchor",
-            ID,
-        ];
-        args.extend(s.bounds);
-        let manual = lab.call(&args, None, 0);
+        let manual = lab.manual(s, &path, 0);
         assert_eq!(located, manual);
         assert_eq!(located["identity"]["source"], s.source);
         assert!(
@@ -292,6 +295,51 @@ fn codex_accepts_response_identity_or_late_metadata_but_never_a_thread_id() {
         fs::write(&path, line.to_string()).unwrap();
         assert_eq!(lab.locate(CX, true, 2)["status"], "insufficient_evidence");
     }
+}
+
+#[test]
+fn codex_tool_range_survives_appended_usage_ambiguity_outside_the_selection() {
+    let lab = Lab::new();
+    let tools = Source {
+        content: r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private-session-84"}}
+{"ordinal":1,"type":"response_item","payload":{"type":"function_call","call_id":"x","name":"lookup"}}
+{"ordinal":2,"type":"response_item","payload":{"type":"function_call_output","call_id":"x","success":true}}
+"#,
+        bounds: ["--from-ordinal", "1", "--to-ordinal", "2"],
+        ..CX
+    };
+    let path = lab.write(tools, tools.relative, ID);
+    let original = lab.locate(tools, true, 0);
+    let before = lab.inspect(tools, &original, 0);
+    assert_eq!(before["tools"], 1);
+    assert_eq!(before["requests"], 0);
+
+    fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(
+        br#"{"ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3}}}}
+{"ordinal":4,"type":"token_usage_record","payload":{"session_id":"private-session-84","response_id":"r","usage":{"input_tokens":12,"output_tokens":3}}}
+"#
+    ).unwrap();
+    let manual = lab.manual(tools, &path, 0);
+    assert_eq!(manual["tools"], 1);
+    assert_eq!(manual["events"], 1);
+    assert_eq!(manual["range"], before["range"]);
+    let fresh = lab.locate(tools, true, 0);
+    assert_eq!(fresh["status"], "unique");
+    for selection in [&original, &fresh] {
+        assert_eq!(lab.inspect(tools, selection, 0), manual);
+    }
+    // Selecting the disputed response still requires the regular usage checks.
+    let response = Source {
+        bounds: ["--from-ordinal", "4", "--to-ordinal", "4"],
+        ..tools
+    };
+    assert!(
+        lab.manual(response, &path, 2)["error"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous_usage_overlap")
+    );
+    assert_eq!(lab.inspect(response, &fresh, 2)["status"], "invalid_log");
 }
 
 #[test]
