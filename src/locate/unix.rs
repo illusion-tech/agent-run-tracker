@@ -4,27 +4,76 @@ use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use std::ffi::OsStr;
 use std::fs::File;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+
+// Ancestors only supply a base for the next openat. Do not require listing
+// rights there. The root itself and every enumerated directory need RDONLY.
+fn directory_flags(ancestor: bool) -> OFlags {
+    if !ancestor {
+        return OFlags::DIRECTORY | OFlags::RDONLY;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let access = OFlags::PATH;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "netbsd",
+        target_os = "aix",
+        target_os = "illumos",
+        target_os = "solaris"
+    ))]
+    let access = OFlags::from_bits_retain(libc::O_SEARCH as u32);
+    // On systems without a search-only flag, keep the no-follow walk.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_vendor = "apple",
+        target_os = "netbsd",
+        target_os = "aix",
+        target_os = "illumos",
+        target_os = "solaris"
+    )))]
+    let access = OFlags::RDONLY;
+    OFlags::DIRECTORY | access
+}
 
 pub(super) fn root(path: &Path) -> Result<File> {
     if !path.is_absolute() || path.as_os_str().as_bytes().starts_with(b"//") {
         return Err(Error::UnsafePath);
     }
-    let mut dir = File::open("/")?;
-    for name in path.components().skip(1) {
-        dir = child(&dir, name.as_os_str(), true)?;
+    let mut parts = path.components().skip(1).peekable();
+    let mut dir = open_at(
+        fs::CWD,
+        OsStr::new("/"),
+        directory_flags(parts.peek().is_some()),
+    )?;
+    while let Some(part) = parts.next() {
+        super::check_name(part.as_os_str())?;
+        dir = open_at(
+            &dir,
+            part.as_os_str(),
+            directory_flags(parts.peek().is_some()),
+        )?;
     }
     Ok(dir)
 }
 
 pub(super) fn child(dir: &File, name: &OsStr, directory: bool) -> Result<File> {
     super::check_name(name)?;
-    let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    if directory {
-        flags |= OFlags::DIRECTORY;
-    }
+    let flags = if directory {
+        directory_flags(false)
+    } else {
+        OFlags::RDONLY | OFlags::NONBLOCK
+    };
+    open_at(dir, name, flags)
+}
+
+fn open_at(dir: impl AsFd, name: &OsStr, flags: OFlags) -> Result<File> {
+    let directory = flags.contains(OFlags::DIRECTORY);
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file = File::from(
         fs::openat(dir, name, flags, Mode::empty()).map_err(|e| match e {
             Errno::LOOP | Errno::NOTDIR => Error::UnsafePath,

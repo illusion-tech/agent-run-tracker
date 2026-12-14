@@ -407,8 +407,11 @@ where the reader supports it. Retry if a concurrent write interrupts a
 scan. Keep active logs open for further writes by omitting `--finalize`.
 
 ART opens components relative to directory handles and rejects traversal,
-symbolic links, Windows reparse points and non-regular inputs. Supply a
-local filesystem. UNC and remote drives are excluded on Windows and common
+symbolic links, Windows reparse points and non-regular inputs. On Unix
+systems with search-only directory handles, ancestors of the authorized
+root need search permission only. The root and directories enumerated
+under it must be readable and searchable. Supply a local filesystem.
+UNC and remote drives are excluded on Windows and common
 network filesystems are rejected on Linux. A mounted filesystem's backing
 store cannot always be identified. A query provides evidence at read time,
 without locking writers or attesting to the file's earlier history.

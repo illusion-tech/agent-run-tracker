@@ -17,6 +17,7 @@ dependencies = [
  "agent-run-registry",
  "clap",
  "getrandom",
+ "libc",
  "rusqlite",
  "rustix",
  "serde",
