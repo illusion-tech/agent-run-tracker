@@ -6,8 +6,11 @@ predate this adapter and can silently accept a Desktop log with zero events.
 [Session lookup](../cli-design.md#locating-a-session) scans the authorized
 `sessions/YYYY/MM/DD/*.jsonl` layout for `session_meta.payload.id` or
 `token_usage_record.payload.session_id`, including late evidence. A thread
-ID cannot supply missing session evidence. The original prefix is retained
-for the ordinal preview. Codex CLI remains an explicit file source.
+ID cannot supply missing session evidence. Lookup retains the original
+prefix and checks the native records. Preview attributes cumulative usage
+using the selected ordinals. Ambiguous usage outside a tool-only range
+leaves that range available through both `--file` and `--located-stdin`,
+including after an append. Codex CLI remains an explicit file source.
 
 ```sh
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"

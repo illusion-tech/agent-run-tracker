@@ -11,7 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{Error, Layout, Query, Result, Snapshot, platform};
-use crate::{Selection, SourceLog, read_source};
+use crate::{CodexUsage, Selection, SourceLog, read_source};
 
 pub(super) fn find(query: &Query, layout: Layout) -> Result<(usize, Option<Snapshot>)> {
     let root = platform::root(&query.sessions_root)?;
@@ -368,11 +368,13 @@ fn validate(snapshot: &mut Snapshot, layout: Layout, anchor: &str) -> Result<()>
         source_anchor: Some(anchor),
         selection: Selection::default(),
     };
+    // Lookup has no ordinal bounds. Only inspect can decide whether an
+    // overlap between cumulative and response usage affects its selection.
     let output = read_source(
         &log,
         crate::INSPECT_RUN,
         crate::INSPECT_PRODUCER,
-        false,
+        CodexUsage::Defer,
         Some(&snapshot.text),
     )
     .map_err(|_| Error::InvalidLog)?;
