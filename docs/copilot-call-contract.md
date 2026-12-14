@@ -780,6 +780,20 @@ catalog.rs / cache layout
 
 不要求一定修改每个文件；实现设计必须逐项说明为何不需要，或给出具体改动。
 
+当前公开实现使用以下 event payloads：
+
+| Payload | Record identity | 公开作用 |
+| --- | --- | --- |
+| `copilot_primary` | `<anchor>:primary` | session-wide meter/key scheme 唯一登记 |
+| `request_completed` + Copilot call key | `<anchor>:call:<call digest>` | 永久不变的 canonical request entity |
+| `copilot_call_alias` | `<anchor>:alias:<alias digest>` | 强 alias 的一对一 mapping |
+| `copilot_field_evidence` | `<anchor>:call:<call digest>:evidence:<evidence digest>` | immutable numeric/text evidence |
+| `copilot_unit_ownership` | `<anchor>:unit:<unit digest>:ownership` | unit-to-Run public claim |
+
+record ID、alias/evidence ID 和 unit ID 只保存固定前缀的摘要。`schema.rs`、
+`rules.rs`、`write.rs`、`catalog.rs`、`store.rs` 和 redaction whitelist 共享同一
+identity/claim 约束；SQLite 只索引公开事实，不是唯一防重状态。
+
 ## 20. Minimal first release
 
 为控制风险，推荐第一版限制为：

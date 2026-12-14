@@ -105,6 +105,27 @@ const DESKTOP_USAGE_KEYS: &[&str] = &[
 
 const SOURCE_ANCHOR_EVIDENCE_KEYS: &[&str] = &["record_id", "provenance"];
 
+const COPILOT_PRIMARY_KEYS: &[&str] = &["primary_meter", "key_scheme", "provenance"];
+
+const COPILOT_UNIT_OWNERSHIP_KEYS: &[&str] = &["unit_digest", "unit_kind", "provenance"];
+
+const COPILOT_CALL_ALIAS_KEYS: &[&str] = &[
+    "call_digest",
+    "alias_namespace",
+    "alias_digest",
+    "provenance",
+];
+
+const COPILOT_FIELD_EVIDENCE_KEYS: &[&str] = &[
+    "call_digest",
+    "evidence_digest",
+    "field",
+    "value",
+    "provenance",
+];
+
+const COPILOT_FIELD_EVIDENCE_VALUE_KEYS: &[&str] = &["kind", "lower_bound", "exact", "value"];
+
 const TASK_LINKED_KEYS: &[&str] = &["task_id"];
 
 const COMMIT_LINKED_KEYS: &[&str] = &[
@@ -221,6 +242,10 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         Some("task_linked") => TASK_LINKED_KEYS,
         Some("commit_linked") => COMMIT_LINKED_KEYS,
         Some("source_anchor_evidence") => SOURCE_ANCHOR_EVIDENCE_KEYS,
+        Some("copilot_primary") => COPILOT_PRIMARY_KEYS,
+        Some("copilot_unit_ownership") => COPILOT_UNIT_OWNERSHIP_KEYS,
+        Some("copilot_call_alias") => COPILOT_CALL_ALIAS_KEYS,
+        Some("copilot_field_evidence") => COPILOT_FIELD_EVIDENCE_KEYS,
         Some(other) => {
             violations.push(format!("未知的 event_type `{other}`"));
             &[]
@@ -304,6 +329,16 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         && !cs.is_null()
     {
         check_object_whitelist(cs, "counter_stream", COUNTER_STREAM_KEYS, &mut violations);
+    }
+    if let Some(value) = obj.get("value")
+        && event_type == Some("copilot_field_evidence")
+    {
+        check_object_whitelist(
+            value,
+            "value",
+            COPILOT_FIELD_EVIDENCE_VALUE_KEYS,
+            &mut violations,
+        );
     }
     if let Some(raw_usage) = obj.get("raw_usage")
         && !raw_usage.is_null()

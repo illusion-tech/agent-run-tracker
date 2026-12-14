@@ -289,6 +289,10 @@ const DERIVED_TABLES: &[&str] = &[
     "requests",
     "tool_calls",
     "desktop_usage",
+    "copilot_primary",
+    "copilot_unit_ownership",
+    "copilot_aliases",
+    "copilot_field_evidence",
     "pr_reviews",
     "task_links",
     "commit_links",
@@ -574,6 +578,42 @@ impl TelemetryDb {
                     output_tokens INTEGER,
                     reasoning_output_tokens INTEGER,
                     PRIMARY KEY (run_id, source_anchor)
+                );
+                CREATE TABLE IF NOT EXISTS copilot_primary (
+                    source_anchor TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    primary_meter TEXT NOT NULL,
+                    key_scheme TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE
+                );
+                CREATE TABLE IF NOT EXISTS copilot_unit_ownership (
+                    source_anchor TEXT NOT NULL,
+                    unit_digest TEXT NOT NULL,
+                    unit_kind TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (source_anchor, unit_digest)
+                );
+                CREATE TABLE IF NOT EXISTS copilot_aliases (
+                    source_anchor TEXT NOT NULL,
+                    alias_digest TEXT NOT NULL,
+                    alias_namespace TEXT NOT NULL,
+                    call_digest TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (source_anchor, alias_digest)
+                );
+                CREATE TABLE IF NOT EXISTS copilot_field_evidence (
+                    source_anchor TEXT NOT NULL,
+                    call_digest TEXT NOT NULL,
+                    evidence_digest TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    lower_bound INTEGER,
+                    exact INTEGER,
+                    text_value TEXT,
+                    run_id TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (source_anchor, call_digest, evidence_digest)
                 );
                 CREATE TABLE IF NOT EXISTS task_links (
                     task_id TEXT PRIMARY KEY,
@@ -1363,6 +1403,125 @@ impl TelemetryDb {
                 if let Some(anchor) = &provenance.source_anchor {
                     self.apply_anchor_evidence(&event.run_id, record_id, anchor)?;
                 }
+            }
+            EventPayload::CopilotPrimary {
+                primary_meter,
+                key_scheme,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot primary 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_primary (
+                            source_anchor, run_id, primary_meter, key_scheme, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            anchor,
+                            event.run_id,
+                            primary_meter.as_str(),
+                            key_scheme.as_str(),
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot primary 失败: {err}"))?;
+            }
+            EventPayload::CopilotUnitOwnership {
+                unit_digest,
+                unit_kind,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot ownership 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_unit_ownership (
+                            source_anchor, unit_digest, unit_kind, run_id, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            anchor,
+                            unit_digest,
+                            unit_kind.as_str(),
+                            event.run_id,
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot unit ownership 失败: {err}"))?;
+            }
+            EventPayload::CopilotCallAlias {
+                call_digest,
+                alias_namespace,
+                alias_digest,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot alias 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_aliases (
+                            source_anchor, alias_digest, alias_namespace,
+                            call_digest, run_id, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            anchor,
+                            alias_digest,
+                            alias_namespace,
+                            call_digest,
+                            event.run_id,
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot alias 失败: {err}"))?;
+            }
+            EventPayload::CopilotFieldEvidence {
+                call_digest,
+                evidence_digest,
+                field,
+                value,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot field evidence 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_field_evidence (
+                            source_anchor, call_digest, evidence_digest, field,
+                            lower_bound, exact, text_value, run_id, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            anchor,
+                            call_digest,
+                            evidence_digest,
+                            field.as_str(),
+                            match value {
+                                crate::copilot::FieldEvidenceValue::Numeric {
+                                    lower_bound, ..
+                                } => sql(*lower_bound),
+                                crate::copilot::FieldEvidenceValue::Text { .. } => None,
+                            },
+                            match value {
+                                crate::copilot::FieldEvidenceValue::Numeric { exact, .. } => {
+                                    sql(*exact)
+                                }
+                                crate::copilot::FieldEvidenceValue::Text { .. } => None,
+                            },
+                            match value {
+                                crate::copilot::FieldEvidenceValue::Numeric { .. } => None,
+                                crate::copilot::FieldEvidenceValue::Text { value } => Some(value),
+                            },
+                            event.run_id,
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot field evidence 失败: {err}"))?;
             }
             EventPayload::CommitLinked {
                 original_oid,
@@ -2552,6 +2711,12 @@ fn run_status_str(s: RunStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{DERIVED_TABLES, TelemetryDb};
+    use crate::copilot::{COPILOT_SESSION, KeyScheme, PrimaryMeter};
+    use crate::identity::{CopilotRecord, PublicAnchor, RecordKey};
+    use crate::schema::{
+        Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
+        Provenance,
+    };
 
     /// Every table of the projection is derived and cleared when a business
     /// repo is loaded, so nothing of an earlier load remains.
@@ -2572,5 +2737,48 @@ mod tests {
         tables.sort();
         derived.sort();
         assert_eq!(tables, derived);
+    }
+
+    #[test]
+    fn copilot_primary_is_rebuilt_from_public_facts() {
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let key = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Primary,
+        };
+        let event = EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload: EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: Provenance {
+                    source: COPILOT_SESSION.into(),
+                    producer_instance_id: "producer".into(),
+                    source_anchor: Some(anchor.to_string()),
+                    metric_mode: MetricMode::Delta,
+                    scope: MetricScope::SessionTotal,
+                    completeness: Completeness::Complete,
+                    gap_reason: None,
+                    adapter_version: "test".into(),
+                },
+            },
+        };
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        assert_eq!(db.ingest_events(&[event]).unwrap(), 1);
+        let row: (String, String, String) = db
+            .conn
+            .query_row(
+                "SELECT run_id, primary_meter, key_scheme FROM copilot_primary
+                 WHERE source_anchor = ?1",
+                [anchor.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (run, "otel".into(), "otel_response_id_v1".into()));
     }
 }
