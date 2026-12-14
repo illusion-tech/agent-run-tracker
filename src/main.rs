@@ -42,6 +42,7 @@ use agent_run_tracker::config::{
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
     resolve_repo_name, save_user_config,
 };
+use agent_run_tracker::copilot::COPILOT_SESSION;
 use agent_run_tracker::git_sync::{
     ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported,
     map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
@@ -2540,6 +2541,17 @@ fn ingest_log(
     let filter = log.selection.desktop();
     let stats = target.append_with(
         |txn| {
+            if log.adapter == CliAdapterKind::CopilotOtel
+                && let Some(anchor) = events
+                    .iter()
+                    .find(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
+                    .and_then(EventEnvelope::source_anchor)
+                    .map(str::to_owned)
+            {
+                let existing = txn.records_with_anchor(COPILOT_SESSION, &anchor)?;
+                copilot_otel::Parsed::reconcile_existing_primary(&mut events, &existing)
+                    .map_err(CliError::Validation)?;
+            }
             if let Some(diagnostics) = codex.as_mut()
                 && diagnostics.source == Some(codex::DESKTOP_SOURCE)
             {

@@ -141,6 +141,74 @@ impl Parsed {
             .len()
     }
 
+    /// Reuse the session's public primary registration instead of claiming it
+    /// again from another Run.
+    ///
+    /// # Errors
+    /// Rejects malformed existing JSONL or a different primary/key scheme for the
+    /// same source session.
+    pub fn reconcile_existing_primary(
+        events: &mut Vec<EventEnvelope>,
+        existing_run_files: &[String],
+    ) -> Result<(), String> {
+        let Some(index) = events
+            .iter()
+            .position(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
+        else {
+            return Ok(());
+        };
+        let candidate = events[index].clone();
+        let mut held = None;
+        for contents in existing_run_files {
+            for (line, raw) in contents.lines().enumerate() {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let existing: EventEnvelope = serde_json::from_str(raw).map_err(|err| {
+                    format!("已有 Copilot Run 文件第 {} 行无法解析: {err}", line + 1)
+                })?;
+                if let EventPayload::CopilotPrimary {
+                    primary_meter,
+                    key_scheme,
+                    provenance,
+                } = &existing.payload
+                {
+                    let Some(anchor) = &provenance.source_anchor else {
+                        return Err("已有 Copilot primary 缺少 source_anchor".into());
+                    };
+                    if candidate.source_anchor() == Some(anchor.as_str()) {
+                        held.get_or_insert((*primary_meter, *key_scheme));
+                        if held != Some((*primary_meter, *key_scheme)) {
+                            return Err(
+                                "同一 session 的公开 primary registration 不一致 (copilot_primary_conflict)"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let Some((meter, scheme)) = held else {
+            return Ok(());
+        };
+        let EventPayload::CopilotPrimary {
+            primary_meter,
+            key_scheme,
+            ..
+        } = &candidate.payload
+        else {
+            unreachable!("the index was selected from a Copilot primary payload");
+        };
+        if (*primary_meter, *key_scheme) != (meter, scheme) {
+            return Err(
+                "同一 Copilot session 已登记另一 primary meter/key scheme (copilot_primary_conflict)"
+                    .into(),
+            );
+        }
+        events.remove(index);
+        Ok(())
+    }
+
     pub fn unique_source_sessions(&self) -> usize {
         self.calls
             .iter()
@@ -1128,6 +1196,26 @@ mod tests {
             tools[0]
                 .0
                 .is_some_and(|request| request_ids.contains(request))
+        );
+    }
+
+    #[test]
+    fn another_run_reuses_the_public_primary_registration() {
+        let parsed = parse(&format!("{INVOCATION}\n{CHAT}\n")).unwrap();
+        let mut first = parsed
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d6f8", "producer")
+            .unwrap();
+        let primary = first
+            .iter()
+            .find(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
+            .cloned()
+            .unwrap();
+        let existing = vec![serde_json::to_string(&primary).unwrap()];
+        Parsed::reconcile_existing_primary(&mut first, &existing).unwrap();
+        assert!(
+            !first
+                .iter()
+                .any(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
         );
     }
 }
