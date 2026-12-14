@@ -18,9 +18,17 @@ by a fork keeps the identity of the records already imported.
 art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
-The session anchor comes from the `manifest.json` next to the log; it is
-checked, not published, so no `--source-anchor` is needed. An anchor that
-contradicts the manifest fails. Each preview and import reports `pending_tools`: the calls
+Require `identity.source` to be `minimax_code_session_jsonl`. Check
+`range.first_request_at_ms` and `range.last_request_at_ms` against the
+verified task boundary. A later tool result follows its request.
+`identity.observed_models` can show `MiniMax-M4` resolving to
+`minimax/MiniMax-M4`. The API protocol says nothing about the model or
+engine version. Leave `--harness-version` out when evidence is missing.
+
+Check the adjacent `manifest.json` for the session ID when available.
+ART checks an explicit anchor against that ID and keeps it private.
+Recheck `incomplete_tail` after the next complete line. Each preview
+and import reports `pending_tools` for calls
 that were announced but have no result yet. While the session grows, leave
 them deferred; add `--finalize` to both commands only after it has ended.
 

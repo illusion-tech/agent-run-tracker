@@ -19,6 +19,10 @@ until the engine ends it, so import the same range again later; add
 art --json ingest inspect zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
 
+Check `range.first_turn_at_ms` and `range.last_turn_at_ms` against the
+verified turn starts. The engine evidence comes from the selected
+session's `session.version`.
+
 ```sh
 art --json ingest zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```

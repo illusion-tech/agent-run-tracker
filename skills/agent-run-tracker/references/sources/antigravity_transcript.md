@@ -9,7 +9,10 @@ For Antigravity, use the same inclusive range for both commands.
 art --json ingest inspect antigravity --file "$log" --from-step "$first" --to-step "$last"
 ```
 
-After the same checks, import that range.
+Check `range.first_step` and `range.last_step` against the saved planner
+steps. The request times describe those responses. A deferred response
+can leave the last selected step earlier than the requested end.
+After verifying the active Run, import that range.
 
 ```sh
 art --json ingest antigravity --file "$log" --from-step "$first" --to-step "$last"

@@ -13,6 +13,10 @@ output. Only its digest is published. Inspect first.
 art --json ingest inspect codex --file "$log" --execution-id "$exec"
 ```
 
+Verify `identity.source = codex_cli_jsonl`. The log represents one
+execution. Its range unit and engine version are null. Never apply
+Desktop ordinal bounds to this source.
+
 ```sh
 art --json ingest codex --file "$log" --execution-id "$exec"
 ```

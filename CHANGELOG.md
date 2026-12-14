@@ -9,6 +9,17 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Offline identity and source discovery** (#80, #81, #83). Use
+  `art registry lookup` for harness and model candidates, with adapter
+  names per entry point. Verify the actual identities and pass exact IDs
+  to `art registry check`. Use `art ingest capabilities --harness <ID>`
+  for supported formats, inputs and ranges. These commands read no
+  private logs and require no Run or data repository.
+- **Read-only selection preview** (#82, #83). `art ingest inspect`
+  reports observed model counts, engine version evidence and actual
+  source boundaries in `identity` and `range`. The Skill shows how to
+  verify an authorized selection before recording. These changes require
+  no migration of Run files or caches.
 - **OpenCode session store** (#78, source review in #79). `art ingest
   opencode` and `art ingest inspect opencode` read the sessions, messages
   and parts of the session store that OpenCode keeps on the local machine

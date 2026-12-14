@@ -475,6 +475,7 @@ enum RunCommand {
 #[derive(Subcommand)]
 enum IngestCommand {
     /// 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
+    #[command(after_help = "art --json ingest capabilities --harness minimax/minimax-code/desktop")]
     Capabilities {
         /// 已登记的完整执行框架 ID，例如 minimax/minimax-code/desktop。
         #[arg(long)]
@@ -668,6 +669,9 @@ enum IngestCommand {
     },
 
     /// 预览所选区间的请求、模型、引擎版本、实际边界与脱敏结果，不落盘（dry-run）。
+    #[command(
+        after_help = "art --json ingest inspect mcode --file <PATH> --since-ms <START> --until-ms <END>\n请先核对日志访问权限和工作项区间。活动日志不要加 --finalize。"
+    )]
     Inspect {
         #[arg(value_enum)]
         adapter: CliAdapterKind,
@@ -682,7 +686,7 @@ enum IngestCommand {
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
-        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。ZCode 必填：要导入的会话 `session.id`。
+        /// 上游会话 ID。ZCode、OpenCode 必填。多会话 Claude Code OTel 日志须指定会话，其他格式按来源说明提供。
         #[arg(long)]
         source_anchor: Option<String>,
         /// Codex Desktop 起始序号（含）。
@@ -709,7 +713,7 @@ enum IngestCommand {
         /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `<= until_ms` 的请求。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止增长的 Codex Desktop、Claude Code 会话转录或 OTel 日志、Antigravity 日志、MiniMax Code 会话或 ZCode 会话，与导入时一致。
+        /// 仅当来源已停止增长时使用，与导入保持一致。Codex CLI 不支持此选项。
         #[arg(long, default_value_t = false)]
         finalize: bool,
     },
@@ -915,7 +919,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
     let cfg = match &cli.command {
         Commands::Registry { .. }
         | Commands::Ingest {
-            action: IngestCommand::Capabilities { .. },
+            action: IngestCommand::Capabilities { .. } | IngestCommand::Inspect { .. },
         } => UserConfig::default(),
         _ => load_user_config()?,
     };

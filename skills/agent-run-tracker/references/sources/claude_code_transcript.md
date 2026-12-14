@@ -43,6 +43,10 @@ task's first request cannot be told apart from the previous task's.
 art --json ingest inspect claude-code --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
+Compare the preview's first and last request times with the selected
+starts. The engine version comes from the selected requests' records.
+Omit it at Run start when the records disagree or supply no version.
+
 A growing Claude Code transcript publishes its last message and open tools
 only with `--finalize`; add it to both commands only after the session has
 stopped writing to the file.

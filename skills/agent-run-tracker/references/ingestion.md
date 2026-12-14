@@ -1,9 +1,27 @@
 # Import only this run
 
-These commands use the verified active run in the business worktree.
+Discovery and preview work without an active Run. The write commands
+below use the verified active run in the business worktree.
 For a different or missing pointer, follow
 [saved-run recovery](reconciliation.md#recover-a-saved-run).
-Keep `$log` private. Match the export format as well as the harness name.
+Keep paths, session IDs and local diagnostics private. Match the export
+format as well as the harness name.
+
+## Choose a reader
+
+Use the [checked harness ID](../SKILL.md#check-identity-offline).
+
+```sh
+art --json ingest capabilities --harness "$harness"
+```
+
+Read `supported`, then choose a `sources` entry by its actual format.
+Check `required_args`, `ranges`, `guidance`, `version_source` and
+`pending_fields`. Multiple formats can share a harness or adapter.
+An adapter name such as `mcode` is an argument to ART. A matching
+executable on PATH is unnecessary. An unavailable file is a separate
+problem from an unsupported format. Do not search other sessions for a
+replacement.
 
 If the source, session boundary or cumulative baseline cannot be
 established, skip the import and record the gap. Changing a counter label
@@ -26,12 +44,28 @@ the source before the first preview.
 
 ## Inspect before writing
 
-1. Read the page of the source and save the values it asks for.
-2. Preview with its `art --json ingest inspect` command. Require exit code
-   0, `ok: true`, no `redaction_violations` and plausible `events`,
-   `requests` and `tools`. An empty parse does not establish coverage.
-3. Recheck `art --json run status` and import the same source with the same
-   options, including the same bounds.
+1. Get permission to read the selected session and file. Verify the work
+   item's starting position independently, often before `run start`.
+   Keep the original file intact. Even a bounded preview can read earlier
+   records to establish context and a cumulative baseline.
+2. Use the source page's `art --json ingest inspect` command. Require exit
+   0, `ok: true`, `dry_run: true`, no `redaction_violations` and a matching
+   `identity.source`. Compare `range.requested` and the observed first and
+   last positions. Check missing times, pending counts and incomplete
+   tails. Leave `--finalize` off while the source is active.
+3. Check `identity.observed_models` against the session. Different spellings
+   can resolve to one `canonical_id`. Unknown free text is withheld. Add
+   the rows' request counts and `identity.unattributed_requests` to
+   reconcile `requests`. Never pick a commit model by frequency. Check
+   `version_reason` if `identity.harness_version` is null.
+4. A successful preview cannot prove work-item ownership or complete
+   coverage. An empty selection may have missed a request or deferred it.
+   Recheck the boundary and pending evidence before proceeding. Stop here
+   for a preview-only request.
+5. For authorized collection, [start or resume](../SKILL.md#start-or-resume)
+   and verify `art --json run status` before writing. Preview the final
+   selection again if the source grew. Import with the same reader,
+   file, session, execution ID, bounds and finalization options.
 
 Never widen or drop the bounds of a shared session on a later import: a
 range without this Run's upper bound also selects the next Run's requests,

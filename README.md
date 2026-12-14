@@ -67,10 +67,12 @@ art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
 
 Check `art --version`. If the CLI is missing, follow the
 [installation steps](skills/agent-run-tracker/SKILL.md#check-or-install-the-cli).
-Releases from `v0.3.2` are also published to crates.io:
+For an approved release, set `$art_version` to its numeric version. The
+registry and capability queries below require a build containing these
+commands. Published 0.5.2 predates them.
 
 ```sh
-cargo install agent-run-tracker --version 0.5.2 --locked
+cargo install agent-run-tracker --version "$art_version" --locked
 ```
 
 To build an approved commit instead, use Git to check it out, then run
@@ -79,6 +81,33 @@ To build an approved commit instead, use Git to check it out, then run
 Cargo cannot read this repository's SHA-256 history either, so a crates.io
 package records no source commit; the release notes name the commit of each
 published version. The project you track needs no Cargo dependency.
+
+### Check IDs and sources offline
+
+With the CLI installed, these commands need no checkout, configuration
+or tracking. Confirm the actual entry point and model before checking
+the exact IDs. For an identity-only task, stop after the check.
+
+```sh
+art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
+art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
+art --json ingest capabilities --harness minimax/minimax-code/desktop
+```
+
+The last command describes supported formats without probing the machine.
+For an authorized MiniMax Code preview, set `$log` to the verified
+`messages.jsonl` and use the inclusive creation times of this task's
+first and last requests for `$start` and `$end` in Unix milliseconds.
+
+```sh
+art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
+```
+
+Check [identity and bounds](docs/cli-design.md#preview-identity-and-selection)
+and pending tools. Preview leaves the Run and data repository untouched.
+Never add `--finalize` to a live source.
+
+### Record an authorized Run
 
 In that project's Git worktree, check `art --json run status`. The CLI in
 this checkout [refuses conflicting starts](docs/cli-design.md#startup-and-failure-recovery).
@@ -92,7 +121,7 @@ You can read it directly without installing a Skill.
 
 ## Install the Agent Skill
 
-The Skill targets `art 0.5.2`.
+Use the Skill and CLI from the same release or approved commit.
 Set `$rev` to a reviewed full commit ID **containing the Skill** and `$src`
 to a new absolute checkout path. For a release, use the commit its tag
 points to. Reuse the verified checkout if you just installed the CLI.

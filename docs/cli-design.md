@@ -26,7 +26,8 @@ command, with the highest priority listed first.
 | Command | Destination |
 | --- | --- |
 | `run start`, `run list`, `sync`, `report`, writes with explicit `--run` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. A missing data root is an error. |
-| `run link-commit`, ingestion and `run end` without `--run`, plus `run clear-ended` | Use the active pointer. Environment and user defaults do not override it. Conflicting destination or month flags are rejected. |
+| `run link-commit`, imports and `run end` without `--run`, plus `run clear-ended` | Use the active pointer. Environment and user defaults do not override it. Conflicting destination or month flags are rejected. |
+| `registry lookup`, `registry check`, `ingest capabilities` | Read the embedded registry and CLI capabilities. No data destination or session file is needed. |
 | `validate` | Positional `DATA_REPO` → global `--data-repo` → nonempty `ART_DATA_REPO` → `default_data_repo` → current directory. |
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
@@ -133,6 +134,12 @@ without reading local settings or writing data. With `--json` the result
 includes `registry_version` and only the requested fields. Each field
 reports `input`, `valid` (exact ID), and `candidates`.
 
+- For a harness lookup, `harness.adapters` maps **each returned ID**
+  to a sorted list of unique adapter names. With `--harness Codex`,
+  `openai/codex/desktop` maps to `["codex"]` and `openai/codex/web` maps
+  to `[]`. No matching ID gives an empty object. Model results and strict
+  checks omit this map. After verifying the entry point, use
+  `art --json ingest capabilities --harness "$harness"` for full details.
 - Lookup returns 0 even for an unknown value. Its `match` is `exact`,
   `hint`, `alias`, `short_name`, `case_variant`, `fragment` or `unknown`.
   An exact lookup includes the ID. Fragment search ignores ASCII case,
@@ -390,9 +397,16 @@ Every import:
 art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
+Read only a file and session you are authorized to inspect. Registry and
+capability queries read no logs. Preview needs neither ART configuration
+nor a Run. It may read records outside the selection to resolve context.
+Omit `--finalize` for an active log.
+
 The preview reports what the same import would offer for writing, before
 duplicate and ownership checks. It opens no Run and changes no stored
-event. It cannot decide which model a commit should declare.
+event. It cannot prove ownership or coverage or decide which model a
+commit should declare. After checking the selection and the active Run,
+use the same file, source options and bounds for an authorized import.
 
 - `identity.source` identifies the detected format. An empty Codex file can
   leave it unknown. `registry_version` identifies the bundled registry.
@@ -543,7 +557,7 @@ change to it as no appended data.
 | `2` | Validation failure or argument parsing error | Invalid ID, conflicting events, redaction violation, a published record rewritten or removed against `validate --base` or `publish`, a Run not ready to publish, or invalid option value |
 
 With `--json`, application errors have a `kind` of `runtime` or `validation`
-on stderr. Argument parsing can fail before JSON handling. Check the diagnostic
+on stderr. Invalid arguments also produce a validation diagnostic. Check the diagnostic
 locally and stop publication on any error.
 
 ## 6. Not built
