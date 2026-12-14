@@ -22,7 +22,7 @@ pub const COPILOT_SESSION_JOURNAL: &str = "copilot_session_journal";
 pub const COPILOT_SDK: &str = "copilot_sdk";
 
 /// A primary meter that may establish canonical accounting facts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrimaryMeter {
     Otel,

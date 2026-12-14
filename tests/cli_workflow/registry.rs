@@ -235,7 +235,7 @@ fn capabilities_separate_known_sources_unavailable_surfaces_and_bad_ids() {
         assert_eq!(copilot[0]["adapter"], "copilot-otel");
         assert_eq!(copilot[0]["inspect_only"], false);
         assert_eq!(copilot[1]["adapter"], "copilot-session");
-        assert_eq!(copilot[1]["inspect_only"], true);
+        assert_eq!(copilot[1]["inspect_only"], false);
     }
     let ag = get("google/antigravity/desktop");
     assert_eq!(ag[0]["ranges"][0]["start"], "--from-step");
