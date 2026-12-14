@@ -620,8 +620,57 @@ fn plain_output_and_invalid_options_do_not_echo_private_data() {
 
 #[cfg(unix)]
 #[test]
+fn unix_lookup_traverses_search_only_ancestors_but_needs_a_readable_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let outer = Lab::new();
+    let parent = outer.root.join("parent");
+    let lab = Lab {
+        root: parent.join("sessions"),
+    };
+    let path = lab.write(CX, CX.relative, ID);
+    fs::set_permissions(&lab.root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
+    let manual = lab.manual(CX, &path, 0);
+    let hit = lab.locate(CX, true, 0);
+    assert_eq!(hit["status"], "unique");
+    assert_eq!(lab.inspect(CX, &hit, 0), manual);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::set_permissions(&lab.root, fs::Permissions::from_mode(0o111)).unwrap();
+    if fs::read_dir(&lab.root).is_err() {
+        assert_eq!(lab.locate(CX, true, 1)["status"], "access_failed");
+        assert_eq!(lab.inspect(CX, &hit, 1)["status"], "access_failed");
+    }
+    fs::set_permissions(&lab.root, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn directory_and_leaf_links_do_not_leave_the_authorized_root() {
     use std::os::unix::fs::symlink;
+    let base = Lab::new();
+    let link = base.root.join("linked-parent");
+    symlink(&base.root, &link).unwrap();
+    fs::create_dir(base.root.join("sessions")).unwrap();
+    let via_link = link.join("sessions");
+    assert_eq!(
+        base.call(
+            &[
+                "locate",
+                "--harness",
+                CX.harness,
+                "--source",
+                CX.source,
+                "--sessions-root",
+                via_link.to_str().unwrap(),
+                "--source-anchor",
+                ID
+            ],
+            None,
+            2
+        )["status"],
+        "unsafe_path"
+    );
     for s in [MM, CX, CC] {
         let lab = Lab::new();
         let other = Lab::new();
