@@ -1,0 +1,27 @@
+{
+  "generation": {
+    "runtime": "github-copilot-cli-1.0.125",
+    "otel_file_format": "copilot_flat_jsonl_v1",
+    "session_journal_format": "copilot_session_events_v1"
+  },
+  "identity": {
+    "otel_chat_count": 1,
+    "journal_usage_count": 1,
+    "assistant_message_count": 1,
+    "response_id_equals_usage_id": true,
+    "usage_id_equals_api_call_id": true,
+    "interaction_ids_are_not_call_identities": true
+  },
+  "usage": {
+    "input_tokens": 123,
+    "output_tokens": 5,
+    "cache_read_input_tokens": 23,
+    "cache_write_input_tokens": 0,
+    "reasoning_output_tokens": 0
+  },
+  "first_release": {
+    "inspect_only": true,
+    "publishes_art_request": false,
+    "automatic_cross_source_refinement": false
+  }
+}
