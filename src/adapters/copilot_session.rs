@@ -1,15 +1,23 @@
-//! Inspect-only reader for persisted GitHub Copilot session journals.
+//! Reader for persisted GitHub Copilot session journals.
 //!
 //! Phase 0 recognizes stable accounting evidence and correlation fields only.
-//! It never reads message content and never emits ART accounting events.
+//! It never reads message content or emits accounting events. In addition to
+//! Phase 0 inspection, it may reconcile a journal against an existing OTel
+//! primary.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::copilot::{
+    COPILOT_SESSION, CallAlias, CopilotCallKey, KeyScheme, PrimaryMeter, PrimaryRegistration,
+};
+use crate::identity::{CopilotRecord, PublicAnchor, RecordKey};
+use crate::schema::{EventEnvelope, EventPayload};
+
 pub const SOURCE_NAME: &str = "copilot_session_journal";
-pub const ADAPTER_VERSION: &str = "copilot-session-probe-0.1";
+pub const ADAPTER_VERSION: &str = "copilot-session-0.1";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Diagnostics {
@@ -35,6 +43,16 @@ struct UsageRecord {
     source_session: String,
     usage_id: String,
     sequence: u64,
+    api_call_id_from_usage_id: bool,
+}
+
+/// Counts produced by reconciliation; no raw identifier is included.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Reconciliation {
+    pub source_anchor: String,
+    pub journal_calls: usize,
+    pub matched_primary_calls: usize,
+    pub primary_calls_without_usage: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,6 +70,145 @@ impl Parsed {
 
     pub fn assistant_message_count(&self) -> usize {
         self.api_calls.len()
+    }
+
+    /// The public anchor of the original source session.
+    ///
+    /// # Errors
+    /// Rejects an absent/mismatched source session or unsupported accounting
+    /// generation.
+    pub fn source_anchor(&self) -> Result<PublicAnchor, String> {
+        let session = self.declared_session.as_deref().ok_or(
+            "Copilot journal 缺少 session.start.sessionId (copilot_missing_source_session)",
+        )?;
+        if self.diagnostics.source_session_mismatches != 0 || self.diagnostics.source_sessions != 1
+        {
+            return Err(
+                "Copilot journal 的 sourceSessionId 与 evidence container 不一致 (copilot_source_session_mismatch)"
+                    .into(),
+            );
+        }
+        if self.usage.is_empty() {
+            return Err(
+                "Copilot journal 没有 session.usage_record (copilot_missing_usage_record)".into(),
+            );
+        }
+        if !self.diagnostics.usage_sequences_complete {
+            return Err(
+                "Copilot accounting sequence 不连续，不能证明 journal 区间 (copilot_usage_sequence_gap)"
+                    .into(),
+            );
+        }
+        if self
+            .usage
+            .iter()
+            .any(|usage| !usage.api_call_id_from_usage_id)
+        {
+            return Err(
+                "当前 generation 未证明 accounting usageId 等同 apiCallId，journal 只能 inspect (copilot_unverified_usage_identity)"
+                    .into(),
+            );
+        }
+        Ok(PublicAnchor::derive(COPILOT_SESSION, session))
+    }
+
+    /// Reconcile this secondary journal with public OTel-primary facts.
+    ///
+    /// No event is returned and no usage is admitted. A journal call that the
+    /// OTel primary cannot account for is rejected.
+    ///
+    /// # Errors
+    /// Rejects missing/conflicting primary registration, an unsupported
+    /// generation, or secondary evidence of an unmatched call.
+    pub fn reconcile(&self, existing_events: &[EventEnvelope]) -> Result<Reconciliation, String> {
+        let anchor = self.source_anchor()?;
+        let mut registrations = BTreeSet::new();
+        for event in existing_events {
+            if event.source_anchor() != Some(anchor.as_str()) {
+                continue;
+            }
+            if let EventPayload::CopilotPrimary {
+                primary_meter,
+                key_scheme,
+                ..
+            } = &event.payload
+            {
+                registrations.insert((*primary_meter, *key_scheme));
+            }
+        }
+        if registrations.len() > 1 {
+            return Err(
+                "同一 session 的公开 primary registration 冲突 (copilot_primary_conflict)".into(),
+            );
+        }
+        let (meter, scheme) = registrations.iter().next().copied().ok_or(
+            "Copilot session 尚未登记 primary，journal 不在首版中补建计量 (copilot_primary_missing)",
+        )?;
+        if meter != PrimaryMeter::Otel {
+            return Err(
+                "首版 journal reconciliation 只接受 OTel primary (copilot_secondary_primary_mismatch)"
+                    .into(),
+            );
+        }
+        let registration = PrimaryRegistration::new(anchor.clone(), meter, scheme)
+            .map_err(|err| err.to_string())?;
+
+        let mut primary_calls = BTreeSet::new();
+        let mut aliases = BTreeSet::new();
+        for event in existing_events {
+            if event.source_anchor() != Some(anchor.as_str()) {
+                continue;
+            }
+            if let EventPayload::RequestCompleted { .. } = &event.payload
+                && let Ok(RecordKey::Copilot {
+                    record: CopilotRecord::Call { call },
+                    ..
+                }) = RecordKey::decode(&event.ingest_event_id)
+            {
+                primary_calls.insert(call);
+            }
+            if let EventPayload::CopilotCallAlias {
+                alias_namespace,
+                alias_digest,
+                ..
+            } = &event.payload
+                && alias_namespace == "response_id"
+            {
+                aliases.insert(alias_digest.clone());
+            }
+        }
+
+        let mut matched = BTreeSet::new();
+        for usage in &self.usage {
+            let found = match scheme {
+                KeyScheme::OtelResponseIdV1 => {
+                    let call = CopilotCallKey::otel_response(&registration, &usage.usage_id)
+                        .map_err(|err| err.to_string())?;
+                    primary_calls.contains(call.digest().as_str())
+                }
+                KeyScheme::OtelTraceSpanV1 => {
+                    let alias = CallAlias::response_id(&anchor, &usage.usage_id)
+                        .map_err(|err| err.to_string())?;
+                    aliases.contains(alias.digest().as_str())
+                }
+                KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
+                    unreachable!("OTel primary cannot have a non-OTel key scheme")
+                }
+            };
+            if !found {
+                return Err(
+                    "journal secondary 发现 OTel primary 未解释的调用；首版不得补计 (copilot_secondary_unmatched_call)"
+                        .into(),
+                );
+            }
+            matched.insert(&usage.usage_id);
+        }
+        Ok(Reconciliation {
+            source_anchor: anchor.to_string(),
+            journal_calls: matched.len(),
+            matched_primary_calls: matched.len(),
+            primary_calls_without_usage: primary_calls.len().saturating_sub(matched.len()),
+        })
     }
 }
 
@@ -96,6 +253,10 @@ fn parse_usage(record: &Value) -> Result<Option<UsageRecord>, String> {
         source_session: source_session.to_owned(),
         usage_id: usage_id.to_owned(),
         sequence,
+        api_call_id_from_usage_id: record["data"]
+            .get("apiCallIdFromUsageId")
+            .and_then(Value::as_bool)
+            == Some(true),
     }))
 }
 
@@ -247,5 +408,44 @@ mod tests {
         let parsed = parse(&journal).unwrap();
         assert_eq!(parsed.diagnostics.source_session_mismatches, 1);
         assert!(!parsed.diagnostics.usage_sequences_complete);
+    }
+
+    #[test]
+    fn reconciles_journal_against_an_existing_otel_primary() {
+        let otel = crate::adapters::copilot_otel::parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/otel.jsonl"
+        ))
+        .unwrap();
+        let events = otel
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d6f8", "producer")
+            .unwrap();
+        let journal = parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/session-events.jsonl"
+        ))
+        .unwrap();
+        let report = journal.reconcile(&events).unwrap();
+        assert_eq!(report.journal_calls, 1);
+        assert_eq!(report.matched_primary_calls, 1);
+        assert_eq!(report.primary_calls_without_usage, 0);
+    }
+
+    #[test]
+    fn secondary_cannot_admit_an_unmatched_journal_call() {
+        let otel = crate::adapters::copilot_otel::parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/otel.jsonl"
+        ))
+        .unwrap();
+        let events = otel
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d6f8", "producer")
+            .unwrap();
+        let journal = parse(
+            &include_str!("../../tests/fixtures/copilot-cli-1.0.125/session-events.jsonl")
+                .replace("call-fixture-a", "unmatched-call"),
+        )
+        .unwrap();
+        assert_eq!(
+            journal.reconcile(&events).unwrap_err(),
+            "journal secondary 发现 OTel primary 未解释的调用；首版不得补计 (copilot_secondary_unmatched_call)"
+        );
     }
 }

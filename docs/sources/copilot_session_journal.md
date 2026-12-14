@@ -1,9 +1,11 @@
-# `copilot_session_journal` (`src/adapters/copilot_session.rs`, `adapter_version = "copilot-session-probe-0.1"`)
+# `copilot_session_journal` (`src/adapters/copilot_session.rs`, `adapter_version = "copilot-session-0.1"`)
 
-Phase 0 inspect-only reader for a persisted Copilot `events.jsonl`.
+Reader for a persisted Copilot `events.jsonl`.
 
 ```sh
 art --json ingest inspect copilot-session --file <events.jsonl>
+
+art --json ingest copilot-session --file <events.jsonl> --run <RUN_ID>
 ```
 
 The probe reads only structured metadata needed to validate identity and
@@ -23,6 +25,9 @@ same identifier across OTel `gen_ai.response.id`, journal accounting `usageId`
 and assistant `apiCallId`. This is generation evidence, not a permission to use
 message/event ID as a call identity in another generation.
 
-This capability is inspect-only. It does not select a primary meter, publish an
-ART request or claim Run ownership. The canonical identity, merge and coverage
+Inspect is read-only. The ingest command is reconciliation-only: it requires an
+existing Run, loads public Copilot facts from that Run and the other Run files of
+the same source anchor, verifies an OTel primary, and rejects a journal call that
+the primary cannot account for. It does not write a request, alias, field
+refinement, usage delta or claim. The canonical identity, merge and coverage
 rules are defined in `docs/copilot-call-contract.md`.
