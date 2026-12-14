@@ -1,10 +1,12 @@
-# `copilot_otel` (`src/adapters/copilot_otel.rs`, `adapter_version = "copilot-otel-probe-0.1"`)
+# `copilot_otel` (`src/adapters/copilot_otel.rs`, `adapter_version = "copilot-otel-0.1"`)
 
-Phase 0 inspect-only reader for the flattened JSON-lines file emitted by
+Reader for the flattened JSON-lines file emitted by
 GitHub Copilot 1.0.125's local OpenTelemetry file exporter.
 
 ```sh
 art --json ingest inspect copilot-otel --file <copilot-otel.jsonl>
+
+art --json ingest copilot-otel --file <copilot-otel.jsonl> --run <RUN_ID>
 ```
 
 The probe accepts mixed `span` and `metric` records with the default
@@ -26,7 +28,9 @@ tool arguments/results, paths and raw attribute maps are not printed. Content
 attributes are counted so a capture-enabled file is visible as a policy
 violation candidate.
 
-This capability is inspect-only. It does not create an `EventEnvelope`,
-canonical request, primary-meter registration, ownership claim or ART usage.
-Phase 0's sanitized 1.0.125 fixture is under
+Inspect remains read-only. Explicit ingest accepts one complete source session,
+requires `--run`, rejects content capture, writes the session's OTel primary
+registration atomically, and claims one root `invoke_agent` unit per trace.
+`chat` spans become immutable canonical requests. Journal data remains
+reconciliation-only. Phase 0's sanitized 1.0.125 fixture is under
 `tests/fixtures/copilot-cli-1.0.125/`.

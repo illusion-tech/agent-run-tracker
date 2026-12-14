@@ -1,19 +1,28 @@
-//! Inspect-only reader for Copilot CLI's local OTel file exporter.
+//! Reader for Copilot CLI's local OTel file exporter.
 //!
 //! This probe accepts the flattened JSON-lines format emitted by Copilot
-//! 1.0.125 (`span` and `metric` records). It deliberately produces no ART
-//! accounting events until the supported generation and public contract are
-//! frozen.
+//! 1.0.125 (`span` and `metric` records). Inspect mode emits only diagnostics;
+//! explicit ingest emits canonical accounting facts under the one-source
+//! contract.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::schema::NormalizedUsage;
+use crate::copilot::{
+    COPILOT_SESSION, CallAlias, CopilotCallKey, CopilotUnitKey, FieldEvidenceId,
+    FieldEvidenceValue, FieldSemantic, KeyScheme, NumericConstraint, PrimaryMeter,
+    PrimaryRegistration, UnitKind,
+};
+use crate::identity::{CopilotRecord, PublicAnchor, RecordKey};
+use crate::schema::{
+    Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, NormalizedUsage, Provenance, RunStatus,
+};
 
 pub const SOURCE_NAME: &str = "copilot_otel";
-pub const ADAPTER_VERSION: &str = "copilot-otel-probe-0.1";
+pub const ADAPTER_VERSION: &str = "copilot-otel-0.1";
 pub const SERVICE_NAME: &str = "github-copilot";
 pub const INSTRUMENTATION_SCOPE: &str = "github.copilot";
 
@@ -81,6 +90,9 @@ struct Call {
     response: Option<String>,
     trace: String,
     span: String,
+    parent_span: Option<String>,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
     requested_model: Option<String>,
     resolved_model: Option<String>,
     service_request: Option<String>,
@@ -88,11 +100,20 @@ struct Call {
     status: TerminalStatus,
 }
 
+#[derive(Clone, Debug)]
+struct Invocation {
+    conversation: Option<String>,
+    trace: String,
+    span: String,
+    root: bool,
+}
+
 /// A parsed file whose raw identifiers remain private to the reader.
 #[derive(Clone, Debug, Default)]
 pub struct Parsed {
     pub diagnostics: Diagnostics,
     calls: Vec<Call>,
+    invocations: Vec<Invocation>,
 }
 
 impl Parsed {
@@ -125,6 +146,384 @@ impl Parsed {
     pub fn call_count(&self) -> usize {
         self.calls.len()
     }
+
+    /// Build the canonical accounting events of one explicit OTel import.
+    ///
+    /// This reader requires one source session and one verified root
+    /// `invoke_agent` per chat trace. It never infers ownership from a
+    /// currently active Run: the caller supplies the explicit Run and the
+    /// writer atomically claims every unit start.
+    ///
+    /// # Errors
+    /// Rejects multiple sessions, content capture, missing source identity,
+    /// calls without a verifiable invocation parent, or invalid evidence.
+    pub fn events(
+        &self,
+        run_id: &str,
+        producer_instance_id: &str,
+    ) -> Result<Vec<EventEnvelope>, String> {
+        if self.diagnostics.content_attributes != 0 {
+            return Err("Copilot OTel 文件启用了内容捕获，显式导入拒绝处理敏感属性 (copilot_content_capture)".into());
+        }
+        if self.calls.is_empty() {
+            return Err(
+                "Copilot OTel 文件没有受支持的 chat span，未生成计量事实 (copilot_missing_chat)"
+                    .into(),
+            );
+        }
+        let sessions: BTreeSet<&str> = self
+            .calls
+            .iter()
+            .map(|call| {
+                call.conversation.as_deref().ok_or(
+                    "Copilot chat span 缺少 gen_ai.conversation.id (copilot_missing_source_session)",
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        if sessions.len() != 1 {
+            return Err(format!(
+                "Copilot OTel 导入一次只接受一个 source session，实际为 {} 个 (copilot_multiple_source_sessions)",
+                sessions.len()
+            ));
+        }
+        let source_session = *sessions
+            .first()
+            .expect("the preceding check proves one source session");
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, source_session);
+        let key_scheme = if self.calls.iter().all(|call| call.response.is_some()) {
+            KeyScheme::OtelResponseIdV1
+        } else {
+            KeyScheme::OtelTraceSpanV1
+        };
+        let registration = PrimaryRegistration::new(anchor.clone(), PrimaryMeter::Otel, key_scheme)
+            .map_err(|err| err.to_string())?;
+
+        let mut events = Vec::new();
+        events.push(event(
+            run_id,
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            },
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme,
+                provenance: provenance(
+                    producer_instance_id,
+                    &anchor,
+                    MetricScope::SessionTotal,
+                    Completeness::Complete,
+                    None,
+                ),
+            },
+        ));
+
+        let mut owned_units = BTreeSet::new();
+        for call in &self.calls {
+            let roots: Vec<&Invocation> = self
+                .invocations
+                .iter()
+                .filter(|invocation| {
+                    invocation.root
+                        && invocation.trace == call.trace
+                        && invocation.conversation.as_deref() == Some(source_session)
+                })
+                .collect();
+            if roots.len() != 1 {
+                return Err(format!(
+                    "Copilot chat trace 必须有且仅有一个已验证的 root invoke_agent，实际为 {} 个 (copilot_unverified_invocation)",
+                    roots.len()
+                ));
+            }
+            let invocation = roots[0];
+            let unit = CopilotUnitKey::new(
+                anchor.clone(),
+                UnitKind::AgentInvocation,
+                &format!("{}:{}", invocation.trace, invocation.span),
+            )
+            .map_err(|err| err.to_string())?;
+            if owned_units.insert(unit.digest().as_str().to_owned()) {
+                let key = RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::UnitOwnership {
+                        unit: unit.digest().as_str().to_owned(),
+                    },
+                };
+                events.push(event(
+                    run_id,
+                    key,
+                    EventPayload::CopilotUnitOwnership {
+                        unit_digest: unit.digest().as_str().to_owned(),
+                        unit_kind: UnitKind::AgentInvocation,
+                        provenance: provenance(
+                            producer_instance_id,
+                            &anchor,
+                            MetricScope::RunSelf,
+                            Completeness::Complete,
+                            None,
+                        ),
+                    },
+                ));
+            }
+
+            let call_key = match key_scheme {
+                KeyScheme::OtelResponseIdV1 => CopilotCallKey::otel_response(
+                    &registration,
+                    call.response
+                        .as_deref()
+                        .expect("the selected scheme requires every response ID"),
+                ),
+                KeyScheme::OtelTraceSpanV1 => {
+                    CopilotCallKey::otel_trace_span(&registration, &call.trace, &call.span)
+                }
+                KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
+                    unreachable!("OTel import cannot select a non-OTel key scheme")
+                }
+            }
+            .map_err(|err| err.to_string())?;
+            let record = RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Call {
+                    call: call_key.digest().as_str().to_owned(),
+                },
+            };
+            let scope = if call.parent_span.as_deref() == Some(invocation.span.as_str()) {
+                MetricScope::RunSelf
+            } else {
+                MetricScope::RunTree
+            };
+            let status = match call.status {
+                TerminalStatus::Succeeded => RunStatus::Succeeded,
+                TerminalStatus::Failed => RunStatus::Failed,
+                TerminalStatus::Cancelled => RunStatus::Cancelled,
+                TerminalStatus::Pending | TerminalStatus::Unknown => RunStatus::Incomplete,
+            };
+            let latency = call
+                .started_at_ms
+                .zip(call.ended_at_ms)
+                .and_then(|(start, end)| u64::try_from(end.checked_sub(start)?).ok());
+            events.push(event(
+                run_id,
+                record.clone(),
+                EventPayload::RequestCompleted {
+                    request_id: record.entity(run_id),
+                    native_message_id: None,
+                    raw_model_id: call
+                        .resolved_model
+                        .clone()
+                        .or_else(|| call.requested_model.clone())
+                        .unwrap_or_else(|| "unknown".into()),
+                    effort: EffortTriple::default(),
+                    status,
+                    started_at_ms: call.started_at_ms,
+                    ended_at_ms: call.ended_at_ms,
+                    request_latency_ms: latency,
+                    run_api_duration_ms: None,
+                    run_duration_ms: None,
+                    usage: call.usage.clone(),
+                    observed_usage: None,
+                    raw_usage: None,
+                    cost_usd: None,
+                    cost_basis: None,
+                    counter_stream: None,
+                    provenance: provenance(
+                        producer_instance_id,
+                        &anchor,
+                        scope,
+                        Completeness::Partial,
+                        Some("otel_delivery_unconfirmed"),
+                    ),
+                },
+            ));
+
+            let channel_record = format!("otel:chat:{}:{}", call.trace, call.span);
+            let evidence_target = EvidenceTarget {
+                run_id,
+                producer: producer_instance_id,
+                anchor: &anchor,
+                call: &call_key,
+                channel_record: &channel_record,
+            };
+            push_model_evidence(
+                &mut events,
+                &evidence_target,
+                FieldSemantic::RequestedModel,
+                call.requested_model.as_deref(),
+            )?;
+            push_model_evidence(
+                &mut events,
+                &evidence_target,
+                FieldSemantic::ResolvedModel,
+                call.resolved_model.as_deref(),
+            )?;
+            for (field, value) in numeric_usage(&call.usage) {
+                push_numeric_evidence(&mut events, &evidence_target, field, value);
+            }
+
+            let alias = match key_scheme {
+                KeyScheme::OtelResponseIdV1 => {
+                    CallAlias::trace_span(&anchor, &call.trace, &call.span)
+                }
+                KeyScheme::OtelTraceSpanV1 => {
+                    if let Some(response) = call.response.as_deref() {
+                        CallAlias::response_id(&anchor, response)
+                    } else {
+                        continue;
+                    }
+                }
+                KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
+                    unreachable!("OTel import cannot select a non-OTel alias")
+                }
+            }
+            .map_err(|err| err.to_string())?;
+            events.push(event(
+                run_id,
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::Alias {
+                        alias: alias.digest().as_str().to_owned(),
+                    },
+                },
+                EventPayload::CopilotCallAlias {
+                    call_digest: call_key.digest().as_str().to_owned(),
+                    alias_namespace: alias.namespace().to_owned(),
+                    alias_digest: alias.digest().as_str().to_owned(),
+                    provenance: provenance(
+                        producer_instance_id,
+                        &anchor,
+                        MetricScope::Request,
+                        Completeness::Complete,
+                        None,
+                    ),
+                },
+            ));
+        }
+        Ok(events)
+    }
+}
+
+fn event(run_id: &str, key: RecordKey, payload: EventPayload) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: key.encode(),
+        native_event_id: None,
+        run_id: run_id.to_owned(),
+        recorded_at_ms: None,
+        payload,
+    }
+}
+
+fn provenance(
+    producer_instance_id: &str,
+    anchor: &PublicAnchor,
+    scope: MetricScope,
+    completeness: Completeness,
+    gap_reason: Option<&str>,
+) -> Provenance {
+    Provenance {
+        source: COPILOT_SESSION.into(),
+        producer_instance_id: producer_instance_id.to_owned(),
+        source_anchor: Some(anchor.to_string()),
+        metric_mode: MetricMode::Delta,
+        scope,
+        completeness,
+        gap_reason: gap_reason.map(str::to_owned),
+        adapter_version: ADAPTER_VERSION.into(),
+    }
+}
+
+fn numeric_usage(usage: &NormalizedUsage) -> [(FieldSemantic, Option<u64>); 5] {
+    [
+        (FieldSemantic::InputTokens, usage.input_tokens),
+        (FieldSemantic::OutputTokens, usage.output_tokens),
+        (
+            FieldSemantic::CacheReadTokens,
+            usage.cache_read_input_tokens,
+        ),
+        (
+            FieldSemantic::CacheWriteTokens,
+            usage.cache_write_input_tokens,
+        ),
+        (
+            FieldSemantic::ReasoningTokens,
+            usage.reasoning_output_tokens,
+        ),
+    ]
+}
+
+struct EvidenceTarget<'a> {
+    run_id: &'a str,
+    producer: &'a str,
+    anchor: &'a PublicAnchor,
+    call: &'a CopilotCallKey,
+    channel_record: &'a str,
+}
+
+fn push_model_evidence(
+    events: &mut Vec<EventEnvelope>,
+    target: &EvidenceTarget<'_>,
+    field: FieldSemantic,
+    model: Option<&str>,
+) -> Result<(), String> {
+    let Some(model) = model else {
+        return Ok(());
+    };
+    push_field_evidence(
+        events,
+        target,
+        field,
+        FieldEvidenceValue::text(model).map_err(|err| err.to_string())?,
+    );
+    Ok(())
+}
+
+fn push_numeric_evidence(
+    events: &mut Vec<EventEnvelope>,
+    target: &EvidenceTarget<'_>,
+    field: FieldSemantic,
+    value: Option<u64>,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    push_field_evidence(
+        events,
+        target,
+        field,
+        FieldEvidenceValue::numeric(NumericConstraint::exact(value)),
+    );
+}
+
+fn push_field_evidence(
+    events: &mut Vec<EventEnvelope>,
+    target: &EvidenceTarget<'_>,
+    field: FieldSemantic,
+    value: FieldEvidenceValue,
+) {
+    let evidence = FieldEvidenceId::derive(target.call, "otel", target.channel_record, field);
+    events.push(event(
+        target.run_id,
+        RecordKey::Copilot {
+            anchor: target.anchor.clone(),
+            record: CopilotRecord::FieldEvidence {
+                call: target.call.digest().as_str().to_owned(),
+                evidence: evidence.as_str().to_owned(),
+            },
+        },
+        EventPayload::CopilotFieldEvidence {
+            call_digest: target.call.digest().as_str().to_owned(),
+            evidence_digest: evidence.as_str().to_owned(),
+            field,
+            value,
+            provenance: provenance(
+                target.producer,
+                target.anchor,
+                MetricScope::Request,
+                Completeness::Complete,
+                None,
+            ),
+        },
+    ));
 }
 
 fn string<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -140,6 +539,13 @@ fn count(object: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
         Value::String(text) => text.parse().ok(),
         _ => None,
     }
+}
+
+fn time_ms(record: &Value, key: &str) -> Option<i64> {
+    let parts = record.get(key)?.as_array()?;
+    let seconds = parts.first()?.as_i64()?;
+    let nanos = parts.get(1).and_then(Value::as_i64).unwrap_or(0);
+    seconds.checked_mul(1_000)?.checked_add(nanos / 1_000_000)
 }
 
 fn text_scope(record: &Value) -> Option<&str> {
@@ -235,6 +641,12 @@ fn parse_call(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<
         response: string(attrs, "gen_ai.response.id").map(str::to_owned),
         trace: record.get("traceId")?.as_str()?.to_owned(),
         span: record.get("spanId")?.as_str()?.to_owned(),
+        parent_span: record
+            .get("parentSpanId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        started_at_ms: time_ms(record, "startTime"),
+        ended_at_ms: time_ms(record, "endTime"),
         requested_model: string(attrs, "gen_ai.request.model").map(str::to_owned),
         resolved_model: string(attrs, "gen_ai.response.model").map(str::to_owned),
         service_request: string(attrs, "github.copilot.service_request_id").map(str::to_owned),
@@ -247,6 +659,21 @@ fn parse_call(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<
             ..Default::default()
         },
         status: terminal_status(record, attrs),
+    })
+}
+
+fn parse_invocation(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<Invocation> {
+    if string(attrs, "gen_ai.operation.name") != Some("invoke_agent") {
+        return None;
+    }
+    Some(Invocation {
+        conversation: string(attrs, "gen_ai.conversation.id").map(str::to_owned),
+        trace: record.get("traceId")?.as_str()?.to_owned(),
+        span: record.get("spanId")?.as_str()?.to_owned(),
+        root: attrs
+            .get("gen_ai.agent.invocation.root")
+            .and_then(Value::as_bool)
+            == Some(true),
     })
 }
 
@@ -322,7 +749,12 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                 })?;
                 parsed.diagnostics.content_attributes += content_attribute_count(&record, attrs);
                 match string(attrs, "gen_ai.operation.name") {
-                    Some("invoke_agent") => parsed.diagnostics.invoke_agent_spans += 1,
+                    Some("invoke_agent") => {
+                        parsed.diagnostics.invoke_agent_spans += 1;
+                        if let Some(invocation) = parse_invocation(&record, attrs) {
+                            parsed.invocations.push(invocation);
+                        }
+                    }
                     Some("execute_tool") => parsed.diagnostics.tool_spans += 1,
                     Some("chat") => {
                         let call = parse_call(&record, attrs).ok_or_else(|| {
@@ -364,6 +796,7 @@ mod tests {
     use super::*;
 
     const CHAT: &str = r#"{"type":"span","traceId":"trace-a","spanId":"span-a","name":"chat model-a","startTime":[1,0],"endTime":[2,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"auto","gen_ai.response.model":"model-a","gen_ai.conversation.id":"session-a","gen_ai.response.id":"call-a","github.copilot.interaction_id":"interaction-a","github.copilot.service_request_id":"service-a","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.cache_read.input_tokens":3,"gen_ai.usage.output_tokens":2},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.125"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.125"}}"#;
+    const INVOCATION: &str = r#"{"type":"span","traceId":"trace-a","spanId":"span-root","name":"invoke_agent","startTime":[0,0],"endTime":[3,0],"attributes":{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"session-a","gen_ai.agent.invocation.root":true},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.125"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.125"}}"#;
 
     #[test]
     fn parses_one_flattened_file_chat_without_content() {
@@ -421,5 +854,33 @@ mod tests {
         assert_eq!(parsed.diagnostics.content_attributes, 1);
         let output = serde_json::to_string(&parsed.diagnostics).unwrap();
         assert!(!output.contains("secret"));
+    }
+
+    #[test]
+    fn explicit_ingest_builds_one_immutable_call_and_public_evidence() {
+        let parsed = parse(&format!("{INVOCATION}\n{CHAT}\n")).unwrap();
+        let events = parsed
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d6f8", "producer")
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.payload, EventPayload::CopilotUnitOwnership { .. }))
+        );
+        let requests: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.payload, EventPayload::RequestCompleted { .. }))
+            .collect();
+        assert_eq!(requests.len(), 1);
+        let public = serde_json::to_string(&events).unwrap();
+        assert!(!public.contains("session-a"));
+        assert!(!public.contains("call-a"));
+        assert!(!public.contains("interaction-a"));
+        assert!(!public.contains("trace-a"));
     }
 }

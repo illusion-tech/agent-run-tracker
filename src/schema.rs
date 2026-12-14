@@ -115,7 +115,11 @@ pub(crate) fn has_declared_usage_gap(gap_reason: Option<&str>) -> bool {
         reasons.split(',').map(str::trim).any(|reason| {
             matches!(
                 reason,
-                "missing_usage" | "missing_response_records" | "unsupported_harness_adapter"
+                "missing_usage"
+                    | "missing_response_records"
+                    | "unsupported_harness_adapter"
+                    | "otel_delivery_unconfirmed"
+                    | "interrupted_usage"
             )
         })
     })

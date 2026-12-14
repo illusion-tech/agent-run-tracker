@@ -117,9 +117,9 @@ const SOURCES: &[Source] = &[
         required_args: &["--file"],
         ranges: &[],
         version_source: Some("resource.attributes.service.version"),
-        guidance: "Phase 0 inspect-only；读取 chat/invoke_agent/execute_tool 与 metrics。不得与 journal 生成重复 ART request。",
+        guidance: "显式 ingest 仅接受一个完整 session；要求 --run，primary 固定为 OTel，journal 只能随后 reconciliation。",
         pending_fields: &[],
-        inspect_only: true,
+        inspect_only: false,
     },
     Source {
         harnesses: &["github/copilot/cli", "github/copilot/desktop"],
