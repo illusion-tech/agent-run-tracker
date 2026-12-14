@@ -1,203 +1,178 @@
-# agent-run-tracker (`art`)
+# Agent Run Tracker (ART)
 
-Trustworthy CLI (`art`) for collecting, deduplicating, redacting, and summarizing AI coding agent runs across Git repositories.
+**English** · [简体中文](README.zh-CN.md)
 
-Implements the frozen contract defined in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). Run events carry `schema_version = 3`.
+ART links AI coding agent runs to Git commits and work items. See which
+runs contributed to a change, which models and tool calls the logs recorded,
+and how much usage you can verify.
 
-ART keeps no compatibility with its historical versions and migrates
-forward only: releases may break, upgrades are migrations and rebuilds,
-and harness formats are read at their named generations. See
-[compatibility](docs/compatibility.md).
+ART leaves missing usage unknown and never scores code quality.
 
-## Capabilities
+[Read a report](#read-a-report) · [Try the sample](#try-the-sample) · [Connect a project](#connect-a-project) · [Scripts and CI](#scripts-and-ci)
 
-- **Worktree-scoped CLI** with an active run in `<git-dir>/art/active-run.json`, optional user defaults, structured `--json` output and `--quiet` mode. See [configuration and exit codes](docs/cli-design.md) for command-specific behavior.
-- **Stable Run ID (`run_<26-char lowercase Crockford Base32 ULID>`)**: strictly enforces the 128-bit upper bound (`0`–`7` leading character) and 48-bit millisecond timestamp + 80-bit CSPRNG layout.
-- **Versioned harness adapters**: eight sources, Codex CLI and Codex Desktop, Claude Code transcripts and OTel logs, Antigravity, MiniMax Code, ZCode and OpenCode. The [adapter guide](docs/adapters.md) lists them with the adapter version of each and leads to the page of every source.
-- **Canonical model IDs in reports**: records keep the model name upstream wrote (`raw_model_id`); reports name each model by its canonical ID from the model registry, whichever harness reached it, and list unregistered models. See [architecture section 3.4](docs/architecture.md).
-- **Registered harness and model IDs**: the `agent-run-registry` crate holds the canonical harness IDs (`<publisher>/<product>/<surface>`) and model IDs (`<lab>/<model>`) for `art` and for every project that checks them. `run start` and `run restore` accept only a harness ID that the registry holds exactly, and `art validate` rejects a Run that names another. See [Harness and Model Registries](docs/registry.md).
-- **Deterministic Rebase SHA Backfill**: two-step `original_oid -> main_oid` mapping from the final queued PR head commit sequence; updates both `primary_author` and `contributing` links and fails closed on ambiguity/squash.
-- **Work items**: a Run links one or more work items (`gh:<owner>/<repo>#<number>`) at the start or with `run link-task` before its end, and cannot end without one. Each dataset records the work items of the repository that `data/v1/datasets.json` in the data repository declares; every writer and `art validate` refuse others. Reports count a Run of several work items whole under each. See [Work items](docs/cli-design.md#work-items).
-- **Public dataset checks** screen run events before append. Validate the entire data root, including PR and task records, and review the diff before sharing. `art validate --base <REV>` also checks that a change only appends to the Run files a Git commit holds and removes none of its records. SQLite is a disposable local index.
-- **Publication**: `art publish --task <TASK_ID> --via pr|push` sends the Runs of a work item, with its PR and task records, to the remote of the data repository from a temporary worktree, after the same validation and baseline check as the data repository's CI; the working tree of the data repository stays as it is. `--via pr --auto-merge` opens one pull request per work item and turns on its auto-merge while its head is the pushed commit. `git` and `gh` use the existing login; ART reads no token. See [Publication](docs/cli-design.md#publication-art-publish).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/overview-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/en/overview-light.svg">
+  <img src="docs/images/en/overview-light.svg" alt="ART links agent logs and a Git commit to issue 42. The report shows one run with complete coverage and one with partial coverage.">
+</picture>
 
-## Command Tree
+## Read a report
+
+**Both runs succeeded. Why is the token total unknown?** In this
+[synthetic example][sample], the implementation run links one commit to
+`gh:example/widget#42`. The review run is missing response records.
+Only one of the two runs has complete coverage.
+
+Here is an excerpt from `art 0.6.0` running `report task` on that work item.
 
 ```text
-art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
-
-  init                     Write default data_repo / repo / db cache path to user config
-  new-id                   Generate a contract-compliant Run ID (run_<ulid>)
-  registry
-    lookup                 Find registered harness and model IDs by name
-    check                  Check exact harness and model IDs
-  run
-    start                  Start a run, write run_started JSONL, set worktree active run
-    status                 Show the active run bound to the current Git worktree
-    link-task              Link work items to the active/specified run before its end
-    link-commit            Link a Git commit OID (default: HEAD) to the active/specified run
-    end                    End a run from its saved start (explicit --run keeps the pointer)
-    clear-ended <RUN_ID>   Verify the saved end and release the matching worktree pointer
-    restore                Rebuild an ended Run under its original ID to collect it again
-    list                   List runs (filterable by --task / --status)
-  ingest
-    capabilities           List supported log formats and ranges for a registered harness
-    codex                  Import Codex Desktop or CLI JSONL into the active/specified run
-    claude-code            Import Claude Code JSONL log into the active/specified run
-    claude-code-otel       Import Claude Code OTLP/JSON log lines into the active/specified run
-    antigravity            Import Antigravity transcript JSONL into the active/specified run
-    mcode                  Import MiniMax Code session JSONL into the active/specified run
-    zcode                  Import the usage tables of a ZCode session store into the active/specified run
-    opencode               Import the sessions of an OpenCode session store into the active/specified run
-    inspect                Preview models, engine version, bounds and redaction without writing
-  sync
-    pr                     Backfill PR -> main SHA mapping into prs/<bucket>/pr-<n>.json
-    task                   Record no-PR task closure state into tasks/<bucket>/task-<n>.json
-    rebuild                Rebuild local SQLite derived cache from JSONL source of truth
-  report
-    task <TASK_ID>         Task-level PR rework, token, effort, tool-time & run coverage
-    summary                Cross-task counts, PR rework and model/effort distribution
-    doctor                 Find run gaps, unresolved commits and unknown PR rework counts
-  validate [DATA_REPO]     Validate JSONL schema, redaction rules, and ingest_event_id uniqueness;
-                           --base <REV> also checks append-only changes against a commit
-  publish                  Publish the records of a work item or Run to the data repository's remote
+Tokens   : input=n/a (observed=1200, cache_read=n/a, cache_write=n/a)
+           output=n/a (observed=300, reasoning=n/a)  total=n/a
+Warnings :
+  - run `run_01m9t077rddcfmcdtb0rk6btyv`: missing_response_records
+Effort   : openai/gpt-5.4[high]=1
+Tools    : calls=1 (attempts=1)  cumulative=1.2s  active_union=1.2s
 ```
 
-## Quick start
+ART observed at least 1,200 input tokens and 300 output tokens. The full
+total is unknown (`n/a`). The 50% figure measures the share of runs with
+complete records. The fraction of tokens captured remains unknown.
+The [implementation record][implementation] names the tool behind the
+one reported call, `cargo_test`.
 
-Check `art --version`. If the CLI is missing, follow the
-[installation steps](skills/agent-run-tracker/SKILL.md#check-or-install-the-cli).
-The examples below target `art 0.6.0`. To install this release from
-crates.io when approved, run
+## Try the sample
+
+Use the [sample directory][sample] from the same revision as this README.
+On GitHub, open the repository on this branch, select **Code → Download ZIP**
+and extract it. Start in the directory containing this README. The
+`v0.6.0` release archive predates the sample. Use that version of the CLI
+with the data linked here.
+
+You need no coding agent, real logs, Git checkout or existing ART settings.
+This example runs locally and publishes nothing.
+
+### Install the CLI
+
+If `art --version` prints `art 0.6.0`, [run the report](#run-the-report).
+For a fresh install, use [rustup][rustup] with the Rust 1.100.0 toolchain
+and Cargo, a native C compiler and a linker. Make sure Cargo's `bin`
+directory is on your `PATH`. To keep another ART version, add `--root`
+with a new directory to the install command and put its `bin` first on
+this shell's `PATH`.
 
 ```sh
-cargo install agent-run-tracker --version 0.6.0 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.6.0 --locked
 art --version
 ```
 
-To build an approved commit instead, use Git to check it out, then run
-`cargo install --locked --path "$src"` against that directory. This avoids
-[Cargo's SHA-256 Git limitation](https://github.com/rust-lang/cargo/issues/14942).
-Cargo cannot read this repository's SHA-256 history either, so a crates.io
-package records no source commit; the release notes name the commit of each
-published version. The project you track needs no Cargo dependency.
+Confirm `art 0.6.0` before continuing. The [release notes][release] identify
+the source commit. Your project needs no Cargo dependency.
 
-### Check IDs and sources offline
+### Run the report
 
-With the CLI installed, these commands need no checkout, configuration
-or tracking. Confirm the actual entry point and model before checking
-the exact IDs. For an identity-only task, stop after the check.
+Choose one block. It copies the sample to a temporary directory and
+points ART at an unused configuration path. ART builds the report in
+memory and can create local state under `.art/` in that directory.
+After installation, the report works offline.
 
-```sh
-art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
-art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
-art --json ingest capabilities --harness minimax/minimax-code/desktop
-```
-
-The last command describes supported formats without probing the machine.
-For an authorized MiniMax Code preview, set `$log` to the verified
-`messages.jsonl` and use the inclusive creation times of this task's
-first and last requests for `$start` and `$end` in Unix milliseconds.
+**Linux · POSIX shell**
 
 ```sh
-art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
+(
+    set -eu
+    box=$(mktemp -d)
+    cp -R examples/first-report/data "$box/"
+    export ART_CONFIG="$box/config.json"
+    art --data-repo "$box" --repo demo report task 'gh:example/widget#42'
+)
 ```
 
-Check [identity and bounds](docs/cli-design.md#preview-identity-and-selection)
-and pending tools. Preview leaves the Run and data repository untouched.
-Never add `--finalize` to a live source.
+**Windows · PowerShell 7.4 or later**
 
-### Record an authorized Run
-
-In that project's Git worktree, check `art --json run status`. The CLI in
-this checkout [refuses conflicting starts](docs/cli-design.md#startup-and-failure-recovery).
-Releases before `v0.3.0` lack this protection and the cleanup command. See
-[Windows pointer recovery](docs/cli-design.md#recover-an-older-windows-pointer)
-if an older CLI saved a drive-relative data root. Follow the
-[run workflow](skills/agent-run-tracker/SKILL.md) to bind the project and data
-root, start only when idle, import a bounded export and verify the outcome.
-The workflow also covers tasks without a commit or supported export.
-You can read it directly without installing a Skill.
-
-## Install the Agent Skill
-
-Use the Skill from `v0.6.0` with `art 0.6.0`, or build and install both
-from the same approved commit.
-Set `$rev` to a reviewed full commit ID **containing the Skill** and `$src`
-to a new absolute checkout path. For a release, use the commit its tag
-points to. Reuse the verified checkout if you just installed the CLI.
-
-```sh
-git clone --no-checkout https://github.com/illusion-tech/agent-run-tracker.git "$src"
-git -C "$src" switch --detach "$rev"
-git -C "$src" rev-parse HEAD
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $box = [IO.Directory]::CreateTempSubdirectory('art-').FullName
+    Copy-Item -LiteralPath ./examples/first-report/data -Destination $box -Recurse
+    $previous = $env:ART_CONFIG
+    try {
+        $env:ART_CONFIG = Join-Path $box 'config.json'
+        art --data-repo $box --repo demo report task 'gh:example/widget#42'
+    } finally {
+        $env:ART_CONFIG = $previous
+    }
+}
 ```
 
-Stop if any command fails or the printed ID differs from `$rev`.
+Look for `Coverage : 1/2 runs complete (50.0%)  [UNCERTAIN]` and
+`missing_response_records`. In the run table, the review row shows
+`succeeded` under `STATUS` and `partial` under `COMPLETE`.
 
-### Direct installation in any Git project
+## Connect a project
 
-Copy the entire `skills/agent-run-tracker` directory from that checkout into
-a skill directory your agent reads. For example, if `$skills` names an
-existing user-level or project-level skill directory, use the following
-POSIX shell command. Review any existing installation before replacing it.
+Check the [Adapter Guide][adapters] for supported sources and versions.
+You can [verify IDs and discover readers][identity] offline without
+opening a log. Installing ART or the [optional Agent Skill][skill]
+grants no permission to collect or publish data.
 
-```sh
-test -d "$skills" && test ! -e "$skills/agent-run-tracker" &&
-  cp -R "$src/skills/agent-run-tracker" "$skills/"
-```
+After obtaining permission to collect, follow the [run workflow][workflow].
+Confirm the destination, check `art --json run status` and [preview the
+authorized range][preview] before importing it. For an existing run,
+see [startup and recovery][recovery] or [older Windows pointers][windows].
 
-Check that `agent-run-tracker/SKILL.md` and its `references/` are present.
-The installed copy works without the checkout, Symposium or a Cargo workspace.
+## Data boundaries
 
-### Optional Symposium distribution
+Raw logs stay local. ART writes selected, redacted records to the data
+repository. Run events live in JSONL. SQLite indexes can be rebuilt.
+Review the records and validate the entire data root before sharing.
+[Publication][publish] is optional and requires separate authorization.
 
-For an existing Symposium setup, add the following entry to its user
-configuration. Substitute the absolute path to the pinned checkout's
-`skills/` directory. Keep the checkout available for future syncs.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/data-flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/en/data-flow-light.svg">
+  <img src="docs/images/en/data-flow-light.svg" alt="Selected records from local logs pass through redaction into Run JSONL. Reports use these records locally. Publishing them is a separate step that requires permission.">
+</picture>
 
-```toml
-[[registry]]
-name = "art-local"
-path = "<checkout>/skills"
-```
+The [LaneFlow telemetry contract][contract] defines the event schema and
+redaction rules. [Upgrades](docs/compatibility.md) move forward only and can
+require data migration or a cache rebuild. Read the [release notes][releases]
+before upgrading.
 
-From the intended Cargo workspace, confirm the registry source in
-`symposium status`, enable the Skill and check its state.
+## Scripts and CI
 
-```sh
-symposium status
-symposium use agent-run-tracker
-symposium status
-```
+Use `--json` for parsing. Check the [exit code][exit] and [report fields][reports].
+A successful command can return `null` for unknown usage. Check
+`coverage_warnings` before interpreting totals.
 
-With Symposium 0.7.0, this [standalone registry skill](https://symposium.dev/reference/plugin-source.html)
-stays dormant until [enabled by name](https://symposium.dev/reference/symposium-use.html).
-The package defines no hooks or MCP servers. Symposium itself syncs agent
-settings and can register its own hooks. Use direct installation if those
-changes are unwanted.
+## Documentation and help
 
-### Compose with project policy
-
-Installing the Skill, authorizing collection in a project and publishing
-data are separate decisions. A repository Skill can delegate with a short
-instruction like this.
-
-> Check this project's local tracking preference. If enabled, provide the
-> approved repository key, data root and task to the `agent-run-tracker`
-> Skill. Apply this project's commit rules to the returned ID. Follow local
-> policy for missing adapters and obtain authorization before external
-> issue creation or publication.
-
-## Documentation
-
-- [CLI Design (`docs/cli-design.md`)](docs/cli-design.md) — command tree, config precedence, worktree active-run state, `--json` & exit code contracts, and the commands that are not built.
-- [Architecture & Data Flow (`docs/architecture.md`)](docs/architecture.md) — JSONL source-of-truth vs. derived SQLite cache, `counter_stream_baselines` persistence, redaction gate, and rebase SHA backfill.
-- [Harness and Model Registries (`docs/registry.md`)](docs/registry.md) — canonical harness and model IDs, where they are checked, and how to register one.
-- [Harness Adapter Guide (`docs/adapters.md`)](docs/adapters.md) — the sources with the adapter version of each, a page per source with its contract, the rules the sources share (range import, identity mapping), and how to add a source.
-- [Compatibility (`docs/compatibility.md`)](docs/compatibility.md) — no compatibility with historical versions: releases may break, upgrades migrate forward only, and harness formats are read at their named generations.
-- [Upstream Telemetry Contract](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md) — normative event schema and redaction redlines maintained in `illusion-tech/laneflow`.
+- [CLI reference][cli] · [Configuration and cache selection][config]
+- [Build from a reviewed commit][build] · [Install the Skill][skill] · [Symposium][symposium]
+- [Harness and model IDs](docs/registry.md) · [Architecture and commit mapping](docs/architecture.md)
+- [Get help or report a problem][issues]. Keep private logs and credentials out of issues.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+[Apache License 2.0](LICENSE)
+
+[sample]: examples/first-report/data/
+[implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
+[rustup]: https://rustup.rs/
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.6.0
+[releases]: https://github.com/illusion-tech/agent-run-tracker/releases
+[adapters]: docs/adapters.md
+[identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline
+[skill]: skills/agent-run-tracker/references/installation.md
+[workflow]: skills/agent-run-tracker/SKILL.md#bind-the-worktree-and-destination
+[preview]: docs/cli-design.md#preview-identity-and-selection
+[recovery]: docs/cli-design.md#startup-and-failure-recovery
+[windows]: docs/cli-design.md#recover-an-older-windows-pointer
+[publish]: docs/cli-design.md#publication-art-publish
+[contract]: https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md
+[reports]: docs/cli-design.md#reporting--diagnostics-art-report
+[exit]: docs/cli-design.md#5-exit-code-contract
+[cli]: docs/cli-design.md#4-command-tree
+[config]: docs/cli-design.md#2-global-options--configuration-precedence
+[build]: skills/agent-run-tracker/SKILL.md#check-or-install-the-cli
+[symposium]: skills/agent-run-tracker/references/installation.md#optional-symposium-distribution
+[issues]: https://github.com/illusion-tech/agent-run-tracker/issues

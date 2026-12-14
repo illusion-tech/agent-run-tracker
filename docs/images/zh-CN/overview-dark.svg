@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 220" width="640" height="220" role="img" xml:lang="zh-CN" aria-labelledby="title desc">
+  <title id="title">一个工作项，两次 Agent 运行</title>
+  <desc id="desc">ART 将 Agent 运行记录与 Git 提交和工作项 #42 关联。两次运行中，一次记录完整，另一次只记录了一部分。</desc>
+  <rect width="640" height="220" rx="14" fill="#14232c" stroke="#38515f" stroke-width="2"/>
+  <g fill="none" stroke="#405461" stroke-width="1.4">
+    <path d="M16 20h9m-4.5-4.5v9M16 200h9m-4.5-4.5v9M615 20h9m-4.5-4.5v9M615 200h9m-4.5-4.5v9"/>
+    <path d="M215 47h12c25 0 13 63 38 63M215 173h12c25 0 13-63 38-63M215 110h52" stroke="#9cbdc8" stroke-width="2"/>
+    <path d="M347 110h42" stroke="#66e0ca" stroke-width="3"/>
+    <path d="m380 102 9 8-9 8" stroke="#66e0ca" stroke-width="3"/>
+  </g>
+  <g fill="none" stroke="#76e2ce" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="30" y="33" width="32" height="28" rx="5"/>
+    <path d="m37 42 5 5-5 5m10 0h7"/>
+    <circle cx="46" cy="110" r="8"/><path d="M29 110h9m16 0h9"/>
+    <circle cx="46" cy="173" r="14"/><circle cx="46" cy="173" r="3" fill="#76e2ce"/>
+  </g>
+  <g font-family="Arial,'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" fill="#f5fafc" font-size="23">
+    <text x="78" y="55">Agent 日志</text>
+    <text x="78" y="118">Git 提交</text>
+    <text x="78" y="181">工作项 #42</text>
+    <circle cx="306" cy="110" r="41" fill="#76e2ce"/>
+    <text x="306" y="119" text-anchor="middle" font-size="26" font-weight="bold" fill="#10232d">ART</text>
+    <rect x="403" y="30" width="206" height="160" rx="10" fill="#1d313c" stroke="#47606e" stroke-width="1.5"/>
+    <text x="426" y="70" font-size="25" font-weight="bold">工作项报告</text>
+    <path d="M426 87h158" stroke="#48616e" stroke-width="1.5"/>
+    <path d="m427 118 6 6 11-13" fill="none" stroke="#76e2ce" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="456" y="125" fill="#90efd9">完整 1 次</text>
+    <circle cx="435" cy="157" r="8" fill="none" stroke="#ffcd7e" stroke-width="2"/>
+    <path d="M435 149a8 8 0 0 0 0 16Z" fill="#ffcd7e"/>
+    <text x="456" y="165" fill="#ffcd7e">部分覆盖 1 次</text>
+  </g>
+</svg>

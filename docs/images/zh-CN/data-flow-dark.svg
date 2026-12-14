@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 276" width="640" height="276" role="img" xml:lang="zh-CN" aria-labelledby="title desc">
+  <title id="title">本地报告与可选发布</title>
+  <desc id="desc">在授权范围内筛选本地日志并脱敏，将运行记录保存为 JSONL。可在本地生成报告，发布记录需另行授权。</desc>
+  <rect width="640" height="276" rx="14" fill="#14232c" stroke="#38515f" stroke-width="2"/>
+  <g fill="none" stroke="#76e2ce" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M164 61h37m-8-7 8 7-8 7M420 61h37m-8-7 8 7-8 7"/>
+    <path d="M545 95v15q0 14-14 14H167q-14 0-14 14v29m-7-8 7 8 7-8"/>
+    <path d="M472 124v43" stroke="#ffcd7e" stroke-dasharray="5 6"/>
+    <path d="m465 159 7 8 7-8" stroke="#ffcd7e"/>
+    <circle cx="472" cy="124" r="4.5" fill="#ffcd7e" stroke="#14232c"/>
+  </g>
+  <g font-family="Arial,'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" text-anchor="middle" font-size="23" fill="#f5fafc">
+    <g stroke="#47606e" stroke-width="1.5" fill="#1d313c">
+      <rect x="20" y="28" width="144" height="67" rx="8"/>
+      <rect x="211" y="28" width="209" height="67" rx="8"/>
+      <rect x="468" y="28" width="152" height="67" rx="8"/>
+    </g>
+    <text x="92" y="69">本地日志</text>
+    <text x="315" y="69">筛选与脱敏</text>
+    <text x="544" y="69">JSONL 记录</text>
+    <rect x="20" y="178" width="266" height="75" rx="8" fill="#1a393d" stroke="#76e2ce" stroke-width="1.7"/>
+    <path d="M48 228v-14m9 14v-24m9 24v-19" stroke="#76e2ce" stroke-width="4" stroke-linecap="round"/>
+    <text x="175" y="224" font-size="25" font-weight="bold" fill="#90efd9">本地报告</text>
+    <rect x="324" y="178" width="296" height="75" rx="8" fill="#302e2a" stroke="#ffcd7e" stroke-width="1.7" stroke-dasharray="6 5"/>
+    <text x="472" y="209" font-weight="bold" fill="#ffcd7e">发布（可选）</text>
+    <text x="472" y="237" font-size="23" fill="#ffe0aa">需另行授权</text>
+  </g>
+</svg>
