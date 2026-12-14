@@ -320,8 +320,43 @@ fn copilot_explicit_otel_ingest_requires_run_and_is_idempotent() {
     assert!(!public.contains("session-fixture-a"));
     assert!(!public.contains("call-fixture-a"));
 
+    let second_file = root.join("copilot-second-range.jsonl");
+    let second = fs::read_to_string(&fixture)
+        .unwrap()
+        .replace("trace-fixture-a", "trace-fixture-b")
+        .replace("span-agent-a", "span-agent-b")
+        .replace("span-chat-a", "span-chat-b")
+        .replace("call-fixture-a", "call-fixture-b");
+    fs::write(&second_file, second).unwrap();
+    let second_run = "run_01kbg8m2q4r6t8v9x0z2b4d6f9";
+    let second_args = [
+        "--json",
+        "--data-repo",
+        data_repo.to_str().unwrap(),
+        "--repo",
+        "demo",
+        "ingest",
+        "copilot-otel",
+        "--file",
+        second_file.to_str().unwrap(),
+        "--year-month",
+        "2026-12",
+        "--run",
+        second_run,
+    ];
+    let second_import = run_art(&root, &config, &second_args);
+    assert!(second_import.status.success(), "{second_import:?}");
+    let second_public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{second_run}.jsonl")),
+    )
+    .unwrap();
+    assert!(!second_public.contains("\"event_type\":\"copilot_primary\""));
+    assert!(second_public.contains("\"event_type\":\"request_completed\""));
+
     let tool_fixture = fixture.parent().unwrap().join("tool-otel.jsonl");
-    let tool_run = "run_01kbg8m2q4r6t8v9x0z2b4d6f9";
+    let tool_run = "run_01kbg8m2q4r6t8v9x0z2b4d700";
     let tool_args = [
         "--json",
         "--data-repo",
