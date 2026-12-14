@@ -12,6 +12,13 @@ in it too; the diagnostic names the offset and `type` of the first such record.
 ART reads no stream-json records, and OTel logs go through their own command. A
 session is imported through one of the two sources.
 
+For `anthropic/claude-code/desktop`, [session lookup](../cli-design.md#locating-a-session)
+considers only main transcripts at `projects/<project>/*.jsonl`. A file
+must contain a primary user or assistant envelope naming the session.
+Sidechain records alone are insufficient. If a fork also names another ID,
+use the manual workflow below. Set bounds independently to exclude inherited
+requests even after a continuation has replaced their session IDs.
+
 - **Input categories**: Claude Code reports input in three disjoint categories and never an input total. The adapter records only what upstream discloses: `uncached_input_tokens`, `cache_read_input_tokens` and `cache_write_input_tokens`, with `input_tokens` absent. The projection derives the input total under the partition semantics of the source (architecture sections 3.2 and 6.3), so a derived total is never attributed as if it had been disclosed.
 - **Entity keys**: `request_id` and `tool_call_id` are `{run_id}:` plus the record's `ingest_event_id`, which carries the source and record kind.
 - **Retired sources**: earlier versions also wrote records of the sources `claude_code_stream_json` and `claude_code_otel`; a transcript could be read as stream-json. ART no longer writes or reads them, and never converts them. A retired record is one whose `ingest_event_id` names a retired source, or anchor evidence for such a record. It stays in its Run file, is never read as usage and declares that its Run's usage is missing:

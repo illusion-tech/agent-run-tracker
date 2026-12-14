@@ -175,6 +175,24 @@ fn sources_for(harness: &str) -> impl Iterator<Item = &'static Source> {
         .filter(move |s| s.harnesses.contains(&harness))
 }
 
+/// Resolve a reader through the same surface/source relation as capabilities.
+/// Shared adapters (Codex) and shared formats (Claude) do not imply shared layouts.
+pub(super) fn location(
+    harness: &str,
+    source: &str,
+) -> Result<Option<crate::locate::Layout>, crate::locate::Error> {
+    use crate::locate::{Error, Layout};
+    if !sources_for(harness).any(|s| s.source == source) {
+        return Err(Error::InvalidSource);
+    }
+    Ok(match (harness, source) {
+        ("minimax/minimax-code/desktop", MCODE_SESSION) => Some(Layout::MiniMax),
+        ("openai/codex/desktop", CODEX_DESKTOP) => Some(Layout::Codex),
+        ("anthropic/claude-code/desktop", CLAUDE_TRANSCRIPT) => Some(Layout::Claude),
+        _ => None,
+    })
+}
+
 /// Registry discovery needs only unique command names for a candidate.
 /// The full capability query supplies formats, options and limitations.
 pub(super) fn adapters_for(harness: &str) -> BTreeSet<&'static str> {
@@ -215,7 +233,18 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
     if opts.json {
         report["ok"] = json!(true);
         report["supported"] = json!(!sources.is_empty());
-        report["sources"] = json!(sources);
+        report["sources"] = sources.iter().map(|s| {
+            let mut value = json!(s);
+            value["locate"] = match location(harness, s.source) {
+                Ok(Some(layout)) => json!({
+                    "supported": true, "root": layout.root_hint(),
+                    "required_args": ["--harness", "--source", "--sessions-root", "--source-anchor"],
+                    "local_output": "--local",
+                }),
+                _ => json!({"supported": false}),
+            };
+            value
+        }).collect();
         report["harness_version_required"] = json!(false);
         if !sources.is_empty() {
             report["preview"] = json!(guidance);
@@ -246,6 +275,15 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
                 );
             }
             println!("  版本来源: {}", s.version_source.unwrap_or("未知"));
+            if let Ok(Some(layout)) = location(harness, s.source) {
+                println!(
+                    "  定位: ingest locate --sessions-root {} --source {} --harness {harness} --source-anchor <ID>",
+                    layout.root_hint(),
+                    s.source
+                );
+            } else {
+                println!("  定位: 本入口须显式指定文件");
+            }
             if !s.pending_fields.is_empty() {
                 println!("  注意: {}", s.pending_fields.join(", "));
             }

@@ -20,8 +20,10 @@ Check `required_args`, `ranges`, `guidance`, `version_source` and
 `pending_fields`. Multiple formats can share a harness or adapter.
 An adapter name such as `mcode` is an argument to ART. A matching
 executable on PATH is unnecessary. An unavailable file is a separate
-problem from an unsupported format. Do not search other sessions for a
-replacement.
+problem from an unsupported format. Never substitute a different session.
+If the file is unknown and this source has `locate.supported: true`, see
+[locating a desktop session](locating.md) for the directory authorization,
+private handoff and preview checks. A missing capability requires `--file`.
 
 If the source, session boundary or cumulative baseline cannot be
 established, skip the import and record the gap. Changing a counter label

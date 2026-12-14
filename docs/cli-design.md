@@ -28,6 +28,7 @@ command, with the highest priority listed first.
 | `run start`, `run list`, `sync`, `report`, writes with explicit `--run` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. A missing data root is an error. |
 | `run link-commit`, imports and `run end` without `--run`, plus `run clear-ended` | Use the active pointer. Environment and user defaults do not override it. Conflicting destination or month flags are rejected. |
 | `registry lookup`, `registry check`, `ingest capabilities` | Read the embedded registry and CLI capabilities. No data destination or session file is needed. |
+| `ingest locate` | Read only the explicit local `--sessions-root`. No environment fallback, data repository, Git worktree or Run is needed. |
 | `validate` | Positional `DATA_REPO` → global `--data-repo` → nonempty `ART_DATA_REPO` → `default_data_repo` → current directory. |
 | `run status`, `ingest inspect` | Status reads the worktree pointer. Inspect parses the supplied file without appending events. |
 
@@ -298,7 +299,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate` |
 | [`registry`](#registry) | `lookup`, `check` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `clear-ended`, `restore`, `list` |
-| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `antigravity`, `mcode`, `zcode`, `opencode` |
+| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `antigravity`, `mcode`, `zcode`, `opencode` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `rebuild` |
 | [`report`](#reporting--diagnostics-art-report) | `task`, `summary`, `doctor` |
 | [`publish`](#publication-art-publish) | Use `--via pr` or `--via push` |
@@ -363,9 +364,59 @@ access to the local session store even for a web or IDE surface.
 `version_source` identifies an evidence field when available. An unknown
 version can be omitted at Run start. Preview the same range using
 `art ingest inspect <adapter>` and check the indicated `pending_fields`.
-Capability discovery establishes only which formats this build can read.
+Each source has a separate `locate.supported` flag. If true, `locate.root`
+describes the expected directory and `locate.required_args` lists the
+query flags. The existing source-level `required_args` still describes
+explicit file selection. Older releases without `locate` require `--file`.
 
-Each command reads the file of one source into `--run <RUN_ID>` or the
+#### Locating a session
+
+```sh
+art --json ingest locate --harness "$harness" --source "$source" \
+  --sessions-root "$root" --source-anchor "$id"
+```
+
+Verify the surface and native ID independently. Authorize the complete
+candidate search under one absolute local directory. Use the
+[desktop layout table and private pipeline](../skills/agent-run-tracker/references/locating.md)
+for MiniMax Code, Codex Desktop and Claude Code Desktop. The search runs
+only on explicit request. It never selects by recency or infers a Run.
+
+| Exit | `status` | Meaning |
+| --- | --- | --- |
+| 0 | `unique`, `not_found`, `ambiguous` | Completed the layout search. Check `match_count` (1, 0 or more than 1 respectively) and `search_complete`. |
+| 0 | `unsupported_source` | Valid reader without a locator for this surface. No search, `match_count: null`. |
+| 1 | `access_failed`, `missing_log`, `search_incomplete` | A file or directory could not be read or enumeration failed. |
+| 2 | `invalid_arguments`, `invalid_source`, `unsafe_path` | Check the arguments, declared reader and authorization boundary. |
+| 2 | `missing_manifest`, `invalid_manifest`, `insufficient_evidence`, `identity_conflict`, `mixed_session_ids`, `invalid_log` | The format or session evidence could not be established. Check the source manually. |
+| 2 | `stale_selection`, `redaction` | Discard the handoff. Recheck the file and selected range before proceeding. |
+
+Errors go to stderr without candidate names or private diagnostic text.
+Only `--local` with a unique result adds `local.file`, `local.prefix_bytes`
+and `local.binding`. Paths can contain native IDs. Keep the entire result
+private. Pipe it to `art --json ingest inspect <adapter> --located-stdin`
+with independently supplied `--harness`, `--sessions-root`, `--source-anchor`
+and the appropriate range. This mode conflicts with `--file`.
+
+Inspect repeats the search from the supplied root. It never opens a path
+from stdin. It compares the root, surface, format, native ID, path, file
+identity and SHA-256 binding of the complete prefix, then parses the checked
+bytes. A new duplicate, replacement, truncation or rewrite of the prefix
+invalidates the result. The same object can grow or finish a partial record
+where the reader supports it. Retry if a concurrent write interrupts a
+scan. Keep active logs open for further writes by omitting `--finalize`.
+
+ART opens components relative to directory handles and rejects traversal,
+symbolic links, Windows reparse points and non-regular inputs. Supply a
+local filesystem. UNC and remote drives are excluded on Windows and common
+network filesystems are rejected on Linux. A mounted filesystem's backing
+store cannot always be identified. A query provides evidence at read time,
+without locking writers or attesting to the file's earlier history.
+There is no index, persistent receipt, implicit import or upload.
+
+#### Explicit imports
+
+Each import command reads the file of one source into `--run <RUN_ID>` or the
 active Run of the worktree. The page of the source states what the command
 reads, what its bounds select and what preview and import report.
 

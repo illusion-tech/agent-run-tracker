@@ -87,6 +87,11 @@ Use the verified ID to query the formats and flags of this build. This
 query reads no logs. An empty list or `supported: false` means this build
 has no matching reader. A listed reader cannot establish local availability.
 
+If the file is unknown, check `sources[].locate.supported` for the verified
+surface and format. Follow [locating a desktop session](references/locating.md)
+only with independent session evidence and authorization to read candidates
+in the chosen directory. Otherwise use a verified `--file` or record the gap.
+
 Read a private log only with permission and a verified session. Follow the
 [source guide](references/ingestion.md) to save the native starting position
 and preview the intended range. Preview works before a Run exists. Start,

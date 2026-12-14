@@ -115,6 +115,11 @@ You can [verify IDs and discover readers][identity] offline without
 opening a log. Installing ART or the [optional Agent Skill][skill]
 grants no permission to collect or publish data.
 
+With permission to read candidate logs and a verified native ID, you can
+[locate a desktop session](skills/agent-run-tracker/references/locating.md)
+for MiniMax Code, Codex Desktop or Claude Code Desktop. Check the installed
+reader's `locate.supported` flag first.
+
 After obtaining permission to collect, follow the [run workflow][workflow].
 Confirm the destination, check `art --json run status` and [preview the
 authorized range][preview] before importing it. For an existing run,

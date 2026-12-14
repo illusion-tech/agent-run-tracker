@@ -5,6 +5,15 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+- **Read-only desktop session lookup** (#84). `art ingest locate` checks
+  the native session ID in an authorized MiniMax Code, Codex Desktop or
+  Claude Code Desktop directory. `ingest capabilities` lists support per
+  source. Use `--local` privately with `ingest inspect --located-stdin`
+  to check uniqueness, file identity and the completed prefix again.
+  Imports still require an explicit file.
+
 ## 0.6.0
 
 ### Highlights
