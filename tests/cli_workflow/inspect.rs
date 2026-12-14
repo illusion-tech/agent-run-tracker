@@ -319,5 +319,34 @@ fn copilot_explicit_otel_ingest_requires_run_and_is_idempotent() {
     assert!(public.contains("\"event_type\":\"request_completed\""));
     assert!(!public.contains("session-fixture-a"));
     assert!(!public.contains("call-fixture-a"));
+
+    let tool_fixture = fixture.parent().unwrap().join("tool-otel.jsonl");
+    let tool_run = "run_01kbg8m2q4r6t8v9x0z2b4d6f9";
+    let tool_args = [
+        "--json",
+        "--data-repo",
+        data_repo.to_str().unwrap(),
+        "--repo",
+        "demo",
+        "ingest",
+        "copilot-otel",
+        "--file",
+        tool_fixture.to_str().unwrap(),
+        "--year-month",
+        "2026-12",
+        "--run",
+        tool_run,
+    ];
+    let tool_import = run_art(&root, &config, &tool_args);
+    assert!(tool_import.status.success(), "{tool_import:?}");
+    let tool_public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{tool_run}.jsonl")),
+    )
+    .unwrap();
+    assert!(tool_public.contains("\"event_type\":\"tool_call_completed\""));
+    assert!(!tool_public.contains("session-tool-fixture"));
+    assert!(!tool_public.contains("tool-call-fixture"));
     let _ = fs::remove_dir_all(root);
 }

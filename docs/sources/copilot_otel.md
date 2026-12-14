@@ -23,6 +23,14 @@ For `chat` spans it verifies presence of:
 - input, output, cache and reasoning token fields;
 - end time, finish reason, status and error/cancel evidence.
 
+For `execute_tool` spans, explicit ingest requires
+`gen_ai.tool.call.id`. `github.copilot.model_call.span_id` and
+`github.copilot.model_call.response_id`, when present, must name the same
+canonical request; a tool's parent span alone never creates that relation.
+Tool terminal state is operation-specific: end time plus `process.exit.code`,
+structured error/cancel evidence or tool span status is evaluated without
+requiring a model finish reason.
+
 The output is a sanitized cardinality report. Raw IDs, prompt/response content,
 tool arguments/results, paths and raw attribute maps are not printed. Content
 attributes are counted so a capture-enabled file is visible as a policy
