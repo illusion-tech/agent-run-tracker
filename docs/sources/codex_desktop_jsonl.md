@@ -3,6 +3,12 @@
 Check `ingest codex --help` for ordinal options. Releases before `v0.3.0`
 predate this adapter and can silently accept a Desktop log with zero events.
 
+[Session lookup](../cli-design.md#locating-a-session) scans the authorized
+`sessions/YYYY/MM/DD/*.jsonl` layout for `session_meta.payload.id` or
+`token_usage_record.payload.session_id`, including late evidence. A thread
+ID cannot supply missing session evidence. The original prefix is retained
+for the ordinal preview. Codex CLI remains an explicit file source.
+
 ```sh
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"

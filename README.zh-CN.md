@@ -89,6 +89,8 @@ art --version
 
 先在[适配器指南][adapters]中查看支持的日志来源和版本。可以离线[核对标识符并查找适配器][identity]，无需读取会话。安装 ART 或[可选的 Agent Skill][skill] 不代表已获准采集或发布数据。
 
+已获准读取候选日志且核实原生会话 ID 时，可为 MiniMax Code、Codex Desktop 和 Claude Code Desktop [只读定位会话文件](skills/agent-run-tracker/references/locating.md)。先检查已安装版本对应来源的 `locate.supported`。
+
 获得采集授权后，按[运行记录指南][workflow]确认数据写入位置，用 `art --json run status` 检查当前工作树，并在导入前[预览获准采集的范围][preview]。如有未清理的运行指针，请查看[启动与恢复][recovery]或[旧版 Windows 指针恢复步骤][windows]。
 
 ## 数据边界

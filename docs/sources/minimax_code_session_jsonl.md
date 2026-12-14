@@ -4,6 +4,12 @@ session directory `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<timestamp>-session_<
 one JSON message per line, together with the sibling `manifest.json` that
 names the session.
 
+For `minimax/minimax-code/desktop`, [session lookup](../cli-design.md#locating-a-session)
+checks every candidate manifest under the authorized `v2/sessions` root.
+Only a unique exact `sessionId` permits reading the adjacent `messages.jsonl`.
+Manifest paths are ignored. A caller-supplied ID cannot replace a missing
+or unreadable manifest during lookup.
+
 - **Requests**: an `assistant` message is one model reply, with
   `message.model` and `message.usage`. `message.timestamp` is the moment the
   assistant message object was created, which is when the request left: upstream

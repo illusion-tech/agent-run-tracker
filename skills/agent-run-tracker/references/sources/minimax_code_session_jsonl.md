@@ -1,5 +1,9 @@
 # MiniMax Code session log
 
+For `minimax/minimax-code/desktop`, [locate the session](../locating.md)
+only within the authorized `v2/sessions` root. One sibling manifest must
+confirm the ID. A missing or broken manifest requires manual verification.
+
 `art ingest mcode` reads a MiniMax Code session log
 (`<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<session>/messages.jsonl`). Select
 this Run by inclusive millisecond bounds on the creation time of each

@@ -1,5 +1,10 @@
 # Claude Code session transcript
 
+For `anthropic/claude-code/desktop`, [locate the primary transcript](../locating.md)
+within an authorized `projects` root. Inspect subagent files and mixed-ID
+forks manually. For continuations choose the first new request after
+inherited history even when the new ID covers every record.
+
 `art ingest claude-code` reads a Claude Code session transcript
 (`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files.
 Import the session file and each subagent file separately. Select this Run

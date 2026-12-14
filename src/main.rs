@@ -7,6 +7,7 @@
 
 mod capabilities;
 mod inspect;
+mod locate;
 mod registry;
 mod run_end;
 mod run_restore;
@@ -314,7 +315,7 @@ impl From<CliLinkRole> for CommitLinkRole {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliAdapterKind {
     Codex,
     ClaudeCode,
@@ -474,6 +475,9 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum IngestCommand {
+    /// 在明确授权的本机目录中按原生会话身份只读定位日志。默认不返回路径。
+    Locate(locate::Query),
+
     /// 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
     #[command(after_help = "art --json ingest capabilities --harness minimax/minimax-code/desktop")]
     Capabilities {
@@ -675,14 +679,20 @@ enum IngestCommand {
     Inspect {
         #[arg(value_enum)]
         adapter: CliAdapterKind,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long, default_value = "run_01kbg8m2q4r6t8v9x0z2b4d6f8")]
+        #[arg(
+            long,
+            required_unless_present = "located_stdin",
+            conflicts_with = "located_stdin"
+        )]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        located: locate::Stdin,
+        #[arg(long, default_value = INSPECT_RUN)]
         run: String,
         /// Codex CLI 执行实例标识。
         #[arg(long)]
         execution_id: Option<String>,
-        #[arg(long, default_value = "inspect-proc")]
+        #[arg(long, default_value = INSPECT_PRODUCER)]
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
@@ -785,9 +795,35 @@ enum ReportCommand {
     },
 }
 
+const INSPECT_RUN: &str = "run_01kbg8m2q4r6t8v9x0z2b4d6f8";
+const INSPECT_PRODUCER: &str = "inspect-proc";
+
+fn private_ingest_args() -> bool {
+    let mut args = env::args_os().skip_while(|arg| arg != "ingest").skip(1);
+    args.any(|arg| {
+        arg == "locate"
+            || matches!(
+                arg.to_string_lossy().split('=').next(),
+                Some("--located-stdin" | "--sessions-root")
+            )
+    })
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
+        Err(err) if err.use_stderr() && private_ingest_args() => {
+            // Clap diagnostics can quote a private session ID, path or argument.
+            if env::args_os().any(|arg| arg == "--json") {
+                eprintln!(
+                    "{}",
+                    json!({"ok":false, "kind":"validation", "status":"invalid_arguments", "error":"invalid_arguments"})
+                );
+            } else {
+                eprintln!("invalid_arguments: 请核对 ingest locate 或 ingest inspect --help");
+            }
+            return ExitCode::from(2);
+        }
         Err(err) if err.use_stderr() && env::args_os().any(|arg| arg == "--json") => {
             eprintln!(
                 "{}",
@@ -919,7 +955,10 @@ fn execute(cli: Cli) -> Result<(), CliError> {
     let cfg = match &cli.command {
         Commands::Registry { .. }
         | Commands::Ingest {
-            action: IngestCommand::Capabilities { .. } | IngestCommand::Inspect { .. },
+            action:
+                IngestCommand::Capabilities { .. }
+                | IngestCommand::Inspect { .. }
+                | IngestCommand::Locate(_),
         } => UserConfig::default(),
         _ => load_user_config()?,
     };
@@ -1717,7 +1756,7 @@ fn active_data_root(
 }
 
 fn read_codex(
-    file: &Path,
+    reader: impl std::io::BufRead,
     run: &str,
     execution_id: Option<&str>,
     (producer, source_anchor): (&str, Option<&str>),
@@ -1725,8 +1764,6 @@ fn read_codex(
     filter: &codex::DesktopFilter,
     importing: bool,
 ) -> Result<(Vec<EventEnvelope>, codex::Diagnostics), CliError> {
-    let file =
-        fs::File::open(file).map_err(|err| format!("无法打开 Codex 日志 ({})", err.kind()))?;
     let read = if importing {
         codex::read_codex_for_import
     } else {
@@ -1738,7 +1775,7 @@ fn read_codex(
         producer,
         source_anchor,
         counter_start,
-        std::io::BufReader::new(file),
+        reader,
         filter,
     )
     .map_err(CliError::Validation)
@@ -1916,16 +1953,28 @@ fn read_source(
     run_id: &str,
     producer_id: &str,
     importing: bool,
+    snapshot: Option<&str>,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
+        if let Some(text) = snapshot {
+            return Ok(Cow::Borrowed(text));
+        }
         fs::read_to_string(log.file)
+            .map(Cow::Owned)
             .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))
     };
     let selection = &log.selection;
     match log.adapter {
         CliAdapterKind::Codex => {
+            let reader: Box<dyn std::io::BufRead + '_> = match snapshot {
+                Some(text) => Box::new(text.as_bytes()),
+                None => Box::new(std::io::BufReader::new(
+                    fs::File::open(log.file)
+                        .map_err(|err| format!("无法打开 Codex 日志 ({})", err.kind()))?,
+                )),
+            };
             let (events, mut diagnostics) = read_codex(
-                log.file,
+                reader,
                 run_id,
                 log.execution_id,
                 (producer_id, log.source_anchor),
@@ -2010,8 +2059,12 @@ fn read_source(
             let raw = read()?;
             // 会话 anchor 不再参与身份，也不再发布；这里只保留清单与显式锚点的
             // 一致性检查，指向错误会话时仍然拒绝。
-            mcode::resolve_source_anchor(log.file, log.source_anchor)
-                .map_err(CliError::Validation)?;
+            // Located snapshots have already checked their sibling manifest via
+            // the authorized directory handle. Never reopen a supplied path.
+            if snapshot.is_none() {
+                mcode::resolve_source_anchor(log.file, log.source_anchor)
+                    .map_err(CliError::Validation)?;
+            }
             let parsed = mcode::parse_mcode_jsonl_with_filter(
                 run_id,
                 producer_id,
@@ -2105,7 +2158,7 @@ fn ingest_log(
         zcode,
         opencode,
         preview: _,
-    } = read_source(&log, run_id, &effective_producer_id, true)?;
+    } = read_source(&log, run_id, &effective_producer_id, true, None)?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
         |txn| {
@@ -2199,6 +2252,7 @@ fn handle_ingest(
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     match action {
+        IngestCommand::Locate(query) => locate::execute(query, cli),
         IngestCommand::Capabilities { harness } => capabilities::execute(&harness, cli),
         IngestCommand::Codex {
             file,
@@ -2391,6 +2445,7 @@ fn handle_ingest(
         IngestCommand::Inspect {
             adapter,
             file,
+            located,
             run,
             execution_id,
             producer_id,
@@ -2406,7 +2461,13 @@ fn handle_ingest(
             until_ms,
             finalize,
         } => {
-            validate_run_id(&run).map_err(CliError::Validation)?;
+            validate_run_id(&run).map_err(|err| {
+                if located.located_stdin {
+                    locate::Error::InvalidArguments.into()
+                } else {
+                    CliError::Validation(err)
+                }
+            })?;
             if !matches!(adapter, CliAdapterKind::Codex)
                 && (from_ordinal.is_some() || to_ordinal.is_some())
             {
@@ -2459,9 +2520,10 @@ fn handle_ingest(
                 }
                 _ => {}
             }
+            let snapshot = located.recheck(adapter, source_anchor.as_deref())?;
             let log = SourceLog {
                 adapter,
-                file: &file,
+                file: file.as_deref().unwrap_or_else(|| Path::new("")),
                 execution_id: execution_id.as_deref(),
                 counter_start: &counter_start,
                 source_anchor: source_anchor.as_deref(),
@@ -2486,12 +2548,21 @@ fn handle_ingest(
                 mcode,
                 zcode,
                 opencode,
-            } = read_source(&log, &run, &producer_id, false)?;
+            } = read_source(&log, &run, &producer_id, false, snapshot.as_deref()).map_err(|e| {
+                if snapshot.is_some() {
+                    locate::Error::InvalidLog.into()
+                } else {
+                    e
+                }
+            })?;
             let mut violations = Vec::new();
             for ev in &events {
                 if let Err(mut errs) = check_public_redaction(ev) {
                     violations.append(&mut errs);
                 }
+            }
+            if snapshot.is_some() && !violations.is_empty() {
+                return Err(locate::Error::Redaction.into());
             }
             let (mut requests, tools, child_tools) = record_counts(&events);
             if let Some(diag) = &diagnostics {

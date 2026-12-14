@@ -1,5 +1,9 @@
 # Codex Desktop native session JSONL
 
+For `openai/codex/desktop`, [locate the session](../locating.md) within
+an authorized `sessions` root. Verify the session ID independently of
+the thread ID. Keep the complete file for the bounded preview.
+
 `art ingest codex` reads a Codex Desktop native session JSONL. Keep the
 whole file private. Select this Run by inclusive ordinal bounds. The prefix
 supplies context and the cumulative baseline.

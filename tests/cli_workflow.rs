@@ -20,6 +20,8 @@ mod claude_range;
 mod codex_desktop;
 #[path = "cli_workflow/inspect.rs"]
 mod inspect;
+#[path = "cli_workflow/locate.rs"]
+mod locate;
 #[path = "cli_workflow/opencode.rs"]
 mod opencode;
 #[path = "cli_workflow/pr_rework.rs"]

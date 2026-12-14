@@ -128,7 +128,7 @@ pub fn kind_of(record: &Value) -> String {
 }
 
 /// The engine version a record names, as three numbers.
-fn engine(record: &Value) -> Option<(u64, u64, u64)> {
+pub fn engine(record: &Value) -> Option<(u64, u64, u64)> {
     let text = record.get("version").and_then(Value::as_str)?;
     let mut parts = text.split('.').map(|part| {
         let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
