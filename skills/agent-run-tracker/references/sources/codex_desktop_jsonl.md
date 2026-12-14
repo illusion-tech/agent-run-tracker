@@ -16,7 +16,10 @@ and count nonblank records. Never use a native session ID as an ART identifier.
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
-Require `source = codex_desktop_jsonl`. Check `gap_reasons` and
+Require `identity.source = codex_desktop_jsonl`. Compare
+`range.first_ordinal` and `range.last_ordinal` with the saved positions.
+The top-level ordinals describe the whole log. The engine version can
+come from `session_meta.payload.cli_version`. Check `gap_reasons` and
 `usage_summaries` separately from requests. After verifying ownership, import.
 
 ```sh

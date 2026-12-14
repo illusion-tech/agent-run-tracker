@@ -20,6 +20,10 @@ nothing until it settles, so import the same range again later; add
 art --json ingest inspect opencode --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
 ```
 
+Check `range.first_seq` and `range.last_seq` for published messages.
+Copied history and pending messages are excluded. The engine evidence
+comes from this session's `session_v2.version`.
+
 ```sh
 art --json ingest opencode --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
 ```

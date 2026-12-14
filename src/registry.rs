@@ -1,4 +1,6 @@
 //! Stateless CLI over the registries embedded in this build.
+use std::collections::{BTreeMap, BTreeSet};
+
 use agent_run_registry::{
     Lookup, MatchKind, RegistryError, Unregistered, VERSION, harnesses, models,
 };
@@ -6,13 +8,19 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{CliError, GlobalOpts, WriteError};
+use crate::{CliError, GlobalOpts, WriteError, capabilities};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// 按规范 ID、提示、别名、短名或片段查候选。查询不替用户选择。
+    /// 查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
+    #[command(
+        after_help = "art --json registry lookup --harness \"MiniMax Code\" --model MiniMax-M4\nart --json ingest capabilities --harness minimax/minimax-code/desktop"
+    )]
     Lookup(Inputs),
     /// 只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
+    #[command(
+        after_help = "art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4"
+    )]
     Check(Inputs),
 }
 
@@ -35,6 +43,8 @@ struct Field<'a> {
     kind: Option<&'static str>,
     candidates: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    adapters: Option<BTreeMap<String, BTreeSet<&'static str>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     refine: Option<&'static str>,
 }
 
@@ -54,10 +64,21 @@ impl<'a> Field<'a> {
             valid: result.kind == MatchKind::Exact,
             kind: Some(kind),
             candidates: result.candidates,
+            adapters: None,
             refine: result
                 .truncated
                 .then_some("结果已截断，请提供更长的名称或完整 ID"),
         }
+    }
+
+    fn with_adapters(mut self) -> Self {
+        self.adapters = Some(
+            self.candidates
+                .iter()
+                .map(|id| (id.clone(), capabilities::adapters_for(id)))
+                .collect(),
+        );
+        self
     }
 
     fn check(input: &'a str, result: Result<(), Unregistered>) -> Self {
@@ -66,6 +87,7 @@ impl<'a> Field<'a> {
             valid: result.is_ok(),
             kind: None,
             candidates: result.err().map(|e| e.candidates).unwrap_or_default(),
+            adapters: None,
             refine: None,
         }
     }
@@ -75,7 +97,19 @@ impl<'a> Field<'a> {
             .kind
             .unwrap_or(if self.valid { "valid" } else { "invalid" });
         let mut line = format!("{name} {:?} [{status}]", self.input);
-        if !self.candidates.is_empty() {
+        if let Some(by_id) = &self.adapters {
+            for (id, adapters) in by_id {
+                let names = if adapters.is_empty() {
+                    "当前构建无适配器".to_owned()
+                } else {
+                    adapters.iter().copied().collect::<Vec<_>>().join(", ")
+                };
+                line.push_str(&format!("\n  {id}  [{names}]"));
+            }
+            if !by_id.is_empty() {
+                line.push_str("\n  详情请用 art ingest capabilities --harness <ID>");
+            }
+        } else if !self.candidates.is_empty() {
             line.push_str(&format!("  {}", self.candidates.join(", ")));
         }
         if let Some(hint) = self.refine {
@@ -109,7 +143,7 @@ pub(super) fn execute(command: Command, opts: &GlobalOpts) -> Result<(), CliErro
             if strict {
                 Field::check(input, registry.check(input))
             } else {
-                Field::lookup(input, registry.lookup(input))
+                Field::lookup(input, registry.lookup(input)).with_adapters()
             },
         );
     }

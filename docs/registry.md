@@ -43,6 +43,11 @@ Both commands accept either option alone. Neither needs a worktree, ART
 configuration, a data repository or a network connection. Compare
 `registry_version` with the release pinned by the consuming project.
 
+Harness lookup also returns `harness.adapters`. Each key is a candidate
+ID and each value lists the readers shipped for that entry point, possibly
+none. This hint comes from the CLI's [capability query](cli-design.md#log-ingestion-art-ingest).
+It never affects registration or probes the local machine.
+
 Only `exact` is valid for a declaration. Lookup reports all strict
 suggestions in ID order. Where an alias also matches a short name, the
 reason is `alias` and both sets of IDs are included. Without suggestions,

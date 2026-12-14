@@ -20,6 +20,10 @@ bounds select a request by the `event.timestamp` of its `api_request` event.
 art --json ingest inspect claude-code-otel --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
 
+Check the preview's request bounds against those event timestamps.
+The engine evidence comes from `app.version`. A resource's
+`service.version` can identify a different application.
+
 ```sh
 art --json ingest claude-code-otel --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```

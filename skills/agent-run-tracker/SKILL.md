@@ -1,11 +1,12 @@
 ---
 name: agent-run-tracker
-description: Use the art CLI to set up, record, inspect or reconcile a coding agent run in a Git worktree, or to diagnose an art report. Record only when the user or an authorized repository policy requests tracking.
+description: Use art to look up and check harness and model IDs offline, discover supported sources, inspect an approved log, track a coding agent run or diagnose a report. Record only when the user or an authorized repository policy requests tracking.
 ---
 
 # Agent Run Tracker
 
-These steps use `art 0.5.2`. For a status check, use `art --json run status`.
+For IDs alone, [check the registry](#check-identity-offline) and stop there.
+For a Run status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
 without starting a run. Installing this Skill grants no permission to record or
 publish. Leave consent, commit conventions and external issue creation to the
@@ -14,12 +15,17 @@ unclear, pause tracking and continue the underlying task.
 
 ## Check or install the CLI
 
-Check `art --version` and the relevant subcommand's `--help`. If the CLI is
-missing and installation is authorized, install the approved release from
-crates.io, or build an approved commit.
+Use the CLI and Skill from the same release or reviewed revision. Check
+`art --version` and the relevant subcommand's `--help`. Development builds
+may share a version string with a published binary. The published 0.5.2
+lacks the registry and capabilities commands. If a needed command is
+missing, use an approved build containing it. Never start a Run to test an ID.
+
+For an authorized install from crates.io, set `$art_version` to the numeric
+version of the approved release containing these commands.
 
 ```sh
-cargo install agent-run-tracker --version 0.5.2 --locked
+cargo install agent-run-tracker --version "$art_version" --locked
 art --version
 ```
 
@@ -46,6 +52,46 @@ art --version
 Check that the installed binary is on PATH and reports the expected version.
 Do not replace an existing executable without permission.
 
+## Check identity offline
+
+These commands need only the installed CLI. They work with tracking off,
+outside Git, without a data repository, a session file or network access.
+Use either option alone or both. Substitute evidence from the actual
+session for the MiniMax example.
+
+```sh
+art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
+art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
+```
+
+1. Read `match` and `candidates` for each input. Narrow the query if
+   `refine` is present. Verify the main session's entry point and the
+   model actually used for the work. A single suggestion still needs
+   verification. Never infer a specific model from a family name or a
+   harness. Keep ambiguous declarations unresolved.
+2. Check only verified spellings. Require exit 0 and `valid: true` for
+   each supplied ID. Exit 2 gives validation details on stderr. Exit 1
+   signals a runtime failure. This checks registration only. Compare
+   `registry_version` with the consumer's pinned registry and follow its
+   commit checks. Recheck at commit time if the session changes models.
+3. Stop here for identity-only work. No collection step is required.
+
+## Discover a source before recording
+
+```sh
+art --json ingest capabilities --harness minimax/minimax-code/desktop
+```
+
+`harness.adapters` in lookup maps each candidate ID to adapter names.
+Use the verified ID to query the formats and flags of this build. This
+query reads no logs. An empty list or `supported: false` means this build
+has no matching reader. A listed reader cannot establish local availability.
+
+Read a private log only with permission and a verified session. Follow the
+[source guide](references/ingestion.md) to save the native starting position
+and preview the intended range. Preview works before a Run exists. Start,
+import and publish only within the project's respective authorizations.
+
 ## Bind the worktree and destination
 
 1. In the business worktree, check `git rev-parse --show-toplevel` and
@@ -67,19 +113,11 @@ Do not replace an existing executable without permission.
 ## Start or resume
 
 Set the quoted variables in each command to verified values. Use the
-registered ID of the actual harness and entry point: `art run start` refuses
-any other value and names candidates only, which you verify before choosing
-one. For Claude Code, `--harness-version` is the engine
-version: the `version` of the latest record in this session's transcript
-that names one, read before `art run start`. It is not the Desktop app
-version, and `claude --version` reports the installed CLI, which may differ
-from the engine of a Desktop session. For ZCode it is the core version that
-wrote the session, such as `0.18.4`: the `version` of the session's row in
-the session store, and not the Desktop app version. For OpenCode it is the
-version that wrote the session, such as `2.4.6`: the `version` of the
-session's row in the session store, and not the installed CLI version. An
-import never fills it in from the store. Omit `--harness-version` if
-unknown. Choose
+exact checked entry point for `$harness`. Only add `--harness-version "$version"`
+when reliable session evidence identifies the engine, for example a
+consistent `identity.harness_version` in the approved preview.
+Omit the flag for a null or uncertain value. Installed CLI and Desktop
+versions can differ from that engine. Import never fills it in. Choose
 `implementation`, `review`, `research`, `verification` or `triage` for
 `$role`.
 
@@ -114,7 +152,7 @@ batch of small issues, all link to that Run.
    Start once and verify the returned ID and destination against the active run.
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json run start --task "$task" --role "$role" --harness "$harness" --harness-version "$version"
+art --repo "$repo" --data-repo "$data" --json run start --task "$task" --role "$role" --harness "$harness"
 art --json run status
 ```
 

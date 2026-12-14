@@ -24,6 +24,8 @@ mod inspect;
 mod opencode;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
+#[path = "cli_workflow/preflight.rs"]
+mod preflight;
 #[path = "cli_workflow/publish.rs"]
 mod publish;
 #[path = "cli_workflow/registry.rs"]

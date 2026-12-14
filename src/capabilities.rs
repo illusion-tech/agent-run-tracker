@@ -1,4 +1,6 @@
 //! Which sources this CLI can inspect, independently of the local machine.
+use std::collections::BTreeSet;
+
 use agent_run_tracker::identity::{
     ANTIGRAVITY, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_CLI, CODEX_DESKTOP, MCODE_SESSION,
     OPENCODE_SESSION, ZCODE_SESSION,
@@ -167,6 +169,18 @@ const SOURCES: &[Source] = &[
     },
 ];
 
+fn sources_for(harness: &str) -> impl Iterator<Item = &'static Source> {
+    SOURCES
+        .iter()
+        .filter(move |s| s.harnesses.contains(&harness))
+}
+
+/// Registry discovery needs only unique command names for a candidate.
+/// The full capability query supplies formats, options and limitations.
+pub(super) fn adapters_for(harness: &str) -> BTreeSet<&'static str> {
+    sources_for(harness).map(|s| s.adapter).collect()
+}
+
 /// The format must be detected by the reader when an adapter accepts more
 /// than one. An empty Codex log has no known format.
 pub(super) fn preview_format(
@@ -196,10 +210,7 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
             report,
         ));
     }
-    let sources: Vec<_> = SOURCES
-        .iter()
-        .filter(|s| s.harnesses.contains(&harness))
-        .collect();
+    let sources: Vec<_> = sources_for(harness).collect();
     let guidance = "按实际文件格式选来源，先用 art ingest inspect <adapter> 预览相同区间。活动日志不加 --finalize。版本未知可省略 --harness-version。";
     if opts.json {
         report["ok"] = json!(true);
