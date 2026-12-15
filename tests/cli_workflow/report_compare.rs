@@ -376,6 +376,197 @@ fn one_counter_stream_across_tasks_uses_projected_deltas_and_each_pr_once() {
 }
 
 #[test]
+fn tree_requests_do_not_bind_models_to_the_parent_role() {
+    let d = fixture();
+    let mut c = cohort(&["A"], vec![member(42, "A", 240)]);
+    c["scope"]["start_ms"] = json!(0);
+    c["members"][0]["entry_ms"] = json!(0);
+    let opus = "anthropic/claude-opus-5-5";
+    let sonnet = "anthropic/claude-sonnet-5-5";
+    let harness = "anthropic/claude-code/cli";
+    c["groups"][0]["strategy"] = json!([
+        {"role":"implementation", "harness":harness, "model":opus},
+        {"role":"review", "harness":harness, "model":sonnet}
+    ]);
+    let mut parent = json!(started(IMPL));
+    parent["harness_id"] = json!(harness);
+    let mut child = json!(started_under(REVIEW, Some(IMPL)));
+    child["harness_id"] = json!(harness);
+    child["role"] = json!("review");
+    let mut own = json!(message("own", 0, 8, 4).request(IMPL));
+    own["raw_model_id"] = json!("claude-opus-5-5");
+    let mut tree = json!(
+        Message {
+            sidechain: true,
+            ..message("tree", 10, 4, 3)
+        }
+        .request(IMPL)
+    );
+    tree["raw_model_id"] = json!("claude-sonnet-5-5");
+    let mut direct = json!(
+        Message {
+            session: "C",
+            ..message("child", 20, 4, 3)
+        }
+        .request(REVIEW)
+    );
+    direct["raw_model_id"] = json!("claude-sonnet-5-5");
+    put(
+        &d,
+        IMPL,
+        &format!("{parent}\n{}\n{own}\n{tree}\n", json!(linked(IMPL, TASK))),
+    );
+    put(
+        &d,
+        REVIEW,
+        &format!("{child}\n{}\n{direct}\n", json!(linked(REVIEW, TASK))),
+    );
+
+    let r = read(&d, &c);
+    for row in [&r["all"], &r["groups"][0]] {
+        assert_eq!(row["observed"].as_array().unwrap().len(), 2);
+        assert_eq!(row["observed"][0]["role"], "implementation");
+        assert_eq!(row["observed"][0]["model"], opus);
+        assert_eq!(row["observed"][1]["role"], "review");
+        assert_eq!(row["observed"][1]["model"], sonnet);
+        assert_eq!(
+            row["tree_observed"],
+            json!([{"model":sonnet,"effort":"medium","kind":"request"}])
+        );
+        assert!(
+            !row["warnings"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("plan_deviation"))
+        );
+    }
+    c["groups"][0]["strategy"][0]["model"] = json!(sonnet);
+    let r = read(&d, &c);
+    assert!(
+        r["groups"][0]["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("plan_deviation"))
+    );
+}
+
+// Use the public example to synthesize a tree reading without source-level gaps.
+fn tree_reading(d: &Path, id: &str, parent: Option<&str>) {
+    let mut events = String::new();
+    for line in sample(IMPL).replace(IMPL, id).lines() {
+        let mut e: Value = serde_json::from_str(line).unwrap();
+        match e["event_type"].as_str().unwrap() {
+            "run_started" => e["parent_run_id"] = json!(parent),
+            "request_completed" => e["provenance"]["scope"] = json!("run_tree"),
+            _ => {}
+        }
+        events.push_str(&format!("{e}\n"));
+    }
+    put(d, id, &events);
+}
+
+fn empty_review(d: &Path, id: &str, parent: Option<&str>, item: usize, gap: bool) {
+    let mut events = String::new();
+    for line in sample(REVIEW).replace(REVIEW, id).lines() {
+        let mut e: Value = serde_json::from_str(line).unwrap();
+        match e["event_type"].as_str().unwrap() {
+            "run_started" => e["parent_run_id"] = json!(parent),
+            "task_linked" => e = json!(linked(id, &task(item))),
+            "run_ended" if !gap => {
+                e["provenance"]["completeness"] = json!("complete");
+                e["provenance"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("gap_reason");
+            }
+            _ => {}
+        }
+        events.push_str(&format!("{e}\n"));
+    }
+    put(d, id, &events);
+}
+
+#[test]
+fn cyclic_parent_links_keep_the_tree_together_in_either_id_order() {
+    let d = fixture();
+    let c = cohort(
+        &["A", "B"],
+        vec![member(42, "A", 240), member(43, "B", 180)],
+    );
+    for (tree, child) in [(IMPL, REVIEW), (REVIEW, IMPL)] {
+        tree_reading(&d, tree, Some(child));
+        empty_review(&d, child, Some(tree), 43, false);
+        let r = read(&d, &c);
+        assert_eq!(r["cross_group"]["runs"], 2);
+        assert_eq!(r["cross_group"]["tokens"], 1500);
+        assert_eq!(r["all"]["included"], r["cross_group"]);
+        for row in r["groups"].as_array().unwrap() {
+            assert_eq!(row["included"]["runs"], 0);
+            assert!(row["per_accepted"].is_null());
+        }
+    }
+}
+
+#[test]
+fn tree_totals_distinguish_empty_children_from_missing_usage() {
+    let d = fixture();
+    let c = cohort(&["A"], vec![member(42, "A", 240)]);
+    tree_reading(&d, IMPL, None);
+    empty_review(&d, REVIEW, Some(IMPL), 42, false);
+    let r = read(&d, &c);
+    let b = super::breakdown::read(&d, TASK, &[]);
+    assert_eq!(b["tokens"], 1500);
+    for row in [&r["all"], &r["groups"][0]] {
+        assert_eq!(row["included"]["tokens"], b["tokens"]);
+        assert_eq!(row["per_accepted"]["lower_bound"], false);
+        assert_eq!(row["warnings"], json!([]));
+        assert_eq!(
+            row["no_commit_reviews"],
+            json!({"runs":1,"tokens":null,"observed_tokens":null})
+        );
+        assert_eq!(row["observed"][0]["role"], "implementation");
+        assert_eq!(row["observed"][0]["harness"], "openai/codex/cli");
+        assert!(row["observed"][0]["model"].is_null());
+        assert_eq!(row["tree_observed"][0]["model"], "openai/gpt-5.4");
+    }
+    // The same empty Run outside the tree, or an explicit gap inside it,
+    // must still prevent an exact total.
+    for (parent_id, gap) in [(None, false), (Some(IMPL), true)] {
+        empty_review(&d, REVIEW, parent_id, 42, gap);
+        let r = read(&d, &c);
+        for row in [&r["all"], &r["groups"][0]] {
+            assert!(row["included"]["tokens"].is_null());
+            assert_eq!(row["included"]["observed_tokens"], 1500);
+            assert_eq!(row["per_accepted"]["lower_bound"], true);
+            assert_eq!(
+                row["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("partial_subtree_coverage")),
+                gap
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_review_slice_does_not_borrow_an_ancestor_reading() {
+    let d = fixture();
+    let c = cohort(&["A"], vec![member(42, "A", 240), member(43, "A", 180)]);
+    tree_reading(&d, IMPL, None);
+    empty_review(&d, REVIEW, Some(IMPL), 42, false);
+    emit(&d, 7, &[42, 43], 500, "succeeded");
+    let r = read(&d, &c);
+    for row in [&r["all"], &r["groups"][0]] {
+        assert_eq!(row["included"]["tokens"], 2000);
+        assert_eq!(
+            row["no_commit_reviews"],
+            json!({"runs":2,"tokens":null,"observed_tokens":500})
+        );
+    }
+}
+
+#[test]
 fn tree_and_child_never_form_two_disjoint_group_costs() {
     let d = fixture();
     let mut c = cohort(
@@ -433,6 +624,47 @@ fn tree_and_child_never_form_two_disjoint_group_costs() {
             .unwrap()
             .contains(&json!("partial_subtree_coverage"))
     );
+}
+
+#[test]
+fn undeclared_dataset_and_invalid_cohort_have_distinct_private_diagnostics() {
+    let d = fixture();
+    let args = [
+        "report",
+        "compare",
+        "--cohort",
+        "private-sentinel",
+        "--db",
+        "new.db",
+    ];
+    for code in ["invalid_cohort", "undeclared_dataset"] {
+        let mut c = cohort(&["A"], vec![member(42, "A", 240)]);
+        if code == "invalid_cohort" {
+            c["schema_version"] = json!(2);
+        } else {
+            fs::write(
+                d.join("data/v1/datasets.json"),
+                r#"{"schema_version":1,"datasets":{}}"#,
+            )
+            .unwrap();
+        }
+        fs::write(d.join("private-sentinel"), c.to_string()).unwrap();
+        let plain = cli(&d, &args);
+        assert_eq!(plain.status.code(), Some(2));
+        assert!(plain.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(plain.stderr).unwrap().trim(),
+            format!("validation error: {code}")
+        );
+        let out = cli(&d, &[&["--json"][..], &args].concat());
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+            json!({"ok":false,"kind":"validation","error":code})
+        );
+        assert!(!d.join("new.db").exists());
+    }
 }
 
 #[test]

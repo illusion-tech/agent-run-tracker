@@ -3,8 +3,8 @@
 //! through the evidence, even if every Run has a different ID.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::{Member, Observed, Outcome, Row, Slice};
-use crate::coverage::{RunNode, RunUsage, cover};
+use super::{Member, Observed, Outcome, Row, Slice, TreeObservation};
+use crate::coverage::{RunNode, RunUsage, cover, walk_forest};
 use crate::schema::{EventEnvelope, EventPayload};
 use crate::store::{
     TelemetryDb,
@@ -81,12 +81,20 @@ pub(super) struct Population<'a> {
     usage: HashMap<&'a str, RunUsage>,
     direct: HashMap<&'a str, RunUsage>,
     identity: HashMap<&'a str, BTreeSet<Observed>>,
-    trees: HashSet<&'a str>,
+    trees: HashMap<&'a str, BTreeSet<TreeObservation>>,
     baseline_gaps: HashSet<&'a str>,
     abandoned: HashSet<&'a str>,
     covered: Vec<usize>,
     links: Vec<Links>,
     runs: &'a [RunInfo],
+}
+
+fn node(r: &RunInfo) -> RunNode<'_> {
+    RunNode {
+        run_id: &r.row.run_id,
+        parent_run_id: r.parent_run_id.as_deref(),
+        missing_usage: r.missing_usage,
+    }
 }
 
 impl<'a> Population<'a> {
@@ -127,13 +135,6 @@ impl<'a> Population<'a> {
                 let identities = p.identity.entry(id).or_default();
                 for record in db.measurements(id)? {
                     let key = ModelKey::from_record(&record);
-                    identities.insert(Observed {
-                        role: run.row.role.clone(),
-                        harness: run.harness_id.clone(),
-                        model: key.model_id,
-                        effort: key.effort,
-                        kind: Some(key.kind),
-                    });
                     if record.missing_baseline {
                         p.baseline_gaps.insert(id);
                     }
@@ -152,8 +153,19 @@ impl<'a> Population<'a> {
                             .ok_or("token overflow")?;
                     }
                     if row.tree {
-                        p.trees.insert(id);
+                        p.trees.entry(id).or_default().insert(TreeObservation {
+                            model: key.model_id,
+                            effort: key.effort,
+                            kind: key.kind,
+                        });
                     } else {
+                        identities.insert(Observed {
+                            role: run.row.role.clone(),
+                            harness: run.harness_id.clone(),
+                            model: key.model_id,
+                            effort: key.effort,
+                            kind: Some(key.kind),
+                        });
                         p.direct.entry(id).or_default().push(row.clone());
                     }
                     p.usage.entry(id).or_default().push(row);
@@ -183,43 +195,20 @@ impl<'a> Population<'a> {
     // at a tree reading. Walking through unselected nodes prevents a
     // missing intermediate task link from hiding a crossing.
     fn blocks(&self) -> Vec<Vec<usize>> {
-        let mut children = HashMap::<&str, Vec<usize>>::new();
-        let mut ids = HashSet::new();
-        for (i, r) in self.runs.iter().enumerate() {
-            ids.insert(r.row.run_id.as_str());
-            if let Some(parent) = r.parent_run_id.as_deref() {
-                children.entry(parent).or_default().push(i);
-            }
-        }
+        let nodes: Vec<_> = self.runs.iter().map(node).collect();
+        let mut descendants = vec![None; nodes.len()];
         let mut blocks = Vec::new();
-        let mut seen = vec![false; self.runs.len()];
-        let roots = self
-            .runs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.parent_run_id.as_deref().is_none_or(|p| !ids.contains(p)))
-            .map(|(i, _)| i);
-        for root in roots.chain(0..self.runs.len()) {
-            if seen[root] {
-                continue;
+        walk_forest(&nodes, &self.usage, |i, parent| {
+            let inherited = parent.and_then(|p| descendants[p]);
+            let block = inherited.unwrap_or_else(|| {
+                blocks.push(Vec::new());
+                blocks.len() - 1
+            });
+            blocks[block].push(i);
+            if inherited.is_some() || self.trees.contains_key(nodes[i].run_id) {
+                descendants[i] = Some(block);
             }
-            let mut todo = vec![(root, None)];
-            while let Some((i, parent_block)) = todo.pop() {
-                if std::mem::replace(&mut seen[i], true) {
-                    continue;
-                }
-                let id = self.runs[i].row.run_id.as_str();
-                let block = parent_block.unwrap_or_else(|| {
-                    blocks.push(Vec::new());
-                    blocks.len() - 1
-                });
-                blocks[block].push(i);
-                let join = (parent_block.is_some() || self.trees.contains(id)).then_some(block);
-                if let Some(kids) = children.get(id) {
-                    todo.extend(kids.iter().map(|&j| (j, join)));
-                }
-            }
-        }
+        });
         blocks
     }
 
@@ -227,6 +216,9 @@ impl<'a> Population<'a> {
         let id = run.row.run_id.as_str();
         row.linked_runs += 1;
         row.observed.extend(self.identity[id].iter().cloned());
+        if let Some(tree) = self.trees.get(id) {
+            row.tree_observed.extend(tree.iter().cloned());
+        }
         if self.baseline_gaps.contains(id) {
             row.warnings.insert("missing_initial_baseline");
         }
@@ -359,14 +351,7 @@ impl<'a> Population<'a> {
             return result;
         }
         let usage = if direct { &self.direct } else { &self.usage };
-        let nodes: Vec<_> = runs
-            .iter()
-            .map(|r| RunNode {
-                run_id: &r.row.run_id,
-                parent_run_id: r.parent_run_id.as_deref(),
-                missing_usage: r.missing_usage || !usage.contains_key(r.row.run_id.as_str()),
-            })
-            .collect();
+        let nodes: Vec<_> = runs.iter().copied().map(node).collect();
         let coverage = cover(&nodes, usage);
         for message in coverage.warnings {
             if let Some((code, _)) = message.split_once(':') {
@@ -383,7 +368,13 @@ impl<'a> Population<'a> {
                 }
             }
         }
-        result.amount = Amount::from_bounds(coverage.totals);
+        // Absence alone weakens the total only outside tree coverage.
+        // Direct slices pass no tree readings, so require their own evidence.
+        result.amount = Amount::from_bounds(if coverage.has_unmeasured_runs {
+            coverage.totals.unknown()
+        } else {
+            coverage.totals
+        });
         result
     }
 }

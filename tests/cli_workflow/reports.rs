@@ -308,6 +308,60 @@ fn compact_is_explicit_and_conflicts_with_pretty_at_every_report_level() {
 }
 
 #[test]
+fn private_help_uses_the_report_action_instead_of_an_option_value() {
+    let d = fixture();
+    for (args, action) in [
+        (&["--repo", "compare", "report", "runs"][..], "runs"),
+        (
+            &["report", "--data-repo", "compare", "breakdown"],
+            "breakdown",
+        ),
+        (
+            &[
+                "--repo",
+                "report",
+                "--data-repo",
+                "compare",
+                "report",
+                "runs",
+            ],
+            "runs",
+        ),
+        (&["report", "runs", "--db", "breakdown"], "runs"),
+        // Even if an incomplete global option consumed the action, preserve redaction.
+        (&["report", "--repo", "runs"], "runs"),
+        (&["--data-repo", "report", "compare"], "compare"),
+        (
+            &["--repo=breakdown", "report", "compare", "--cohort", "runs"],
+            "compare",
+        ),
+    ] {
+        let out = run_art(
+            &d,
+            &d.join("config.json"),
+            &[args, &["--private-sentinel"]].concat(),
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().trim(),
+            format!("invalid_arguments: 请核对 art report {action} --help")
+        );
+        let out = run_art(
+            &d,
+            &d.join("config.json"),
+            &[args, &["--json", "--private-sentinel"]].concat(),
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+            json!({"ok":false,"kind":"validation","error":"invalid_arguments"})
+        );
+    }
+}
+
+#[test]
 fn report_format_flags_are_scoped_and_errors_stay_on_stderr() {
     let d = fixture();
     for args in [

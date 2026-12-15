@@ -76,7 +76,11 @@ pub struct Row {
     pub abandoned_only: Slice,
     pub no_commit_reviews: Slice,
     pub pr_rework: PrReworkSummary,
+    /// Run identities with direct measurements, if any.
     pub observed: BTreeSet<Observed>,
+    /// A tree reading does not identify the executing role or Harness.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub tree_observed: BTreeSet<TreeObservation>,
     pub warnings: BTreeSet<&'static str>,
 }
 
@@ -87,6 +91,13 @@ pub struct Observed {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub kind: Option<super::RecordKind>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TreeObservation {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub kind: super::RecordKind,
 }
 
 impl Row {

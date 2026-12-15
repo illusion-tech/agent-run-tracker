@@ -173,10 +173,14 @@ projection and holds the transaction through selection and measurement.
 The manifest stays in memory. Compare reads the projected records of
 linked Runs once, retaining the identities of all task links and the
 ancestor graph. Each tree reading and its descendants form a single
-allocation unit. A crossing goes into the shared or outside pool. Coverage
-is recomputed for each population from the same records, so independent
-task totals and lower bounds never need to be added. Direct diagnostic
-slices exclude tree records. The acceptance clock and decisions belong to
+allocation unit. A crossing goes into the shared or outside pool. Allocation
+and coverage walk the same forest. For a malformed parent cycle they start
+at a member of the cycle, preferring a tree reading and breaking ties by
+Run ID. Coverage is recomputed for each population from the same records.
+Compare withholds exact totals for Runs without any covering evidence.
+Explicit usage gaps remain gaps even under a tree reading. Direct diagnostic
+slices exclude tree records. Tree models and efforts stay separate from
+role assignments during plan checks. The acceptance clock and decisions belong to
 the external snapshot. The query cannot recover earlier versions of PRs
 from a mutable data repository.
 
