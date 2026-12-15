@@ -46,7 +46,9 @@ fn path_for(tasks: &Path, task: &str) -> Result<PathBuf> {
         .join(format!("links-{n}.json")))
 }
 
-fn declared(root: &Path, repo: &str, task: &str) -> Result<()> {
+/// Check the declared dataset and task before reading or writing link evidence.
+/// Returns only static codes so diagnostics never quote the declaration.
+pub fn check_link_task(root: &Path, repo: &str, task: &str) -> Result<()> {
     let datasets = Datasets::load(root).map_err(|_| "invalid_dataset")?;
     if work_item_violation(datasets.as_ref(), repo, task).is_some() {
         return Err("wrong_task");
@@ -61,7 +63,7 @@ fn read_record(
     bytes: &[u8],
 ) -> Result<Record> {
     let record = Record::stored(bytes)?;
-    declared(root, &record.repo, &record.task_id)?;
+    check_link_task(root, &record.repo, &record.task_id)?;
     let source = layout
         .section(&record.repo, Section::Tasks)
         .map_err(|_| "invalid_links_path")?;
@@ -160,15 +162,36 @@ impl TelemetryDb {
     }
 
     pub(crate) fn validate_links(&self) -> Result<()> {
+        self.check_link_records(None)
+    }
+
+    // Check the resulting dataset, replacing the edited task rather than
+    // counting its old claims as well. This allows a revocation to repair a
+    // conflict introduced by merging independently valid files.
+    fn check_link_records(&self, replacement: Option<&Record>) -> Result<()> {
+        let mut reviews = record::Reviews::new();
+        if let Some(record) = replacement {
+            record.check_graph(&mut reviews)?;
+        }
         let mut stmt = self
             .conn
-            .prepare("SELECT record FROM task_links")
+            .prepare("SELECT record FROM task_links WHERE task_id IS NOT ?1")
             .map_err(|_| "read_failed")?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([replacement.map(|r| r.task_id.as_str())], |r| {
+                r.get::<_, String>(0)
+            })
             .map_err(|_| "read_failed")?;
         for row in rows {
-            let record = Record::stored(row.map_err(|_| "read_failed")?.as_bytes())?;
+            let record = Record::stored_with_reviews(
+                row.map_err(|_| "read_failed")?.as_bytes(),
+                &mut reviews,
+            )?;
+            // A sync binds its own task in the caller. Unrelated stale measurements
+            // remain diagnosable and cannot prevent their individual repair.
+            if replacement.is_some() {
+                continue;
+            }
             let evidence = Evidence::read(self, &record, None)?;
             let revoked = record.revoked();
             for link in record.links.iter().filter(|l| !l.revoked(&revoked)) {

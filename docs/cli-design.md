@@ -313,7 +313,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
   random bits. A first digit above `7` would exceed 128 bits and is rejected.
 - `art validate [DATA_REPO] [--base <REV>]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)), and the work items of each dataset ([Work items](#work-items)).
   - `--base <REV>` then compares the data repository with the Git commit that `<REV>` names, the append-only rule of [Run files](architecture.md#61-principles) where a data repository receives commits. Every Run file under `data/v1` that the commit holds must still be at its path and begin with the records the commit held (`run_record_rewritten`, `run_file_removed`); every PR or task record it holds must still be at its path (`record_file_removed`), while its content may change, since `sync pr` and `sync task` rewrite records in place. The declaration of the datasets decides what the data repository accepts, so adding, editing or removing `data/v1/datasets.json` is no appended data (`datasets_changed`); the same content with other line ends is unchanged. Files the commit does not hold are subject to the full validation only.
-  - Work item link files also retain every normalized claim, decision and revocation held by the base. Loss or replacement fails with `link_record_rewritten`.
+  - Work item link files retain every normalized claim, decision and revocation held by the base. Loss or replacement of a fact fails with `link_record_rewritten`. For an in-repository task archive, Git must still track the file at its original path and the task directory must still reach that archive. Removing the file or detaching its entry fails with `record_file_removed`.
   - The working tree is compared through the index, as `git diff-index` does, so a check before committing sees what would be committed: a file left on disk but no longer tracked counts as removed. The baseline content is read as a checkout writes it (`git cat-file --filters`), so content filters apply to both sides. Line ends are compared as records are read: the CR before an LF belongs to no record, so a file that the writer extends with LF after a CRLF checkout, or whose line ends Git converted, still holds its records, while a changed or removed record fails in either line end. Only regular files whose names end in `.jsonl` or `.json` are held, as the full validation reads only those.
   - Violations are listed with the errors of the full validation and fail with exit code `2`; `--json` adds `base`, the full object name of the commit. A revision that names no commit, a data root outside a Git working tree or a Git failure is a runtime error with exit code `1`, never a pass. Data repository CI passes the base commit of the pull request or merge group.
 
@@ -780,7 +780,12 @@ Run with this work item, and have a PR record linking it to the same task.
   Source IDs refer to independently checkable records within their source
   and project. No URLs, free text, paths, raw messages or authored usage.
 - A `github_review` requires a positive PR number and a verified positive
-  round. The same review ID must name the same PR and round. Unknown PR
+  round. Across all work items in the dataset, active links with the same
+  review ID must name the same PR and round (`review_conflict`). Revoke
+  an incorrect binding before or alongside its correction. If a Git merge
+  brings conflicting claims together, revocation-only batches can retire
+  them one task at a time. Validation and rebuild fail until all conflicts
+  have been cleared. Unknown PR
   totals remain unknown, even with one verified link. Known totals must
   cover the round. Fix historical default zeros from evidence first.
   For an independent review without a PR, use
@@ -829,7 +834,9 @@ Request latency, token proportions and gaps never allocate Run duration.
 both reports need `--same-clock` to establish comparability. Two nested
 Runs lasting 80 and 60 seconds can accumulate 140 seconds while covering
 80. None of these subtotals increases the task total. `report compare`
-does not sum the linked amounts across tasks.
+does not sum the linked amounts across tasks. Its
+`task_links_not_aggregated` includes revoked history. Use `report links`
+to check which links remain active.
 
 **Correction and sharing.** A batch appends normalized claims to
 `tasks/<thousand-bucket>/links-<number>.json`. Repeating identical facts

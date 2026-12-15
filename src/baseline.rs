@@ -23,6 +23,8 @@
 //! file whose name ends in `.jsonl` and a record is one whose name ends in
 //! `.json`; other entries are not held.
 
+mod archives;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -96,10 +98,11 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
     .trim()
     .to_owned();
 
-    // Paths in the output are relative to the top of the working tree.
-    let pathspec = format!("{prefix}data/v1");
+    // Git emits top-relative paths. A task archive may live outside data/v1
+    // but still inside this data root. Never hold unrelated files there.
+    let data = format!("{prefix}data/v1");
     let raw = git(
-        &top,
+        root,
         &[
             "--literal-pathspecs",
             "diff-index",
@@ -107,12 +110,13 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
             "-z",
             &base_oid,
             "--",
-            &pathspec,
+            ".",
         ],
     )?;
 
     let declaration = format!("{prefix}{DATASETS_FILE}");
     let mut violations = Vec::new();
+    let archives = archives::for_diff(root, &prefix, &base_oid, &raw, &mut violations)?;
     let mut fields = raw.split(|byte| *byte == 0);
     while let Some(meta) = fields.next().filter(|meta| !meta.is_empty()) {
         let meta = std::str::from_utf8(meta)
@@ -120,17 +124,30 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
         let path = fields
             .next()
             .ok_or_else(|| "git diff-index 输出不完整".to_owned())?;
-        let path = std::str::from_utf8(path)
-            .map_err(|err| format!("git diff-index 输出的路径不是 UTF-8: {err}"))?;
+        let path = match std::str::from_utf8(path) {
+            Ok(path) => path,
+            Err(_) if !path.starts_with(data.as_bytes()) => continue,
+            Err(err) => return Err(format!("git diff-index 输出的路径不是 UTF-8: {err}")),
+        };
+        let file = Path::new(path);
+        if !file.starts_with(&data) && !archives.holds(file) && !archives.entry(file) {
+            continue;
+        }
         // `:<base mode> <current mode> <base oid> <current oid> <status>`
         let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
         let [base_mode, _, _, _, status] = parts.as_slice() else {
             return Err(format!("无法识别 git diff-index 输出: {meta}"));
         };
+        let shown = root.join(path.strip_prefix(prefix.as_str()).unwrap_or(path));
+        if archives.entry(file) && *status == "D" {
+            violations.push(format!(
+                "{}: 基线归档入口未被 Git 跟踪 (record_file_removed)",
+                shown.display()
+            ));
+        }
         let Some(kind) = Kind::of(path) else {
             continue;
         };
-        let shown = root.join(path.strip_prefix(prefix.as_str()).unwrap_or(path));
         if !matches!(*status, "A" | "D" | "M" | "T") {
             return Err(format!(
                 "{}: 状态 {status} 无法对照基线核对，例如存在未解决的合并冲突",
@@ -195,7 +212,7 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
                     ));
                 }
             }
-            _ if crate::store::links::named(std::path::Path::new(path)) => {
+            _ if crate::store::links::named(file) => {
                 let base = git(
                     &top,
                     &["cat-file", "--filters", &format!("{base_oid}:{path}")],

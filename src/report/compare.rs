@@ -116,7 +116,7 @@ impl Text {
             self.row(
                 "Repair / retry",
                 if c.rework_retry_evidence == "task_links_not_aggregated" {
-                    "tokens unknown  ·  see linked subtotals per task"
+                    "tokens unknown  ·  check link status with art report links <TASK_ID>"
                 } else {
                     "tokens unknown  ·  no repair or retry links in Run details"
                 },

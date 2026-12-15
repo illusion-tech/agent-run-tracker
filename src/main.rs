@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
 
@@ -888,6 +888,27 @@ fn private_ingest_args() -> bool {
     })
 }
 
+// Only retry parsing on errors that could expose a private link batch. Let
+// clap distinguish actual commands from values of global options. If a
+// missing value swallowed either command name, keep the redacted fallback.
+fn private_sync_links() -> bool {
+    if !env::args_os()
+        .skip(1)
+        .skip_while(|arg| arg != "sync")
+        .any(|arg| arg == "links")
+    {
+        return false;
+    }
+    let Ok(partial) = Cli::command().ignore_errors(true).try_get_matches() else {
+        return true;
+    };
+    match partial.subcommand() {
+        Some(("sync", args)) => matches!(args.subcommand_name(), Some("links") | None),
+        Some(_) => false,
+        None => true,
+    }
+}
+
 // Prefer the first scoped action after report, skipping global option values.
 // On malformed input an option may have swallowed the intended command.
 // Keep a conservative fallback so clap still cannot quote private arguments.
@@ -989,12 +1010,7 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
 fn main() -> ExitCode {
     let cli = match Cli::try_parse().and_then(check_report_flags) {
         Ok(cli) => cli,
-        Err(err)
-            if err.use_stderr()
-                && env::args_os()
-                    .skip_while(|arg| arg != "sync")
-                    .any(|arg| arg == "links") =>
-        {
+        Err(err) if err.use_stderr() && private_sync_links() => {
             if env::args_os().any(|arg| arg == "--json") {
                 eprintln!(
                     "{}",
@@ -3135,8 +3151,8 @@ fn handle_report(
             db,
         } => {
             let repo = repo_key(&repos_dir(&data_repo), &repo)?;
-            check_dataset(&data_repo, &repo, std::slice::from_ref(&task_id))
-                .map_err(|_| CliError::Links("wrong_task"))?;
+            agent_run_tracker::store::links::check_link_task(&data_repo, &repo, &task_id)
+                .map_err(CliError::Links)?;
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let result = store
                 .report_links(&task_id, run.as_deref(), same_clock)

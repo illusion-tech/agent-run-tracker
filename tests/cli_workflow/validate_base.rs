@@ -35,7 +35,7 @@ fn repo(label: &str, format: &str) -> PathBuf {
 }
 
 /// Commit everything in the working tree and return the commit.
-fn commit(root: &Path, message: &str) -> String {
+pub(super) fn commit(root: &Path, message: &str) -> String {
     run_git(root, &["add", "-A"]);
     run_git(
         root,
