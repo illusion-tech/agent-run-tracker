@@ -1277,6 +1277,27 @@ response/tool/usage 即使晚于 range upper bound 也沿用原 Run。
 这些 fixture 固定的是 1.0.125 的生成形态与 reader 判定，不代替 App、SDK 与真实
 upstream 的 retry/forwarding/compaction 生产样本。
 
+#### 1.0.125 生成物字段核对
+
+以下核对基于本机安装的 `copilot-sdk/generated/session-events.d.ts` 与真实
+`events.jsonl`/OTel 抓取，用于区分“已验证”与“候选”属性：
+
+| 字段 | 位置 | 状态 |
+| --- | --- | --- |
+| `apiCallId`、`chunkIndex`、`chunkCount` | `AssistantMessageData` | 已验证（SDK 类型 + 真实 journal） |
+| `sourceSessionId`、`usageId`、`sequence` | `UsageAccountingIdentity` | 已验证（SDK 类型 + 真实 journal） |
+| `occurredAt` | event envelope | 已验证（SDK 类型：转发副本的原发生时间） |
+| `agentId`、`agentName` | `subagent.*` 事件 | 已验证（SDK 类型；instance/definition 分离） |
+| `apiCallIdFromUsageId` | `session.usage_record.data` | 已验证（真实 journal，SDK 类型未声明） |
+| `gen_ai.request.previous_response.id` | chat span | 已验证（真实 OTel 抓取） |
+| `process.exit.code`、`gen_ai.tool.call.id`、`github.copilot.model_call.*` | tool span | 已验证（真实 OTel 抓取） |
+| `github.copilot.agent.instance_id`、`gen_ai.agent.instance.id` | chat/invoke_agent span | **候选**：当前无真实 subagent OTel 样本，仅按可选读取 |
+| `gen_ai.agent.id`、`gen_ai.agent.name` | invoke_agent span | **候选**：同上 |
+| `gen_ai.cancelled`、`github.copilot.cancelled` | span | **候选**：同上，仅按可选读取 |
+
+候选属性只在出现时计入诊断，不参与 canonical identity；真实 App/SDK 采集后再
+决定是否冻结。
+
 交付：
 
 - [x] CLI fixture
