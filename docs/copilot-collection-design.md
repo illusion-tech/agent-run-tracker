@@ -669,8 +669,18 @@ validation 必须使不同到达顺序得到同一最终统计。
 App/CLI 的本地文件通常不能由仓库 sandbox 内代码自动扫描。推荐新增一个运行在用户机器上的 watcher：
 
 ```text
-art copilot watch
+art copilot watch --file <otel> --run <RUN>
 ```
+
+作为 Copilot/Claude Code hook 单次触发时：
+
+```text
+art copilot watch --file <otel> --run <RUN> --hook
+```
+
+`--hook` 从 stdin 读取事件 JSON（接受 `sessionId` 与 Claude Code 的
+`session_id`），校验它与 OTel 文件的 source session 一致，然后只执行一次采集。
+不一致或文件尚无 chat span 时拒绝，避免把 hook 事件绑定到错误会话。
 
 职责：
 
@@ -1389,8 +1399,8 @@ writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record iden
 - [x] public ownership claim（复用显式 ingest 的 unit claim）
 - [x] pending watermark：未完成 chat/tool 不发布，cursor 不越过最早 pending 证据
 - [x] 文件轮转检测（generation fingerprint）
-- [ ] hook triggers
-- [ ] Plugin packaging
+- [x] `--hook`：读取 Copilot/Claude Code hook JSON，校验 sessionId 后单次采集
+- [ ] Plugin packaging（hook 配置文件模板与分发）
 
 watcher 每次轮询重新解析当前文件并以公开 identity 幂等写入；私有状态只在提交成功后推进，并在重启后用于恢复 pending 边界。它从不读取当前 active Run 来决定历史归属。
 

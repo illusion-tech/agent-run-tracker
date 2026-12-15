@@ -280,6 +280,28 @@ impl Parsed {
         Ok(PublicAnchor::derive(COPILOT_SESSION, session))
     }
 
+    /// Whether the file's one source session equals `session_id`.
+    ///
+    /// `None` means the file holds no chat call yet, so there is nothing to
+    /// compare against.
+    pub fn session_matches(&self, session_id: &str) -> Option<bool> {
+        let sessions: BTreeSet<&str> = self
+            .calls
+            .iter()
+            .filter_map(|call| call.conversation.as_deref())
+            .collect();
+        if sessions.is_empty() {
+            return None;
+        }
+        if sessions.len() != 1 {
+            return Some(false);
+        }
+        sessions
+            .first()
+            .copied()
+            .map(|session| session == session_id)
+    }
+
     /// Build the canonical accounting events of one explicit OTel import.
     ///
     /// This reader requires one source session and one verified root
