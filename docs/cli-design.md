@@ -566,8 +566,9 @@ art --repo "$repo" --data-repo "$data" report doctor
 art --repo "$repo" --data-repo "$data" report task "$task" --compact
 ```
 
-For a script, CI, every row or an exact field such as `wall_time_ms`,
-request JSON on the first query. Insert `--json` immediately after
+For the full work item, all warnings or an exact aggregate, request JSON
+on the first query. For one Run, see [Run details](#run-details-within-a-work-item).
+Insert `--json` immediately after
 `art`, removing `--compact` or `--pretty` if present. The three flags
 are mutually exclusive (exit 2). Check the [exit code](#5-exit-code-contract) before
 parsing stdout. Rerunning a report reads the data again.
@@ -587,13 +588,14 @@ art --json --repo "$repo" --data-repo "$data" report task "$task" --minify
 ```
 
 `--json` alone keeps the original indentation. On `report task`,
-`report summary` and `report doctor`, `--json --minify` emits the same
-complete JSON object on one line with a final newline. All rows, field
+`report runs`, `report summary` and `report doctor`, `--json --minify`
+emits the same complete JSON object on one line with a final newline. All rows, field
 order, numbers, nulls and whitespace inside strings are preserved.
 Using `--minify` without `--json`, with either text flag, or outside `report`
 fails validation (exit 2). Errors go to stderr and leave stdout empty.
 
-Both text views show counts before selecting examples. A shown fraction
+For Task, Summary and Doctor, both text views show counts before selecting
+examples. A shown fraction
 counts displayed items over all items in that collection. Follow the
 details hint for the complete JSON. Model distributions show the top
 three entries by count, with ties broken by name. Unregistered models
@@ -629,7 +631,7 @@ expectations even on exit 0.
   has an unknown cause. Use JSON for full original OIDs.
 
 A partial request or logical tool call makes the Run's effective coverage
-partial in all three reports and `run list`, even after `run end` declares
+partial in all reports and `run list`, even after `run end` declares
 complete coverage. This also applies to existing records. Missing input or
 output leaves that full token total unknown. An omitted cache-read, cache-write
 or reasoning count also leaves the corresponding subtotal unknown.
@@ -650,6 +652,47 @@ also includes unassigned PRs in the selected repository.
 
 For a rework rate over known outcomes, the denominator is
 `zero_round_prs + reworked_prs`. The rate is undefined if this is zero.
+
+#### Run details within a work item
+
+For one known Run, use its full ID. For a focused investigation, select the
+same failure group as the Task report or the same coverage gaps as Doctor.
+Check the destination and disposable cache as above. Run one query and keep
+any verified `--db "$cache"` argument.
+
+```sh
+art --json --minify --repo "$repo" --data-repo "$data" report runs "$task" --run "$run"
+art --repo "$repo" --data-repo "$data" report runs "$task" --failed-or-cancelled
+art --repo "$repo" --data-repo "$data" report runs "$task" --incomplete --compact
+```
+
+Supply at least one selector. Specify each option at most once, even across
+subcommand boundaries. Multiple selectors mean
+intersection. `--run` matches a complete canonical Run ID within the named
+work item. `--failed-or-cancelled` includes failed, cancelled and aborted
+Runs. `--incomplete` selects effective coverage other than complete, including
+unknown coverage and gaps without a reason. For a single exact status the
+existing `run list --task "$task" --status failed` is still available.
+
+Pretty (default), `--compact`, `--json` and `--json --minify` return every
+match in Run ID order. JSON has four top-level fields. `task_id` identifies
+the work item, `total_runs` counts its Runs before filtering, `matched_runs`
+is the length of `runs`. A valid but absent ID and an ID outside this work item
+give the same empty result (exit 0). Neither triggers a broader query. An
+invalid selector or format fails with exit 2. Configuration, cache and load
+errors exit 1. Errors leave stdout empty and use redacted stderr.
+
+Each row keeps the nine fields of the Task's `runs[]` plus Harness, start
+and end times and [per-Run evidence](architecture.md#run-detail-queries).
+Shared Runs count whole with their original task links. Within `direct`
+and optional `tree_records`, `tokens.exact` and `tokens.observed` distinguish
+proven values from lower bounds. The latter is absent if identical. Pretty
+marks a lower bound with `≥` and Compact uses an `observed_` prefix. Missing
+values stay unknown. Model groups distinguish requests from snapshots and
+summaries. A model name on a snapshot alone cannot establish the model's
+token use. Tree records may overlap other Runs. For work item totals, all
+warnings or a single complete snapshot use `report task` JSON from the
+start. Each new invocation reads the current files again.
 
 ### Work items
 

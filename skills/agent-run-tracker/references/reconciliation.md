@@ -74,9 +74,33 @@ have partial coverage. Keep observations separate from unknown totals.
 Model records can include snapshots. Check older zero rework counts against
 review history. Pretty and Compact show the same examples and counts.
 
-For exact identifiers, all rows, a field omitted from text (such as Run
-wall time), or a decision that drives a later action, go straight to JSON.
-Choose one command and preserve any verified `--db "$cache"` argument.
+When you have the work item and the complete Run ID, check for `runs` in
+`art report --help`. Request just that row for exact wall time, Harness,
+model evidence or token measurements. A Compact Task summary can supply
+the ID when you still need to locate a Run. It shows selected examples,
+so absence from the summary does not prove absence from the work item.
+
+```sh
+art --json --minify --repo "$repo" --data-repo "$data" report runs "$task" --run "$run"
+```
+
+For all failures, cancellations and aborts use `--failed-or-cancelled` in
+place of `--run "$run"`. For effective coverage gaps use `--incomplete`.
+Combining selectors narrows the result. Check `matched_runs` and the full
+ID before acting. Stop on zero matches. Do not silently fetch the whole
+report or probe another work item. `total_runs` is the work item size.
+
+Read `direct` and `tree_records` separately. Never sum rows to reconstruct
+Task totals. Treat observed counts as lower bounds and nulls as unknown.
+Model record counts alone do not establish token shares. On older builds
+use `art --json --repo "$repo" --data-repo "$data" run list --task "$task"`
+and match the exact ID locally for ordinary Run fields. An exact status can
+also be selected with `--status`. This list does not have the new usage
+breakdown. Do not assign work item totals to one Run.
+
+For all rows, totals, warnings or one complete snapshot, go straight to
+the corresponding full report. Choose one command and preserve any
+verified `--db "$cache"` argument.
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" report task "$task"

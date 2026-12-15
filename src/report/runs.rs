@@ -1,0 +1,245 @@
+//! Run details use every matching row, including all model groups.
+use agent_run_tracker::store::{RecordKind, RunDetail, RunDetails, RunUsageDetail, TokenEvidence};
+
+use super::{BAD, GOOD, Text, WARN, field, select};
+
+impl Text {
+    pub(crate) fn runs(mut self, report: &RunDetails) -> String {
+        if self.pretty {
+            self.title("RUNS", &report.task_id);
+            self.section(
+                "Matches",
+                format!(
+                    "{}/{} runs",
+                    self.number(report.matched_runs),
+                    self.number(report.total_runs)
+                ),
+            );
+            if report.runs.is_empty() {
+                self.lines.push("No matching runs.".into());
+            }
+        } else {
+            self.row(
+                "Runs",
+                format!(
+                    "task_id={} matched_runs={} total_runs={}",
+                    report.task_id, report.matched_runs, report.total_runs
+                ),
+            );
+        }
+        for detail in &report.runs {
+            self.detail(detail);
+        }
+        self.finish()
+    }
+
+    fn detail(&mut self, detail: &RunDetail) {
+        let r = &detail.run;
+        let status = field(r.status.as_deref().unwrap_or("unknown"));
+        let coverage = field(r.completeness.as_deref().unwrap_or("unknown"));
+        let gap = field(
+            r.gap_reason
+                .as_deref()
+                .unwrap_or(if coverage == "complete" {
+                    "n/a"
+                } else {
+                    "unknown"
+                }),
+        );
+        let wall = self.optional(r.wall_time_ms);
+        let timestamp = |ms: Option<i64>| ms.map_or_else(|| "unknown".into(), |v| v.to_string());
+        let (start, end) = (
+            timestamp(detail.started_at_ms),
+            timestamp(detail.ended_at_ms),
+        );
+        let harness = field(&detail.harness_id);
+        let role = field(&r.role);
+        if self.pretty {
+            let (symbol, color) = if select::failed(r) {
+                ("×", BAD)
+            } else if coverage != "complete" || status != "succeeded" {
+                ("!", WARN)
+            } else {
+                ("✓", GOOD)
+            };
+            self.lines.push(format!(
+                "\n{} {}  {role:<15} {status}",
+                self.paint(color, symbol),
+                r.run_id
+            ));
+            self.row("  Harness", harness);
+            let unit = if r.wall_time_ms.is_some() { " ms" } else { "" };
+            self.row(
+                "  Wall time",
+                format!(
+                    "{wall}{unit}  ·  {}",
+                    self.quantity(r.commit_count, "commit")
+                ),
+            );
+            self.row("  Interval (ms)", format!("{start} → {end}"));
+            self.row(
+                "  Coverage",
+                if coverage == "complete" && r.gap_reason.is_none() {
+                    self.paint(GOOD, coverage)
+                } else {
+                    self.paint(WARN, format!("{coverage}  ·  {gap}"))
+                },
+            );
+            self.row(
+                if r.shared { "  Shared tasks" } else { "  Task" },
+                r.task_ids.join(", "),
+            );
+        } else {
+            self.row(
+                "Run",
+                format!(
+                    "run_id={} role={role} status={status} harness_id={harness}",
+                    r.run_id
+                ),
+            );
+            self.row(
+                "Metrics",
+                format!(
+                    "wall_time_ms={wall} commit_count={} started_at_ms={start} ended_at_ms={end}",
+                    r.commit_count
+                ),
+            );
+            self.row(
+                "Coverage",
+                format!("completeness={coverage} gap_reason={gap}"),
+            );
+            self.row(
+                "Tasks",
+                format!("shared={} task_ids={}", r.shared, r.task_ids.join(",")),
+            );
+        }
+        self.scoped_tokens("direct", &detail.direct);
+        if let Some(tree) = &detail.tree_records {
+            self.scoped_tokens("tree_records", tree);
+        }
+    }
+
+    fn scoped_tokens(&mut self, scope: &str, group: &RunUsageDetail) {
+        let tokens = self.token_fields(&group.tokens);
+        if self.pretty {
+            let name = if scope == "direct" {
+                "  Direct tokens"
+            } else {
+                "  Tree records"
+            };
+            if group.models.is_empty() {
+                self.row(name, "unknown  ·  no records");
+            } else {
+                self.row(name, tokens);
+            }
+            if group.missing_initial_baseline {
+                self.row("  Baseline", self.paint(WARN, "missing_initial_baseline"));
+            }
+        } else if group.models.is_empty() {
+            self.row("Tokens", format!("scope={scope} total=unknown records=0"));
+        } else {
+            self.row(
+                "Tokens",
+                format!(
+                    "scope={scope} {tokens} missing_initial_baseline={}",
+                    group.missing_initial_baseline
+                ),
+            );
+        }
+        for m in &group.models {
+            let id = field(m.model_id.as_deref().unwrap_or("unknown"));
+            let effort = field(m.effort.as_deref().unwrap_or("unspecified"));
+            let kind = match m.kind {
+                RecordKind::Request => "request",
+                RecordKind::Snapshot => "snapshot",
+                RecordKind::Summary => "summary",
+            };
+            if self.pretty {
+                self.row(
+                    "    Model",
+                    format!("{id} [{effort}]  ·  {}", self.quantity(m.records, kind)),
+                );
+                if let Some(t) = &m.tokens {
+                    self.row("      Tokens", self.token_fields(t));
+                } else {
+                    self.row("      Tokens", "unknown by model");
+                }
+            } else {
+                let usage = m
+                    .tokens
+                    .as_ref()
+                    .map_or_else(|| "tokens=unknown".into(), |t| self.token_fields(t));
+                self.row("Model", format!(
+                    "scope={scope} model_id={id} effort={effort} kind={kind} records={} {usage}",
+                    m.records
+                ));
+            }
+        }
+    }
+
+    // Prefer exact values per field. The observed side carries a lower bound,
+    // never a second quantity to add to the first.
+    fn token_fields(&self, evidence: &TokenEvidence) -> String {
+        let full = &evidence.exact;
+        let lower = evidence.observed.as_ref();
+        let mut parts = Vec::new();
+        let mut add = |name: &str, exact: Option<u64>, observed: Option<u64>| {
+            let (key, value) = match (exact, observed) {
+                (Some(n), _) => (name.to_owned(), self.number(n)),
+                (None, Some(n)) if self.pretty => (name.to_owned(), format!("≥{}", self.number(n))),
+                (None, Some(n)) => (format!("observed_{name}"), self.number(n)),
+                _ => (name.to_owned(), "unknown".to_owned()),
+            };
+            parts.push(if self.pretty {
+                format!("{value} {}", key.replace('_', " "))
+            } else {
+                format!("{key}={value}")
+            });
+        };
+        add(
+            "total",
+            full.total_tokens,
+            lower.and_then(|t| t.total_tokens),
+        );
+        add(
+            "input",
+            full.input_tokens,
+            lower.and_then(|t| t.input_tokens),
+        );
+        add(
+            "output",
+            full.output_tokens,
+            lower.and_then(|t| t.output_tokens),
+        );
+        add(
+            "uncached",
+            full.uncached_input_tokens,
+            lower.and_then(|t| t.uncached_input_tokens),
+        );
+        add(
+            "cache_read",
+            full.cache_read_input_tokens,
+            lower.and_then(|t| t.cache_read_input_tokens),
+        );
+        add(
+            "cache_write",
+            full.cache_write_input_tokens,
+            lower.and_then(|t| t.cache_write_input_tokens),
+        );
+        add(
+            "reasoning",
+            full.reasoning_output_tokens,
+            lower.and_then(|t| t.reasoning_output_tokens),
+        );
+        if self.pretty {
+            format!(
+                "{}\n                {}\n                {}",
+                parts[..3].join("  ·  "),
+                parts[3..5].join("  ·  "),
+                parts[5..].join("  ·  ")
+            )
+        } else {
+            parts.join(" ")
+        }
+    }
+}

@@ -164,6 +164,23 @@ impl Accumulator {
     }
 }
 
+/// Predicates on the projected rows of a single work item. All must match.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RunFilter<'a> {
+    pub run_id: Option<&'a str>,
+    pub failed_or_cancelled: bool,
+    pub incomplete: bool,
+}
+
+/// The denominator belongs to the work item before applying the predicates.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct RunDetails {
+    pub task_id: String,
+    pub total_runs: usize,
+    pub matched_runs: usize,
+    pub runs: Vec<RunDetail>,
+}
+
 pub(super) struct RunInfo {
     pub row: RunListRow,
     harness_id: String,
@@ -181,8 +198,22 @@ impl TelemetryDb {
         task_id: &str,
         run_id: Option<&str>,
     ) -> Result<Vec<RunDetail>, String> {
+        let filter = RunFilter {
+            run_id,
+            ..RunFilter::default()
+        };
+        Ok(self.filtered_run_details(task_id, filter)?.runs)
+    }
+
+    /// Read the population and selected evidence from the same snapshot.
+    /// Library callers may request all linked Runs, as in `run_details`.
+    pub fn filtered_run_details(
+        &self,
+        task_id: &str,
+        filter: RunFilter<'_>,
+    ) -> Result<RunDetails, String> {
         crate::work_item::parse_work_item(task_id).map_err(|_| "无效的工作项 ID")?;
-        if let Some(id) = run_id {
+        if let Some(id) = filter.run_id {
             crate::run_id::validate_run_id(id).map_err(|_| "无效的 Run ID")?;
         }
         // Hold the same cache snapshot across membership and evidence reads.
@@ -190,8 +221,14 @@ impl TelemetryDb {
             .conn
             .unchecked_transaction()
             .map_err(|err| format!("开始 Run 查询失败: {err}"))?;
-        let rows = self.run_rows(Some(task_id), None, run_id)?;
-        let result = rows
+        // Count real Runs, including when none match. A link with no
+        // run_started record contributes no row to either report.
+        let total_runs = tx.query_row(
+            "SELECT COUNT(*) FROM run_tasks t JOIN runs r ON r.run_id = t.run_id WHERE t.task_id = ?1",
+            [task_id], |row| row.get(0),
+        ).map_err(|err| format!("统计工作项 Run 数量失败: {err}"))?;
+        let rows = self.run_rows(Some(task_id), None, filter)?;
+        let runs = rows
             .into_iter()
             .map(|info| {
                 let mut direct = Accumulator::default();
@@ -218,14 +255,19 @@ impl TelemetryDb {
             .collect::<Result<Vec<_>, String>>()?;
         tx.commit()
             .map_err(|err| format!("结束 Run 查询失败: {err}"))?;
-        Ok(result)
+        Ok(RunDetails {
+            task_id: task_id.to_owned(),
+            total_runs,
+            matched_runs: runs.len(),
+            runs,
+        })
     }
 
     pub(super) fn run_rows(
         &self,
         task_filter: Option<&str>,
         status_filter: Option<&str>,
-        run_filter: Option<&str>,
+        filter: RunFilter<'_>,
     ) -> Result<Vec<RunInfo>, String> {
         let mut stmt = self
             .conn
@@ -241,35 +283,46 @@ impl TelemetryDb {
                            SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
                    AND (?2 IS NULL OR r.status = ?2)
                    AND (?3 IS NULL OR r.run_id = ?3)
+                   AND (NOT ?4 OR r.status IN ('failed', 'cancelled', 'aborted'))
+                   AND (NOT ?5 OR r.coverage IS NULL OR r.coverage != 'complete')
                  ORDER BY r.run_id ASC",
             )
             .map_err(|err| format!("准备 list_runs 查询失败: {err}"))?;
         let rows = stmt
-            .query_map(params![task_filter, status_filter, run_filter], |row| {
-                let task_ids = split_task_ids(row.get(1)?);
-                let gap_reason: Option<String> = row.get(5)?;
-                let declared: Option<String> = row.get(11)?;
-                Ok(RunInfo {
-                    harness_id: row.get(8)?,
-                    started_at_ms: row.get(9)?,
-                    ended_at_ms: row.get(10)?,
-                    missing_usage: measurements::missing_usage(
-                        declared.as_deref(),
-                        gap_reason.as_deref(),
-                    ),
-                    row: RunListRow {
-                        run_id: row.get(0)?,
-                        shared: task_ids.len() > 1,
-                        task_ids,
-                        role: row.get(2)?,
-                        status: row.get(3)?,
-                        completeness: row.get(4)?,
-                        gap_reason,
-                        wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                        commit_count: row.get::<_, i64>(7)? as usize,
-                    },
-                })
-            })
+            .query_map(
+                params![
+                    task_filter,
+                    status_filter,
+                    filter.run_id,
+                    filter.failed_or_cancelled,
+                    filter.incomplete
+                ],
+                |row| {
+                    let task_ids = split_task_ids(row.get(1)?);
+                    let gap_reason: Option<String> = row.get(5)?;
+                    let declared: Option<String> = row.get(11)?;
+                    Ok(RunInfo {
+                        harness_id: row.get(8)?,
+                        started_at_ms: row.get(9)?,
+                        ended_at_ms: row.get(10)?,
+                        missing_usage: measurements::missing_usage(
+                            declared.as_deref(),
+                            gap_reason.as_deref(),
+                        ),
+                        row: RunListRow {
+                            run_id: row.get(0)?,
+                            shared: task_ids.len() > 1,
+                            task_ids,
+                            role: row.get(2)?,
+                            status: row.get(3)?,
+                            completeness: row.get(4)?,
+                            gap_reason,
+                            wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                            commit_count: row.get::<_, i64>(7)? as usize,
+                        },
+                    })
+                },
+            )
             .map_err(|err| format!("查询 list_runs 失败: {err}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("读取 list_runs 失败: {err}"))

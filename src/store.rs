@@ -29,7 +29,9 @@ use crate::usage::{Bounds, Semantics};
 
 mod details;
 mod measurements;
-pub use details::{ModelEvidence, RunDetail, RunUsageDetail, TokenCounts, TokenEvidence};
+pub use details::{
+    ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
+};
 pub use measurements::RecordKind;
 
 /// The one admission of a record into the projection, for records of this
@@ -1727,7 +1729,7 @@ impl TelemetryDb {
         status_filter: Option<&str>,
     ) -> Result<Vec<RunListRow>, String> {
         Ok(self
-            .run_rows(task_filter, status_filter, None)?
+            .run_rows(task_filter, status_filter, RunFilter::default())?
             .into_iter()
             .map(|info| info.row)
             .collect())
