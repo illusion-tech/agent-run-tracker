@@ -47,6 +47,18 @@ pub struct Diagnostics {
     pub pending_calls: usize,
     pub pending_tools: usize,
     pub first_pending_offset: Option<u64>,
+    /// Chat spans that continue a previous response (retry/continuation
+    /// evidence), distinct from an independent call.
+    pub continuation_chats: usize,
+    /// Root and subagent `invoke_agent` spans observed.
+    pub root_invocations: usize,
+    pub subagent_invocations: usize,
+    /// Distinct agent definition and instance IDs observed.
+    pub agent_definitions: usize,
+    pub agent_instances: usize,
+    /// Spans whose terminal evidence is an error or cancellation.
+    pub error_spans: usize,
+    pub cancelled_spans: usize,
     pub calls: Vec<CallSummary>,
 }
 
@@ -133,6 +145,8 @@ pub struct Parsed {
     calls: Vec<Call>,
     invocations: Vec<Invocation>,
     tools: Vec<ToolExecution>,
+    agent_definitions: BTreeSet<String>,
+    agent_instances: BTreeSet<String>,
 }
 
 impl Parsed {
@@ -1072,6 +1086,25 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                 match string(attrs, "gen_ai.operation.name") {
                     Some("invoke_agent") => {
                         parsed.diagnostics.invoke_agent_spans += 1;
+                        let root = attrs
+                            .get("gen_ai.agent.invocation.root")
+                            .and_then(Value::as_bool)
+                            == Some(true);
+                        if root {
+                            parsed.diagnostics.root_invocations += 1;
+                        } else {
+                            parsed.diagnostics.subagent_invocations += 1;
+                        }
+                        if let Some(definition) = string(attrs, "gen_ai.agent.id")
+                            .or_else(|| string(attrs, "gen_ai.agent.name"))
+                        {
+                            parsed.agent_definitions.insert(definition.to_owned());
+                        }
+                        if let Some(instance) = string(attrs, "github.copilot.agent.instance_id")
+                            .or_else(|| string(attrs, "gen_ai.agent.instance.id"))
+                        {
+                            parsed.agent_instances.insert(instance.to_owned());
+                        }
                         if let Some(invocation) = parse_invocation(&record, attrs) {
                             parsed.invocations.push(invocation);
                         }
@@ -1079,6 +1112,15 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                     Some("execute_tool") => {
                         parsed.diagnostics.tool_spans += 1;
                         if let Some(tool) = parse_tool(&record, attrs) {
+                            match tool.status {
+                                TerminalStatus::Failed | TerminalStatus::Unknown => {
+                                    parsed.diagnostics.error_spans += 1;
+                                }
+                                TerminalStatus::Cancelled => {
+                                    parsed.diagnostics.cancelled_spans += 1;
+                                }
+                                _ => {}
+                            }
                             if tool.status == TerminalStatus::Pending {
                                 parsed.diagnostics.pending_tools += 1;
                                 if parsed.diagnostics.first_pending_offset.is_none() {
@@ -1095,6 +1137,23 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                                 index + 1
                             )
                         })?;
+                        if string(attrs, "gen_ai.request.previous_response.id").is_some() {
+                            parsed.diagnostics.continuation_chats += 1;
+                        }
+                        if let Some(instance) = string(attrs, "github.copilot.agent.instance_id")
+                            .or_else(|| string(attrs, "gen_ai.agent.instance.id"))
+                        {
+                            parsed.agent_instances.insert(instance.to_owned());
+                        }
+                        match call.status {
+                            TerminalStatus::Failed | TerminalStatus::Unknown => {
+                                parsed.diagnostics.error_spans += 1;
+                            }
+                            TerminalStatus::Cancelled => {
+                                parsed.diagnostics.cancelled_spans += 1;
+                            }
+                            _ => {}
+                        }
                         if let Some(interaction) = &call.interaction {
                             *interactions.entry(interaction.clone()).or_default() += 1;
                         }
@@ -1125,6 +1184,8 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
     parsed.diagnostics.canonical_call_candidates = parsed.unique_call_identities().len();
     parsed.diagnostics.repeated_interaction_ids =
         interactions.values().filter(|count| **count > 1).count();
+    parsed.diagnostics.agent_definitions = parsed.agent_definitions.len();
+    parsed.diagnostics.agent_instances = parsed.agent_instances.len();
     parsed.diagnostics.calls = parsed.calls.iter().map(summary).collect();
     Ok(parsed)
 }
@@ -1220,6 +1281,66 @@ mod tests {
         assert!(!public.contains("call-a"));
         assert!(!public.contains("interaction-a"));
         assert!(!public.contains("trace-a"));
+    }
+
+    #[test]
+    fn retry_continuation_counts_each_emitted_call_once() {
+        let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/retry-otel.jsonl");
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.diagnostics.continuation_chats, 1);
+        assert_eq!(parsed.call_count(), 2);
+        let events = parsed
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d703", "producer")
+            .unwrap();
+        let mut request_ids: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::RequestCompleted { request_id, .. } => Some(request_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        request_ids.sort_unstable();
+        request_ids.dedup();
+        assert_eq!(request_ids.len(), 2, "each emitted attempt is one request");
+    }
+
+    #[test]
+    fn subagent_instances_stay_distinct_from_the_root_invocation() {
+        let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/subagent-otel.jsonl");
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.diagnostics.root_invocations, 1);
+        assert_eq!(parsed.diagnostics.subagent_invocations, 1);
+        assert_eq!(parsed.diagnostics.agent_definitions, 2);
+        assert_eq!(parsed.diagnostics.agent_instances, 2);
+        assert_eq!(parsed.call_count(), 2);
+        let events = parsed
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d704", "producer")
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.payload, EventPayload::RequestCompleted { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn cancelled_call_is_cancelled_not_succeeded() {
+        let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/abort-otel.jsonl");
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.diagnostics.cancelled_spans, 1);
+        let events = parsed
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d705", "producer")
+            .unwrap();
+        let statuses: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::RequestCompleted { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses, vec![&RunStatus::Cancelled]);
     }
 
     #[test]
