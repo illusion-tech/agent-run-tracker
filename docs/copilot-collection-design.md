@@ -1258,36 +1258,49 @@ response/tool/usage 即使晚于 range upper bound 也沿用原 Run。
   inspect 只读，显式 ingest 生成 canonical OTel-primary facts；`copilot-session`
   inspect 只读，ingest 只做 OTel-primary reconciliation。
 
-这只固定了 1.0.125 CLI 的已验证行为，不代替 App、SDK、retry、subagent、abort、
-forwarding、轮转和故障恢复样本。
+在 1.0.125 生成形态上补充以下 fixture（`tests/fixtures/copilot-cli-1.0.125/`）：
+
+| fixture | 已固定行为 |
+| --- | --- |
+| `retry-otel.jsonl` | 一个 interaction 内两个 attempt；第二 attempt 带 `gen_ai.request.previous_response.id`；两个独立 response ID 计两次 |
+| `chunk-session.jsonl` | 同一 `apiCallId` 的两条 assistant message（`chunkIndex/chunkCount`）只对应一个 accounting call |
+| `subagent-otel.jsonl` | root 与 subagent `invoke_agent` 分开；agent definition 与 instance ID 各自独立 |
+| `abort-otel.jsonl` | `github.copilot.cancelled=true` 判为 cancelled，不是 succeeded |
+| `forward-session.jsonl` | 父容器 journal 中出现 child `sourceSessionId` 时，source session 与 evidence container 分开 |
+| `lifecycle-session.jsonl` | `session.compaction/abort/resume/fork` 计入生命周期诊断，不改变 call 数 |
+| `failed-otel.jsonl` | 已证明发出的失败调用无 usage 仍计一次 request，usage 未知 |
+
+这些 fixture 固定的是 1.0.125 的生成形态与 reader 判定，不代替 App、SDK 与真实
+upstream 的 retry/forwarding/compaction 生产样本。
 
 交付：
 
-- App local fixture
-- CLI fixture
-- SDK fixture
-- Claude/Copilot mixed Collector fixture
-- 脱敏脚本
-- ID/identity 基数表
-- requested/resolved model fixture
-- logical request / retry / message chunk fixture
-- Run A late-batch fixture
-- source session forwarding fixture
-- first-late call with no prior binding fixture
-- failed call without usage fixture
-- pending restart fixture
+- [x] CLI fixture
+- [x] ID/identity 基数表
+- [x] requested/resolved model fixture
+- [x] logical request / retry / message chunk fixture
+- [x] source session forwarding fixture
+- [x] failed call without usage fixture
+- [x] pending restart fixture
+- [x] abort/cancelled fixture
+- [x] subagent instance/definition fixture
+- [x] resume/fork/compaction lifecycle fixture
+- [ ] App local fixture（真实 App 采集）
+- [ ] SDK fixture（SDK 控制 session）
+- [ ] Claude/Copilot mixed Collector fixture
+- [ ] 真实 upstream retry/forwarding/compaction 生产样本
 
 验收：
 
-- 能稳定区分 logs/spans/metrics
-- `session.usage_record` generation 已确认
-- App OTel 配置路径已确认
-- subagent/resume/compaction 行为已记录
-- `interactionId`、`messageId`、`apiCallId`、usage ID 的 role 与 cardinality 已固定
-- cross-channel evidence 有明确强/弱关联
-- 两种 arrival order 的 expected projection 相同
-- source session 与 evidence container 的映射已固定
-- primary meter 的完备枚举证据已记录，或明确只能报告 partial
+- [x] 能稳定区分 logs/spans/metrics
+- [x] `session.usage_record` generation 已确认
+- [x] subagent/resume/compaction 行为已记录
+- [x] `interactionId`、`messageId`、`apiCallId`、usage ID 的 role 与 cardinality 已固定
+- [x] cross-channel evidence 有明确强/弱关联
+- [x] 两种 arrival order 的 expected projection 相同
+- [x] source session 与 evidence container 的映射已固定
+- [x] primary meter 的完备枚举证据已记录，或明确只能报告 partial
+- [ ] App OTel 配置路径已确认（真实 App 采集）
 
 ### Phase 1：冻结 canonical contract
 
