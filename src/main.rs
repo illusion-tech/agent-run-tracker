@@ -867,6 +867,27 @@ fn private_ingest_args() -> bool {
     })
 }
 
+// Prefer the first scoped action after report, skipping global option values.
+// On malformed input an option may have swallowed the intended command.
+// Keep a conservative fallback so clap still cannot quote private arguments.
+fn private_report_action() -> Option<&'static str> {
+    let mut value = false;
+    let mut fallback = None;
+    for arg in env::args_os().skip_while(|arg| arg != "report").skip(1) {
+        if let Some(action) = ["runs", "breakdown", "compare"]
+            .into_iter()
+            .find(|&a| arg == a)
+        {
+            if !value {
+                return Some(action);
+            }
+            fallback = Some(action);
+        }
+        value = arg == "--repo" || arg == "--data-repo";
+    }
+    fallback
+}
+
 // Clap rejects duplicates at a single level, but a global option on both
 // sides of a subcommand can silently override the earlier one. After a
 // successful parse only the option names matter, never their values.
@@ -960,9 +981,7 @@ fn main() -> ExitCode {
         // path. The typed command is unavailable until parsing succeeds.
         Err(err)
             if err.use_stderr()
-                && env::args_os()
-                    .skip_while(|arg| arg != "report")
-                    .any(|arg| arg == "runs" || arg == "breakdown" || arg == "compare") =>
+                && let Some(action) = private_report_action() =>
         {
             if env::args_os().any(|arg| arg == "--json") {
                 eprintln!(
@@ -970,13 +989,6 @@ fn main() -> ExitCode {
                     json!({"ok":false, "kind":"validation", "error":"invalid_arguments"})
                 );
             } else {
-                let action = if env::args_os().any(|arg| arg == "compare") {
-                    "compare"
-                } else if env::args_os().any(|arg| arg == "breakdown") {
-                    "breakdown"
-                } else {
-                    "runs"
-                };
                 eprintln!("invalid_arguments: 请核对 art report {action} --help");
             }
             return ExitCode::from(2);
@@ -1008,8 +1020,14 @@ fn main() -> ExitCode {
     };
     // This also covers failures before dispatch, such as a broken config.
     let result = execute(cli).map_err(|err| match (private_error, err) {
-        (Some("compare_query_failed"), CliError::Validation(_)) => {
-            CliError::Validation("invalid_cohort".into())
+        (Some("compare_query_failed"), CliError::Validation(code)) => {
+            // Only these static diagnostics may cross the redaction boundary.
+            match code.as_str() {
+                "undeclared_dataset" | "invalid_cohort" | "invalid_arguments" => {
+                    CliError::Validation(code)
+                }
+                _ => CliError::Validation("invalid_arguments".into()),
+            }
         }
         (Some(code), _) => CliError::Runtime(code.into()),
         (None, err) => err,

@@ -779,11 +779,14 @@ merge, task closure, or PR round count alone supplies no independent verdict.
 
 **Reading the comparison**
 
-- Each row describes the preassigned plan. Full JSON includes declared
-  assignments and the observed role, Harness, model, effort and measurement
-  kinds. `plan_deviation` flags a conflicting observation. Missing metadata
-  cannot confirm compliance. A model named on a cumulative reading cannot
-  claim all the work. Treat a changed collaboration strategy as a whole.
+- Each row describes the preassigned plan. In JSON, `observed` pairs Run
+  roles and Harnesses with direct model, effort and measurement evidence.
+  A Run with only tree records retains its role and Harness with null
+  measurement fields. When present, `tree_observed` lists the models,
+  efforts and kinds recorded within a tree. Even an individual tree request
+  leaves the executing role and Harness unknown. Only conflicts in
+  `observed` trigger `plan_deviation`. Missing metadata cannot confirm
+  compliance. A model named on a cumulative reading cannot claim all the work.
 - `included` counts the union of Runs and applies the same counter
   projection and tree coverage as Task. Include failures, cancellations,
   retries, work on abandoned items, work after acceptance before cutoff,
@@ -792,6 +795,9 @@ merge, task closure, or PR round count alone supplies no independent verdict.
   groups enters `cross_group` and the whole cohort once. It contributes to
   no exact group total. A component touching another queue or predating
   entry appears only as `outside` exposure. ART never prorates a Run.
+  An empty child under a tree reading does not by itself weaken that
+  reading. Explicit usage gaps, overlapping descendant measurements and
+  Runs without any covering evidence can still prevent an exact total.
 - `per_accepted` preserves numerator and denominator. Divide the whole
   included token amount by the number of confirmed acceptances. With zero
   acceptances or unknown outcomes the result is null. An incomplete
@@ -821,9 +827,11 @@ merge, task closure, or PR round count alone supplies no independent verdict.
   `different_follow_up` flags unequal empirical distributions of time from
   entry to cutoff. The report assigns no score or causal effect.
 
-A valid empty or incomplete cohort exits 0. Invalid arguments or manifest
-content exit 2 before opening the cache. Read, source snapshot, projection
-and cache failures exit 1. Errors use redacted stderr. JSON and minified JSON
+A valid empty or incomplete cohort exits 0. Invalid arguments
+(`invalid_arguments`), missing dataset declarations (`undeclared_dataset`)
+and invalid manifest content (`invalid_cohort`) exit 2 before opening the
+cache. Read, source snapshot, projection and cache failures exit 1.
+Errors use redacted stderr. JSON and minified JSON
 contain the same full result. The text formats retain all plans and show
 gaps. To inspect a link, use the original manifest and the work item's
 `report breakdown` or `report runs` against the same frozen source.

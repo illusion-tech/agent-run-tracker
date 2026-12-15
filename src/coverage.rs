@@ -567,6 +567,9 @@ pub(crate) struct Coverage<'a> {
     /// Runs whose tokens the report counts on their own: no ancestor states
     /// the tokens of its tree.
     pub token_runs: Vec<&'a str>,
+    /// At least one Run has neither token evidence nor a covering ancestor
+    /// in this population. Distinct from an explicitly declared gap.
+    pub has_unmeasured_runs: bool,
     /// The estimated cost; `None` when no record states a cost.
     pub cost: Option<Cost>,
     pub api: Option<ApiDuration>,
@@ -606,42 +609,87 @@ fn weigh<M: Measure>(
     Some(value.unknown())
 }
 
-/// Add up the usage of the Runs of a Task.
-pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>) -> Coverage<'a> {
-    let ids: HashSet<&str> = runs.iter().map(|r| r.run_id).collect();
-    let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
-    for run in runs {
-        if let Some(parent) = run.parent_run_id.filter(|p| ids.contains(p)) {
-            children_of.entry(parent).or_default().push(run.run_id);
+/// Visit each Run after its parent. Allocation and coverage must cut the
+/// same edge if malformed parent links form a cycle.
+pub(crate) fn walk_forest(
+    runs: &[RunNode<'_>],
+    usage: &HashMap<&str, RunUsage>,
+    mut visit: impl FnMut(usize, Option<usize>),
+) {
+    let ids: HashMap<_, _> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.run_id, i))
+        .collect();
+    let parent = |i: usize| runs[i].parent_run_id.and_then(|id| ids.get(id).copied());
+    let mut children = vec![Vec::new(); runs.len()];
+    let mut roots = Vec::new();
+    for i in 0..runs.len() {
+        if let Some(p) = parent(i) {
+            children[p].push(i);
+        } else {
+            roots.push(i);
         }
     }
-    // A forest in breadth-first order: parents before children. A Run on a
-    // parent cycle starts a tree of its own, so every Run appears once.
-    let starts = runs
-        .iter()
-        .filter(|r| r.parent_run_id.is_none_or(|p| !ids.contains(p)))
-        .chain(runs.iter())
-        .map(|r| r.run_id);
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut roots = Vec::new();
-    let mut order = Vec::new();
-    let mut tree_children: HashMap<&str, Vec<&str>> = HashMap::new();
-    for start in starts {
-        if !visited.insert(start) {
+
+    // Once real roots are exhausted, a remaining Run may be *below* a
+    // cycle. Follow its parents to the cycle before choosing a root there.
+    // Prefer a tree reading so its possible descendants stay together.
+    let cycle_root = |mut i: usize| {
+        let mut path = Vec::<usize>::new();
+        let mut positions = HashMap::new();
+        while let Some(p) = parent(i) {
+            if let Some(start) = positions.insert(i, path.len()) {
+                return path[start..]
+                    .iter()
+                    .copied()
+                    .min_by_key(|&j| {
+                        let id = runs[j].run_id;
+                        (!usage.get(id).is_some_and(RunUsage::covers_tree), id)
+                    })
+                    .unwrap_or(i);
+            }
+            path.push(i);
+            i = p;
+        }
+        i
+    };
+    let mut visited = vec![false; runs.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for i in roots.into_iter().chain(0..runs.len()) {
+        if visited[i] {
             continue;
         }
-        roots.push(start);
-        let mut queue = std::collections::VecDeque::from([start]);
-        while let Some(id) = queue.pop_front() {
-            order.push(id);
-            for &child in children_of.get(id).into_iter().flatten() {
-                if visited.insert(child) {
-                    tree_children.entry(id).or_default().push(child);
-                    queue.push_back(child);
-                }
+        let root = if parent(i).is_some() {
+            cycle_root(i)
+        } else {
+            i
+        };
+        queue.push_back((root, None));
+        while let Some((node, from)) = queue.pop_front() {
+            if std::mem::replace(&mut visited[node], true) {
+                continue;
             }
+            visit(node, from);
+            queue.extend(children[node].iter().map(|&child| (child, Some(node))));
         }
     }
+}
+
+/// Add up the usage of the Runs of a Task.
+pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>) -> Coverage<'a> {
+    let mut roots = Vec::new();
+    let mut order = Vec::with_capacity(runs.len());
+    let mut tree_children: HashMap<&str, Vec<&str>> = HashMap::new();
+    walk_forest(runs, usage, |i, parent| {
+        let id = runs[i].run_id;
+        order.push(id);
+        if let Some(p) = parent {
+            tree_children.entry(runs[p].run_id).or_default().push(id);
+        } else {
+            roots.push(id);
+        }
+    });
     let missing: HashSet<&str> = runs
         .iter()
         .filter(|r| r.missing_usage)
@@ -701,10 +749,15 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     // Parents before children: Runs whose tokens no ancestor states.
     let mut covered: HashSet<&str> = HashSet::new();
     let mut token_runs = Vec::new();
+    let mut has_unmeasured_runs = false;
     for &id in &order {
         let records = usage_of(id);
-        if !covered.contains(id) && records.has_usage() {
-            token_runs.push(id);
+        if !covered.contains(id) {
+            if records.has_usage() {
+                token_runs.push(id);
+            } else {
+                has_unmeasured_runs = true;
+            }
         }
         if covered.contains(id) || records.covers_tree() {
             covered.extend(tree_children.get(id).into_iter().flatten().copied());
@@ -725,6 +778,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     Coverage {
         totals: tokens.unwrap_or_default(),
         token_runs,
+        has_unmeasured_runs,
         cost: cost.filter(|c| c.priced),
         api,
         warnings,
@@ -814,6 +868,25 @@ mod tests {
             usage.push(row);
         }
         usage
+    }
+
+    #[test]
+    fn a_descendant_listed_before_a_parent_cycle_stays_under_its_tree() {
+        // a hangs off b. Only c on the b <-> c cycle states tree usage.
+        let runs = [
+            node("a", Some("b"), false),
+            node("b", Some("c"), false),
+            node("c", Some("b"), false),
+        ];
+        let records = HashMap::from([
+            ("a", of(vec![at(true, (4, 2))])),
+            ("c", of(vec![at(true, (10, 3))])),
+        ]);
+        let coverage = cover(&runs, &records);
+        assert_eq!(coverage.token_runs, ["c"]);
+        assert!(!coverage.has_unmeasured_runs);
+        assert_eq!(io(&coverage), ((Some(10), Some(3)), (None, None)));
+        assert!(warned(&coverage, "partial_subtree_coverage"));
     }
 
     #[test]
