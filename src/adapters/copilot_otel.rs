@@ -1223,6 +1223,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_call_without_usage_still_counts_as_one_unknown_request() {
+        let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/failed-otel.jsonl");
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.call_count(), 1);
+        assert_eq!(parsed.diagnostics.tool_spans, 1);
+        assert_eq!(parsed.diagnostics.calls[0].status, TerminalStatus::Failed);
+        let events = parsed
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d702", "producer")
+            .unwrap();
+        let requests: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::RequestCompleted { status, usage, .. } => Some((status, usage)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1, "a failed dispatched call is one request");
+        assert_eq!(*requests[0].0, RunStatus::Failed);
+        assert!(requests[0].1.input_tokens.is_none());
+        assert!(requests[0].1.output_tokens.is_none());
+        let tools: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ToolCallCompleted { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, vec![&ToolStatus::Failed]);
+    }
+
+    #[test]
     fn tool_span_uses_verified_tool_id_and_explicit_request_relation() {
         let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/tool-otel.jsonl");
         let parsed = parse(raw).unwrap();
