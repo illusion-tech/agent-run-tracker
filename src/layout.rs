@@ -40,12 +40,18 @@ pub(crate) fn read_repo_key(repos: &Path, key: &str) -> Result<String, String> {
     resolve_key(repos, key, true)
 }
 
-fn resolve_key(repos: &Path, key: &str, allow_historical: bool) -> Result<String, String> {
+/// Check the syntax of an explicit repository key without touching the filesystem.
+pub fn validate_repo_key(key: &str) -> Result<(), String> {
     if key.contains(['\\', ':']) || key.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err(
             "仓库键须为相对名称，例如 demo 或 org/demo，不能含空段、.、..、反斜杠或盘符".into(),
         );
     }
+    Ok(())
+}
+
+fn resolve_key(repos: &Path, key: &str, allow_historical: bool) -> Result<String, String> {
+    validate_repo_key(key)?;
     let Some(mut parent) = canonical_dir(repos)? else {
         return Ok(key.to_owned());
     };

@@ -38,7 +38,7 @@ use agent_run_tracker::config::{
 };
 use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
-use agent_run_tracker::layout::{repo_key, repos_dir, validate_year_month};
+use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
 use agent_run_tracker::publish::{
     FileStatus, GhCli, MergeMethod, PublishError, Report as PublishReport,
     Request as PublishRequest, Unit, Via, publish,
@@ -50,7 +50,7 @@ use agent_run_tracker::schema::{
     CommitLinkRole, Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
     MetricScope, PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
-use agent_run_tracker::store::{RunListRow, TelemetryDb};
+use agent_run_tracker::store::{RunFilter, RunListRow, TelemetryDb};
 use agent_run_tracker::validate::validate_data_repo;
 use agent_run_tracker::work_item::{
     Datasets, dataset_violation, parse_work_item, work_item_violation,
@@ -795,6 +795,25 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
 
+    /// 读取工作项内所有命中的 Run 明细。至少指定一个筛选条件，多条件取交集。
+    #[command(group(clap::ArgGroup::new("selector")
+        .args(["run", "failed_or_cancelled", "incomplete"]).required(true).multiple(true)))]
+    Runs {
+        task_id: String,
+        /// 完整 Run ID，精确匹配。
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+        /// 执行失败、取消或中止的 Run。
+        #[arg(long)]
+        failed_or_cancelled: bool,
+        /// 有效覆盖不完整或未知的 Run。
+        #[arg(long)]
+        incomplete: bool,
+        /// 经核实的专用 SQLite 缓存。
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// 输出全局与按模型/档位分组的汇总统计。
     Summary {
         #[arg(long)]
@@ -822,6 +841,22 @@ fn private_ingest_args() -> bool {
     })
 }
 
+// Clap rejects duplicates at a single level, but a global option on both
+// sides of a subcommand can silently override the earlier one. After a
+// successful parse only the option names matter, never their values.
+fn repeated_run_option() -> bool {
+    let mut seen = std::collections::HashSet::new();
+    env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| {
+            let raw = arg.to_string_lossy();
+            let name = raw.split('=').next().unwrap_or_default();
+            let name = if name == "-q" { "--quiet" } else { name };
+            name.starts_with("--") && !seen.insert(name.to_owned())
+        })
+}
+
 // Accept --minify before report and within its subtree without advertising it
 // on unrelated commands. Validate across clap levels through the same error
 // path as other argument errors, including private ingest diagnostics.
@@ -832,9 +867,30 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
         minify,
         pretty,
         compact,
-        ..
+        action,
     } = &mut cli.command
     {
+        // Validate before reading configuration or rebuilding a cache.
+        if let ReportCommand::Runs {
+            task_id, run, db, ..
+        } = action
+            && (parse_work_item(task_id).is_err()
+                || run
+                    .as_deref()
+                    .is_some_and(|id| validate_run_id(id).is_err())
+                || cli
+                    .repo
+                    .as_deref()
+                    .is_some_and(|key| validate_repo_key(key).is_err())
+                || cli
+                    .data_repo
+                    .as_ref()
+                    .is_some_and(|p| p.as_os_str().is_empty())
+                || db.as_ref().is_some_and(|p| p.as_os_str().is_empty())
+                || repeated_run_option())
+        {
+            return Err(conflict("invalid_arguments"));
+        }
         *minify |= cli.minify_report;
         if *minify && !cli.json {
             return Err(conflict("--minify 需要 --json"));
@@ -866,6 +922,24 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(2);
         }
+        // A parse failure can contain the offending argument, including a
+        // path. The typed command is unavailable until parsing succeeds.
+        Err(err)
+            if err.use_stderr()
+                && env::args_os()
+                    .skip_while(|arg| arg != "report")
+                    .any(|arg| arg == "runs") =>
+        {
+            if env::args_os().any(|arg| arg == "--json") {
+                eprintln!(
+                    "{}",
+                    json!({"ok":false, "kind":"validation", "error":"invalid_arguments"})
+                );
+            } else {
+                eprintln!("invalid_arguments: 请核对 art report runs --help");
+            }
+            return ExitCode::from(2);
+        }
         Err(err) if err.use_stderr() && env::args_os().any(|arg| arg == "--json") => {
             eprintln!(
                 "{}",
@@ -876,7 +950,22 @@ fn main() -> ExitCode {
         Err(err) => err.exit(),
     };
     let json_mode = cli.json;
-    match execute(cli) {
+    let run_query = matches!(
+        &cli.command,
+        Commands::Report {
+            action: ReportCommand::Runs { .. },
+            ..
+        }
+    );
+    // This also covers failures before dispatch, such as a broken config.
+    let result = execute(cli).map_err(|err| {
+        if run_query {
+            CliError::Runtime("run_query_failed".into())
+        } else {
+            err
+        }
+    });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Runtime(msg)) => {
             if json_mode {
@@ -2880,6 +2969,22 @@ fn handle_report(
             output.print(&summary, report::Text::task)
         }
 
+        ReportCommand::Runs {
+            task_id,
+            run,
+            failed_or_cancelled,
+            incomplete,
+            db,
+        } => {
+            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
+            let filter = RunFilter {
+                run_id: run.as_deref(),
+                failed_or_cancelled,
+                incomplete,
+            };
+            let report = store.filtered_run_details(&task_id, filter)?;
+            output.print(&report, report::Text::runs)
+        }
         ReportCommand::Summary { db } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let summary = store.global_summary()?;

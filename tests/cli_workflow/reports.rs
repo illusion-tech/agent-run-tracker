@@ -1,4 +1,7 @@
 //! One set of public synthetic events exercises the real CLI in all modes.
+#[path = "report_runs.rs"]
+mod runs;
+
 use super::{run_art, temp_dir};
 use serde_json::{Value, json};
 use std::{

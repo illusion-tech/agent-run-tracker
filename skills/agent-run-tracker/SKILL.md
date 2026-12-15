@@ -11,8 +11,10 @@ For a Run status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
 without starting a run. For a quick summary, append `--compact` if
 `art report --help` lists it. Otherwise read the default text. Leave off
-format flags for a person viewing the report. Use `--json` directly for
-full evidence, exact fields or workflow decisions.
+format flags for a person viewing the report. With a known work item and
+Run ID, check `art report --help` for `runs` and use `report runs "$task"
+--run "$run"` with JSON and the verified destination. Stop if no row
+matches. Use `report task` JSON directly for totals or a complete snapshot.
 If `art report --help` lists `--minify`, prefer `--json --minify` when
 reading a full report into context. The entire JSON object fits on one line.
 Installing this Skill grants no permission to record or
