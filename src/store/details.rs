@@ -1,0 +1,277 @@
+//! Run-level evidence, independent of the Task's selection of overlapping trees.
+
+use std::collections::BTreeMap;
+
+use rusqlite::params;
+use serde::Serialize;
+
+use super::{RecordKind, RunListRow, TelemetryDb, measurements, split_task_ids};
+use crate::schema::NormalizedUsage;
+use crate::usage::{Bounds, Semantics};
+
+/// A set of token counts. Cache tokens are part of input and reasoning is
+/// part of output. Unknown fields are null, including uncached input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TokenCounts {
+    pub input_tokens: Option<u64>,
+    pub uncached_input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+impl From<NormalizedUsage> for TokenCounts {
+    fn from(u: NormalizedUsage) -> Self {
+        Self {
+            input_tokens: u.input_tokens,
+            uncached_input_tokens: u.uncached_input_tokens,
+            cache_read_input_tokens: u.cache_read_input_tokens,
+            cache_write_input_tokens: u.cache_write_input_tokens,
+            output_tokens: u.output_tokens,
+            reasoning_output_tokens: u.reasoning_output_tokens,
+            total_tokens: u
+                .input_tokens
+                .zip(u.output_tokens)
+                .and_then(|(i, o)| i.checked_add(o)),
+        }
+    }
+}
+
+/// The proven lower bounds are omitted if identical to the exact fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TokenEvidence {
+    pub exact: TokenCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<TokenCounts>,
+}
+
+impl TokenEvidence {
+    fn new(mut bounds: Bounds, missing: bool) -> Self {
+        if missing {
+            bounds = bounds.unknown();
+        }
+        bounds.withdraw_contradicted(Semantics::ANY);
+        let exact = TokenCounts::from(bounds.exact_usage());
+        let mut observed = TokenCounts::from(bounds.lower_usage());
+        // Even one side proves a lower bound on total. Neither side proves zero.
+        if let (Some(value), None) | (None, Some(value)) =
+            (observed.input_tokens, observed.output_tokens)
+        {
+            observed.total_tokens = Some(value);
+        }
+        let observed = (exact != observed).then_some(observed);
+        Self { exact, observed }
+    }
+}
+
+/// Model and effective effort as named on the evidence. A counter reading
+/// describes a stream, so its label alone cannot price the interval by model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelEvidence {
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    pub kind: RecordKind,
+    pub records: usize,
+    /// Only individual requests naming a model support this breakdown.
+    pub tokens: Option<TokenEvidence>,
+}
+
+/// One disjoint class of records on this Run, with no descendant rows folded in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunUsageDetail {
+    pub tokens: TokenEvidence,
+    pub models: Vec<ModelEvidence>,
+    pub missing_initial_baseline: bool,
+}
+
+/// The original Run fields plus the available measurements for that Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunDetail {
+    #[serde(flatten)]
+    pub run: RunListRow,
+    pub harness_id: String,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+    /// Directly projected records only, including shares of cumulative streams.
+    pub direct: RunUsageDetail,
+    /// Records scoped to the tree. They may overlap other Runs. Never sum
+    /// these across rows or assign them as the parent's own consumption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_records: Option<RunUsageDetail>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ModelKey {
+    model_id: Option<String>,
+    effort: Option<String>,
+    kind: RecordKind,
+}
+
+#[derive(Default)]
+struct Accumulator {
+    bounds: Option<Bounds>,
+    models: BTreeMap<ModelKey, (usize, Bounds)>,
+    missing_baseline: bool,
+}
+
+impl Accumulator {
+    fn push(&mut self, record: measurements::Measurement) {
+        let Some(bounds) = record.row.usage else {
+            return;
+        };
+        self.bounds = Some(self.bounds.map_or(bounds, |prior| prior.add(&bounds)));
+        self.missing_baseline |= record.missing_baseline;
+        let key = ModelKey {
+            model_id: record
+                .model
+                .map(|model| model.id)
+                .filter(|id| id != crate::model::UNKNOWN),
+            effort: (record.effort != "unspecified").then_some(record.effort),
+            kind: record.kind,
+        };
+        self.models
+            .entry(key)
+            .and_modify(|(count, total)| {
+                *count += 1;
+                *total = total.add(&bounds);
+            })
+            .or_insert((1, bounds));
+    }
+
+    fn finish(self, missing: bool) -> RunUsageDetail {
+        let models = self
+            .models
+            .into_iter()
+            .map(|(key, (records, bounds))| {
+                let tokens = (key.kind == RecordKind::Request && key.model_id.is_some())
+                    .then(|| TokenEvidence::new(bounds, missing));
+                ModelEvidence {
+                    model_id: key.model_id,
+                    effort: key.effort,
+                    kind: key.kind,
+                    records,
+                    tokens,
+                }
+            })
+            .collect();
+        RunUsageDetail {
+            tokens: TokenEvidence::new(self.bounds.unwrap_or_default(), missing),
+            models,
+            missing_initial_baseline: self.missing_baseline,
+        }
+    }
+}
+
+pub(super) struct RunInfo {
+    pub row: RunListRow,
+    harness_id: String,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    missing_usage: bool,
+}
+
+impl TelemetryDb {
+    /// Return only Runs linked to the requested work item, in ID order.
+    /// A Run outside this work item is indistinguishable from an absent one.
+    /// The projection has already attributed each counter across all Runs.
+    pub fn run_details(
+        &self,
+        task_id: &str,
+        run_id: Option<&str>,
+    ) -> Result<Vec<RunDetail>, String> {
+        crate::work_item::parse_work_item(task_id).map_err(|_| "无效的工作项 ID")?;
+        if let Some(id) = run_id {
+            crate::run_id::validate_run_id(id).map_err(|_| "无效的 Run ID")?;
+        }
+        // Hold the same cache snapshot across membership and evidence reads.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("开始 Run 查询失败: {err}"))?;
+        let rows = self.run_rows(Some(task_id), None, run_id)?;
+        let result = rows
+            .into_iter()
+            .map(|info| {
+                let mut direct = Accumulator::default();
+                let mut tree = Accumulator::default();
+                for record in self.measurements(&info.row.run_id)? {
+                    if record.row.tree {
+                        tree.push(record);
+                    } else {
+                        direct.push(record);
+                    }
+                }
+                Ok(RunDetail {
+                    run: info.row,
+                    harness_id: info.harness_id,
+                    started_at_ms: info.started_at_ms,
+                    ended_at_ms: info.ended_at_ms,
+                    direct: direct.finish(info.missing_usage),
+                    tree_records: tree
+                        .bounds
+                        .is_some()
+                        .then(|| tree.finish(info.missing_usage)),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        tx.commit()
+            .map_err(|err| format!("结束 Run 查询失败: {err}"))?;
+        Ok(result)
+    }
+
+    pub(super) fn run_rows(
+        &self,
+        task_filter: Option<&str>,
+        status_filter: Option<&str>,
+        run_filter: Option<&str>,
+    ) -> Result<Vec<RunInfo>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
+                                   FROM run_tasks t WHERE t.run_id = r.run_id),
+                        r.role, r.status, r.coverage, r.coverage_reason,
+                        r.run_wall_time_ms,
+                        (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits,
+                        r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason
+                 FROM run_coverage r
+                 WHERE (?1 IS NULL OR EXISTS (
+                           SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
+                   AND (?2 IS NULL OR r.status = ?2)
+                   AND (?3 IS NULL OR r.run_id = ?3)
+                 ORDER BY r.run_id ASC",
+            )
+            .map_err(|err| format!("准备 list_runs 查询失败: {err}"))?;
+        let rows = stmt
+            .query_map(params![task_filter, status_filter, run_filter], |row| {
+                let task_ids = split_task_ids(row.get(1)?);
+                let gap_reason: Option<String> = row.get(5)?;
+                let declared: Option<String> = row.get(11)?;
+                Ok(RunInfo {
+                    harness_id: row.get(8)?,
+                    started_at_ms: row.get(9)?,
+                    ended_at_ms: row.get(10)?,
+                    missing_usage: measurements::missing_usage(
+                        declared.as_deref(),
+                        gap_reason.as_deref(),
+                    ),
+                    row: RunListRow {
+                        run_id: row.get(0)?,
+                        shared: task_ids.len() > 1,
+                        task_ids,
+                        role: row.get(2)?,
+                        status: row.get(3)?,
+                        completeness: row.get(4)?,
+                        gap_reason,
+                        wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        commit_count: row.get::<_, i64>(7)? as usize,
+                    },
+                })
+            })
+            .map_err(|err| format!("查询 list_runs 失败: {err}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取 list_runs 失败: {err}"))
+    }
+}

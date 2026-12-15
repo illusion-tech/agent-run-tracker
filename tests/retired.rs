@@ -168,6 +168,20 @@ fn a_run_with_retired_records_has_missing_usage_until_collected_again() {
             "{:?}",
             checked.notices
         );
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.load_repo_dir(&repo_dir(&root, "demo")).unwrap();
+        let rows = db.run_details(&task(9), Some(&id)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].direct.models.is_empty());
+        assert_eq!(rows[0].direct.tokens.exact.total_tokens, None);
+        assert!(
+            rows[0]
+                .run
+                .gap_reason
+                .as_deref()
+                .unwrap()
+                .contains("retired_source")
+        );
         // The retired tool is no tool of the Run.
         let s = report(&root, "demo", &task(9));
         assert_eq!(requests(&s), 0);
