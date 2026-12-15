@@ -279,7 +279,7 @@ impl Totals {
             .tokens
             .or(self.union.amount.observed_tokens)
             .is_some()
-            || self.union.wall_ms.is_some()
+            || self.union.wall_ms.or(self.union.observed_wall_ms).is_some()
         {
             "linked_subtotals"
         } else {

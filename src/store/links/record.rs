@@ -4,6 +4,9 @@ use crate::run_id::validate_run_id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// One GitHub project per dataset. Link IDs are task-local, review IDs are not.
+pub(super) type Reviews = BTreeMap<String, (u64, u32)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -160,11 +163,15 @@ impl Record {
     }
 
     pub fn stored(bytes: &[u8]) -> Result<Self> {
+        Self::stored_with_reviews(bytes, &mut Reviews::new())
+    }
+
+    pub(super) fn stored_with_reviews(bytes: &[u8], reviews: &mut Reviews) -> Result<Self> {
         let r = Self::parse(bytes)?;
         if r.links.is_empty() || r.links.iter().any(|l| l.binding.is_none()) {
             return Err("unbound_link");
         }
-        r.check_graph()?;
+        r.check_graph(reviews)?;
         Ok(r)
     }
 
@@ -176,7 +183,7 @@ impl Record {
     }
 
     // Check the merged graph. A cycle may span multiple, independently valid batches.
-    pub fn check_graph(&self) -> Result<()> {
+    pub(super) fn check_graph(&self, reviews: &mut Reviews) -> Result<()> {
         let links: BTreeMap<_, _> = self.links.iter().map(|l| (l.id.as_str(), l)).collect();
         let mut seen = BTreeSet::new();
         for d in &self.decisions {
@@ -201,14 +208,13 @@ impl Record {
             }
         }
         let revoked = self.revoked();
-        let mut reviews = BTreeMap::new();
         let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut degree = BTreeMap::<&str, usize>::new();
         for link in self.links.iter().filter(|l| !l.revoked(&revoked)) {
             if let Source::GithubReview { pr, round, id } = &link.source
                 && reviews
-                    .insert(id, (pr, round))
-                    .is_some_and(|v| v != (pr, round))
+                    .insert(id.clone(), (*pr, *round))
+                    .is_some_and(|v| v != (*pr, *round))
             {
                 return Err("review_conflict");
             }
@@ -259,7 +265,6 @@ impl Record {
         self.decisions.extend(batch.decisions);
         self.revocations.extend(batch.revocations);
         self.normalize()?;
-        self.check_graph()?;
         Ok(count + before - self.links.len() - self.decisions.len() - self.revocations.len())
     }
 

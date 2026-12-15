@@ -35,18 +35,18 @@ fn setup() -> PathBuf {
     d
 }
 
-fn prepare_requests(d: &Path) -> Vec<String> {
+fn restore(d: &Path, task: &str, run: &str) {
     read(
         d,
         &[
             "run",
             "restore",
             "--run",
-            B,
+            run,
             "--year-month",
             "2026-12",
             "--task",
-            TASK,
+            task,
             "--role",
             "implementation",
             "--harness",
@@ -61,6 +61,10 @@ fn prepare_requests(d: &Path) -> Vec<String> {
             "succeeded",
         ],
     );
+}
+
+fn prepare_requests(d: &Path) -> Vec<String> {
+    restore(d, TASK, B);
     write(
         d,
         "manifest.json",
@@ -130,6 +134,226 @@ fn reject(d: &Path, v: &Value, expected: &str) {
     assert_eq!(diag["error"], expected, "{diag}");
     assert!(!diag.to_string().contains("PRIVATE"));
     assert_eq!(before, fs::read(d.join(FILE)).ok());
+}
+
+fn revoke(d: &Path, task: &str) {
+    let report = read(d, &["report", "links", task]);
+    let mut fix = batch(json!([]));
+    fix["task_id"] = json!(task);
+    fix["revocations"] = json!([{"link_id":"101","binding":report["links"][0]["binding"]}]);
+    sync(d, &fix, &[]);
+}
+
+fn base_failure(d: &Path, base: &str, code: &str) {
+    assert_eq!(read(d, &["validate", "."])["ok"], true);
+    let out = cli(d, &["--json", "validate", ".", "--base", base]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(result["errors"].to_string().contains(code), "{result}");
+}
+
+fn check_link_baseline(d: &Path) -> String {
+    let mut claim = batch(json!([repair(IMPL)]));
+    claim["decisions"] =
+        json!([{"link_id":"101","result":"accepted","source":{"kind":"check_run","id":"8001"}}]);
+    sync(d, &claim, &[]);
+    let path = d.join(FILE);
+    let saved = fs::read(&path).unwrap();
+    let unrelated = d.join("misc/0000-0999/links-42.json");
+    fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+    fs::write(&unrelated, &saved).unwrap();
+    let base = crate::validate_base::commit(d, "review accepted");
+    fs::remove_file(unrelated).unwrap();
+    claim["decisions"][0]["source"]["id"] = json!("8002");
+    sync(d, &claim, &[]);
+    assert_eq!(read(d, &["validate", ".", "--base", &base])["ok"], true);
+    let mut record: Value = serde_json::from_slice(&saved).unwrap();
+    record["decisions"] = json!([]);
+    write(d, FILE, &record);
+    base_failure(d, &base, "link_record_rewritten");
+    fs::remove_file(&path).unwrap();
+    base_failure(d, &base, "record_file_removed");
+    fs::write(path, saved).unwrap();
+    base
+}
+
+#[test]
+fn baseline_preserves_link_decisions() {
+    let d = setup();
+    crate::run_git(&d, &["init", "-q"]);
+    check_link_baseline(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn baseline_preserves_archived_links_even_if_the_entry_moves_or_disappears() {
+    use std::os::unix::fs::symlink;
+    let root = crate::temp_dir("archived-links");
+    crate::run_git(&root, &["init", "-q"]);
+    let d = root.join("nested ledger");
+    fs::rename(setup(), &d).unwrap();
+    let entry = d.join("data/v1/repos/demo/tasks");
+    let archive = d.join("archive/reviews");
+    fs::create_dir_all(&archive).unwrap();
+    symlink("../../../../archive/reviews", &entry).unwrap();
+    let base = check_link_baseline(&d);
+
+    // An entry removed only from the index will vanish on checkout.
+    crate::run_git(&d, &["rm", "--cached", "data/v1/repos/demo/tasks"]);
+    base_failure(&d, &base, "record_file_removed");
+    crate::run_git(&d, &["add", "data/v1/repos/demo/tasks"]);
+
+    // Redirecting the logical path must not hide the old, still tracked file.
+    fs::remove_file(&entry).unwrap();
+    fs::create_dir_all(d.join("archive/next")).unwrap();
+    symlink("../../../../archive/next", &entry).unwrap();
+    base_failure(&d, &base, "record_file_removed");
+    fs::remove_file(&entry).unwrap();
+    fs::rename(archive, &entry).unwrap();
+    crate::validate_base::commit(&d, "move links back");
+    base_failure(&d, &base, "record_file_removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn archived_links_are_held_through_a_chain_of_entries() {
+    use std::os::unix::fs::symlink;
+    let d = setup();
+    crate::run_git(&d, &["init", "-q"]);
+    fs::create_dir_all(d.join("archive/reviews")).unwrap();
+    symlink("reviews", d.join("archive/current")).unwrap();
+    symlink(
+        "../../../../archive/current",
+        d.join("data/v1/repos/demo/tasks"),
+    )
+    .unwrap();
+    let base = check_link_baseline(&d);
+    crate::run_git(&d, &["rm", "--cached", "archive/current"]);
+    base_failure(&d, &base, "record_file_removed");
+}
+
+#[test]
+fn review_round_can_only_change_after_revoking_the_old_binding() {
+    let d = setup();
+    let mut pr: Value = serde_json::from_slice(&fs::read(d.join(PR)).unwrap()).unwrap();
+    pr["review_rework_rounds"] = json!(2);
+    write(&d, PR, &pr);
+    sync(&d, &batch(json!([repair(IMPL)])), &[]);
+    let old = read(&d, &["report", "links", TASK]);
+    let mut change = batch(json!([repair(IMPL)]));
+    change["links"][0]["id"] = json!("103");
+    change["links"][0]["source"]["round"] = json!(2);
+    reject(&d, &change, "review_conflict");
+    change["revocations"] = json!([{"link_id":"101","binding":old["links"][0]["binding"]}]);
+    assert_eq!(sync(&d, &change, &[])["added"], 2);
+    assert_eq!(read(&d, &["validate", "."])["ok"], true);
+}
+
+fn review_task(d: &Path, task: &str, run: &str, number: u64) -> Value {
+    restore(d, task, run);
+    let mut pr: Value = serde_json::from_slice(&fs::read(d.join(PR)).unwrap()).unwrap();
+    pr["task_id"] = json!(task);
+    pr["pr_number"] = json!(number);
+    write(d, &PR.replace("pr-7", &format!("pr-{number}")), &pr);
+    let mut v = batch(json!([repair(run)]));
+    v["task_id"] = json!(task);
+    v["links"][0]["source"]["pr"] = json!(number);
+    v
+}
+
+#[test]
+fn review_bindings_span_tasks_and_revocation_allows_correction() {
+    let d = setup();
+    let other = "gh:example/widget#43";
+    let second = review_task(&d, other, B, 8);
+    sync(&d, &batch(json!([repair(IMPL)])), &[]);
+    let original = fs::read(d.join(FILE)).unwrap();
+    let other_file = d.join(FILE.replace("links-42", "links-43"));
+    reject(&d, &second, "review_conflict");
+    let preview = cli(
+        &d,
+        &[
+            "--json",
+            "sync",
+            "links",
+            "--file",
+            "batch.json",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(preview.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&preview.stderr).unwrap()["error"],
+        "review_conflict"
+    );
+    assert!(!other_file.exists());
+
+    // Independently valid files can meet through Git, bypassing the writer.
+    fs::remove_file(d.join(FILE)).unwrap();
+    sync(&d, &second, &[]);
+    let saved = fs::read(&other_file).unwrap();
+    fs::remove_file(&other_file).unwrap();
+    let third = "gh:example/widget#44";
+    let claim = review_task(&d, third, "run_01m9t077rddcfmcdtb0r000004", 9);
+    sync(&d, &claim, &[]);
+    fs::write(other_file, saved).unwrap();
+    fs::write(d.join(FILE), original).unwrap();
+    let invalid = cli(&d, &["--json", "validate", "."]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stdout).contains("review_conflict"));
+    let rebuild = cli(&d, &["sync", "rebuild", "--db", "proof.db"]);
+    assert!(!rebuild.status.success());
+    assert!(String::from_utf8_lossy(&rebuild.stderr).contains("review_conflict"));
+
+    // One task per batch. A correction must be possible even when the
+    // two remaining claims still conflict and block new assertions.
+    revoke(&d, third);
+    assert_eq!(cli(&d, &["validate", "."]).status.code(), Some(2));
+    reject(&d, &second, "review_conflict");
+    revoke(&d, TASK);
+    assert_eq!(sync(&d, &second, &[])["duplicates"], 1);
+    assert_eq!(read(&d, &["validate", "."])["ok"], true);
+    output(&d, &["sync", "rebuild", "--db", "proof.db"]);
+    for (task, status) in [(TASK, "revoked"), (other, "active")] {
+        assert_eq!(
+            read(&d, &["report", "links", task])["links"][0]["status"],
+            status
+        );
+    }
+}
+
+#[test]
+fn compare_points_to_link_status_even_when_all_links_were_revoked() {
+    use super::compare::{cohort, member};
+    let d = setup();
+    let args = ["report", "compare", "--cohort", "cohort.json"];
+    write(
+        &d,
+        "cohort.json",
+        &cohort(&["A"], vec![member(42, "A", 240)]),
+    );
+    assert_eq!(
+        read(&d, &args)["rework_retry_evidence"],
+        "no_links_in_run_details"
+    );
+    sync(&d, &batch(json!([repair(IMPL)])), &[]);
+    revoke(&d, TASK);
+    assert_eq!(
+        read(&d, &["report", "links", TASK])["links"][0]["status"],
+        "revoked"
+    );
+    assert_eq!(
+        read(&d, &["report", "breakdown", TASK])["rework_retry_evidence"],
+        "no_active_links"
+    );
+    let report = read(&d, &args);
+    assert_eq!(report["rework_retry_evidence"], "task_links_not_aggregated");
+    assert!(report["repair_tokens"].is_null() && report["retry_tokens"].is_null());
+    let pretty = output(&d, &args);
+    assert!(
+        pretty.contains("report links") && !pretty.contains("linked subtotals"),
+        "{pretty}"
+    );
 }
 
 #[test]
@@ -210,6 +434,56 @@ fn entire_incomplete_run_and_absent_measurement_preserve_bounds() {
     assert_eq!(result["linked"]["unmeasured_links"], 1);
     assert_eq!(result["linked"]["union"]["observed_wall_ms"], 60000);
     assert!(result["linked"]["union"]["wall_ms"].is_null());
+}
+
+#[test]
+fn wall_bound_without_tokens_is_still_a_linked_subtotal() {
+    let d = setup();
+    restore(&d, TASK, B);
+    let mut other = repair(IMPL);
+    other["id"] = json!("103");
+    other["scope"] = json!({"kind":"unmeasured"});
+    sync(&d, &batch(json!([repair(B), other])), &[]);
+    let report = read(&d, &["report", "breakdown", TASK]);
+    let union = &report["linked"]["union"];
+    for field in ["tokens", "observed_tokens", "wall_ms"] {
+        assert_eq!(union[field], Value::Null);
+    }
+    assert_eq!(union["observed_wall_ms"], 60000);
+    assert_eq!(report["rework_retry_evidence"], "linked_subtotals");
+}
+
+#[test]
+fn link_read_and_write_share_private_dataset_diagnostics() {
+    let d = setup();
+    let path = d.join("data/v1/datasets.json");
+    let v = batch(json!([repair(IMPL)]));
+    for (data, code) in [
+        (Some("PRIVATE"), "invalid_dataset"),
+        (None, "wrong_task"),
+        (
+            Some(r#"{"schema_version":1,"datasets":{"other":{"work_items":"gh:example/widget"}}}"#),
+            "wrong_task",
+        ),
+        (
+            Some(r#"{"schema_version":1,"datasets":{"demo":{"work_items":"gh:example/PRIVATE"}}}"#),
+            "wrong_task",
+        ),
+    ] {
+        if let Some(data) = data {
+            fs::write(&path, data).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        reject(&d, &v, code);
+        let out = cli(&d, &["--json", "report", "links", TASK, "--db", "proof.db"]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diag["error"], code);
+        assert!(!diag.to_string().contains("PRIVATE"));
+        assert!(!d.join("proof.db").exists());
+    }
 }
 
 #[test]
@@ -338,16 +612,13 @@ fn stale_bindings_fail_validation_and_require_explicit_revocation() {
     assert!(!d.join(FILE).exists());
     fs::write(&path, &raw).unwrap();
     sync(&d, &v, &[]);
-    let link = read(&d, &["report", "links", TASK])["links"][0].clone();
     fs::write(&path, &changed).unwrap();
     let stale = read(&d, &["report", "breakdown", TASK]);
     assert_eq!(stale["rework_retry_evidence"], "stale_selection");
     assert!(stale["linked"]["union"]["tokens"].is_null());
     assert!(!cli(&d, &["validate", "."]).status.success());
     reject(&d, &v, "stale_selection");
-    let mut fix = batch(json!([]));
-    fix["revocations"] = json!([{"link_id":"101","binding":link["binding"]}]);
-    sync(&d, &fix, &[]);
+    revoke(&d, TASK);
     assert_eq!(
         read(&d, &["report", "links", TASK])["links"][0]["status"],
         "revoked"

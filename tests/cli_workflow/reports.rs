@@ -310,10 +310,54 @@ fn compact_is_explicit_and_conflicts_with_pretty_at_every_report_level() {
 }
 
 #[test]
+fn sync_links_private_help_only_matches_the_intended_command() {
+    let d = fixture();
+    for args in [
+        &["sync", "links"][..],
+        &["sync", "--repo", "pr", "links"],
+        &["--data-repo", "report", "sync", "links"],
+        &["sync", "--repo", "links"],
+        &["--repo", "sync", "links"],
+    ] {
+        let out = run_art(
+            &d,
+            &d.join("config.json"),
+            &[args, &["--private-sentinel"]].concat(),
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().trim(),
+            "invalid_arguments: art sync links --help",
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["sync", "pr", "--repo", "links"][..],
+        &["sync", "--data-repo", "links", "pr"],
+    ] {
+        let out = run_art(
+            &d,
+            &d.join("config.json"),
+            &[args, &["--bad-flag"]].concat(),
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let diag = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            diag.contains("sync pr") && !diag.contains("sync links"),
+            "{diag}"
+        );
+    }
+}
+
+#[test]
 fn private_help_uses_the_report_action_instead_of_an_option_value() {
     let d = fixture();
     for (args, action) in [
         (&["--repo", "compare", "report", "runs"][..], "runs"),
+        (&["--repo", "sync", "report", "links", TASK], "links"),
+        (&["--data-repo", "sync", "report", "links", TASK], "links"),
         (
             &["report", "--data-repo", "compare", "breakdown"],
             "breakdown",

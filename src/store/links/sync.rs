@@ -1,5 +1,5 @@
 //! Serialize PR updates and link batches in one dataset. Dry runs write nothing.
-use super::{Evidence, Record, Result, Source, TelemetryDb, Totals, declared, path_for};
+use super::{Evidence, Record, Result, Source, TelemetryDb, Totals, check_link_task, path_for};
 use crate::fs_atomic::{SingleWriterLock, replace_verified};
 use crate::layout::{self, ReadLayout, Section, check_record_destination};
 use crate::schema::PrSyncRecord;
@@ -82,7 +82,7 @@ pub fn sync_links(
     if batch.repo != repo {
         return Err("wrong_dataset");
     }
-    declared(root, repo, &batch.task_id)?;
+    check_link_task(root, repo, &batch.task_id)?;
     let repos = layout::repos_dir(root);
     let key = layout::repo_key(&repos, repo).map_err(|_| "invalid_dataset")?;
     if key != repo {
@@ -117,9 +117,18 @@ pub fn sync_links(
         return Err("wrong_task");
     }
     let incoming = batch.links.len() + batch.decisions.len() + batch.revocations.len();
+    let revocations_only = batch.links.is_empty() && batch.decisions.is_empty();
     let duplicates = record.merge(batch)?;
     let mut db = TelemetryDb::open_in_memory().map_err(|_| "read_failed")?;
     db.load_repo_dir(&dir).map_err(|_| "invalid_data")?;
+    // A Git merge can leave more than two tasks in conflict. A batch can
+    // retire claims on only one task, so validate its revocation bindings
+    // without requiring every other conflict to be fixed in the same step.
+    if revocations_only {
+        record.check_graph(&mut super::record::Reviews::new())?;
+    } else {
+        db.check_link_records(Some(&record))?;
+    }
     let evidence = Evidence::read(&db, &record, None)?;
     let revoked = record
         .revocations

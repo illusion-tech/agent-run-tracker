@@ -12,7 +12,7 @@ fn task(n: usize) -> String {
     format!("gh:example/widget#{n}")
 }
 
-fn member(n: usize, group: &str, minutes: u64) -> Value {
+pub(super) fn member(n: usize, group: &str, minutes: u64) -> Value {
     json!({
         "task_id":task(n), "group":group, "entry_ms":BASE, "start_ms":BASE,
         "outcome":"accepted","outcome_ms":BASE + minutes * MIN,"decision_ref":format!("d{n}"),
@@ -20,7 +20,7 @@ fn member(n: usize, group: &str, minutes: u64) -> Value {
     })
 }
 
-fn cohort(groups: &[&str], members: Vec<Value>) -> Value {
+pub(super) fn cohort(groups: &[&str], members: Vec<Value>) -> Value {
     let plans: Vec<_> = groups
         .iter()
         .map(|id| {
