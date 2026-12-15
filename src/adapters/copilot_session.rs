@@ -42,12 +42,13 @@ pub struct Diagnostics {
     pub api_calls_with_multiple_messages: usize,
     /// The largest number of assistant messages seen for one API call.
     pub max_messages_per_api_call: usize,
-    /// Assistant messages that name a subagent instance.
-    pub subagent_messages: usize,
-    /// Assistant messages whose declared source session differs from the
-    /// journal container: forwarding evidence.
-    pub forwarded_messages: usize,
-    /// Distinct agent instance IDs and agent definition IDs observed.
+    /// `subagent.started/completed/failed/configured` events observed.
+    pub subagent_events: usize,
+    /// Events whose envelope carries `occurredAt`: a record copied from
+    /// another session, such as a subagent event forwarded to its parent.
+    pub forwarded_events: usize,
+    /// Distinct agent instance IDs and agent names observed on subagent
+    /// events.
     pub agent_instances: usize,
     pub agent_definitions: usize,
     /// Lifecycle events that change how a session continues.
@@ -90,9 +91,6 @@ struct MessageEvidence {
     api_call_id: Option<String>,
     chunk_index: Option<u64>,
     chunk_count: Option<u64>,
-    agent_instance: Option<String>,
-    agent_definition: Option<String>,
-    source_session: Option<String>,
 }
 
 impl Parsed {
@@ -339,28 +337,9 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                     api_call_id: text(&record, &["data", "apiCallId"]).map(str::to_owned),
                     chunk_index: number(&record, &["data", "chunkIndex"]),
                     chunk_count: number(&record, &["data", "chunkCount"]),
-                    agent_instance: text(&record, &["data", "agentId"]).map(str::to_owned),
-                    agent_definition: text(&record, &["data", "agentDefinitionId"])
-                        .map(str::to_owned),
-                    source_session: text(&record, &["data", "sourceSessionId"]).map(str::to_owned),
                 };
                 if message.chunk_index.is_some() || message.chunk_count.is_some() {
                     parsed.diagnostics.chunked_messages += 1;
-                }
-                if let Some(instance) = &message.agent_instance {
-                    parsed.agent_instances.insert(instance.clone());
-                    parsed.diagnostics.subagent_messages += 1;
-                }
-                if let Some(definition) = &message.agent_definition {
-                    parsed.agent_definitions.insert(definition.clone());
-                }
-                if message.source_session.as_deref().is_some_and(|source| {
-                    parsed
-                        .declared_session
-                        .as_deref()
-                        .is_none_or(|container| container != source)
-                }) {
-                    parsed.diagnostics.forwarded_messages += 1;
                 }
                 if let Some(api_call_id) = &message.api_call_id {
                     let event_id = record
@@ -371,6 +350,15 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                     parsed.api_calls.push((event_id, api_call_id.clone()));
                 }
                 parsed.messages.push(message);
+            }
+            Some(kind) if kind.starts_with("subagent.") => {
+                parsed.diagnostics.subagent_events += 1;
+                if let Some(instance) = text(&record, &["data", "agentId"]) {
+                    parsed.agent_instances.insert(instance.to_owned());
+                }
+                if let Some(definition) = text(&record, &["data", "agentName"]) {
+                    parsed.agent_definitions.insert(definition.to_owned());
+                }
             }
             Some("session.usage_checkpoint") => parsed.diagnostics.usage_checkpoints += 1,
             Some("session.shutdown") => {
@@ -391,6 +379,9 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                 }
             }
             None => {}
+        }
+        if record.get("occurredAt").and_then(Value::as_str).is_some() {
+            parsed.diagnostics.forwarded_events += 1;
         }
         if event_type.is_some_and(|kind| {
             kind.contains("turn") || kind.contains("message") || kind.starts_with("model.call")
@@ -518,7 +509,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(parsed.accounting_call_count(), 1);
-        assert_eq!(parsed.diagnostics.forwarded_messages, 1);
+        assert_eq!(parsed.diagnostics.forwarded_events, 1);
+        assert_eq!(parsed.diagnostics.subagent_events, 1);
+        assert_eq!(parsed.diagnostics.agent_instances, 1);
+        assert_eq!(parsed.diagnostics.agent_definitions, 1);
         assert_eq!(parsed.diagnostics.source_session_mismatches, 1);
         assert_eq!(
             parsed.source_anchor().unwrap(),
