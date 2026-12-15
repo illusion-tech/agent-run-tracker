@@ -36,6 +36,24 @@ pub struct Diagnostics {
     pub source_session_mismatches: usize,
     pub usage_sequences_complete: bool,
     pub shutdown_usage_watermarks: usize,
+    /// Assistant messages that carry an explicit chunk index/count.
+    pub chunked_messages: usize,
+    /// API calls reported by more than one assistant message.
+    pub api_calls_with_multiple_messages: usize,
+    /// The largest number of assistant messages seen for one API call.
+    pub max_messages_per_api_call: usize,
+    /// Assistant messages that name a subagent instance.
+    pub subagent_messages: usize,
+    /// Assistant messages whose declared source session differs from the
+    /// journal container: forwarding evidence.
+    pub forwarded_messages: usize,
+    /// Distinct agent instance IDs and agent definition IDs observed.
+    pub agent_instances: usize,
+    pub agent_definitions: usize,
+    /// Lifecycle events that change how a session continues.
+    pub aborted_events: usize,
+    pub resumed_events: usize,
+    pub compaction_events: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +79,20 @@ pub struct Parsed {
     usage: Vec<UsageRecord>,
     api_calls: Vec<(String, String)>,
     declared_session: Option<String>,
+    messages: Vec<MessageEvidence>,
+    agent_instances: BTreeSet<String>,
+    agent_definitions: BTreeSet<String>,
+}
+
+/// One assistant message's correlation and chunk evidence.
+#[derive(Clone, Debug, Default)]
+struct MessageEvidence {
+    api_call_id: Option<String>,
+    chunk_index: Option<u64>,
+    chunk_count: Option<u64>,
+    agent_instance: Option<String>,
+    agent_definition: Option<String>,
+    source_session: Option<String>,
 }
 
 impl Parsed {
@@ -74,23 +106,24 @@ impl Parsed {
 
     /// The public anchor of the original source session.
     ///
+    /// The anchor comes from the accounting `sourceSessionId`, not from the
+    /// journal container: forwarded child evidence lives in a parent journal
+    /// but keeps the child's identity scope. A container mismatch is
+    /// therefore evidence, not a conflict.
+    ///
     /// # Errors
-    /// Rejects an absent/mismatched source session or unsupported accounting
+    /// Rejects an absent/multiple source session or unsupported accounting
     /// generation.
     pub fn source_anchor(&self) -> Result<PublicAnchor, String> {
-        let session = self.declared_session.as_deref().ok_or(
-            "Copilot journal 缺少 session.start.sessionId (copilot_missing_source_session)",
-        )?;
-        if self.diagnostics.source_session_mismatches != 0 || self.diagnostics.source_sessions != 1
-        {
+        let session = self
+            .usage
+            .first()
+            .map(|usage| usage.source_session.as_str())
+            .ok_or("Copilot journal 没有 session.usage_record (copilot_missing_usage_record)")?;
+        if self.diagnostics.source_sessions != 1 {
             return Err(
-                "Copilot journal 的 sourceSessionId 与 evidence container 不一致 (copilot_source_session_mismatch)"
+                "Copilot journal 含多个 sourceSessionId，一次只导入一个 source session (copilot_multiple_source_sessions)"
                     .into(),
-            );
-        }
-        if self.usage.is_empty() {
-            return Err(
-                "Copilot journal 没有 session.usage_record (copilot_missing_usage_record)".into(),
             );
         }
         if !self.diagnostics.usage_sequences_complete {
@@ -302,14 +335,42 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
             }
             Some("assistant.message") => {
                 parsed.diagnostics.assistant_messages += 1;
-                if let Some(api_call_id) = text(&record, &["data", "apiCallId"]) {
+                let message = MessageEvidence {
+                    api_call_id: text(&record, &["data", "apiCallId"]).map(str::to_owned),
+                    chunk_index: number(&record, &["data", "chunkIndex"]),
+                    chunk_count: number(&record, &["data", "chunkCount"]),
+                    agent_instance: text(&record, &["data", "agentId"]).map(str::to_owned),
+                    agent_definition: text(&record, &["data", "agentDefinitionId"])
+                        .map(str::to_owned),
+                    source_session: text(&record, &["data", "sourceSessionId"]).map(str::to_owned),
+                };
+                if message.chunk_index.is_some() || message.chunk_count.is_some() {
+                    parsed.diagnostics.chunked_messages += 1;
+                }
+                if let Some(instance) = &message.agent_instance {
+                    parsed.agent_instances.insert(instance.clone());
+                    parsed.diagnostics.subagent_messages += 1;
+                }
+                if let Some(definition) = &message.agent_definition {
+                    parsed.agent_definitions.insert(definition.clone());
+                }
+                if message.source_session.as_deref().is_some_and(|source| {
+                    parsed
+                        .declared_session
+                        .as_deref()
+                        .is_none_or(|container| container != source)
+                }) {
+                    parsed.diagnostics.forwarded_messages += 1;
+                }
+                if let Some(api_call_id) = &message.api_call_id {
                     let event_id = record
                         .get("id")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
-                    parsed.api_calls.push((event_id, api_call_id.to_owned()));
+                    parsed.api_calls.push((event_id, api_call_id.clone()));
                 }
+                parsed.messages.push(message);
             }
             Some("session.usage_checkpoint") => parsed.diagnostics.usage_checkpoints += 1,
             Some("session.shutdown") => {
@@ -317,7 +378,19 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                 parsed.diagnostics.shutdown_usage_watermarks +=
                     object_keys(&record, &["data", "usageAccountingWatermarks"]);
             }
-            _ => {}
+            Some(other) => {
+                let kind = other.to_ascii_lowercase();
+                if kind.contains("abort") || kind.contains("cancel") {
+                    parsed.diagnostics.aborted_events += 1;
+                }
+                if kind.contains("resume") || kind.contains("fork") {
+                    parsed.diagnostics.resumed_events += 1;
+                }
+                if kind.contains("compact") || kind.contains("rewind") {
+                    parsed.diagnostics.compaction_events += 1;
+                }
+            }
+            None => {}
         }
         if event_type.is_some_and(|kind| {
             kind.contains("turn") || kind.contains("message") || kind.starts_with("model.call")
@@ -325,6 +398,21 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
             parsed.diagnostics.stream_events += 1;
         }
     }
+
+    let mut messages_per_call: BTreeMap<&str, usize> = BTreeMap::new();
+    for message in &parsed.messages {
+        if let Some(api_call_id) = &message.api_call_id {
+            *messages_per_call.entry(api_call_id.as_str()).or_default() += 1;
+        }
+    }
+    parsed.diagnostics.api_calls_with_multiple_messages = messages_per_call
+        .values()
+        .filter(|count| **count > 1)
+        .count();
+    parsed.diagnostics.max_messages_per_api_call =
+        messages_per_call.into_values().max().unwrap_or_default();
+    parsed.diagnostics.agent_instances = parsed.agent_instances.len();
+    parsed.diagnostics.agent_definitions = parsed.agent_definitions.len();
 
     let usage_ids: BTreeSet<&str> = parsed
         .usage
@@ -408,6 +496,46 @@ mod tests {
         let parsed = parse(&journal).unwrap();
         assert_eq!(parsed.diagnostics.source_session_mismatches, 1);
         assert!(!parsed.diagnostics.usage_sequences_complete);
+    }
+
+    #[test]
+    fn assistant_message_chunks_do_not_multiply_calls() {
+        let parsed = parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/chunk-session.jsonl"
+        ))
+        .unwrap();
+        assert_eq!(parsed.accounting_call_count(), 1);
+        assert_eq!(parsed.diagnostics.assistant_messages, 2);
+        assert_eq!(parsed.diagnostics.chunked_messages, 2);
+        assert_eq!(parsed.diagnostics.api_calls_with_multiple_messages, 1);
+        assert_eq!(parsed.diagnostics.max_messages_per_api_call, 2);
+    }
+
+    #[test]
+    fn forwarded_child_evidence_uses_the_source_session_anchor() {
+        let parsed = parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/forward-session.jsonl"
+        ))
+        .unwrap();
+        assert_eq!(parsed.accounting_call_count(), 1);
+        assert_eq!(parsed.diagnostics.forwarded_messages, 1);
+        assert_eq!(parsed.diagnostics.source_session_mismatches, 1);
+        assert_eq!(
+            parsed.source_anchor().unwrap(),
+            PublicAnchor::derive(COPILOT_SESSION, "session-child-fixture")
+        );
+    }
+
+    #[test]
+    fn lifecycle_events_are_counted_without_changing_call_count() {
+        let parsed = parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/lifecycle-session.jsonl"
+        ))
+        .unwrap();
+        assert_eq!(parsed.accounting_call_count(), 1);
+        assert_eq!(parsed.diagnostics.aborted_events, 1);
+        assert_eq!(parsed.diagnostics.resumed_events, 2);
+        assert_eq!(parsed.diagnostics.compaction_events, 1);
     }
 
     #[test]
