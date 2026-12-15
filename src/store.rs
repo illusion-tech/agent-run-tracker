@@ -27,6 +27,7 @@ use crate::schema::{
 };
 use crate::usage::{Bounds, Semantics};
 
+pub mod breakdown;
 mod details;
 mod measurements;
 pub use details::{
@@ -1936,66 +1937,34 @@ impl TelemetryDb {
         })
     }
 
-    /// The work items that `run_id` links, in order.
-    fn run_task_ids(&self, run_id: &str) -> Result<Vec<String>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT task_id FROM run_tasks WHERE run_id = ?1 ORDER BY task_id")
-            .map_err(|err| format!("准备工作项关联查询失败: {err}"))?;
-        stmt.query_map([run_id], |row| row.get(0))
-            .and_then(Iterator::collect::<Result<Vec<String>, _>>)
-            .map_err(|err| format!("读取工作项关联失败: {err}"))
+    // Task and breakdown consume the same projected measurements and the
+    // same coverage forest. Each caller can observe a row before cover takes
+    // ownership, without a second query or adding up overlapping Run totals.
+    fn task_coverage<'a>(
+        &self,
+        runs: &'a [details::RunInfo],
+        mut observe: impl FnMut(&'a details::RunInfo, &measurements::Measurement) -> Result<(), String>,
+    ) -> Result<crate::coverage::Coverage<'a>, String> {
+        let mut usage = HashMap::<&str, RunUsage>::new();
+        let mut nodes = Vec::with_capacity(runs.len());
+        for run in runs {
+            let run_id = run.row.run_id.as_str();
+            nodes.push(RunNode {
+                run_id,
+                parent_run_id: run.parent_run_id.as_deref(),
+                missing_usage: run.missing_usage,
+            });
+            for record in self.measurements(run_id)? {
+                observe(run, &record)?;
+                usage.entry(run_id).or_default().push(record.row);
+            }
+        }
+        Ok(cover(&nodes, &usage))
     }
 
     /// 按 Task 汇总质量/投入/耗时与覆盖率（严格执行父子作用域互斥与 null 语义保留）。
     pub fn task_summary(&self, task_id: &str) -> Result<TaskSummary, String> {
-        #[derive(Debug)]
-        struct RunRow {
-            run_id: String,
-            parent_run_id: Option<String>,
-            role: String,
-            status: Option<String>,
-            completeness: Option<String>,
-            gap_reason: Option<String>,
-            missing_usage: bool,
-            wall_time_ms: Option<u64>,
-        }
-
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT run_id, parent_run_id, role, status, coverage, coverage_reason,
-                        run_wall_time_ms, gap_reason
-                 FROM run_coverage
-                 WHERE run_id IN (SELECT run_id FROM run_tasks WHERE task_id = ?1)
-                 ORDER BY run_id ASC",
-            )
-            .map_err(|err| format!("准备 runs 查询失败: {err}"))?;
-
-        let runs: Vec<RunRow> = stmt
-            .query_map(params![task_id], |row| {
-                let declared_gap: Option<String> = row.get(7)?;
-                let coverage_reason: Option<String> = row.get(5)?;
-                let missing_usage = measurements::missing_usage(
-                    declared_gap.as_deref(),
-                    coverage_reason.as_deref(),
-                );
-                Ok(RunRow {
-                    run_id: row.get(0)?,
-                    parent_run_id: row.get(1)?,
-                    role: row.get(2)?,
-                    status: row.get(3)?,
-                    completeness: row.get(4)?,
-                    gap_reason: coverage_reason,
-                    missing_usage,
-                    wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                })
-            })
-            .map_err(|err| format!("查询 runs 失败: {err}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("读取 runs 行失败: {err}"))?;
-
-        let mut per_run_usage: HashMap<&str, RunUsage> = HashMap::new();
+        let runs = self.run_rows(Some(task_id), None, RunFilter::default())?;
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
         let mut unregistered_models: BTreeSet<String> = BTreeSet::new();
         let mut single_model_requests = 0usize;
@@ -2004,41 +1973,26 @@ impl TelemetryDb {
         let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
 
-        for r in &runs {
-            for item in self.measurements(&r.run_id)? {
-                match item.kind {
-                    RecordKind::Summary => run_level_usage_summaries += 1,
-                    RecordKind::Snapshot => cumulative_turn_snapshots += 1,
-                    RecordKind::Request => {
-                        single_model_requests += 1;
-                        observed_request_latency_count += usize::from(item.has_latency);
-                    }
+        let coverage = self.task_coverage(&runs, |run, item| {
+            match item.kind {
+                RecordKind::Summary => run_level_usage_summaries += 1,
+                RecordKind::Snapshot => cumulative_turn_snapshots += 1,
+                RecordKind::Request => {
+                    single_model_requests += 1;
+                    observed_request_latency_count += usize::from(item.has_latency);
                 }
-                if item.missing_baseline {
-                    run_has_missing_baseline.insert(r.run_id.as_str());
-                }
-                if let Some(model) = item.model {
-                    note_unregistered(&mut unregistered_models, &model);
-                    *effort_distribution
-                        .entry(format!("{}[{}]", model.id, item.effort))
-                        .or_insert(0) += 1;
-                }
-                per_run_usage
-                    .entry(r.run_id.as_str())
-                    .or_default()
-                    .push(item.row);
             }
-        }
-
-        let nodes: Vec<RunNode> = runs
-            .iter()
-            .map(|r| RunNode {
-                run_id: &r.run_id,
-                parent_run_id: r.parent_run_id.as_deref(),
-                missing_usage: r.missing_usage,
-            })
-            .collect();
-        let coverage = cover(&nodes, &per_run_usage);
+            if item.missing_baseline {
+                run_has_missing_baseline.insert(run.row.run_id.as_str());
+            }
+            if let Some(model) = &item.model {
+                note_unregistered(&mut unregistered_models, model);
+                *effort_distribution
+                    .entry(format!("{}[{}]", model.id, item.effort))
+                    .or_insert(0) += 1;
+            }
+            Ok(())
+        })?;
         let mut coverage_warnings = coverage.warnings;
         let mut uncertain_coverage = !coverage_warnings.is_empty();
         if coverage
@@ -2073,24 +2027,15 @@ impl TelemetryDb {
         let mut tool_total_attempts = 0u64;
         let mut tool_cumulative_time_ms = 0u64;
         let mut tool_active_time_ms = 0u64;
-        let mut run_list = Vec::with_capacity(runs.len());
-
-        for r in &runs {
+        for info in &runs {
+            let r = &info.row;
             if matches!(
                 r.status.as_deref(),
                 Some("failed" | "cancelled" | "aborted")
             ) {
                 failed_or_cancelled_runs += 1;
             }
-            let commit_count: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(1) FROM commit_links WHERE run_id = ?1",
-                    params![r.run_id],
-                    |row| row.get(0),
-                )
-                .map_err(|err| format!("查询 commit_links 计数失败: {err}"))?;
-            if commit_count == 0 {
+            if r.commit_count == 0 {
                 no_commit_runs += 1;
             }
 
@@ -2153,19 +2098,6 @@ impl TelemetryDb {
                     r.run_id
                 ));
             }
-
-            let task_ids = self.run_task_ids(&r.run_id)?;
-            run_list.push(RunListRow {
-                run_id: r.run_id.clone(),
-                shared: task_ids.len() > 1,
-                task_ids,
-                role: r.role.clone(),
-                status: r.status.clone(),
-                completeness: r.completeness.clone(),
-                gap_reason: r.gap_reason.clone(),
-                commit_count: commit_count as usize,
-                wall_time_ms: r.wall_time_ms,
-            });
         }
 
         let estimated_cost_usd = coverage.cost.and_then(|c| c.exact);
@@ -2183,10 +2115,11 @@ impl TelemetryDb {
             coverage_warnings.push("观测到 0 条逐请求记录，实际请求数与单次延迟未知".to_string());
         }
 
+        let run_list: Vec<_> = runs.into_iter().map(|info| info.row).collect();
         Ok(TaskSummary {
             task_id: task_id.to_string(),
             pr_rework: self.pr_rework_summary(Some(task_id))?,
-            total_runs: runs.len(),
+            total_runs: run_list.len(),
             shared_runs: run_list.iter().filter(|run| run.shared).count(),
             complete_runs,
             failed_or_cancelled_runs,

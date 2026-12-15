@@ -50,6 +50,7 @@ use agent_run_tracker::schema::{
     CommitLinkRole, Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
     MetricScope, PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
+use agent_run_tracker::store::breakdown::By;
 use agent_run_tracker::store::{RunFilter, RunListRow, TelemetryDb};
 use agent_run_tracker::validate::validate_data_repo;
 use agent_run_tracker::work_item::{
@@ -814,6 +815,20 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
 
+    /// 按维度解释单个工作项的 Token 投入、时间轴和已记录的评审返工。
+    Breakdown {
+        task_id: String,
+        /// 独立分组方式。all 的四份分布不能相加。
+        #[arg(long, value_enum, default_value = "role")]
+        by: By,
+        /// 已核实所有 Run 时钟可比，允许比较跨 Run 区间。
+        #[arg(long)]
+        same_clock: bool,
+        /// 经核实的专用 SQLite 缓存。
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// 输出全局与按模型/档位分组的汇总统计。
     Summary {
         #[arg(long)]
@@ -844,7 +859,7 @@ fn private_ingest_args() -> bool {
 // Clap rejects duplicates at a single level, but a global option on both
 // sides of a subcommand can silently override the earlier one. After a
 // successful parse only the option names matter, never their values.
-fn repeated_run_option() -> bool {
+fn repeated_report_option() -> bool {
     let mut seen = std::collections::HashSet::new();
     env::args_os()
         .skip(1)
@@ -871,13 +886,16 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
     } = &mut cli.command
     {
         // Validate before reading configuration or rebuilding a cache.
-        if let ReportCommand::Runs {
-            task_id, run, db, ..
-        } = action
+        let scoped = match action {
+            ReportCommand::Runs {
+                task_id, run, db, ..
+            } => Some((task_id, db, run.as_deref())),
+            ReportCommand::Breakdown { task_id, db, .. } => Some((task_id, db, None)),
+            _ => None,
+        };
+        if let Some((task_id, db, run)) = scoped
             && (parse_work_item(task_id).is_err()
-                || run
-                    .as_deref()
-                    .is_some_and(|id| validate_run_id(id).is_err())
+                || run.is_some_and(|id| validate_run_id(id).is_err())
                 || cli
                     .repo
                     .as_deref()
@@ -887,7 +905,7 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
                     .as_ref()
                     .is_some_and(|p| p.as_os_str().is_empty())
                 || db.as_ref().is_some_and(|p| p.as_os_str().is_empty())
-                || repeated_run_option())
+                || repeated_report_option())
         {
             return Err(conflict("invalid_arguments"));
         }
@@ -928,7 +946,7 @@ fn main() -> ExitCode {
             if err.use_stderr()
                 && env::args_os()
                     .skip_while(|arg| arg != "report")
-                    .any(|arg| arg == "runs") =>
+                    .any(|arg| arg == "runs" || arg == "breakdown") =>
         {
             if env::args_os().any(|arg| arg == "--json") {
                 eprintln!(
@@ -936,7 +954,12 @@ fn main() -> ExitCode {
                     json!({"ok":false, "kind":"validation", "error":"invalid_arguments"})
                 );
             } else {
-                eprintln!("invalid_arguments: 请核对 art report runs --help");
+                let action = if env::args_os().any(|arg| arg == "breakdown") {
+                    "breakdown"
+                } else {
+                    "runs"
+                };
+                eprintln!("invalid_arguments: 请核对 art report {action} --help");
             }
             return ExitCode::from(2);
         }
@@ -950,21 +973,20 @@ fn main() -> ExitCode {
         Err(err) => err.exit(),
     };
     let json_mode = cli.json;
-    let run_query = matches!(
-        &cli.command,
+    let private_error = match &cli.command {
         Commands::Report {
             action: ReportCommand::Runs { .. },
             ..
-        }
-    );
+        } => Some("run_query_failed"),
+        Commands::Report {
+            action: ReportCommand::Breakdown { .. },
+            ..
+        } => Some("breakdown_query_failed"),
+        _ => None,
+    };
     // This also covers failures before dispatch, such as a broken config.
-    let result = execute(cli).map_err(|err| {
-        if run_query {
-            CliError::Runtime("run_query_failed".into())
-        } else {
-            err
-        }
-    });
+    let result = execute(cli)
+        .map_err(|err| private_error.map_or(err, |code| CliError::Runtime(code.into())));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Runtime(msg)) => {
@@ -2984,6 +3006,16 @@ fn handle_report(
             };
             let report = store.filtered_run_details(&task_id, filter)?;
             output.print(&report, report::Text::runs)
+        }
+        ReportCommand::Breakdown {
+            task_id,
+            by,
+            same_clock,
+            db,
+        } => {
+            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
+            let report = store.task_breakdown(&task_id, by, same_clock)?;
+            output.print(&report, report::Text::breakdown)
         }
         ReportCommand::Summary { db } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;

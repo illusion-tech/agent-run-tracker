@@ -94,7 +94,9 @@ art --version
 如果 `art report task --help` 列出 `--compact`，可在命令末尾加上该选项，让 Agent 逐行读取带字段名的摘要。
 两种文本展示相同的代表性运行。需要完整结果时，去掉显式的文本选项，在 `art` 后加上 `--json`，其余参数保持不变。
 如果报告帮助列出 `--minify`，还可以用 `art --json --minify` 将完整报告以单行 JSON 传给脚本或 Agent。
-详见[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
+如果 `art report --help` 列出 `breakdown`，把 `report task` 换为 `report breakdown`，即可按角色查看 Token 消耗和记录的墙钟时间。
+也可用 `--by status`、`--by harness` 或 `--by model` 切换维度。仅在确认时钟可比后加 `--same-clock`。
+详见[工作项投入分析](docs/cli-design.md#work-item-breakdown)和[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
 
 ## 接入项目
 

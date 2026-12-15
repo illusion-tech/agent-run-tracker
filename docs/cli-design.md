@@ -588,7 +588,7 @@ art --json --repo "$repo" --data-repo "$data" report task "$task" --minify
 ```
 
 `--json` alone keeps the original indentation. On `report task`,
-`report runs`, `report summary` and `report doctor`, `--json --minify`
+`report runs`, `report breakdown`, `report summary` and `report doctor`, `--json --minify`
 emits the same complete JSON object on one line with a final newline. All rows, field
 order, numbers, nulls and whitespace inside strings are preserved.
 Using `--minify` without `--json`, with either text flag, or outside `report`
@@ -652,6 +652,81 @@ also includes unassigned PRs in the selected repository.
 
 For a rework rate over known outcomes, the denominator is
 `zero_round_prs + reworked_prs`. The rate is undefined if this is zero.
+
+#### Work item breakdown
+
+For one distribution or an interval comparison use `report breakdown` when
+listed by `art report --help`. Check the destination and cache first. Select
+one query. Keep the same verified `--db` option when applicable.
+
+```sh
+art --repo "$repo" --data-repo "$data" report breakdown "$task"
+art --repo "$repo" --data-repo "$data" report breakdown "$task" --by status --compact
+art --json --minify --repo "$repo" --data-repo "$data" report breakdown "$task" --by model
+```
+
+The default is Pretty by role. `--by` takes one of `role`, `harness`,
+`model`, `status` or `all`. Append `--same-clock` only after verifying that
+the Run timestamps are comparable. It is a one-query assertion. It cannot
+resolve missing intervals or inconsistent measurements. Both text formats
+show every selected group and all distinct warning codes. Both JSON formats
+return the same object. There is no per-Run list or raw transcript here.
+
+- `runs` counts the work item's unique Runs. `shared_runs` count in full here
+  and in each linked work item. Deduplicate by Run ID before combining work
+  items. `no_commit_runs` and `failed_or_cancelled_runs` can overlap. The
+  latter includes aborts. A review without a commit still contributes.
+- `tokens` is exact input plus output under Task coverage. Cache and reasoning
+  are already included. If exact consumption is unknown, `observed_tokens`
+  can give a proven lower bound, including when just one side is known.
+  Pretty marks a bound with ≥ and Compact uses `observed_`. Null denotes
+  unknown. Zero is a measured value.
+- Each key under `by` is an independent distribution. Never add dimensions.
+  When exact, `attributed_tokens + unattributed_tokens = tokens`. Otherwise
+  the exact split is null. Optional `observed_attributed_tokens` and
+  `observed_unattributed_tokens` come from disjoint evidence. A difference
+  of lower bounds cannot establish a remainder. `reason` explains limits.
+  Pretty divides an exact group amount by the positive exact Task total,
+  including any unattributed share. Other shares display a dash.
+- `groups` are sorted by key. Run groups count Runs and show the sum and
+  count of reported wall times. A missing outcome retains a null key and
+  leaves its tokens unattributed. Model groups count direct records by
+  canonical model, effective effort and kind. Only requests naming a model
+  support assignment. Snapshot and summary labels carry no token claim.
+  Two snapshots of 9,000 and 1,000 can give an exact 90%/10% role split
+  while leaving all 10,000 unattributed by model. There is no allocation of
+  Run wall time to models. Tree records can overlap descendants.
+- `pr_rework` keeps the PR counts and observed rounds defined above, even
+  with no Runs. Check the provenance of historical zero counts before
+  interpreting them. No evidence links repairs to rounds or retries to
+  prior attempts. `pr_rework.rework_tokens`, `pr_rework.rework_wall_ms`,
+  `retry_tokens` and `retry_wall_ms` stay null. The field
+  `rework_retry_evidence` is `no_links_in_run_details`. Further Run queries
+  cannot supply these missing links. Neither a failed Run nor
+  a later successful one proves the cost of retrying or fixing a review.
+
+| Field under `timing` | Meaning in milliseconds unless noted |
+| --- | --- |
+| `reported_wall_ms`, `wall_records` | Sum of reported wall times and number of reports. Null sum if none or overflow. A partial sum covers only those reports. |
+| `clock` | `single_run`, `caller_confirmed`, `unverified` or `not_applicable`. |
+| `union_ms`, `span_ms` | Duration covered by at least one Run, and latest end minus earliest start. |
+| `parallel_ms`, `overlap_extra_ms` | Duration with at least two Runs active, and sum of interval lengths minus union. Three simultaneous Runs for 10 ms contribute 10 and 20 respectively. |
+| `gap_ms` | Span minus union. No inference about who was waiting. |
+| `unavailable_reason`, optional `conflicts` | An invalid timeline leaves all five interval metrics null. Each wall conflict identifies the Run, the reported value and the duration from timestamps. |
+
+Reasons include `no_runs`, `missing_interval`, `invalid_interval`,
+`wall_mismatch`, `overflow` and `clock_unverified`. Half-open intervals can
+touch and zero-length intervals are valid. Overlap does not measure time
+saved. These intervals include waits and may overlap tool, request, CI and
+human activity. They cannot establish delivery time or acceptance.
+
+A valid empty selection succeeds with empty groups and unknown amounts.
+Specify each option once. Invalid arguments exit 2 before loading data.
+Configuration, cache and query failures exit 1. Diagnostics use redacted
+stderr and leave stdout empty. For full warnings use `report task --json`
+with the task ID. For the underlying direct and tree evidence see
+[Run details](#run-details-within-a-work-item). A new invocation can see
+later evidence.
 
 #### Run details within a work item
 

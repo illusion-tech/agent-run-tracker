@@ -48,7 +48,7 @@ pub struct TokenEvidence {
 }
 
 impl TokenEvidence {
-    fn new(mut bounds: Bounds, missing: bool) -> Self {
+    pub(super) fn new(mut bounds: Bounds, missing: bool) -> Self {
         if missing {
             bounds = bounds.unknown();
         }
@@ -103,10 +103,28 @@ pub struct RunDetail {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct ModelKey {
-    model_id: Option<String>,
-    effort: Option<String>,
-    kind: RecordKind,
+pub(super) struct ModelKey {
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    pub kind: RecordKind,
+}
+
+impl ModelKey {
+    pub fn from_record(record: &measurements::Measurement) -> Self {
+        Self {
+            model_id: record
+                .model
+                .as_ref()
+                .filter(|model| model.id != crate::model::UNKNOWN)
+                .map(|model| model.id.clone()),
+            effort: (record.effort != "unspecified").then(|| record.effort.clone()),
+            kind: record.kind,
+        }
+    }
+
+    pub fn attributable(&self) -> bool {
+        self.kind == RecordKind::Request && self.model_id.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -123,14 +141,7 @@ impl Accumulator {
         };
         self.bounds = Some(self.bounds.map_or(bounds, |prior| prior.add(&bounds)));
         self.missing_baseline |= record.missing_baseline;
-        let key = ModelKey {
-            model_id: record
-                .model
-                .map(|model| model.id)
-                .filter(|id| id != crate::model::UNKNOWN),
-            effort: (record.effort != "unspecified").then_some(record.effort),
-            kind: record.kind,
-        };
+        let key = ModelKey::from_record(&record);
         self.models
             .entry(key)
             .and_modify(|(count, total)| {
@@ -145,7 +156,8 @@ impl Accumulator {
             .models
             .into_iter()
             .map(|(key, (records, bounds))| {
-                let tokens = (key.kind == RecordKind::Request && key.model_id.is_some())
+                let tokens = key
+                    .attributable()
                     .then(|| TokenEvidence::new(bounds, missing));
                 ModelEvidence {
                     model_id: key.model_id,
@@ -183,10 +195,11 @@ pub struct RunDetails {
 
 pub(super) struct RunInfo {
     pub row: RunListRow,
-    harness_id: String,
-    started_at_ms: Option<i64>,
-    ended_at_ms: Option<i64>,
-    missing_usage: bool,
+    pub parent_run_id: Option<String>,
+    pub harness_id: String,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+    pub missing_usage: bool,
 }
 
 impl TelemetryDb {
@@ -277,7 +290,7 @@ impl TelemetryDb {
                         r.role, r.status, r.coverage, r.coverage_reason,
                         r.run_wall_time_ms,
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits,
-                        r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason
+                        r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason, r.parent_run_id
                  FROM run_coverage r
                  WHERE (?1 IS NULL OR EXISTS (
                            SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
@@ -302,6 +315,7 @@ impl TelemetryDb {
                     let gap_reason: Option<String> = row.get(5)?;
                     let declared: Option<String> = row.get(11)?;
                     Ok(RunInfo {
+                        parent_run_id: row.get(12)?,
                         harness_id: row.get(8)?,
                         started_at_ms: row.get(9)?,
                         ended_at_ms: row.get(10)?,

@@ -7,6 +7,10 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Work item breakdown** (#99). `art report breakdown` shows token use by
+  role, Harness, model or outcome, recorded wall time and observed PR rework
+  rounds. With verified clocks, `--same-clock` also compares Run intervals.
+
 - **Read-only desktop session lookup** (#84). `art ingest locate` checks
   the native session ID in an authorized MiniMax Code, Codex Desktop or
   Claude Code Desktop directory. `ingest capabilities` lists support per

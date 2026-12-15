@@ -74,6 +74,30 @@ have partial coverage. Keep observations separate from unknown totals.
 Model records can include snapshots. Check older zero rework counts against
 review history. Pretty and Compact show the same examples and counts.
 
+For a role, Harness, model or execution outcome distribution, check for
+`breakdown` in `art report --help`. Pick just one dimension. Keep a verified
+`--db "$cache"` if applicable. For example, to measure the failed group use
+
+```sh
+art --json --minify --repo "$repo" --data-repo "$data" report breakdown "$task" --by status
+```
+
+Use `--by role` (default), `harness` or `model` for those questions.
+`--by all` reads all four distributions together when needed. Never add them
+or sum linked work item totals that share Runs. Use the whole task as the
+denominator only if both values are exact and the total is positive.
+Observed amounts are lower bounds. Never subtract two bounds. Model labels
+on snapshots cannot establish shares. On builds without this query, use
+Task and targeted Run details, keeping overlapping trees separate.
+
+Keep `--same-clock` off unless the caller has verified comparable clocks.
+Report wall sum with its record count. Check `timing.unavailable_reason`
+and any conflicts before using the timeline. Parallel time counts each
+overlap once. Extra coverage counts additional simultaneous Runs. Neither
+proves time saved. Report recorded rework rounds separately from repair and
+retry costs, which remain unknown. Do not query more Runs merely to fill
+these explicit unknowns.
+
 When you have the work item and the complete Run ID, check for `runs` in
 `art report --help`. Request just that row for exact wall time, Harness,
 model evidence or token measurements. A Compact Task summary can supply

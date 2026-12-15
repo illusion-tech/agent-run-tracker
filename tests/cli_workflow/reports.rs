@@ -1,4 +1,6 @@
 //! One set of public synthetic events exercises the real CLI in all modes.
+#[path = "report_breakdown.rs"]
+mod breakdown;
 #[path = "report_runs.rs"]
 mod runs;
 

@@ -120,6 +120,11 @@ for an agent to read the same selected runs as rows of named fields.
 For the complete result, omit any text flag and use `art --json` with
 the same arguments. Where supported, `art --json --minify` sends the
 entire report as one line of JSON.
+If `art report --help` lists `breakdown`, use `report breakdown` in place
+of `report task` to see token use by role and reported Run wall times.
+Choose `--by status`, `--by harness` or `--by model` for another view.
+See [work item breakdown](docs/cli-design.md#work-item-breakdown) for
+clock checks, attribution limits and observed review rounds.
 See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
 
 ## Connect a project
