@@ -59,19 +59,20 @@ These commands can delete and recreate an existing SQLite file. When no
 dedicated to this project. Never point it at source data or a shared database.
 
 Choose the report you need. Omit the task report for an unassigned run.
-For a quick read, use the default text.
+For a quick read by an agent, use `--compact` when listed in
+`art report --help`. Omit it on older builds. For a person reading the
+report, omit format flags to get the default view (Pretty on current builds).
 
 ```sh
-art --repo "$repo" --data-repo "$data" report task "$task"
-art --repo "$repo" --data-repo "$data" report summary
-art --repo "$repo" --data-repo "$data" report doctor
+art --repo "$repo" --data-repo "$data" report task "$task" --compact
+art --repo "$repo" --data-repo "$data" report summary --compact
+art --repo "$repo" --data-repo "$data" report doctor --compact
 ```
 
 Check the expected Run count, coverage and warnings. A successful Run can
 have partial coverage. Keep observations separate from unknown totals.
 Model records can include snapshots. Check older zero rework counts against
-review history. On builds that list `--pretty` in report help, it groups the
-same selection for a person reading a terminal.
+review history. Pretty and Compact show the same examples and counts.
 
 For exact identifiers, all rows, a field omitted from text (such as Run
 wall time), or a decision that drives a later action, go straight to JSON.
@@ -88,7 +89,8 @@ If it lists `--minify`, add it to the chosen JSON query on the first call,
 for example `art --json --minify --repo "$repo" --data-repo "$data" report task "$task"`.
 This form removes indentation and keeps all rows and warnings in one JSON
 object. Keep any verified `--db "$cache"`. Older builds can use plain `--json`.
-Use `--minify` only for reports and omit `--pretty` in either JSON form.
+Use `--minify` only for reports. Omit `--compact` and `--pretty` in either
+JSON form.
 
 Check the exit code before parsing stdout. Even on exit 0 inspect
 `completeness_gaps`, `unresolved_commits`, `missing_rework_rounds` and

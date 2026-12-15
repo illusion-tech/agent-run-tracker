@@ -9,8 +9,10 @@ For setup, see [Install the Agent Skill](references/installation.md).
 For IDs alone, [check the registry](#check-identity-offline) and stop there.
 For a Run status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
-without starting a run. Read the default text for a summary. Use `--json`
-directly for full evidence, exact fields or workflow decisions.
+without starting a run. For a quick summary, append `--compact` if
+`art report --help` lists it. Otherwise read the default text. Leave off
+format flags for a person viewing the report. Use `--json` directly for
+full evidence, exact fields or workflow decisions.
 If `art report --help` lists `--minify`, prefer `--json --minify` when
 reading a full report into context. The entire JSON object fits on one line.
 Installing this Skill grants no permission to record or

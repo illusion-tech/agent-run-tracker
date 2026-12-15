@@ -176,9 +176,12 @@ enum Commands {
 
     /// 质量、投入、交付速度与覆盖率统计报告。
     Report {
-        /// 分区显示终端报告，保留与默认简洁文本相同的重点明细。
+        /// 分区显示报告，突出状态与覆盖缺口（默认）。
         #[arg(long, global = true, conflicts_with = "json")]
         pretty: bool,
+        /// 逐行显示带字段名的简洁摘要，适合 Agent 快速阅读。
+        #[arg(long, global = true, conflicts_with_all = ["pretty", "json"])]
+        compact: bool,
         /// 配合 --json 将完整报告输出为单行。
         #[arg(long, global = true)]
         minify: bool,
@@ -825,13 +828,22 @@ fn private_ingest_args() -> bool {
 fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
     let conflict =
         |message: &str| clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message);
-    if let Commands::Report { minify, pretty, .. } = &mut cli.command {
+    if let Commands::Report {
+        minify,
+        pretty,
+        compact,
+        ..
+    } = &mut cli.command
+    {
         *minify |= cli.minify_report;
         if *minify && !cli.json {
             return Err(conflict("--minify 需要 --json"));
         }
         if *pretty && cli.json {
             return Err(conflict("--pretty 与 --json 不能同时使用"));
+        }
+        if *compact && (*pretty || cli.json) {
+            return Err(conflict("--compact 不能与 --pretty 或 --json 同时使用"));
         }
     } else if cli.minify_report {
         return Err(conflict("--minify 仅用于 report"));
@@ -1050,14 +1062,16 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
         Commands::Report {
             action,
-            pretty,
+            compact,
             minify,
+            ..
         } => {
             let output = if minify {
                 ReportOutput::MinifiedJson
             } else if opts.json {
                 ReportOutput::Json
             } else {
+                let pretty = !compact;
                 ReportOutput::Text(report::Text::new(pretty))
             };
             handle_report(action, output, &cfg, &opts)

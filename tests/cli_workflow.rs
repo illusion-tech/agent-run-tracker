@@ -390,11 +390,11 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     assert_eq!(task_json["tool_logical_calls"], 1);
     assert_eq!(task_json["effort_distribution"]["openai/gpt-5.4[high]"], 1);
 
-    // Human-readable report should also succeed cleanly.
+    // Compact keeps the named fields on one line.
     let out = run_art(
         &git_repo,
         &config_path,
-        &["report", "task", "gh:illusion-tech/demo#42"],
+        &["report", "task", "gh:illusion-tech/demo#42", "--compact"],
     );
     assert!(out.status.success());
     let task_text = String::from_utf8_lossy(&out.stdout);
