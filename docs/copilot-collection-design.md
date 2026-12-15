@@ -1400,9 +1400,31 @@ writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record iden
 - [x] pending watermark：未完成 chat/tool 不发布，cursor 不越过最早 pending 证据
 - [x] 文件轮转检测（generation fingerprint）
 - [x] `--hook`：读取 Copilot/Claude Code hook JSON，校验 sessionId 后单次采集
-- [ ] Plugin packaging（hook 配置文件模板与分发）
+- [x] Plugin packaging：`art copilot install-hooks` 生成 hook 配置文件
 
 watcher 每次轮询重新解析当前文件并以公开 identity 幂等写入；私有状态只在提交成功后推进，并在重启后用于恢复 pending 边界。它从不读取当前 active Run 来决定历史归属。
+
+#### Hook 分发
+
+```sh
+art --json copilot install-hooks \
+  --otel-file <copilot-otel.jsonl> \
+  --run <RUN_ID> \
+  --event sessionEnd \
+  [--event agentStop] \
+  [--year-month YYYY-MM] [--data-repo PATH] [--repo NAME] \
+  [--repo-hook | --output PATH] [--force]
+```
+
+- 默认写用户级 `$COPILOT_HOME/hooks/art-copilot.json`（`COPILOT_HOME` 未设时用
+  `USERPROFILE`/`HOME` 下的 `.copilot`）。
+- `--repo-hook` 写仓库级 `.github/hooks/art-copilot.json`（仓库钩子需先信任目录，
+  且含机器相关路径，默认不推荐）。
+- `--output <PATH>` 显式指定；`--print` 只输出 JSON 不写文件。
+- 事件名按 `copilot help hooks` 校验（含 Claude Code 拼写），未知事件在任何写入前拒绝。
+- 生成条目同时给出 `bash` 与 `powershell` 命令，`timeoutSec` 为 60；已有文件拒绝
+  覆盖，除非 `--force`。
+- hook 命令固定带 `--hook`，因此每次触发只做一次采集，且仍强制显式 `--run`。
 
 ### Phase 6：Cloud
 

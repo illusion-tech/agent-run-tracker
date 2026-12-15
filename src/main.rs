@@ -758,6 +758,40 @@ enum CopilotCommand {
         #[arg(long)]
         file: PathBuf,
     },
+
+    /// 生成 Copilot hook 配置文件，让 sessionEnd 触发单次采集。
+    InstallHooks {
+        /// Copilot OTel file exporter 输出路径（写入 hook 命令）。
+        #[arg(long)]
+        otel_file: PathBuf,
+        /// hook 触发的目标 Run。
+        #[arg(long)]
+        run: String,
+        /// 目标年月分桶（`YYYY-MM`）。
+        #[arg(long)]
+        year_month: Option<String>,
+        /// 数据仓路径（省略时由 art 配置解析）。
+        #[arg(long)]
+        data_repo: Option<PathBuf>,
+        /// 目标业务仓库名（省略时由 art 配置解析）。
+        #[arg(long)]
+        repo: Option<String>,
+        /// 触发事件，可重复；默认 `sessionEnd`。
+        #[arg(long = "event", default_value = "sessionEnd")]
+        events: Vec<String>,
+        /// 写入仓库级 `.github/hooks/`（机器相关，默认写用户级）。
+        #[arg(long, default_value_t = false)]
+        repo_hook: bool,
+        /// 显式写入路径（优先于 --repo-hook 与用户级默认）。
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// 覆盖已有 hook 文件。
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// 只打印 hook JSON，不写文件。
+        #[arg(long, default_value_t = false)]
+        print: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2831,7 +2865,225 @@ fn handle_copilot(
             }
             Ok(())
         }
+        CopilotCommand::InstallHooks {
+            otel_file,
+            run,
+            year_month,
+            data_repo,
+            repo,
+            events,
+            repo_hook,
+            output,
+            force,
+            print,
+        } => install_copilot_hooks(
+            &otel_file,
+            InstallHooksOptions {
+                run,
+                year_month,
+                data_repo,
+                repo,
+                events,
+                repo_hook,
+                output,
+                force,
+                print,
+            },
+            cwd,
+            cli,
+        ),
     }
+}
+
+/// The events a Copilot hook file may name. Claude Code spellings are accepted
+/// by the runtime, so they are valid here too.
+const HOOK_EVENTS: &[&str] = &[
+    "sessionStart",
+    "sessionEnd",
+    "userPromptSubmitted",
+    "preToolUse",
+    "postToolUse",
+    "agentStop",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "ErrorOccurred",
+    "Stop",
+    "SubagentStop",
+    "PreCompact",
+];
+
+/// Quote a value for a POSIX shell.
+fn quote_bash(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Quote a value for PowerShell.
+fn quote_powershell(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Build the hook command that performs one validated poll.
+fn hook_command(
+    otel_file: &Path,
+    run: &str,
+    year_month: Option<&str>,
+    data_repo: Option<&Path>,
+    repo: Option<&str>,
+    quote: fn(&str) -> String,
+) -> String {
+    let mut parts = vec![
+        "art".to_owned(),
+        "copilot".to_owned(),
+        "watch".to_owned(),
+        "--file".to_owned(),
+        quote(&otel_file.to_string_lossy()),
+        "--run".to_owned(),
+        quote(run),
+        "--hook".to_owned(),
+    ];
+    if let Some(month) = year_month {
+        parts.extend(["--year-month".to_owned(), quote(month)]);
+    }
+    if let Some(root) = data_repo {
+        parts.extend(["--data-repo".to_owned(), quote(&root.to_string_lossy())]);
+    }
+    if let Some(name) = repo {
+        parts.extend(["--repo".to_owned(), quote(name)]);
+    }
+    parts.join(" ")
+}
+
+/// The explicit choices of one hook install.
+struct InstallHooksOptions {
+    run: String,
+    year_month: Option<String>,
+    data_repo: Option<PathBuf>,
+    repo: Option<String>,
+    events: Vec<String>,
+    repo_hook: bool,
+    output: Option<PathBuf>,
+    force: bool,
+    print: bool,
+}
+
+/// Where the hook file goes and what it contains.
+fn install_copilot_hooks(
+    otel_file: &Path,
+    options: InstallHooksOptions,
+    cwd: &Path,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let InstallHooksOptions {
+        run,
+        year_month,
+        data_repo,
+        repo,
+        events,
+        repo_hook,
+        output,
+        force,
+        print,
+    } = options;
+    for event in &events {
+        if !HOOK_EVENTS.contains(&event.as_str()) {
+            return Err(CliError::Validation(format!(
+                "未知 hook 事件 `{event}`；可用事件见 `copilot help hooks`"
+            )));
+        }
+    }
+    let events = if events.is_empty() {
+        vec!["sessionEnd".to_owned()]
+    } else {
+        events
+    };
+    let path = if print {
+        None
+    } else if let Some(explicit) = output {
+        Some(if explicit.is_absolute() {
+            explicit
+        } else {
+            cwd.join(explicit)
+        })
+    } else if repo_hook {
+        Some(cwd.join(".github").join("hooks").join("art-copilot.json"))
+    } else {
+        let home = env::var_os("COPILOT_HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .or_else(|| env::var_os("HOME"))
+            .ok_or_else(|| {
+                CliError::Runtime(
+                    "无法确定 Copilot 主目录：请设置 COPILOT_HOME 或 USERPROFILE/HOME".to_string(),
+                )
+            })?;
+        Some(PathBuf::from(home).join("hooks").join("art-copilot.json"))
+    };
+
+    let mut hooks = serde_json::Map::new();
+    for event in &events {
+        hooks.insert(
+            event.clone(),
+            json!([{
+                "type": "command",
+                "bash": hook_command(otel_file, &run, year_month.as_deref(), data_repo.as_deref(), repo.as_deref(), quote_bash),
+                "powershell": hook_command(otel_file, &run, year_month.as_deref(), data_repo.as_deref(), repo.as_deref(), quote_powershell),
+                "timeoutSec": 60,
+            }]),
+        );
+    }
+    let document = json!({ "version": 1, "hooks": hooks });
+
+    match path {
+        Some(path) => {
+            if path.exists() && !force {
+                return Err(CliError::Validation(format!(
+                    "{} 已存在；拒绝覆盖（需要时加 --force）",
+                    path.display()
+                )));
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    CliError::Runtime(format!("创建 {} 失败: {err}", parent.display()))
+                })?;
+            }
+            fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&document).expect("hook JSON")
+                ),
+            )
+            .map_err(|err| CliError::Runtime(format!("写入 {} 失败: {err}", path.display())))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "hook_file": path,
+                        "events": events,
+                        "run_id": run,
+                    })
+                );
+            } else if !cli.quiet {
+                println!("Wrote Copilot hook file: {}", path.display());
+                println!("  events: {}", events.join(", "));
+                println!("  run   : {run}");
+                if repo_hook {
+                    println!("  note  : repository hook runs only after the folder is trusted");
+                }
+            }
+        }
+        None => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&document).expect("hook JSON")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The explicit choices of one watcher invocation.

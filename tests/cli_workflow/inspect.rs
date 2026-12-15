@@ -611,3 +611,104 @@ fn copilot_hook_reads_stdin_and_rejects_a_foreign_session() {
     assert!(claude_style.status.success(), "{claude_style:?}");
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn copilot_install_hooks_writes_a_valid_hook_file() {
+    let root = temp_dir("install-hooks-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    let config = root.join("config.json");
+    let otel = root.join("copilot otel.jsonl");
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4d707";
+    let target = root.join("hooks").join("art-copilot.json");
+
+    let out = run_art(
+        &root,
+        &config,
+        &[
+            "--json",
+            "copilot",
+            "install-hooks",
+            "--otel-file",
+            otel.to_str().unwrap(),
+            "--run",
+            run,
+            "--year-month",
+            "2026-12",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--event",
+            "sessionEnd",
+            "--event",
+            "agentStop",
+            "--output",
+            target.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["events"].as_array().unwrap().len(), 2);
+    assert_eq!(report["run_id"], run);
+
+    let hook: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(hook["version"], 1);
+    for event in ["sessionEnd", "agentStop"] {
+        let entry = &hook["hooks"][event][0];
+        assert_eq!(entry["type"], "command");
+        assert_eq!(entry["timeoutSec"], 60);
+        let bash = entry["bash"].as_str().unwrap();
+        let powershell = entry["powershell"].as_str().unwrap();
+        for command in [bash, powershell] {
+            assert!(
+                command.starts_with("art copilot watch --file "),
+                "{command}"
+            );
+            assert!(command.contains("--hook"), "{command}");
+            assert!(command.contains("--run"), "{command}");
+            assert!(command.contains("--year-month"), "{command}");
+            assert!(command.contains("--data-repo"), "{command}");
+            assert!(command.contains("--repo"), "{command}");
+        }
+    }
+    // A second install refuses to overwrite without --force.
+    let refused = run_art(
+        &root,
+        &config,
+        &[
+            "copilot",
+            "install-hooks",
+            "--otel-file",
+            otel.to_str().unwrap(),
+            "--run",
+            run,
+            "--output",
+            target.to_str().unwrap(),
+        ],
+    );
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("--force"), "{error}");
+
+    // Unknown events are rejected before any file is written.
+    let unknown = run_art(
+        &root,
+        &config,
+        &[
+            "copilot",
+            "install-hooks",
+            "--otel-file",
+            otel.to_str().unwrap(),
+            "--run",
+            run,
+            "--event",
+            "notAnEvent",
+            "--output",
+            root.join("other.json").to_str().unwrap(),
+        ],
+    );
+    assert!(!unknown.status.success());
+    assert!(!root.join("other.json").exists());
+    let _ = fs::remove_dir_all(root);
+}
