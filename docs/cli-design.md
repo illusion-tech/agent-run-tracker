@@ -17,6 +17,7 @@ version may differ, so check the installed revision. For a portable workflow, se
 
 ```text
 art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
+art --json --minify [--data-repo <PATH>] [--repo <NAME>] [--quiet] report <COMMAND>
 ```
 
 The repository key selects a subdirectory within the data root. Neither the
@@ -572,6 +573,21 @@ art --json --repo "$repo" --data-repo "$data" report task "$task"
 art --json --repo "$repo" --data-repo "$data" report summary
 art --json --repo "$repo" --data-repo "$data" report doctor
 ```
+
+For a smaller full report, add `--minify` to the JSON query. These two
+placements are equivalent. Run just one.
+
+```sh
+art --json --minify --repo "$repo" --data-repo "$data" report task "$task"
+art --json --repo "$repo" --data-repo "$data" report task "$task" --minify
+```
+
+`--json` alone keeps the original indentation. On `report task`,
+`report summary` and `report doctor`, `--json --minify` emits the same
+complete JSON object on one line with a final newline. All rows, field
+order, numbers, nulls and whitespace inside strings are preserved.
+Using `--minify` without `--json`, with `--pretty`, or outside `report`
+fails validation (exit 2). Errors go to stderr and leave stdout empty.
 
 Both text views show counts before selecting examples. A shown fraction
 counts displayed items over all items in that collection. Follow the

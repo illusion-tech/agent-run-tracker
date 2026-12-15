@@ -92,6 +92,7 @@ Run        | id=run_01m9t077rddcfmcdtb0rk6btyv role=review status=succeeded cove
 
 如果 `art report task --help` 列出 `--pretty`，可在示例命令末尾加上该选项，按分区阅读终端报告。
 两种文本都只展示有代表性的运行。需要完整结果时，去掉 `--pretty`，在 `art` 后加上 `--json`，其余参数保持不变。
+如果报告帮助列出 `--minify`，还可以用 `art --json --minify` 将完整报告以单行 JSON 传给脚本或 Agent。
 详见[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
 
 ## 接入项目

@@ -117,7 +117,9 @@ Run        | id=run_01m9t077rddcfmcdtb0rk6btyv role=review status=succeeded cove
 If `art report task --help` lists `--pretty`, append it to the sample
 command for a grouped terminal view. Both text views show selected runs.
 For the complete result, use `art --json` with the same arguments, omitting
-`--pretty`. See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
+`--pretty`. If report help lists `--minify`, use `art --json --minify` to
+send the complete report to a script or agent as a single line of JSON.
+See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
 
 ## Connect a project
 
