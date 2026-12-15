@@ -1270,6 +1270,10 @@ response/tool/usage 即使晚于 range upper bound 也沿用原 Run。
 | `lifecycle-session.jsonl` | `session.compaction/abort/resume/fork` 计入生命周期诊断，不改变 call 数 |
 | `failed-otel.jsonl` | 已证明发出的失败调用无 usage 仍计一次 request，usage 未知 |
 
+首次迟到观测由结构保证：`copilot-otel` 导入与 `copilot watch` 都强制显式
+`--run`，reader 从不查询当前 active Run；没有预登记 binding 的整条迟到调用只能
+落到显式指定的 Run。
+
 这些 fixture 固定的是 1.0.125 的生成形态与 reader 判定，不代替 App、SDK 与真实
 upstream 的 retry/forwarding/compaction 生产样本。
 
