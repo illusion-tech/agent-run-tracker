@@ -33,8 +33,8 @@ use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
 use agent_run_tracker::adapters::{
-    antigravity, claude_code, claude_otlp, codex, copilot_otel, copilot_session, mcode, opencode,
-    zcode,
+    antigravity, claude_code, claude_otlp, codex, copilot_cloud, copilot_otel, copilot_session,
+    mcode, opencode, zcode,
 };
 use agent_run_tracker::baseline::check_against_base;
 use agent_run_tracker::config::{
@@ -750,6 +750,13 @@ enum CopilotCommand {
         /// sessionId 后只执行一次采集。
         #[arg(long, default_value_t = false)]
         hook: bool,
+    },
+
+    /// 只读解析 Agent Tasks API 响应：保留原始计费单位并报告 partial。
+    Cloud {
+        /// `GET /agents/tasks/{task_id}` 或列表响应的 JSON 文件。
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 
@@ -2788,6 +2795,42 @@ fn handle_copilot(
             cfg,
             cli,
         ),
+        CopilotCommand::Cloud { file } => {
+            let raw = fs::read_to_string(&file)
+                .map_err(|err| CliError::Runtime(format!("读取 {} 失败: {err}", file.display())))?;
+            let parsed = copilot_cloud::parse(&raw).map_err(CliError::Validation)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "adapter": "copilot-cloud",
+                        "events_written": 0,
+                        "diagnostics": parsed.diagnostics,
+                    })
+                );
+            } else if !cli.quiet {
+                let d = &parsed.diagnostics;
+                println!(
+                    "Copilot cloud aggregate (read-only): {} tasks, {} sessions, coverage={}",
+                    d.tasks, d.sessions, d.coverage
+                );
+                println!(
+                    "  ai_credits_nano={} premium_requests_milli={} usage_rows={}",
+                    d.ai_credits_nano, d.premium_requests_milli, d.usage_rows
+                );
+                println!(
+                    "  terminal={} non_terminal={} without_usage={} unknown_types={}",
+                    d.terminal_sessions,
+                    d.non_terminal_sessions,
+                    d.sessions_without_usage,
+                    d.unknown_usage_types
+                );
+                println!("  no ART events written; cloud usage is not per-call evidence");
+            }
+            Ok(())
+        }
     }
 }
 
