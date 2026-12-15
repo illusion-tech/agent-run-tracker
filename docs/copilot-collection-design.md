@@ -1406,11 +1406,13 @@ watcher 每次轮询重新解析当前文件并以公开 identity 幂等写入�
 
 ### Phase 6：Cloud
 
-- `copilot_cloud_task`
-- task/session metadata
-- aggregate usage
-- partial coverage
-- artifact correlation
+- [x] `copilot_cloud_task` 只读解析
+- [x] task/session 计数与终态/非终态区分
+- [x] aggregate usage：保留 `ai_credits` nano 与 `premium_requests` milli 原始量纲
+- [x] partial coverage：仅在全部 session 终态且有 usage 时为 `complete`
+- [x] 不映射 token/USD，不写 ART event
+- [ ] 实时 API 拉取（需要 Agent Tasks 读权限；本环境探针 404）
+- [ ] artifact correlation（PR/branch）
 
 ## 能力发布门槛
 
