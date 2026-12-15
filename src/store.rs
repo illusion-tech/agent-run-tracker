@@ -12,6 +12,7 @@ use crate::adapters::codex::{DESKTOP_SOURCE, desktop_request_identity};
 use crate::adapters::mcode::MISSING_REQUEST_END_GAP;
 use crate::cache_file;
 use crate::catalog::{StreamView, is_damaged};
+use crate::copilot::NumericConstraint;
 use crate::counter::{Reading, attribute};
 use crate::coverage::{RunNode, RunUsage, cover};
 use crate::dedup::tool_time_stats;
@@ -1137,6 +1138,7 @@ impl TelemetryDb {
         if !self.defer_recompute {
             self.recompute_dirty_streams()?;
         }
+        self.apply_copilot_field_refinement()?;
         Ok(inserted)
     }
 
@@ -1626,6 +1628,179 @@ impl TelemetryDb {
                 ],
             )
             .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
+        Ok(())
+    }
+
+    /// Fill unknown Copilot usage fields from public field evidence.
+    ///
+    /// A field the request already states never changes; a proven lower bound
+    /// only rises. Evidence is read in stable evidence order, so the result
+    /// does not depend on arrival order. A conflicting exact value is skipped.
+    fn apply_copilot_field_refinement(&self) -> Result<(), String> {
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT run_id, request_id, source_anchor,
+                        input_tokens, cache_read_input_tokens, cache_write_input_tokens,
+                        output_tokens, reasoning_output_tokens,
+                        lo_input_tokens, lo_cache_read_input_tokens, lo_cache_write_input_tokens,
+                        lo_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE source = 'copilot_session'",
+            )
+            .map_err(|err| format!("读取 Copilot 请求失败: {err}"))?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                ))
+            })
+            .map_err(|err| format!("读取 Copilot 请求失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取 Copilot 请求失败: {err}"))?;
+
+        for (
+            run_id,
+            request_id,
+            anchor,
+            input,
+            cache_read,
+            cache_write,
+            output,
+            reasoning,
+            lo_input,
+            lo_cache_read,
+            lo_cache_write,
+            lo_output,
+            lo_reasoning,
+        ) in rows
+        {
+            let Some(record) = request_id.strip_prefix(&format!("{run_id}:")) else {
+                continue;
+            };
+            let Ok(RecordKey::Copilot {
+                record: crate::identity::CopilotRecord::Call { call },
+                ..
+            }) = RecordKey::decode(record)
+            else {
+                continue;
+            };
+            let call_digest = call.as_str();
+            let evidence = self
+                .conn
+                .prepare(
+                    "SELECT field, lower_bound, exact FROM copilot_field_evidence
+                     WHERE source_anchor = ?1 AND call_digest = ?2
+                     ORDER BY evidence_digest",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![anchor, call_digest], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    })
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                })
+                .map_err(|err| format!("读取 Copilot field evidence 失败: {err}"))?;
+
+            let mut exact = [None; usage::FIELDS];
+            let mut lower = [None; usage::FIELDS];
+            set_field(&mut exact, &mut lower, usage::INPUT, input, false);
+            set_field(&mut exact, &mut lower, usage::CACHE_READ, cache_read, false);
+            set_field(
+                &mut exact,
+                &mut lower,
+                usage::CACHE_WRITE,
+                cache_write,
+                false,
+            );
+            set_field(&mut exact, &mut lower, usage::OUTPUT, output, false);
+            set_field(&mut exact, &mut lower, usage::REASONING, reasoning, false);
+            set_field(&mut exact, &mut lower, usage::INPUT, lo_input, true);
+            set_field(
+                &mut exact,
+                &mut lower,
+                usage::CACHE_READ,
+                lo_cache_read,
+                true,
+            );
+            set_field(
+                &mut exact,
+                &mut lower,
+                usage::CACHE_WRITE,
+                lo_cache_write,
+                true,
+            );
+            set_field(&mut exact, &mut lower, usage::OUTPUT, lo_output, true);
+            set_field(&mut exact, &mut lower, usage::REASONING, lo_reasoning, true);
+
+            let mut constraints = [NumericConstraint::unknown(); usage::FIELDS];
+            for idx in 0..usage::FIELDS {
+                constraints[idx] = match (exact[idx], lower[idx]) {
+                    (Some(value), bound) => NumericConstraint {
+                        lower_bound: Some(bound.unwrap_or(value).max(value)),
+                        exact: Some(value),
+                    },
+                    (None, Some(bound)) => NumericConstraint::lower_bound(bound),
+                    (None, None) => NumericConstraint::unknown(),
+                };
+            }
+            for (field, evidence_lower, evidence_exact) in evidence {
+                let Some(idx) = field_index(&field) else {
+                    continue;
+                };
+                let constraint = NumericConstraint {
+                    lower_bound: evidence_lower.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
+                    exact: evidence_exact.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
+                };
+                if let Ok(merged) = constraints[idx].merge(constraint) {
+                    constraints[idx] = merged;
+                }
+            }
+
+            self.conn
+                .execute(
+                    "UPDATE requests SET
+                        input_tokens = ?3,
+                        cache_read_input_tokens = ?4,
+                        cache_write_input_tokens = ?5,
+                        output_tokens = ?6,
+                        reasoning_output_tokens = ?7,
+                        lo_input_tokens = ?8,
+                        lo_cache_read_input_tokens = ?9,
+                        lo_cache_write_input_tokens = ?10,
+                        lo_output_tokens = ?11,
+                        lo_reasoning_output_tokens = ?12
+                     WHERE run_id = ?1 AND request_id = ?2",
+                    params![
+                        run_id,
+                        request_id,
+                        sql(constraints[usage::INPUT].exact),
+                        sql(constraints[usage::CACHE_READ].exact),
+                        sql(constraints[usage::CACHE_WRITE].exact),
+                        sql(constraints[usage::OUTPUT].exact),
+                        sql(constraints[usage::REASONING].exact),
+                        sql(constraints[usage::INPUT].lower_bound),
+                        sql(constraints[usage::CACHE_READ].lower_bound),
+                        sql(constraints[usage::CACHE_WRITE].lower_bound),
+                        sql(constraints[usage::OUTPUT].lower_bound),
+                        sql(constraints[usage::REASONING].lower_bound),
+                    ],
+                )
+                .map_err(|err| format!("合并 Copilot field evidence 失败: {err}"))?;
+        }
         Ok(())
     }
 
@@ -2590,6 +2765,35 @@ fn sql(value: Option<u64>) -> Option<i64> {
     value.map(|v| i64::try_from(v).unwrap_or(i64::MAX))
 }
 
+/// Record one field of one Copilot request, as exact or as a lower bound.
+fn set_field(
+    exact: &mut [Option<u64>; usage::FIELDS],
+    lower: &mut [Option<u64>; usage::FIELDS],
+    idx: usize,
+    value: Option<i64>,
+    lower_bound: bool,
+) {
+    let Some(value) = value else { return };
+    let value = u64::try_from(value).unwrap_or(u64::MAX);
+    if lower_bound {
+        lower[idx] = Some(value);
+    } else {
+        exact[idx] = Some(value);
+    }
+}
+
+/// The usage field a Copilot field-evidence row names.
+fn field_index(field: &str) -> Option<usize> {
+    match field {
+        "input_tokens" => Some(usage::INPUT),
+        "cache_read_tokens" => Some(usage::CACHE_READ),
+        "cache_write_tokens" => Some(usage::CACHE_WRITE),
+        "output_tokens" => Some(usage::OUTPUT),
+        "reasoning_tokens" => Some(usage::REASONING),
+        _ => None,
+    }
+}
+
 /// What one request record states, as stored for merging.
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 struct RequestFact {
@@ -2780,5 +2984,162 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (run, "otel".into(), "otel_response_id_v1".into()));
+    }
+
+    #[test]
+    fn copilot_field_evidence_fills_unknown_fields_in_stable_order() {
+        use crate::copilot::{
+            CopilotCallKey, FieldEvidenceId, FieldEvidenceValue, FieldSemantic, NumericConstraint,
+            PrimaryRegistration,
+        };
+        use crate::schema::{EffortTriple, NormalizedUsage, RunStatus};
+
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let registration = PrimaryRegistration::new(
+            anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelResponseIdV1,
+        )
+        .unwrap();
+        let call = CopilotCallKey::otel_response(&registration, "private-call").unwrap();
+        let call_record = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Call {
+                call: call.digest().as_str().to_owned(),
+            },
+        };
+        let provenance = |scope: MetricScope, completeness: Completeness| Provenance {
+            source: COPILOT_SESSION.into(),
+            producer_instance_id: "producer".into(),
+            source_anchor: Some(anchor.to_string()),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness,
+            gap_reason: None,
+            adapter_version: "test".into(),
+        };
+        let envelope = |id: String, payload: EventPayload| EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: id,
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload,
+        };
+        let primary = envelope(
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            }
+            .encode(),
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: provenance(MetricScope::SessionTotal, Completeness::Complete),
+            },
+        );
+        let request = envelope(
+            call_record.encode(),
+            EventPayload::RequestCompleted {
+                request_id: call_record.entity(&run),
+                native_message_id: None,
+                raw_model_id: "model".into(),
+                effort: EffortTriple::default(),
+                status: RunStatus::Succeeded,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                request_latency_ms: Some(1),
+                run_api_duration_ms: None,
+                run_duration_ms: None,
+                usage: NormalizedUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                },
+                observed_usage: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: provenance(MetricScope::Request, Completeness::Partial),
+            },
+        );
+        let evidence = |id: &str, field: FieldSemantic, value: FieldEvidenceValue| {
+            let evidence_id = FieldEvidenceId::derive(&call, "journal", id, field);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field,
+                    value,
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+        let lower = evidence(
+            "lower",
+            FieldSemantic::ReasoningTokens,
+            FieldEvidenceValue::numeric(NumericConstraint::lower_bound(5)),
+        );
+        let exact = evidence(
+            "exact",
+            FieldSemantic::ReasoningTokens,
+            FieldEvidenceValue::numeric(NumericConstraint::exact(7)),
+        );
+        let conflict = evidence(
+            "conflict",
+            FieldSemantic::InputTokens,
+            FieldEvidenceValue::numeric(NumericConstraint::exact(15)),
+        );
+
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[
+            primary.clone(),
+            request.clone(),
+            lower.clone(),
+            exact.clone(),
+            conflict.clone(),
+        ])
+        .unwrap();
+        let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens,
+                        input_tokens, lo_input_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (Some(7), Some(7), Some(10), Some(10)),
+            ">=5 plus exact 7 gives exact 7; a conflicting exact input is skipped"
+        );
+
+        // The same evidence in another arrival order gives the same projection.
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary, request, exact, conflict, lower])
+            .unwrap();
+        let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens,
+                        input_tokens, lo_input_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (Some(7), Some(7), Some(10), Some(10)));
     }
 }
