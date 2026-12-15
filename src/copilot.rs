@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 pub use crate::identity::COPILOT_SESSION;
 use crate::identity::PublicAnchor;
 
+pub mod watch;
+
 /// The OTel reader channel; it is never a public accounting source.
 pub const COPILOT_OTEL: &str = "copilot_otel";
 /// The persisted session journal reader channel.

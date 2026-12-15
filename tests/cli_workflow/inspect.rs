@@ -408,3 +408,106 @@ fn copilot_explicit_otel_ingest_requires_run_and_is_idempotent() {
     assert!(!tool_public.contains("tool-call-fixture"));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
+    let root = temp_dir("watch-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+
+    const PENDING_AGENT: &str = r#"{"type":"span","traceId":"trace-pending-fixture","spanId":"span-pending-agent","name":"invoke_agent","kind":0,"startTime":[99,0],"endTime":[103,0],"attributes":{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"session-fixture-a","gen_ai.agent.invocation.root":true},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.125"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.125"}}"#;
+    const PENDING_CHAT: &str = r#"{"type":"span","traceId":"trace-pending-fixture","spanId":"span-pending-chat","parentSpanId":"span-pending-agent","name":"chat model-fixture","kind":2,"startTime":[100,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"auto","gen_ai.response.model":"model-fixture","gen_ai.conversation.id":"session-fixture-a","gen_ai.response.id":"call-pending-fixture","github.copilot.interaction_id":"interaction-fixture-a","gen_ai.usage.input_tokens":1},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.125"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.125"}}"#;
+    const COMPLETED_CHAT: &str = r#"{"type":"span","traceId":"trace-pending-fixture","spanId":"span-pending-chat","parentSpanId":"span-pending-agent","name":"chat model-fixture","kind":2,"startTime":[100,0],"endTime":[102,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"auto","gen_ai.response.model":"model-fixture","gen_ai.conversation.id":"session-fixture-a","gen_ai.response.id":"call-pending-fixture","github.copilot.interaction_id":"interaction-fixture-a","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":1},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.125"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.125"}}"#;
+
+    let source = root.join("copilot-watch.jsonl");
+    let first = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/copilot-cli-1.0.125/otel.jsonl"),
+    )
+    .unwrap();
+    fs::write(&source, &first).unwrap();
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4d701";
+    let watch = |source: &Path, run: &str| {
+        let args = [
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            source.to_str().unwrap(),
+            "--run",
+            run,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ];
+        run_art(&root, &config, &args)
+    };
+
+    let first_run = watch(&source, run);
+    assert!(first_run.status.success(), "{first_run:?}");
+    let first_result: Value = serde_json::from_slice(&first_run.stdout).unwrap();
+    assert!(first_result["events_written"].as_u64().unwrap() > 1);
+    let state_files: Vec<_> = fs::read_dir(data_repo.join(".art").join("copilot-watch"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(state_files.len(), 1, "one private watcher state");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
+    assert_eq!(
+        state["committed_offset"].as_u64().unwrap(),
+        first.len() as u64
+    );
+    assert_eq!(state["pending_from_offset"], Value::Null);
+
+    let replay = watch(&source, run);
+    assert!(replay.status.success(), "{replay:?}");
+    let replay_result: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replay_result["events_written"], 0);
+
+    // A pending chat span stays unwritten; the watermark keeps its offset.
+    let pending = format!("{first}\n{PENDING_AGENT}\n{PENDING_CHAT}\n");
+    fs::write(&source, &pending).unwrap();
+    let pending_run = watch(&source, run);
+    assert!(pending_run.status.success(), "{pending_run:?}");
+    let pending_result: Value = serde_json::from_slice(&pending_run.stdout).unwrap();
+    assert_eq!(pending_result["events_written"], 0);
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
+    let watermark = state["pending_from_offset"].as_u64().unwrap();
+    assert!(watermark > 0 && watermark < pending.len() as u64);
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run}.jsonl")),
+    )
+    .unwrap();
+    assert!(!public.contains("call-pending-fixture"));
+
+    // Completing the span lets the next poll publish the same canonical call.
+    let completed = format!("{first}\n{PENDING_AGENT}\n{COMPLETED_CHAT}\n");
+    fs::write(&source, &completed).unwrap();
+    let completed_run = watch(&source, run);
+    assert!(completed_run.status.success(), "{completed_run:?}");
+    let completed_result: Value = serde_json::from_slice(&completed_run.stdout).unwrap();
+    assert!(completed_result["events_written"].as_u64().unwrap() > 1);
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
+    assert_eq!(state["pending_from_offset"], Value::Null);
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run}.jsonl")),
+    )
+    .unwrap();
+    assert_eq!(
+        public
+            .lines()
+            .filter(|line| line.contains("\"event_type\":\"request_completed\""))
+            .count(),
+        2
+    );
+    let _ = fs::remove_dir_all(root);
+}
