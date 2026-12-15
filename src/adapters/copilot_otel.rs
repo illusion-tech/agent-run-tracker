@@ -44,6 +44,9 @@ pub struct Diagnostics {
     pub canonical_call_candidates: usize,
     pub repeated_interaction_ids: usize,
     pub content_attributes: usize,
+    pub pending_calls: usize,
+    pub pending_tools: usize,
+    pub first_pending_offset: Option<u64>,
     pub calls: Vec<CallSummary>,
 }
 
@@ -231,24 +234,11 @@ impl Parsed {
         self.calls.len()
     }
 
-    /// Build the canonical accounting events of one explicit OTel import.
-    ///
-    /// This reader requires one source session and one verified root
-    /// `invoke_agent` per chat trace. It never infers ownership from a
-    /// currently active Run: the caller supplies the explicit Run and the
-    /// writer atomically claims every unit start.
+    /// The one source session of an explicit import.
     ///
     /// # Errors
-    /// Rejects multiple sessions, content capture, missing source identity,
-    /// calls without a verifiable invocation parent, or invalid evidence.
-    pub fn events(
-        &self,
-        run_id: &str,
-        producer_instance_id: &str,
-    ) -> Result<Vec<EventEnvelope>, String> {
-        if self.diagnostics.content_attributes != 0 {
-            return Err("Copilot OTel 文件启用了内容捕获，显式导入拒绝处理敏感属性 (copilot_content_capture)".into());
-        }
+    /// Rejects a file with no chat call or more than one source session.
+    pub fn source_anchor(&self) -> Result<PublicAnchor, String> {
         if self.calls.is_empty() {
             return Err(
                 "Copilot OTel 文件没有受支持的 chat span，未生成计量事实 (copilot_missing_chat)"
@@ -270,11 +260,60 @@ impl Parsed {
                 sessions.len()
             ));
         }
+        let session = *sessions
+            .first()
+            .expect("the preceding check proves one source session");
+        Ok(PublicAnchor::derive(COPILOT_SESSION, session))
+    }
+
+    /// Build the canonical accounting events of one explicit OTel import.
+    ///
+    /// This reader requires one source session and one verified root
+    /// `invoke_agent` per chat trace. It never infers ownership from a
+    /// currently active Run: the caller supplies the explicit Run and the
+    /// writer atomically claims every unit start.
+    ///
+    /// # Errors
+    /// Rejects multiple sessions, content capture, missing source identity,
+    /// calls without a verifiable invocation parent, or invalid evidence.
+    pub fn events(
+        &self,
+        run_id: &str,
+        producer_instance_id: &str,
+    ) -> Result<Vec<EventEnvelope>, String> {
+        if self.diagnostics.content_attributes != 0 {
+            return Err("Copilot OTel 文件启用了内容捕获，显式导入拒绝处理敏感属性 (copilot_content_capture)".into());
+        }
+        let final_calls: Vec<&Call> = self
+            .calls
+            .iter()
+            .filter(|call| call.status != TerminalStatus::Pending)
+            .collect();
+        if final_calls.is_empty() {
+            return Err(
+                "Copilot OTel 文件没有已完成的 chat span，未生成计量事实 (copilot_no_final_chat)"
+                    .into(),
+            );
+        }
+        let sessions: BTreeSet<&str> = final_calls
+            .iter()
+            .map(|call| {
+                call.conversation.as_deref().ok_or(
+                    "Copilot chat span 缺少 gen_ai.conversation.id (copilot_missing_source_session)",
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        if sessions.len() != 1 {
+            return Err(format!(
+                "Copilot OTel 导入一次只接受一个 source session，实际为 {} 个 (copilot_multiple_source_sessions)",
+                sessions.len()
+            ));
+        }
         let source_session = *sessions
             .first()
             .expect("the preceding check proves one source session");
         let anchor = PublicAnchor::derive(COPILOT_SESSION, source_session);
-        let key_scheme = if self.calls.iter().all(|call| call.response.is_some()) {
+        let key_scheme = if final_calls.iter().all(|call| call.response.is_some()) {
             KeyScheme::OtelResponseIdV1
         } else {
             KeyScheme::OtelTraceSpanV1
@@ -305,7 +344,7 @@ impl Parsed {
         let mut owned_units = BTreeSet::new();
         let mut calls_by_span: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
         let mut calls_by_response: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
-        for call in &self.calls {
+        for call in &final_calls {
             let roots: Vec<&Invocation> = self
                 .invocations
                 .iter()
@@ -506,6 +545,9 @@ impl Parsed {
         }
 
         for tool in &self.tools {
+            if tool.status == TerminalStatus::Pending {
+                continue;
+            }
             if tool.conversation.as_deref() != Some(source_session) {
                 return Err(
                     "Copilot execute_tool 的 source session 与所选会话不一致 (copilot_tool_source_session_mismatch)"
@@ -993,8 +1035,11 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
         ..Default::default()
     };
     let mut interactions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut offset = 0u64;
 
-    for (index, line) in raw.lines().enumerate() {
+    for (index, line) in raw.split_inclusive('\n').enumerate() {
+        let line_offset = offset;
+        offset += line.len() as u64;
         if line.trim().is_empty() {
             continue;
         }
@@ -1034,6 +1079,12 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                     Some("execute_tool") => {
                         parsed.diagnostics.tool_spans += 1;
                         if let Some(tool) = parse_tool(&record, attrs) {
+                            if tool.status == TerminalStatus::Pending {
+                                parsed.diagnostics.pending_tools += 1;
+                                if parsed.diagnostics.first_pending_offset.is_none() {
+                                    parsed.diagnostics.first_pending_offset = Some(line_offset);
+                                }
+                            }
                             parsed.tools.push(tool);
                         }
                     }
@@ -1046,6 +1097,12 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                         })?;
                         if let Some(interaction) = &call.interaction {
                             *interactions.entry(interaction.clone()).or_default() += 1;
+                        }
+                        if call.status == TerminalStatus::Pending {
+                            parsed.diagnostics.pending_calls += 1;
+                            if parsed.diagnostics.first_pending_offset.is_none() {
+                                parsed.diagnostics.first_pending_offset = Some(line_offset);
+                            }
                         }
                         parsed.calls.push(call);
                     }

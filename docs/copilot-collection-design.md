@@ -1344,13 +1344,16 @@ writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record iden
 
 ### Phase 5：watcher 与 Skill/Plugin
 
-- `art copilot watch`
-- private cursor
-- persisted unit-to-Run binding
-- public ownership claim
-- pending watermark/re-read recovery
-- hook triggers
-- Plugin packaging
+- [x] `art copilot watch --file <otel> --run <RUN> [--once]`
+- [x] private generation/cursor/pending state
+- [x] session anchor → Run 预登记（显式 `--run`）
+- [x] public ownership claim（复用显式 ingest 的 unit claim）
+- [x] pending watermark：未完成 chat/tool 不发布，cursor 不越过最早 pending 证据
+- [x] 文件轮转检测（generation fingerprint）
+- [ ] hook triggers
+- [ ] Plugin packaging
+
+watcher 每次轮询重新解析当前文件并以公开 identity 幂等写入；私有状态只在提交成功后推进，并在重启后用于恢复 pending 边界。它从不读取当前 active Run 来决定历史归属。
 
 ### Phase 6：Cloud
 
