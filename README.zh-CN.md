@@ -84,14 +84,15 @@ art --version
 
 检查两次运行中是否有一次记录完整。评审运行执行成功，但只有部分覆盖，缺口原因为 `missing_response_records`。
 
-从当前源码构建的 CLI 默认在同一行显示执行状态、覆盖情况与原因。
+从当前源码构建的 CLI 直接运行示例命令就会显示 Pretty 报告。评审运行的覆盖缺口列在状态下方。
 
 ```text
-Run        | id=run_01m9t077rddcfmcdtb0rk6btyv role=review status=succeeded coverage=partial gap=missing_response_records
+! run_01m9t077rddcfmcdtb0rk6btyv  review          succeeded / partial
+  └─ missing_response_records
 ```
 
-如果 `art report task --help` 列出 `--pretty`，可在示例命令末尾加上该选项，按分区阅读终端报告。
-两种文本都只展示有代表性的运行。需要完整结果时，去掉 `--pretty`，在 `art` 后加上 `--json`，其余参数保持不变。
+如果 `art report task --help` 列出 `--compact`，可在命令末尾加上该选项，让 Agent 逐行读取带字段名的摘要。
+两种文本展示相同的代表性运行。需要完整结果时，去掉显式的文本选项，在 `art` 后加上 `--json`，其余参数保持不变。
 如果报告帮助列出 `--minify`，还可以用 `art --json --minify` 将完整报告以单行 JSON 传给脚本或 Agent。
 详见[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
 

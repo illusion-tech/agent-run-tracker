@@ -546,26 +546,30 @@ use the same file, source options and bounds for an authorized import.
 
 ### Reporting & Diagnostics (`art report`)
 
-Use the default Compact text to read a report. Each row has a fixed
-label, a `|` separator and named fields. The spacing helps scanning.
-For terminal presentation append `--pretty` after the report command.
-It groups the same rows, adds status symbols and separates thousands.
-Only Pretty can use ANSI colors, and only on a terminal without
-`NO_COLOR`. Width and redirection never change selection or totals.
+Run a report without format flags for Pretty. It groups rows into
+sections, shows status symbols and separates thousands. An explicit
+`--pretty` gives the same output. Pipes and `NO_COLOR` disable ANSI
+colors while keeping the layout. The CLI never switches formats based
+on the terminal width, destination or caller.
+
+For an agent reading a summary, append `--compact`. Each row has a
+fixed label, a `|` separator and named fields. Both views select the
+same examples in the same order. Only Pretty can use color.
 
 Check the destination and [cache path](../skills/agent-run-tracker/references/reconciliation.md)
 first. Pass any verified `--db <PATH>` to every query. Choose one form.
 
 ```sh
 art --repo "$repo" --data-repo "$data" report task "$task"
-art --repo "$repo" --data-repo "$data" report summary --pretty
+art --repo "$repo" --data-repo "$data" report summary
 art --repo "$repo" --data-repo "$data" report doctor
+art --repo "$repo" --data-repo "$data" report task "$task" --compact
 ```
 
 For a script, CI, every row or an exact field such as `wall_time_ms`,
 request JSON on the first query. Insert `--json` immediately after
-`art`, removing `--pretty` if present. Combining them is a validation
-error (exit 2). Check the [exit code](#5-exit-code-contract) before
+`art`, removing `--compact` or `--pretty` if present. The three flags
+are mutually exclusive (exit 2). Check the [exit code](#5-exit-code-contract) before
 parsing stdout. Rerunning a report reads the data again.
 
 ```sh
@@ -586,7 +590,7 @@ art --json --repo "$repo" --data-repo "$data" report task "$task" --minify
 `report summary` and `report doctor`, `--json --minify` emits the same
 complete JSON object on one line with a final newline. All rows, field
 order, numbers, nulls and whitespace inside strings are preserved.
-Using `--minify` without `--json`, with `--pretty`, or outside `report`
+Using `--minify` without `--json`, with either text flag, or outside `report`
 fails validation (exit 2). Errors go to stderr and leave stdout empty.
 
 Both text views show counts before selecting examples. A shown fraction

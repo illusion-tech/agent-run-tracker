@@ -107,18 +107,19 @@ After installation, the report works offline.
 Check that one of the two runs is complete. The review succeeded but
 its coverage is partial. Look for `missing_response_records`.
 
-In a build from this checkout, the default report puts the status,
-coverage and reason on the same line.
+In a build from this checkout, the same command opens the Pretty view
+by default. The review's coverage gap appears below its status.
 
 ```text
-Run        | id=run_01m9t077rddcfmcdtb0rk6btyv role=review status=succeeded coverage=partial gap=missing_response_records
+! run_01m9t077rddcfmcdtb0rk6btyv  review          succeeded / partial
+  └─ missing_response_records
 ```
 
-If `art report task --help` lists `--pretty`, append it to the sample
-command for a grouped terminal view. Both text views show selected runs.
-For the complete result, use `art --json` with the same arguments, omitting
-`--pretty`. If report help lists `--minify`, use `art --json --minify` to
-send the complete report to a script or agent as a single line of JSON.
+If `art report task --help` lists `--compact`, append it to the command
+for an agent to read the same selected runs as rows of named fields.
+For the complete result, omit any text flag and use `art --json` with
+the same arguments. Where supported, `art --json --minify` sends the
+entire report as one line of JSON.
 See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
 
 ## Connect a project

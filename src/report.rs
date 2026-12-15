@@ -124,11 +124,11 @@ impl Text {
         if self.omitted {
             if self.pretty {
                 self.lines.push(format!(
-                    "\n{}  replace --pretty with --json",
+                    "\n{}  add --json after art (omit --pretty if set)",
                     self.paint(CYAN, "→ Full details")
                 ));
             } else {
-                self.row("Details", "insert --json immediately after art");
+                self.row("Details", "replace --compact with --json");
             }
         }
         self.lines.push(String::new());

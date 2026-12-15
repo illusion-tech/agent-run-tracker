@@ -94,7 +94,10 @@ fn sync_and_reports_distinguish_unknown_zero_and_positive_rework() {
     let unknown = sync("1", &["--task", "gh:illusion-tech/demo#1"]);
     assert_eq!(unknown.get("review_rework_rounds"), Some(&Value::Null));
     assert_eq!(unknown.get("first_review_passed"), Some(&Value::Null));
-    let task = art(&root, &["report", "task", "gh:illusion-tech/demo#1"]);
+    let task = art(
+        &root,
+        &["report", "task", "gh:illusion-tech/demo#1", "--compact"],
+    );
     assert!(task.contains("observed_rounds=n/a"), "{task}");
     let zero = sync(
         "2",
@@ -138,12 +141,12 @@ fn sync_and_reports_distinguish_unknown_zero_and_positive_rework() {
             {"repo": "demo", "pr_number": 1, "task_id": "gh:illusion-tech/demo#1"}
         ])
     );
-    let gaps = art(&root, &["report", "doctor"]);
+    let gaps = art(&root, &["report", "doctor", "--compact"]);
     assert!(
         gaps.contains("demo#1") && gaps.contains("review_rework_rounds"),
         "{gaps}"
     );
-    let counts = art(&root, &["report", "summary"]);
+    let counts = art(&root, &["report", "summary", "--compact"]);
     assert!(
         counts.contains("zero_round_prs=1") && counts.contains("unknown_prs=1"),
         "{counts}"

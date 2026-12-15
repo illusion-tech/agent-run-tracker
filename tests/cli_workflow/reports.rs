@@ -51,9 +51,13 @@ fn views(d: &Path, kind: &str) -> (Value, String, String) {
     if kind == "task" {
         args.push(TASK);
     }
-    let compact = output(d, &args);
-    args.push("--pretty");
     let pretty = output(d, &args);
+    assert!(pretty.starts_with("ART  /  "), "{args:?} {pretty}");
+    args.push("--pretty");
+    assert_eq!(pretty, output(d, &args));
+    args.pop();
+    args.push("--compact");
+    let compact = output(d, &args);
     args.pop();
     args.insert(0, "--json");
     let full = output(d, &args);
@@ -164,11 +168,11 @@ fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
         put(&d, &id, &text);
         if i == 1 || i == 2 {
             let (_, c, p) = views(&d, "task");
-            assert_eq!(c.contains("insert --json"), i == 2);
-            assert_eq!(p.contains("replace --pretty with --json"), i == 2);
+            assert_eq!(c.contains("replace --compact with --json"), i == 2);
+            assert_eq!(p.contains("add --json after art"), i == 2);
             let (_, c, p) = views(&d, "doctor");
-            assert_eq!(c.contains("insert --json"), i == 2);
-            assert_eq!(p.contains("replace --pretty with --json"), i == 2);
+            assert_eq!(c.contains("replace --compact with --json"), i == 2);
+            assert_eq!(p.contains("add --json after art"), i == 2);
         }
     }
     let (j, c, p) = views(&d, "task");
@@ -243,6 +247,27 @@ fn minified_reports_keep_string_contents_and_accept_both_flag_positions() {
 }
 
 #[test]
+fn compact_is_explicit_and_conflicts_with_pretty_at_every_report_level() {
+    let d = fixture();
+    let compact = output(&d, &["report", "--compact", "summary"]);
+    assert_eq!(compact, output(&d, &["report", "summary", "--compact"]));
+    assert_ne!(compact, output(&d, &["report", "summary"]));
+    assert!(output(&d, &["report", "--help"]).contains("--compact"));
+    assert!(!output(&d, &["run", "list", "--help"]).contains("--compact"));
+    for args in [
+        &["report", "--compact", "summary", "--pretty"][..],
+        &["report", "--pretty", "doctor", "--compact"],
+        &["report", "task", TASK, "--compact", "--pretty"],
+        &["report", "summary", "--compact", "--minify"],
+        &["run", "list", "--compact"],
+    ] {
+        let out = cli(&d, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+    }
+}
+
+#[test]
 fn report_format_flags_are_scoped_and_errors_stay_on_stderr() {
     let d = fixture();
     for args in [
@@ -250,6 +275,11 @@ fn report_format_flags_are_scoped_and_errors_stay_on_stderr() {
         &["report", "--pretty", "doctor", "--json"],
         &["report", "task", TASK, "--pretty", "--json"],
         &["--json", "run", "list", "--pretty"],
+        &["--json", "run", "list", "--compact"],
+        &["--json", "report", "summary", "--compact"],
+        &["report", "--compact", "task", TASK, "--json"],
+        &["report", "doctor", "--compact", "--json"],
+        &["--json", "--minify", "report", "--compact", "summary"],
         &["--json", "--minify", "report", "summary", "--pretty"],
         &["report", "--pretty", "doctor", "--minify", "--json"],
         &["--json", "report", "task", "invalid", "--minify"],
