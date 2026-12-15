@@ -604,7 +604,11 @@ expectations even on exit 0.
 - **Task** shows up to three Runs, prioritizing failures, cancellations,
   aborts and incomplete evidence. Distinct, rare problems get preference
   over repeated examples. Each row keeps its full ID, role, status,
-  effective coverage and gap. Repeated warnings show representatives.
+  effective coverage and gap. Each displayed Run with a gap counts toward
+  the warnings shown. If a gap reason appears only on omitted Runs, a
+  separate warning gives one representative Run ID and the number of
+  Runs with that reason. It counts as one displayed warning. Other
+  coverage warnings are grouped independently.
   Check `uncertain_coverage` and `coverage_warnings` independently.
   The fraction `complete_runs / total_runs` measures Run coverage only.
   Under each work item a shared Run counts whole. In JSON `shared_runs`
