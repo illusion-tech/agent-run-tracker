@@ -26,6 +26,9 @@ attempts in the numerator. Read whole-cohort results directly instead of
 adding task rows. Report lower bounds, unknown outcomes and unallocated
 shared work. A merged PR alone cannot confirm independent acceptance.
 Do not request more Run details to infer missing repair or retry links.
+If `links` is available, read `report links "$task"` for explicit evidence.
+For authorized capture follow [record a verified link](references/reconciliation.md#record-a-verified-link).
+Keep linked subtotals separate from whole-task costs.
 If `art report --help` lists `--minify`, prefer `--json --minify` when
 reading a full report into context. The entire JSON object fits on one line.
 Installing this Skill grants no permission to record or

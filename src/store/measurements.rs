@@ -31,6 +31,8 @@ pub enum RecordKind {
 }
 
 pub(super) struct Measurement {
+    pub request_id: String,
+    pub splittable: bool,
     pub model: Option<ModelId>,
     pub effort: String,
     pub kind: RecordKind,
@@ -140,10 +142,16 @@ impl TelemetryDb {
                 };
                 let api = run_api_duration_ms.map(|ms| ApiReading {
                     stream: anchor.map(|a| format!("{source}\u{1f}{a}")),
-                    unit: request_id,
+                    unit: request_id.clone(),
                     ms,
                 });
                 Ok(Measurement {
+                    request_id,
+                    splittable: names_request
+                        && kind == RecordKind::Request
+                        && scope == "run_self"
+                        && metric_mode == "delta"
+                        && !missing_baseline,
                     model,
                     effort,
                     kind,

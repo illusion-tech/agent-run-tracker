@@ -125,6 +125,9 @@ of `report task` to see token use by role and reported Run wall times.
 Choose `--by status`, `--by harness` or `--by model` for another view.
 See [work item breakdown](docs/cli-design.md#work-item-breakdown) for
 clock checks, attribution limits and observed review rounds.
+If `links` is available, use `report links` to verify explicitly recorded
+[repair and retry scopes](docs/cli-design.md#repair-and-retry-evidence).
+The breakdown counts overlapping requests once in the linked union.
 See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
 
 If `art report --help` lists `compare`, try the [example cohort](examples/cohort.json)

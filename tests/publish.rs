@@ -340,6 +340,72 @@ fn failed_after_push(result: Result<Report, PublishError>) -> (String, Report) {
     }
 }
 
+#[test]
+fn task_links_publish_with_their_evidence_and_cannot_be_rewritten() {
+    let repo = Repo::new("publish-links");
+    let previous = repo.ended_run(1, &[1]);
+    let target = repo.ended_run(2, &[1]);
+    let mut batch = serde_json::json!({"schema_version":1,"repo":"demo","task_id":task(1),"links":[
+        {"id":"1","kind":"retry","source":{"kind":"local_record","id":"50"},
+        "run":target,"previous_run":previous,"scope":{"kind":"run"}}]});
+    let apply = |v: &serde_json::Value| {
+        agent_run_tracker::store::links::sync_links(
+            &repo.data,
+            "demo",
+            v.to_string().as_bytes(),
+            false,
+            None,
+        )
+        .unwrap();
+    };
+    apply(&batch);
+    let mut forge = FakeForge::default();
+    let mut request = repo.request(Unit::Run(target.to_owned()), Via::Push);
+    request.dry_run = true;
+    assert!(
+        publish(&request, &mut forge)
+            .unwrap()
+            .files
+            .iter()
+            .all(|f| f.kind == FileKind::Run)
+    );
+    request.unit = Unit::Task(task(1));
+    let preview = publish(&request, &mut forge).unwrap();
+    assert!(
+        preview
+            .files
+            .iter()
+            .any(|f| f.kind == FileKind::Links && f.status == FileStatus::Added)
+    );
+    request.dry_run = false;
+    let initial = publish(&request, &mut forge).unwrap().commit.unwrap();
+    let file = repo
+        .data
+        .join("data/v1/repos/demo/tasks/0000-0999/links-1.json");
+    let saved = fs::read(&file).unwrap();
+    batch["decisions"] = serde_json::json!([{"link_id":"1","source":{"kind":"check_run","id":"91"},"result":"accepted"}]);
+    apply(&batch);
+    git(&repo.data, &["add", "data"]);
+    assert!(
+        agent_run_tracker::baseline::check_against_base(&repo.data, &initial)
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    let next = publish(&request, &mut forge).unwrap().commit.unwrap();
+    fs::write(&file, saved).unwrap();
+    git(&repo.data, &["add", "data"]);
+    let check = agent_run_tracker::baseline::check_against_base(&repo.data, &next).unwrap();
+    assert!(
+        check
+            .violations
+            .iter()
+            .any(|v| v.contains("link_record_rewritten"))
+    );
+    assert!(validation(publish(&request, &mut forge)).contains("link_record_rewritten"));
+    assert_eq!(git(&repo.remote, &["rev-parse", "main"]).trim(), next);
+}
+
 /// A work item publishes every Run that links it, shared Runs included,
 /// with its PR and task records and nothing else; the working tree stays as
 /// it was, and publishing the same files again publishes nothing.

@@ -282,6 +282,20 @@ impl TelemetryDb {
         if mixed_basis {
             all.warnings.insert("token_basis_mismatch");
         }
+        let mut links = self
+            .conn
+            .prepare("SELECT task_id FROM task_links")
+            .map_err(|e| e.to_string())?;
+        let mut has_links = false;
+        for task in links
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+        {
+            if tasks.contains_key(task.map_err(|e| e.to_string())?.as_str()) {
+                has_links = true;
+                break;
+            }
+        }
         all.finish(mixed_rules);
         let groups = cohort
             .groups
@@ -308,7 +322,11 @@ impl TelemetryDb {
             warnings,
             repair_tokens: None,
             retry_tokens: None,
-            rework_retry_evidence: "no_links_in_run_details",
+            rework_retry_evidence: if has_links {
+                "task_links_not_aggregated"
+            } else {
+                "no_links_in_run_details"
+            },
             unavailable: [
                 "repair_time",
                 "retry_time",

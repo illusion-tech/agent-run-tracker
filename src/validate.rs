@@ -254,6 +254,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     }
 
     // 校验 data/v1 下的 prs/**/*.json 与 tasks/**/*.json
+    let mut linked = std::collections::BTreeSet::new();
     for file in sources.records {
         report.files_checked += 1;
         let content = fs::read_to_string(&file)
@@ -267,7 +268,16 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 continue;
             }
         };
-        if is_pr_source(&file, &raw_val) {
+        if crate::store::links::is_source(&file, &raw_val) {
+            // Parse the original bytes with deny_unknown_fields at every level.
+            // Never forward an unknown field, supplied value or serde diagnostic.
+            match crate::store::links::source_key(&mut layout, root, &file, content.as_bytes()) {
+                Ok(key) => {
+                    linked.insert(key);
+                }
+                Err(code) => report.errors.push(code.to_owned()),
+            }
+        } else if is_pr_source(&file, &raw_val) {
             if let Err(violations) = check_raw_public_pr_json(&raw_val) {
                 for v in violations {
                     report.errors.push(format!(
@@ -331,6 +341,14 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     .errors
                     .push(format!("{}: Task 记录类型校验失败: {err}", file.display())),
             }
+        }
+    }
+    for key in linked {
+        let mut db = crate::store::TelemetryDb::open_in_memory()?;
+        if db.load_repo_dir(&repos_dir.join(key)).is_err() {
+            report.errors.push("invalid_link_evidence".into());
+        } else if let Err(code) = db.validate_links() {
+            report.errors.push(code.into());
         }
     }
     work_items.finish(&mut report);

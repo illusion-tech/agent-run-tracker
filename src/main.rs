@@ -72,6 +72,7 @@ struct GlobalOpts {
 
 #[derive(Debug)]
 enum CliError {
+    Links(&'static str),
     Runtime(String),
     Validation(String),
     /// A failure with what was done before it, such as a publication that
@@ -746,6 +747,16 @@ enum IngestCommand {
 
 #[derive(Subcommand)]
 enum SyncCommand {
+    /// 仅离线合并明确的修复、重试和验收关联。预览不会写入数据仓。
+    Links {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        /// 确认上次预览的结果摘要。证据变化时拒绝写入。
+        #[arg(long, conflicts_with = "dry_run")]
+        expect: Option<String>,
+    },
     /// 对齐最终入队 PR 提交序列与合入 main 后的提交序列，写入 `prs/<bucket>/pr-<n>.json`。
     Pr {
         #[arg(long)]
@@ -790,6 +801,16 @@ enum SyncCommand {
 
 #[derive(Subcommand)]
 enum ReportCommand {
+    /// 核对已关联的小计和依据。仅指定 Run 时展开可选请求引用。
+    Links {
+        task_id: String,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        same_clock: bool,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// 输出单个 Task 的全景报告（质量 / 投入 / 耗时 / 覆盖率）。
     Task {
         task_id: String,
@@ -874,7 +895,7 @@ fn private_report_action() -> Option<&'static str> {
     let mut value = false;
     let mut fallback = None;
     for arg in env::args_os().skip_while(|arg| arg != "report").skip(1) {
-        if let Some(action) = ["runs", "breakdown", "compare"]
+        if let Some(action) = ["runs", "breakdown", "compare", "links"]
             .into_iter()
             .find(|&a| arg == a)
         {
@@ -921,6 +942,9 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
         let scoped = match action {
             ReportCommand::Runs {
                 task_id, run, db, ..
+            }
+            | ReportCommand::Links {
+                task_id, run, db, ..
             } => Some((parse_work_item(task_id).is_err(), db, run.as_deref())),
             ReportCommand::Breakdown { task_id, db, .. } => {
                 Some((parse_work_item(task_id).is_err(), db, None))
@@ -965,6 +989,22 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
 fn main() -> ExitCode {
     let cli = match Cli::try_parse().and_then(check_report_flags) {
         Ok(cli) => cli,
+        Err(err)
+            if err.use_stderr()
+                && env::args_os()
+                    .skip_while(|arg| arg != "sync")
+                    .any(|arg| arg == "links") =>
+        {
+            if env::args_os().any(|arg| arg == "--json") {
+                eprintln!(
+                    "{}",
+                    json!({"ok":false,"kind":"validation","error":"invalid_arguments"})
+                );
+            } else {
+                eprintln!("invalid_arguments: art sync links --help");
+            }
+            return ExitCode::from(2);
+        }
         Err(err) if err.use_stderr() && private_ingest_args() => {
             // Clap diagnostics can quote a private session ID, path or argument.
             if env::args_os().any(|arg| arg == "--json") {
@@ -1004,6 +1044,13 @@ fn main() -> ExitCode {
     };
     let json_mode = cli.json;
     let private_error = match &cli.command {
+        Commands::Sync {
+            action: SyncCommand::Links { .. },
+        }
+        | Commands::Report {
+            action: ReportCommand::Links { .. },
+            ..
+        } => Some("links_failed"),
         Commands::Report {
             action: ReportCommand::Runs { .. },
             ..
@@ -1020,6 +1067,10 @@ fn main() -> ExitCode {
     };
     // This also covers failures before dispatch, such as a broken config.
     let result = execute(cli).map_err(|err| match (private_error, err) {
+        (_, CliError::Links(code)) => match code {
+            "read_failed" | "write_conflict" => CliError::Runtime(code.into()),
+            _ => CliError::Validation(code.into()),
+        },
         (Some("compare_query_failed"), CliError::Validation(code)) => {
             // Only these static diagnostics may cross the redaction boundary.
             match code.as_str() {
@@ -1045,6 +1096,7 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+        Err(CliError::Links(_)) => unreachable!("mapped above"),
         Err(CliError::Validation(msg)) => {
             if json_mode {
                 eprintln!(
@@ -2893,6 +2945,48 @@ fn handle_sync(
     )?;
 
     match action {
+        SyncCommand::Links {
+            file,
+            dry_run,
+            expect,
+        } => {
+            use std::io::Read;
+            const LIMIT: u64 = 8 * 1024 * 1024;
+            if !fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+                return Err(CliError::Links("invalid_batch_file"));
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(file)
+                .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
+                .map_err(|_| CliError::Links("read_failed"))?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(CliError::Links("batch_too_large"));
+            }
+            let result = agent_run_tracker::store::links::sync_links(
+                &data_repo,
+                &repo,
+                &bytes,
+                dry_run,
+                expect.as_deref(),
+            )
+            .map_err(CliError::Links)?;
+            if cli.json {
+                println!("{}", json!(result));
+            } else {
+                println!(
+                    "{}  added={} duplicates={} preview={}",
+                    if dry_run { "Preview" } else { "Synced" },
+                    result.added,
+                    result.duplicates,
+                    result.preview
+                );
+                print!(
+                    "{}",
+                    report::Text::new(false).linked_summary(&result.linked)
+                );
+            }
+            Ok(())
+        }
         SyncCommand::Pr {
             pr,
             git_repo,
@@ -2981,7 +3075,8 @@ fn handle_sync(
                 .unwrap_or_else(|| data_repo.join(".cache").join("telemetry.db"));
             // rebuild 返回最终缓存路径。必须在删除旧文件前核验，数据仓只是输入。
             require_utf8_path(&db_path, "SQLite 缓存")?;
-            let (_, ingested) = load_db_for_query(&data_repo, &repo, Some(&db_path), cfg)?;
+            let mut store = query_store(Some(&db_path), cfg)?;
+            let ingested = store.rebuild_repo_dir(&repos_dir(&data_repo).join(&repo))?;
             if cli.json {
                 println!(
                     "{}",
@@ -3033,6 +3128,21 @@ fn handle_report(
     let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
 
     match action {
+        ReportCommand::Links {
+            task_id,
+            run,
+            same_clock,
+            db,
+        } => {
+            let repo = repo_key(&repos_dir(&data_repo), &repo)?;
+            check_dataset(&data_repo, &repo, std::slice::from_ref(&task_id))
+                .map_err(|_| CliError::Links("wrong_task"))?;
+            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
+            let result = store
+                .report_links(&task_id, run.as_deref(), same_clock)
+                .map_err(CliError::Links)?;
+            output.print(&result, report::Text::links)
+        }
         ReportCommand::Task { task_id, db } => {
             parse_work_item(&task_id).map_err(CliError::Validation)?;
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;

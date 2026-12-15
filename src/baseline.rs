@@ -195,6 +195,16 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
                     ));
                 }
             }
+            _ if crate::store::links::named(std::path::Path::new(path)) => {
+                let base = git(
+                    &top,
+                    &["cat-file", "--filters", &format!("{base_oid}:{path}")],
+                )?;
+                let current = fs::read(top.join(path)).map_err(|_| "links_read_failed")?;
+                if !crate::store::links::extends(&base, &current) {
+                    violations.push("link_record_rewritten".into());
+                }
+            }
             // `sync pr` and `sync task` update records in place.
             _ => {}
         }

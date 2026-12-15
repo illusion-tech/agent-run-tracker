@@ -313,6 +313,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
   random bits. A first digit above `7` would exceed 128 bits and is rejected.
 - `art validate [DATA_REPO] [--base <REV>]` — validates all JSONL/JSON records under the target data repository for schema compliance, Run ID syntax, redaction rules, global `ingest_event_id` uniqueness, a registered harness in each Run's `run_started` (`unregistered_harness`, [Harness and Model Registries](registry.md)), and the work items of each dataset ([Work items](#work-items)).
   - `--base <REV>` then compares the data repository with the Git commit that `<REV>` names, the append-only rule of [Run files](architecture.md#61-principles) where a data repository receives commits. Every Run file under `data/v1` that the commit holds must still be at its path and begin with the records the commit held (`run_record_rewritten`, `run_file_removed`); every PR or task record it holds must still be at its path (`record_file_removed`), while its content may change, since `sync pr` and `sync task` rewrite records in place. The declaration of the datasets decides what the data repository accepts, so adding, editing or removing `data/v1/datasets.json` is no appended data (`datasets_changed`); the same content with other line ends is unchanged. Files the commit does not hold are subject to the full validation only.
+  - Work item link files also retain every normalized claim, decision and revocation held by the base. Loss or replacement fails with `link_record_rewritten`.
   - The working tree is compared through the index, as `git diff-index` does, so a check before committing sees what would be committed: a file left on disk but no longer tracked counts as removed. The baseline content is read as a checkout writes it (`git cat-file --filters`), so content filters apply to both sides. Line ends are compared as records are read: the CR before an LF belongs to no record, so a file that the writer extends with LF after a CRLF checkout, or whose line ends Git converted, still holds its records, while a changed or removed record fails in either line end. Only regular files whose names end in `.jsonl` or `.json` are held, as the full validation reads only those.
   - Violations are listed with the errors of the full validation and fail with exit code `2`; `--json` adds `base`, the full object name of the commit. A revision that names no commit, a data root outside a Git working tree or a Git failure is a runtime error with exit code `1`, never a pass. Data repository CI passes the base commit of the pull request or merge group.
 
@@ -588,7 +589,7 @@ art --json --repo "$repo" --data-repo "$data" report task "$task" --minify
 ```
 
 `--json` alone keeps the original indentation. On `report task`,
-`report runs`, `report breakdown`, `report compare`, `report summary` and `report doctor`, `--json --minify`
+`report runs`, `report links`, `report breakdown`, `report compare`, `report summary` and `report doctor`, `--json --minify`
 emits the same complete JSON object on one line with a final newline. All rows, field
 order, numbers, nulls and whitespace inside strings are preserved.
 Using `--minify` without `--json`, with either text flag, or outside `report`
@@ -698,12 +699,11 @@ return the same object. There is no per-Run list or raw transcript here.
   Run wall time to models. Tree records can overlap descendants.
 - `pr_rework` keeps the PR counts and observed rounds defined above, even
   with no Runs. Check the provenance of historical zero counts before
-  interpreting them. No evidence links repairs to rounds or retries to
-  prior attempts. `pr_rework.rework_tokens`, `pr_rework.rework_wall_ms`,
-  `retry_tokens` and `retry_wall_ms` stay null. The field
-  `rework_retry_evidence` is `no_links_in_run_details`. Further Run queries
-  cannot supply these missing links. Neither a failed Run nor
-  a later successful one proves the cost of retrying or fixing a review.
+  interpreting them. Without explicit evidence, `rework_retry_evidence`
+  is `no_links_in_run_details`. When present, [linked subtotals](#repair-and-retry-evidence)
+  cover the named scopes. Complete attribution remains unproven, so
+  `pr_rework.rework_tokens`, `pr_rework.rework_wall_ms`, `retry_tokens`
+  and `retry_wall_ms` stay null.
 
 | Field under `timing` | Meaning in milliseconds unless noted |
 | --- | --- |
@@ -727,6 +727,130 @@ stderr and leave stdout empty. For full warnings use `report task --json`
 with the task ID. For the underlying direct and tree evidence see
 [Run details](#run-details-within-a-work-item). A new invocation can see
 later evidence.
+
+#### Repair and retry evidence
+
+Ordinary Runs need no extra step. A verified review, a retry and an
+acceptance decision are separate claims. Keep them only with permission.
+Do not infer them from a role, a failed Run, commit mappings, a merge,
+nearby timestamps or a shared task ID. ART verifies local identities,
+scope and consistency offline. The person or agent supplying a source ID
+must independently verify what that source says.
+
+```sh
+art --repo "$repo" --data-repo "$data" report links "$task"
+art --repo "$repo" --data-repo "$data" --json --minify report links "$task" --run "$run"
+art --repo "$repo" --data-repo "$data" --json sync links --file batch.json --dry-run
+art --repo "$repo" --data-repo "$data" sync links --file batch.json --expect "$preview"
+art --repo "$repo" --data-repo "$data" report breakdown "$task" --compact
+```
+
+Use the exact `preview` value from the dry run. A direct write without
+`--expect` is also supported. A preview writes no data or cache. A changed
+result fails confirmation with `preview_changed`. Keep the batch outside
+the data tree. Use a regular local JSON file up to 8 MiB.
+
+This synthetic batch links an entire repair Run to the first verified
+revision round on PR 7. Replace the identities with locally verified ones.
+The data repository must already declare the dataset, contain the ended
+Run with this work item, and have a PR record linking it to the same task.
+
+```json
+{
+  "schema_version": 1,
+  "repo": "demo",
+  "task_id": "gh:example/widget#42",
+  "links": [{
+    "id": "101",
+    "kind": "repair",
+    "run": "run_01m9t077rddcfmcdtb0r000003",
+    "source": {"kind":"github_review","pr":7,"round":1,"id":"7001"},
+    "scope": {"kind":"run"}
+  }],
+  "decisions": [{
+    "link_id": "101",
+    "source": {"kind":"check_run","id":"8012"},
+    "result": "accepted"
+  }]
+}
+```
+
+- Link and evidence IDs are positive decimal strings of at most 19
+  digits without leading zeros. Assign a stable link ID within the task.
+  Source IDs refer to independently checkable records within their source
+  and project. No URLs, free text, paths, raw messages or authored usage.
+- A `github_review` requires a positive PR number and a verified positive
+  round. The same review ID must name the same PR and round. Unknown PR
+  totals remain unknown, even with one verified link. Known totals must
+  cover the round. Fix historical default zeros from evidence first.
+  For an independent review without a PR, use
+  `{"kind":"independent_review","run":"<review-run>","id":"7002"}`.
+  This needs a different ended review Run on the task and adds no PR round.
+- A `retry` requires `previous_run` on the same work item and a source
+  `{"kind":"local_record","id":"1002"}`. The named predecessor may be
+  one of several attempts. Self references and cycles across batches fail.
+  No PR is required. The old attempt retains its own status and cost.
+- `decisions` can be supplied later. Each binds one link to a `check_run`
+  or `local_record` and an `accepted` or `rejected` result. Conflicting
+  outcomes for the same source and link fail. Different sources can
+  disagree, reported as `conflict`. No decision means `unknown`. A decision
+  changes neither measured effort nor the work item's acceptance status.
+
+**Scope.** Use `{"kind":"run"}` only when the whole Run belongs to the
+claim. For a mixed Run, query `report links` with its full `--run` ID.
+Only that view returns the candidate records and expands selected
+references. The task-wide subtotal still covers the entire work item.
+Select only independently verified requests by copying complete
+`reference` values into `{"kind":"requests","refs":["q_…"]}`.
+A null reference and a reason identify an ineligible record. ART requires
+an individually named direct delta request with an exact token total.
+Cumulative snapshots, summaries and tree records cannot be split, even
+when an adjacent difference is known. When intent is known but the
+boundary is not, use `{"kind":"unmeasured"}`. Leave the link out entirely
+when intent is uncertain.
+
+**Reading the result.** `linked` is omitted from breakdowns without a
+record. Otherwise read `repair`, `retry`, `both` (intersection) and `union`
+(deduplicated). One request can answer both questions. A proven empty
+intersection has zero tokens. An absent category has unknown tokens.
+`tokens` or `wall_ms` is exact for the named scope only. Its
+`observed_tokens` or `observed_wall_ms` holds a proven lower bound when
+available instead. Missing evidence stays null. Check `reasons`,
+`unmeasured_links` and `stale`. Shared Runs and tree summaries cannot be
+charged as exclusive direct work. A complete selection of known requests
+does not establish that a transcript is exhaustive. For example, selecting
+200 + 150 tokens as repair and 150 + 250 as retry proves 600 unique tokens.
+If the transcript can omit calls, selecting that whole Run proves only
+a floor of 600.
+
+Count cumulative time once per distinct whole Run with consistent times.
+Request latency, token proportions and gaps never allocate Run duration.
+`union_ms` is the time covered by trusted intervals. For multiple Runs
+both reports need `--same-clock` to establish comparability. Two nested
+Runs lasting 80 and 60 seconds can accumulate 140 seconds while covering
+80. None of these subtotals increases the task total. `report compare`
+does not sum the linked amounts across tasks.
+
+**Correction and sharing.** A batch appends normalized claims to
+`tasks/<thousand-bucket>/links-<number>.json`. Repeating identical facts
+is a no-op. Mismatched IDs, source conflicts or missing references reject
+the whole batch. No silent replacement or automatic publication occurs.
+ART binds the selected evidence at write time. Unrelated requests do not
+change a partial binding. A missing or changed selected record makes a
+claim stale. Reports withhold its amount. Validation, explicit cache
+rebuild and publication reject unresolved stale evidence. To retire a
+claim, submit `revocations` with a `link_id` and its exact `binding` from
+`report links` JSON, using the same dataset and task headers. Supply a
+new ID for the correction. The old record and decisions stay auditable.
+Do not include ART-generated bindings in new links.
+
+Upgrade readers, validators and publishers before sharing the first file.
+Older versions can reject or skip it. No backfill is required. Review
+`publish --task … --dry-run` for the `links` file and every affected Run.
+`publish --run` selects no task links. Authorization to save locally does
+not grant permission to publish. For reproducible synthetic cases run
+`cargo test --test cli_workflow reports::links` and
+`cargo test --test publish task_links` from the source checkout.
 
 #### Comparing work items
 

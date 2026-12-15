@@ -57,7 +57,9 @@ impl Text {
             self.lines.push(String::new());
         }
         self.rework(&b.pr_rework.rounds);
-        if self.pretty {
+        if let Some(totals) = &b.linked {
+            self.linked_rows(totals);
+        } else if self.pretty {
             self.row(
                 "Rework / retry",
                 "costs unknown  ·  no repair or retry links in Run details",
@@ -91,7 +93,7 @@ impl Text {
         self.finish()
     }
 
-    fn amount(&self, name: &str, exact: Option<u64>, lower: Option<u64>) -> String {
+    pub(super) fn amount(&self, name: &str, exact: Option<u64>, lower: Option<u64>) -> String {
         if self.pretty {
             match (exact, lower) {
                 (Some(n), _) => self.number(n),

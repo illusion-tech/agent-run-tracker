@@ -2,7 +2,7 @@
 //! The model view counts records, never Runs or milliseconds.
 
 mod groups;
-mod timing;
+pub(super) mod timing;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +36,8 @@ pub struct Breakdown {
     pub retry_tokens: Option<u64>,
     pub retry_wall_ms: Option<u64>,
     pub rework_retry_evidence: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked: Option<super::links::Totals>,
     pub warnings: BTreeSet<String>,
 }
 
@@ -149,6 +151,9 @@ impl TelemetryDb {
             }
             observations.observe(by, run, record)
         })?;
+        let linked = self
+            .link_totals(task_id, same_clock)
+            .map_err(str::to_owned)?;
         tx.commit().map_err(|err| err.to_string())?;
         for message in coverage.warnings {
             if let Some((code, _)) = message.split_once(':') {
@@ -185,7 +190,10 @@ impl TelemetryDb {
             },
             retry_tokens: None,
             retry_wall_ms: None,
-            rework_retry_evidence: "no_links_in_run_details",
+            rework_retry_evidence: linked
+                .as_ref()
+                .map_or("no_links_in_run_details", super::links::Totals::state),
+            linked,
             warnings,
         })
     }
