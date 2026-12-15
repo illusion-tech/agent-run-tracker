@@ -83,6 +83,13 @@ art --json --repo "$repo" --data-repo "$data" report summary
 art --json --repo "$repo" --data-repo "$data" report doctor
 ```
 
+When sending the full report to an agent, check `art report --help`.
+If it lists `--minify`, add it to the chosen JSON query on the first call,
+for example `art --json --minify --repo "$repo" --data-repo "$data" report task "$task"`.
+This form removes indentation and keeps all rows and warnings in one JSON
+object. Keep any verified `--db "$cache"`. Older builds can use plain `--json`.
+Use `--minify` only for reports and omit `--pretty` in either JSON form.
+
 Check the exit code before parsing stdout. Even on exit 0 inspect
 `completeness_gaps`, `unresolved_commits`, `missing_rework_rounds` and
 `unregistered_models` in the doctor report. A second query reads the

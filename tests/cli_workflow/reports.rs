@@ -57,7 +57,13 @@ fn views(d: &Path, kind: &str) -> (Value, String, String) {
     args.pop();
     args.insert(0, "--json");
     let full = output(d, &args);
-    let value = serde_json::from_str(&full).unwrap();
+    assert!(full.starts_with("{\n  \""), "{kind} lost JSON indentation");
+    let value: Value = serde_json::from_str(&full).unwrap();
+    args.insert(1, "--minify");
+    let single = output(d, &args);
+    assert_eq!(single.lines().count(), 1, "{kind}");
+    assert!(single.ends_with("}\n"), "{kind}");
+    assert_eq!(serde_json::from_str::<Value>(&single).unwrap(), value);
     (value, compact, pretty)
 }
 
@@ -194,6 +200,49 @@ fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
 }
 
 #[test]
+fn minified_reports_keep_string_contents_and_accept_both_flag_positions() {
+    let d = fixture();
+    put(&d, IMPL, &sample(IMPL));
+    let reason = "two  spaces, \"quoted\" \\ path\nnext line";
+    let review = sample(REVIEW).replace(
+        r#""missing_response_records""#,
+        &serde_json::to_string(reason).unwrap(),
+    );
+    put(&d, REVIEW, &review);
+    let single = output(&d, &["--json", "--minify", "report", "task", TASK]);
+    assert_eq!(single.lines().count(), 1);
+    assert!(single.contains(&format!("\"task_id\":\"{TASK}\"")));
+    let value: Value = serde_json::from_str(&single).unwrap();
+    let row = value["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == REVIEW)
+        .unwrap();
+    assert_eq!(row["gap_reason"], reason);
+    for args in [
+        ["report", "task", TASK, "--minify", "--json"],
+        ["report", "--minify", "task", TASK, "--json"],
+        ["--minify", "report", "task", TASK, "--json"],
+        ["--json", "report", "task", TASK, "--minify"],
+    ] {
+        assert_eq!(single, output(&d, &args), "{args:?}");
+    }
+    for args in [
+        &["--minify", "report", "summary"][..],
+        &["report", "doctor", "--minify"],
+        &["report", "--minify", "task", TASK, "--pretty"],
+        &["report", "--pretty", "task", TASK, "--minify"],
+    ] {
+        let out = cli(&d, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+    }
+    assert!(!output(&d, &["run", "list", "--help"]).contains("--minify"));
+    assert!(output(&d, &["report", "task", "--help"]).contains("--minify"));
+}
+
+#[test]
 fn report_format_flags_are_scoped_and_errors_stay_on_stderr() {
     let d = fixture();
     for args in [
@@ -201,6 +250,12 @@ fn report_format_flags_are_scoped_and_errors_stay_on_stderr() {
         &["report", "--pretty", "doctor", "--json"],
         &["report", "task", TASK, "--pretty", "--json"],
         &["--json", "run", "list", "--pretty"],
+        &["--json", "--minify", "report", "summary", "--pretty"],
+        &["report", "--pretty", "doctor", "--minify", "--json"],
+        &["--json", "report", "task", "invalid", "--minify"],
+        &["--json", "--minify", "new-id"],
+        &["--json", "run", "list", "--minify"],
+        &["--json", "--minify", "init", "--data-repo", "."],
         &["--json", "report", "task", "invalid"],
     ] {
         let out = cli(&d, args);
@@ -215,11 +270,39 @@ fn report_format_flags_are_scoped_and_errors_stay_on_stderr() {
         output(&d, &["report", "--pretty", "summary"]),
         output(&d, &["--quiet", "report", "summary", "--pretty"])
     );
-    let out = cli(&d, &["--json", "report", "doctor", "--db", "."]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&out.stderr).unwrap()["kind"],
-        "runtime"
+    assert!(!d.join("config.json").exists());
+    let out = cli(
+        &d,
+        &[
+            "--json",
+            "--minify",
+            "ingest",
+            "locate",
+            "--source",
+            "codex",
+            "--harness",
+            "openai/codex/desktop",
+            "--source-anchor",
+            "synthetic-anchor",
+            "--sessions-root",
+            ".",
+        ],
     );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["status"], "invalid_arguments");
+    assert!(!error.to_string().contains("synthetic-anchor"));
+    for args in [
+        &["--json", "report", "doctor", "--db", "."][..],
+        &["--json", "--minify", "report", "doctor", "--db", "."],
+    ] {
+        let out = cli(&d, args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["kind"],
+            "runtime"
+        );
+    }
 }

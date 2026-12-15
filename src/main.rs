@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use serde_json::json;
 
 use agent_run_tracker::adapters::claude_transcript::{
@@ -119,6 +120,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// 仅用于 report，配合 --json 将完整报告输出为单行。
+    #[arg(long = "minify")]
+    minify_report: bool,
+
     /// 静默常规提示输出。
     #[arg(short, long, global = true)]
     quiet: bool,
@@ -174,6 +179,9 @@ enum Commands {
         /// 分区显示终端报告，保留与默认简洁文本相同的重点明细。
         #[arg(long, global = true, conflicts_with = "json")]
         pretty: bool,
+        /// 配合 --json 将完整报告输出为单行。
+        #[arg(long, global = true)]
+        minify: bool,
         #[command(subcommand)]
         action: ReportCommand,
     },
@@ -811,8 +819,28 @@ fn private_ingest_args() -> bool {
     })
 }
 
+// Accept --minify before report and within its subtree without advertising it
+// on unrelated commands. Validate across clap levels through the same error
+// path as other argument errors, including private ingest diagnostics.
+fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
+    let conflict =
+        |message: &str| clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message);
+    if let Commands::Report { minify, pretty, .. } = &mut cli.command {
+        *minify |= cli.minify_report;
+        if *minify && !cli.json {
+            return Err(conflict("--minify 需要 --json"));
+        }
+        if *pretty && cli.json {
+            return Err(conflict("--pretty 与 --json 不能同时使用"));
+        }
+    } else if cli.minify_report {
+        return Err(conflict("--minify 仅用于 report"));
+    }
+    Ok(cli)
+}
+
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse().and_then(check_report_flags) {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() && private_ingest_args() => {
             // Clap diagnostics can quote a private session ID, path or argument.
@@ -1020,7 +1048,20 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
         Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
-        Commands::Report { action, pretty } => handle_report(action, pretty, &cfg, &opts),
+        Commands::Report {
+            action,
+            pretty,
+            minify,
+        } => {
+            let output = if minify {
+                ReportOutput::MinifiedJson
+            } else if opts.json {
+                ReportOutput::Json
+            } else {
+                ReportOutput::Text(report::Text::new(pretty))
+            };
+            handle_report(action, output, &cfg, &opts)
+        }
 
         Commands::Publish {
             task,
@@ -2783,18 +2824,37 @@ fn handle_sync(
     }
 }
 
+enum ReportOutput {
+    Text(report::Text),
+    Json,
+    MinifiedJson,
+}
+
+impl ReportOutput {
+    fn print<T: Serialize>(
+        self,
+        value: &T,
+        render: impl FnOnce(report::Text, &T) -> String,
+    ) -> Result<(), CliError> {
+        let json = match self {
+            Self::Text(text) => {
+                print!("{}", render(text, value));
+                return Ok(());
+            }
+            Self::Json => serde_json::to_string_pretty(value),
+            Self::MinifiedJson => serde_json::to_string(value),
+        };
+        println!("{}", json.map_err(|e| e.to_string())?);
+        Ok(())
+    }
+}
+
 fn handle_report(
     action: ReportCommand,
-    pretty: bool,
+    output: ReportOutput,
     cfg: &UserConfig,
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
-    // A global flag can be parsed at a different command level by clap.
-    if pretty && cli.json {
-        return Err(CliError::Validation(
-            "--pretty 与 --json 不能同时使用".into(),
-        ));
-    }
     let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
     let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
 
@@ -2803,43 +2863,19 @@ fn handle_report(
             parse_work_item(&task_id).map_err(CliError::Validation)?;
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let summary = store.task_summary(&task_id)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", report::Text::new(pretty).task(&summary));
-            }
-            Ok(())
+            output.print(&summary, report::Text::task)
         }
 
         ReportCommand::Summary { db } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let summary = store.global_summary()?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", report::Text::new(pretty).summary(&summary));
-            }
-            Ok(())
+            output.print(&summary, report::Text::summary)
         }
 
         ReportCommand::Doctor { db } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let doctor = store.doctor_report()?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&doctor).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", report::Text::new(pretty).doctor(&doctor));
-            }
-            Ok(())
+            output.print(&doctor, report::Text::doctor)
         }
     }
 }

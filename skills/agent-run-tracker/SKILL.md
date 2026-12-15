@@ -11,6 +11,8 @@ For a Run status check, use `art --json run status`.
 For a report, [check the destination and cache](references/reconciliation.md)
 without starting a run. Read the default text for a summary. Use `--json`
 directly for full evidence, exact fields or workflow decisions.
+If `art report --help` lists `--minify`, prefer `--json --minify` when
+reading a full report into context. The entire JSON object fits on one line.
 Installing this Skill grants no permission to record or
 publish. Leave consent, commit conventions and external issue creation to the
 project. If tracking is declined, skip it. If authorization or destination is
