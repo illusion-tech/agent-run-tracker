@@ -8,12 +8,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage, desktop_request_identity};
+use crate::adapters::codex::{DESKTOP_SOURCE, desktop_request_identity};
 use crate::adapters::mcode::MISSING_REQUEST_END_GAP;
 use crate::cache_file;
 use crate::catalog::{StreamView, is_damaged};
 use crate::counter::{Reading, attribute};
-use crate::coverage::{ApiReading, Cost, CostShare, Row as CoverageRow, RunNode, RunUsage, cover};
+use crate::coverage::{RunNode, RunUsage, cover};
 use crate::dedup::tool_time_stats;
 use crate::identity::{DesktopRecord, RecordKey};
 use crate::layout::{
@@ -23,9 +23,14 @@ use crate::layout::{
 use crate::rules::{Metric, describe, projection_violations};
 use crate::schema::{
     Completeness, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
-    MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION, has_declared_usage_gap,
+    MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION,
 };
-use crate::usage::{self, Bounds, Semantics};
+use crate::usage::{Bounds, Semantics};
+
+mod details;
+mod measurements;
+pub use details::{ModelEvidence, RunDetail, RunUsageDetail, TokenCounts, TokenEvidence};
+pub use measurements::RecordKind;
 
 /// The one admission of a record into the projection, for records of this
 /// business repository and context records alike.
@@ -1721,39 +1726,11 @@ impl TelemetryDb {
         task_filter: Option<&str>,
         status_filter: Option<&str>,
     ) -> Result<Vec<RunListRow>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
-                                   FROM run_tasks t WHERE t.run_id = r.run_id),
-                        r.role, r.status, r.coverage, r.coverage_reason,
-                        r.run_wall_time_ms,
-                        (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits
-                 FROM run_coverage r
-                 WHERE (?1 IS NULL OR EXISTS (
-                           SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
-                   AND (?2 IS NULL OR r.status = ?2)
-                 ORDER BY r.run_id ASC",
-            )
-            .map_err(|err| format!("准备 list_runs 查询失败: {err}"))?;
-        let rows = stmt
-            .query_map(params![task_filter, status_filter], |row| {
-                let task_ids = split_task_ids(row.get(1)?);
-                Ok(RunListRow {
-                    run_id: row.get(0)?,
-                    shared: task_ids.len() > 1,
-                    task_ids,
-                    role: row.get(2)?,
-                    status: row.get(3)?,
-                    completeness: row.get(4)?,
-                    gap_reason: row.get(5)?,
-                    wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                    commit_count: row.get::<_, i64>(7)? as usize,
-                })
-            })
-            .map_err(|err| format!("查询 list_runs 失败: {err}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("读取 list_runs 失败: {err}"))
+        Ok(self
+            .run_rows(task_filter, status_filter, None)?
+            .into_iter()
+            .map(|info| info.row)
+            .collect())
     }
 
     fn pr_rework_summary(&self, task_id: Option<&str>) -> Result<PrReworkSummary, String> {
@@ -1997,19 +1974,10 @@ impl TelemetryDb {
             .query_map(params![task_id], |row| {
                 let declared_gap: Option<String> = row.get(7)?;
                 let coverage_reason: Option<String> = row.get(5)?;
-                // A Run whose usage comes from a source that misses API calls,
-                // or that holds records of a retired source, has a usage gap
-                // of its own, as a declared one does.
-                let unrecorded = coverage_reason.as_deref().is_some_and(|r| {
-                    r.split(',').any(|g| {
-                        matches!(
-                            g,
-                            "transcript_unrecorded_calls"
-                                | "otel_delivery_unconfirmed"
-                                | "retired_source"
-                        )
-                    })
-                });
+                let missing_usage = measurements::missing_usage(
+                    declared_gap.as_deref(),
+                    coverage_reason.as_deref(),
+                );
                 Ok(RunRow {
                     run_id: row.get(0)?,
                     parent_run_id: row.get(1)?,
@@ -2017,7 +1985,7 @@ impl TelemetryDb {
                     status: row.get(3)?,
                     completeness: row.get(4)?,
                     gap_reason: coverage_reason,
-                    missing_usage: has_declared_usage_gap(declared_gap.as_deref()) || unrecorded,
+                    missing_usage,
                     wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
                 })
             })
@@ -2035,177 +2003,28 @@ impl TelemetryDb {
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
 
         for r in &runs {
-            let mut rstmt = self
-                .conn
-                .prepare(
-                    "SELECT source, native_message_id, scope, metric_mode, missing_initial_baseline,
-                            raw_model_id, COALESCE(effective_effort, 'unspecified'),
-                            request_latency_ms, run_api_duration_ms, cost_usd,
-                            input_tokens, cache_read_input_tokens, cache_write_input_tokens,
-                            output_tokens, reasoning_output_tokens, gap_reason,
-                            lo_input_tokens, lo_cache_read_input_tokens,
-                            lo_cache_write_input_tokens, lo_output_tokens,
-                            lo_reasoning_output_tokens, source_anchor,
-                            request_id, lo_cost_usd, cost_share_nanos,
-                            cost_share_after, uncached_input_tokens,
-                            lo_uncached_input_tokens
-                     FROM projected_requests WHERE run_id = ?1",
-                )
-                .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
-            let rows = rstmt
-                .query_map(params![r.run_id], |row| {
-                    let source: String = row.get(0)?;
-                    let native_message_id: Option<String> = row.get(1)?;
-                    let scope: String = row.get(2)?;
-                    let metric_mode: String = row.get(3)?;
-                    let missing_baseline: bool = row.get::<_, i64>(4)? != 0;
-                    let raw_model_id: String = row.get(5)?;
-                    let effort: String = row.get(6)?;
-                    let request_latency_ms: Option<u64> =
-                        row.get::<_, Option<i64>>(7)?.map(|v| v as u64);
-                    let run_api_duration_ms: Option<u64> =
-                        row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
-                    let cost_exact: Option<f64> = row.get(9)?;
-                    let observed = NormalizedUsage {
-                        uncached_input_tokens: row.get::<_, Option<i64>>(26)?.map(|v| v as u64),
-                        input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
-                    };
-                    let lower = NormalizedUsage {
-                        uncached_input_tokens: row.get::<_, Option<i64>>(27)?.map(|v| v as u64),
-                        input_tokens: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
-                        cache_read_input_tokens: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
-                        cache_write_input_tokens: row.get::<_, Option<i64>>(18)?.map(|v| v as u64),
-                        output_tokens: row.get::<_, Option<i64>>(19)?.map(|v| v as u64),
-                        reasoning_output_tokens: row.get::<_, Option<i64>>(20)?.map(|v| v as u64),
-                    };
-                    let anchor: Option<String> = row.get(21)?;
-                    // The exact columns hold proven values only; the lower
-                    // columns hold every proven lower bound.
-                    let exact = match (source.as_str(), scope.as_str()) {
-                        (DESKTOP_SOURCE, "run_self") => {
-                            let gap_reason: Option<String> = row.get(15)?;
-                            complete_summary_usage(&observed, gap_reason.as_deref())
-                        }
-                        _ => observed,
-                    };
-                    let usage = Bounds {
-                        exact: usage::fields(&exact),
-                        lower: usage::fields(&lower),
-                    };
-                    let request_id: String = row.get(22)?;
-                    let lo_cost_usd: Option<f64> = row.get(23)?;
-                    let share = row
-                        .get::<_, Option<i64>>(24)?
-                        .map(|nanos| -> rusqlite::Result<CostShare> {
-                            Ok(CostShare {
-                                id: request_id.clone(),
-                                after: row.get(25)?,
-                                nanos: nanos as u64,
-                            })
-                        })
-                        .transpose()?;
-                    Ok((
-                        source,
-                        native_message_id,
-                        scope,
-                        metric_mode,
-                        missing_baseline,
-                        raw_model_id,
-                        effort,
-                        request_latency_ms,
-                        run_api_duration_ms,
-                        (cost_exact, lo_cost_usd, share),
-                        usage,
-                        anchor,
-                        request_id,
-                    ))
-                })
-                .map_err(|err| format!("查询 requests 失败: {err}"))?;
-            let rows = rows
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| format!("读取 requests 失败: {err}"))?;
-            for item in rows {
-                let (
-                    source,
-                    native_message_id,
-                    scope,
-                    metric_mode,
-                    missing_baseline,
-                    raw_model_id,
-                    effort,
-                    request_latency_ms,
-                    run_api_duration_ms,
-                    (cost_exact, lo_cost_usd, cost_share),
-                    usage,
-                    anchor,
-                    request_id,
-                ) = item;
-                let usage = Some(usage);
-                // Usage whose cost no record states leaves the estimate
-                // incomplete.
-                let cost = match (cost_exact, lo_cost_usd) {
-                    (None, None) => Some(Cost::UNPRICED),
-                    (exact, lo) => Some(Cost::stated(lo.or(exact).unwrap_or(0.0), exact)),
-                };
-                // The API duration belongs to the stream of its source and
-                // anchor.
-                let api = run_api_duration_ms.map(|ms| ApiReading {
-                    stream: anchor.as_ref().map(|a| format!("{source}\u{1f}{a}")),
-                    unit: request_id.clone(),
-                    ms,
-                });
-                if usage.is_some() {
-                    let is_cumulative = metric_mode == "cumulative_snapshot";
-                    let desktop_summary = source == DESKTOP_SOURCE && scope == "run_self";
-                    // A record kind, not a source, makes a summary: a request
-                    // or attempt that names no message, such as a transcript
-                    // attempt or an OTel request of a subagent, is still one
-                    // upstream request.
-                    let names_request = request_id
-                        .split_once(':')
-                        .and_then(|(_, id)| crate::identity::RecordKey::decode(id).ok())
-                        .is_some_and(|key| key.names_request());
-                    let is_run_level_summary = desktop_summary
-                        || (scope == "run_tree" && native_message_id.is_none() && !names_request);
-                    if is_run_level_summary {
-                        run_level_usage_summaries += 1;
-                    } else if is_cumulative {
-                        cumulative_turn_snapshots += 1;
-                    } else {
+            for item in self.measurements(&r.run_id)? {
+                match item.kind {
+                    RecordKind::Summary => run_level_usage_summaries += 1,
+                    RecordKind::Snapshot => cumulative_turn_snapshots += 1,
+                    RecordKind::Request => {
                         single_model_requests += 1;
-                        if request_latency_ms.is_some() {
-                            observed_request_latency_count += 1;
-                        }
+                        observed_request_latency_count += usize::from(item.has_latency);
                     }
-                    if missing_baseline {
-                        run_has_missing_baseline.insert(r.run_id.as_str());
-                    }
-                    if !desktop_summary {
-                        let model = crate::model::canonical(&source, &raw_model_id);
-                        note_unregistered(&mut unregistered_models, &model);
-                        // An effort that the model name carries is the
-                        // requested one, which outranks the configured
-                        // effort the record states.
-                        let effort = model.effort.unwrap_or(&effort);
-                        *effort_distribution
-                            .entry(format!("{}[{effort}]", model.id))
-                            .or_insert(0) += 1;
-                    }
+                }
+                if item.missing_baseline {
+                    run_has_missing_baseline.insert(r.run_id.as_str());
+                }
+                if let Some(model) = item.model {
+                    note_unregistered(&mut unregistered_models, &model);
+                    *effort_distribution
+                        .entry(format!("{}[{}]", model.id, item.effort))
+                        .or_insert(0) += 1;
                 }
                 per_run_usage
                     .entry(r.run_id.as_str())
                     .or_default()
-                    .push(CoverageRow {
-                        tree: scope == "run_tree",
-                        usage,
-                        cost,
-                        api,
-                        cost_share,
-                    });
+                    .push(item.row);
             }
         }
 

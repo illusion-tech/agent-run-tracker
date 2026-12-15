@@ -102,6 +102,41 @@ run declarations with distinct request and tool gaps for all reports.
 - **Evidence never lowers a bound.** More records, an anchor for a record that had none, or a record that states only a cost never lower an observed value; they can only withdraw exact values. A record that states only a cost is no evidence about tokens.
 - **Report fields**: Every field is decided on its own: a report field is complete when every amount of that field is exact, whatever the other fields; its observed value adds the lower bounds. Cost and API duration follow the same rule.
 
+#### Run detail queries
+
+`TelemetryDb::run_details(task_id, run_id)` reads one work item in a single
+SQLite snapshot. A full Run ID selects at most one linked Run. An unrelated
+ID and an absent ID both yield no rows. Without an ID the result contains
+every linked Run in ID order. Shared Runs retain their sorted task links and
+whole measurements. The nine historical list fields are unchanged.
+
+The Run's Harness, start, end and wall time come from its lifecycle records.
+A missing end or wall time stays unknown. Timestamps support comparisons
+only when the clocks are comparable. The sum of two Run durations can
+exceed the elapsed time when the Runs overlap.
+
+- `direct` contains projected non-tree records, including the shares of
+  session counters assigned before filtering. `tree_records` contains only
+  the additional records marked `run_tree` on that Run. It excludes the
+  direct records and separately linked descendant Runs. Tree-only evidence
+  leaves direct consumption unknown. A tree record may include a child's
+  usage. Use the Task coverage calculation for totals across Runs.
+- `tokens.exact` gives each proven amount. `tokens.observed` gives lower
+  bounds when they differ from the exact fields. Null means unknown and
+  zero means a measured zero. A single known side of input plus output can
+  bound the total but cannot establish its exact value. Cache and reasoning
+  counts are already included in input and output respectively.
+- `models` groups evidence by canonical model, effective effort and record
+  kind. The record count includes only that kind. Only individual requests
+  naming a model support a per-group token breakdown, and gaps still limit
+  its precision. A snapshot or summary can identify a model without proving
+  who consumed the accumulated tokens. Its model group retains the count
+  with null tokens. These groups need not exhaust the Run's usage.
+
+For example, two independent Runs with 9,000 and 1,000 tokens have a Task
+total of 10,000 in either order. The details distinguish those allocations
+without changing the Task report.
+
 ### 3.3 Tool Time Accounting
 
 Tool executions report two distinct durations:
