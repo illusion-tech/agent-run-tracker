@@ -98,6 +98,14 @@ art --version
 也可用 `--by status`、`--by harness` 或 `--by model` 切换维度。仅在确认时钟可比后加 `--same-clock`。
 详见[工作项投入分析](docs/cli-design.md#work-item-breakdown)和[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
 
+如果 `art report --help` 列出 `compare`，可以在仓库根目录试用[队列清单示例](examples/cohort.json)。
+
+```sh
+art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json
+```
+
+示例清单提供模拟的独立验收结论，运行记录给出 Token 投入下界。比较开发方案时，应事先固定任务类型、难度、验收标准与观察期，分别阅读每个通过项的投入、交付周期和首次通过率。共享 Run 在整批中只计一次。详见[同类工作项比较](docs/cli-design.md#comparing-work-items)。
+
 ## 接入项目
 
 先在[适配器指南][adapters]中查看支持的日志来源和版本。可以离线[核对标识符并查找适配器][identity]，无需读取会话。安装 ART 或[可选的 Agent Skill][skill] 不代表已获准采集或发布数据。

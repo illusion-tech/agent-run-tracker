@@ -28,6 +28,7 @@ use crate::schema::{
 use crate::usage::{Bounds, Semantics};
 
 pub mod breakdown;
+pub mod compare;
 mod details;
 mod measurements;
 pub use details::{
@@ -119,7 +120,7 @@ pub struct RunListRow {
 }
 
 /// 按 PR 计数，避免同一 PR 的多个提交或 Run 重复计入返工。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PrReworkSummary {
     pub zero_round_prs: usize,
     pub reworked_prs: usize,
@@ -1541,7 +1542,11 @@ impl TelemetryDb {
             .map_err(|err| format!("查询 commit_links 失败: {err}"))
     }
 
-    fn load_run_files(&mut self, files: &[PathBuf]) -> Result<usize, String> {
+    fn load_run_files(
+        &mut self,
+        files: &[PathBuf],
+        inspect: &mut impl FnMut(&EventEnvelope, bool),
+    ) -> Result<usize, String> {
         let mut total = 0;
         for file in files {
             let text = fs::read_to_string(file)
@@ -1555,6 +1560,7 @@ impl TelemetryDb {
                     format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
                 })?;
                 require_event_version(&ev, file, idx + 1)?;
+                inspect(&ev, true);
                 events.push(ev);
             }
             total += self.ingest_events(&events)?;
@@ -1587,6 +1593,7 @@ impl TelemetryDb {
         &mut self,
         file: &Path,
         streams: &HashSet<String>,
+        inspect: &mut impl FnMut(&EventEnvelope, bool),
     ) -> Result<Vec<String>, String> {
         let text = fs::read_to_string(file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -1622,6 +1629,7 @@ impl TelemetryDb {
                         ..
                     },
                 ) => {
+                    inspect(&ev, false);
                     self.observe_counter(&ev, key, None)?;
                 }
                 _ => invalid.push(format!(
@@ -1640,10 +1648,14 @@ impl TelemetryDb {
     /// business repo's current files define: what an earlier load saw never
     /// remains. A failure leaves the previous projection.
     pub fn load_repo_dir(&mut self, repo_data_dir: &Path) -> Result<usize, String> {
-        self.atomically(|db| db.reload_repo_dir(repo_data_dir))
+        self.atomically(|db| db.reload_repo_dir(repo_data_dir, |_, _| {}))
     }
 
-    fn reload_repo_dir(&mut self, repo_data_dir: &Path) -> Result<usize, String> {
+    fn reload_repo_dir(
+        &mut self,
+        repo_data_dir: &Path,
+        mut inspect: impl FnMut(&EventEnvelope, bool),
+    ) -> Result<usize, String> {
         for table in DERIVED_TABLES {
             self.conn
                 .execute(&format!("DELETE FROM {table}"), [])
@@ -1664,7 +1676,7 @@ impl TelemetryDb {
         // Project each Run file as it is read. Only counter readings wait for
         // the end, so memory does not grow with the data repository.
         self.defer_recompute = true;
-        let loaded = self.load_run_files(&sources.runs);
+        let loaded = self.load_run_files(&sources.runs, &mut inspect);
         self.defer_recompute = false;
         let total = loaded?;
         // A counter can continue in a Run of another business repository.
@@ -1682,7 +1694,7 @@ impl TelemetryDb {
                 .iter()
                 .filter(|file| !local.contains(&canonical(file)))
             {
-                match self.load_context_readings(file, &streams) {
+                match self.load_context_readings(file, &streams, &mut inspect) {
                     Ok(found) => invalid.extend(found),
                     Err(err) => unreadable.push(err),
                 }

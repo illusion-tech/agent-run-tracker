@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "scope": {
+    "dataset": "demo",
+    "study": "widget-fix",
+    "snapshot": "synthetic-01",
+    "task_family": "parser-regression",
+    "difficulty": "M",
+    "clock": "utc",
+    "start_ms": 1797242400000,
+    "end_exclusive_ms": 1797246000000,
+    "cutoff_ms": 1797285600000
+  },
+  "groups": [
+    {
+      "id": "pair",
+      "token_basis": "demo-v1",
+      "acceptance_rule": "widget-tests-v1",
+      "strategy": [
+        {
+          "role": "implementation",
+          "harness": "openai/codex/cli",
+          "model": "openai/gpt-5.4",
+          "effort": "high"
+        },
+        {
+          "role": "review",
+          "harness": "openai/codex/cli"
+        }
+      ]
+    }
+  ],
+  "members": [
+    {
+      "task_id": "gh:example/widget#42",
+      "group": "pair",
+      "entry_ms": 1797242400000,
+      "start_ms": 1797242700000,
+      "outcome": "accepted",
+      "outcome_ms": 1797243300000,
+      "decision_ref": "demo-42-final",
+      "first": "pass",
+      "first_at_ms": 1797243300000,
+      "first_ref": "demo-42-check"
+    }
+  ]
+}

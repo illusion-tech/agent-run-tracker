@@ -7,6 +7,11 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Work item comparisons** (#100). `art report compare --cohort <FILE>`
+  combines local grouping and acceptance evidence with projected Run usage.
+  Compare tokens per accepted item, delivery times and first decisions.
+  Shared work counts once, with separate bounds for uncertain allocations.
+
 - **Work item breakdown** (#99). `art report breakdown` shows token use by
   role, Harness, model or outcome, recorded wall time and observed PR rework
   rounds. With verified clocks, `--same-clock` also compares Run intervals.

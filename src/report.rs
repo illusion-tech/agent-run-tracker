@@ -2,6 +2,7 @@
 //! drill-down hints are shared. JSON bypasses this module entirely.
 
 mod breakdown;
+mod compare;
 mod runs;
 mod select;
 mod task;

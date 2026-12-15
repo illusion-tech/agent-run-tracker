@@ -55,7 +55,7 @@ pub struct Amount {
 }
 
 impl Amount {
-    fn from_bounds(bounds: Bounds) -> Self {
+    pub(super) fn from_bounds(bounds: Bounds) -> Self {
         let evidence = TokenEvidence::new(bounds, false);
         let tokens = evidence.exact.total_tokens;
         Self {

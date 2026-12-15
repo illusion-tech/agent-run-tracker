@@ -34,6 +34,7 @@ src/
 ├── catalog.rs         # Rebuildable local catalog of Run files, claims and anchors
 ├── store.rs           # SQLite projection: atomic batch application, rebuild and queries
 ├── store/breakdown/   # Work item distribution groups and Run interval calculations
+├── store/compare/     # Local cohort validation, assignment and coverage
 ├── coverage.rs        # How the usage records of a Task add up in reports
 ├── cache_file.rs      # Ownership of the local SQLite caches
 ├── cache_layouts.rs   # Earlier cache layouts, generated from the Git history of ART
@@ -165,6 +166,19 @@ comparability. The sum includes all reported values, including conflicts.
 One inconsistency invalidates the whole interval comparison. The
 [CLI contract](cli-design.md#work-item-breakdown) describes the denominator,
 time fields and unsupported retry and repair costs.
+
+The [cohort query](cli-design.md#comparing-work-items) binds one validated
+manifest to a dataset declaration. It checks timestamps during the normal
+projection and holds the transaction through selection and measurement.
+The manifest stays in memory. Compare reads the projected records of
+linked Runs once, retaining the identities of all task links and the
+ancestor graph. Each tree reading and its descendants form a single
+allocation unit. A crossing goes into the shared or outside pool. Coverage
+is recomputed for each population from the same records, so independent
+task totals and lower bounds never need to be added. Direct diagnostic
+slices exclude tree records. The acceptance clock and decisions belong to
+the external snapshot. The query cannot recover earlier versions of PRs
+from a mutable data repository.
 
 ### 3.3 Tool Time Accounting
 

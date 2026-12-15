@@ -19,6 +19,13 @@ one dimension with `report breakdown "$task" --by role` or the appropriate
 `harness`, `model` or `status` choice. Only add `--same-clock` for verified
 comparable clocks. Keep unknown retry and repair costs unknown.
 Use `report task` JSON directly for totals or a complete snapshot.
+For comparisons check for `compare` and use `report compare --cohort "$file"`
+with an approved local manifest and its frozen dataset. Verify intake,
+acceptance rules, token bases and observation windows. Keep unsuccessful
+attempts in the numerator. Read whole-cohort results directly instead of
+adding task rows. Report lower bounds, unknown outcomes and unallocated
+shared work. A merged PR alone cannot confirm independent acceptance.
+Do not request more Run details to infer missing repair or retry links.
 If `art report --help` lists `--minify`, prefer `--json --minify` when
 reading a full report into context. The entire JSON object fits on one line.
 Installing this Skill grants no permission to record or

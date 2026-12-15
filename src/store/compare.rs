@@ -1,0 +1,341 @@
+//! Compare declared plans on one frozen population. Only the manifest can
+//! establish an acceptance decision; only the projection can supply usage.
+
+mod cohort;
+mod evidence;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+use super::{PrReworkSummary, TelemetryDb, breakdown::Amount};
+pub use cohort::{Assignment, Cohort, Plan, Scope};
+use cohort::{First, Member, Outcome};
+use evidence::{Population, Snapshot};
+
+#[derive(Debug, Serialize)]
+pub struct Comparison {
+    pub scope: Scope,
+    pub groups: Vec<Group>,
+    pub all: Row,
+    /// Included once in all, never divided between the affected plans.
+    pub cross_group: Slice,
+    /// Exposure only, excluded even from the all row.
+    pub outside: Slice,
+    pub warnings: BTreeSet<&'static str>,
+    pub repair_tokens: Option<u64>,
+    pub retry_tokens: Option<u64>,
+    pub rework_retry_evidence: &'static str,
+    pub unavailable: [&'static str; 4],
+}
+
+#[derive(Debug, Serialize)]
+pub struct Group {
+    pub plan: Plan,
+    #[serde(flatten)]
+    pub row: Row,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct Slice {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub warnings: BTreeSet<&'static str>,
+    pub runs: usize,
+    #[serde(flatten)]
+    pub amount: Amount,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Rate {
+    pub numerator: u64,
+    pub denominator: usize,
+    pub lower_bound: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Row {
+    pub items: usize,
+    pub accepted: usize,
+    pub abandoned: usize,
+    pub open: usize,
+    pub unknown: usize,
+    pub first_passed: usize,
+    pub first_known: usize,
+    pub first_unknown: usize,
+    pub not_submitted: usize,
+    /// Sorted, measured subset only. Quantiles require a complete denominator.
+    pub delivery_ms: Vec<u64>,
+    pub p50_ms: Option<u64>,
+    pub p90_ms: Option<u64>,
+    pub with_runs: usize,
+    pub linked_runs: usize,
+    pub included: Slice,
+    pub per_accepted: Option<Rate>,
+    pub failed_or_cancelled: Slice,
+    pub abandoned_only: Slice,
+    pub no_commit_reviews: Slice,
+    pub pr_rework: PrReworkSummary,
+    pub observed: BTreeSet<Observed>,
+    pub warnings: BTreeSet<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Observed {
+    pub role: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub kind: Option<super::RecordKind>,
+}
+
+impl Row {
+    fn count(&mut self, m: &Member, clock: bool) {
+        self.items += 1;
+        match m.outcome {
+            Outcome::Accepted => {
+                self.accepted += 1;
+                if let (true, Some(start), Some(end)) = (clock, m.start_ms, m.outcome_ms) {
+                    self.delivery_ms.push(end.abs_diff(start));
+                }
+            }
+            Outcome::Abandoned => self.abandoned += 1,
+            Outcome::Open => self.open += 1,
+            Outcome::Unknown => self.unknown += 1,
+        }
+        match m.first {
+            First::Pass | First::Changes => {
+                self.first_known += 1;
+                self.first_passed += usize::from(m.first == First::Pass);
+            }
+            First::Unknown => self.first_unknown += 1,
+            First::NotSubmitted => self.not_submitted += 1,
+        }
+    }
+
+    fn record_pr(&mut self, rounds: Option<u64>) -> Result<(), String> {
+        let pr = &mut self.pr_rework;
+        if let Some(n) = rounds {
+            pr.zero_round_prs += usize::from(n == 0);
+            pr.reworked_prs += usize::from(n > 0);
+            pr.observed_rounds = Some(
+                pr.observed_rounds
+                    .unwrap_or(0)
+                    .checked_add(n)
+                    .ok_or("rounds overflow")?,
+            );
+        } else {
+            pr.unknown_prs += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, mixed_rules: bool) {
+        self.delivery_ms.sort_unstable();
+        if self.items == 0 {
+            self.warnings.insert("empty_group");
+        }
+        if self.open > 0 {
+            self.warnings.insert("in_progress");
+        }
+        if self.unknown > 0 {
+            self.warnings.insert("unknown_outcome");
+        }
+        if self.first_unknown > 0 {
+            self.warnings.insert("first_decision_gap");
+        }
+        if self.delivery_ms.len() != self.accepted {
+            self.warnings.insert("delivery_clock_gap");
+        }
+        if self.pr_rework.unknown_prs > 0 {
+            self.warnings.insert("unknown_pr_rounds");
+        }
+        if mixed_rules {
+            self.warnings.insert("acceptance_rule_mismatch");
+            self.delivery_ms.clear();
+            return;
+        }
+        if self.unknown > 0 {
+            return;
+        }
+        if self.accepted == 0 {
+            self.warnings.insert("no_accepted_items");
+            return;
+        }
+        if self.delivery_ms.len() == self.accepted {
+            self.p50_ms = Some(self.delivery_ms[self.accepted.div_ceil(2) - 1]);
+            self.p90_ms = Some(self.delivery_ms[self.accepted - self.accepted / 10 - 1]);
+        }
+        let a = self.included.amount;
+        self.per_accepted = a.tokens.or(a.observed_tokens).map(|n| Rate {
+            numerator: n,
+            denominator: self.accepted,
+            lower_bound: a.tokens.is_none(),
+        });
+    }
+}
+
+impl TelemetryDb {
+    /// Project a frozen repository and compare its declared work items within
+    /// the same transaction, including when another process shares the cache.
+    ///
+    /// # Errors
+    /// Returns an error for an inconsistent snapshot or a projection failure.
+    pub fn compare_repo_dir(&mut self, dir: &Path, cohort: Cohort) -> Result<Comparison, String> {
+        let Cohort(cohort) = cohort;
+        if crate::layout::repo_location(dir)?.1 != cohort.scope.dataset {
+            return Err("dataset mismatch".into());
+        }
+        self.atomically(|db| {
+            let mut snapshot = Snapshot::new(cohort.scope.cutoff_ms);
+            db.reload_repo_dir(dir, |event, local| snapshot.observe(event, local))?;
+            if snapshot.late {
+                return Err("snapshot after cutoff".into());
+            }
+            db.compare(cohort, snapshot)
+        })
+    }
+
+    fn compare(&self, cohort: cohort::Manifest, snapshot: Snapshot) -> Result<Comparison, String> {
+        let mut all = Row::default();
+        let mut warnings = BTreeSet::new();
+        let mut rows: Vec<Row> = cohort.groups.iter().map(|_| Row::default()).collect();
+        let indices: BTreeMap<_, _> = cohort
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.id.as_str(), i))
+            .collect();
+        let mut tasks = BTreeMap::new();
+        let mut ages = vec![Vec::new(); rows.len()];
+        for m in &cohort.members {
+            let i = indices[m.group.as_str()];
+            tasks.insert(m.task_id.as_str(), (i, m));
+            ages[i].push(m.entry_ms);
+            for row in [&mut all, &mut rows[i]] {
+                row.count(m, cohort.scope.clock.is_some());
+            }
+        }
+        // Equal empirical follow-up distributions can have different sample sizes.
+        for times in &mut ages {
+            times.sort_unstable();
+        }
+        let mut populations = ages.iter().filter(|v| !v.is_empty());
+        if let Some(first) = populations.next()
+            && populations.any(|v| !same_distribution(first, v))
+        {
+            warnings.insert("different_follow_up");
+        }
+        let active: Vec<_> = cohort
+            .groups
+            .iter()
+            .zip(&rows)
+            .filter(|(_, r)| r.items > 0)
+            .map(|(g, _)| g)
+            .collect();
+        let mixed_basis = active
+            .windows(2)
+            .any(|p| p[0].token_basis != p[1].token_basis);
+        let mixed_rules = active
+            .windows(2)
+            .any(|p| p[0].acceptance_rule != p[1].acceptance_rule);
+        if mixed_basis {
+            warnings.insert("token_basis_mismatch");
+        }
+        if mixed_rules {
+            warnings.insert("acceptance_rule_mismatch");
+        }
+
+        let (mut cross_group, mut outside) = (Slice::default(), Slice::default());
+        if !tasks.is_empty() {
+            // repo + pr_number is the projection primary key. A join with
+            // Run or commit links here would multiply a PR's rounds.
+            let mut stmt = self.conn.prepare("SELECT task_id, review_rework_rounds FROM pr_reviews WHERE task_id IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let prs = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<u64>>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for pr in prs {
+                let (key, rounds) = pr.map_err(|e| e.to_string())?;
+                if let Some(&(i, _)) = tasks.get(key.as_str()) {
+                    all.record_pr(rounds)?;
+                    rows[i].record_pr(rounds)?;
+                }
+            }
+            let runs = self.run_rows(None, None, super::RunFilter::default())?;
+            let population = Population::load(self, &runs, &tasks, &snapshot)?;
+            (cross_group, outside) = population.summarize(&mut all, &mut rows, mixed_basis);
+        }
+        if mixed_basis {
+            all.warnings.insert("token_basis_mismatch");
+        }
+        all.finish(mixed_rules);
+        let groups = cohort
+            .groups
+            .into_iter()
+            .zip(rows)
+            .map(|(plan, mut row)| {
+                row.finish(false);
+                if row
+                    .observed
+                    .iter()
+                    .any(|o| !plan.strategy.iter().any(|a| o.consistent_with(a)))
+                {
+                    row.warnings.insert("plan_deviation");
+                }
+                Group { plan, row }
+            })
+            .collect();
+        Ok(Comparison {
+            scope: cohort.scope,
+            groups,
+            all,
+            cross_group,
+            outside,
+            warnings,
+            repair_tokens: None,
+            retry_tokens: None,
+            rework_retry_evidence: "no_links_in_run_details",
+            unavailable: [
+                "repair_time",
+                "retry_time",
+                "human_intervention",
+                "price_comparison",
+            ],
+        })
+    }
+}
+
+impl Observed {
+    // Missing metadata cannot establish a deviation or prove compliance.
+    fn consistent_with(&self, a: &Assignment) -> bool {
+        self.role == a.role
+            && a.harness.as_ref().is_none_or(|h| *h == self.harness)
+            && a.model
+                .as_ref()
+                .zip(self.model.as_ref())
+                .is_none_or(|(a, b)| a == b)
+            && a.effort
+                .as_ref()
+                .zip(self.effort.as_ref())
+                .is_none_or(|(a, b)| a == b)
+    }
+}
+
+fn same_distribution(a: &[i64], b: &[i64]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] != b[j] {
+            return false;
+        }
+        let time = a[i];
+        i += a[i..].partition_point(|&x| x == time);
+        j += b[j..].partition_point(|&x| x == time);
+        if i as u128 * b.len() as u128 != j as u128 * a.len() as u128 {
+            return false;
+        }
+    }
+    i == a.len() && j == b.len()
+}

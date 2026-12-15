@@ -127,6 +127,12 @@ See [work item breakdown](docs/cli-design.md#work-item-breakdown) for
 clock checks, attribution limits and observed review rounds.
 See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
 
+If `art report --help` lists `compare`, try the [example cohort](examples/cohort.json)
+with `art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json`.
+The synthetic acceptance and the measured token lower bound come from
+different sources. See [comparing work items](docs/cli-design.md#comparing-work-items)
+for the evidence requirements and how shared Runs count.
+
 ## Connect a project
 
 Check the [Adapter Guide][adapters] for supported sources and versions.
