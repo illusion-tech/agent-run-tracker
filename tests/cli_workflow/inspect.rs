@@ -511,3 +511,71 @@ fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn copilot_hook_reads_stdin_and_rejects_a_foreign_session() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = temp_dir("hook-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/copilot-cli-1.0.125/otel.jsonl");
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4d706";
+    let run_hook = |stdin: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_art"))
+            .current_dir(&root)
+            .env("ART_CONFIG", &config)
+            .args([
+                "--json",
+                "--data-repo",
+                data_repo.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "copilot",
+                "watch",
+                "--file",
+                fixture.to_str().unwrap(),
+                "--run",
+                run,
+                "--year-month",
+                "2026-12",
+                "--hook",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let matching = run_hook(
+        r#"{"sessionId":"session-fixture-a","timestamp":"2026-12-15T10:00:00Z","cwd":"."}"#,
+    );
+    assert!(matching.status.success(), "{matching:?}");
+    let result: Value = serde_json::from_slice(&matching.stdout).unwrap();
+    assert!(result["events_written"].as_u64().unwrap() > 1);
+
+    let foreign =
+        run_hook(r#"{"sessionId":"session-other","timestamp":"2026-12-15T10:00:00Z","cwd":"."}"#);
+    assert!(!foreign.status.success());
+    let error = String::from_utf8_lossy(&foreign.stderr);
+    assert!(error.contains("copilot_hook_session_mismatch"), "{error}");
+
+    // Claude Code hook naming is accepted too.
+    let claude_style = run_hook(
+        r#"{"session_id":"session-fixture-a","timestamp":"2026-12-15T10:00:00Z","cwd":"."}"#,
+    );
+    assert!(claude_style.status.success(), "{claude_style:?}");
+    let _ = fs::remove_dir_all(root);
+}

@@ -746,6 +746,10 @@ enum CopilotCommand {
         /// 只执行一次采集，不进入轮询。
         #[arg(long, default_value_t = false)]
         once: bool,
+        /// 作为 Copilot/Claude Code hook 运行：从 stdin 读取事件 JSON，校验
+        /// sessionId 后只执行一次采集。
+        #[arg(long, default_value_t = false)]
+        hook: bool,
     },
 }
 
@@ -2769,6 +2773,7 @@ fn handle_copilot(
             year_month,
             interval_ms,
             once,
+            hook,
         } => watch_copilot_otel(
             &file,
             CopilotWatchOptions {
@@ -2777,6 +2782,7 @@ fn handle_copilot(
                 year_month,
                 interval_ms,
                 once,
+                hook,
             },
             cwd,
             cfg,
@@ -2792,6 +2798,7 @@ struct CopilotWatchOptions {
     year_month: Option<String>,
     interval_ms: u64,
     once: bool,
+    hook: bool,
 }
 
 /// Watch one Copilot OTel file and import its canonical facts into `run`.
@@ -2812,7 +2819,25 @@ fn watch_copilot_otel(
         year_month,
         interval_ms,
         once,
+        hook,
     } = options;
+    // A hook invocation reads one event from stdin and performs exactly one
+    // poll; it never watches.
+    let hook_session = if hook {
+        let input = std::io::read_to_string(std::io::stdin())
+            .map_err(|err| CliError::Runtime(format!("读取 hook stdin 失败: {err}")))?;
+        let payload: serde_json::Value = serde_json::from_str(&input)
+            .map_err(|err| CliError::Validation(format!("hook 事件不是 JSON: {err}")))?;
+        payload
+            .get("sessionId")
+            .or_else(|| payload.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let once = once || hook;
     let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
     let canonical = fs::canonicalize(file)
         .or_else(|_| {
@@ -2841,6 +2866,23 @@ fn watch_copilot_otel(
         let raw = String::from_utf8(bytes.clone())
             .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
         let parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
+        if let Some(session) = &hook_session {
+            match parsed.session_matches(session) {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(CliError::Validation(
+                        "hook sessionId 与 OTel 文件的 source session 不一致，拒绝导入错误文件 (copilot_hook_session_mismatch)"
+                            .to_string(),
+                    ));
+                }
+                None => {
+                    return Err(CliError::Runtime(
+                        "OTel 文件尚无 chat span，hook 无法校验 session，稍后重试 (copilot_hook_no_calls)"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
         let anchor = parsed.source_anchor().map_err(CliError::Validation)?;
         let anchor = anchor.to_string();
         match state.bindings.get(&anchor) {
