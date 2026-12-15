@@ -588,7 +588,7 @@ art --json --repo "$repo" --data-repo "$data" report task "$task" --minify
 ```
 
 `--json` alone keeps the original indentation. On `report task`,
-`report runs`, `report breakdown`, `report summary` and `report doctor`, `--json --minify`
+`report runs`, `report breakdown`, `report compare`, `report summary` and `report doctor`, `--json --minify`
 emits the same complete JSON object on one line with a final newline. All rows, field
 order, numbers, nulls and whitespace inside strings are preserved.
 Using `--minify` without `--json`, with either text flag, or outside `report`
@@ -727,6 +727,118 @@ stderr and leave stdout empty. For full warnings use `report task --json`
 with the task ID. For the underlying direct and tree evidence see
 [Run details](#run-details-within-a-work-item). A new invocation can see
 later evidence.
+
+#### Comparing work items
+
+Use `compare` when the project has a frozen cohort and independent acceptance
+evidence. Check `art report --help` first. The [example manifest](../examples/cohort.json)
+pairs with the public sample. Its single synthetic item illustrates an
+accepted delivery with incomplete token coverage. Run these commands from the repository root.
+
+```sh
+art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json
+art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json --compact
+art --json --minify --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json
+```
+
+The query takes one local UTF-8 JSON file (up to 8 MiB). It reads the same
+sources and refreshes the same disposable cache as Task. Review the cache
+destination first, including any configured default. The query never writes
+to the data repository, imports the manifest, resolves its references or
+contacts GitHub. No acceptance system integration is required. Freeze all
+source files, including PR records and counter context, at the declared
+cutoff. ART checks available timestamps and relies on the caller for the
+snapshot identity, undated facts, completeness and independence of the review.
+A label cannot prove that a changing checkout matches a historical snapshot.
+
+**Manifest v1**
+
+Use the example as a template. Start with the complete planned intake,
+including tasks that have no Run, no commit, no PR, or no successful attempt.
+Choose a single task family and difficulty stratum before inspecting results.
+The project supplies the labels and evidence from an external evaluation.
+Use opaque identifiers (1–96 ASCII letters, digits, dots, underscores or
+hyphens, without `..`). Harness and model IDs can have slash-separated
+components, up to 160 bytes in total. Keep private review text and personal
+data out of both the file and identifiers.
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Integer 1. Unknown or duplicate fields are errors. |
+| `scope` | Dataset key matching the selected repo, study ID, snapshot ID, task family, difficulty and an optional common delivery clock ID. All times are nonnegative Unix milliseconds. The intake window is `[start_ms, end_exclusive_ms)`. The observation period ends just before `cutoff_ms`, at or after the intake window's end. |
+| `groups[]` | Unique plan ID (reserve `all`), acceptance rule and token basis IDs, and a nonempty `strategy` of role assignments. A strategy can combine multiple agents. Each assignment names a role, with optional Harness, model and effort. Keep tokenizer, caching and counting conventions fixed within one token basis. |
+| `members[]` | Unique canonical work item ID in the dataset's declared GitHub repository, group ID, entry time inside the intake window and optional verified work start. The start must fall between entry and the first known decision. |
+| `outcome` | `accepted` or `abandoned` requires `decision_ref` and `outcome_ms`. Use `open` with a reference confirming work still in progress at cutoff, without a terminal time. Otherwise use `unknown` with neither. |
+| `first` | The first independent decision under this group's rule. `pass` and `changes` need `first_ref` and `first_at_ms`. A verified `not_submitted` requires just a reference. Use `unknown` without either field for missing evidence. |
+
+Use null or omit missing optional fields. Decision times must lie between
+entry (inclusive) and cutoff (exclusive), in chronological order. An
+accepted member cannot have skipped submission. An open or abandoned member
+cannot have a passing first decision under this contract. A Run status,
+merge, task closure, or PR round count alone supplies no independent verdict.
+
+**Reading the comparison**
+
+- Each row describes the preassigned plan. Full JSON includes declared
+  assignments and the observed role, Harness, model, effort and measurement
+  kinds. `plan_deviation` flags a conflicting observation. Missing metadata
+  cannot confirm compliance. A model named on a cumulative reading cannot
+  claim all the work. Treat a changed collaboration strategy as a whole.
+- `included` counts the union of Runs and applies the same counter
+  projection and tree coverage as Task. Include failures, cancellations,
+  retries, work on abandoned items, work after acceptance before cutoff,
+  unfinished work and uncommitted reviews. A Run shared inside a group
+  counts once. An indivisible Run or overlapping subtree shared between
+  groups enters `cross_group` and the whole cohort once. It contributes to
+  no exact group total. A component touching another queue or predating
+  entry appears only as `outside` exposure. ART never prorates a Run.
+- `per_accepted` preserves numerator and denominator. Divide the whole
+  included token amount by the number of confirmed acceptances. With zero
+  acceptances or unknown outcomes the result is null. An incomplete
+  numerator can prove a lower bound for a known positive denominator.
+  `observed_tokens`, `lower_bound` and ≥ indicate bounds. No evidence
+  gives null. An open cohort describes progress at cutoff. Avoid comparing
+  final efficiency while outcomes can still change.
+- The independent first-pass fraction uses `first_passed / first_known`.
+  A failed first decision followed by abandonment stays in the denominator.
+  Check `not_submitted` and `first_unknown` separately. PR rounds count
+  each repo and PR number once. Unknown rounds, zero rounds and no PRs
+  have distinct counts. The failed/cancelled, abandoned-only and no-commit
+  review slices use direct records on included Runs. They may overlap.
+  Abandoned-only requires every linked item to be abandoned. A slice with
+  no Runs has no measured amount. Without explicit links, even Run details
+  cannot establish retry or repair costs.
+- Delivery measures accepted work from verified start to acceptance.
+  `delivery_ms` holds the measured subset in ascending order. P50 and P90
+  use the observation at one-based rank `ceil(n × p)` and require all
+  accepted items to be timed and every outcome known. Run wall time and
+  work-item span measure different intervals. Report throughput, fees
+  and human intervention separately when external evidence supports them.
+- Compare only like populations. Different token bases suppress combined
+  token amounts. Different acceptance rules suppress combined rates and
+  delivery distributions. Counts remain descriptive. Check warnings,
+  observation length, coverage and sample size before drawing conclusions.
+  `different_follow_up` flags unequal empirical distributions of time from
+  entry to cutoff. The report assigns no score or causal effect.
+
+A valid empty or incomplete cohort exits 0. Invalid arguments or manifest
+content exit 2 before opening the cache. Read, source snapshot, projection
+and cache failures exit 1. Errors use redacted stderr. JSON and minified JSON
+contain the same full result. The text formats retain all plans and show
+gaps. To inspect a link, use the original manifest and the work item's
+`report breakdown` or `report runs` against the same frozen source.
+
+**Offline check**
+
+Run `cargo test --test cli_workflow reports::compare` from the source tree.
+The three-plan fixture has 12 items, 9 accepted, 22 distinct Runs and
+54,900 tokens, including 18,300 on unsuccessful attempts. B takes 240
+median minutes and 7,200 tokens per acceptance against A's 360 and 6,000.
+C uses 5,100 with two observed rework rounds against A's one. Adding
+3,600 cancelled tokens raises A to 7,200. A separate shared 900-token review
+raises the overall numerator once and leaves A and B with lower bounds.
+These synthetic differences illustrate tradeoffs without estimating the
+performance of any actual model.
 
 #### Run details within a work item
 

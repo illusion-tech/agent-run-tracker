@@ -51,6 +51,7 @@ use agent_run_tracker::schema::{
     MetricScope, PrSyncRecord, Provenance, RunRole, RunStatus, SCHEMA_VERSION, TaskClosureRecord,
 };
 use agent_run_tracker::store::breakdown::By;
+use agent_run_tracker::store::compare::Cohort;
 use agent_run_tracker::store::{RunFilter, RunListRow, TelemetryDb};
 use agent_run_tracker::validate::validate_data_repo;
 use agent_run_tracker::work_item::{
@@ -829,6 +830,16 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
 
+    /// 对照同类工作项的验收、投入与交付时间。仅使用声明的截止快照。
+    Compare {
+        /// 本地版本化队列清单，包含分组和独立验收证据。
+        #[arg(long, value_name = "FILE")]
+        cohort: PathBuf,
+        /// 经核实的专用 SQLite 缓存。
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// 输出全局与按模型/档位分组的汇总统计。
     Summary {
         #[arg(long)]
@@ -889,12 +900,17 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
         let scoped = match action {
             ReportCommand::Runs {
                 task_id, run, db, ..
-            } => Some((task_id, db, run.as_deref())),
-            ReportCommand::Breakdown { task_id, db, .. } => Some((task_id, db, None)),
+            } => Some((parse_work_item(task_id).is_err(), db, run.as_deref())),
+            ReportCommand::Breakdown { task_id, db, .. } => {
+                Some((parse_work_item(task_id).is_err(), db, None))
+            }
+            ReportCommand::Compare { cohort, db } => {
+                Some((cohort.as_os_str().is_empty(), db, None))
+            }
             _ => None,
         };
-        if let Some((task_id, db, run)) = scoped
-            && (parse_work_item(task_id).is_err()
+        if let Some((invalid, db, run)) = scoped
+            && (invalid
                 || run.is_some_and(|id| validate_run_id(id).is_err())
                 || cli
                     .repo
@@ -946,7 +962,7 @@ fn main() -> ExitCode {
             if err.use_stderr()
                 && env::args_os()
                     .skip_while(|arg| arg != "report")
-                    .any(|arg| arg == "runs" || arg == "breakdown") =>
+                    .any(|arg| arg == "runs" || arg == "breakdown" || arg == "compare") =>
         {
             if env::args_os().any(|arg| arg == "--json") {
                 eprintln!(
@@ -954,7 +970,9 @@ fn main() -> ExitCode {
                     json!({"ok":false, "kind":"validation", "error":"invalid_arguments"})
                 );
             } else {
-                let action = if env::args_os().any(|arg| arg == "breakdown") {
+                let action = if env::args_os().any(|arg| arg == "compare") {
+                    "compare"
+                } else if env::args_os().any(|arg| arg == "breakdown") {
                     "breakdown"
                 } else {
                     "runs"
@@ -982,11 +1000,20 @@ fn main() -> ExitCode {
             action: ReportCommand::Breakdown { .. },
             ..
         } => Some("breakdown_query_failed"),
+        Commands::Report {
+            action: ReportCommand::Compare { .. },
+            ..
+        } => Some("compare_query_failed"),
         _ => None,
     };
     // This also covers failures before dispatch, such as a broken config.
-    let result = execute(cli)
-        .map_err(|err| private_error.map_or(err, |code| CliError::Runtime(code.into())));
+    let result = execute(cli).map_err(|err| match (private_error, err) {
+        (Some("compare_query_failed"), CliError::Validation(_)) => {
+            CliError::Validation("invalid_cohort".into())
+        }
+        (Some(code), _) => CliError::Runtime(code.into()),
+        (None, err) => err,
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Runtime(msg)) => {
@@ -1085,10 +1112,16 @@ fn load_db_for_query(
 ) -> Result<(TelemetryDb, usize), CliError> {
     let repos = repos_dir(data_repo);
     let repo_dir = repos.join(repo_key(&repos, repo)?);
+    let mut store = query_store(db_opt, cfg)?;
+    let count = store.load_repo_dir(&repo_dir)?;
+    Ok((store, count))
+}
+
+fn query_store(db_opt: Option<&Path>, cfg: &UserConfig) -> Result<TelemetryDb, CliError> {
     let effective_db = db_opt
         .map(Path::to_path_buf)
         .or_else(|| cfg.default_db_path.clone());
-    let mut store = match effective_db {
+    Ok(match effective_db {
         Some(path) => {
             // rusqlite 在 Unix 上接受原生路径，其他平台要求 UTF-8。
             #[cfg(not(unix))]
@@ -1098,9 +1131,7 @@ fn load_db_for_query(
             TelemetryDb::open(&path)?
         }
         None => TelemetryDb::open_in_memory()?,
-    };
-    let count = store.load_repo_dir(&repo_dir)?;
-    Ok((store, count))
+    })
 }
 
 fn execute(cli: Cli) -> Result<(), CliError> {
@@ -3016,6 +3047,37 @@ fn handle_report(
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let report = store.task_breakdown(&task_id, by, same_clock)?;
             output.print(&report, report::Text::breakdown)
+        }
+        ReportCommand::Compare { cohort, db } => {
+            use std::io::Read;
+            // Read once, before opening (and potentially resetting) a cache.
+            if !fs::metadata(&cohort).map_err(|e| e.to_string())?.is_file() {
+                return Err(CliError::Validation("invalid_cohort".into()));
+            }
+            let file = fs::File::open(cohort).map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            const LIMIT: u64 = 8 * 1024 * 1024;
+            if !file.metadata().map_err(|e| e.to_string())?.is_file()
+                || file
+                    .take(LIMIT + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())? as u64
+                    > LIMIT
+            {
+                return Err(CliError::Validation("invalid_cohort".into()));
+            }
+            let repos = repos_dir(&data_repo);
+            let key = repo_key(&repos, &repo)?;
+            let datasets = Datasets::load(&data_repo)?;
+            let repository = datasets
+                .as_ref()
+                .and_then(|d| d.work_items(&key))
+                .ok_or_else(|| CliError::Validation("undeclared_dataset".into()))?;
+            let cohort = Cohort::parse(&bytes, &key, repository)
+                .map_err(|code| CliError::Validation(code.into()))?;
+            let report =
+                query_store(db.as_deref(), cfg)?.compare_repo_dir(&repos.join(key), cohort)?;
+            output.print(&report, report::Text::compare)
         }
         ReportCommand::Summary { db } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
