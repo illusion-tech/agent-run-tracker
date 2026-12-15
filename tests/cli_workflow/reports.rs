@@ -153,6 +153,39 @@ fn empty_zero_and_shared_are_different_even_without_individual_requests() {
 }
 
 #[test]
+fn folded_run_keeps_its_unique_gap_in_both_text_reports() {
+    let d = fixture();
+    let review = sample(REVIEW);
+    put(&d, REVIEW, &review);
+    for (i, status) in ["failed", "cancelled", "aborted"].iter().enumerate() {
+        let id = format!("run_01m9t077rddcfmcdtb0r{i:06}");
+        let text = review
+            .replace(REVIEW, &id)
+            .replace("succeeded", status)
+            .replace("missing_response_records", "missing_request_latency");
+        put(&d, &id, &text);
+    }
+    let validation: Value = serde_json::from_str(&output(&d, &["--json", "validate"])).unwrap();
+    assert_eq!(validation["ok"], true);
+    assert_eq!(validation["files_checked"], 4);
+    assert_eq!(validation["events_checked"], 12);
+
+    let (j, c, p) = views(&d, "task");
+    let warning = format!("run `{REVIEW}`: missing_response_records");
+    let warnings = j["coverage_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 4);
+    assert!(warnings.iter().any(|w| w == &warning));
+    for text in [&c, &p] {
+        assert_eq!(text.matches(&warning).count(), 1, "{text}");
+        assert_eq!(text.matches("missing_request_latency").count(), 3);
+        assert_eq!(text.matches("--json").count(), 1);
+    }
+    assert!(c.contains("shown=3/4") && c.contains("shown=4/4"));
+    assert!(p.contains("3/4 shown") && p.contains("warnings 4/4 shown"));
+    assert!(!c.contains("status=succeeded") && !p.contains("succeeded / partial"));
+}
+
+#[test]
 fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
     let d = fixture();
     put(&d, IMPL, &sample(IMPL));

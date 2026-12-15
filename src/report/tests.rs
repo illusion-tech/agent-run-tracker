@@ -77,6 +77,48 @@ fn failure_and_missing_evidence_are_distinct_and_do_not_depend_on_row_order() {
 }
 
 #[test]
+fn folded_gaps_group_by_actual_reason_separately_from_other_warning_codes() {
+    let db = TelemetryDb::open_in_memory().unwrap();
+    let mut s = db.task_summary("gh:example/widget#42").unwrap();
+    s.runs = vec![
+        run("run_a", "failed", Some("common")),
+        run("run_b", "cancelled", Some("common")),
+        run("run_c", "aborted", Some("common")),
+        run("run_d", "succeeded", Some("retired_source")),
+        run("run_e", "succeeded", Some("retired_source")),
+        run("run_f", "succeeded", Some("common")),
+    ];
+    s.total_runs = s.runs.len();
+    s.coverage_warnings = vec![
+        "run `run_e`: retired_source".into(),
+        "run `run_f`: common".into(),
+        "run `run_d`: retired_source".into(),
+        "retired_source: independent evidence".into(),
+        "run `run_a`: common".into(),
+        "run `run_b`: common".into(),
+        "run `run_c`: common".into(),
+    ];
+    for pretty in [false, true] {
+        let report = text(pretty).task(&s);
+        s.runs.reverse();
+        s.coverage_warnings.reverse();
+        assert_eq!(report, text(pretty).task(&s));
+        assert!(report.contains("5/7"));
+        assert_eq!(report.matches("common").count(), 3);
+        assert!(report.contains("retired_source: independent evidence"));
+        let gap = report
+            .lines()
+            .find(|line| line.contains("run `run_d`: retired_source"))
+            .unwrap();
+        assert!(
+            gap.contains(if pretty { "× 2" } else { "group=2" }),
+            "{gap}"
+        );
+        assert!(!report.contains("run_e") && !report.contains("run_f"));
+    }
+}
+
+#[test]
 fn one_run_level_reading_never_turns_into_one_request_or_a_latency() {
     let db = TelemetryDb::open_in_memory().unwrap();
     let mut s = db.task_summary("gh:example/widget#42").unwrap();

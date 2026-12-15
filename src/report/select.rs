@@ -60,10 +60,14 @@ pub(super) struct Warnings<'a> {
     pub independent: Vec<(&'a str, usize)>,
 }
 
-/// A gap displayed beside its Run already accounts for that warning.
-/// Other warnings can exist even when uncertain_coverage is false.
+/// Count each warning on a visible row. For gaps absent from those rows,
+/// show one example per reason, separately from other coverage warnings.
 pub(super) fn warnings<'a>(task: &'a TaskSummary, shown: &[&RunListRow]) -> Warnings<'a> {
     let shown_ids: BTreeSet<_> = shown.iter().map(|r| &r.run_id).collect();
+    let shown_reasons: BTreeSet<_> = shown
+        .iter()
+        .filter_map(|r| r.gap_reason.as_deref())
+        .collect();
     let mut run_messages = BTreeMap::new();
     for row in &task.runs {
         if row.completeness.as_deref() != Some("complete")
@@ -71,15 +75,23 @@ pub(super) fn warnings<'a>(task: &'a TaskSummary, shown: &[&RunListRow]) -> Warn
         {
             run_messages.insert(
                 format!("run `{}`: {reason}", row.run_id),
-                shown_ids.contains(&row.run_id),
+                (shown_ids.contains(&row.run_id), reason.as_str()),
             );
         }
     }
     let mut on_rows = 0;
+    let mut folded_gaps = BTreeMap::new();
     let mut groups = BTreeMap::new();
     for message in &task.coverage_warnings {
-        if let Some(visible) = run_messages.remove(message) {
-            on_rows += usize::from(visible);
+        if let Some((visible, reason)) = run_messages.remove(message) {
+            if visible {
+                on_rows += 1;
+            } else if !shown_reasons.contains(reason) {
+                let (example, count) = folded_gaps.entry(reason).or_insert((message.as_str(), 0));
+                // For the same reason the messages differ only in Run ID.
+                *example = (*example).min(message.as_str());
+                *count += 1;
+            }
             continue;
         }
         // Group known codes only. Never infer a run ID from localized prose.
@@ -98,7 +110,10 @@ pub(super) fn warnings<'a>(task: &'a TaskSummary, shown: &[&RunListRow]) -> Warn
         entry.1 += 1;
     }
     Warnings {
-        shown: on_rows + groups.len(),
-        independent: groups.into_values().collect(),
+        shown: on_rows + folded_gaps.len() + groups.len(),
+        independent: folded_gaps
+            .into_values()
+            .chain(groups.into_values())
+            .collect(),
     }
 }
