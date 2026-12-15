@@ -213,6 +213,12 @@ enum Commands {
         action: IngestCommand,
     },
 
+    /// 自动跟踪 Copilot OTel 文件并复用已冻结的公开契约。
+    Copilot {
+        #[command(subcommand)]
+        action: CopilotCommand,
+    },
+
     /// 与 Git / PR / 本地 SQLite 缓存同步。
     Sync {
         #[command(subcommand)]
@@ -711,6 +717,31 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CopilotCommand {
+    /// 跟踪一个 Copilot OTel file exporter 文件，并显式绑定到给定 Run。
+    Watch {
+        /// 要跟踪的 Copilot OTel JSONL 文件。
+        #[arg(long)]
+        file: PathBuf,
+        /// 显式目标 Run；watcher 从不根据当前 active Run 推断历史归属。
+        #[arg(long)]
+        run: String,
+        /// 生产者实例标识；省略时按源文件沿用或新建。
+        #[arg(long)]
+        producer_id: Option<String>,
+        /// 目标年月分桶（`YYYY-MM`）。
+        #[arg(long)]
+        year_month: Option<String>,
+        /// 轮询间隔（毫秒）。
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// 只执行一次采集，不进入轮询。
+        #[arg(long, default_value_t = false)]
+        once: bool,
     },
 }
 
@@ -1291,6 +1322,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         Commands::Registry { action } => registry::execute(action, &opts),
         Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
         Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
+        Commands::Copilot { action } => handle_copilot(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
         Commands::Report {
             action,
@@ -2715,6 +2747,143 @@ fn reconcile_copilot_session(
         );
     }
     Ok(())
+}
+
+fn handle_copilot(
+    action: CopilotCommand,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    match action {
+        CopilotCommand::Watch {
+            file,
+            run,
+            producer_id,
+            year_month,
+            interval_ms,
+            once,
+        } => watch_copilot_otel(
+            &file,
+            CopilotWatchOptions {
+                run,
+                producer_id,
+                year_month,
+                interval_ms,
+                once,
+            },
+            cwd,
+            cfg,
+            cli,
+        ),
+    }
+}
+
+/// The explicit choices of one watcher invocation.
+struct CopilotWatchOptions {
+    run: String,
+    producer_id: Option<String>,
+    year_month: Option<String>,
+    interval_ms: u64,
+    once: bool,
+}
+
+/// Watch one Copilot OTel file and import its canonical facts into `run`.
+///
+/// Ownership is the explicit `--run`; the current active Run is never
+/// consulted. The private state records the file generation and the earliest
+/// pending evidence, and is advanced only after the public facts commit.
+fn watch_copilot_otel(
+    file: &Path,
+    options: CopilotWatchOptions,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let CopilotWatchOptions {
+        run,
+        producer_id,
+        year_month,
+        interval_ms,
+        once,
+    } = options;
+    let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+    let canonical = fs::canonicalize(file)
+        .or_else(|_| {
+            if file.is_absolute() {
+                Ok(file.to_path_buf())
+            } else {
+                env::current_dir().map(|cwd| cwd.join(file))
+            }
+        })
+        .map_err(|err| CliError::Runtime(format!("无法解析源文件 {}: {err}", file.display())))?;
+    let state_path = agent_run_tracker::copilot::watch::state_path(&target.root, &canonical)
+        .map_err(CliError::Runtime)?;
+    let mut state =
+        agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
+
+    loop {
+        let bytes = fs::read(&canonical).map_err(|err| {
+            CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
+        })?;
+        let generation = agent_run_tracker::copilot::watch::generation_fingerprint(&bytes);
+        if state.generation != generation {
+            state.generation = generation;
+            state.committed_offset = 0;
+            state.pending_from_offset = None;
+        }
+        let raw = String::from_utf8(bytes.clone())
+            .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
+        let parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
+        let anchor = parsed.source_anchor().map_err(CliError::Validation)?;
+        let anchor = anchor.to_string();
+        match state.bindings.get(&anchor) {
+            Some(owner) if owner != &target.id => {
+                return Err(CliError::Validation(
+                    "Copilot session 已绑定到其他 Run，拒绝隐式切换 (copilot_session_owner_conflict)"
+                        .to_string(),
+                ));
+            }
+            None => {
+                state.bindings.insert(anchor, target.id.clone());
+            }
+            _ => {}
+        }
+
+        let log = SourceLog {
+            adapter: CliAdapterKind::CopilotOtel,
+            file: &canonical,
+            execution_id: None,
+            counter_start: "0",
+            source_anchor: None,
+            selection: Selection::default(),
+        };
+        ingest_log(
+            log,
+            (
+                Some(target.id.clone()),
+                Some(target.month.clone()),
+                producer_id.clone(),
+            ),
+            cwd,
+            cfg,
+            cli,
+        )?;
+
+        state.pending_from_offset = parsed.diagnostics.first_pending_offset;
+        state.committed_offset = state.pending_from_offset.unwrap_or(bytes.len() as u64);
+        agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
+
+        if once {
+            return Ok(());
+        }
+        if interval_ms == 0 {
+            return Err(CliError::Validation(
+                "--interval-ms 必须大于 0；只执行一次请用 --once".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+    }
 }
 
 fn handle_ingest(

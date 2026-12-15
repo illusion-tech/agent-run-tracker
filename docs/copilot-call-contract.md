@@ -614,6 +614,14 @@ cursor 可记录 file generation、byte/line offset 或 chunk position，但不�
 commit 后推进 cursor，不足以覆盖尚未成为 final fact 的 start/pending evidence。
 watcher 采用以下规则之一，第一版选择“pending watermark 不越过”：
 
+当前 `art copilot watch` 实现：
+
+- 每轮重新解析当前文件，公开 identity 幂等写入；
+- 未完成 chat/tool 不生成 final fact；
+- 私有状态记录 generation、committed offset 与 earliest pending offset，只在提交成功后推进；
+- 文件 generation 变化（轮转/截断）时重置 offset；
+- 重启后重读文件并以公开 claim/evidence identity 去重，pending 证据在后续轮次完成。
+
 ```text
 earliest_pending_offset
 ```
