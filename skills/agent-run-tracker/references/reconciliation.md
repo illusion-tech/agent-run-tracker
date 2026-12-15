@@ -5,6 +5,30 @@ Use only verified, non-sensitive identifiers. Sync writes local records and
 can replace an existing PR or task file. Review an existing record first.
 Omit free-text notes and never infer a merge or closure from a successful run.
 
+## Record a verified link
+
+Skip ordinary work. Require permission to record and a verified external
+reference. Check `art sync links --help` and `art report links --help`.
+Supply the verified `--repo` and `--data-repo` on every command.
+
+1. For a dedicated repair or retry use the ended Run directly. Use
+   `report links "$task" --run "$run" --json --minify` only for a mixed
+   Run. Copy complete candidate references for independently confirmed
+   requests. Never select by token count, timestamps or output order alone.
+   Keep a verified relationship with uncertain scope as `unmeasured`.
+2. Prepare a private batch outside the data tree following the
+   [link contract](https://github.com/illusion-tech/agent-run-tracker/blob/main/docs/cli-design.md#repair-and-retry-evidence).
+   Use an explicit review ID and round or an independent review Run.
+   A retry needs a distinct previous Run. Keep the source and decision
+   separate. Exclude comments, private paths, prompts and usage totals.
+3. Check `sync links --file "$file" --dry-run --json` for conflicts and
+   expected subtotals. Confirm with `sync links --file "$file" --expect "$preview"`
+   using the returned digest. On mismatch recheck the original evidence.
+4. Re-read `report links "$task" --json --minify` and validate locally.
+   Preserve stale history and use explicit revocation for a correction.
+   Review the complete publication scope and obtain separate permission
+   before sharing association records.
+
 ## Record an observed outcome
 
 After a rebase merge, work in the business repository. Use the final PR
@@ -94,9 +118,10 @@ Keep `--same-clock` off unless the caller has verified comparable clocks.
 Report wall sum with its record count. Check `timing.unavailable_reason`
 and any conflicts before using the timeline. Parallel time counts each
 overlap once. Extra coverage counts additional simultaneous Runs. Neither
-proves time saved. Report recorded rework rounds separately from repair and
-retry costs, which remain unknown. Do not query more Runs merely to fill
-these explicit unknowns.
+proves time saved. Read the PR rounds separately from the optional
+`linked` subtotals. Use `union` to avoid counting the intersection twice.
+Keep nulls, measured zeros and observed lower bounds distinct. Do not
+query more Runs to infer missing associations.
 
 When you have the work item and the complete Run ID, check for `runs` in
 `art report --help`. Request just that row for exact wall time, Harness,

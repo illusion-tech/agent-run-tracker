@@ -45,7 +45,7 @@ impl Wall {
 }
 
 #[derive(Default)]
-pub(super) struct Timeline {
+pub(in crate::store) struct Timeline {
     runs: usize,
     wall: Wall,
     endpoints: Vec<(i64, bool)>,

@@ -3,6 +3,7 @@
 
 mod breakdown;
 mod compare;
+mod links;
 mod runs;
 mod select;
 mod task;

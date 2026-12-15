@@ -7,6 +7,11 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Repair and retry evidence** (#103). Record verified scopes offline
+  with `art sync links`, inspect them with `art report links` and read
+  overlapping subtotals in `report breakdown`. Upgrade data repository
+  readers and validators before sharing the optional link files.
+
 - **Work item comparisons** (#100). `art report compare --cohort <FILE>`
   combines local grouping and acceptance evidence with projected Run usage.
   Compare tokens per accepted item, delivery times and first decisions.

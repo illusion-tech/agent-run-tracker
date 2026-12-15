@@ -30,6 +30,7 @@ use crate::usage::{Bounds, Semantics};
 pub mod breakdown;
 pub mod compare;
 mod details;
+pub mod links;
 mod measurements;
 pub use details::{
     ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
@@ -247,7 +248,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 22;
+const CACHE_SCHEMA_VERSION: u32 = 23;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -265,6 +266,7 @@ const DERIVED_TABLES: &[&str] = &[
     "tool_calls",
     "desktop_usage",
     "pr_reviews",
+    "task_links",
     "commit_links",
     "retired_records",
 ];
@@ -514,6 +516,10 @@ impl TelemetryDb {
                     output_tokens INTEGER,
                     reasoning_output_tokens INTEGER,
                     PRIMARY KEY (run_id, source_anchor)
+                );
+                CREATE TABLE IF NOT EXISTS task_links (
+                    task_id TEXT PRIMARY KEY,
+                    record TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS pr_reviews (
                     repo TEXT NOT NULL,
@@ -1651,6 +1657,16 @@ impl TelemetryDb {
         self.atomically(|db| db.reload_repo_dir(repo_data_dir, |_, _| {}))
     }
 
+    /// Rebuild for validation or an explicit sync. Read-only reports may still
+    /// diagnose stale selections, but cannot charge them.
+    pub fn rebuild_repo_dir(&mut self, dir: &Path) -> Result<usize, String> {
+        self.atomically(|db| {
+            let n = db.reload_repo_dir(dir, |_, _| {})?;
+            db.validate_links().map_err(str::to_owned)?;
+            Ok(n)
+        })
+    }
+
     fn reload_repo_dir(
         &mut self,
         repo_data_dir: &Path,
@@ -1710,11 +1726,16 @@ impl TelemetryDb {
         self.recompute_dirty_streams()?;
 
         let mut errors = Vec::new();
+        let mut linked = Vec::new();
         for file in sources.records {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
             let raw: serde_json::Value = serde_json::from_str(&text)
                 .map_err(|err| format!("{}: JSON 语法错误: {err}", file.display()))?;
+            if links::is_source(&file, &raw) {
+                linked.push((file, text));
+                continue;
+            }
             if !is_pr_source(&file, &raw) {
                 continue;
             }
@@ -1731,6 +1752,10 @@ impl TelemetryDb {
                 "
 ",
             ));
+        }
+        for (file, text) in linked {
+            self.index_links(&mut layout, repos, &key, &file, text.as_bytes())
+                .map_err(str::to_owned)?;
         }
         Ok(total)
     }

@@ -3,6 +3,8 @@
 mod breakdown;
 #[path = "report_compare.rs"]
 mod compare;
+#[path = "report_links.rs"]
+mod links;
 #[path = "report_runs.rs"]
 mod runs;
 

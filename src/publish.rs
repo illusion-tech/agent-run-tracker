@@ -136,6 +136,7 @@ pub enum FileKind {
     Run,
     Pr,
     Task,
+    Links,
 }
 
 /// How a file differs from the baseline.
@@ -354,6 +355,9 @@ pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, P
                 kind: file.kind,
                 status,
             }),
+            None if file.kind == FileKind::Links => {
+                violations.push(format!("{}: link_record_rewritten", file.rel))
+            }
             None => violations.push(format!(
                 "{}: 基线中的记录被改写或删除，文件不再以基线中的记录开头 (run_record_rewritten)",
                 file.rel
@@ -666,7 +670,9 @@ fn select(
             if value.get("task_id").and_then(Value::as_str) != Some(task.as_str()) {
                 continue;
             }
-            let kind = if is_pr_source(path, &value) {
+            let kind = if crate::store::links::is_source(path, &value) {
+                FileKind::Links
+            } else if is_pr_source(path, &value) {
                 FileKind::Pr
             } else {
                 FileKind::Task
@@ -677,6 +683,19 @@ fn select(
                 kind,
                 bytes,
             });
+        }
+    }
+    if let Unit::Task(task) = unit
+        && selected.iter().any(|f| f.kind == FileKind::Links)
+    {
+        let mut db = crate::store::TelemetryDb::open_in_memory().map_err(WriteError::Runtime)?;
+        db.load_repo_dir(&dir)
+            .map_err(|_| WriteError::Validation("invalid_links".into()))?;
+        let report = db
+            .report_links(task, None, false)
+            .map_err(|code| WriteError::Validation(code.into()))?;
+        if report.linked.is_none_or(|s| !s.stale.is_empty()) {
+            return Err(WriteError::Validation("stale_selection".into()));
         }
     }
     match (unit, selected.len()) {
@@ -804,6 +823,10 @@ fn compare(top: &Path, base: &str, file: &Selected) -> Result<Option<FileStatus>
         FileKind::Run => None,
         // `sync pr` and `sync task` rewrite their records in place.
         FileKind::Pr | FileKind::Task => Some(FileStatus::Updated),
+        FileKind::Links if crate::store::links::extends(&held, &file.bytes) => {
+            Some(FileStatus::Updated)
+        }
+        FileKind::Links => None,
     })
 }
 
@@ -849,8 +872,11 @@ fn check_branch(
         if let Some(file) = ours.get(path.as_ref()) {
             // Compared with every selected file below.
             if let Some(pushed) = &pushed
-                && file.kind == FileKind::Run
-                && !extends(pushed, &file.bytes)
+                && match file.kind {
+                    FileKind::Run => !extends(pushed, &file.bytes),
+                    FileKind::Links => !crate::store::links::extends(pushed, &file.bytes),
+                    _ => false,
+                }
             {
                 violations.push(ahead(&path, branch));
             }
@@ -862,11 +888,17 @@ fn check_branch(
             current &= held.is_none();
             continue;
         };
-        match held {
-            Some(held) if !path.ends_with(".jsonl") || extends(&pushed, &held) => {
-                current &= records(&held) == records(&pushed);
+        let preserved = held.as_ref().is_some_and(|base| {
+            if crate::store::links::named(Path::new(path.as_ref())) {
+                crate::store::links::extends(&pushed, base)
+            } else {
+                !path.ends_with(".jsonl") || extends(&pushed, base)
             }
-            _ => violations.push(ahead(&path, branch)),
+        });
+        if let Some(base) = held.filter(|_| preserved) {
+            current &= records(&base) == records(&pushed);
+        } else {
+            violations.push(ahead(&path, branch));
         }
     }
     if !violations.is_empty() {

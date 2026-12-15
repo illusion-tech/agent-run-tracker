@@ -115,7 +115,11 @@ impl Text {
         if self.pretty {
             self.row(
                 "Repair / retry",
-                "tokens unknown  ·  no repair or retry links in Run details",
+                if c.rework_retry_evidence == "task_links_not_aggregated" {
+                    "tokens unknown  ·  see linked subtotals per task"
+                } else {
+                    "tokens unknown  ·  no repair or retry links in Run details"
+                },
             );
         } else {
             self.row(

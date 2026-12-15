@@ -57,7 +57,8 @@ Harness logs / CLI lifecycle
 data/v1/repos/<repo>/
 ├── runs/YYYY-MM/<run_id>.jsonl        ◀── Append-only source of truth (Git-tracked)
 ├── prs/<thousand-bucket>/pr-<n>.json  ◀── PR commit mapping records (Git-tracked)
-└── tasks/<thousand-bucket>/task-<n>.json
+├── tasks/<thousand-bucket>/task-<n>.json
+└── tasks/<thousand-bucket>/links-<n>.json  ◀── Optional verified scopes
         │
         ▼ (idempotent ingestion / `art sync rebuild`)
 Local SQLite cache (telemetry.db)      ◀── Derived index only (.gitignore'd, disposable)
@@ -165,7 +166,19 @@ coverage. Validate recorded wall times independently of cross-Run clock
 comparability. The sum includes all reported values, including conflicts.
 One inconsistency invalidates the whole interval comparison. The
 [CLI contract](cli-design.md#work-item-breakdown) describes the denominator,
-time fields and unsupported retry and repair costs.
+time fields and separately linked subtotals.
+
+[Repair and retry evidence](cli-design.md#repair-and-retry-evidence) lives
+outside both the immutable Run stream and the replaceable PR snapshot.
+Projection cache v23 adds a derived task-keyed copy. Resolve it against
+the same projected requests as Run details after recomputing counters.
+The portable reference is `q_` plus the full lowercase SHA-256 of UTF-8
+`art:103:v1`, a zero byte, the Run ID, a zero byte and the projected
+request ID. It identifies evidence without copying the native ID. The
+writer also hashes the normalized claim and selected facts. Neither hash
+authenticates external evidence. Explicit rebuild validates bindings
+before commit. A reporting query can expose stale IDs without attributing
+those amounts.
 
 The [cohort query](cli-design.md#comparing-work-items) binds one validated
 manifest to a dataset declaration. It checks timestamps during the normal
@@ -284,6 +297,9 @@ takes precedence.
   (`baseline.rs`) is where it checks the rule, against a baseline commit. A
   Run file the commit holds must begin with the records it held, and a Run
   file or PR or task record it holds must stay at its path.
+- Work item links preserve the normalized sets of claims, decisions and
+  revocations at their original path. The writer checks graph consistency
+  across batches and serializes changes with PR replacements.
 - Baselines, coverage and deduplication are decided when reading. The result
   is independent of line order, batch boundaries and database reopening.
 - Each invariant has one definition. The writer, `art validate` and the
@@ -866,9 +882,9 @@ remote of the data repository. Collecting, ending a Run and `sync` never
 publish; a project that does not share its records never calls it.
 
 - **Selection.** A work item selects every Run file of the dataset that
-  links it, shared Runs included, with the PR and task records whose
-  `task_id` names it; a Run selects its file. Every selected Run must have
-  ended and link a work item. Each file is read once, and those bytes are
+  links it, shared Runs included, with PR, task and link records whose
+  `task_id` names it. A Run selects its file. Every selected Run must have
+  ended and link a work item. The selected bytes are
   compared, checked and committed. A file is checked at its path through
   the layout, and compared and committed at the path Git tracks, which
   differs where a section links to an archive.

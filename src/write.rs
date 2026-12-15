@@ -709,7 +709,10 @@ pub fn write_pr_sync_file(
     let prs = Section::Prs.dir(data_repo_root, &dir)?;
     let path = pr_file_path(&prs, record.pr_number);
     check_record_destination(data_repo_root, &path)?;
+    let _guard = SingleWriterLock::in_existing_dir(&dir.join(".art-metadata.lock"))?;
     let original = previous_pr(data_repo_root, &path)?;
+    crate::store::links::check_pr(data_repo_root, &dir, record, original.as_deref())
+        .map_err(str::to_owned)?;
     let text =
         serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
     replace_verified(

@@ -97,6 +97,8 @@ art --version
 如果 `art report --help` 列出 `breakdown`，把 `report task` 换为 `report breakdown`，即可按角色查看 Token 消耗和记录的墙钟时间。
 也可用 `--by status`、`--by harness` 或 `--by model` 切换维度。仅在确认时钟可比后加 `--same-clock`。
 详见[工作项投入分析](docs/cli-design.md#work-item-breakdown)和[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
+若帮助列出 `links`，可用 `report links` 核对[评审修复和重试的关联范围](docs/cli-design.md#repair-and-retry-evidence)。
+工作项报告按请求去重，单列已关联小计。缺少独立时间证据的片段保留未知。
 
 如果 `art report --help` 列出 `compare`，可以在仓库根目录试用[队列清单示例](examples/cohort.json)。
 
