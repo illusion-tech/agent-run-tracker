@@ -33,6 +33,7 @@ src/
 ├── write.rs           # The data-repo write transaction: locks, staging, claims, append
 ├── catalog.rs         # Rebuildable local catalog of Run files, claims and anchors
 ├── store.rs           # SQLite projection: atomic batch application, rebuild and queries
+├── store/breakdown/   # Work item distribution groups and Run interval calculations
 ├── coverage.rs        # How the usage records of a Task add up in reports
 ├── cache_file.rs      # Ownership of the local SQLite caches
 ├── cache_layouts.rs   # Earlier cache layouts, generated from the Git history of ART
@@ -136,6 +137,34 @@ exceed the elapsed time when the Runs overlap.
 For example, two independent Runs with 9,000 and 1,000 tokens have a Task
 total of 10,000 in either order. The details distinguish those allocations
 without changing the Task report.
+
+#### Work item distributions
+
+`TelemetryDb::task_breakdown` reads the linked Run rows, synced PRs and
+measurements in one SQLite read transaction. Task and Breakdown share
+`task_coverage`, which passes each projected record to the caller before
+moving it into the coverage forest. All dimensions use that same snapshot.
+There is no second pass through the CLI, new event type or new cache table.
+
+The forest determines total input and output. Distribution groups retain
+only direct contributions that survive every interpretation. A tree record
+can describe descendants and never becomes a charge to the parent's role
+or model. The coverage frontier alone is insufficient to distribute tokens.
+For example, a direct parent amount of 12, a tree amount of 7 and a direct
+child amount of 7 can prove 19 without proving 26. The direct lower bounds
+are still usable. Never subtract observed bounds to compute a residual.
+For an exact partition, subtract the exact assigned sum from the exact Task
+total. An exact zero assigned to named model requests can coexist with a
+positive total consisting entirely of counter readings.
+
+The timeline sweeps sorted endpoint pairs over half-open Run intervals.
+Accumulate each slice once for positive depth and once for depth at least
+two. Depth above two contributes further multiplicity only to extra
+coverage. Validate recorded wall times independently of cross-Run clock
+comparability. The sum includes all reported values, including conflicts.
+One inconsistency invalidates the whole interval comparison. The
+[CLI contract](cli-design.md#work-item-breakdown) describes the denominator,
+time fields and unsupported retry and repair costs.
 
 ### 3.3 Tool Time Accounting
 

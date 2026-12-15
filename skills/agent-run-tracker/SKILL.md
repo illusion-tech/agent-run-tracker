@@ -14,7 +14,11 @@ without starting a run. For a quick summary, append `--compact` if
 format flags for a person viewing the report. With a known work item and
 Run ID, check `art report --help` for `runs` and use `report runs "$task"
 --run "$run"` with JSON and the verified destination. Stop if no row
-matches. Use `report task` JSON directly for totals or a complete snapshot.
+matches. For work item distributions check for `breakdown` and select
+one dimension with `report breakdown "$task" --by role` or the appropriate
+`harness`, `model` or `status` choice. Only add `--same-clock` for verified
+comparable clocks. Keep unknown retry and repair costs unknown.
+Use `report task` JSON directly for totals or a complete snapshot.
 If `art report --help` lists `--minify`, prefer `--json --minify` when
 reading a full report into context. The entire JSON object fits on one line.
 Installing this Skill grants no permission to record or

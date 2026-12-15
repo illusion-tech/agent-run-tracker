@@ -1,0 +1,292 @@
+//! Only disjoint, direct records can be assigned. Tree records contribute
+//! through coverage to the denominator, never as a second set of charges.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::{Amount, By, Distribution, Evidence, Group, RecordKind, timing::Wall};
+use crate::store::{
+    details::{ModelKey, RunInfo},
+    measurements::Measurement,
+};
+use crate::usage::{Bounds, FIELDS};
+
+#[derive(Default)]
+struct Sum(Option<Bounds>);
+
+impl Sum {
+    fn add(&mut self, bounds: Bounds) {
+        self.0 = Some(self.0.map_or(bounds, |prev| prev.add(&bounds)));
+    }
+
+    fn amount(&self) -> Amount {
+        self.0.map(Amount::from_bounds).unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Observations<'a> {
+    direct: HashMap<&'a str, Sum>,
+    models: BTreeMap<ModelKey, (usize, Sum)>,
+    tree: bool,
+    limits: [u64; FIELDS],
+}
+
+impl<'a> Observations<'a> {
+    pub fn observe(
+        &mut self,
+        by: By,
+        run: &'a RunInfo,
+        record: &Measurement,
+    ) -> Result<(), String> {
+        let Some(bounds) = record.row.usage else {
+            return Ok(());
+        };
+        // Every group and every interpretation of the forest is bounded
+        // by the sum of all records. Check before feeding either accumulator.
+        for (i, limit) in self.limits.iter_mut().enumerate() {
+            let high = bounds.exact[i].max(bounds.lower[i]).unwrap_or(0);
+            *limit = limit.checked_add(high).ok_or("Token 字段求和溢出")?;
+        }
+        if record.row.tree {
+            self.tree = true;
+            return Ok(());
+        }
+        let direct = if run.missing_usage {
+            bounds.unknown()
+        } else {
+            bounds
+        };
+        if by != By::Model {
+            self.direct
+                .entry(run.row.run_id.as_str())
+                .or_default()
+                .add(direct);
+        }
+        if matches!(by, By::Model | By::All) {
+            let (records, sum) = self
+                .models
+                .entry(ModelKey::from_record(record))
+                .or_default();
+            *records += 1;
+            sum.add(direct);
+        }
+        Ok(())
+    }
+
+    pub fn finish(
+        self,
+        by: By,
+        runs: &[RunInfo],
+        total: Option<u64>,
+        overlap: bool,
+    ) -> BTreeMap<&'static str, Distribution> {
+        let tree_reason = self.tree.then_some(if overlap {
+            "tree_overlap"
+        } else {
+            "tree_scope"
+        });
+        let mut result = BTreeMap::new();
+        for (dim, name) in [
+            (By::Role, "role"),
+            (By::Harness, "harness"),
+            (By::Status, "status"),
+        ] {
+            if by != By::All && by != dim {
+                continue;
+            }
+            let mut keys = BTreeMap::<Option<&str>, (usize, Wall, Sum)>::new();
+            for info in runs {
+                let run = &info.row;
+                let key = match dim {
+                    By::Role => Some(run.role.as_str()),
+                    By::Harness => Some(info.harness_id.as_str()),
+                    By::Status => run.status.as_deref(),
+                    _ => unreachable!(),
+                };
+                let (count, wall, sum) = keys.entry(key).or_default();
+                *count += 1;
+                wall.record(run.wall_time_ms);
+                if let Some(direct) = self.direct.get(run.run_id.as_str()).and_then(|v| v.0) {
+                    sum.add(direct);
+                }
+                if info.missing_usage {
+                    sum.add(Bounds::default());
+                }
+            }
+            let mut split = Split::default();
+            for (key, (count, wall, sum)) in keys {
+                let evidence = Evidence::Runs {
+                    runs: count,
+                    wall_records: wall.records,
+                    reported_wall_ms: wall.total(),
+                };
+                split.push(key.map(str::to_owned), evidence, sum, key.is_some());
+            }
+            result.insert(name, split.finish(total, runs.is_empty(), tree_reason));
+        }
+        if matches!(by, By::Model | By::All) {
+            let mut split = Split::default();
+            for (key, (records, sum)) in self.models {
+                let named_request = key.attributable();
+                let evidence = Evidence::Model {
+                    effort: key.effort,
+                    kind: key.kind,
+                    records,
+                };
+                split.push(key.model_id, evidence, sum, named_request);
+            }
+            result.insert("model", split.finish(total, runs.is_empty(), tree_reason));
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct Split {
+    groups: Vec<Group>,
+    assigned: Sum,
+    unassigned: Sum,
+}
+
+impl Split {
+    fn push(&mut self, key: Option<String>, evidence: Evidence, sum: Sum, assign: bool) {
+        if let Some(value) = sum.0 {
+            if assign {
+                self.assigned.add(value);
+            } else {
+                self.unassigned.add(value);
+            }
+        }
+        self.groups.push(Group {
+            key,
+            evidence,
+            amount: if assign {
+                sum.amount()
+            } else {
+                Amount::default()
+            },
+        });
+    }
+
+    fn finish(
+        self,
+        total: Option<u64>,
+        empty: bool,
+        tree_reason: Option<&'static str>,
+    ) -> Distribution {
+        let assigned = self.assigned.amount();
+        let unassigned = self.unassigned.amount();
+        // Subtract only exact values. For partial evidence the *direct*
+        // unassignable records, never a difference of lower bounds, prove
+        // the lower bound on the unassigned amount.
+        let exact = total.and_then(|total| {
+            let known = if self.assigned.0.is_some() {
+                assigned.tokens?
+            } else {
+                0
+            };
+            Some((known, total.checked_sub(known)?))
+        });
+        let (attributed_tokens, unattributed_tokens) = exact.unzip();
+        let reason = if empty {
+            Some("no_runs")
+        } else if tree_reason.is_some() {
+            tree_reason
+        } else if exact.is_none() {
+            Some("incomplete_evidence")
+        } else if self.unassigned.0.is_none() {
+            None
+        } else if self.groups.iter().all(|g| {
+            matches!(
+                g.evidence,
+                Evidence::Model {
+                    kind: RecordKind::Snapshot,
+                    ..
+                }
+            )
+        }) {
+            Some("snapshot_only")
+        } else {
+            Some("unattributed_records")
+        };
+        Distribution {
+            attributed_tokens,
+            unattributed_tokens,
+            observed_attributed_tokens: if exact.is_none() {
+                assigned.tokens.or(assigned.observed_tokens)
+            } else {
+                None
+            },
+            observed_unattributed_tokens: if exact.is_none() {
+                unassigned.tokens.or(unassigned.observed_tokens)
+            } else {
+                None
+            },
+            reason,
+            groups: self.groups,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::{INPUT, OUTPUT};
+
+    fn sample(input: Option<u64>, output: Option<u64>) -> Sum {
+        let mut b = Bounds::default();
+        b.exact[INPUT] = input;
+        b.exact[OUTPUT] = output;
+        b.lower = b.exact;
+        Sum(Some(b))
+    }
+
+    fn request() -> Evidence {
+        Evidence::Model {
+            effort: None,
+            kind: RecordKind::Request,
+            records: 1,
+        }
+    }
+
+    #[test]
+    fn one_known_side_proves_a_bound_and_an_unlabelled_request_keeps_its_own_bound() {
+        let mut split = Split::default();
+        split.push(Some("a".into()), request(), sample(Some(17), None), true);
+        split.push(None, request(), sample(None, Some(5)), false);
+        let d = split.finish(None, false, None);
+        assert_eq!(d.attributed_tokens, None);
+        assert_eq!(d.unattributed_tokens, None);
+        assert_eq!(d.observed_attributed_tokens, Some(17));
+        assert_eq!(d.observed_unattributed_tokens, Some(5));
+        assert_eq!(d.groups[0].amount.observed_tokens, Some(17));
+        assert_eq!(d.groups[1].amount.observed_tokens, None);
+    }
+
+    #[test]
+    fn exact_remainder_keeps_snapshot_and_tree_cost_out_of_the_named_request() {
+        let mut split = Split::default();
+        split.push(
+            Some("known".into()),
+            request(),
+            sample(Some(10), Some(2)),
+            true,
+        );
+        let summary = Evidence::Model {
+            effort: None,
+            kind: RecordKind::Summary,
+            records: 1,
+        };
+        split.push(
+            Some("known".into()),
+            summary,
+            sample(Some(6), Some(2)),
+            false,
+        );
+        let d = split.finish(Some(25), false, Some("tree_scope"));
+        assert_eq!(d.attributed_tokens, Some(12));
+        assert_eq!(d.unattributed_tokens, Some(13));
+        assert_eq!(d.groups[1].amount.tokens, None);
+        assert_eq!(d.reason, Some("tree_scope"));
+    }
+}

@@ -1,6 +1,7 @@
-//! Text rendering for the three read-only reports. Selection, counts and
+//! Text rendering for the read-only reports. Selection, counts and
 //! drill-down hints are shared. JSON bypasses this module entirely.
 
+mod breakdown;
 mod runs;
 mod select;
 mod task;
