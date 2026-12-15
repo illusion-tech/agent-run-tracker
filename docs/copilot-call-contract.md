@@ -342,8 +342,8 @@ private-only
 
 不同 semantic field 即使数值相同也分别合并。
 
-首版跨 channel automatic field refinement 默认关闭。启用前，公开记录应使用 immutable
-field evidence，而不是分配器本地的单整数 revision：
+跨 channel automatic field refinement 使用 immutable field evidence，而不是分配器本地的
+单整数 revision：
 
 - 每条 field evidence 有稳定 evidence ID、entity ID、field semantic、value/bound、knownness；
 - 两个 worktree 可以独立写出兼容的不同字段 evidence；
@@ -830,8 +830,9 @@ no cloud per-call evidence
 - ART 的 one-source/claim 保护仍成立。
 
 primary registration、immutable key、request existence/count、Run ownership 与 coverage
-是首版显式 ingest 的发布门槛。pending recovery 是 watcher 门槛。field refinement
-是单独门槛。
+是首版显式 ingest 的发布门槛。pending recovery 是 watcher 门槛。field refinement 是
+单独门槛，其 projection 合并已实现：只提升 unknown/lower bound，不改变 canonical
+identity、request 数或 Run ownership。
 
 ## 21. Required acceptance scenarios
 

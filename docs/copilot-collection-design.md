@@ -160,7 +160,7 @@ anchor 登记，所有 Run/worktree/选区复用，不允许同一 session 按 r
 
 - primary meter 生成 canonical request/tool facts；
 - secondary channel 做冲突检测、alias corroboration 和 coverage reconciliation；
-- unknown-to-known refinement 默认关闭，只有 field-evidence/write/rebuild 契约通过验收后才开启；
+- unknown-to-known refinement 已接入 projection：只补 unknown 字段，按 exact/lower-bound 确定性合并；
 - secondary 不增加 call count、usage delta 或 claim。
 
 详细归并与 field-evidence 规则见
@@ -1331,8 +1331,9 @@ writer、validate、catalog claim 与 SQLite rebuild 已使用相同 record iden
 - [x] full-session preview/import
 - replay idempotency
 
-当前首版计模型 request 与 verified `execute_tool`；不从 `invoke_agent`
-汇总推导工具。journal secondary 只校验，不自动补字段或补调用。
+当前计模型 request 与 verified `execute_tool`；不从 `invoke_agent`
+汇总推导工具。journal 的 `session.usage_record` 只做 reconciliation，不补计调用；
+字段补全由公开 `copilot_field_evidence` 在 projection 中按 exact/lower-bound 合并。
 
 ### Phase 4：session event 回填
 
@@ -1370,7 +1371,7 @@ watcher 每次轮询重新解析当前文件并以公开 identity 幂等写入�
 | Phase 0 format probes | fixture scope、脱敏和 identifier cardinality；不生成可发布 facts |
 | 显式 local ingest | session-level primary registration、immutable key、request existence/count、Run ownership、coverage |
 | watcher | 上述 ingest 契约 + first-late ownership、public ownership claim、pending watermark/restart recovery |
-| 自动跨来源 field completion | immutable field evidence、bounds merge、公开 alias、顺序无关 rebuild |
+| 自动跨来源 field completion | immutable field evidence、bounds merge、公开 alias、顺序无关 rebuild（已接入 projection；journal 调用仍只 reconciliation） |
 | Cloud aggregate | raw usage unit、token permission、partial/task-scope 语义 |
 
 因此 Phase 0 可以立即开始；实现 Agent 可以在 Phase 1 收敛契约，但不得先发布
@@ -1410,7 +1411,7 @@ watcher 每次轮询重新解析当前文件并以公开 identity 幂等写入�
 3. **reader/source channel 不等于 accounting source**；所有 Copilot facts 走 canonical merge。
 4. 每个原始 session 在 data repository 内原子登记一种 primary meter；首版不可切换。
 5. canonical key 发布后永久不变；迟到 strong ID 只能成为 alias。
-6. 第一版 secondary 只校验，field refinement 默认关闭。
+6. secondary 不生成独立计量事实；unknown-to-known refinement 只补 unknown 字段，不重键请求。
 7. `interactionId`、message/event ID 和 tuple 不承担 call identity。
 8. requested model 与 resolved model 分开保存。
 9. Run ownership 由公开 unit-start binding/预登记决定，不由 watcher 当前 active Run 决定。
@@ -1435,8 +1436,8 @@ Phase 6: cloud aggregate
 ```
 
 在对应能力门槛完成前，不应冻结其公开 Copilot record layout，也不应发布可用于评测的
-request/model/token facts。首版维持 session-level primary、immutable key、secondary
-只校验和自动 refinement 关闭。
+request/model/token facts。首版维持 session-level primary、immutable key；secondary 不生成
+独立计量事实，自动 refinement 只补 unknown 字段、按公开 evidence 确定性合并。
 
 ## 21. 参考资料
 
