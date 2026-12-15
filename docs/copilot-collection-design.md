@@ -1321,9 +1321,16 @@ upstream 的 retry/forwarding/compaction 生产样本。
 - [x] subagent instance/definition fixture
 - [x] resume/fork/compaction lifecycle fixture
 - [ ] App local fixture（真实 App 采集）
-- [ ] SDK fixture（SDK 控制 session）
+- [ ] SDK fixture（SDK 控制 session）——**受环境限制**：bundled `copilot-sdk` 需要
+  平台包 `@microsoft/copilot-sdk-win32-x64`，直接 `require` 时无法解析；需在完整
+  npm 安装的 SDK 环境下采集
 - [ ] Claude/Copilot mixed Collector fixture
 - [ ] 真实 upstream retry/forwarding/compaction 生产样本
+
+SDK 采集实测记录（1.0.125 bundled 包）：`CopilotClient` 要求
+`mode: 'coding-agent' | 'empty'`，随后在 `start()` 阶段因无法解析平台包
+`@microsoft/copilot-sdk-win32-x64` 失败。因此 SDK 路径的身份/事件基数尚未在本环境
+验证；已确认的 journal/OTel 字段不因该失败而改变。
 
 验收：
 
