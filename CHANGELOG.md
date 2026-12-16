@@ -5,28 +5,59 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.7.0
 
-- **Repair and retry evidence** (#103). Record verified scopes offline
-  with `art sync links`, inspect them with `art report links` and read
-  overlapping subtotals in `report breakdown`. Upgrade data repository
-  readers and validators before sharing the optional link files.
+### Highlights
 
+- **Reports for people and agents** (#86). `art report` commands now use
+  Pretty by default. Choose `--compact` for rows of named fields. Use
+  `--json` for the complete query result or `--json --minify` for the same
+  result on one line. Try the synthetic example in
+  [English](https://github.com/illusion-tech/agent-run-tracker/blob/v0.7.0/README.md#try-the-sample)
+  or [简体中文](https://github.com/illusion-tech/agent-run-tracker/blob/v0.7.0/README.zh-CN.md#运行示例)
+  (#91).
+- **Run details on demand** (#97, #98). Use `art report runs <TASK>` with
+  `--run <RUN_ID>`, `--incomplete` or `--failed-or-cancelled` to inspect
+  token usage, model records, timing and coverage. The report separates
+  direct usage from tree records and preserves unknowns and lower bounds.
+- **Work item breakdown** (#99). `art report breakdown <TASK>` shows token
+  use by role, harness, model or outcome, recorded wall time and observed
+  PR rework rounds. With comparable clocks, `--same-clock` also shows how
+  much time parallel Runs covered together.
 - **Work item comparisons** (#100). `art report compare --cohort <FILE>`
-  combines local grouping and acceptance evidence with projected Run usage.
-  Compare tokens per accepted item, delivery times and first decisions.
-  Shared work counts once, with separate bounds for uncertain allocations.
-
-- **Work item breakdown** (#99). `art report breakdown` shows token use by
-  role, Harness, model or outcome, recorded wall time and observed PR rework
-  rounds. With verified clocks, `--same-clock` also compares Run intervals.
-
+  combines a local cohort and independent acceptance evidence with Run
+  usage. Compare tokens per accepted item, delivery times and first
+  decisions. Shared work counts once in the whole cohort.
+- **Repair and retry evidence** (#103). Record verified scopes offline
+  with `art sync links` and check their status with `art report links`.
+  The breakdown shows repair, retry, intersection and union separately.
+  Requests in both categories count once in the union. A PR round or a
+  failed Run alone leaves the corresponding costs unknown.
 - **Read-only desktop session lookup** (#84). `art ingest locate` checks
   the native session ID in an authorized MiniMax Code, Codex Desktop or
   Claude Code Desktop directory. `ingest capabilities` lists support per
   source. Use `--local` privately with `ingest inspect --located-stdin`
   to check uniqueness, file identity and the completed prefix again.
   Imports still require an explicit file.
+
+### Upgrading
+
+- Scripts that parse text should switch to `--json`. Pretty and Compact
+  can show a selection of Runs and warnings. JSON preserves every result
+  of the requested query. Consumers of `ingest capabilities` should allow
+  the new `sources[].locate` field.
+- Existing Run and PR records need no edits or backfill. ART rebuilds
+  its derived SQLite projection from layout 22 to 23. Keep the source
+  files available and use a dedicated ART cache.
+- Upgrade data repository readers, validators and publishers before
+  sharing the first optional `tasks/<bucket>/links-<number>.json` file.
+  Review `art publish --task <TASK> --dry-run` before sharing. Publishing
+  a single Run excludes task links. Rust clients matching
+  `publish::FileKind` exhaustively need to handle `FileKind::Links`.
+- Use `art` and `agent-run-registry` 0.7.0 together. Registered IDs and
+  aliases are unchanged from 0.6.0. Install the
+  [matching Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.7.0/skills/agent-run-tracker)
+  with its entire `references/` directory.
 
 ## 0.6.0
 
