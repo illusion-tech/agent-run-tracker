@@ -23,37 +23,39 @@ ART leaves missing usage unknown and never scores code quality.
 `gh:example/widget#42`. The review run is missing response records.
 Only one of the two runs has complete coverage.
 
-Here is an excerpt from `art 0.6.0` running `report task` on that work item.
+The default Pretty report in `art 0.7.0` opens with the observed usage
+and the coverage gap.
 
 ```text
-Tokens   : input=n/a (observed=1200, cache_read=n/a, cache_write=n/a)
-           output=n/a (observed=300, reasoning=n/a)  total=n/a
-Warnings :
-  - run `run_01m9t077rddcfmcdtb0rk6btyv`: missing_response_records
-Effort   : openai/gpt-5.4[high]=1
-Tools    : calls=1 (attempts=1)  cumulative=1.2s  active_union=1.2s
+ART  /  TASK  gh:example/widget#42   [UNCERTAIN]
+Coverage        1 / 2 runs complete  ·  0 failed or cancelled
+Tokens          unknown total
+Observed        1,200 input tokens  ·  300 output tokens
+
+RUNS ──────── 2/2 shown   ·   warnings 1/1 shown
+! run_01m9t077rddcfmcdtb0rk6btyv  review          succeeded / partial
+  └─ missing_response_records
+✓ run_01m9t0761tqytddpqpf3y53tbg  implementation  succeeded / complete
 ```
 
 ART observed at least 1,200 input tokens and 300 output tokens. The full
-total is unknown (`n/a`). The 50% figure measures the share of runs with
-complete records. The fraction of tokens captured remains unknown.
-The [implementation record][implementation] names the tool behind the
-one reported call, `cargo_test`.
+total is unknown. One of two runs has complete coverage. The fraction of
+tokens captured remains unknown. The [implementation record][implementation]
+identifies the tool behind the one reported call, `cargo_test`.
 
 ## Try the sample
 
 Use the [sample directory][sample] from the same revision as this README.
-On GitHub, open the repository on this branch, select **Code → Download ZIP**
-and extract it. Start in the directory containing this README. The
-`v0.6.0` release archive predates the sample. Use that version of the CLI
-with the data linked here.
+For a matching copy, download **Source code (zip)** from the
+[v0.7.0 release][release], extract it, and start in the directory
+containing this README.
 
 You need no coding agent, real logs, Git checkout or existing ART settings.
 This example runs locally and publishes nothing.
 
 ### Install the CLI
 
-If `art --version` prints `art 0.6.0`, [run the report](#run-the-report).
+If `art --version` prints `art 0.7.0`, [run the report](#run-the-report).
 For a fresh install, use [rustup][rustup] with the Rust 1.100.0 toolchain
 and Cargo, a native C compiler and a linker. Make sure Cargo's `bin`
 directory is on your `PATH`. To keep another ART version, add `--root`
@@ -61,11 +63,11 @@ with a new directory to the install command and put its `bin` first on
 this shell's `PATH`.
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.6.0 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.7.0 --locked
 art --version
 ```
 
-Confirm `art 0.6.0` before continuing. The [release notes][release] identify
+Confirm `art 0.7.0` before continuing. The [release notes][release] identify
 the source commit. Your project needs no Cargo dependency.
 
 ### Run the report
@@ -104,34 +106,28 @@ After installation, the report works offline.
 }
 ```
 
-Check that one of the two runs is complete. The review succeeded but
-its coverage is partial. Look for `missing_response_records`.
+Look for `missing_response_records` below the review run.
 
-In a build from this checkout, the same command opens the Pretty view
-by default. The review's coverage gap appears below its status.
+- To see [Run details](docs/cli-design.md#run-details-within-a-work-item)
+  for just that review, replace `report task 'gh:example/widget#42'`
+  above with `report runs 'gh:example/widget#42' --incomplete`.
+- For an agent reading a summary, append `--compact` for named fields.
+  For the full query result, omit the text flags and use `art --json`
+  or `art --json --minify` for a single line.
+- Replace `report task` with [`report breakdown`](docs/cli-design.md#work-item-breakdown)
+  to group tokens and wall time by role. Choose `--by status`,
+  `--by harness` or `--by model` for another view. Only add `--same-clock`
+  after checking that the clocks are comparable.
+- Use [`report links`](docs/cli-design.md#repair-and-retry-evidence) to
+  check explicit repair and retry evidence. The breakdown counts overlapping
+  requests once in the linked union. This sample has no such links.
 
-```text
-! run_01m9t077rddcfmcdtb0rk6btyv  review          succeeded / partial
-  └─ missing_response_records
+To compare work items, try the [example cohort](examples/cohort.json)
+from the repository root.
+
+```sh
+art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json
 ```
-
-If `art report task --help` lists `--compact`, append it to the command
-for an agent to read the same selected runs as rows of named fields.
-For the complete result, omit any text flag and use `art --json` with
-the same arguments. Where supported, `art --json --minify` sends the
-entire report as one line of JSON.
-If `art report --help` lists `breakdown`, use `report breakdown` in place
-of `report task` to see token use by role and reported Run wall times.
-Choose `--by status`, `--by harness` or `--by model` for another view.
-See [work item breakdown](docs/cli-design.md#work-item-breakdown) for
-clock checks, attribution limits and observed review rounds.
-If `links` is available, use `report links` to verify explicitly recorded
-[repair and retry scopes](docs/cli-design.md#repair-and-retry-evidence).
-The breakdown counts overlapping requests once in the linked union.
-See [reports and diagnostics](docs/cli-design.md#reporting--diagnostics-art-report).
-
-If `art report --help` lists `compare`, try the [example cohort](examples/cohort.json)
-with `art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json`.
 The synthetic acceptance and the measured token lower bound come from
 different sources. See [comparing work items](docs/cli-design.md#comparing-work-items)
 for the evidence requirements and how shared Runs count.
@@ -191,7 +187,7 @@ A successful command can return `null` for unknown usage. Check
 [sample]: examples/first-report/data/
 [implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
 [rustup]: https://rustup.rs/
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.6.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.7.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [adapters]: docs/adapters.md
 [identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline

@@ -18,36 +18,39 @@ ART 把 AI 编程助手的运行记录与 Git 提交和工作项关联起来。�
 
 **两次运行都成功了，为什么 token 总量还是未知？** 在这组[合成数据][sample]中，负责实现的 Agent 为工作项 `gh:example/widget#42` 关联了一次提交。评审也成功结束了，但缺少回复记录。两次运行中只有一次记录完整。
 
-下面是 `art 0.6.0` 对这个工作项执行 `report task` 时的原始输出节选。
+`art 0.7.0` 默认使用 Pretty 格式。报告开头就能看到已观测用量和覆盖缺口。
 
 ```text
-Tokens   : input=n/a (observed=1200, cache_read=n/a, cache_write=n/a)
-           output=n/a (observed=300, reasoning=n/a)  total=n/a
-Warnings :
-  - run `run_01m9t077rddcfmcdtb0rk6btyv`: missing_response_records
-Effort   : openai/gpt-5.4[high]=1
-Tools    : calls=1 (attempts=1)  cumulative=1.2s  active_union=1.2s
+ART  /  TASK  gh:example/widget#42   [UNCERTAIN]
+Coverage        1 / 2 runs complete  ·  0 failed or cancelled
+Tokens          unknown total
+Observed        1,200 input tokens  ·  300 output tokens
+
+RUNS ──────── 2/2 shown   ·   warnings 1/1 shown
+! run_01m9t077rddcfmcdtb0rk6btyv  review          succeeded / partial
+  └─ missing_response_records
+✓ run_01m9t0761tqytddpqpf3y53tbg  implementation  succeeded / complete
 ```
 
-ART 已观测到至少 1,200 个输入 token 和 300 个输出 token。完整总量仍为 `n/a`。覆盖率 50% 指两次运行中有一次记录完整。仅凭这个比例无法推算缺失的 token 数。在[实现阶段的运行记录][implementation]里，还能查到报告中这一次工具调用的名称 `cargo_test`。
+ART 已观测到至少 1,200 个输入 token 和 300 个输出 token，完整总量仍未知。`1 / 2` 表示两次运行中有一次记录完整，仅凭这个比例无法推算缺失的 token 数。[实现阶段的运行记录][implementation]还列出了报告中那次工具调用的名称 `cargo_test`。
 
 ## 运行示例
 
-在 GitHub 上打开当前分支的仓库首页，选择 **Code → Download ZIP**，解压后进入本页所在的根目录。请用 `0.6.0` 版 CLI 读取与本页一起下载的[示例数据][sample]。`v0.6.0` 发布时的源码包还没有这份示例。
+请用与本页同一版本的[示例数据][sample]。在 [v0.7.0 发布页][release]下载 **Source code (zip)**，解压后进入本页所在的根目录。
 
 无需安装编程助手、提供真实日志、克隆 Git 仓库或预先配置 ART。示例只在本地运行，不会发布数据。
 
 ### 安装命令行工具
 
-如果 `art --version` 输出 `art 0.6.0`，可直接[生成报告](#生成报告)。
+如果 `art --version` 输出 `art 0.7.0`，可直接[生成报告](#生成报告)。
 首次安装需要通过 [rustup][rustup] 安装 Rust 1.100.0 工具链和 Cargo，准备本机 C 编译器与链接器，并将 Cargo 的 `bin` 目录加入 `PATH`。如需保留已有版本，在安装命令中用 `--root` 指定新目录，并在当前终端中将该目录下的 `bin` 放在 `PATH` 首位。
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.6.0 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.7.0 --locked
 art --version
 ```
 
-确认版本为 `art 0.6.0` 后再继续。[发行说明][release]列出了发布所用的源码提交。接入项目无需添加 Cargo 依赖。
+确认版本为 `art 0.7.0` 后再继续。[发行说明][release]列出了发布所用的源码提交。接入项目无需添加 Cargo 依赖。
 
 ### 生成报告
 
@@ -82,25 +85,14 @@ art --version
 }
 ```
 
-检查两次运行中是否有一次记录完整。评审运行执行成功，但只有部分覆盖，缺口原因为 `missing_response_records`。
+在评审运行下方找到 `missing_response_records`。
 
-从当前源码构建的 CLI 直接运行示例命令就会显示 Pretty 报告。评审运行的覆盖缺口列在状态下方。
+- 把上面命令中的 `report task 'gh:example/widget#42'` 换成 `report runs 'gh:example/widget#42' --incomplete`，在这份示例中就只会列出这次记录不完整的[评审运行明细](docs/cli-design.md#run-details-within-a-work-item)。
+- 给 Agent 读取摘要时，可在末尾加 `--compact`，逐行显示带字段名的结果。需要完整查询结果时，去掉文本选项，用 `art --json` 或单行的 `art --json --minify`。
+- 把 `report task` 换为 [`report breakdown`](docs/cli-design.md#work-item-breakdown)，按角色查看 Token 和墙钟时间。也可用 `--by status`、`--by harness` 或 `--by model` 切换维度。仅在确认时钟可比后加 `--same-clock`。
+- 用 [`report links`](docs/cli-design.md#repair-and-retry-evidence) 核对评审修复和重试的关联依据。工作项报告对两者重叠的请求只计一次。本示例未录入这类关联。
 
-```text
-! run_01m9t077rddcfmcdtb0rk6btyv  review          succeeded / partial
-  └─ missing_response_records
-```
-
-如果 `art report task --help` 列出 `--compact`，可在命令末尾加上该选项，让 Agent 逐行读取带字段名的摘要。
-两种文本展示相同的代表性运行。需要完整结果时，去掉显式的文本选项，在 `art` 后加上 `--json`，其余参数保持不变。
-如果报告帮助列出 `--minify`，还可以用 `art --json --minify` 将完整报告以单行 JSON 传给脚本或 Agent。
-如果 `art report --help` 列出 `breakdown`，把 `report task` 换为 `report breakdown`，即可按角色查看 Token 消耗和记录的墙钟时间。
-也可用 `--by status`、`--by harness` 或 `--by model` 切换维度。仅在确认时钟可比后加 `--same-clock`。
-详见[工作项投入分析](docs/cli-design.md#work-item-breakdown)和[报告与诊断](docs/cli-design.md#reporting--diagnostics-art-report)。
-若帮助列出 `links`，可用 `report links` 核对[评审修复和重试的关联范围](docs/cli-design.md#repair-and-retry-evidence)。
-工作项报告按请求去重，单列已关联小计。缺少独立时间证据的片段保留未知。
-
-如果 `art report --help` 列出 `compare`，可以在仓库根目录试用[队列清单示例](examples/cohort.json)。
+比较同类工作项时，可以在仓库根目录试用[队列清单示例](examples/cohort.json)。
 
 ```sh
 art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json
@@ -148,7 +140,7 @@ art --repo demo --data-repo examples/first-report report compare --cohort exampl
 [sample]: examples/first-report/data/
 [implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
 [rustup]: https://rustup.rs/
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.6.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.7.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [adapters]: docs/adapters.md
 [identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline

@@ -17,7 +17,7 @@ Supply the verified `--repo` and `--data-repo` on every command.
    requests. Never select by token count, timestamps or output order alone.
    Keep a verified relationship with uncertain scope as `unmeasured`.
 2. Prepare a private batch outside the data tree following the
-   [link contract](https://github.com/illusion-tech/agent-run-tracker/blob/main/docs/cli-design.md#repair-and-retry-evidence).
+   [link contract](https://github.com/illusion-tech/agent-run-tracker/blob/v0.7.0/docs/cli-design.md#repair-and-retry-evidence).
    Use an explicit review ID and round or an independent review Run.
    A retry needs a distinct previous Run. Keep the source and decision
    separate. Exclude comments, private paths, prompts and usage totals.
