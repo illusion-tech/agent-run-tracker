@@ -39,6 +39,17 @@ are described on their GitHub Release pages.
   source. Use `--local` privately with `ingest inspect --located-stdin`
   to check uniqueness, file identity and the completed prefix again.
   Imports still require an explicit file.
+- **Model registry**. The [models.dev](https://models.dev/models.json?type=all)
+  snapshot adds seven IDs, bringing the total to 716. All existing IDs
+  and aliases remain available.
+
+  - `bytedance-seed/seed-2.2-turbo`
+  - `cloudflare/clef-2`
+  - `deepseek/deepseek-v4.1-flash-1214`
+  - `magicpath/juice-1`
+  - `microsoft/mai-thinking-1`
+  - `minimax/MiniMax-M4-Highspeed`
+  - `sakana/fugu-max-v2`
 
 ### Upgrading
 
@@ -54,8 +65,9 @@ are described on their GitHub Release pages.
   Review `art publish --task <TASK> --dry-run` before sharing. Publishing
   a single Run excludes task links. Rust clients matching
   `publish::FileKind` exhaustively need to handle `FileKind::Links`.
-- Use `art` and `agent-run-registry` 0.7.0 together. Registered IDs and
-  aliases are unchanged from 0.6.0. Install the
+- Use `art` and `agent-run-registry` 0.7.0 together. Projects that check
+  model IDs must upgrade their registry dependency to recognize the new
+  IDs. The harness registry is unchanged. Install the
   [matching Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.7.0/skills/agent-run-tracker)
   with its entire `references/` directory.
 
