@@ -152,7 +152,7 @@ impl<'a> Population<'a> {
                             .checked_add(limits[OUTPUT])
                             .ok_or("token overflow")?;
                     }
-                    if row.tree {
+                    if row.scope.is_tree() {
                         p.trees.entry(id).or_default().insert(TreeObservation {
                             model: key.model_id,
                             effort: key.effort,

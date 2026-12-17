@@ -178,14 +178,7 @@ fn otlp_events(id: &str, raw: &str) -> Vec<EventEnvelope> {
     .events
 }
 
-#[test]
-fn otlp_delivery_and_the_engines_totals_are_separate_evidence() {
-    let id = run(1);
-    let mut events = vec![claude_start(&id, None), linked(&id, &task(1))];
-    events.extend(otlp_events(&id, &otlp::fixture("session.otlp.jsonl")));
-    let result = reports(&events, &[1]).pop().unwrap();
-    request_gap(&result, "otel_delivery_unconfirmed");
-    // Read the engine's independent accounting only after the import.
+fn engine_totals() -> (u64, u64, f64) {
     let state: Value = serde_json::from_str(&otlp::fixture("cost-state.json")).unwrap();
     let sum = |key: &str| {
         state["modelUsage"]
@@ -196,10 +189,57 @@ fn otlp_delivery_and_the_engines_totals_are_separate_evidence() {
             .sum::<u64>()
     };
     let input = sum("inputTokens") + sum("cacheReadInputTokens") + sum("cacheCreationInputTokens");
-    assert_eq!(result.observed_input_tokens, Some(input));
-    assert_eq!(result.observed_output_tokens, Some(sum("outputTokens")));
     let cost = state["totalCostUSD"].as_f64().unwrap();
+    (input, sum("outputTokens"), cost)
+}
+
+#[test]
+fn otlp_delivery_and_the_engines_totals_are_separate_evidence() {
+    let id = run(1);
+    let mut events = vec![claude_start(&id, None), linked(&id, &task(1))];
+    events.extend(otlp_events(&id, &otlp::fixture("session.otlp.jsonl")));
+    let result = reports(&events, &[1]).pop().unwrap();
+    request_gap(&result, "otel_delivery_unconfirmed");
+    let (input, output, cost) = engine_totals();
+    assert_eq!(result.observed_input_tokens, Some(input));
+    assert_eq!(result.observed_output_tokens, Some(output));
     assert!((result.observed_estimated_cost_usd.unwrap() - cost).abs() < 1e-9);
+}
+
+#[test]
+fn recorded_subagent_requests_and_an_independent_child_both_count() {
+    let (p, c) = (run(1), run(2));
+    let mut events = vec![
+        claude_start(&p, None),
+        linked(&p, &task(1)),
+        claude_start(&c, Some(&p)),
+        linked(&c, &task(1)),
+    ];
+    let recorded = otlp_events(&p, &otlp::fixture("session.otlp.jsonl"));
+    assert!(recorded.iter().any(|e| matches!(&e.payload,
+        EventPayload::RequestCompleted { provenance, .. } if provenance.scope == RunTree
+    )));
+    events.extend(recorded);
+    let child = otlp::event(
+        "api_request",
+        "child",
+        0,
+        0,
+        json!({
+            "request_id":"independent-child", "model":"claude",
+            "input_tokens":1, "output_tokens":2, "cache_read_tokens":0,
+            "cache_creation_tokens":0, "cost_usd":0.25
+        }),
+    );
+    events.extend(otlp_events(&c, &otlp::line(&[child])));
+    let result = reports(&events, &[1]).pop().unwrap();
+    request_gap(&result, "otel_delivery_unconfirmed");
+    assert!(!gaps(&result, "partial_subtree_coverage"));
+    let (input, output, cost) = engine_totals();
+    assert_eq!(result.single_model_requests, 8);
+    assert_eq!(result.observed_input_tokens, Some(input + 1));
+    assert_eq!(result.observed_output_tokens, Some(output + 2));
+    assert!((result.observed_estimated_cost_usd.unwrap() - (cost + 0.25)).abs() < 1e-9);
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -215,12 +255,7 @@ type Delta<'a> = (Native<'a>, MetricScope, u64, u64, Option<f64>);
 // Check that the generated evidence really is one delta per named request.
 // A Run-local request_id would make a cross-Run duplicate look distinct.
 // Scope only locates a request. Even a subagent's delta is a single charge.
-fn check_distinct_requests(
-    events: &[EventEnvelope],
-    deltas: &[Delta<'_>],
-    gap: &str,
-    max_loss: (u64, u64, f64),
-) {
+fn check_distinct_requests(events: &[EventEnvelope], deltas: &[Delta<'_>], gap: &str) {
     let mut delivered = BTreeMap::new();
     for event in events {
         let EventPayload::RequestCompleted {
@@ -278,28 +313,8 @@ fn check_distinct_requests(
         r.observed_output_tokens.unwrap(),
         r.observed_estimated_cost_usd,
     );
-
-    let lost_input = input.checked_sub(actual.0).expect("input overestimate");
-    let lost_output = output.checked_sub(actual.1).expect("output overestimate");
-    let lost_usd = match (usd, actual.2) {
-        (None, None) => 0.0,
-        (Some(bound), Some(got)) => bound - got,
-        _ => panic!(
-            "price evidence differs: expected {usd:?}, observed {:?}",
-            actual.2
-        ),
-    };
-    eprintln!(
-        "{gap} bound ({input}, {output}, {usd:?}), observed {actual:?}, loss ({lost_input}, {lost_output}, {lost_usd})"
-    );
-    assert!(
-        lost_input <= max_loss.0 && lost_output <= max_loss.1,
-        "{deltas:?}"
-    );
-    assert!((0.0..=max_loss.2).contains(&lost_usd), "{deltas:?}");
-    if lost_input != 0 || lost_output != 0 || lost_usd != 0.0 {
-        assert!(gaps(&r, "partial_subtree_coverage"));
-    }
+    assert_eq!(actual, (input, output, usd), "{deltas:?}");
+    assert!(!gaps(&r, "partial_subtree_coverage"), "{deltas:?}");
 }
 
 #[test]
@@ -362,12 +377,12 @@ fn otlp_tree_compares_cost_independently_of_token_counts() {
     };
     let (p, c) = (run(1), run(2));
     let (side, leaf) = (format!("req-{p}"), format!("req-{c}"));
-    for (sub, child, max_usd_loss) in [
-        (None, None, 0.0),
-        (Some(0.0), None, 0.0),
-        (None, Some(0.25), 0.0),
-        (Some(0.25), Some(0.75), 0.25),
-        (Some(0.75), Some(0.25), 0.25),
+    for (sub, child) in [
+        (None, None),
+        (Some(0.0), None),
+        (None, Some(0.25)),
+        (Some(0.25), Some(0.75)),
+        (Some(0.75), Some(0.25)),
     ] {
         let mut events = vec![
             claude_start(&p, None),
@@ -384,7 +399,6 @@ fn otlp_tree_compares_cost_independently_of_token_counts() {
                 (Native::Request(&leaf), RunSelf, 1, 2, child),
             ],
             "otel_delivery_unconfirmed",
-            (1, 1, max_usd_loss),
         );
     }
 }
@@ -392,7 +406,7 @@ fn otlp_tree_compares_cost_independently_of_token_counts() {
 #[test]
 fn transcript_adds_each_distinct_message_across_the_forest() {
     let (p, c, other) = (run(1), run(2), run(3));
-    for (sub, max_input_loss) in [(1, 1), (2, 2), (3, 2)] {
+    for sub in [1, 2, 3] {
         let subagent = support::Message {
             sidechain: true,
             ..message("side", 3, sub, 3)
@@ -425,7 +439,6 @@ fn transcript_adds_each_distinct_message_across_the_forest() {
                 (Native::Message("root"), RunSelf, 3, 4, None),
             ],
             "transcript_unrecorded_calls",
-            (max_input_loss, 1, 0.0),
         );
     }
 }
@@ -684,7 +697,6 @@ fn distinct_messages_add_even_when_their_input_categories_match() {
                 (Native::Message("leaf"), RunSelf, 1, 1, None),
             ],
             "transcript_unrecorded_calls",
-            (1, 1, 0.0),
         );
     }
 }

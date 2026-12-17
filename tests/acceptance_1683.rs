@@ -561,15 +561,15 @@ fn gate3_codex_baselines_missing_baseline_out_of_order_tools_and_missing_ts() {
     assert_eq!(s_tools.cumulative_turn_snapshots, 1);
 }
 
-/// 门槛 3B：Claude Code 三层父子孙树（树汇总 100 已含孙节点 30，绝不能得出 130）+ 共享消息 ID 去重 + 不确定覆盖标注。
+/// 门槛 3B：三层树的不同消息分别计量，同一消息的多个内容块去重，缺口保留。
 #[test]
 fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
     let parent_id = encode_run_id(1_712_000_030_000, [4u8; 10]).unwrap();
     let child_id = encode_run_id(1_712_000_031_000, [5u8; 10]).unwrap();
     let grandchild_id = encode_run_id(1_712_000_032_000, [6u8; 10]).unwrap();
 
-    // Parent 的子代理上报 run_tree = 100（可能已含 Child 与 Grandchild）；Child 无明细；
-    // Grandchild 上报 run_self = 30（同一消息写成两个内容块，只计一次）。
+    // 父侧子代理与孙 Run 各有一条独立消息，中间 Run 无明细。
+    // 孙 Run 的同一消息写成两个内容块，只计一次。
     let categories = |uncached: u64, read: u64, write: u64, output: u64| {
         serde_json::json!({
             "input_tokens": uncached, "cache_read_input_tokens": read,
@@ -619,21 +619,15 @@ fn gate3_claude_code_three_level_tree_partial_coverage_and_shared_message_id() {
     .unwrap();
 
     let summary = db.task_summary("gh:illusion-tech/laneflow#3").unwrap();
-    // 关键不变量：Parent 的 run_tree (100) 可能已包含 Grandchild (30)，绝不能得出 130。
-    // 树记录与后代记录并存时覆盖关系不唯一：观测值取较大的下界，完整值未知。
-    assert_eq!(summary.observed_input_tokens, Some(100));
-    assert_eq!(summary.observed_output_tokens, Some(40));
+    assert_eq!(summary.single_model_requests, 2);
+    assert_eq!(summary.observed_input_tokens, Some(130));
+    assert_eq!(summary.observed_output_tokens, Some(52));
     assert_eq!(summary.input_tokens, None);
     assert_eq!(summary.output_tokens, None);
     assert!(summary.uncertain_coverage);
-    assert!(
-        summary
-            .coverage_warnings
-            .iter()
-            .any(|w| w.contains("partial_subtree_coverage")),
-        "warnings={:?}",
-        summary.coverage_warnings
-    );
+    let warned = |code: &str| summary.coverage_warnings.iter().any(|w| w.contains(code));
+    assert!(warned("transcript_unrecorded_calls"));
+    assert!(!warned("partial_subtree_coverage"));
 
     // 单独验证 Grandchild 的共享 message_id 只计一次请求（30 而非 60）
     let mut db_gc = TelemetryDb::open_in_memory().unwrap();

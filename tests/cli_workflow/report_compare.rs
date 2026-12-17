@@ -550,6 +550,26 @@ fn tree_totals_distinguish_empty_children_from_missing_usage() {
 }
 
 #[test]
+fn a_tree_snapshot_can_cover_a_child_and_proves_no_unassigned_remainder() {
+    let d = fixture();
+    tree_reading(&d, IMPL, None);
+    let child = [
+        started_under(REVIEW, Some(IMPL)),
+        linked(REVIEW, TASK),
+        message("child", 20, 4, 3).request(REVIEW),
+    ];
+    let rows = child.map(|e| json!(e).to_string()).join("\n");
+    put(&d, REVIEW, &rows);
+    let b = super::breakdown::read(&d, TASK, &["--by", "role"]);
+    assert!(b["tokens"].is_null());
+    assert_eq!(b["observed_tokens"], 1500);
+    let role = &b["by"]["role"];
+    assert_eq!(role["reason"], "tree_overlap");
+    assert_eq!(role["observed_attributed_tokens"], 7);
+    assert!(role.get("observed_unattributed_tokens").is_none());
+}
+
+#[test]
 fn direct_review_slice_does_not_borrow_an_ancestor_reading() {
     let d = fixture();
     let c = cohort(&["A"], vec![member(42, "A", 240), member(43, "A", 180)]);
@@ -567,7 +587,7 @@ fn direct_review_slice_does_not_borrow_an_ancestor_reading() {
 }
 
 #[test]
-fn tree_and_child_never_form_two_disjoint_group_costs() {
+fn separate_subagent_and_child_deltas_keep_the_tree_allocation_boundary() {
     let d = fixture();
     let mut c = cohort(
         &["A", "B"],
@@ -608,18 +628,18 @@ fn tree_and_child_never_form_two_disjoint_group_costs() {
         );
     }
     let r = read(&d, &c);
-    assert_eq!(r["all"]["included"]["observed_tokens"], 19);
-    assert_eq!(r["cross_group"]["observed_tokens"], 19);
+    assert_eq!(r["all"]["included"]["observed_tokens"], 26);
+    assert_eq!(r["cross_group"]["observed_tokens"], 26);
     assert_eq!(r["cross_group"]["runs"], 2);
     for g in r["groups"].as_array().unwrap() {
         assert!(g["included"]["tokens"].is_null());
     }
     c["members"][1]["group"] = json!("A");
     let r = read(&d, &c);
-    assert_eq!(r["groups"][0]["included"]["observed_tokens"], 19);
+    assert_eq!(r["groups"][0]["included"]["observed_tokens"], 26);
     assert_eq!(r["cross_group"]["runs"], 0);
     assert!(
-        r["all"]["warnings"]
+        !r["all"]["warnings"]
             .as_array()
             .unwrap()
             .contains(&json!("partial_subtree_coverage"))
@@ -884,7 +904,7 @@ fn a_tree_crossing_an_unlinked_intermediate_does_not_double_count_exposure() {
     }
     let r = read(&d, &c);
     assert_eq!(r["outside"]["runs"], 2);
-    assert_eq!(r["outside"]["observed_tokens"], 19);
+    assert_eq!(r["outside"]["observed_tokens"], 26);
     assert_eq!(r["all"]["included"]["runs"], 0);
     assert!(r["all"]["per_accepted"].is_null());
 }

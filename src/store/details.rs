@@ -247,7 +247,7 @@ impl TelemetryDb {
                 let mut direct = Accumulator::default();
                 let mut tree = Accumulator::default();
                 for record in self.measurements(&info.row.run_id)? {
-                    if record.row.tree {
+                    if record.row.scope.is_tree() {
                         tree.push(record);
                     } else {
                         direct.push(record);

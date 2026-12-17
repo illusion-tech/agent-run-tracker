@@ -190,8 +190,8 @@ fn scoped_records_stay_separate_from_a_child_and_from_each_other() {
         Some(7)
     );
     let task_view = db.task_summary(&task(1)).unwrap();
-    assert_eq!(task_view.observed_input_tokens, Some(14));
-    assert_eq!(task_view.observed_output_tokens, Some(5));
+    assert_eq!(task_view.observed_input_tokens, Some(18));
+    assert_eq!(task_view.observed_output_tokens, Some(8));
     assert_eq!(task_view.total_tokens, None);
     assert_eq!(db.run_details(&task(1), Some(&a)).unwrap(), rows[..1]);
 }

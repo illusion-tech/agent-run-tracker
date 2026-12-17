@@ -27,7 +27,7 @@ fn has(s: &TaskSummary, code: &str) -> bool {
 }
 
 #[test]
-fn a_subagent_of_a_run_and_a_child_run_are_alternatives() {
+fn distinct_subagent_and_child_messages_count_even_with_equal_usage() {
     let (parent, child) = (run(1), run(2));
     let head = [
         started(&parent),
@@ -35,8 +35,7 @@ fn a_subagent_of_a_run_and_a_child_run_are_alternatives() {
         started_under(&child, Some(&parent)),
         linked(&child, &task(9)),
     ];
-    // The parent's own message and its subagent's message state 14/5 for
-    // its tree; the child Run states 4/3, which may be any part of it.
+    // P2 and C1 have the same amounts but different native identities.
     let own = message("P1", 0, 10, 2).request(&parent);
     let sub = Message {
         sidechain: true,
@@ -49,13 +48,10 @@ fn a_subagent_of_a_run_and_a_child_run_are_alternatives() {
     }
     .request(&child);
     let s = project(&[&head, &[own, sub], &[child_message]]);
-    assert_eq!(observed(&s), (Some(14), Some(5)));
+    assert_eq!(observed(&s), (Some(18), Some(8)));
     assert_eq!(exact(&s), (None, None));
-    assert!(
-        has(&s, "partial_subtree_coverage"),
-        "{:?}",
-        s.coverage_warnings
-    );
+    assert!(has(&s, "transcript_unrecorded_calls"));
+    assert!(!has(&s, "partial_subtree_coverage"));
 }
 
 #[test]

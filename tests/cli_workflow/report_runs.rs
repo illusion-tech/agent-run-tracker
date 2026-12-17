@@ -330,13 +330,15 @@ fn tree_and_multiple_model_groups_survive_rendering() {
     }
     let b = super::breakdown::read(&d, TASK, &["--by", "all"]);
     assert!(b["tokens"].is_null());
-    assert_eq!(b["observed_tokens"], 23);
+    assert_eq!(b["observed_tokens"], 30);
     for key in ["role", "harness", "model"] {
         let view = &b["by"][key];
         assert_eq!(view["observed_attributed_tokens"], 23);
-        assert_eq!(view["reason"], "tree_overlap");
-        assert!(view.get("observed_unattributed_tokens").is_none());
+        assert_eq!(view["reason"], "tree_scope");
+        assert_eq!(view["observed_unattributed_tokens"], 7);
     }
+    // Neither Run has ended. Their direct usage is also unassigned by status.
+    assert_eq!(b["by"]["status"]["observed_unattributed_tokens"], 30);
     assert_eq!(b["by"]["model"]["groups"].as_array().unwrap().len(), 2);
     let single = read(&d, TASK, &["--run", IMPL]);
     let group = read(&d, TASK, &["--incomplete"]);
