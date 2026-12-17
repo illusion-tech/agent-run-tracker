@@ -1510,6 +1510,21 @@ mod tests {
     }
 
     #[test]
+    fn app_subagent_trace_is_non_root_and_registers_only_the_agent_name() {
+        let raw = include_str!("../../tests/fixtures/copilot-app-1.0.126/subagent-otel.jsonl");
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.diagnostics.invoke_agent_spans, 2);
+        assert_eq!(parsed.diagnostics.root_invocations, 1);
+        assert_eq!(parsed.diagnostics.subagent_invocations, 1);
+        // The App emits `gen_ai.agent.name` for a subagent and no instance ID,
+        // so the definition registers and the instance set stays empty.
+        assert_eq!(parsed.diagnostics.agent_definitions, 1);
+        assert_eq!(parsed.diagnostics.agent_instances, 0);
+        assert_eq!(parsed.call_count(), 2);
+        assert_eq!(parsed.diagnostics.tool_spans, 2);
+    }
+
+    #[test]
     fn cancelled_call_is_cancelled_not_succeeded() {
         let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/abort-otel.jsonl");
         let parsed = parse(raw).unwrap();

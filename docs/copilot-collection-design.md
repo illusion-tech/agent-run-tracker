@@ -1301,12 +1301,18 @@ upstream 的 retry/forwarding/compaction 生产样本。
 | `apiCallIdFromUsageId` | `session.usage_record.data` | 已验证（真实 journal，SDK 类型未声明） |
 | `gen_ai.request.previous_response.id` | chat span | 已验证（真实 OTel 抓取） |
 | `process.exit.code`、`gen_ai.tool.call.id`、`github.copilot.model_call.*` | tool span | 已验证（真实 OTel 抓取） |
-| `github.copilot.agent.instance_id`、`gen_ai.agent.instance.id` | chat/invoke_agent span | **候选**：当前无真实 subagent OTel 样本，仅按可选读取 |
-| `gen_ai.agent.id`、`gen_ai.agent.name` | invoke_agent span | **候选**：同上 |
-| `gen_ai.cancelled`、`github.copilot.cancelled` | span | **候选**：同上，仅按可选读取 |
+| `gen_ai.agent.name` | subagent `invoke_agent` span | 已验证（真实 App subagent 抓取：`explore`） |
+| `gen_ai.agent.id` | invoke_agent span | 未出现：真实 App 的 root 与 subagent span 都不带；仅按可选读取 |
+| `github.copilot.agent.instance_id`、`gen_ai.agent.instance.id` | invoke_agent/chat span | 未出现：真实 App 不发出，`agent_instances` 恒为 0 |
+| `gen_ai.agent.description` | invoke_agent span | 未验证：runtime 中存在该键，真实 span 未发出 |
+| `gen_ai.agent.invocation.root` | invoke_agent span | 已验证：root 为 `true`，subagent 直接省略该属性 |
+| `gen_ai.transfer.target.name`、`gen_ai.transfer.mode` | `execute_tool task` span | 已验证：subagent 派发的显式关系 |
+| `gen_ai.cancelled`、`github.copilot.cancelled` | span | 候选：真实 App 未出现，仅按可选读取 |
 
-候选属性只在出现时计入诊断，不参与 canonical identity；真实 App/SDK 采集后再
-决定是否冻结。
+候选属性只在出现时计入诊断，不参与 canonical identity。subagent 的
+`invoke_agent` span 位于独立 trace，其 `parentSpanId` 指向父会话的
+`execute_tool task` span；`gen_ai.agent.name` 只用于登记 agent definition，
+不参与 canonical call identity。
 
 交付：
 
@@ -1319,6 +1325,13 @@ upstream 的 retry/forwarding/compaction 生产样本。
 - [x] pending restart fixture
 - [x] abort/cancelled fixture
 - [x] subagent instance/definition fixture
+- [x] App 真实 subagent fixture——App 2.103.3 实测：subagent 的 `invoke_agent`
+  span 名为 `invoke_agent <agent>`，位于独立 trace，`parentSpanId` 指向父会话的
+  `execute_tool task`；只带 `gen_ai.agent.name`（如 `explore`）与
+  `github.copilot.agent.type`，不带 `gen_ai.agent.id`、instance ID，也不带
+  `gen_ai.agent.invocation.root`（root 才写 `true`）。`execute_tool task` 额外
+  带 `gen_ai.transfer.target.name` 与 `gen_ai.transfer.mode`。固化样本见
+  `tests/fixtures/copilot-app-1.0.126/subagent-otel.jsonl`
 - [x] resume/fork/compaction lifecycle fixture
 - [x] App local fixture（真实 App 采集）——App 本地 journal 与 OTel 均已用真实
   会话验证：journal `records=11544`、`usage_records=802`、`matched_api_call_ids=802`、
@@ -1354,6 +1367,12 @@ App 采集实测记录（Copilot App 2.103.3 / runtime 1.0.126-4）：
   `COPILOT_OTEL_EXPORTER_TYPE=file`、`COPILOT_OTEL_FILE_EXPORTER_PATH=<tmp>` 后
   运行 `copilot -p`，生成 61,685 字节 / 68 行 JSONL，含 56 span + 12 metric
   （`session.timing.*` 等）；`copilot --version` 在 OTel 初始化前退出，不生成文件
+- 真实 subagent 抓取（App 2.103.3 / runtime 1.0.126-4）：在 App 会话中派发一次
+  `explore` 子代理后，OTel 文件新增 `subagent_invocations=1`、
+  `agent_definitions=1`、`agent_instances=0`；subagent 的 `invoke_agent` span
+  带 `gen_ai.agent.name=explore`，无 instance ID，且不带
+  `gen_ai.agent.invocation.root`。runtime 二进制中存在 `gen_ai.agent.description`
+  键，但真实 span 未发出，仍按未验证处理
 
 验收：
 
