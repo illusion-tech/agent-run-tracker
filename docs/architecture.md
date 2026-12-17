@@ -86,9 +86,9 @@ private source. Only the selected deltas enter JSONL. SQLite can rebuild them
 without the private session prefix. The temporary `run_coverage` view combines
 run declarations with distinct request and tool gaps for all reports.
 
-- **Own usage and tree usage**: Each Run states two kinds of usage. Its **own usage** comes from its `run_self` records. Its **tree usage** comes from its `run_tree` records together with its `run_self` records: in every source the two report disjoint usage and add up. A tree record may cover some descendants and miss others, so own usage plus the children and tree usage are alternatives, never parts (`coverage.rs`):
+- **Own usage and tree usage.** A Run's own usage comes from its `run_self` records. Its tree usage adds the disjoint `run_tree` records. A summary may overlap descendant usage. A distinct subagent request still contributes its own delta. The current aggregation in `coverage.rs` applies the same conservative comparison to both kinds of evidence (see [Coverage precision checks](#coverage-precision-checks)).
   - **Alternative descriptions.** Coverage treats descriptions that may refer to the same usage as alternatives. It takes the largest of their individual lower bounds for each field. Every legal interpretation must meet or exceed this value. An exact value requires a description that is complete on its own. A summary of zero cannot lower the bound. Coverage does not use record timestamps to decide which usage a summary includes.
-  - **Runs.** Without tree records, a Run is its own usage plus its children. With tree records and no usage recorded below it, it is its tree usage. With usage recorded below, the tree records may cover any part of it, or none: the two are alternatives, with `partial_subtree_coverage`. A tree record therefore never lowers what the children prove.
+  - **Runs.** Without tree records, a Run contributes its own usage plus its children. With tree records and no usage below the Run, it contributes its tree usage. When both are present, the report compares tree usage with own usage plus the children, retaining the higher lower bound per field. This can produce `partial_subtree_coverage` and lose precision for distinct requests.
   - A Run that declares missing usage records, or holds records of a retired source (section 6.7), leaves every field of its tree unknown.
   - Every Run is checked against the constraints that hold for every source. An exact value below a proven lower bound, which tree records and child records of different sources can produce together, is withdrawn, with `coverage_bounds_conflict`.
   - **Each metric by its own evidence.** Tokens and cost follow the same rules, each by its own records: a record that states no cost neither covers nor hides a cost, so a token summary never erases the cost of a child.
@@ -117,8 +117,9 @@ cargo test --locked --lib coverage::precision -- --nocapture
 ```
 
 The source tests feed generated logs and a captured OTLP session through
-the adapters. They enumerate legal counter histories or overlaps directly
-from the inputs. The minimum is the strongest guaranteed lower bound. A
+the adapters. They enumerate legal counter histories and sum distinct
+request deltas directly from the inputs. The minimum across all legal
+interpretations is the strongest guaranteed lower bound. A
 single possible value proves the exact amount. A field without evidence
 remains absent. The tests limit known losses while allowing tighter results.
 None of these cases overstated a bound, claimed a false exact value or
@@ -154,20 +155,40 @@ and give no estimate of how often a loss occurs in practice.
   of 9 (input 6) are missing. Changing the first output to 2 permits either
   2 or 3 overall. The reported minimum of 2 is then sufficient.
 
-**Claude Code.** The tests vary the overlap of a parent's subagent and a
-child Run, adding the parent's direct work and independent roots once.
-`transcript_unrecorded_calls` and `otel_delivery_unconfirmed` leave full
-totals unknown even when all delivered amounts agree with a reference.
+**Claude Code.** Each generated request is a `RequestCompleted` delta.
+The [transcript](sources/claude_code_transcript.md) identifies a message by
+`message.id` and the [OTLP](sources/claude_code_otlp.md) samples identify
+each API request by `request_id`. A subagent's `run_tree` scope tells us
+where the call ran. Its usage belongs to that single call. Distinct requests
+add even when they use the same token category or report identical amounts.
 
-- Three transcript cases and a same-category control match the minima.
-  One further case loses one input token. A subagent states one cache read
-  and the child states one uncached input. These categories are disjoint
-  under the shared Claude partition. Their minimum combined input is 2,
-  while comparing just the input totals gives 1.
-- Five OTLP parent/child cases match the independent token and price bounds,
-  including an absent price and an explicit zero. The captured session gives
-  194,152 input, 2,523 output and USD 0.01111644 within one nanodollar of
-  the engine's test-only `cost-state`. Neither check found a missed exact cost.
+The tests match native IDs, scope and amounts to the generated input before
+summing that input once per identity. For both sources the writer skips a
+replay in the same Run and rejects the same identity in another Run with
+`record_owned_by_other_run`. Missing calls can add usage, so
+`transcript_unrecorded_calls` and `otel_delivery_unconfirmed` still leave
+exact totals and the full request count unknown.
+
+The current report counts the requests individually but compares subagent
+and descendant usage as alternatives. All ten generated parent/child cases
+understate both token bounds. Each cell gives the proven minimum followed
+by the observed amount.
+
+| Sample | Cases | Input tokens | Output tokens | Observed cost in USD |
+| --- | ---: | --- | --- | --- |
+| Transcript with a separate root | 3 | 7 → 6, 8 → 6, 9 → 7 | 10 → 9 each | Absent |
+| Transcript with matching or different input categories | 2 | 2 → 1 each | 2 → 1 each | Absent |
+| OTLP with zero or one stated price | 3 | 3 → 2 each | 3 → 2 each | Absent, 0 or 0.25, all correct |
+| OTLP with both prices stated | 2 | 3 → 2 each | 3 → 2 each | 1.00 → 0.75 each |
+
+For the smallest transcript pair, messages `side` and `leaf` each state one
+input and one output token. Changing the first input to a cache read leaves
+the same two losses. In the priced OTLP pair the subagent reports (2, 1)
+and the child reports (1, 2). Prices of USD 0.25 and 0.75 in either order
+prove USD 1.00. The two USD 0.25 losses occur without search truncation.
+The separate captured OTLP session agrees with the engine's test-only
+`cost-state` at 194,152 input and 2,523 output tokens, with a price within
+one nanodollar of USD 0.01111644.
 
 **Import order.** A clean JSONL rebuild, one batch, individual records with a
 restart, reopening and replay agree on the entire `TaskSummary`, including
@@ -199,11 +220,13 @@ cases. Neither synthetic loss measures the current adapters. The historical
 token truncation example and counts from retired Claude sources were not
 reproduced under the current contract.
 
-**Priorities.** Preserve possible owners of a counter increment so a query
-containing every eligible owner can count it once, provided no external
-baseline or coverage gap invalidates the proof. Keep the upper limit on the
-first growth and infer zero-valued subsets consistently. Carry a partition
-across alternatives only when both sides support it. These cases support
+**Priorities.** First preserve the identities and record kinds of delivered
+requests through tree aggregation. Count distinct deltas once and reserve
+overlap comparisons for evidence that can describe the same usage. Keep
+delivery gaps intact. For counters, preserve the possible owners of each
+increment so a query containing all eligible owners can count it once
+when the baseline and coverage permit it. Retain the upper limit on the
+first growth and infer zero-valued subsets consistently. These cases support
 targeted changes. They give little reason to unify the evidence model or
 raise the API search limit while adapters emit no Run API durations.
 
