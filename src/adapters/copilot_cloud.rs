@@ -70,6 +70,22 @@ fn collect_session(session: &Value, parsed: &mut Parsed) {
     } else {
         parsed.diagnostics.non_terminal_sessions += 1;
     }
+    // The live API states usage as a flat `premium_requests` count on the
+    // session, not as a `usage` object. Keep both shapes: the flat field is
+    // what the endpoint returns today, the object form is the documented
+    // preview shape.
+    if let Some(milli) = session
+        .get("premium_requests")
+        .and_then(Value::as_f64)
+        .and_then(|requests| non_negative(requests * 1000.0))
+    {
+        parsed.diagnostics.premium_requests_milli = parsed
+            .diagnostics
+            .premium_requests_milli
+            .saturating_add(milli);
+        parsed.diagnostics.usage_rows += 1;
+        return;
+    }
     let Some(usage) = session.get("usage") else {
         parsed.diagnostics.sessions_without_usage += 1;
         return;
@@ -210,5 +226,35 @@ mod tests {
         let parsed = parse(&task).unwrap();
         assert_eq!(parsed.diagnostics.unknown_usage_types, 1);
         assert_eq!(parsed.diagnostics.usage_rows, 1);
+    }
+
+    #[test]
+    fn the_live_flat_premium_requests_field_counts_without_a_usage_object() {
+        // The live Agent Tasks detail endpoint states usage as a flat
+        // `premium_requests` integer on the session, not as a `usage` object.
+        let live = r#"{
+            "id": "task-private",
+            "state": "idle",
+            "sessions": [
+                {"id": "session-a", "state": "idle", "premium_requests": 2}
+            ]
+        }"#;
+        let parsed = parse(live).unwrap();
+        assert_eq!(parsed.diagnostics.sessions, 1);
+        assert_eq!(parsed.diagnostics.usage_rows, 1);
+        assert_eq!(parsed.diagnostics.premium_requests_milli, 2_000);
+        assert_eq!(parsed.diagnostics.sessions_without_usage, 0);
+        assert_eq!(parsed.diagnostics.coverage, "complete");
+    }
+
+    #[test]
+    fn a_task_list_without_sessions_reports_no_sessions_and_stays_partial() {
+        // The live list endpoint returns `session_count` and a null `sessions`.
+        let list =
+            r#"{"tasks":[{"id":"task-a","state":"idle","session_count":1,"sessions":null}]}"#;
+        let parsed = parse(list).unwrap();
+        assert_eq!(parsed.diagnostics.tasks, 1);
+        assert_eq!(parsed.diagnostics.sessions, 0);
+        assert_eq!(parsed.diagnostics.coverage, "partial");
     }
 }
