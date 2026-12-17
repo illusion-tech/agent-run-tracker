@@ -15,7 +15,10 @@ mod support;
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::counter::{Reading, attribute};
 use agent_run_tracker::dedup::tool_time_stats;
-use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::git_sync::{
+    REPLAY_UNSUPPORTED, ReplayVerdict, git_merge_tree_replay_supported, map_rebased_commits,
+    map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
+};
 use agent_run_tracker::identity::ANTIGRAVITY;
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey, TranscriptRecord};
 use agent_run_tracker::model;
@@ -1627,4 +1630,131 @@ fn mcode_interrupted_reply_publishes_no_exact_usage_in_the_projection() {
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// 验收 7 补充：变基丢弃已被基底吸收的改动块后，复放取证回填 `main_oid` 并写入 CommitLink。
+#[test]
+fn isolated_git_repo_rebase_replay_backfills_absorbed_hunk() {
+    let repo = temp_dir("git-rebase-replay");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    fs::write(repo.join("doc.md"), "Date: OLD\n").unwrap();
+    git(&["add", "doc.md"]);
+    git(&["commit", "-m", "chore: base"]);
+    let base_oid = git(&["rev-parse", "HEAD"]);
+
+    let run_id = encode_run_id(1_700_000_000_420, [9; 10]).unwrap();
+
+    // 先合入的另一个 PR 把同一行改成相同的值
+    git(&["checkout", "-b", "other"]);
+    fs::write(repo.join("doc.md"), "Date: NEW\n").unwrap();
+    git(&["add", "doc.md"]);
+    git(&["commit", "-m", "docs: bump date"]);
+    git(&["checkout", "main"]);
+    git(&["merge", "--ff-only", "other"]);
+    let main_tip = git(&["rev-parse", "HEAD"]);
+
+    // 本 PR：同一行改成相同值，并新增一个文件
+    git(&["checkout", "-b", "feat/pr-replay", &base_oid]);
+    fs::write(repo.join("doc.md"), "Date: NEW\n").unwrap();
+    fs::write(repo.join("y.txt"), "y\n").unwrap();
+    git(&["add", "doc.md", "y.txt"]);
+    let msg = format!("feat: our change\n\nAgent-Run: {run_id}\n");
+    git(&["commit", "-m", &msg]);
+    let pr_commits = read_git_commits(&repo, &format!("{base_oid}..feat/pr-replay")).unwrap();
+
+    git(&["rebase", "main"]);
+    let main_commits = read_git_commits(&repo, &format!("{main_tip}..feat/pr-replay")).unwrap();
+    assert_eq!(pr_commits.len(), 1);
+    assert_eq!(main_commits.len(), 1);
+    assert_ne!(pr_commits[0].patch_id, main_commits[0].patch_id);
+    let original_oid = pr_commits[0].oid.clone();
+
+    let supported = git_merge_tree_replay_supported(&repo);
+    let mappings = if supported {
+        map_rebased_commits_with_replay(&pr_commits, &main_commits, |original, landed| {
+            verify_rebased_replay(&repo, &original.oid, &landed.oid)
+        })
+    } else {
+        map_rebased_commits_with_replay(&pr_commits, &main_commits, |_, _| {
+            ReplayVerdict::Unavailable(REPLAY_UNSUPPORTED.to_string())
+        })
+    };
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&[EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: RecordKey::ArtCli {
+            run: run_id.clone(),
+            event: ArtCliEvent::CommitLinked {
+                original_oid: original_oid.clone(),
+            },
+        }
+        .encode(),
+        native_event_id: None,
+        run_id: run_id.clone(),
+        recorded_at_ms: Some(100),
+        payload: EventPayload::CommitLinked {
+            original_oid: original_oid.clone(),
+            main_oid: None,
+            pr_number: Some(117),
+            link_role: CommitLinkRole::PrimaryAuthor,
+            unresolved_reason: None,
+        },
+    }])
+    .unwrap();
+
+    let record = PrSyncRecord {
+        schema_version: SCHEMA_VERSION,
+        repo: "laneflow".to_string(),
+        pr_number: 117,
+        task_id: Some("gh:illusion-tech/laneflow#117".to_string()),
+        merged: true,
+        review_rework_rounds: None,
+        first_review_passed: None,
+        commit_mappings: mappings.clone(),
+    };
+    db.apply_pr_sync(&record).unwrap();
+
+    if supported {
+        assert_eq!(
+            mappings[0].main_oid.as_deref(),
+            Some(main_commits[0].oid.as_str())
+        );
+        assert_eq!(mappings[0].unresolved_reason, None);
+        assert_eq!(
+            db.commit_link_main_oid(&run_id, &original_oid)
+                .unwrap()
+                .0
+                .as_deref(),
+            Some(main_commits[0].oid.as_str())
+        );
+    } else {
+        assert_eq!(mappings[0].main_oid, None);
+        assert!(
+            mappings[0]
+                .unresolved_reason
+                .as_deref()
+                .unwrap()
+                .contains("replay unavailable")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&repo);
 }

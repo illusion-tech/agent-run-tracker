@@ -12,7 +12,10 @@ use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::config::config_lock_path;
 use agent_run_tracker::counter::{Reading, attribute};
 use agent_run_tracker::fs_atomic::{SingleWriterLock, write_bytes_atomic_short_write_fault};
-use agent_run_tracker::git_sync::{GitCommitInfo, map_rebased_commits, read_git_commits};
+use agent_run_tracker::git_sync::{
+    GitCommitInfo, REPLAY_UNSUPPORTED, ReplayVerdict, git_merge_tree_replay_supported,
+    map_rebased_commits, map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
+};
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::run_id::encode_run_id;
 use agent_run_tracker::schema::{
@@ -767,6 +770,275 @@ fn gate4_git_rebase_positive_and_negative_patch_id_attribution() {
             .as_deref()
             .unwrap()
             .contains("ambiguous_patch_id")
+    );
+}
+
+/// 门槛 4 补充：变基丢弃已被基底吸收的改动块后，`patch-id` 不同但复放树相同即回填 `main_oid`；
+/// 复放不成立（树不同、冲突、父提交取不到）仍失败关闭，且原因与现有原因可区分。
+#[test]
+fn gate4_rebased_replay_recovers_absorbed_hunks_and_fails_closed() {
+    let tmp = temp_dir("gate4-replay");
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    fs::write(tmp.join("doc.md"), "Date: OLD\n").unwrap();
+    fs::write(tmp.join("x.txt"), "x\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "chore: base"]);
+    let base_oid = run_git(&tmp, &["rev-parse", "HEAD"]);
+
+    let run_a = encode_run_id(1_712_000_060_000, [9u8; 10]).unwrap();
+    let run_b = encode_run_id(1_712_000_060_010, [10u8; 10]).unwrap();
+    let msg = format!("feat: our change\n\nAgent-Run: {run_a}");
+
+    // 先合入的另一个 PR 把同一行改成相同的值
+    run_git(&tmp, &["checkout", "-b", "other"]);
+    fs::write(tmp.join("doc.md"), "Date: NEW\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "docs: bump date"]);
+    run_git(&tmp, &["checkout", "main"]);
+    run_git(&tmp, &["merge", "--ff-only", "other"]);
+    let main_tip = run_git(&tmp, &["rev-parse", "HEAD"]);
+
+    // 本 PR：同一行改成相同值，并新增一个文件
+    run_git(&tmp, &["checkout", "-b", "pr/1", &base_oid]);
+    fs::write(tmp.join("doc.md"), "Date: NEW\n").unwrap();
+    fs::write(tmp.join("y.txt"), "y\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg]);
+    let pr_commits = read_git_commits(&tmp, &format!("{base_oid}..pr/1")).unwrap();
+
+    run_git(&tmp, &["rebase", "main"]);
+    let main_commits = read_git_commits(&tmp, &format!("{main_tip}..pr/1")).unwrap();
+    assert_eq!(pr_commits.len(), 1);
+    assert_eq!(main_commits.len(), 1);
+    // 前提：落地提交少了已被基底吸收的那一处，patch-id 因此不同
+    assert_ne!(pr_commits[0].patch_id, main_commits[0].patch_id);
+
+    // 纯 patch-id 判定仍失败关闭，现有行为与文案不变
+    let fallback = map_rebased_commits(&pr_commits, &main_commits);
+    assert_eq!(fallback[0].main_oid, None);
+    assert!(
+        fallback[0]
+            .unresolved_reason
+            .as_deref()
+            .unwrap()
+            .contains("patch_id_mismatch")
+    );
+
+    if !git_merge_tree_replay_supported(&tmp) {
+        // Git 能力不足：退回 patch-id 判定并写明原因，不静默当作已解析
+        let skipped = map_rebased_commits_with_replay(&pr_commits, &main_commits, |_, _| {
+            ReplayVerdict::Unavailable(REPLAY_UNSUPPORTED.to_string())
+        });
+        assert_eq!(skipped[0].main_oid, None);
+        let reason = skipped[0].unresolved_reason.as_deref().unwrap();
+        assert!(reason.contains("patch_id_mismatch"));
+        assert!(reason.contains("replay unavailable"));
+        return;
+    }
+
+    let replay_map = |pr: &[GitCommitInfo], main: &[GitCommitInfo]| {
+        map_rebased_commits_with_replay(pr, main, |original, landed| {
+            verify_rebased_replay(&tmp, &original.oid, &landed.oid)
+        })
+    };
+
+    // 正例：复放树相同 → 回填 main_oid
+    let resolved = replay_map(&pr_commits, &main_commits);
+    assert_eq!(
+        resolved[0].main_oid.as_deref(),
+        Some(main_commits[0].oid.as_str())
+    );
+    assert_eq!(resolved[0].unresolved_reason, None);
+
+    // 反例 1：同消息不同内容 → 复放无冲突但树不同
+    run_git(&tmp, &["checkout", "-b", "neg-different", &main_tip]);
+    fs::write(tmp.join("y.txt"), "DIFFERENT\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg]);
+    let neg_different = read_git_commits(&tmp, &format!("{main_tip}..neg-different")).unwrap();
+    assert_eq!(
+        verify_rebased_replay(&tmp, &pr_commits[0].oid, &neg_different[0].oid),
+        ReplayVerdict::TreeMismatch
+    );
+    let mapped = replay_map(&pr_commits, &neg_different);
+    assert_eq!(mapped[0].main_oid, None);
+    assert!(
+        mapped[0]
+            .unresolved_reason
+            .as_deref()
+            .unwrap()
+            .contains("replay_tree_mismatch")
+    );
+
+    // 反例 2：落地提交比复放结果多内容 → 树不同
+    run_git(&tmp, &["checkout", "-b", "neg-extra", &main_tip]);
+    fs::write(tmp.join("y.txt"), "y\n").unwrap();
+    fs::write(tmp.join("z.txt"), "z\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg]);
+    let neg_extra = read_git_commits(&tmp, &format!("{main_tip}..neg-extra")).unwrap();
+    let mapped = replay_map(&pr_commits, &neg_extra);
+    assert_eq!(mapped[0].main_oid, None);
+    assert!(
+        mapped[0]
+            .unresolved_reason
+            .as_deref()
+            .unwrap()
+            .contains("replay_tree_mismatch")
+    );
+
+    // 反例 3：基底对同一行做了不同改动 → 复放冲突（退出码 1）
+    run_git(&tmp, &["checkout", "-b", "conflict-main", &base_oid]);
+    fs::write(tmp.join("doc.md"), "Date: CONFLICT\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "docs: conflicting date"]);
+    let conflict_tip = run_git(&tmp, &["rev-parse", "HEAD"]);
+    run_git(&tmp, &["checkout", "-b", "neg-conflict", &conflict_tip]);
+    fs::write(tmp.join("y.txt"), "y\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg]);
+    let neg_conflict = read_git_commits(&tmp, &format!("{conflict_tip}..neg-conflict")).unwrap();
+    assert_eq!(
+        verify_rebased_replay(&tmp, &pr_commits[0].oid, &neg_conflict[0].oid),
+        ReplayVerdict::Conflict
+    );
+    let mapped = replay_map(&pr_commits, &neg_conflict);
+    assert_eq!(mapped[0].main_oid, None);
+    assert!(
+        mapped[0]
+            .unresolved_reason
+            .as_deref()
+            .unwrap()
+            .contains("replay_conflict")
+    );
+
+    // 反例 4：父提交取不到 → 复放不可用，原因与现有原因可区分
+    let missing = "0".repeat(pr_commits[0].oid.len());
+    assert!(matches!(
+        verify_rebased_replay(&tmp, &missing, &main_commits[0].oid),
+        ReplayVerdict::Unavailable(_)
+    ));
+    let tampered = vec![GitCommitInfo {
+        oid: missing,
+        ..pr_commits[0].clone()
+    }];
+    let mapped = replay_map(&tampered, &main_commits);
+    assert_eq!(mapped[0].main_oid, None);
+    let reason = mapped[0].unresolved_reason.as_deref().unwrap();
+    assert!(reason.contains("patch_id_mismatch"));
+    assert!(reason.contains("replay unavailable"));
+
+    // 复放通过后 trailer 与提交消息的核对照常执行，不因复放通过而跳过
+    run_git(&tmp, &["checkout", "-b", "neg-trailer", "pr/1"]);
+    run_git(
+        &tmp,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            &format!("feat: our change\n\nAgent-Run: {run_b}"),
+        ],
+    );
+    let neg_trailer = read_git_commits(&tmp, &format!("{main_tip}..neg-trailer")).unwrap();
+    let mapped = replay_map(&pr_commits, &neg_trailer);
+    assert_eq!(mapped[0].main_oid, None);
+    assert_eq!(
+        mapped[0].unresolved_reason.as_deref(),
+        Some("agent_run_trailer_mismatch")
+    );
+
+    run_git(&tmp, &["checkout", "-b", "neg-message", "pr/1"]);
+    run_git(
+        &tmp,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            &format!("feat: our change, reworded\n\nAgent-Run: {run_a}"),
+        ],
+    );
+    let neg_message = read_git_commits(&tmp, &format!("{main_tip}..neg-message")).unwrap();
+    let mapped = replay_map(&pr_commits, &neg_message);
+    assert_eq!(mapped[0].main_oid, None);
+    assert_eq!(
+        mapped[0].unresolved_reason.as_deref(),
+        Some("commit_message_mismatch")
+    );
+}
+
+/// 门槛 4 补充：多提交 PR 逐个复放，合并基取各自的父提交。
+#[test]
+fn gate4_rebased_replay_uses_each_commit_parent_as_merge_base() {
+    let tmp = temp_dir("gate4-replay-multi");
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    fs::write(tmp.join("doc.md"), "Date: OLD\n").unwrap();
+    fs::write(tmp.join("x.txt"), "x\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "chore: base"]);
+    let base_oid = run_git(&tmp, &["rev-parse", "HEAD"]);
+
+    let run_a = encode_run_id(1_712_000_060_020, [11u8; 10]).unwrap();
+    let msg_c1 = format!("feat: c1 adds a\n\nAgent-Run: {run_a}");
+    let msg_c2 = format!("feat: c2 edits a and date\n\nAgent-Run: {run_a}");
+
+    // 先合入的另一个 PR 吸收 c2 里的那一处改动
+    run_git(&tmp, &["checkout", "-b", "other"]);
+    fs::write(tmp.join("doc.md"), "Date: NEW\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "docs: bump date"]);
+    run_git(&tmp, &["checkout", "main"]);
+    run_git(&tmp, &["merge", "--ff-only", "other"]);
+    let main_tip = run_git(&tmp, &["rev-parse", "HEAD"]);
+
+    run_git(&tmp, &["checkout", "-b", "pr-orig", &base_oid]);
+    fs::write(tmp.join("a.txt"), "alpha\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg_c1]);
+    fs::write(tmp.join("a.txt"), "alpha2\n").unwrap();
+    fs::write(tmp.join("doc.md"), "Date: NEW\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg_c2]);
+    let pr_commits = read_git_commits(&tmp, &format!("{base_oid}..pr-orig")).unwrap();
+
+    run_git(&tmp, &["checkout", "-b", "pr-rebased", "pr-orig"]);
+    run_git(&tmp, &["rebase", "main"]);
+    let main_commits = read_git_commits(&tmp, &format!("{main_tip}..pr-rebased")).unwrap();
+    assert_eq!(pr_commits.len(), 2);
+    assert_eq!(main_commits.len(), 2);
+    // c1 未被吸收，patch-id 不变；c2 少了已被基底吸收的那一处
+    assert_eq!(pr_commits[0].patch_id, main_commits[0].patch_id);
+    assert_ne!(pr_commits[1].patch_id, main_commits[1].patch_id);
+
+    if !git_merge_tree_replay_supported(&tmp) {
+        return;
+    }
+
+    // c2 的复放只有以它自己的父提交（c1）为合并基才成立：PR 分叉点会让 a.txt 冲突。
+    assert_eq!(
+        verify_rebased_replay(&tmp, &pr_commits[1].oid, &main_commits[1].oid),
+        ReplayVerdict::Matched
+    );
+    let mappings =
+        map_rebased_commits_with_replay(&pr_commits, &main_commits, |original, landed| {
+            verify_rebased_replay(&tmp, &original.oid, &landed.oid)
+        });
+    assert_eq!(mappings.len(), 2);
+    assert!(
+        mappings
+            .iter()
+            .all(|m| m.main_oid.is_some() && m.unresolved_reason.is_none())
+    );
+    assert_eq!(
+        mappings[0].main_oid.as_deref(),
+        Some(main_commits[0].oid.as_str())
+    );
+    assert_eq!(
+        mappings[1].main_oid.as_deref(),
+        Some(main_commits[1].oid.as_str())
     );
 }
 
