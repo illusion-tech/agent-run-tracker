@@ -19,32 +19,24 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Args)]
 pub(super) struct Query {
-    /// 已核实的执行框架规范 ID。
     #[arg(long)]
     harness: String,
-    /// capabilities 返回的精确来源名称。
     #[arg(long)]
     source: String,
-    /// 明确授权的本机会话根目录（绝对路径）。允许读取候选身份与目标文件。
     #[arg(long)]
     sessions_root: PathBuf,
-    /// 已独立核实的原生会话 ID。不能从文件名或时间推断。
     #[arg(long)]
     source_anchor: String,
-    /// 唯一匹配时返回私有路径和复核信息。不要将结果写入共享日志。
     #[arg(long)]
     local: bool,
 }
 
 #[derive(Args)]
 pub(super) struct Stdin {
-    /// 读取 locate --json --local 结果，按独立提供的授权范围重新定位。
     #[arg(long, requires_all = ["harness", "sessions_root", "source_anchor"])]
     pub(super) located_stdin: bool,
-    /// 原查询的执行框架入口。
     #[arg(long, requires = "located_stdin")]
     harness: Option<String>,
-    /// 本次允许读取的本机绝对目录。
     #[arg(long, requires = "located_stdin")]
     sessions_root: Option<PathBuf>,
 }
@@ -232,7 +224,7 @@ pub(super) fn execute(query: Query, opts: &GlobalOpts) -> std::result::Result<()
         if let Some(local) = report.local {
             println!("{}", json!(local));
         } else if count != 1 {
-            println!("请核对授权目录与会话身份，必要时手动确认 --file。");
+            println!("{}", opts.lang.text("locate-hint"));
         }
     }
     Ok(())

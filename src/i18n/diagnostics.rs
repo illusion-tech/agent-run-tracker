@@ -1,0 +1,171 @@
+//! Localize at the last human-output boundary. Library errors are also part
+//! of the existing JSON protocol. Preserve unrecognized diagnostics verbatim.
+use super::Lang;
+
+impl Lang {
+    pub(crate) fn diagnostic(self, raw: &str) -> String {
+        let hint = match raw {
+            "links_failed" | "invalid_links" | "invalid_links_path" => Some("links-failed"),
+            "run_query_failed" | "compare_query_failed" | "breakdown_query_failed" => {
+                Some("query-failed")
+            }
+            "invalid_arguments" => Some("parse-invalid"),
+            "invalid_cohort" => Some("invalid-cohort"),
+            "undeclared_dataset" | "invalid_dataset" => Some("undeclared-dataset"),
+            "write_conflict" => Some("write-conflict"),
+            "read_failed" => Some("read-failed"),
+            _ => None,
+        };
+        if let Some(key) = hint {
+            return msg!(self, "operation-failed", code = raw, hint = self.text(key));
+        }
+        self.rule_message(raw)
+            .or_else(|| self.library_message(raw))
+            .unwrap_or_else(|| raw.to_owned())
+    }
+
+    fn rule_message(self, raw: &str) -> Option<String> {
+        // Use the library's stable rule codes and quoted identifiers when
+        // available. Do not infer or translate user IDs, paths or OS errors.
+        let (message, code) = raw.strip_suffix(')')?.rsplit_once(" (")?;
+        let mut fields = message.split('`').skip(1).step_by(2);
+        let detail = match code {
+            "dataset_undeclared" => msg!(self, "missing-data-config", dataset = fields.next()?),
+            "work_item_elsewhere" => msg!(
+                self,
+                "work-item-elsewhere",
+                task = fields.next()?,
+                dataset = fields.next()?,
+                repo = fields.next()?
+            ),
+            "unregistered_harness" => {
+                let mut hint = msg!(self, "check-harness", id = fields.next()?);
+                if let Some((_, values)) = message.split_once("候选（不会自动接受或改写）：")
+                {
+                    hint.push(' ');
+                    hint.push_str(&msg!(self, "candidates", values = values));
+                }
+                hint
+            }
+            "run_without_work_item" => self.text("missing-work-item"),
+            _ => return None,
+        };
+        Some(format!("{detail} ({code})"))
+    }
+
+    fn library_message(self, raw: &str) -> Option<String> {
+        // Older errors have no code. Only recognize the specific wire
+        // templates below. Keep the original cause for diagnostic use.
+        if let Some(reason) = raw.strip_prefix("无法获取当前工作目录: ") {
+            return Some(msg!(self, "bad-cwd", reason = reason));
+        }
+        if let Some(path) = raw.strip_prefix("找不到数据仓所在目录 ") {
+            return Some(msg!(self, "missing-root", path = path));
+        }
+        if let Some(remote) = raw
+            .strip_prefix("远端 `")
+            .and_then(|s| s.strip_suffix("` 没有默认分支，请用 --base-branch 指定基线分支"))
+        {
+            return Some(msg!(self, "missing-branch", remote = remote));
+        }
+        if let Some(remote) = raw.strip_prefix("远端 ").and_then(|s| {
+            s.strip_suffix(" 不是 GitHub 仓库；--via pr 只支持 GitHub，可改用 --via push")
+        }) {
+            return Some(msg!(self, "bad-remote", remote = remote));
+        }
+        let key = match raw {
+            "未找到 gh：--via pr 需要已安装并登录的 GitHub CLI" => Some("missing-gh"),
+            "未指定数据仓路径：请传入 --data-repo，或先运行 `art init --data-repo <PATH>`" => {
+                Some("missing-destination")
+            }
+            "仓库键须为相对名称，例如 demo 或 org/demo，不能含空段、.、..、反斜杠或盘符" => {
+                Some("bad-repo")
+            }
+            "数据仓不能使用盘符相对路径。请指定绝对路径或不带盘符的相对路径" => {
+                Some("bad-path")
+            }
+            _ if raw.starts_with("非法 Run 年月 ") => Some("bad-month"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            return Some(self.text(key));
+        }
+        for (prefix, key) in [
+            ("创建数据仓目录 ", "create-root"),
+            ("读取配置 ", "read-config"),
+            ("解析配置 ", "parse-config"),
+            ("读取 ", "read-file"),
+        ] {
+            if let Some((path, reason)) = raw
+                .strip_prefix(prefix)
+                .and_then(|s| s.split_once(" 失败: "))
+            {
+                return Some(msg!(self, key, path = path, reason = reason));
+            }
+        }
+        if let Some(path) = raw.strip_suffix(" 不是 ART 创建的投影缓存，未作改动") {
+            return Some(msg!(self, "wrong-cache", path = path));
+        }
+        for (prefix, key) in [
+            ("无法访问 ", "failed-path"),
+            ("无法核对数据仓目录 ", "unavailable-root"),
+        ] {
+            if let Some((path, reason)) = raw.strip_prefix(prefix).and_then(|s| s.split_once(": "))
+            {
+                return Some(msg!(self, key, path = path, reason = reason));
+            }
+        }
+        for (prefix, key) in [
+            ("无法打开 Codex 日志 (", "source-codex"),
+            ("无法打开 ZCode 会话库 (", "source-zcode"),
+            ("无法打开 OpenCode 会话库 (", "source-opencode"),
+        ] {
+            if let Some(reason) = raw.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
+                return Some(msg!(
+                    self,
+                    "open-source",
+                    source = self.text(key),
+                    reason = reason
+                ));
+            }
+        }
+        if let Some((id, _)) = raw
+            .strip_prefix("工作项 `")
+            .and_then(|s| s.split_once("` 不符合 gh:"))
+        {
+            return Some(msg!(self, "bad-task", id = id));
+        }
+        if let Some((id, reason)) = raw.strip_prefix('`').and_then(|s| s.split_once("` "))
+            && (reason.starts_with("必须以 `run_`")
+                || reason.starts_with("主体")
+                || reason.contains("主体字符"))
+        {
+            return Some(msg!(self, "bad-run", id = id));
+        }
+        if let Some((run, _)) = raw
+            .strip_prefix("当前工作树已有活动运行 ")
+            .and_then(|s| s.split_once('。'))
+        {
+            return Some(msg!(self, "already-active", run = run));
+        }
+        if let Some((option, id)) = raw
+            .strip_suffix(" 的活动指针不匹配")
+            .and_then(|s| s.split_once(" 与 "))
+        {
+            return Some(msg!(self, "wrong-active", option = option, id = id));
+        }
+        if let Some((dataset, task)) = raw
+            .strip_prefix("数据集 `")
+            .and_then(|s| s.strip_suffix('`'))
+            .and_then(|s| s.split_once("` 中没有关联工作项 `"))
+        {
+            return Some(msg!(
+                self,
+                "missing-publish-record",
+                dataset = dataset,
+                task = task
+            ));
+        }
+        None
+    }
+}

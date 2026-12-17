@@ -10,8 +10,11 @@ mod task;
 #[cfg(test)]
 mod tests;
 
+use crate::Lang;
 use std::collections::BTreeMap;
 use std::env;
+
+use crate::i18n::padded;
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
 
@@ -25,6 +28,7 @@ const BAD: &str = "1;31";
 const GOOD: &str = "1;32";
 
 pub(super) struct Text {
+    lang: Lang,
     pretty: bool,
     color: bool,
     omitted: bool,
@@ -46,8 +50,9 @@ fn field(value: &str) -> String {
 }
 
 impl Text {
-    pub(super) fn new(pretty: bool) -> Self {
+    pub(super) fn new(pretty: bool, lang: Lang) -> Self {
         Self {
+            lang: if pretty { lang } else { Lang::En },
             pretty,
             color: pretty && env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal(),
             omitted: false,
@@ -80,25 +85,71 @@ impl Text {
 
     fn quantity(&self, count: impl Display, noun: &str) -> String {
         let n = self.number(count);
-        let suffix = if n == "1" { "" } else { "s" };
-        format!("{n} {noun}{suffix}")
+        let key = format!("qty-{}", noun.replace(' ', "-"));
+        msg!(
+            self.lang,
+            &key,
+            form = if n == "1" { "one" } else { "other" },
+            n = n
+        )
+    }
+
+    // These names are fixed Compact labels. Never take a key from input data.
+    fn label(&self, name: &str) -> String {
+        if name.is_empty() || !self.pretty {
+            return name.to_owned();
+        }
+        let indent = name.len() - name.trim_start().len();
+        let key = name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_ascii_lowercase();
+        format!(
+            "{}{}",
+            " ".repeat(indent),
+            self.lang.text(&format!("label-{key}"))
+        )
+    }
+
+    fn unknown(&self) -> String {
+        if self.pretty {
+            self.lang.text("unknown")
+        } else {
+            "unknown".into()
+        }
+    }
+
+    fn data_field(&self, value: Option<&str>, fallback: &str) -> String {
+        value.map(field).unwrap_or_else(|| {
+            if self.pretty {
+                self.lang.text(fallback)
+            } else {
+                fallback.to_owned()
+            }
+        })
     }
 
     fn optional(&self, value: Option<u64>) -> String {
-        value.map_or_else(|| self.paint(WARN, "unknown"), |n| self.number(n))
+        value.map_or_else(|| self.paint(WARN, self.unknown()), |n| self.number(n))
     }
 
     fn title(&mut self, name: &str, value: impl Display) {
         self.lines.push(format!(
             "{}  /  {}  {value}",
             self.paint(CYAN, "ART"),
-            self.paint(BLUE, name)
+            self.paint(BLUE, self.label(name).to_ascii_uppercase())
         ));
     }
 
     fn row(&mut self, name: &str, value: impl Display) {
+        self.raw_row(&self.label(name), value)
+    }
+
+    fn raw_row(&mut self, name: &str, value: impl Display) {
         self.lines.push(if self.pretty {
-            format!("{name:<16}{value}")
+            format!("{}{value}", padded(name, 16, false))
         } else {
             format!("{name:<10} | {value}")
         });
@@ -108,7 +159,7 @@ impl Text {
         if self.pretty {
             self.lines.push(format!(
                 "\n{} ──────── {value}",
-                self.paint(BLUE, name.to_ascii_uppercase())
+                self.paint(BLUE, self.label(name).to_ascii_uppercase())
             ));
         } else {
             self.row(name, value);
@@ -118,7 +169,12 @@ impl Text {
     fn shown(&mut self, shown: usize, total: usize) -> String {
         self.omitted |= shown < total;
         if self.pretty {
-            format!("{}/{} shown", self.number(shown), self.number(total))
+            msg!(
+                self.lang,
+                "shown",
+                shown = self.number(shown),
+                total = self.number(total)
+            )
         } else {
             format!("shown={shown}/{total}")
         }
@@ -128,8 +184,12 @@ impl Text {
         if self.omitted {
             if self.pretty {
                 self.lines.push(format!(
-                    "\n{}  add --json after art (omit --pretty if set)",
-                    self.paint(CYAN, "→ Full details")
+                    "\n{}",
+                    msg!(
+                        self.lang,
+                        "more",
+                        label = self.paint(CYAN, self.lang.text("details"))
+                    )
                 ));
             } else {
                 self.row("Details", "replace --compact with --json");
@@ -144,13 +204,13 @@ impl Text {
             self.row(
                 "Coverage",
                 if self.pretty {
-                    "no runs in this selection"
+                    self.lang.text("no-runs")
                 } else {
-                    "runs=0"
+                    "runs=0".to_owned()
                 },
             );
         } else if self.pretty {
-            let count = format!("{} failed or cancelled", self.number(failed));
+            let count = msg!(self.lang, "failures", n = self.number(failed));
             let count = if failed > 0 {
                 self.paint(BAD, count)
             } else {
@@ -158,10 +218,12 @@ impl Text {
             };
             self.row(
                 "Coverage",
-                format!(
-                    "{} / {} complete  ·  {count}",
-                    self.number(complete),
-                    self.quantity(total, "run")
+                msg!(
+                    self.lang,
+                    "complete",
+                    n = self.number(complete),
+                    total = self.quantity(total, "run"),
+                    failures = count
                 ),
             );
         } else {
@@ -179,18 +241,18 @@ impl Text {
     fn rework(&mut self, p: &PrReworkSummary) {
         let value = if p.zero_round_prs + p.reworked_prs + p.unknown_prs == 0 {
             if self.pretty {
-                "no synced PRs"
+                self.lang.text("no-pr")
             } else {
-                "synced_prs=0"
+                "synced_prs=0".to_owned()
             }
-            .to_owned()
         } else if self.pretty {
-            format!(
-                "{} zero rounds  ·  {} reworked  ·  {} unknown  ·  {} observed rounds",
-                self.number(p.zero_round_prs),
-                self.number(p.reworked_prs),
-                self.number(p.unknown_prs),
-                self.optional(p.observed_rounds)
+            msg!(
+                self.lang,
+                "rounds",
+                zero = self.number(p.zero_round_prs),
+                reworked = self.number(p.reworked_prs),
+                unknown = self.number(p.unknown_prs),
+                rounds = self.optional(p.observed_rounds)
             )
         } else {
             format!(
@@ -198,7 +260,8 @@ impl Text {
                 p.zero_round_prs,
                 p.reworked_prs,
                 p.unknown_prs,
-                super::format_opt_u64(p.observed_rounds)
+                p.observed_rounds
+                    .map_or_else(|| "n/a".to_string(), |n| n.to_string())
             )
         };
         self.row("PR rework", value);
@@ -268,10 +331,14 @@ impl Text {
         );
         self.unregistered(&s.unregistered_models);
         if self.pretty {
-            self.section("Activity", "each run counted once");
+            self.section("Activity", self.lang.text("once"));
             self.row(
                 "Model records",
-                format!("{}  (may include snapshots)", self.number(s.total_requests)),
+                msg!(
+                    self.lang,
+                    "with-snapshots",
+                    count = self.number(s.total_requests)
+                ),
             );
             self.row("Tool calls", self.number(s.total_tool_calls));
         } else {
@@ -303,10 +370,11 @@ impl Text {
                 ("Unregistered models", models),
             ] {
                 let count = self.number(n);
+                let name = padded(&self.label(name), 26, false);
                 self.lines.push(if n > 0 {
-                    self.paint(WARN, format!("! {name:<26}{count}"))
+                    self.paint(WARN, format!("! {name}{count}"))
                 } else {
-                    format!("· {name:<26}0")
+                    format!("· {name}0")
                 });
             }
         } else {
@@ -327,7 +395,7 @@ impl Text {
             let shown = self.shown(rows.len(), gaps);
             self.section("Coverage", shown);
             for g in rows {
-                let reason = field(g.gap_reason.as_deref().unwrap_or("unknown"));
+                let reason = self.data_field(g.gap_reason.as_deref(), "unknown");
                 let group = d
                     .completeness_gaps
                     .iter()
@@ -364,12 +432,17 @@ impl Text {
             self.section("Commits", shown);
             for c in rows {
                 let oid = field(&c.original_oid.chars().take(12).collect::<String>());
-                let reason = field(c.unresolved_reason.as_deref().unwrap_or("unknown"));
+                let reason = self.data_field(c.unresolved_reason.as_deref(), "unknown");
                 let pr = self.optional(c.pr_number);
                 if self.pretty {
-                    self.lines.push(format!(
-                        "! {}  ·  commit {oid}\n  └─ PR {pr}  ·  reason {reason}",
-                        c.run_id
+                    self.lines.push(msg!(
+                        self.lang,
+                        "unresolved",
+                        newline = "\n",
+                        run = c.run_id,
+                        oid = oid,
+                        pr = pr,
+                        reason = reason
                     ));
                 } else {
                     self.row(
@@ -384,10 +457,10 @@ impl Text {
             self.section("PR rework", shown);
             for p in d.missing_rework_rounds.iter().take(DIAGNOSTICS) {
                 let pr = format!("{}#{}", field(&p.repo), p.pr_number);
-                let task = field(p.task_id.as_deref().unwrap_or("unassigned"));
+                let task = self.data_field(p.task_id.as_deref(), "unassigned");
                 if self.pretty {
                     self.lines
-                        .push(format!("! {pr}  ·  {task}  ·  rounds unknown"));
+                        .push(msg!(self.lang, "no-rounds", pr = pr, task = task));
                 } else {
                     self.row(
                         "Missing",

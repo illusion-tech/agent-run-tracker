@@ -16,9 +16,61 @@ version may differ, so check the installed revision. For a portable workflow, se
 ## 2. Global Options & Configuration Precedence
 
 ```text
-art [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
+art [--lang <auto|en|zh-CN>] [--data-repo <PATH>] [--repo <NAME>] [--json] [--quiet] <COMMAND>
 art --json --minify [--data-repo <PATH>] [--repo <NAME>] [--quiet] report <COMMAND>
 ```
+
+### Display language
+
+This checkout embeds English and Simplified Chinese in the executable.
+Check `art --help` for the option on older installations.
+
+```sh
+art --lang zh-CN --help
+art help report task
+art report task --lang=en --help
+art --lang auto --repo demo --data-repo examples/first-report report task 'gh:example/widget#42'
+```
+
+The first applicable choice wins, before user configuration is opened.
+
+1. Specify `--lang VALUE` or `--lang=VALUE` once, including after a
+   subcommand. The accepted values are exactly `en`, `zh-CN` and `auto`.
+   A missing, unsupported or repeated value exits with status 2, including
+   repetitions at different command levels. Scanning stops at `--`.
+2. Without the option, use `ART_LANG=en` or `ART_LANG=zh-CN`. Empty, unknown
+   and `auto` settings fall through. Explicit `--lang auto` skips this step.
+3. Walk the system preference list in order. Ignore case and Unix locale
+   encoding suffixes, and accept underscores as separators. `zh`, `zh-CN`,
+   `zh-SG` and `zh-Hans` with or without a region select Simplified Chinese.
+   Skip Traditional Chinese and unsupported tags. English tags select
+   English. On Unix an effective `C` or `POSIX` locale, including `C.UTF-8`,
+   selects English even when `LANGUAGE` is set. Check `LC_ALL`, `LC_MESSAGES`
+   and `LANG` in that order for this override.
+4. Fall back to English.
+
+Help, Pretty reports, terminal messages and recovery hints use this choice.
+Commands, flags, accepted values, paths, IDs and diagnostic codes keep their
+spelling. Native tool errors and unrecognized library diagnostics retain
+their source text. Redaction and evidence selection precede translation.
+`--help` still displays help with `--json`. Compact lines, JSON (including
+minified reports and error objects), bare IDs and version output are
+independent of language. No language is written to config or telemetry.
+
+#### Adding a language
+
+Copy the four files under [locales/en](../locales/en) and translate full
+messages, preserving IDs and named values. Use a grammatical selector
+where the language needs one. Counts are formatted as exact integers
+before interpolation. Register the catalog and system tags in
+[src/i18n.rs](../src/i18n.rs), update the accepted CLI values and add the
+locale to catalog, help and process tests. Help uses the full command path
+and argument ID with a shared argument fallback. Keep a single clap tree.
+Run `cargo test --locked --bin art` and
+`cargo test --locked --test cli_workflow i18n::`. Check the live sample,
+including terminal widths, untrusted data, warnings and unknown totals.
+
+### Destination and configuration
 
 The repository key selects a subdirectory within the data root. Neither the
 Git remote nor the task ID sets these values. Resolution depends on the

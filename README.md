@@ -167,6 +167,22 @@ redaction rules. [Upgrades](docs/compatibility.md) move forward only and can
 require data migration or a cache rebuild. Read the [release notes][releases]
 before upgrading.
 
+## Choose a display language
+
+Check `art --help` for `--lang`. Both English and Simplified Chinese are
+built into the development CLI. The published 0.7.0 used above predates
+this option. To try it directly from this checkout, run
+
+```sh
+cargo run --locked -- --lang zh-CN report task --help
+cargo run --locked -- report task --lang=en --help
+```
+
+Set `ART_LANG=en` or `ART_LANG=zh-CN` for a persistent preference.
+A single `--lang` overrides it. Use `--lang auto` to use system preferences
+for one invocation. ART falls back to English. Commands, flags, identifiers,
+Compact and JSON stay the same. See [language selection](docs/cli-design.md#display-language).
+
 ## Scripts and CI
 
 Use `--json` for parsing. Check the [exit code][exit] and [report fields][reports].

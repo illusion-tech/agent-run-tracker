@@ -5,6 +5,7 @@ use agent_run_tracker::store::{
     breakdown::Amount,
     compare::{Comparison, Rate, Row, Slice},
 };
+use unicode_width::UnicodeWidthStr;
 
 impl Text {
     pub(crate) fn compare(mut self, c: &Comparison) -> String {
@@ -19,9 +20,12 @@ impl Text {
             );
             self.row(
                 "Window",
-                format!(
-                    "[{}, {})  ·  cutoff {} ms",
-                    s.start_ms, s.end_exclusive_ms, s.cutoff_ms
+                msg!(
+                    self.lang,
+                    "window",
+                    start = s.start_ms,
+                    end = s.end_exclusive_ms,
+                    cutoff = s.cutoff_ms
                 ),
             );
         } else {
@@ -44,16 +48,17 @@ impl Text {
             .chain([("all", &c.all)]);
         if self.pretty {
             self.compare_table(rows.clone());
-            self.section(
-                "Evidence",
-                "direct token slices can overlap  ·  first = passed / known independent decisions",
-            );
+            self.section("Evidence", self.lang.text("compare-evidence"));
         }
         for (id, r) in rows {
             let pr = &r.pr_rework;
             let known = pr.zero_round_prs + pr.reworked_prs;
             let timed = if r.warnings.contains("acceptance_rule_mismatch") {
-                "incomparable".to_owned()
+                if self.pretty {
+                    self.lang.text("incomparable")
+                } else {
+                    "incomparable".to_owned()
+                }
             } else {
                 format!("{}/{}", r.delivery_ms.len(), r.accepted)
             };
@@ -61,25 +66,47 @@ impl Text {
             let abandoned = self.slice(&r.abandoned_only);
             let review = self.slice(&r.no_commit_reviews);
             if self.pretty {
-                self.row(
+                self.raw_row(
                     id,
-                    format!(
-                        "{} abandoned · {} open · {} unknown · {} not submitted · {} first unknown",
-                        r.abandoned, r.open, r.unknown, r.not_submitted, r.first_unknown
+                    msg!(
+                        self.lang,
+                        "compare-state",
+                        abandoned = r.abandoned,
+                        open = r.open,
+                        unknown = r.unknown,
+                        unsubmitted = r.not_submitted,
+                        first = r.first_unknown
                     ),
                 );
-                self.row("", format!(
-                    "{timed} timed · {}/{} tasks with Runs · {}/{} Runs included · {known}/{} PRs with rounds",
-                    r.with_runs, r.items, r.included.runs, r.linked_runs, known + pr.unknown_prs
-                ));
-                self.row("", format!(
-                    "failed/cancelled {failed} · abandoned only {abandoned} · no-commit reviews {review}"
-                ));
+                self.row(
+                    "",
+                    msg!(
+                        self.lang,
+                        "compare-items",
+                        timed = timed,
+                        with = r.with_runs,
+                        items = r.items,
+                        included = r.included.runs,
+                        linked = r.linked_runs,
+                        known = known,
+                        prs = known + pr.unknown_prs
+                    ),
+                );
+                self.row(
+                    "",
+                    msg!(
+                        self.lang,
+                        "compare-failed",
+                        failed = failed,
+                        abandoned = abandoned,
+                        review = review
+                    ),
+                );
             } else {
                 self.row("Group", format!(
                     "id={id} accepted={}/{} tokens={} per_accepted={} first_pass_known={} delivery_p50_ms={} p90_ms={} pr_rounds={} known_prs={known} unknown_prs={}",
                     r.accepted, r.items, self.compare_tokens(r.included.amount), self.rate(r.per_accepted.as_ref()),
-                    first(r), self.optional(r.p50_ms), self.optional(r.p90_ms), self.optional(pr.observed_rounds), pr.unknown_prs
+                    first(r,"unknown"), self.optional(r.p50_ms), self.optional(r.p90_ms), self.optional(pr.observed_rounds), pr.unknown_prs
                 ));
                 self.row("Evidence", format!(
                     "id={id} abandoned={} open={} unknown={} not_submitted={} first_unknown={} timed={timed} with_runs={} included_runs={} linked_runs={} failed_or_cancelled={failed} abandoned_only={abandoned} no_commit_reviews={review}",
@@ -89,13 +116,14 @@ impl Text {
             if !r.warnings.is_empty() {
                 self.row(
                     "Gaps",
-                    self.paint(
-                        WARN,
-                        format!(
-                            "id={id} {}",
-                            r.warnings.iter().copied().collect::<Vec<_>>().join(",")
-                        ),
-                    ),
+                    self.paint(WARN, {
+                        let gaps = r.warnings.iter().copied().collect::<Vec<_>>().join(",");
+                        if self.pretty {
+                            msg!(self.lang, "compare-gaps", id = id, gaps = gaps)
+                        } else {
+                            format!("id={id} {gaps}")
+                        }
+                    }),
                 );
             }
         }
@@ -103,12 +131,23 @@ impl Text {
             if pool.runs > 0 {
                 self.row(
                     "Unallocated",
-                    format!(
-                        "pool={key} runs={} tokens={} included_in_all={}",
-                        pool.runs,
-                        self.compare_tokens(pool.amount),
-                        key == "cross_group"
-                    ),
+                    if self.pretty {
+                        msg!(
+                            self.lang,
+                            "pool-usage",
+                            pool = key,
+                            runs = pool.runs,
+                            tokens = self.compare_tokens(pool.amount),
+                            included = key == "cross_group"
+                        )
+                    } else {
+                        format!(
+                            "pool={key} runs={} tokens={} included_in_all={}",
+                            pool.runs,
+                            self.compare_tokens(pool.amount),
+                            key == "cross_group"
+                        )
+                    },
                 );
             }
         }
@@ -116,9 +155,9 @@ impl Text {
             self.row(
                 "Repair / retry",
                 if c.rework_retry_evidence == "task_links_not_aggregated" {
-                    "tokens unknown  ·  check link status with art report links <TASK_ID>"
+                    self.lang.text("check-links")
                 } else {
-                    "tokens unknown  ·  no repair or retry links in Run details"
+                    self.lang.text("no-links")
                 },
             );
         } else {
@@ -150,7 +189,7 @@ impl Text {
                 "P90",
                 "PR rounds",
             ]
-            .map(str::to_owned),
+            .map(|name| self.label(name)),
         ];
         for (id, r) in rows {
             table.push([
@@ -158,25 +197,26 @@ impl Text {
                 format!("{}/{}", r.accepted, r.items),
                 self.compare_tokens(r.included.amount),
                 self.rate(r.per_accepted.as_ref()),
-                first(r),
-                duration(r.p50_ms),
-                duration(r.p90_ms),
+                first(r, &self.unknown()),
+                duration(r.p50_ms, &self.unknown()),
+                duration(r.p90_ms, &self.unknown()),
                 r.pr_rework
                     .observed_rounds
-                    .map_or_else(|| "unknown".to_owned(), |n| self.number(n)),
+                    .map_or_else(|| self.unknown(), |n| self.number(n)),
             ]);
         }
         let mut widths = [0; 8];
         for cells in &table {
             for (w, s) in widths.iter_mut().zip(cells) {
-                *w = (*w).max(s.chars().count());
+                *w = (*w).max(s.width());
             }
         }
         self.lines.push(String::new());
         for (i, cells) in table.iter().enumerate() {
-            let mut line = format!("{:<width$}", cells[0], width = widths[0]);
+            let mut line = super::padded(&cells[0], widths[0], false);
             for (v, w) in cells[1..].iter().zip(&widths[1..]) {
-                line.push_str(&format!("  {v:>w$}"));
+                line.push_str("  ");
+                line.push_str(&super::padded(v, *w, true));
             }
             self.lines.push(if i == 0 {
                 self.paint(super::BLUE, line)
@@ -190,13 +230,17 @@ impl Text {
         match (amount.tokens, amount.observed_tokens) {
             (Some(n), _) => self.number(n),
             (None, Some(n)) => format!("≥{}", self.number(n)),
-            _ => "unknown".to_owned(),
+            _ => self.unknown(),
         }
     }
 
     fn slice(&self, s: &Slice) -> String {
         if s.runs == 0 {
-            "none".into()
+            if self.pretty {
+                self.lang.text("none")
+            } else {
+                "none".into()
+            }
         } else {
             self.compare_tokens(s.amount)
         }
@@ -204,7 +248,7 @@ impl Text {
 
     fn rate(&self, rate: Option<&Rate>) -> String {
         let Some(r) = rate else {
-            return "unknown".into();
+            return self.unknown();
         };
         // Keep non-integral rates as fractions, including for lower bounds.
         let mut value = if r.lower_bound {
@@ -222,17 +266,17 @@ impl Text {
     }
 }
 
-fn first(row: &Row) -> String {
+fn first(row: &Row, unknown: &str) -> String {
     if row.first_known == 0 || row.warnings.contains("acceptance_rule_mismatch") {
-        "unknown".into()
+        unknown.into()
     } else {
         format!("{}/{}", row.first_passed, row.first_known)
     }
 }
 
-fn duration(ms: Option<u64>) -> String {
+fn duration(ms: Option<u64>, unknown: &str) -> String {
     match ms {
-        None => "unknown".into(),
+        None => unknown.into(),
         Some(0) => "0ms".into(),
         Some(n) if n.is_multiple_of(60_000) => format!("{}m", n / 60_000),
         Some(n) if n.is_multiple_of(1_000) => format!("{}s", n / 1_000),

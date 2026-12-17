@@ -649,13 +649,26 @@ fn undeclared_dataset_and_invalid_cohort_have_distinct_private_diagnostics() {
             .unwrap();
         }
         fs::write(d.join("private-sentinel"), c.to_string()).unwrap();
-        let plain = cli(&d, &args);
-        assert_eq!(plain.status.code(), Some(2));
-        assert!(plain.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8(plain.stderr).unwrap().trim(),
-            format!("validation error: {code}")
-        );
+        let (en, zh) = if code == "invalid_cohort" {
+            (
+                "Check the cohort file and its declared snapshot.",
+                "请核对队列文件及声明的快照。",
+            )
+        } else {
+            (
+                "Declare the dataset and its work item repository in datasets.json.",
+                "请在 datasets.json 中声明数据集和工作项所属仓库。",
+            )
+        };
+        for (locale, expected) in [
+            ("en", format!("validation error: {code}: {en}")),
+            ("zh-CN", format!("校验错误: {code}：{zh}")),
+        ] {
+            let plain = cli(&d, &[&["--lang", locale][..], &args].concat());
+            assert_eq!(plain.status.code(), Some(2));
+            assert!(plain.stdout.is_empty());
+            assert_eq!(String::from_utf8(plain.stderr).unwrap().trim(), expected);
+        }
         let out = cli(&d, &[&["--json"][..], &args].concat());
         assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());

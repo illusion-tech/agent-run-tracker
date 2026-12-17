@@ -55,41 +55,57 @@ impl Terminal {
                 })
             );
         } else if !cli.quiet {
-            let action = if already_ended {
-                "Cleared pointer for already ended"
-            } else {
-                "Ended"
-            };
+            let key = if already_ended { "cleared" } else { "ended" };
             println!(
-                "{action} {id} ({:?}, wall={})",
-                self.status,
-                format_ms(self.wall_ms)
+                "{}",
+                msg!(
+                    cli.lang,
+                    key,
+                    run = id,
+                    status = format!("{:?}", self.status),
+                    wall = format_ms(self.wall_ms)
+                )
             );
         }
     }
 }
 
 impl Outcome {
-    fn event(self, id: &str, started_at_ms: i64) -> Result<(Terminal, EventEnvelope), CliError> {
+    fn event(
+        self,
+        cli: &GlobalOpts,
+        id: &str,
+        started_at_ms: i64,
+    ) -> Result<(Terminal, EventEnvelope), CliError> {
         let ended_at_ms = now_ms();
         if ended_at_ms < started_at_ms {
-            return Err(format!(
+            return Err(cli.error_message(format!(
                 "{id} 当前时间 ({ended_at_ms}) 早于开始时间 ({started_at_ms})，未写入终态。请在系统时钟恢复后重试"
-            ).into());
+            ),|lang|msg!(lang,"run-clock",id=id,end=ended_at_ms,start=started_at_ms)).into());
         }
-        self.event_at(id, started_at_ms, ended_at_ms)
+        self.event_at(cli, id, started_at_ms, ended_at_ms)
     }
 
     /// The terminal event at a given end, which must not precede the start.
     pub(super) fn event_at(
         self,
+        cli: &GlobalOpts,
         id: &str,
         started_at_ms: i64,
         ended_at_ms: i64,
     ) -> Result<(Terminal, EventEnvelope), CliError> {
         if ended_at_ms < started_at_ms {
-            return Err(CliError::Validation(format!(
-                "{id} 结束时间 ({ended_at_ms}) 早于开始时间 ({started_at_ms})，未写入"
+            return Err(CliError::Validation(cli.error_message(
+                format!("{id} 结束时间 ({ended_at_ms}) 早于开始时间 ({started_at_ms})，未写入"),
+                |lang| {
+                    msg!(
+                        lang,
+                        "invalid-end",
+                        id = id,
+                        end = ended_at_ms,
+                        start = started_at_ms
+                    )
+                },
             )));
         }
         let wall_ms = ended_at_ms.abs_diff(started_at_ms);
@@ -158,15 +174,23 @@ pub(super) fn explicit(
 pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(), CliError> {
     // 与 start 同序加锁，直到核验、可能的追加和指针清理都完成。
     let tree = ActiveRunLock::acquire(cwd)?;
-    let active = tree
-        .load()?
-        .ok_or_else(|| "当前工作树没有活动 Run，请用 art run status 核对".to_string())?;
+    let active = tree.load()?.ok_or_else(|| {
+        cli.error_text(
+            "no-current-run",
+            "当前工作树没有活动 Run，请用 art run status 核对",
+        )
+    })?;
     let id = &active.run_id;
     validate_run_id(id).map_err(CliError::Validation)?;
     let (outcome, month) = match action {
         Action::ClearEnded(expected) => {
             if expected != *id {
-                return Err(format!("当前指针不属于 {expected}，请用 art run status 核对").into());
+                let detail = if cli.json {
+                    format!("当前指针不属于 {expected}，请用 art run status 核对")
+                } else {
+                    msg!(cli.lang, "bad-pointer", id = expected)
+                };
+                return Err(detail.into());
             }
             // 旧指针可能保留两层年月。仅在显式清理时定位移走的记录。
             let month = active.year_month.replace(['/', '\\'], "-");
@@ -217,22 +241,27 @@ fn finish(
     let terminal = match saved {
         Some(saved) => {
             if matches!(pointer, Pointer::Keep(_)) {
-                return Err(CliError::Validation(format!(
+                return Err(CliError::Validation(cli.error_message(format!(
                     "{id} 已有 run_ended。如原工作树仍有匹配指针，请核对后用 art run clear-ended {id}"
-                )));
+                ),|lang|msg!(lang,"exists-end",id=id))));
             }
             if outcome.is_some_and(|o| o.status != saved.status) {
-                return Err(format!(
+                return Err(cli.error_message(format!(
                     "{id} 已有终态 {:?}，与 --status 不符。核对后用 art run clear-ended {id} 清理指针",
                     saved.status
-                ).into());
+                ),|lang|msg!(lang,"wrong-end",id=id,status=format!("{:?}",saved.status))).into());
             }
             txn.verify_unchanged()?;
             saved
         }
         None => {
-            let outcome = outcome.ok_or_else(|| format!("{id} 尚无 run_ended，保留活动指针"))?;
-            let (terminal, event) = outcome.event(id, started_at_ms)?;
+            let outcome = outcome.ok_or_else(|| {
+                cli.error_message(
+                    format!("{id} 尚无 run_ended，保留活动指针"),
+                    |lang| msg!(lang, "missing-end", id = id),
+                )
+            })?;
+            let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
             txn.stage(&[event])?;
             terminal
         }
@@ -242,27 +271,47 @@ fn finish(
     if let Pointer::Clear(tree, active) = pointer {
         if active.year_month != month {
             // 原始年月经验证只可能是 YYYY/MM 或 YYYY\\MM。两处都有文件时无法确认迁移。
-            let runs = path
-                .ancestors()
-                .nth(2)
-                .ok_or_else(|| format!("缺少 Run 月份目录: {}", path.display()))?;
+            let runs = path.ancestors().nth(2).ok_or_else(|| {
+                cli.error_message(
+                    format!("缺少 Run 月份目录: {}", path.display()),
+                    |lang| msg!(lang, "no-month-dir", path = path.display()),
+                )
+            })?;
             let old = runs.join(&active.year_month).join(format!("{id}.jsonl"));
             match fs::symlink_metadata(&old) {
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(format!("无法核对旧记录 {}: {err}", old.display()).into()),
+                Err(err) => {
+                    return Err(cli
+                        .error_message(
+                            format!("无法核对旧记录 {}: {err}", old.display()),
+                            |lang| msg!(lang, "verify-old", path = old.display(), reason = err),
+                        )
+                        .into());
+                }
                 Ok(_) => {
-                    return Err(format!(
-                        "{} 与 {} 同时存在，保留活动指针",
-                        old.display(),
-                        path.display()
-                    )
-                    .into());
+                    return Err(cli
+                        .error_message(
+                            format!(
+                                "{} 与 {} 同时存在，保留活动指针",
+                                old.display(),
+                                path.display()
+                            ),
+                            |lang| {
+                                msg!(
+                                    lang,
+                                    "two-records",
+                                    old = old.display(),
+                                    new = path.display()
+                                )
+                            },
+                        )
+                        .into());
                 }
             }
         }
-        tree.clear(active).map_err(|err| format!(
+        tree.clear(active).map_err(|err| cli.error_message(format!(
             "{id} 已有 run_ended，但{err}。核对 art run status 并修复后，用 art run clear-ended {id} 清理"
-        ))?;
+        ),|lang|msg!(lang,"failed-clear",id=id,reason=lang.diagnostic(&err))))?;
     }
     terminal.report(cli, id, &path, already_ended);
     Ok(())

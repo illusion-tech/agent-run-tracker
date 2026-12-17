@@ -5,6 +5,10 @@
 //! - `1`：运行时 / IO / 参数错误
 //! - `2`：契约或公开脱敏校验失败
 
+#[macro_use]
+mod i18n;
+mod help;
+use i18n::Lang;
 mod capabilities;
 mod inspect;
 mod locate;
@@ -64,10 +68,44 @@ use agent_run_tracker::write::{
 
 #[derive(Debug)]
 struct GlobalOpts {
+    lang: Lang,
     data_repo: Option<PathBuf>,
     repo: Option<String>,
     json: bool,
     quiet: bool,
+}
+
+impl GlobalOpts {
+    // Keep historical machine diagnostics byte-for-byte, including advice.
+    fn error_message(&self, original: String, render: impl FnOnce(Lang) -> String) -> String {
+        if self.json {
+            original
+        } else {
+            render(self.lang)
+        }
+    }
+
+    fn error_text(&self, key: &str, machine: &str) -> String {
+        if self.json {
+            machine.to_owned()
+        } else {
+            self.lang.text(key)
+        }
+    }
+
+    fn bounds(&self, source: &str, start: &str, end: &str) -> String {
+        if self.json {
+            format!("{source} 请用 {start} 和 {end}")
+        } else {
+            msg!(
+                self.lang,
+                "adapter-bounds",
+                source = source,
+                start = start,
+                end = end
+            )
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -105,29 +143,22 @@ impl From<WriteError> for CliError {
 }
 
 #[derive(Parser)]
-#[command(
-    name = "art",
-    version,
-    about = "Agent Run Tracker — 可信采集、去重脱敏与任务级汇总 CLI"
-)]
+#[command(name = "art", version)]
 struct Cli {
-    /// 公开或本地 JSONL 数据仓根目录（覆盖用户配置与 ART_DATA_REPO）。
+    #[arg(long, global=true, value_parser=["auto","en","zh-CN"])]
+    lang: Option<String>,
     #[arg(long, global = true)]
     data_repo: Option<PathBuf>,
 
-    /// 目标业务仓库名（例如 laneflow；覆盖用户配置与 ART_REPO）。
     #[arg(long, global = true)]
     repo: Option<String>,
 
-    /// 输出结构化 JSON，供 Agent 与脚本消费。
     #[arg(long, global = true)]
     json: bool,
 
-    /// 仅用于 report，配合 --json 将完整报告输出为单行。
     #[arg(long = "minify")]
     minify_report: bool,
 
-    /// 静默常规提示输出。
     #[arg(short, long, global = true)]
     quiet: bool,
 
@@ -137,75 +168,57 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// 初始化本机默认配置（绑定默认数据仓路径与仓库名）。
     Init {
-        /// 默认 JSONL 数据仓根目录。
         #[arg(long)]
         data_repo: PathBuf,
-        /// 默认目标仓库名。
         #[arg(long, default_value = "laneflow")]
         repo: String,
-        /// 可选本地 SQLite 缓存路径。
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
-    /// 生成一个新的符合契约 §3.1 规范的 `run_<26 位小写 ULID>`。
     NewId,
 
-    /// 离线查询或校验执行框架与模型 ID，无需配置或数据仓。
     Registry {
         #[command(subcommand)]
         action: registry::Command,
     },
 
-    /// Run 生命周期管理（自动感知当前 Git worktree 的活动 Run）。
     Run {
         #[command(subcommand)]
         action: RunCommand,
     },
 
-    /// 从 Harness 官方出口导入、归一化、脱敏并落盘事件。
     Ingest {
         #[command(subcommand)]
         action: IngestCommand,
     },
 
-    /// 与 Git / PR / 本地 SQLite 缓存同步。
     Sync {
         #[command(subcommand)]
         action: SyncCommand,
     },
 
-    /// 质量、投入、交付速度与覆盖率统计报告。
     Report {
-        /// 分区显示报告，突出状态与覆盖缺口（默认）。
         #[arg(long, global = true, conflicts_with = "json")]
         pretty: bool,
-        /// 逐行显示带字段名的简洁摘要，适合 Agent 快速阅读。
         #[arg(long, global = true, conflicts_with_all = ["pretty", "json"])]
         compact: bool,
-        /// 配合 --json 将完整报告输出为单行。
         #[arg(long, global = true)]
         minify: bool,
         #[command(subcommand)]
         action: ReportCommand,
     },
 
-    /// 校验公开 JSONL 数据仓的 Schema、文件名一致性、脱敏红线与幂等键唯一性。
     Validate {
-        /// 数据仓根目录。省略时依次取 --data-repo、非空 ART_DATA_REPO、用户默认值和当前目录。
         #[arg(value_name = "DATA_REPO")]
         root: Option<PathBuf>,
 
-        /// 再对照这个 Git 提交检查：其中已有的 Run 文件只能追加，已有的 Run 文件与 PR、Task 记录不能删除或移动。
         #[arg(long, value_name = "REV")]
         base: Option<String>,
     },
 
-    /// 把一个工作项或一个 Run 的记录发布到数据仓的远端：在临时 worktree 中对照远端基线校验后提交，再推送或开 PR。数据仓当前的工作树不变。
     Publish {
-        /// 发布关联该工作项的全部 Run 文件（含同时关联其他工作项的 Run），以及该工作项的 PR 与 Task 记录。
         #[arg(
             long,
             value_name = "TASK_ID",
@@ -214,31 +227,24 @@ enum Commands {
         )]
         task: Option<String>,
 
-        /// 只发布这个 Run 的文件。
         #[arg(long, value_name = "RUN_ID")]
         run: Option<String>,
 
-        /// 发布方式：pr 推送本发布单位的分支并开 PR；push 直接推送到基线分支。
         #[arg(long, value_enum)]
         via: CliVia,
 
-        /// 开出或复用 PR 后，在其头部仍是本次发布的提交时打开自动合并（仅 --via pr）。省略时，复用的 PR 保持原有的自动合并状态。
         #[arg(long)]
         auto_merge: bool,
 
-        /// 自动合并的方式；数据仓有合并队列时可省略。
         #[arg(long, value_enum, requires = "auto_merge")]
         merge_method: Option<CliMergeMethod>,
 
-        /// 数据仓的远端名称。
         #[arg(long, default_value = "origin")]
         remote: String,
 
-        /// 基线分支，缺省取远端的默认分支。
         #[arg(long)]
         base_branch: Option<String>,
 
-        /// 只列出将要发布的文件及其与基线的差异：不抓取、不建分支、不推送，基线取本地的远端跟踪分支。
         #[arg(long)]
         dry_run: bool,
     },
@@ -344,141 +350,95 @@ enum CliAdapterKind {
 
 #[derive(Subcommand)]
 enum RunCommand {
-    /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
     Start {
-        /// 关联工作项 ID（如 `gh:illusion-tech/laneflow#1684`），可重复给出；开工时没有的可之后用 `run link-task` 补充，结束前至少关联一个。
         #[arg(long = "task", value_name = "TASK_ID")]
         task: Vec<String>,
-        /// 运行角色。
         #[arg(long, value_enum, default_value_t = CliRunRole::Implementation)]
         role: CliRunRole,
-        /// 已登记 Harness 规范 ID（如 `openai/codex/cli`）。
         #[arg(long)]
         harness: String,
-        /// Harness 版本号。
         #[arg(long, default_value = "unknown")]
         harness_version: String,
-        /// 可选父 Run ID（子 Agent 场景）。
         #[arg(long)]
         parent: Option<String>,
-        /// 目标年月分桶（`YYYY-MM`，缺省按当前 UTC 日期计算）。
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 查看当前 worktree 的活动 Run 上下文。
     Status,
 
-    /// 为当前（或指定）Run 追加关联工作项。只增不删：已关联的工作项不重复写入，Run 结束后拒绝新的关联。
     LinkTask {
-        /// 工作项 ID（如 `gh:illusion-tech/laneflow#1742`），可重复给出。
         #[arg(long = "task", value_name = "TASK_ID", required = true)]
         task: Vec<String>,
-        /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
         #[arg(long)]
         run: Option<String>,
-        /// 显式指定年月分桶（显式传 --run 时必填）。
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 将提交关联到当前（或指定）Run。
     LinkCommit {
-        /// 原始提交 OID（缺省取当前目录 Git HEAD）。
         #[arg(long)]
         oid: Option<String>,
-        /// 关联 PR 编号。
         #[arg(long)]
         pr: Option<u64>,
-        /// 关联角色（主运行作者或辅助贡献）。
         #[arg(long, value_enum, default_value_t = CliLinkRole::PrimaryAuthor)]
         role: CliLinkRole,
-        /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
         #[arg(long)]
         run: Option<String>,
-        /// 显式指定年月分桶（显式传 --run 时必填）。
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 按原记录的起点结束 Run。隐式结束可复用已有终态并清理指针，显式 --run 保留指针。
-    /// 终态只记录 Run 如何结束，不含用量或成本；token 与估算成本用 `art report task <TASK_ID>` 查看，由各 Run 的记录汇总。
     End {
-        /// 终态。
         #[arg(long, value_enum)]
         status: CliRunStatus,
-        /// 采集完整度。
         #[arg(long, value_enum, default_value_t = CliCompleteness::Complete)]
         completeness: CliCompleteness,
-        /// 采集缺口原因（completeness 非 complete 时建议填写）。
         #[arg(long)]
         gap_reason: Option<String>,
-        /// 已知等待耗时（毫秒，如审批/CI 等待）。
         #[arg(long)]
         known_wait_ms: Option<u64>,
-        /// 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
         #[arg(long)]
         run: Option<String>,
-        /// 原记录的年月分桶。显式 --run 未传月份时使用当前 UTC 月。
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 按原身份重建一个已结束的 Run，用于从私有上游日志重新采集 ART 不再读取的旧记录。
-    /// 新建 Run 文件并写入给定的 `run_started` 与 `run_ended`，不读写工作树指针；文件已存在时拒绝。
-    /// 之后用 `ingest --run` 与 `run link-commit --run` 补齐请求与提交关联。
     Restore {
-        /// 原 Run ID。
         #[arg(long)]
         run: String,
-        /// 原 Run 的年月分桶（`YYYY-MM`）。
         #[arg(long)]
         year_month: String,
-        /// 原 Run 关联的工作项 ID，可重复给出，至少一个。
         #[arg(long = "task", value_name = "TASK_ID", required = true)]
         task: Vec<String>,
-        /// 原运行角色。
         #[arg(long, value_enum)]
         role: CliRunRole,
-        /// 原 Harness 规范 ID。
         #[arg(long)]
         harness: String,
-        /// 原 Harness 版本号。
         #[arg(long)]
         harness_version: String,
-        /// 原父 Run ID。
         #[arg(long)]
         parent: Option<String>,
-        /// 原起点提交 OID。
         #[arg(long)]
         base_oid: Option<String>,
-        /// 原开始时间（Unix 毫秒）。
         #[arg(long)]
         started_at_ms: i64,
-        /// 原结束时间（Unix 毫秒），不得早于开始时间。
         #[arg(long)]
         ended_at_ms: i64,
-        /// 原终态。
         #[arg(long, value_enum)]
         status: CliRunStatus,
-        /// 采集完整度。
         #[arg(long, value_enum, default_value_t = CliCompleteness::Complete)]
         completeness: CliCompleteness,
-        /// 采集缺口原因。
         #[arg(long)]
         gap_reason: Option<String>,
-        /// 原已知等待耗时（毫秒）。
         #[arg(long)]
         known_wait_ms: Option<u64>,
     },
 
-    /// 只清理已结束的活动运行指针。核对指定 ID 和原记录，不写入终态。
     ClearEnded {
-        /// 必须与原工作树中的活动指针匹配。
         run_id: String,
     },
 
-    /// 列出历史 Run（可按 task、status 过滤）。
     List {
         #[arg(long)]
         task: Option<String>,
@@ -491,206 +451,157 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum IngestCommand {
-    /// 在明确授权的本机目录中按原生会话身份只读定位日志。默认不返回路径。
     Locate(locate::Query),
 
-    /// 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
     #[command(after_help = "art --json ingest capabilities --harness minimax/minimax-code/desktop")]
     Capabilities {
-        /// 已登记的完整执行框架 ID，例如 minimax/minimax-code/desktop。
         #[arg(long)]
         harness: String,
     },
 
-    /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
     Codex {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        /// Codex CLI 执行实例标识。同一线程的每次 `exec` / `exec resume` 输出须各取一个稳定值；只发布其摘要。
         #[arg(long)]
         execution_id: Option<String>,
-        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long, default_value = "0")]
         counter_start: String,
-        /// 上游会话 ID。仅在日志不含会话 ID 时需要；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// Desktop 起始序号（含）。保留此前的上下文和累计基线。
         #[arg(long)]
         from_ordinal: Option<u64>,
-        /// Desktop 最后序号（含）。选中调用的结果可以晚于此序号。
         #[arg(long)]
         to_ordinal: Option<u64>,
-        /// 仅用于已停止增长的 Desktop 日志。以未知状态记录未返回的工具。
         #[arg(long)]
         finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 `~/.claude/projects/<项目>/<会话>.jsonl`）并幂等追加到对应 Run 文件。
     ClaudeCode {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 上游会话 ID。须与转录中的 `sessionId` 一致；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 可选：只导入起点 `>= since_ms` 的请求（Unix 毫秒，含边界）。起点取请求的 `api-request` 时间，否则取消息最早记录的时间；回复、工具及其结果随起点归属。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：只导入起点 `<= until_ms` 的请求（Unix 毫秒，含边界）。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止增长的会话转录：发布所有选中而未发布的消息、工具与无回复的请求尝试。
         #[arg(long)]
         finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
     ClaudeCodeOtel {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 要导入的会话 `session.id`。文件含多个会话时必填；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 可选：只导入 `event.timestamp >= since_ms` 的请求（Unix 毫秒，含边界）；工具随它声明的请求归属。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：只导入 `event.timestamp <= until_ms` 的请求（Unix 毫秒，含边界）。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止增长的日志：以未知状态发布已接受而无结果的工具；请求未到达的工具仍不发布。
         #[arg(long)]
         finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
     Antigravity {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 上游会话 ID。缺省取标准转录目录 `brain/<conversation-id>/`；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 可选：按 `PLANNER_RESPONSE` 步号筛选，仅导入 `step_index >= from_step` 的请求及其关联工具组。
         #[arg(long)]
         from_step: Option<u64>,
-        /// 可选：按 `PLANNER_RESPONSE` 步号筛选，仅导入 `step_index <= to_step` 的请求及其关联工具组（关联工具步号可越过上界）。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：按 `PLANNER_RESPONSE.created_at_ms` 筛选，仅导入 `>= since_ms` 的请求及其关联工具组（Unix 毫秒）。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：按 `PLANNER_RESPONSE.created_at_ms` 筛选，仅导入 `<= until_ms` 的请求及其关联工具组（关联工具时间可越过上界）。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 将文件末尾仍缺少工具结果的 `PLANNER_RESPONSE` 视为已终结并落盘（仅用于确认不再增长的中断日志）。
         #[arg(long, default_value_t = false)]
         finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 导入 MiniMax Code 本地会话日志（会话目录下的 `messages.jsonl`）并幂等追加到对应 Run 文件。
     Mcode {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 上游会话 ID。缺省取会话目录 `manifest.json` 的 `sessionId`；只做一致性校验，不参与身份，也不发布。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 可选：只导入创建时刻 `>= since_ms` 的请求（Unix 毫秒，含边界）。该请求公告的工具调用随请求归属。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：只导入创建时刻 `<= until_ms` 的请求（Unix 毫秒，含边界）。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止增长的会话日志：把已公告但还没有结果的工具调用也落盘。
         #[arg(long, default_value_t = false)]
         finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 导入 ZCode 本地会话库的用量表（`<data-dir>/db/db.sqlite`，只读打开）并幂等追加到对应 Run 文件。
     Zcode {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 要导入的会话 `session.id`。会话库存有用户的所有会话，必填；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 可选：按轮次起点（用户提示时间）筛选 `>= since_ms` 的整轮（Unix 毫秒，含边界）。轮内的请求与工具随轮次走。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：按轮次起点筛选 `<= until_ms` 的整轮（Unix 毫秒，含边界）。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅用于已停止发送请求的会话：发布未结束轮次已有的记录，仍在运行的工具按未知状态、不带时间落盘。
         #[arg(long, default_value_t = false)]
         finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 导入 OpenCode 本地会话库（`<data-dir>/opencode.db`，只读打开）并幂等追加到对应 Run 文件。
     Opencode {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         run: Option<String>,
-        /// 生产者实例标识（缺省按采集源文件首次生成并持久化独立 `prod_<ulid>`，重导自动沿用）。
         #[arg(long)]
         producer_id: Option<String>,
-        /// 要导入的会话 ID（`ses_…`）。会话库存有用户的所有会话，必填；只发布其摘要。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// 可选：按消息 `seq` 筛选 `>= from_seq` 的消息（含边界），其工具调用随消息走。
         #[arg(long)]
         from_seq: Option<u64>,
-        /// 可选：按消息 `seq` 筛选 `<= to_seq` 的消息（含边界）。
         #[arg(long)]
         to_seq: Option<u64>,
-        /// 仅用于已停止发送请求的会话：按现状发布在途消息与仍在运行的工具（后者按未知状态、不带时间落盘）。
         #[arg(long, default_value_t = false)]
         finalize: bool,
         #[arg(long)]
         year_month: Option<String>,
     },
 
-    /// 预览所选区间的请求、模型、引擎版本、实际边界与脱敏结果，不落盘（dry-run）。
     #[command(
-        after_help = "art --json ingest inspect mcode --file <PATH> --since-ms <START> --until-ms <END>\n请先核对日志访问权限和工作项区间。活动日志不要加 --finalize。"
+        after_help = "art --json ingest inspect mcode --file <PATH> --since-ms <START> --until-ms <END>"
     )]
     Inspect {
         #[arg(value_enum)]
@@ -705,41 +616,30 @@ enum IngestCommand {
         located: locate::Stdin,
         #[arg(long, default_value = INSPECT_RUN)]
         run: String,
-        /// Codex CLI 执行实例标识。
         #[arg(long)]
         execution_id: Option<String>,
         #[arg(long, default_value = INSPECT_PRODUCER)]
         producer_id: String,
         #[arg(long, default_value = "0")]
         counter_start: String,
-        /// 上游会话 ID。ZCode、OpenCode 必填。多会话 Claude Code OTel 日志须指定会话，其他格式按来源说明提供。
         #[arg(long)]
         source_anchor: Option<String>,
-        /// Codex Desktop 起始序号（含）。
         #[arg(long)]
         from_ordinal: Option<u64>,
-        /// Codex Desktop 最后序号（含）。
         #[arg(long)]
         to_ordinal: Option<u64>,
-        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `>= from_step` 的请求组。
         #[arg(long)]
         from_step: Option<u64>,
-        /// 可选：Antigravity 适配器按 `PLANNER_RESPONSE` 步号筛选 `<= to_step` 的请求组。
         #[arg(long)]
         to_step: Option<u64>,
-        /// 可选：OpenCode 适配器按消息 `seq` 筛选 `>= from_seq` 的消息（含边界）。
         #[arg(long)]
         from_seq: Option<u64>,
-        /// 可选：OpenCode 适配器按消息 `seq` 筛选 `<= to_seq` 的消息（含边界）。
         #[arg(long)]
         to_seq: Option<u64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `>= since_ms` 的请求。
         #[arg(long)]
         since_ms: Option<i64>,
-        /// 可选：Antigravity 按 `PLANNER_RESPONSE.created_at_ms`、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 按轮次起点筛选 `<= until_ms` 的请求。
         #[arg(long)]
         until_ms: Option<i64>,
-        /// 仅当来源已停止增长时使用，与导入保持一致。Codex CLI 不支持此选项。
         #[arg(long, default_value_t = false)]
         finalize: bool,
     },
@@ -747,40 +647,31 @@ enum IngestCommand {
 
 #[derive(Subcommand)]
 enum SyncCommand {
-    /// 仅离线合并明确的修复、重试和验收关联。预览不会写入数据仓。
     Links {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         dry_run: bool,
-        /// 确认上次预览的结果摘要。证据变化时拒绝写入。
         #[arg(long, conflicts_with = "dry_run")]
         expect: Option<String>,
     },
-    /// 对齐最终入队 PR 提交序列与合入 main 后的提交序列，写入 `prs/<bucket>/pr-<n>.json`。
     Pr {
         #[arg(long)]
         pr: u64,
-        /// 目标业务 Git 仓库路径（缺省取当前目录）。
         #[arg(long)]
         git_repo: Option<PathBuf>,
-        /// 最终入队 PR 分支范围（例如 `base..pr-head`）。
         #[arg(long)]
         pr_range: String,
-        /// 合入 main 后的提交范围（例如 `main_before..main_after`）。
         #[arg(long)]
         main_range: String,
         #[arg(long)]
         task: Option<String>,
-        /// 已核实的评审返工轮次。省略写入 null，确认无返工时填 0。
         #[arg(long)]
         rework_rounds: Option<u32>,
-        /// 首次独立评审是否通过。省略写入 null，需与返工轮次分别核实。
         #[arg(long)]
         first_review_passed: Option<bool>,
     },
 
-    /// 记录无 PR 的纯调研/评审 Task 闭环状态到 `tasks/<bucket>/task-<n>.json`。
     Task {
         #[arg(long)]
         issue: u64,
@@ -792,7 +683,6 @@ enum SyncCommand {
         note: Option<String>,
     },
 
-    /// 删除并从 JSONL 全量幂等重建本地 SQLite 索引缓存。
     Rebuild {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -801,7 +691,6 @@ enum SyncCommand {
 
 #[derive(Subcommand)]
 enum ReportCommand {
-    /// 核对已关联的小计和依据。仅指定 Run 时展开可选请求引用。
     Links {
         task_id: String,
         #[arg(long)]
@@ -811,63 +700,48 @@ enum ReportCommand {
         #[arg(long)]
         db: Option<PathBuf>,
     },
-    /// 输出单个 Task 的全景报告（质量 / 投入 / 耗时 / 覆盖率）。
     Task {
         task_id: String,
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
-    /// 读取工作项内所有命中的 Run 明细。至少指定一个筛选条件，多条件取交集。
     #[command(group(clap::ArgGroup::new("selector")
         .args(["run", "failed_or_cancelled", "incomplete"]).required(true).multiple(true)))]
     Runs {
         task_id: String,
-        /// 完整 Run ID，精确匹配。
         #[arg(long, value_name = "RUN_ID")]
         run: Option<String>,
-        /// 执行失败、取消或中止的 Run。
         #[arg(long)]
         failed_or_cancelled: bool,
-        /// 有效覆盖不完整或未知的 Run。
         #[arg(long)]
         incomplete: bool,
-        /// 经核实的专用 SQLite 缓存。
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
-    /// 按维度解释单个工作项的 Token 投入、时间轴和已记录的评审返工。
     Breakdown {
         task_id: String,
-        /// 独立分组方式。all 的四份分布不能相加。
         #[arg(long, value_enum, default_value = "role")]
         by: By,
-        /// 已核实所有 Run 时钟可比，允许比较跨 Run 区间。
         #[arg(long)]
         same_clock: bool,
-        /// 经核实的专用 SQLite 缓存。
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
-    /// 对照同类工作项的验收、投入与交付时间。仅使用声明的截止快照。
     Compare {
-        /// 本地版本化队列清单，包含分组和独立验收证据。
         #[arg(long, value_name = "FILE")]
         cohort: PathBuf,
-        /// 经核实的专用 SQLite 缓存。
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
-    /// 输出全局与按模型/档位分组的汇总统计。
     Summary {
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
-    /// 诊断采集不完整的运行、未解析 main_oid 的提交及缺少评审返工轮次的 PR。
     Doctor {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -925,7 +799,7 @@ fn private_report_action() -> Option<&'static str> {
             }
             fallback = Some(action);
         }
-        value = arg == "--repo" || arg == "--data-repo";
+        value = arg == "--repo" || arg == "--data-repo" || arg == "--lang";
     }
     fallback
 }
@@ -950,8 +824,14 @@ fn repeated_report_option() -> bool {
 // on unrelated commands. Validate across clap levels through the same error
 // path as other argument errors, including private ingest diagnostics.
 fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
-    let conflict =
-        |message: &str| clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message);
+    let conflict = |message: &str, key: &'static str| {
+        let mut err = clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message);
+        err.insert(
+            clap::error::ContextKind::Custom,
+            clap::error::ContextValue::String(key.into()),
+        );
+        err
+    };
     if let Commands::Report {
         minify,
         pretty,
@@ -989,26 +869,39 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
                 || db.as_ref().is_some_and(|p| p.as_os_str().is_empty())
                 || repeated_report_option())
         {
-            return Err(conflict("invalid_arguments"));
+            return Err(conflict("invalid_arguments", "parse-invalid"));
         }
         *minify |= cli.minify_report;
         if *minify && !cli.json {
-            return Err(conflict("--minify 需要 --json"));
+            return Err(conflict("--minify 需要 --json", "minify-json"));
         }
         if *pretty && cli.json {
-            return Err(conflict("--pretty 与 --json 不能同时使用"));
+            return Err(conflict("--pretty 与 --json 不能同时使用", "pretty-json"));
         }
         if *compact && (*pretty || cli.json) {
-            return Err(conflict("--compact 不能与 --pretty 或 --json 同时使用"));
+            return Err(conflict(
+                "--compact 不能与 --pretty 或 --json 同时使用",
+                "compact-conflict",
+            ));
         }
     } else if cli.minify_report {
-        return Err(conflict("--minify 仅用于 report"));
+        return Err(conflict("--minify 仅用于 report", "minify-report"));
     }
     Ok(cli)
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse().and_then(check_report_flags) {
+    let requested = i18n::requested(env::args_os().skip(1));
+    let lang = Lang::resolve(requested.as_ref().ok().and_then(|s| s.as_deref()));
+    let parse = if requested.is_err() {
+        Err(clap::Error::raw(
+            clap::error::ErrorKind::InvalidValue,
+            "invalid --lang (auto, en, zh-CN)",
+        ))
+    } else {
+        Cli::try_parse().and_then(check_report_flags)
+    };
+    let cli = match parse {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() && private_sync_links() => {
             if env::args_os().any(|arg| arg == "--json") {
@@ -1029,7 +922,7 @@ fn main() -> ExitCode {
                     json!({"ok":false, "kind":"validation", "status":"invalid_arguments", "error":"invalid_arguments"})
                 );
             } else {
-                eprintln!("invalid_arguments: 请核对 ingest locate 或 ingest inspect --help");
+                eprintln!("invalid_arguments: {}", lang.text("check-ingest"));
             }
             return ExitCode::from(2);
         }
@@ -1045,7 +938,10 @@ fn main() -> ExitCode {
                     json!({"ok":false, "kind":"validation", "error":"invalid_arguments"})
                 );
             } else {
-                eprintln!("invalid_arguments: 请核对 art report {action} --help");
+                eprintln!(
+                    "invalid_arguments: {}",
+                    msg!(lang, "check-report", action = action)
+                );
             }
             return ExitCode::from(2);
         }
@@ -1054,6 +950,23 @@ fn main() -> ExitCode {
                 "{}",
                 json!({"ok": false, "kind": "validation", "error": err.to_string()})
             );
+            return ExitCode::from(2);
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp
+                    | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            help::display(err, lang)
+        }
+        Err(err) if err.use_stderr() => {
+            if requested.is_err() {
+                eprintln!("{}", lang.text("invalid-lang"));
+            } else {
+                help::usage_error(&err, lang);
+            }
             return ExitCode::from(2);
         }
         Err(err) => err.exit(),
@@ -1082,7 +995,7 @@ fn main() -> ExitCode {
         _ => None,
     };
     // This also covers failures before dispatch, such as a broken config.
-    let result = execute(cli).map_err(|err| match (private_error, err) {
+    let result = execute(cli, lang).map_err(|err| match (private_error, err) {
         (_, CliError::Links(code)) => match code {
             "read_failed" | "write_conflict" => CliError::Runtime(code.into()),
             _ => CliError::Validation(code.into()),
@@ -1108,7 +1021,7 @@ fn main() -> ExitCode {
                     json!({ "ok": false, "kind": "runtime", "error": msg })
                 );
             } else {
-                eprintln!("error: {msg}");
+                eprintln!("{}: {}", lang.text("error"), lang.diagnostic(&msg));
             }
             ExitCode::FAILURE
         }
@@ -1120,14 +1033,18 @@ fn main() -> ExitCode {
                     json!({ "ok": false, "kind": "validation", "error": msg })
                 );
             } else {
-                eprintln!("validation error: {msg}");
+                eprintln!(
+                    "{}: {}",
+                    lang.text("validation-error"),
+                    lang.diagnostic(&msg)
+                );
             }
             ExitCode::from(2)
         }
         Err(CliError::Detailed(err, mut done)) => {
             let (kind, prefix, code) = match &err {
-                WriteError::Validation(_) => ("validation", "validation error", 2),
-                WriteError::Runtime(_) => ("runtime", "error", 1),
+                WriteError::Validation(_) => ("validation", lang.text("validation-error"), 2),
+                WriteError::Runtime(_) => ("runtime", lang.text("error"), 1),
             };
             if json_mode {
                 done["ok"] = json!(false);
@@ -1135,7 +1052,19 @@ fn main() -> ExitCode {
                 done["error"] = json!(err.message());
                 eprintln!("{done}");
             } else {
-                eprintln!("{prefix}: {}", err.message());
+                let detail = if done.get("search_complete").is_some()
+                    && let Some(status) = done["status"].as_str()
+                {
+                    msg!(
+                        lang,
+                        "operation-failed",
+                        code = status,
+                        hint = lang.text("check-selection")
+                    )
+                } else {
+                    lang.diagnostic(err.message())
+                };
+                eprintln!("{prefix}: {detail}");
             }
             ExitCode::from(code)
         }
@@ -1163,13 +1092,6 @@ fn utc_year_month(ms: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     format!("{year:04}-{m:02}")
-}
-
-fn format_opt_u64(v: Option<u64>) -> String {
-    match v {
-        Some(n) => n.to_string(),
-        None => "n/a".to_string(),
-    }
 }
 
 fn format_ms(ms: u64) -> String {
@@ -1220,7 +1142,7 @@ fn query_store(db_opt: Option<&Path>, cfg: &UserConfig) -> Result<TelemetryDb, C
     })
 }
 
-fn execute(cli: Cli) -> Result<(), CliError> {
+fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
     let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
     let cfg = match &cli.command {
         Commands::Registry { .. }
@@ -1233,6 +1155,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
         _ => load_user_config()?,
     };
     let opts = GlobalOpts {
+        lang,
         data_repo: cli.data_repo,
         repo: cli.repo,
         json: cli.json,
@@ -1264,11 +1187,11 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                     })
                 );
             } else if !opts.quiet {
-                println!("Initialized art config: {}", saved.display());
-                println!("  data_repo : {}", data_repo.display());
-                println!("  repo      : {repo}");
+                println!("{}", msg!(lang, "initialized", path = saved.display()));
+                lang.field("data-repo", 10, data_repo.display());
+                lang.field("repo", 10, repo);
                 if let Some(db_path) = db {
-                    println!("  db_cache  : {}", db_path.display());
+                    lang.field("db-cache", 10, db_path.display());
                 }
             }
             Ok(())
@@ -1300,7 +1223,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                 ReportOutput::Json
             } else {
                 let pretty = !compact;
-                ReportOutput::Text(report::Text::new(pretty))
+                ReportOutput::Text(report::Text::new(pretty, opts.lang))
             };
             handle_report(action, output, &cfg, &opts)
         }
@@ -1327,7 +1250,9 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                 (Some(task), _) => Unit::Task(task),
                 (None, Some(run)) => Unit::Run(run),
                 (None, None) => {
-                    return Err(CliError::Validation("需要 --task 或 --run".to_owned()));
+                    return Err(CliError::Validation(
+                        opts.error_text("publish-unit", "需要 --task 或 --run"),
+                    ));
                 }
             };
             let request = PublishRequest {
@@ -1355,7 +1280,7 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                 value["ok"] = json!(true);
                 println!("{value}");
             } else if !opts.quiet {
-                render_publish(&report);
+                render_publish(&report, lang);
             }
             Ok(())
         }
@@ -1392,17 +1317,21 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                     println!("{}", json_report(true));
                 } else if !opts.quiet {
                     for notice in &report.notices {
-                        eprintln!("注意: {notice}");
+                        eprintln!("{}", msg!(lang, "notice", notice = lang.diagnostic(notice)));
                     }
-                    match &base_oid {
-                        Some(oid) => println!(
-                            "validate ok: files={}, events={}, base={oid}",
-                            report.files_checked, report.events_checked
-                        ),
-                        None => println!(
-                            "validate ok: files={}, events={}",
-                            report.files_checked, report.events_checked
-                        ),
+                    let result = msg!(
+                        lang,
+                        "validated",
+                        files = report.files_checked,
+                        events = report.events_checked
+                    );
+                    if let Some(oid) = &base_oid {
+                        println!(
+                            "{}",
+                            msg!(lang, "validated-base", result = result, oid = oid)
+                        );
+                    } else {
+                        println!("{result}");
                     }
                 }
                 Ok(())
@@ -1411,16 +1340,18 @@ fn execute(cli: Cli) -> Result<(), CliError> {
                     println!("{}", json_report(false));
                 } else {
                     for notice in &report.notices {
-                        eprintln!("注意: {notice}");
+                        eprintln!("{}", msg!(lang, "notice", notice = lang.diagnostic(notice)));
                     }
                     for err in &report.errors {
-                        eprintln!("- {err}");
+                        eprintln!("- {}", lang.diagnostic(err));
                     }
                 }
-                Err(CliError::Validation(format!(
-                    "校验失败：共 {} 项违规",
-                    report.errors.len()
-                )))
+                let count = report.errors.len();
+                Err(CliError::Validation(if opts.json {
+                    format!("校验失败：共 {count} 项违规")
+                } else {
+                    msg!(lang, "validation-count", count = count)
+                }))
             }
         }
     }
@@ -1492,6 +1423,7 @@ fn linked_tasks(path: &Path) -> Result<Vec<String>, CliError> {
 }
 
 fn persist_run_start(
+    cli: &GlobalOpts,
     worktree: &ActiveRunLock,
     active: &ActiveRun,
     events: &[EventEnvelope],
@@ -1513,17 +1445,42 @@ fn persist_run_start(
         Ok(pointer) => Ok((record.path.clone(), pointer)),
         Err(err) => {
             let recovery = match fs::remove_file(&record.path) {
-                Ok(()) => "已撤回本次新记录。修复指针写入问题并确认工作树空闲后再启动".to_string(),
-                Err(cleanup) => format!(
-                    "无法撤回 {} ({cleanup})。保留该记录并核对原始起点，勿重复启动或强行结束",
-                    record.path.display()
+                Ok(()) => cli.error_text(
+                    "rolled-back",
+                    "已撤回本次新记录。修复指针写入问题并确认工作树空闲后再启动",
+                ),
+                Err(cleanup) => cli.error_message(
+                    format!(
+                        "无法撤回 {} ({cleanup})。保留该记录并核对原始起点，勿重复启动或强行结束",
+                        record.path.display()
+                    ),
+                    |lang| {
+                        msg!(
+                            lang,
+                            "failed-rollback",
+                            path = record.path.display(),
+                            reason = cleanup
+                        )
+                    },
                 ),
             };
-            Err(format!(
-                "未激活 {}: {err}。请用 `art run status` 核对归属。{recovery}",
-                active.run_id
-            )
-            .into())
+            Err(cli
+                .error_message(
+                    format!(
+                        "未激活 {}: {err}。请用 `art run status` 核对归属。{recovery}",
+                        active.run_id
+                    ),
+                    |lang| {
+                        msg!(
+                            lang,
+                            "failed-activate",
+                            id = active.run_id,
+                            reason = lang.diagnostic(&err),
+                            recovery = recovery
+                        )
+                    },
+                )
+                .into())
         }
     }
 }
@@ -1614,7 +1571,7 @@ fn handle_run(
                 repo,
                 data_repo,
             };
-            let (jsonl_path, ctx_path) = persist_run_start(&worktree, &active, &events)?;
+            let (jsonl_path, ctx_path) = persist_run_start(cli, &worktree, &active, &events)?;
 
             if cli.json {
                 println!(
@@ -1629,21 +1586,20 @@ fn handle_run(
                     })
                 );
             } else if !cli.quiet {
-                println!("Started {run_id}");
+                println!("{}", msg!(cli.lang, "started", run = run_id));
                 for task in &tasks {
-                    println!("  task     : {task}");
+                    cli.lang.field("task", 9, task);
                 }
                 if tasks.is_empty() {
-                    println!(
-                        "  task     : none; link one before the end: art run link-task --task <ID>"
-                    );
+                    cli.lang.field("task", 9, cli.lang.text("no-task"));
                 }
-                println!("  harness  : {harness}");
+                cli.lang.field("harness", 9, harness);
                 if let Some(ref oid) = base_oid {
-                    println!("  base_oid : {oid}");
+                    cli.lang.field("base-oid", 9, oid);
                 }
-                println!("  context  : {}", ctx_path.display());
-                println!("  trailer  : Agent-Run: {run_id}");
+                cli.lang.field("context", 9, ctx_path.display());
+                cli.lang
+                    .field("trailer", 9, format_args!("Agent-Run: {run_id}"));
             }
             Ok(())
         }
@@ -1660,19 +1616,22 @@ fn handle_run(
                 println!("{}", json!({ "active": active, "task_ids": tasks }));
             } else if let Some(a) = active {
                 let elapsed = u64::try_from((now_ms() - a.started_at_ms).max(0)).unwrap_or(0);
-                println!("Active run : {}", a.run_id);
+                println!(
+                    "{}: {}",
+                    i18n::padded(&cli.lang.text("active-run"), 11, false),
+                    a.run_id
+                );
                 match tasks.as_deref() {
-                    Some([]) => println!(
-                        "  tasks    : none; link one before the end: art run link-task --task <ID>"
-                    ),
-                    Some(tasks) => println!("  tasks    : {}", tasks.join(", ")),
-                    None => println!("  tasks    : unknown (Run file unreadable)"),
+                    Some([]) => cli.lang.field("tasks", 9, cli.lang.text("no-task")),
+                    Some(tasks) => cli.lang.field("tasks", 9, tasks.join(", ")),
+                    None => cli.lang.field("tasks", 9, cli.lang.text("task-unreadable")),
                 }
-                println!("  harness  : {}", a.harness_id);
-                println!("  elapsed  : {}", format_ms(elapsed));
-                println!("  trailer  : Agent-Run: {}", a.run_id);
+                cli.lang.field("harness", 9, a.harness_id);
+                cli.lang.field("elapsed", 9, format_ms(elapsed));
+                cli.lang
+                    .field("trailer", 9, format_args!("Agent-Run: {}", a.run_id));
             } else {
-                println!("No active run in current worktree.");
+                println!("{}", cli.lang.text("no-active"));
             }
             Ok(())
         }
@@ -1707,8 +1666,16 @@ fn handle_run(
                     })
                 );
             } else if !cli.quiet {
-                println!("Linked {} -> {}", tasks.join(", "), target.id);
-                println!("  tasks    : {}", linked.join(", "));
+                println!(
+                    "{}",
+                    msg!(
+                        cli.lang,
+                        "linked-task",
+                        tasks = tasks.join(", "),
+                        run = target.id
+                    )
+                );
+                cli.lang.field("tasks", 9, linked.join(", "));
             }
             Ok(())
         }
@@ -1725,9 +1692,9 @@ fn handle_run(
                 require_utf8_path(&target.root, "数据仓")?;
             }
             let run_id = &target.id;
-            let original_oid = oid
-                .or_else(|| current_head_oid(cwd))
-                .ok_or_else(|| CliError::Runtime("无法确定提交 OID：请传入 --oid".to_string()))?;
+            let original_oid = oid.or_else(|| current_head_oid(cwd)).ok_or_else(|| {
+                CliError::Runtime(cli.error_text("no-oid", "无法确定提交 OID：请传入 --oid"))
+            })?;
             let ts = now_ms();
             let event = EventEnvelope {
                 schema_version: EVENT_SCHEMA_VERSION,
@@ -1756,7 +1723,10 @@ fn handle_run(
                     json!({ "ok": true, "run_id": run_id, "original_oid": original_oid, "path": path })
                 );
             } else if !cli.quiet {
-                println!("Linked commit {original_oid} -> {run_id}");
+                println!(
+                    "{}",
+                    msg!(cli.lang, "linked-commit", oid = original_oid, run = run_id)
+                );
             }
             Ok(())
         }
@@ -1839,7 +1809,7 @@ fn handle_run(
                     serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
                 );
             } else {
-                render_run_table(&rows);
+                render_run_table(&rows, cli.lang);
             }
             Ok(())
         }
@@ -1918,16 +1888,21 @@ fn resolve_run_target(
         });
     }
     let active = load_active_run(cwd)?.ok_or_else(|| {
-        CliError::Runtime(
-            "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>"
-                .to_string(),
-        )
+        CliError::Runtime(cli.error_text(
+            "missing-run",
+            "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>",
+        ))
     })?;
     check_active_month(&active, explicit_ym.as_deref())?;
     let root = active_data_root(cwd, cli, &active, ActiveWrite::Append)?;
     let path = resolve_run_file(&root, &active.repo, &active.year_month, &active.run_id)?;
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
-        return Err(format!("原始记录 {} 不可用，拒绝另建文件", path.display()).into());
+        return Err(cli
+            .error_message(
+                format!("原始记录 {} 不可用，拒绝另建文件", path.display()),
+                |lang| msg!(lang, "missing-original", path = path.display()),
+            )
+            .into());
     }
     Ok(RunTarget {
         id: active.run_id.clone(),
@@ -2019,9 +1994,9 @@ fn active_data_root(
             || saved.components().next() != cwd.components().next()
             || !cli.data_repo.as_deref().is_some_and(Path::is_absolute))
     {
-        return Err(format!(
+        return Err(cli.error_message(format!(
             "{id} 的旧指针含盘符相对路径。请回到同一盘符的原启动目录，核对记录后用绝对 --data-repo 执行 run end 或 run clear-ended"
-        ).into());
+        ),|lang|msg!(lang,"legacy-pointer",id=id)).into());
     }
     let root = canonical_root(&saved)?;
     let repos = repos_dir(&root);
@@ -2118,61 +2093,65 @@ fn record_counts(events: &[EventEnvelope]) -> (usize, usize, usize) {
 
 /// MiniMax Code 预览与导入共用的尾部诊断：已公告但还没有结果的工具调用，
 /// 以及还没写完的末行。
-fn print_mcode_pending(pending: &mcode::Pending) {
-    println!("  pending tools    : {}", pending.pending_tools);
+fn print_mcode_pending(lang: Lang, pending: &mcode::Pending) {
+    lang.field("pending-tools", 17, pending.pending_tools);
     if pending.incomplete_tail {
-        println!("  incomplete final line deferred");
+        println!("  {}", lang.text("deferred"));
     }
 }
 
 /// Selected requests and tools that a Claude Code import left unpublished.
-fn print_pending(pending: &TranscriptPending) {
-    println!("  pending requests : {}", pending.pending_requests);
-    println!("  pending tools    : {}", pending.pending_tools);
+fn print_pending(lang: Lang, pending: &TranscriptPending) {
+    lang.field("pending-requests", 17, pending.pending_requests);
+    lang.field("pending-tools", 17, pending.pending_tools);
 }
 
-fn print_otel_diagnostics(diag: &claude_otlp::Diagnostics) {
-    println!("  skipped signal lines  : {}", diag.skipped_signal_lines);
-    println!("  suspected lost events : {}", diag.suspected_lost_events);
-    println!("  unidentified requests : {}", diag.unidentified_requests);
-    println!("  orphan tools          : {}", diag.orphan_tools);
+fn print_otel_diagnostics(lang: Lang, diag: &claude_otlp::Diagnostics) {
+    lang.field("skipped-signal-lines", 22, diag.skipped_signal_lines);
+    lang.field("suspected-lost-events", 22, diag.suspected_lost_events);
+    lang.field("unidentified-requests", 22, diag.unidentified_requests);
+    lang.field("orphan-tools", 22, diag.orphan_tools);
 }
 
 /// Selected turns and calls that a ZCode import left unpublished, and what
 /// its rows state beside the records.
-fn print_zcode_diagnostics(diag: &zcode::Diagnostics) {
-    println!("  open turns        : {}", diag.open_turns);
-    println!("  pending tools     : {}", diag.pending_tools);
-    println!("  unplaced tools    : {}", diag.unplaced_tools);
-    println!("  unreconciled turns: {}", diag.unreconciled_turns);
-    println!("  question wait ms  : {:?}", diag.question_wait_ms);
+fn print_zcode_diagnostics(lang: Lang, diag: &zcode::Diagnostics) {
+    lang.field("open-turns", 18, diag.open_turns);
+    lang.field("pending-tools", 18, diag.pending_tools);
+    lang.field("unplaced-tools", 18, diag.unplaced_tools);
+    lang.field("unreconciled-turns", 18, diag.unreconciled_turns);
+    lang.field(
+        "question-wait-ms",
+        18,
+        format_args!("{:?}", diag.question_wait_ms),
+    );
 }
 
 /// Selected messages and calls that an OpenCode import left unpublished.
-fn print_opencode_diagnostics(diag: &opencode::Diagnostics) {
-    println!("  pending messages  : {}", diag.pending_messages);
-    println!("  pending tools     : {}", diag.pending_tools);
-    println!("  copied history    : {}", diag.copied_history);
+fn print_opencode_diagnostics(lang: Lang, diag: &opencode::Diagnostics) {
+    lang.field("pending-messages", 18, diag.pending_messages);
+    lang.field("pending-tools", 18, diag.pending_tools);
+    lang.field("copied-history", 18, diag.copied_history);
     if diag.subagent_session {
-        println!("  subagent session  : its Run names its parent through `art run start --parent`");
+        println!("  {}", lang.text("subagent-session"));
     }
     if diag.forked_session {
-        println!("  forked session    : copied history belongs to the Run of its origin");
+        println!("  {}", lang.text("forked-session"));
     }
 }
 
-fn print_codex_diagnostics(diag: &codex::Diagnostics) {
-    println!("  source    : {}", diag.source.unwrap_or("empty"));
+fn print_codex_diagnostics(lang: Lang, diag: &codex::Diagnostics) {
+    lang.field("source", 10, diag.source.unwrap_or(&lang.text("empty")));
     if let (Some(first), Some(last)) = (diag.first_ordinal, diag.last_ordinal) {
-        println!("  log ordinals : {first}..={last}");
-        println!("  usage summaries : {}", diag.usage_summaries);
-        println!("  pending tools   : {}", diag.pending_tools);
+        lang.field("log-ordinals", 13, format_args!("{first}..={last}"));
+        lang.field("usage-summaries", 16, diag.usage_summaries);
+        lang.field("pending-tools", 16, diag.pending_tools);
     }
     if diag.incomplete_tail {
-        println!("  incomplete final line deferred");
+        println!("  {}", lang.text("deferred"));
     }
     for reason in &diag.gap_reasons {
-        println!("  gap       : {reason}");
+        lang.field("gap", 10, reason);
     }
 }
 
@@ -2512,30 +2491,42 @@ fn ingest_log(
         );
     } else if !cli.quiet {
         if let Some(pending) = &pending {
-            print_pending(pending);
+            print_pending(cli.lang, pending);
         }
         if let Some(mcode_pending) = &mcode {
-            print_mcode_pending(mcode_pending);
+            print_mcode_pending(cli.lang, mcode_pending);
         }
         if let Some(diagnostics) = &zcode {
-            print_zcode_diagnostics(diagnostics);
+            print_zcode_diagnostics(cli.lang, diagnostics);
         }
         if let Some(diagnostics) = &opencode {
-            print_opencode_diagnostics(diagnostics);
+            print_opencode_diagnostics(cli.lang, diagnostics);
         }
+        let result = msg!(
+            cli.lang,
+            "ingested",
+            n = stats.written,
+            name = name,
+            run = run_id
+        );
         if stats.skipped_duplicates > 0 {
             println!(
-                "Ingested {} {name} events into {run_id} (skipped {} duplicates)",
-                stats.written, stats.skipped_duplicates
+                "{}",
+                msg!(
+                    cli.lang,
+                    "skipped-duplicates",
+                    result = result,
+                    count = stats.skipped_duplicates
+                )
             );
         } else {
-            println!("Ingested {} {name} events into {run_id}", stats.written);
+            println!("{result}");
         }
         if let Some(diagnostics) = &codex {
-            print_codex_diagnostics(diagnostics);
+            print_codex_diagnostics(cli.lang, diagnostics);
         }
         if let Some(diagnostics) = &otel {
-            print_otel_diagnostics(diagnostics);
+            print_otel_diagnostics(cli.lang, diagnostics);
         }
     }
     Ok(())
@@ -2768,13 +2759,15 @@ fn handle_ingest(
                 && (from_ordinal.is_some() || to_ordinal.is_some())
             {
                 return Err(CliError::Validation(
-                    "序号筛选仅适用于 Codex Desktop".into(),
+                    cli.error_text("ordinal-range", "序号筛选仅适用于 Codex Desktop"),
                 ));
             }
             if !matches!(adapter, CliAdapterKind::Opencode)
                 && (from_seq.is_some() || to_seq.is_some())
             {
-                return Err(CliError::Validation("消息序号筛选仅适用于 OpenCode".into()));
+                return Err(CliError::Validation(
+                    cli.error_text("seq-range", "消息序号筛选仅适用于 OpenCode"),
+                ));
             }
             match adapter {
                 CliAdapterKind::Codex
@@ -2783,26 +2776,34 @@ fn handle_ingest(
                         || since_ms.is_some()
                         || until_ms.is_some() =>
                 {
-                    return Err(CliError::Validation(
-                        "Codex Desktop 请用 --from-ordinal 和 --to-ordinal".into(),
-                    ));
+                    return Err(CliError::Validation(cli.bounds(
+                        "Codex Desktop",
+                        "--from-ordinal",
+                        "--to-ordinal",
+                    )));
                 }
                 CliAdapterKind::ClaudeCode | CliAdapterKind::ClaudeCodeOtel
                     if from_step.is_some() || to_step.is_some() =>
                 {
-                    return Err(CliError::Validation(
-                        "Claude Code 请用 --since-ms 和 --until-ms".into(),
-                    ));
+                    return Err(CliError::Validation(cli.bounds(
+                        "Claude Code",
+                        "--since-ms",
+                        "--until-ms",
+                    )));
                 }
                 CliAdapterKind::Mcode if from_step.is_some() || to_step.is_some() => {
-                    return Err(CliError::Validation(
-                        "MiniMax Code 请用 --since-ms 和 --until-ms".into(),
-                    ));
+                    return Err(CliError::Validation(cli.bounds(
+                        "MiniMax Code",
+                        "--since-ms",
+                        "--until-ms",
+                    )));
                 }
                 CliAdapterKind::Zcode if from_step.is_some() || to_step.is_some() => {
-                    return Err(CliError::Validation(
-                        "ZCode 请用 --since-ms 和 --until-ms".into(),
-                    ));
+                    return Err(CliError::Validation(cli.bounds(
+                        "ZCode",
+                        "--since-ms",
+                        "--until-ms",
+                    )));
                 }
                 CliAdapterKind::Opencode
                     if from_step.is_some()
@@ -2810,9 +2811,11 @@ fn handle_ingest(
                         || since_ms.is_some()
                         || until_ms.is_some() =>
                 {
-                    return Err(CliError::Validation(
-                        "OpenCode 请用 --from-seq 和 --to-seq".into(),
-                    ));
+                    return Err(CliError::Validation(cli.bounds(
+                        "OpenCode",
+                        "--from-seq",
+                        "--to-seq",
+                    )));
                 }
                 _ => {}
             }
@@ -2907,42 +2910,49 @@ fn handle_ingest(
                     })
                 );
             } else {
-                println!("Parsed {} events (DRY-RUN, not written)", events.len());
-                println!("  requests  : {requests}");
-                println!("  tools     : {tools}");
-                println!("  child tools : {child_tools}");
-                report.print();
+                println!("{}", msg!(cli.lang, "parsed", n = events.len()));
+                cli.lang.field("requests", 10, requests);
+                cli.lang.field("tools", 10, tools);
+                cli.lang.field("child-tools", 12, child_tools);
+                report.print(cli.lang);
                 if let Some(diag) = &diagnostics {
-                    print_codex_diagnostics(diag);
+                    print_codex_diagnostics(cli.lang, diag);
                 }
                 if let Some(pending) = &pending {
-                    print_pending(pending);
+                    print_pending(cli.lang, pending);
                 }
                 if let Some(diag) = &otel {
-                    print_otel_diagnostics(diag);
+                    print_otel_diagnostics(cli.lang, diag);
                 }
                 if let Some(mcode_pending) = &mcode {
-                    print_mcode_pending(mcode_pending);
+                    print_mcode_pending(cli.lang, mcode_pending);
                 }
                 if let Some(diagnostics) = &zcode {
-                    print_zcode_diagnostics(diagnostics);
+                    print_zcode_diagnostics(cli.lang, diagnostics);
                 }
                 if let Some(diagnostics) = &opencode {
-                    print_opencode_diagnostics(diagnostics);
+                    print_opencode_diagnostics(cli.lang, diagnostics);
                 }
                 if violations.is_empty() {
-                    println!("  redaction : PASS (0 violations)");
+                    cli.lang
+                        .field("redaction", 10, cli.lang.text("redaction-pass"));
                 } else {
-                    println!("  redaction : FAIL ({} violations)", violations.len());
+                    cli.lang.field(
+                        "redaction",
+                        10,
+                        msg!(cli.lang, "redaction-fail", n = violations.len()),
+                    );
                     for v in &violations {
-                        eprintln!("    - {v}");
+                        eprintln!("    - {}", cli.lang.diagnostic(&v.to_string()));
                     }
                 }
             }
             if violations.is_empty() {
                 Ok(())
             } else {
-                Err(CliError::Validation("预检发现脱敏违规".to_string()))
+                Err(CliError::Validation(
+                    cli.error_text("redaction-violation", "预检发现脱敏违规"),
+                ))
             }
         }
     }
@@ -2990,15 +3000,21 @@ fn handle_sync(
                 println!("{}", json!(result));
             } else {
                 println!(
-                    "{}  added={} duplicates={} preview={}",
-                    if dry_run { "Preview" } else { "Synced" },
-                    result.added,
-                    result.duplicates,
-                    result.preview
+                    "{}",
+                    msg!(
+                        cli.lang,
+                        "sync-links",
+                        mode = cli
+                            .lang
+                            .text(if dry_run { "sync-preview" } else { "sync-done" }),
+                        added = result.added,
+                        duplicates = result.duplicates,
+                        preview = result.preview
+                    )
                 );
                 print!(
                     "{}",
-                    report::Text::new(false).linked_summary(&result.linked)
+                    report::Text::new(true, cli.lang).linked_summary(&result.linked)
                 );
             }
             Ok(())
@@ -3046,10 +3062,18 @@ fn handle_sync(
                 );
             } else if !cli.quiet {
                 println!(
-                    "Synced PR #{pr}: {resolved}/{} commits mapped, review_rework_rounds={} -> {}",
-                    record.commit_mappings.len(),
-                    format_opt_u64(rework_rounds.map(u64::from)),
-                    path.display()
+                    "{}",
+                    msg!(
+                        cli.lang,
+                        "sync-pr",
+                        pr = pr,
+                        resolved = resolved,
+                        total = record.commit_mappings.len(),
+                        rounds = rework_rounds
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| cli.lang.text("na")),
+                        path = path.display()
+                    )
                 );
             }
             Ok(())
@@ -3080,7 +3104,16 @@ fn handle_sync(
                     json!({ "ok": true, "task_id": task, "status": status, "path": path })
                 );
             } else if !cli.quiet {
-                println!("Synced task {task} ({status}) -> {}", path.display());
+                println!(
+                    "{}",
+                    msg!(
+                        cli.lang,
+                        "sync-task",
+                        task = task,
+                        status = status,
+                        path = path.display()
+                    )
+                );
             }
             Ok(())
         }
@@ -3100,8 +3133,13 @@ fn handle_sync(
                 );
             } else if !cli.quiet {
                 println!(
-                    "Rebuilt SQLite cache ({ingested} events) -> {}",
-                    db_path.display()
+                    "{}",
+                    msg!(
+                        cli.lang,
+                        "rebuilt",
+                        count = ingested,
+                        path = db_path.display()
+                    )
                 );
             }
             Ok(())
@@ -3237,7 +3275,7 @@ fn handle_report(
     }
 }
 
-fn render_publish(report: &PublishReport) {
+fn render_publish(report: &PublishReport, lang: Lang) {
     let unit = report
         .task
         .as_deref()
@@ -3245,16 +3283,19 @@ fn render_publish(report: &PublishReport) {
         .unwrap_or_default();
     let base = format!("{}/{} ({})", report.remote, report.base_branch, report.base);
     if !report.has_changes() {
-        println!("Nothing to publish: {unit} is already in {base}");
+        println!(
+            "{}",
+            msg!(lang, "publish-unchanged", unit = unit, base = base)
+        );
     } else if report.dry_run {
-        println!("Dry run: {unit} would be published against {base}");
+        println!("{}", msg!(lang, "publish-dry", unit = unit, base = base));
         if report.base_current == Some(false) {
-            println!("  note    : the remote branch moved; fetch for an exact comparison");
+            println!("  {}", lang.text("publish-fetch"));
         }
     } else if report.published {
-        println!("Published {unit} against {base}");
+        println!("{}", msg!(lang, "published", unit = unit, base = base));
     } else {
-        println!("{unit} is already on its branch; nothing pushed");
+        println!("{}", msg!(lang, "not-pushed", unit = unit));
     }
     for file in &report.files {
         let status = match file.status {
@@ -3263,56 +3304,79 @@ fn render_publish(report: &PublishReport) {
             FileStatus::Updated => "updated",
             FileStatus::Unchanged => "unchanged",
         };
-        println!("  {status:<9} {}", file.path);
+        println!(
+            "  {} {}",
+            i18n::padded(&lang.text(status), 9, false),
+            file.path
+        );
     }
     if let (Some(branch), true) = (&report.branch, report.has_changes()) {
-        println!("  branch  : {branch}");
+        lang.field("branch", 8, branch);
     }
     if let Some(commit) = &report.commit {
-        println!("  commit  : {commit}");
+        lang.field("commit", 8, commit);
     }
     if let Some(pr) = &report.pull_request {
         let created = match pr.created {
             Some(true) => "opened",
             Some(false) => "reused",
-            None => "found open",
+            None => "found-open",
         };
-        let merge = match (pr.in_merge_queue, pr.auto_merge) {
-            (Some(true), _) => ", in the merge queue",
-            (_, Some(true)) => ", auto-merge on",
-            (_, Some(false)) => ", auto-merge off",
-            _ => "",
+        let state = lang.text(created);
+        let status = match (pr.in_merge_queue, pr.auto_merge) {
+            (Some(true), _) => msg!(lang, "queued", state = state),
+            (_, Some(true)) => msg!(lang, "auto-merge-on", state = state),
+            (_, Some(false)) => msg!(lang, "auto-merge-off", state = state),
+            _ => state,
         };
-        println!("  PR      : {} ({created}{merge})", pr.url);
+        println!("  PR      : {} ({status})", pr.url);
     }
 }
 
-fn render_run_table(rows: &[RunListRow]) {
+fn render_run_table(rows: &[RunListRow], lang: Lang) {
     if rows.is_empty() {
-        println!("No runs found.");
+        println!("{}", lang.text("empty-run-list"));
         return;
     }
-    println!(
-        "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}  TASKS",
-        "RUN ID", "ROLE", "STATUS", "COMPLETE", "COMMITS", "WALL"
-    );
+    let row = |values: [&str; 7]| {
+        let fields = values
+            .into_iter()
+            .zip([30, 14, 10, 10, 7, 8, 0])
+            .enumerate()
+            .map(|(i, (s, width))| i18n::padded(s, width, i == 4 || i == 5));
+        println!("{}", fields.collect::<Vec<_>>().join("  "));
+    };
+    let labels = [
+        "run-id",
+        "role",
+        "status",
+        "completeness",
+        "commits",
+        "wall",
+        "run-tasks",
+    ]
+    .map(|key| lang.text(key));
+    row(labels.each_ref().map(String::as_str));
     for r in rows {
-        println!(
-            "{:<30}  {:<14}  {:<10}  {:<10}  {:>7}  {:>8}  {}{}",
-            r.run_id,
-            r.role,
-            r.status.as_deref().unwrap_or("active"),
-            r.completeness.as_deref().unwrap_or("unknown"),
-            r.commit_count,
-            r.wall_time_ms
+        let mut tasks = if r.task_ids.is_empty() {
+            lang.text("none")
+        } else {
+            r.task_ids.join(", ")
+        };
+        if r.shared {
+            tasks.push_str("  ");
+            tasks.push_str(&lang.text("shared"));
+        }
+        row([
+            &r.run_id,
+            &r.role,
+            r.status.as_deref().unwrap_or(&lang.text("active")),
+            r.completeness.as_deref().unwrap_or(&lang.text("unknown")),
+            &r.commit_count.to_string(),
+            &r.wall_time_ms
                 .map(format_ms)
-                .unwrap_or_else(|| "n/a".into()),
-            if r.task_ids.is_empty() {
-                "none".to_owned()
-            } else {
-                r.task_ids.join(", ")
-            },
-            if r.shared { "  (shared)" } else { "" }
-        );
+                .unwrap_or_else(|| lang.text("na")),
+            &tasks,
+        ]);
     }
 }

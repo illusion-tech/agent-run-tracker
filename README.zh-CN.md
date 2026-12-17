@@ -120,6 +120,26 @@ art --repo demo --data-repo examples/first-report report compare --cohort exampl
 
 [LaneFlow 遥测契约][contract]定义事件结构和脱敏规则。[版本升级](docs/compatibility.md)只支持向前迁移，可能需要转换数据或重建缓存。升级前请阅读[发行说明][releases]。
 
+## 选择显示语言
+
+用 `art --help` 确认当前版本是否提供 `--lang`。开发版已内置英语和简体中文，上方示例使用的已发布版本 0.7.0 尚无此选项。在当前源码根目录可以直接试用。
+
+```sh
+cargo run --locked -- --lang zh-CN report task --help
+cargo run --locked -- report task --lang=en --help
+```
+
+在支持该选项的版本中，给上面的示例命令加上 `--lang zh-CN`，例如把 `art --data-repo` 换成 `art --lang zh-CN --data-repo`，报告开头会显示以下内容。
+
+```text
+ART  /  工作项  gh:example/widget#42   [覆盖情况不确定]
+记录覆盖        2 次 Run 中有 1 次记录完整  ·  0 次失败或取消
+Token 数        总量 未知
+已观测          输入 1,200 Token  ·  输出 300 Token
+```
+
+可用 `ART_LANG=zh-CN` 或 `ART_LANG=en` 设定常用语言。命令行的 `--lang` 优先，其中 `--lang auto` 会跳过环境变量，按系统偏好选择语言。没有匹配时使用英语。命令、选项、标识符、Compact 和 JSON 保持原样。详见[语言选择规则](docs/cli-design.md#display-language)。
+
 ## 脚本和 CI
 
 自动化程序请用 `--json` 解析结果，并检查[退出码][exit]和[报告字段][reports]。命令成功时，未知用量仍可能为 `null`。解读总量前请检查 `coverage_warnings`。

@@ -1,0 +1,196 @@
+unknown = unknown
+label-coverage = Coverage
+label-pr-rework = PR rework
+label-unregistered-models = Unregistered models
+label-register = ! Register
+label-models = Models
+label-model = Model
+label-summary = Summary
+label-activity = Activity
+label-model-records = Model records
+label-tool-calls = Tool calls
+label-doctor = Doctor
+label-coverage-gaps = Coverage gaps
+label-unresolved-commits = Unresolved commits
+label-missing-rework-rounds = Missing rework rounds
+label-commits = Commits
+label-task = Task
+label-tokens = Tokens
+label-shared = Shared
+label-observed = Observed
+label-runs = Runs
+label-warnings = Warnings
+label-requests = Requests
+label-records = Records
+label-run-api = Run API
+label-estimated-cost = Estimated cost
+label-token-detail = Token detail
+label-tools = Tools
+label-matches = Matches
+label-harness = Harness
+label-wall-time = Wall time
+label-interval-ms = Interval (ms)
+label-shared-tasks = Shared tasks
+label-direct-tokens = Direct tokens
+label-tree-records = Tree records
+label-baseline = Baseline
+label-breakdown = Breakdown
+label-rework-retry = Rework / retry
+label-reported-wall = Reported wall
+label-timeline = Timeline
+label-timeline-ms = Timeline (ms)
+label-overlap-ms = Overlap (ms)
+label-conflict = Conflict
+label-role = role
+label-status = status
+label-group = Group
+label-of-task = of task
+label-wall-ms = Wall ms
+label-compare = Compare
+label-window = Window
+label-limits = Limits
+label-evidence = Evidence
+label-gaps = Gaps
+label-unallocated = Unallocated
+label-repair-retry = Repair / retry
+label-unknown = Unknown
+label-plan = Plan
+label-pass-all = Pass/All
+label-per-pass = Per pass
+label-first = First
+label-delivery-p50 = Delivery P50
+label-p90 = P90
+label-pr-rounds = PR rounds
+label-linked = Linked
+label-repair = Repair
+label-retry = Retry
+label-both = Both
+label-union = Union
+label-unmeasured = Unmeasured
+label-links = Links
+label-link = Link
+label-selected = Selected
+label-candidates = Candidates
+label-record = Record
+qty-run = { $n } { $form ->
+    [one] run
+   *[other] runs
+    }
+qty-record = { $n } { $form ->
+    [one] record
+   *[other] records
+    }
+qty-work-item = { $n } { $form ->
+    [one] work item
+   *[other] work items
+    }
+qty-unique-run = { $n } { $form ->
+    [one] unique run
+   *[other] unique runs
+    }
+qty-item = { $n } { $form ->
+    [one] item
+   *[other] items
+    }
+qty-snapshot = { $n } { $form ->
+    [one] snapshot
+   *[other] snapshots
+    }
+qty-call = { $n } { $form ->
+    [one] call
+   *[other] calls
+    }
+qty-attempt = { $n } { $form ->
+    [one] attempt
+   *[other] attempts
+    }
+qty-commit = { $n } { $form ->
+    [one] commit
+   *[other] commits
+    }
+qty-request = { $n } { $form ->
+    [one] request
+   *[other] requests
+    }
+qty-summary = { $n } { $form ->
+    [one] summary
+   *[other] summaries
+    }
+shown = { $shown }/{ $total } shown
+more = { $label }  add --json after art (omit --pretty if set)
+details = → Full details
+no-runs = no runs in this selection
+failures = { $n } failed or cancelled
+complete = { $n } / { $total } complete  ·  { $failures }
+no-pr = no synced PRs
+rounds = { $zero } zero rounds  ·  { $reworked } reworked  ·  { $unknown } unknown  ·  { $rounds } observed rounds
+once = each run counted once
+with-snapshots = { $count }  (may include snapshots)
+unresolved = ! { $run }  ·  commit { $oid }{ $newline }  └─ PR { $pr }  ·  reason { $reason }
+no-rounds = ! { $pr }  ·  { $task }  ·  rounds unknown
+shared-usage = { $n }  ·  whole per task, once globally
+observed = { $i } input tokens  ·  { $o } output tokens
+warnings-shown = { $shown }   ·   warnings { $notice }
+record-count = { $single } single-request  ·  { $snapshots }  ·  { $summaries } run-level
+api-duration = { $exact } ms total  ·  { $observed } ms observed
+cost-estimate = { $exact } USD total  ·  { $observed } USD observed
+cache-tokens = cache read { $read } / write { $write }, reasoning { $reasoning }
+tool-duration = { $calls }  ·  { $attempts }  ·  { $cumulative } ms cumulative
+active-union = { $active } ms active union
+uncertain = UNCERTAIN
+known = known
+in-out = { $input } in / { $output } out
+total = { $total } total{ $suffix }
+shared-run = shared
+without-commit = { $runs } without commits
+request-total = { $count } total  ·  per-request latency { $latency }
+matches = { $matches }/{ $total } runs
+no-matches = No matching runs.
+no-models = unknown  ·  no records
+unknown-model = unknown by model
+token-total = total
+token-input = input
+token-output = output
+token-uncached = uncached
+token-cache-read = cache read
+token-cache-write = cache write
+token-reasoning = reasoning
+no-rework = costs unknown  ·  no repair or retry links in Run details
+wall-clock = { $wall } ms  ·  { $records }/{ $runs } runs  ·  clock { $clock }
+no-timeline = unknown  ·  { $reason }
+wall-union = { $union } union  ·  { $span } span  ·  { $gap } gap
+wall-parallel = { $parallel } parallel  ·  { $extra } extra coverage
+attributed = { $a } attributed  ·  { $u } unattributed{ $note }
+compare-evidence = direct token slices can overlap  ·  first = passed / known independent decisions
+check-links = tokens unknown  ·  check link status with art report links <TASK_ID>
+no-links = tokens unknown  ·  no repair or retry links in Run details
+subtotals = subtotals only  ·  task totals unchanged
+linked-subtotal = { $tokens } tokens  ·  { $wall } ms cumulative  ·  { $interval } ms interval union
+unmeasured = { $count } links  ·  { $stale } stale
+no-evidence = no_evidence
+runs-state = { $total } total  ·  { $shared } shared  ·  { $unlinked } without commits  ·  { $failed } failed or cancelled
+incomparable = incomparable
+none = none
+window = [{ $start }, { $end })  ·  cutoff { $cutoff } ms
+compare-state = { $abandoned } abandoned · { $open } open · { $unknown } unknown · { $unsubmitted } not submitted · { $first } first unknown
+compare-items = { $timed } timed · { $with }/{ $items } tasks with Runs · { $included }/{ $linked } Runs included · { $known }/{ $prs } PRs with rounds
+compare-failed = failed/cancelled { $failed } · abandoned only { $abandoned } · no-commit reviews { $review }
+unassigned = unassigned
+warning-baseline = A cumulative stream lacks its starting value. Totals for affected fields are unknown.
+warning-truncated = Only some API timing alternatives were compared. The observed lower bound may be low and the total is unknown.
+warning-zero = No per-request records were observed. The request count and individual latencies are unknown.
+warning-partial = Run { $id } may overlap descendants. Totals are unknown. The observed value uses the greater lower bound.
+warning-bounds = Run { $id } falls below the proven lower bound ({ $fields }). These totals are unknown.
+warning-retired = Run { $id } excludes { $count } records from retired source { $source }. Run and tree totals are unknown. Reimport from the original transcript.
+conflict-time = run_id={ $id } reported_ms={ $reported } interval_ms={ $interval }
+compare-gaps = id={ $id } { $gaps }
+pool-usage = pool={ $pool } runs={ $runs } tokens={ $tokens } included_in_all={ $included }
+link-review = github_review:{ $id } pr={ $pr } round={ $round }
+link-independent = independent_review:{ $id } review_run={ $run }
+link-prev = previous_run={ $id }
+link-cost = { $tokens } tokens  ·  { $wall } ms
+link-details = id={ $id } kind={ $kind } status={ $status } run={ $run } scope={ $scope } requests={ $requests } source={ $source }{ $prev } verdict={ $verdict }{ $cost }
+candidate-count = records={ $count }
+candidate-ref = ref={ $value }
+candidate-reason = reason={ $value }
+candidate-record = { $tokens } tokens model={ $model } { $key }

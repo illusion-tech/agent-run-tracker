@@ -224,7 +224,20 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
     if let Err(err) = registry.check(harness) {
         report["candidates"] = json!(err.candidates);
         return Err(CliError::Detailed(
-            WriteError::Validation(err.to_string()),
+            WriteError::Validation(if opts.json {
+                err.to_string()
+            } else {
+                let mut hint = msg!(opts.lang, "check-harness", id = harness);
+                if !err.candidates.is_empty() {
+                    hint.push(' ');
+                    hint.push_str(&msg!(
+                        opts.lang,
+                        "candidates",
+                        values = err.candidates.join(", ")
+                    ));
+                }
+                hint
+            }),
             report,
         ));
     }
@@ -251,13 +264,14 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
         }
         println!("{report}");
     } else if !opts.quiet {
+        let lang = opts.lang;
         println!(
             "art {} / agent-run-registry {}  {harness}",
             env!("CARGO_PKG_VERSION"),
             agent_run_registry::VERSION
         );
         if sources.is_empty() {
-            println!("已登记，当前构建没有匹配的采集来源。");
+            println!("{}", lang.text("no-sources"));
             return Ok(());
         }
         for s in sources {
@@ -270,26 +284,36 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
             );
             for r in s.ranges {
                 println!(
-                    "  {} ({}): {} … {}（含两端）",
-                    r.unit, r.basis, r.start, r.end
+                    "  {}",
+                    msg!(
+                        lang,
+                        "inclusive",
+                        unit = r.unit,
+                        basis = r.basis,
+                        start = r.start,
+                        end = r.end
+                    )
                 );
             }
-            println!("  版本来源: {}", s.version_source.unwrap_or("未知"));
+            lang.field(
+                "version-source",
+                0,
+                s.version_source.unwrap_or(&lang.text("unknown")),
+            );
             if let Ok(Some(layout)) = location(harness, s.source) {
-                println!(
-                    "  定位: ingest locate --sessions-root {} --source {} --harness {harness} --source-anchor <ID>",
-                    layout.root_hint(),
-                    s.source
-                );
+                lang.field("location",0,format_args!("ingest locate --sessions-root {} --source {} --harness {harness} --source-anchor <ID>",layout.root_hint(),s.source));
             } else {
-                println!("  定位: 本入口须显式指定文件");
+                lang.field("location", 0, lang.text("explicit-file"));
             }
             if !s.pending_fields.is_empty() {
-                println!("  注意: {}", s.pending_fields.join(", "));
+                lang.field("pending", 0, s.pending_fields.join(", "));
             }
-            println!("  {}", s.guidance);
+            println!(
+                "  {}",
+                lang.text(&format!("guidance-{}", s.source.replace('_', "-")))
+            );
         }
-        println!("{guidance}");
+        println!("{}", lang.text("preview-hint"));
     }
     Ok(())
 }

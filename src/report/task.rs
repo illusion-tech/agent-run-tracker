@@ -5,7 +5,7 @@ impl Text {
     pub(crate) fn task(mut self, s: &TaskSummary) -> String {
         if self.pretty {
             let flag = if s.uncertain_coverage {
-                self.paint(WARN, "   [UNCERTAIN]")
+                self.paint(WARN, format!("   [{}]", self.lang.text("uncertain")))
             } else {
                 String::new()
             };
@@ -23,7 +23,7 @@ impl Text {
         if s.shared_runs > 0 {
             let n = self.number(s.shared_runs);
             if self.pretty {
-                self.row("Shared", format!("{n}  ·  whole per task, once globally"));
+                self.row("Shared", msg!(self.lang, "shared-usage", n = n));
             } else {
                 self.row("Shared", format!("runs={n} per_task=whole global=once"));
             }
@@ -41,11 +41,17 @@ impl Text {
         let output = self.optional(s.output_tokens);
         if self.pretty {
             let suffix = if s.input_tokens.is_some() || s.output_tokens.is_some() {
-                format!("  ·  {input} in / {output} out")
+                format!(
+                    "  ·  {}",
+                    msg!(self.lang, "in-out", input = input, output = output)
+                )
             } else {
                 String::new()
             };
-            self.row("Tokens", format!("{total} total{suffix}"));
+            self.row(
+                "Tokens",
+                msg!(self.lang, "total", total = total, suffix = suffix),
+            );
         } else {
             self.row(
                 "Tokens",
@@ -57,10 +63,7 @@ impl Text {
             let i = self.optional(s.observed_input_tokens);
             let o = self.optional(s.observed_output_tokens);
             if self.pretty {
-                self.row(
-                    "Observed",
-                    format!("{i} input tokens  ·  {o} output tokens"),
-                );
+                self.row("Observed", msg!(self.lang, "observed", i = i, o = o));
             } else {
                 self.row("Observed", format!("input_tokens={i} output_tokens={o}"));
             }
@@ -74,7 +77,10 @@ impl Text {
         if !s.runs.is_empty() {
             let shown = self.shown(rows.len(), s.total_runs);
             if self.pretty {
-                self.section("Runs", format!("{shown}   ·   warnings {notice}"));
+                self.section(
+                    "Runs",
+                    msg!(self.lang, "warnings-shown", shown = shown, notice = notice),
+                );
             } else {
                 self.section(
                     "Runs",
@@ -89,7 +95,11 @@ impl Text {
             self.row("Warnings", notice);
         }
         for (msg, count) in warnings.independent {
-            let msg = field(msg);
+            let msg = if self.pretty {
+                self.warning(msg)
+            } else {
+                field(msg)
+            };
             if self.pretty {
                 self.lines.push(format!(
                     "! {}  × {}",
@@ -105,15 +115,72 @@ impl Text {
         }
     }
 
+    // Keep the raw warning as the grouping key. Only after selection
+    // render known ART warnings and escape fields originating in data.
+    fn warning(&self, raw: &str) -> String {
+        if raw == "观测到 0 条逐请求记录，实际请求数与单次延迟未知" {
+            return self.lang.text("warning-zero");
+        }
+        let Some((code, detail)) = raw.split_once(": ") else {
+            return field(raw);
+        };
+        let run = detail
+            .strip_prefix("run `")
+            .and_then(|s| s.split_once("` "));
+        let message = match (code, run) {
+            ("missing_initial_baseline", _) if detail.starts_with("存在缺失初始基线") => {
+                self.lang.text("warning-baseline")
+            }
+            ("coverage_choice_truncated", _) if detail.starts_with("API 耗时") => {
+                self.lang.text("warning-truncated")
+            }
+            ("partial_subtree_coverage", Some((id, _))) => {
+                msg!(self.lang, "warning-partial", id = field(id))
+            }
+            ("coverage_bounds_conflict", Some((id, rest))) => {
+                let Some((fields, _)) = rest.split_once('（').and_then(|(_, s)| s.split_once('）'))
+                else {
+                    return field(raw);
+                };
+                msg!(
+                    self.lang,
+                    "warning-bounds",
+                    id = field(id),
+                    fields = field(fields)
+                )
+            }
+            ("retired_source", Some((id, rest))) => {
+                let Some((count, tail)) = rest
+                    .strip_prefix("有 ")
+                    .and_then(|s| s.split_once(" 条已退役来源 `"))
+                else {
+                    return field(raw);
+                };
+                let Some((source, _)) = tail.split_once('`') else {
+                    return field(raw);
+                };
+                msg!(
+                    self.lang,
+                    "warning-retired",
+                    id = field(id),
+                    count = field(count),
+                    source = field(source)
+                )
+            }
+            _ => return field(raw),
+        };
+        format!("{code}: {message}")
+    }
+
     fn run(&mut self, r: &RunListRow) {
-        let status = field(r.status.as_deref().unwrap_or("active"));
-        let coverage = field(r.completeness.as_deref().unwrap_or("unknown"));
+        let status = self.data_field(r.status.as_deref(), "active");
+        let coverage = self.data_field(r.completeness.as_deref(), "unknown");
         let role = field(&r.role);
         let gap = r
             .gap_reason
             .as_deref()
-            .or_else(|| (coverage != "complete").then_some("unknown"))
-            .map(field);
+            .map(field)
+            .or_else(|| (coverage != "complete").then(|| self.unknown()));
         if self.pretty {
             let (symbol, color) = if select::failed(r) {
                 ("×", BAD)
@@ -122,7 +189,11 @@ impl Text {
             } else {
                 ("✓", GOOD)
             };
-            let shared = if r.shared { "  shared" } else { "" };
+            let shared = if r.shared {
+                format!("  {}", self.lang.text("shared-run"))
+            } else {
+                String::new()
+            };
             let status = if select::failed(r) {
                 self.paint(BAD, status)
             } else {
@@ -155,7 +226,7 @@ impl Text {
         let count = if s.request_count_known {
             self.number(s.single_model_requests)
         } else {
-            self.paint(WARN, "unknown")
+            self.paint(WARN, self.unknown())
         };
         let latency = if s.request_latency_known {
             "known"
@@ -165,11 +236,20 @@ impl Text {
         if self.pretty {
             self.section(
                 "Activity",
-                format!("{} without commits", self.quantity(s.no_commit_runs, "run")),
+                msg!(
+                    self.lang,
+                    "without-commit",
+                    runs = self.quantity(s.no_commit_runs, "run")
+                ),
             );
             self.row(
                 "Requests",
-                format!("{count} total  ·  per-request latency {latency}"),
+                msg!(
+                    self.lang,
+                    "request-total",
+                    count = count,
+                    latency = self.lang.text(latency)
+                ),
             );
         } else {
             self.row(
@@ -185,7 +265,13 @@ impl Text {
                 let snapshots = self.quantity(s.cumulative_turn_snapshots, "snapshot");
                 self.row(
                     "Records",
-                    format!("{single} single-request  ·  {snapshots}  ·  {summaries} run-level"),
+                    msg!(
+                        self.lang,
+                        "record-count",
+                        single = single,
+                        snapshots = snapshots,
+                        summaries = summaries
+                    ),
                 );
             } else {
                 self.row(
@@ -200,7 +286,12 @@ impl Text {
             if self.pretty {
                 self.row(
                     "Run API",
-                    format!("{exact} ms total  ·  {observed} ms observed"),
+                    msg!(
+                        self.lang,
+                        "api-duration",
+                        exact = exact,
+                        observed = observed
+                    ),
                 );
             } else {
                 self.row(
@@ -210,13 +301,18 @@ impl Text {
             }
         }
         if s.estimated_cost_usd.is_some() || s.observed_estimated_cost_usd.is_some() {
-            let cost = |x: Option<f64>| x.map_or_else(|| "unknown".to_owned(), |x| x.to_string());
+            let cost = |x: Option<f64>| x.map_or_else(|| self.unknown(), |x| x.to_string());
             let exact = cost(s.estimated_cost_usd);
             let observed = cost(s.observed_estimated_cost_usd);
             if self.pretty {
                 self.row(
                     "Estimated cost",
-                    format!("{exact} USD total  ·  {observed} USD observed"),
+                    msg!(
+                        self.lang,
+                        "cost-estimate",
+                        exact = exact,
+                        observed = observed
+                    ),
                 );
             } else {
                 self.row(
@@ -235,7 +331,13 @@ impl Text {
             if self.pretty {
                 self.row(
                     "Token detail",
-                    format!("cache read {read} / write {write}, reasoning {reasoning}"),
+                    msg!(
+                        self.lang,
+                        "cache-tokens",
+                        read = read,
+                        write = write,
+                        reasoning = reasoning
+                    ),
                 );
             } else {
                 self.row(
@@ -252,9 +354,15 @@ impl Text {
             let attempts = self.quantity(s.tool_total_attempts, "attempt");
             self.row(
                 "Tools",
-                format!("{calls}  ·  {attempts}  ·  {cumulative} ms cumulative"),
+                msg!(
+                    self.lang,
+                    "tool-duration",
+                    calls = calls,
+                    attempts = attempts,
+                    cumulative = cumulative
+                ),
             );
-            self.row("", format!("{active} ms active union"));
+            self.row("", msg!(self.lang, "active-union", active = active));
         } else {
             self.row(
                 "Tools",

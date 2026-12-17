@@ -9,14 +9,15 @@ impl Text {
             self.title("RUNS", &report.task_id);
             self.section(
                 "Matches",
-                format!(
-                    "{}/{} runs",
-                    self.number(report.matched_runs),
-                    self.number(report.total_runs)
+                msg!(
+                    self.lang,
+                    "matches",
+                    matches = self.number(report.matched_runs),
+                    total = self.number(report.total_runs)
                 ),
             );
             if report.runs.is_empty() {
-                self.lines.push("No matching runs.".into());
+                self.lines.push(self.lang.text("no-matches"));
             }
         } else {
             self.row(
@@ -35,19 +36,17 @@ impl Text {
 
     fn detail(&mut self, detail: &RunDetail) {
         let r = &detail.run;
-        let status = field(r.status.as_deref().unwrap_or("unknown"));
-        let coverage = field(r.completeness.as_deref().unwrap_or("unknown"));
-        let gap = field(
-            r.gap_reason
-                .as_deref()
-                .unwrap_or(if coverage == "complete" {
-                    "n/a"
-                } else {
-                    "unknown"
-                }),
-        );
+        let status = self.data_field(r.status.as_deref(), "unknown");
+        let coverage = self.data_field(r.completeness.as_deref(), "unknown");
+        let gap = r.gap_reason.as_deref().map(field).unwrap_or_else(|| {
+            if coverage == "complete" {
+                "n/a".into()
+            } else {
+                self.unknown()
+            }
+        });
         let wall = self.optional(r.wall_time_ms);
-        let timestamp = |ms: Option<i64>| ms.map_or_else(|| "unknown".into(), |v| v.to_string());
+        let timestamp = |ms: Option<i64>| ms.map_or_else(|| self.unknown(), |v| v.to_string());
         let (start, end) = (
             timestamp(detail.started_at_ms),
             timestamp(detail.ended_at_ms),
@@ -128,7 +127,7 @@ impl Text {
                 "  Tree records"
             };
             if group.models.is_empty() {
-                self.row(name, "unknown  ·  no records");
+                self.row(name, self.lang.text("no-models"));
             } else {
                 self.row(name, tokens);
             }
@@ -147,7 +146,7 @@ impl Text {
             );
         }
         for m in &group.models {
-            let id = field(m.model_id.as_deref().unwrap_or("unknown"));
+            let id = self.data_field(m.model_id.as_deref(), "unknown");
             let effort = field(m.effort.as_deref().unwrap_or("unspecified"));
             let kind = match m.kind {
                 RecordKind::Request => "request",
@@ -162,7 +161,7 @@ impl Text {
                 if let Some(t) = &m.tokens {
                     self.row("      Tokens", self.token_fields(t));
                 } else {
-                    self.row("      Tokens", "unknown by model");
+                    self.row("      Tokens", self.lang.text("unknown-model"));
                 }
             } else {
                 let usage = m
@@ -188,10 +187,13 @@ impl Text {
                 (Some(n), _) => (name.to_owned(), self.number(n)),
                 (None, Some(n)) if self.pretty => (name.to_owned(), format!("≥{}", self.number(n))),
                 (None, Some(n)) => (format!("observed_{name}"), self.number(n)),
-                _ => (name.to_owned(), "unknown".to_owned()),
+                _ => (name.to_owned(), self.unknown()),
             };
             parts.push(if self.pretty {
-                format!("{value} {}", key.replace('_', " "))
+                format!(
+                    "{value} {}",
+                    self.lang.text(&format!("token-{}", key.replace('_', "-")))
+                )
             } else {
                 format!("{key}={value}")
             });
