@@ -246,17 +246,21 @@ impl Bounds {
         (self, conflicts)
     }
 
-    /// A part whose lower bound fills what its exact whole leaves it is
-    /// exact: reasoning at least the exact output, an input category at
-    /// least the exact input total, or, where the categories partition the
-    /// input, at least the total less the lower bounds of the others. Every
-    /// field is at least zero, so a missing lower bound counts as zero.
-    fn pin_parts(&mut self, semantics: Semantics) {
-        if let (Some(output), Some(reasoning)) = (self.exact[OUTPUT], self.lower[REASONING])
-            && reasoning == output
+    /// Reasoning is a nonnegative subset of output. With no reasoning
+    /// evidence, zero is the only exact output that fixes its value.
+    pub(crate) fn pin_reasoning(&mut self) {
+        if let Some(output) = self.exact[OUTPUT]
+            && self.lower[REASONING].unwrap_or(0) == output
         {
             self.exact[REASONING] = Some(output);
+            self.lower[REASONING] = Some(output);
         }
+    }
+
+    /// A part is exact when its lower bound fills the space left by the
+    /// exact whole and any disjoint parts. Missing lower bounds count as zero.
+    fn pin_parts(&mut self, semantics: Semantics) {
+        self.pin_reasoning();
         let Some(total) = self.exact[INPUT] else {
             return;
         };
@@ -383,6 +387,33 @@ mod tests {
         .close(Semantics::ANY)
         .0;
         assert_eq!((b.exact[CACHE_READ], b.exact[CACHE_WRITE]), (Some(9), None));
+    }
+
+    #[test]
+    fn only_an_exact_zero_output_forces_undisclosed_reasoning_to_zero() {
+        let zero = bounds([None, None, None, None, Some(0), None]);
+        let positive = bounds([None, None, None, None, Some(7), None]);
+        let stated = bounds([None, None, None, None, Some(7), Some(3)]);
+        for semantics in [CLAUDE, Semantics::ANY] {
+            let (closed, conflicts) = zero.close(semantics);
+            assert!(conflicts.is_empty());
+            assert_eq!(closed.exact[REASONING], Some(0));
+            assert_eq!(closed.lower[REASONING], Some(0));
+            assert_eq!(closed.close(semantics).0, closed);
+            for other in [Bounds::default(), zero.unknown(), positive, stated] {
+                assert_eq!(other.close(semantics), (other, vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_contradicted_zero_output_cannot_pin_reasoning() {
+        let mut zero = bounds([None, None, None, None, Some(0), None]);
+        zero.lower[REASONING] = Some(2);
+        let (b, conflicts) = zero.close(Semantics::ANY);
+        assert_eq!(conflicts, ["output_tokens"]);
+        assert_eq!((b.exact[OUTPUT], b.lower[OUTPUT]), (None, Some(2)));
+        assert_eq!((b.exact[REASONING], b.lower[REASONING]), (None, Some(2)));
     }
 
     #[test]

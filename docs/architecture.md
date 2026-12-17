@@ -97,7 +97,7 @@ run declarations with distinct request and tool gaps for all reports.
 - **Usage bounds**: Each token field is a range: an exact value when the evidence proves it, and always a proven lower bound (`usage::Bounds`). Records hold only what upstream discloses; adapters never derive a field. A request whose records disclose more than its final usage keeps those values as `observed_usage`, lower bounds only, field by field. How fields constrain each other depends on the source, which declares it once (`usage::Semantics::of`):
   - **Partition** (Claude Code): input is exactly uncached input plus cache reads plus cache writes, whether or not a record discloses all three. Three exact categories force the total, the total and two exact categories force the third, and the known categories add up to a lower bound of the total.
   - **Subsets** (Codex, Antigravity): cache reads and cache writes are parts of input that may overlap, so only the larger one bounds the total. A source that declares nothing, such as `zcode_session_store`, follows these constraints as well ([`zcode_session_store`](sources/zcode_session_store.md)).
-  - In every source reasoning output is part of output.
+  - Reasoning tokens are a nonnegative subset of output for every source. An exact output of zero proves zero reasoning tokens, even when the source omits that field. A lower bound of zero alone gives no such guarantee. Apply this rule after counter attribution and conflict checks, before adding shares. Reading a cached share or a Desktop summary uses the same rule. The original observations keep the fields the source disclosed.
   - A part whose lower bound fills what its exact whole leaves it is exact: reasoning at least the exact output, a category at least the exact input total, or, in a partition, at least the total less the other categories' lower bounds.
 
   `Bounds::close` is the one place that applies these constraints. It raises lower bounds along them, derives the exact values they force, and withdraws any exact value smaller than its proven lower bound, recording the field as a conflict. A closed range therefore never states an exact value below what is proven. Records are merged, reconciled and attributed on disclosed fields first, and closed afterwards, so a counter attributes each category, never a derived total (section 6.3).
@@ -145,9 +145,11 @@ and give no estimate of how often a loss occurs in practice.
   uncertain. Together the Runs must have (2, 1). Adding their individual
   minima gives (0, 0). A missing baseline can make even the joint sum unknown.
   Equal readings on distinct threads add independently.
-- Undisclosed subsets can be deduced when the whole is exactly zero. Both
-  cache fields follow this rule. Reasoning remains absent in four zero-output
-  shares and in one separate single-reading (0, 0) control.
+- All four zero-output shares in the matrix and the separate (0, 0)
+  reading now give exactly zero reasoning tokens. A Run with no reading,
+  a resumed reading with only a zero lower bound, and positive output
+  without a reasoning count all leave reasoning unknown. Cache subsets
+  still follow the same zero rule for exact input.
 - Two additional cases check the reasoning constraint within a single Run.
   A resumed reading gives output 1. A reading with baseline evidence gives 3.
   Both give reasoning 1, so the first growth includes that token and cannot
@@ -222,7 +224,7 @@ reproduced under the current contract.
 **Remaining priorities.** For counters, preserve the possible owners of each
 increment so a query containing all eligible owners can count it once
 when the baseline and coverage permit it. Retain the upper limit on the
-first growth and infer zero-valued subsets consistently. These cases support
+first growth to identify exact values where possible. These cases support
 targeted changes. They give little reason to unify the evidence model or
 raise the API search limit while adapters emit no Run API durations.
 

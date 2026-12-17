@@ -16,6 +16,8 @@ are described on their GitHub Release pages.
 - Count distinct Claude Code subagent and child Run requests once each in
   observed tokens and estimated cost. Missing calls still leave the full
   totals unknown (#112).
+- Report zero reasoning tokens when output is known to be zero, including
+  a Run's share of a cumulative counter (#115).
 
 ## 0.7.0
 

@@ -486,6 +486,27 @@ fn adjacent_slices_reject_usage_overlap_without_mutating_existing_events() {
 }
 
 #[test]
+fn desktop_zero_output_pins_reasoning_only_in_reports() {
+    let test = Desktop::new();
+    test.write(r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
+{"ordinal":1,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":9,"output_tokens":0}}}}"#);
+    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    let summary = test
+        .events()
+        .into_iter()
+        .find(|e| e["event_type"] == "desktop_usage")
+        .unwrap();
+    assert_eq!(summary["usage"]["output_tokens"], 0);
+    assert!(summary["usage"]["reasoning_output_tokens"].is_null());
+    for report in [test.json(TASK), test.rebuilt()] {
+        assert_eq!(report["output_tokens"], 0);
+        assert_eq!(report["reasoning_output_tokens"], 0);
+        assert_eq!(report["total_tokens"], 9);
+        assert_eq!(report["request_count_known"], false);
+    }
+}
+
+#[test]
 fn a_fresh_session_counts_the_uncovered_part_of_its_first_snapshot() {
     let source = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
 {"ordinal":1,"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":12,"output_tokens":3}}}
