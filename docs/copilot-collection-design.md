@@ -1352,6 +1352,10 @@ App 采集实测记录（Copilot App 2.103.3 / runtime 1.0.126-4）：
   runtime 直接读 `process.env` 的 `COPILOT_OTEL_*`/`OTEL_*`（设置
   `..._FILE_EXPORTER_PATH` 或 `..._ENDPOINT` 即自动启用），因此从带这些变量的
   shell 启动 App 即可采集；没有 UI/`settings.json` 配置键
+- 实测（CLI 1.0.128，同一 `runtime.node`）：设置 `COPILOT_OTEL_ENABLED=true`、
+  `COPILOT_OTEL_EXPORTER_TYPE=file`、`COPILOT_OTEL_FILE_EXPORTER_PATH=<tmp>` 后
+  运行 `copilot -p`，生成 61,685 字节 / 68 行 JSONL，含 56 span + 12 metric
+  （`session.timing.*` 等）；`copilot --version` 在 OTel 初始化前退出，不生成文件
 
 验收：
 
