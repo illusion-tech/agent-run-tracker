@@ -1320,14 +1320,12 @@ upstream 的 retry/forwarding/compaction 生产样本。
 - [x] abort/cancelled fixture
 - [x] subagent instance/definition fixture
 - [x] resume/fork/compaction lifecycle fixture
-- [x] App local fixture（真实 App 采集，仅可见性与对账）——App 本地 journal
-  `~/.copilot/session-state/<session-id>/events.jsonl` 与 CLI journal 同构；已用
-  `copilot-session` reader 直接解析真实 App 会话：`records=11544`、
-  `usage_records=802`、`matched_api_call_ids=802`、`unmatched=0`、
-  `usage_sequences_complete=true`、`chunked_messages=900`、`subagent_events=3`、
-  `forwarded_events=205`、`shutdowns=30`、`source_sessions=2`、
-  `redaction_violations=[]`。journal 只做对账、不写计量 fact，因此 App 的
-  canonical 记账仍依赖 App OTel 出口
+- [x] App local fixture（真实 App 采集）——App 本地 journal 与 OTel 均已用真实
+  会话验证：journal `records=11544`、`usage_records=802`、`matched_api_call_ids=802`、
+  `unmatched=0`、`usage_sequences_complete=true`；OTel 文件用 `copilot-otel` reader
+  解析出 chat/tool/invoke_agent span 与完整 usage。显式导入成功写入
+  `request_completed`、`tool_call_completed`、`copilot_primary`、
+  `copilot_unit_ownership`、`copilot_field_evidence` 与 `copilot_call_alias`
 - [ ] SDK fixture（SDK 控制 session）——**受环境限制**：bundled `copilot-sdk` 需要
   平台包 `@microsoft/copilot-sdk-win32-x64`，直接 `require` 时无法解析；需在完整
   npm 安装的 SDK 环境下采集
@@ -1368,16 +1366,11 @@ App 采集实测记录（Copilot App 2.103.3 / runtime 1.0.126-4）：
 - [x] source session 与 evidence container 的映射已固定
 - [x] primary meter 的完备枚举证据已记录，或明确只能报告 partial
 - [x] App OTel 出口可配置（仅环境变量，无 UI）——App 以 in-process 方式加载
-  `runtime.node`（`app.js`："in-process mode: loading the native runtime .node
-  addon"），runtime 直接读 `process.env`，因此从带这些变量的 shell 启动 App 即可
-  启用。runtime 自带文档（`cli-native.node`）列明：`COPILOT_OTEL_ENABLED=true`、
-  `COPILOT_OTEL_EXPORTER_TYPE=file|otlp-http`、`COPILOT_OTEL_FILE_EXPORTER_PATH`
-  （设置即自动启用）、`OTEL_EXPORTER_OTLP_ENDPOINT`（设置即自动启用）、
-  `COPILOT_OTEL_SOURCE_NAME`、`OTEL_SERVICE_NAME`、`OTEL_RESOURCE_ATTRIBUTES`、
-  `OTEL_EXPORTER_OTLP_HEADERS`、`COPILOT_OTEL_FILE_EXPORTER_MAX_BYTES`、
-  `OTEL_LOG_LEVEL`、`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`；另有 managed
-  OTLP（企业 managed settings 可配 OTLP headers）。没有 UI/`settings.json` 键；
-  从快捷方式启动的 App 不继承 shell 环境
+  `runtime.node`，runtime 直接读 `process.env` 的 `COPILOT_OTEL_*`/`OTEL_*`
+  （设置 `COPILOT_OTEL_FILE_EXPORTER_PATH` 或 `OTEL_EXPORTER_OTLP_ENDPOINT`
+  即自动启用）。实测 `copilot -p` 生成 56 span + 12 metric 的 JSONL；
+  App 重启后同一文件被 `copilot-otel` reader 正确解析。没有 UI/`settings.json`
+  配置键；从快捷方式启动的 App 不继承 shell 环境
 
 ### Phase 1：冻结 canonical contract
 

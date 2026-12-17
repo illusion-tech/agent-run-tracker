@@ -59,6 +59,11 @@ pub struct Diagnostics {
     /// Spans whose terminal evidence is an error or cancellation.
     pub error_spans: usize,
     pub cancelled_spans: usize,
+    /// Spans that ended without terminal evidence: neither OK, an exit code,
+    /// a finish reason, an error, nor a cancellation. The App writes
+    /// `status.code = UNSET` for successful non-shell tools, so this stays
+    /// distinct from `error_spans`.
+    pub unknown_spans: usize,
     pub calls: Vec<CallSummary>,
 }
 
@@ -1071,6 +1076,7 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
         ..Default::default()
     };
     let mut interactions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut trace_first: BTreeMap<String, u64> = BTreeMap::new();
     let mut offset = 0u64;
 
     for (index, line) in raw.split_inclusive('\n').enumerate() {
@@ -1098,6 +1104,9 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
         match signal {
             Some("span") => {
                 parsed.diagnostics.spans += 1;
+                if let Some(trace) = record.get("traceId").and_then(Value::as_str) {
+                    trace_first.entry(trace.to_owned()).or_insert(line_offset);
+                }
                 let attrs = attributes(&record).ok_or_else(|| {
                     format!(
                         "第 {} 行的 Copilot span 缺少 attributes (invalid_copilot_otel_span)",
@@ -1135,11 +1144,14 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                         parsed.diagnostics.tool_spans += 1;
                         if let Some(tool) = parse_tool(&record, attrs) {
                             match tool.status {
-                                TerminalStatus::Failed | TerminalStatus::Unknown => {
+                                TerminalStatus::Failed => {
                                     parsed.diagnostics.error_spans += 1;
                                 }
                                 TerminalStatus::Cancelled => {
                                     parsed.diagnostics.cancelled_spans += 1;
+                                }
+                                TerminalStatus::Unknown => {
+                                    parsed.diagnostics.unknown_spans += 1;
                                 }
                                 _ => {}
                             }
@@ -1168,11 +1180,14 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                             parsed.agent_instances.insert(instance.to_owned());
                         }
                         match call.status {
-                            TerminalStatus::Failed | TerminalStatus::Unknown => {
+                            TerminalStatus::Failed => {
                                 parsed.diagnostics.error_spans += 1;
                             }
                             TerminalStatus::Cancelled => {
                                 parsed.diagnostics.cancelled_spans += 1;
+                            }
+                            TerminalStatus::Unknown => {
+                                parsed.diagnostics.unknown_spans += 1;
                             }
                             _ => {}
                         }
@@ -1193,6 +1208,77 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
             Some("metric") => parsed.diagnostics.metrics += 1,
             _ => parsed.diagnostics.unsupported_records += 1,
         }
+    }
+
+    // The App exports the root `invoke_agent` span only when the invocation
+    // ends, so a file captured mid-session holds chat and tool spans whose
+    // trace has no root yet. Those calls cannot be attributed to a unit, so
+    // they stay pending and the cursor stops at their first span instead of
+    // failing the whole import.
+    let root_traces: BTreeSet<&str> = parsed
+        .invocations
+        .iter()
+        .filter(|invocation| invocation.root)
+        .map(|invocation| invocation.trace.as_str())
+        .collect();
+    for call in &mut parsed.calls {
+        if !root_traces.contains(call.trace.as_str()) {
+            call.status = TerminalStatus::Pending;
+        }
+    }
+    for tool in &mut parsed.tools {
+        if !root_traces.contains(tool.trace.as_str()) {
+            tool.status = TerminalStatus::Pending;
+        }
+    }
+    let mut error_spans = 0;
+    let mut unknown_spans = 0;
+    let mut cancelled_spans = 0;
+    for status in parsed
+        .calls
+        .iter()
+        .map(|call| call.status)
+        .chain(parsed.tools.iter().map(|tool| tool.status))
+    {
+        match status {
+            TerminalStatus::Failed => error_spans += 1,
+            TerminalStatus::Unknown => unknown_spans += 1,
+            TerminalStatus::Cancelled => cancelled_spans += 1,
+            TerminalStatus::Pending | TerminalStatus::Succeeded => {}
+        }
+    }
+    parsed.diagnostics.error_spans = error_spans;
+    parsed.diagnostics.unknown_spans = unknown_spans;
+    parsed.diagnostics.cancelled_spans = cancelled_spans;
+    parsed.diagnostics.pending_calls = parsed
+        .calls
+        .iter()
+        .filter(|call| matches!(call.status, TerminalStatus::Pending))
+        .count();
+    parsed.diagnostics.pending_tools = parsed
+        .tools
+        .iter()
+        .filter(|tool| matches!(tool.status, TerminalStatus::Pending))
+        .count();
+    if let Some(offset) = parsed
+        .calls
+        .iter()
+        .filter(|call| !root_traces.contains(call.trace.as_str()))
+        .filter_map(|call| trace_first.get(call.trace.as_str()))
+        .chain(
+            parsed
+                .tools
+                .iter()
+                .filter(|tool| !root_traces.contains(tool.trace.as_str()))
+                .filter_map(|tool| trace_first.get(tool.trace.as_str())),
+        )
+        .min()
+        .copied()
+    {
+        parsed.diagnostics.first_pending_offset = match parsed.diagnostics.first_pending_offset {
+            Some(existing) => Some(existing.min(offset)),
+            None => Some(offset),
+        };
     }
 
     parsed.diagnostics.chat_spans = parsed.calls.len();
@@ -1221,7 +1307,7 @@ mod tests {
 
     #[test]
     fn parses_one_flattened_file_chat_without_content() {
-        let parsed = parse(CHAT).unwrap();
+        let parsed = parse(&format!("{INVOCATION}\n{CHAT}\n")).unwrap();
         assert_eq!(parsed.call_count(), 1);
         assert_eq!(parsed.diagnostics.response_id_calls, 1);
         assert_eq!(
@@ -1234,6 +1320,17 @@ mod tests {
         );
         assert_eq!(parsed.diagnostics.calls[0].usage.input_tokens, Some(10));
         assert_eq!(parsed.diagnostics.content_attributes, 0);
+    }
+
+    #[test]
+    fn a_chat_trace_without_its_root_invocation_stays_pending() {
+        let parsed = parse(CHAT).unwrap();
+        assert_eq!(parsed.call_count(), 1);
+        assert_eq!(parsed.diagnostics.calls[0].status, TerminalStatus::Pending);
+        assert_eq!(parsed.diagnostics.pending_calls, 1);
+        assert_eq!(parsed.diagnostics.first_pending_offset, Some(0));
+        assert_eq!(parsed.diagnostics.error_spans, 0);
+        assert_eq!(parsed.diagnostics.unknown_spans, 0);
     }
 
     #[test]
