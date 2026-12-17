@@ -29,7 +29,7 @@ use crate::schema::{
     Completeness, CostBasis, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload,
     MetricMode, MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION,
 };
-use crate::usage::{Bounds, Semantics};
+use crate::usage::{self, Bounds, Semantics};
 
 pub mod breakdown;
 pub mod compare;
