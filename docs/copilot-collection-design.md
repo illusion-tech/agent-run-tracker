@@ -1320,7 +1320,14 @@ upstream 的 retry/forwarding/compaction 生产样本。
 - [x] abort/cancelled fixture
 - [x] subagent instance/definition fixture
 - [x] resume/fork/compaction lifecycle fixture
-- [ ] App local fixture（真实 App 采集）
+- [x] App local fixture（真实 App 采集，仅可见性与对账）——App 本地 journal
+  `~/.copilot/session-state/<session-id>/events.jsonl` 与 CLI journal 同构；已用
+  `copilot-session` reader 直接解析真实 App 会话：`records=11544`、
+  `usage_records=802`、`matched_api_call_ids=802`、`unmatched=0`、
+  `usage_sequences_complete=true`、`chunked_messages=900`、`subagent_events=3`、
+  `forwarded_events=205`、`shutdowns=30`、`source_sessions=2`、
+  `redaction_violations=[]`。journal 只做对账、不写计量 fact，因此 App 的
+  canonical 记账仍依赖 App OTel 出口
 - [ ] SDK fixture（SDK 控制 session）——**受环境限制**：bundled `copilot-sdk` 需要
   平台包 `@microsoft/copilot-sdk-win32-x64`，直接 `require` 时无法解析；需在完整
   npm 安装的 SDK 环境下采集
@@ -1332,6 +1339,20 @@ SDK 采集实测记录（1.0.125 bundled 包）：`CopilotClient` 要求
 `@microsoft/copilot-sdk-win32-x64` 失败。因此 SDK 路径的身份/事件基数尚未在本环境
 验证；已确认的 journal/OTel 字段不因该失败而改变。
 
+App 采集实测记录（Copilot App 2.103.3 / runtime 1.0.126-4）：
+
+- App 会话 journal 位于 `~/.copilot/session-state/<session-id>/events.jsonl`，
+  与 CLI 1.0.125 journal 同构：`session.usage_record` 的
+  `usage.accounting.{sourceSessionId,sequence,usageId}`、
+  `assistant.message.{apiCallId,chunkIndex,chunkCount}`、`subagent.*`、
+  `session.shutdown.accountingSnapshot`；`sourceSessionId` 等于 session 目录名。
+- 用现有 `copilot-session` reader 直接解析真实 App journal 成功（见上方交付项），
+  说明 App 本地 journal 的**可见性与 OTel-primary 对账**不需要额外适配。
+- 但 `copilot-session` ingest 只做对账、写 0 个 fact，App 的 canonical 记账仍
+  需要 App 侧 OTel 出口。App 有 OTel 策略（`[rust:otel]`），但 OTel 开关是 host
+  注入的 SDK 选项而非 CLI 环境变量，App 未暴露用户配置面，因此 App OTel 采集
+  落点未确认。
+
 验收：
 
 - [x] 能稳定区分 logs/spans/metrics
@@ -1342,7 +1363,13 @@ SDK 采集实测记录（1.0.125 bundled 包）：`CopilotClient` 要求
 - [x] 两种 arrival order 的 expected projection 相同
 - [x] source session 与 evidence container 的映射已固定
 - [x] primary meter 的完备枚举证据已记录，或明确只能报告 partial
-- [ ] App OTel 配置路径已确认（真实 App 采集）
+- [ ] App OTel 出口可配置性（真实 App 采集）——App 日志有
+  `[rust:otel] OTel session policy applied`，说明存在 OTel 策略；但 OTel 开关是
+  host 注入的 SDK 选项（`CopilotClientOptions.observability.telemetry` →
+  `COPILOT_OTEL_ENABLED`、`COPILOT_OTEL_EXPORTER_TYPE`、
+  `COPILOT_OTEL_FILE_EXPORTER_PATH`、`OTEL_EXPORTER_OTLP_ENDPOINT`），App 的
+  `config.json`/`settings.json` 没有任何 OTel 键，`cli-main.js` 也不读取这些变量。
+  因此 App 侧没有用户可控的 OTel 入口，落点未知，不能据此确认可采集
 
 ### Phase 1：冻结 canonical contract
 
