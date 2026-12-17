@@ -786,6 +786,9 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
 }
 
 #[cfg(test)]
+mod precision;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::usage::{OUTPUT, REASONING};

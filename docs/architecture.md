@@ -75,7 +75,7 @@ Local SQLite cache (telemetry.db)      ◀── Derived index only (.gitignore'
 When an adapter emits `metric_mode = cumulative_snapshot`, each event carries a 7-tuple `CounterStreamKey`:
 `(source, source_anchor, scope, owner_id, metric_name, dimensions_canonical, counter_start_time)`. See section 6.3.
 
-- Different models or dimensions inside the same session produce distinct stream keys and are **never** subtracted across each other.
+- Only dimensions that start a new upstream counter separate streams. A Codex thread keeps the same counter across model and reasoning-effort changes.
 - `TelemetryDb` keeps every raw reading in the SQLite `counter_observations` table and recomputes the shares of each affected stream with the attribution model in section 6.3, writing back only the shares that changed.
 - **Equivalence invariant**: Incremental ingestion across process restarts must produce the exact same token deltas and `TaskSummary` as a clean `art sync rebuild` from JSONL.
 
@@ -87,7 +87,7 @@ without the private session prefix. The temporary `run_coverage` view combines
 run declarations with distinct request and tool gaps for all reports.
 
 - **Own usage and tree usage**: Each Run states two kinds of usage. Its **own usage** comes from its `run_self` records. Its **tree usage** comes from its `run_tree` records together with its `run_self` records: in every source the two report disjoint usage and add up. A tree record may cover some descendants and miss others, so own usage plus the children and tree usage are alternatives, never parts (`coverage.rs`):
-  - **Alternatives, not time.** Coverage proves an exact value only where it holds whatever the records describe; it never compares the times of records to decide what a summary covers. When several descriptions may describe the same usage, they are **alternatives**: the observed value is, per field, the largest lower bound among them, which every legal interpretation exceeds, and the complete value is known only when one description is complete on its own. More records therefore never raise an observed value beyond what every interpretation proves, and a summary of zero changes nothing. What time could prove beyond this is left to a later model of the evidence.
+  - **Alternative descriptions.** Coverage treats descriptions that may refer to the same usage as alternatives. It takes the largest of their individual lower bounds for each field. Every legal interpretation must meet or exceed this value. An exact value requires a description that is complete on its own. A summary of zero cannot lower the bound. Coverage does not use record timestamps to decide which usage a summary includes.
   - **Runs.** Without tree records, a Run is its own usage plus its children. With tree records and no usage recorded below it, it is its tree usage. With usage recorded below, the tree records may cover any part of it, or none: the two are alternatives, with `partial_subtree_coverage`. A tree record therefore never lowers what the children prove.
   - A Run that declares missing usage records, or holds records of a retired source (section 6.7), leaves every field of its tree unknown.
   - Every Run is checked against the constraints that hold for every source. An exact value below a proven lower bound, which tree records and child records of different sources can produce together, is withdrawn, with `coverage_bounds_conflict`.
@@ -104,6 +104,108 @@ run declarations with distinct request and tool gaps for all reports.
 - **One order at every level.** Usage is merged and closed in four levels, each on the result of the one before: a record keeps what it discloses; a counter share merges disclosed values and detects conflicts on them before it is closed once; a session decides its tree records against its own records; a Run adds its sessions and weighs them against its children. Every level keeps the closed range, lower bounds included, not only the conflicts it finds.
 - **Evidence never lowers a bound.** More records, an anchor for a record that had none, or a record that states only a cost never lower an observed value; they can only withdraw exact values. A record that states only a cost is no evidence about tokens.
 - **Report fields**: Every field is decided on its own: a report field is complete when every amount of that field is exact, whatever the other fields; its observed value adds the lower bounds. Cost and API duration follow the same rule.
+
+#### Coverage precision checks
+
+[Source tests](../tests/coverage_precision.rs) and [API duration tests](../src/coverage/precision.rs)
+measure the coverage rules in [#21](https://github.com/illusion-tech/agent-run-tracker/issues/21).
+Run both with the workspace toolchain.
+
+```sh
+cargo test --locked --test coverage_precision -- --nocapture
+cargo test --locked --lib coverage::precision -- --nocapture
+```
+
+The source tests feed generated logs and a captured OTLP session through
+the adapters. They enumerate legal counter histories or overlaps directly
+from the inputs. The minimum is the strongest guaranteed lower bound. A
+single possible value proves the exact amount. A field without evidence
+remains absent. The tests limit known losses while allowing tighter results.
+None of these cases overstated a bound, claimed a false exact value or
+replaced missing evidence with zero.
+
+**Codex CLI.** Two Runs read one thread. The first reports (2 input, 1 output)
+and the second reports (2 or 3, 1 or 3). Crossing these with a zero or missing
+baseline and ordered, tied or absent times gives 24 evidence sets. Each is
+queried for either Run alone and both together. For each field independently
+(section 6.3), try both orders consistent with that field and its timestamps,
+and every integer baseline allowed by the first reading. Results at
+`9b6787d` count fields across these 72 reports. The cases are constructed
+and give no estimate of how often a loss occurs in practice.
+
+| Field | Undetermined | Exact and reported | Exact but omitted | Lower bound shortfall |
+| --- | ---: | ---: | ---: | --- |
+| Input | 36 | 32 | 4 | 2 tokens each in the four omissions |
+| Output | 36 | 32 | 4 | 1 token each in the four omissions |
+| Derived total | 42 | 24 | 6 | No separate observed field |
+
+- The eight input and output losses occur in six joint reports. With a zero
+  baseline, two readings of (2, 1) at the same time leave either Run's share
+  uncertain. Together the Runs must have (2, 1). Adding their individual
+  minima gives (0, 0). A missing baseline can make even the joint sum unknown.
+  Equal readings on distinct threads add independently.
+- Undisclosed subsets can be deduced when the whole is exactly zero. Both
+  cache fields follow this rule. Reasoning remains absent in four zero-output
+  shares and in one separate single-reading (0, 0) control.
+- Two additional cases check the reasoning constraint within a single Run.
+  A resumed reading gives output 1. A reading with baseline evidence gives 3.
+  Both give reasoning 1, so the first growth includes that token and cannot
+  exceed 1. The output bound is 3 but its exact value and the derived total
+  of 9 (input 6) are missing. Changing the first output to 2 permits either
+  2 or 3 overall. The reported minimum of 2 is then sufficient.
+
+**Claude Code.** The tests vary the overlap of a parent's subagent and a
+child Run, adding the parent's direct work and independent roots once.
+`transcript_unrecorded_calls` and `otel_delivery_unconfirmed` leave full
+totals unknown even when all delivered amounts agree with a reference.
+
+- Three transcript cases and a same-category control match the minima.
+  One further case loses one input token. A subagent states one cache read
+  and the child states one uncached input. These categories are disjoint
+  under the shared Claude partition. Their minimum combined input is 2,
+  while comparing just the input totals gives 1.
+- Five OTLP parent/child cases match the independent token and price bounds,
+  including an absent price and an explicit zero. The captured session gives
+  194,152 input, 2,523 output and USD 0.01111644 within one nanodollar of
+  the engine's test-only `cost-state`. Neither check found a missed exact cost.
+
+**Import order.** A clean JSONL rebuild, one batch, individual records with a
+restart, reopening and replay agree on the entire `TaskSummary`, including
+warnings. Reversing the input preserves the same invariants within that order.
+The only difference between orders is one floating-point step in the captured
+OTLP observed cost (about USD 1.73 × 10⁻¹⁸). Summing the five direct prices
+and the two subagent prices separately reproduces it. Only the cross-order
+comparison allows that single step.
+
+**API duration, report layer only.** Current adapters supply no Run API
+duration. OTLP `duration_ms` measures request latency. The independent test
+enumerates every parent-or-child selection and counts distinct (stream,
+millisecond) pairs. All 256 small two-pair inputs match. To exercise the
+256-outcome limit, give each parent its own stream at 2 ms and each leaf
+a separate stream at 1 ms. Repeat each parent's stream on the root.
+
+| Pairs | Root reading per stream | Choices | Full bound | Report | Truncation warning |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 8 | 2 ms | 256 | 24 ms | 24 ms | No |
+| 9 | 1 ms | 512 | 18 ms | 18 ms | Yes |
+| 9 | 2 ms | 512 | 27 ms | 22 ms | Yes |
+
+All three exact durations remain unknown. Truncation costs 5 ms only in the
+last row. A separate loss needs no truncation. Given two distinct streams
+at 1 ms each, place a single unanchored reading on either stream or on a
+third. A 1 ms reading leaves the bound at 2 ms. A 2 ms reading raises it
+to 3 ms because it can join only one stream. ART reports 2 ms in both
+cases. Neither synthetic loss measures the current adapters. The historical
+token truncation example and counts from retired Claude sources were not
+reproduced under the current contract.
+
+**Priorities.** Preserve possible owners of a counter increment so a query
+containing every eligible owner can count it once, provided no external
+baseline or coverage gap invalidates the proof. Keep the upper limit on the
+first growth and infer zero-valued subsets consistently. Carry a partition
+across alternatives only when both sides support it. These cases support
+targeted changes. They give little reason to unify the evidence model or
+raise the API search limit while adapters emit no Run API durations.
 
 #### Run detail queries
 
