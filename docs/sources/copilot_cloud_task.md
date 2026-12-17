@@ -29,3 +29,33 @@ This capability is report-only. It writes zero ART events: a cloud task
 aggregate is not per-call evidence, and it must not be confused with the OTel
 primary or the journal reconciliation path. Raw IDs, prompts, branches and error
 messages are never included in diagnostics.
+
+## Task and session fields
+
+The API exposes the task ID, state, model, branch and ref, the created,
+updated and completed times, and per-session usage. A session also carries its
+agent slug, `premium_requests` and the resource state it links.
+
+## Limits
+
+The API offers no stable per-event or per-token source contract. Usage is an
+aggregate attached to a session, so it is stored as the raw `type + amount`
+pair and converted only in the display and report layer. It is never mapped to
+tokens or USD, never fed into the local events adapter, and never claimed as a
+per-call fact.
+
+| Usage type | Amount |
+| --- | --- |
+| `ai_credits` | nano units; divide by 1,000,000,000 for AI credits |
+| `premium_requests` | premium request billing units, may be fractional |
+
+Reading the API needs the Agent tasks repository permission. The capability
+contract records that a user access token or fine-grained PAT works and does
+not assume a GitHub App installation access token is accepted.
+
+A session the SDK created and keeps controlling can subscribe to live events;
+an existing App or web cloud task is never assumed to expose the same events
+locally. The enterprise usage metrics API only supports daily or per-user
+reconciliation and never replaces an ART Run record. Any other usage-records or
+streaming surface GitHub offers for a particular deployment is a separate
+surface that needs its own review, not something every cloud user has.

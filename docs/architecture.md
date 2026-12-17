@@ -477,7 +477,7 @@ When a PR is merged via rebase (linear history), commit SHAs change between the 
 ## 6. Identity and Write Model (Schema v3)
 
 This section is the design tracked by issue #16. Sections 6.1 to 6.5 and
-6.8 are implemented. Sections 6.6 and 6.7 are still targets. Where sections
+6.8 to 6.10 are implemented. Sections 6.6 and 6.7 are still targets. Where sections
 2 and 3 name the producer in an identity or a counter stream, this section
 takes precedence.
 
@@ -1108,7 +1108,73 @@ metadata, for example by setting a change time through the native NT
 interface. JSONL stays the sole source of truth: `art validate` always
 checks the whole data repo without the catalog.
 
-### 6.9 Acceptance
+### 6.9 Multi-source Merge
+
+Some harnesses expose the same session through several readers: an OTel trace
+stream, a persisted event journal, an SDK live stream or a cloud task API. Each
+is an **observation channel**, never an accounting source of its own. A channel
+produces whitelisted evidence; one canonical merge turns that evidence into at
+most one counted request, one counted tool and one Run ownership.
+
+A **primary meter** is the channel whose records become the counted facts of a
+session. A **key scheme** is how that meter derives a call identity, such as a
+response ID or a trace and span pair; the scheme is fixed with the meter and a
+generation that changes it needs a new registration.
+
+- Every counted fact of one session anchor uses one canonical accounting
+  source. A channel name is evidence metadata and never changes the anchor
+  namespace, so it cannot bypass the one-source-per-anchor rule.
+- The first canonical fact registers the session's primary meter and key
+  scheme atomically, in the same transaction. Every later Run, worktree and
+  overlapping range reuses that registration. A second meter yields
+  `copilot_primary_conflict`; a different key scheme yields
+  `copilot_primary_key_conflict`. The first release never switches primary
+  inside a session.
+- A canonical call key, once published, never changes. A strong ID that
+  arrives later becomes an alias, never a new entity, and a replay of the old
+  key still resolves to the same request.
+- A secondary channel may corroborate a fact, detect a conflict, fill an
+  unknown field once field refinement is enabled, and report a missing or late
+  call. It never adds a request count, a usage delta or a second claim.
+- Field refinement merges immutable field evidence, not a local revision
+  counter. Each piece of evidence carries a stable ID, a field semantic, a
+  value or bound and a knownness; two worktrees may write compatible evidence
+  independently; the projection joins them deterministically. `null` becomes a
+  value only under this capability, and the merge never rewrites a history
+  line, never creates a second request under another key, and never treats a
+  private cursor as the only ledger.
+- A merge is a meet over bounds, never an overwrite:
+
+  | Existing | New evidence | Result |
+  | --- | --- | --- |
+  | unknown | unknown | unknown |
+  | unknown | lower bound `>=N` | lower bound `>=N` |
+  | `>=N` | `>=M` with `M > N` | lower bound `>=M` |
+  | `>=N` | exact `M >= N` | exact `M` |
+  | exact `N` | `>=M <= N` | exact `N` |
+  | exact `N` | `>=M > N` | conflict |
+  | exact `N` | exact `M != N` | conflict |
+  | same value | same value | corroboration |
+
+  Different semantic fields merge separately even when their numbers match, so
+  a requested model and a resolved model that differ are legal.
+- A cross-channel join uses only a strong association the generation proves,
+  such as a matching `apiCallId` or a verified accounting mapping. An
+  interaction ID, a message or event ID, a timestamp, a model or a token tuple
+  may rank candidates but never proves two records are one call.
+- A whole batch is rejected, or a stable public conflict is recorded, when the
+  same native ID carries incompatible constraints for one semantic field, a
+  tool ID changes state, an overlapping range disagrees on a usage delta, a
+  shutdown aggregate is smaller than the admitted deltas, another Run already
+  owns the request, a one-to-one alias connects several calls, or a session
+  tries to register a second primary meter or key scheme.
+
+The per-source identity grammar, record keys and the evidence each reader
+contributes are on the source pages ([`copilot_otel`](sources/copilot_otel.md),
+[`copilot_session_journal`](sources/copilot_session_journal.md),
+[`copilot_cloud_task`](sources/copilot_cloud_task.md)).
+
+### 6.10 Acceptance
 
 - Importing one log once, after each append, in disjoint ranges, or from a
   copy on another path or machine yields the same report. Request counts in
