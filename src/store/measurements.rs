@@ -43,6 +43,20 @@ pub(super) struct Measurement {
 
 impl TelemetryDb {
     pub(super) fn measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
+        self.read_measurements(run_id, Bounds::for_report)
+    }
+
+    /// The v1 binding hashes the projected fields, including whether the
+    /// source disclosed zero reasoning. Report deductions are not evidence.
+    pub(super) fn binding_measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
+        self.read_measurements(run_id, std::convert::identity)
+    }
+
+    fn read_measurements(
+        &self,
+        run_id: &str,
+        view: fn(Bounds) -> Bounds,
+    ) -> Result<Vec<Measurement>, String> {
         let mut rstmt = self
             .conn
             .prepare_cached(
@@ -100,15 +114,10 @@ impl TelemetryDb {
                     }
                     _ => observed,
                 };
-                let mut usage = Bounds {
+                let usage = view(Bounds {
                     exact: usage::fields(&exact),
                     lower: usage::fields(&lower),
-                };
-                // Earlier caches and Desktop summaries can lack the derived
-                // zero. Resolve it per share before adding it to other records.
-                if exact.output_tokens == Some(0) && exact.reasoning_output_tokens.is_none() {
-                    usage.pin_reasoning();
-                }
+                });
                 let request_id: String = row.get(22)?;
                 let lo_cost_usd: Option<f64> = row.get(23)?;
                 let share = row

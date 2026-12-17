@@ -13,10 +13,9 @@
 //!
 //! In every source reasoning output is part of output.
 //!
-//! [`Bounds::close`] is the one place that applies these constraints. It
-//! raises lower bounds along them, derives exact values that they force, and
-//! withdraws any exact value smaller than its proven lower bound. A closed
-//! range therefore never states an exact value below what is proven.
+//! [`Bounds::close`] applies the stable projection rules, then the
+//! deductions used by reports. The projection is also part of the v1 Task
+//! link binding. Deductions made only for reporting must stay out of it.
 
 use serde::{Deserialize, Serialize};
 
@@ -185,7 +184,16 @@ impl Bounds {
     /// Apply the constraints of `semantics`. Returns the closed range and
     /// the fields whose exact value contradicted a proven lower bound.
     #[must_use]
-    pub fn close(mut self, semantics: Semantics) -> (Self, Vec<&'static str>) {
+    pub fn close(self, semantics: Semantics) -> (Self, Vec<&'static str>) {
+        let (projected, conflicts) = self.project(semantics);
+        (projected.for_report(), conflicts)
+    }
+
+    /// Apply the field constraints used by the SQLite projection and v1
+    /// Task link bindings. Preserve an undisclosed reasoning count, even
+    /// when the output proves it must be zero.
+    #[must_use]
+    pub(crate) fn project(mut self, semantics: Semantics) -> (Self, Vec<&'static str>) {
         let mut conflicts = Vec::new();
         for i in 0..FIELDS {
             self.lower[i] = max(self.lower[i], self.exact[i]);
@@ -246,21 +254,28 @@ impl Bounds {
         (self, conflicts)
     }
 
-    /// Reasoning is a nonnegative subset of output. With no reasoning
-    /// evidence, zero is the only exact output that fixes its value.
-    pub(crate) fn pin_reasoning(&mut self) {
-        if let Some(output) = self.exact[OUTPUT]
-            && self.lower[REASONING].unwrap_or(0) == output
+    /// Apply to each projected share before summing. A zero share with
+    /// undisclosed reasoning must not hide another share's known count.
+    #[must_use]
+    pub(crate) fn for_report(mut self) -> Self {
+        if self.exact[OUTPUT] == Some(0)
+            && self.exact[REASONING].is_none()
+            && self.lower[REASONING].unwrap_or(0) == 0
         {
-            self.exact[REASONING] = Some(output);
-            self.lower[REASONING] = Some(output);
+            self.exact[REASONING] = Some(0);
+            self.lower[REASONING] = Some(0);
         }
+        self
     }
 
-    /// A part is exact when its lower bound fills the space left by the
-    /// exact whole and any disjoint parts. Missing lower bounds count as zero.
+    /// A disclosed lower bound can fill the exact whole. For input
+    /// categories, account for the space taken by disjoint parts too.
     fn pin_parts(&mut self, semantics: Semantics) {
-        self.pin_reasoning();
+        if let (Some(output), Some(reasoning)) = (self.exact[OUTPUT], self.lower[REASONING])
+            && reasoning == output
+        {
+            self.exact[REASONING] = Some(output);
+        }
         let Some(total) = self.exact[INPUT] else {
             return;
         };

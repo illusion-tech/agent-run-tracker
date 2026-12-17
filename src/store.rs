@@ -841,7 +841,7 @@ impl TelemetryDb {
                 .unwrap_or_default();
             // The input total and the other constrained fields are derived
             // after attribution, from the categories each share proves.
-            let (bounds, conflicts) = share.bounds().close(semantics);
+            let (bounds, conflicts) = share.bounds().project(semantics);
             let mut uncertain = false;
             for (flag, gap) in [
                 (!conflicts.is_empty(), "usage_field_conflict"),
@@ -1323,7 +1323,7 @@ impl TelemetryDb {
     /// Insert a request, or apply a later metadata revision of it.
     fn upsert_request(&self, fact: &RequestFact) -> Result<(), String> {
         let mut fact = fact.clone();
-        let (bounds, conflicts) = fact.bounds.close(Semantics::of(&fact.source));
+        let (bounds, conflicts) = fact.bounds.project(Semantics::of(&fact.source));
         if !conflicts.is_empty() {
             // The record states fields that contradict each other.
             fact.mark("usage_field_conflict");

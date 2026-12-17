@@ -170,16 +170,18 @@ fn reopening_a_cached_zero_share_does_not_require_rewriting_the_counter() {
         let mut db = TelemetryDb::open(&path).unwrap();
         db.ingest_events(&events).unwrap();
     }
-    // Earlier caches stored the correct share but left its subset absent.
+    // Rebuilding must preserve the same absent fields as earlier caches.
+    // They are part of the v1 Task link binding.
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let changed = conn
-        .execute(
-            "UPDATE requests SET reasoning_output_tokens = NULL, lo_reasoning_output_tokens = NULL
-             WHERE output_tokens = 0",
+    let projected: (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+             FROM requests WHERE output_tokens = 0",
             [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(changed, 1);
+    assert_eq!(projected, (None, None));
     drop(conn);
 
     let db = TelemetryDb::open(&path).unwrap();
