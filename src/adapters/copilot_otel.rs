@@ -155,6 +155,71 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    /// Keep only the spans of one source session.
+    ///
+    /// The App writes one append-only OTel file that accumulates several
+    /// sessions, while an explicit import still accepts exactly one. The
+    /// caller names the session it wants; the remaining spans are dropped
+    /// rather than rejected.
+    pub fn retain_session(&mut self, session_id: &str) {
+        let belongs = |conversation: Option<&str>| conversation == Some(session_id);
+        self.calls
+            .retain(|call| belongs(call.conversation.as_deref()));
+        self.tools
+            .retain(|tool| belongs(tool.conversation.as_deref()));
+        self.invocations
+            .retain(|invocation| belongs(invocation.conversation.as_deref()));
+        self.diagnostics.chat_spans = self.calls.len();
+        self.diagnostics.invoke_agent_spans = self.invocations.len();
+        self.diagnostics.tool_spans = self.tools.len();
+        self.diagnostics.root_invocations = self
+            .invocations
+            .iter()
+            .filter(|invocation| invocation.root)
+            .count();
+        self.diagnostics.subagent_invocations = self
+            .invocations
+            .iter()
+            .filter(|invocation| !invocation.root)
+            .count();
+        self.diagnostics.source_sessions = self.unique_source_sessions();
+        self.diagnostics.response_id_calls = self.unique_response_ids();
+        self.diagnostics.trace_span_fallback_calls = self
+            .calls
+            .iter()
+            .filter(|call| call.response.is_none())
+            .count();
+        self.diagnostics.canonical_call_candidates = self.unique_call_identities().len();
+        self.diagnostics.pending_calls = self
+            .calls
+            .iter()
+            .filter(|call| matches!(call.status, TerminalStatus::Pending))
+            .count();
+        self.diagnostics.pending_tools = self
+            .tools
+            .iter()
+            .filter(|tool| matches!(tool.status, TerminalStatus::Pending))
+            .count();
+        let (mut error_spans, mut unknown_spans, mut cancelled_spans) = (0, 0, 0);
+        for status in self
+            .calls
+            .iter()
+            .map(|call| call.status)
+            .chain(self.tools.iter().map(|tool| tool.status))
+        {
+            match status {
+                TerminalStatus::Failed => error_spans += 1,
+                TerminalStatus::Unknown => unknown_spans += 1,
+                TerminalStatus::Cancelled => cancelled_spans += 1,
+                TerminalStatus::Pending | TerminalStatus::Succeeded => {}
+            }
+        }
+        self.diagnostics.error_spans = error_spans;
+        self.diagnostics.unknown_spans = unknown_spans;
+        self.diagnostics.cancelled_spans = cancelled_spans;
+        self.diagnostics.first_pending_offset = None;
+    }
+
     pub fn unique_response_ids(&self) -> usize {
         self.calls
             .iter()

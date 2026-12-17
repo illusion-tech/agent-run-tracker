@@ -48,6 +48,7 @@ arg-ingest-codex-to-ordinal = Desktop 最后序号（含）。选中调用的结
 arg-ingest-copilot-otel-file = Copilot OTel file exporter 的 JSONL 文件。
 arg-ingest-copilot-otel-producer-id = 生产者实例标识。
 arg-ingest-copilot-otel-run = 显式目标 Run；绝不根据当前 active Run 推断归属。
+arg-ingest-copilot-otel-session = 只导入该 source session；用于 App 跨会话累积的 OTel 文件。
 arg-ingest-copilot-otel-year-month = 目标年月分桶。
 arg-ingest-copilot-session-file = 持久化的 Copilot events.jsonl。
 arg-ingest-copilot-session-run = 持有用于 reconciliation 的 OTel primary 的 Run。

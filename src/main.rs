@@ -577,6 +577,9 @@ enum IngestCommand {
         producer_id: Option<String>,
         #[arg(long)]
         year_month: Option<String>,
+        /// 只导入该 source session；App 的 OTel 文件跨会话累积时使用。
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// 用既有 OTel primary 校验一个 Copilot session journal；不写计量 fact。
@@ -2401,6 +2404,7 @@ fn read_source(
     codex_usage: CodexUsage,
     snapshot: Option<&str>,
     publishing: bool,
+    session: Option<&str>,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
         if let Some(text) = snapshot {
@@ -2478,7 +2482,10 @@ fn read_source(
             })
         }
         CliAdapterKind::CopilotOtel => {
-            let parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
+            let mut parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
+            if let Some(session) = session {
+                parsed.retain_session(session);
+            }
             let events = if publishing {
                 parsed
                     .events(run_id, producer_id)
@@ -2607,6 +2614,7 @@ fn read_source(
 fn ingest_log(
     log: SourceLog<'_>,
     (run, year_month, producer_id): (Option<String>, Option<String>, Option<String>),
+    session: Option<&str>,
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
@@ -2636,6 +2644,7 @@ fn ingest_log(
         CodexUsage::Defer,
         None,
         true,
+        session,
     )?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
@@ -3219,6 +3228,7 @@ fn watch_copilot_otel(
                 Some(target.month.clone()),
                 producer_id.clone(),
             ),
+            hook_session.as_deref(),
             cwd,
             cfg,
             cli,
@@ -3274,7 +3284,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCode {
@@ -3300,7 +3310,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCodeOtel {
@@ -3326,7 +3336,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::CopilotOtel {
@@ -3334,6 +3344,7 @@ fn handle_ingest(
             run,
             producer_id,
             year_month,
+            session,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::CopilotOtel,
@@ -3343,7 +3354,14 @@ fn handle_ingest(
                 source_anchor: None,
                 selection: Selection::default(),
             };
-            ingest_log(log, (Some(run), year_month, producer_id), cwd, cfg, cli)
+            ingest_log(
+                log,
+                (Some(run), year_month, producer_id),
+                session.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
         }
 
         IngestCommand::CopilotSession {
@@ -3379,7 +3397,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Mcode {
@@ -3405,7 +3423,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Zcode {
@@ -3431,7 +3449,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Opencode {
@@ -3457,7 +3475,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Inspect {
@@ -3602,6 +3620,7 @@ fn handle_ingest(
                 CodexUsage::Project,
                 snapshot.as_deref(),
                 false,
+                None,
             )
             .map_err(|e| {
                 if snapshot.is_some() {
