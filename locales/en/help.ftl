@@ -48,6 +48,7 @@ arg-ingest-codex-to-ordinal = Last Desktop ordinal, inclusive. Results of select
 arg-ingest-copilot-otel-file = Copilot OTel file-exporter JSONL file.
 arg-ingest-copilot-otel-producer-id = Producer instance ID.
 arg-ingest-copilot-otel-run = Explicit target Run; ownership is never inferred from the active Run.
+arg-ingest-copilot-otel-session = Only import this source session; use it for a shared App OTel file.
 arg-ingest-copilot-otel-year-month = Target year-month bucket.
 arg-ingest-copilot-session-file = Persisted Copilot events.jsonl.
 arg-ingest-copilot-session-run = Run holding the OTel primary used for reconciliation.

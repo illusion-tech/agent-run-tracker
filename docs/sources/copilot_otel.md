@@ -7,7 +7,15 @@ GitHub Copilot 1.0.125's local OpenTelemetry file exporter.
 art --json ingest inspect copilot-otel --file <copilot-otel.jsonl>
 
 art --json ingest copilot-otel --file <copilot-otel.jsonl> --run <RUN_ID>
+
+art --json ingest copilot-otel --file <copilot-otel.jsonl> --run <RUN_ID> --session <SESSION_ID>
 ```
+
+`--session` selects one `gen_ai.conversation.id` from a file that holds
+several sessions. The App writes one append-only OTel file across its
+lifetime, so it accumulates sessions; the reader still registers exactly one
+source session per import. Without `--session` a multi-session file is
+rejected, and spans of other sessions are dropped rather than merged.
 
 The probe accepts mixed `span` and `metric` records with the default
 `service.name = github-copilot` and instrumentation scope `github.copilot`.
