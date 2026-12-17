@@ -21,7 +21,10 @@ are described on their GitHub Release pages.
 - Recover a rebased commit whose hunk the new base already contained:
   `art sync pr` verifies a differing patch-id at the same position by
   replaying the original commit onto the landed parent, and backfills
-  `main_oid` when the resulting tree equals the landed tree (#117).
+  `main_oid` when the resulting tree equals the landed tree. A replay that
+  cannot be completed keeps the pair unresolved, records only a stable
+  classification with the exit code, and counts in `replay.unavailable`
+  (#117).
 
 ## 0.7.0
 

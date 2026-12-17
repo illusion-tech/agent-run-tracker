@@ -16,7 +16,7 @@ use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::counter::{Reading, attribute};
 use agent_run_tracker::dedup::tool_time_stats;
 use agent_run_tracker::git_sync::{
-    REPLAY_UNSUPPORTED, ReplayVerdict, git_merge_tree_replay_supported, map_rebased_commits,
+    ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported, map_rebased_commits,
     map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
 };
 use agent_run_tracker::identity::ANTIGRAVITY;
@@ -1689,11 +1689,11 @@ fn isolated_git_repo_rebase_replay_backfills_absorbed_hunk() {
     let supported = git_merge_tree_replay_supported(&repo);
     let mappings = if supported {
         map_rebased_commits_with_replay(&pr_commits, &main_commits, |original, landed| {
-            verify_rebased_replay(&repo, &original.oid, &landed.oid)
+            verify_rebased_replay(&repo, &original.oid, &landed.oid).verdict
         })
     } else {
         map_rebased_commits_with_replay(&pr_commits, &main_commits, |_, _| {
-            ReplayVerdict::Unavailable(REPLAY_UNSUPPORTED.to_string())
+            ReplayVerdict::Unavailable(ReplayUnavailable::MergeTreeUnsupported)
         })
     };
 

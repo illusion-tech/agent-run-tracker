@@ -13,7 +13,7 @@ use agent_run_tracker::config::config_lock_path;
 use agent_run_tracker::counter::{Reading, attribute};
 use agent_run_tracker::fs_atomic::{SingleWriterLock, write_bytes_atomic_short_write_fault};
 use agent_run_tracker::git_sync::{
-    GitCommitInfo, REPLAY_UNSUPPORTED, ReplayVerdict, git_merge_tree_replay_supported,
+    GitCommitInfo, ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported,
     map_rebased_commits, map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
 };
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
@@ -829,7 +829,7 @@ fn gate4_rebased_replay_recovers_absorbed_hunks_and_fails_closed() {
     if !git_merge_tree_replay_supported(&tmp) {
         // Git 能力不足：退回 patch-id 判定并写明原因，不静默当作已解析
         let skipped = map_rebased_commits_with_replay(&pr_commits, &main_commits, |_, _| {
-            ReplayVerdict::Unavailable(REPLAY_UNSUPPORTED.to_string())
+            ReplayVerdict::Unavailable(ReplayUnavailable::MergeTreeUnsupported)
         });
         assert_eq!(skipped[0].main_oid, None);
         let reason = skipped[0].unresolved_reason.as_deref().unwrap();
@@ -840,7 +840,7 @@ fn gate4_rebased_replay_recovers_absorbed_hunks_and_fails_closed() {
 
     let replay_map = |pr: &[GitCommitInfo], main: &[GitCommitInfo]| {
         map_rebased_commits_with_replay(pr, main, |original, landed| {
-            verify_rebased_replay(&tmp, &original.oid, &landed.oid)
+            verify_rebased_replay(&tmp, &original.oid, &landed.oid).verdict
         })
     };
 
@@ -859,7 +859,7 @@ fn gate4_rebased_replay_recovers_absorbed_hunks_and_fails_closed() {
     run_git(&tmp, &["commit", "-m", &msg]);
     let neg_different = read_git_commits(&tmp, &format!("{main_tip}..neg-different")).unwrap();
     assert_eq!(
-        verify_rebased_replay(&tmp, &pr_commits[0].oid, &neg_different[0].oid),
+        verify_rebased_replay(&tmp, &pr_commits[0].oid, &neg_different[0].oid).verdict,
         ReplayVerdict::TreeMismatch
     );
     let mapped = replay_map(&pr_commits, &neg_different);
@@ -901,7 +901,7 @@ fn gate4_rebased_replay_recovers_absorbed_hunks_and_fails_closed() {
     run_git(&tmp, &["commit", "-m", &msg]);
     let neg_conflict = read_git_commits(&tmp, &format!("{conflict_tip}..neg-conflict")).unwrap();
     assert_eq!(
-        verify_rebased_replay(&tmp, &pr_commits[0].oid, &neg_conflict[0].oid),
+        verify_rebased_replay(&tmp, &pr_commits[0].oid, &neg_conflict[0].oid).verdict,
         ReplayVerdict::Conflict
     );
     let mapped = replay_map(&pr_commits, &neg_conflict);
@@ -917,7 +917,7 @@ fn gate4_rebased_replay_recovers_absorbed_hunks_and_fails_closed() {
     // 反例 4：父提交取不到 → 复放不可用，原因与现有原因可区分
     let missing = "0".repeat(pr_commits[0].oid.len());
     assert!(matches!(
-        verify_rebased_replay(&tmp, &missing, &main_commits[0].oid),
+        verify_rebased_replay(&tmp, &missing, &main_commits[0].oid).verdict,
         ReplayVerdict::Unavailable(_)
     ));
     let tampered = vec![GitCommitInfo {
@@ -1019,12 +1019,12 @@ fn gate4_rebased_replay_uses_each_commit_parent_as_merge_base() {
 
     // c2 的复放只有以它自己的父提交（c1）为合并基才成立：PR 分叉点会让 a.txt 冲突。
     assert_eq!(
-        verify_rebased_replay(&tmp, &pr_commits[1].oid, &main_commits[1].oid),
+        verify_rebased_replay(&tmp, &pr_commits[1].oid, &main_commits[1].oid).verdict,
         ReplayVerdict::Matched
     );
     let mappings =
         map_rebased_commits_with_replay(&pr_commits, &main_commits, |original, landed| {
-            verify_rebased_replay(&tmp, &original.oid, &landed.oid)
+            verify_rebased_replay(&tmp, &original.oid, &landed.oid).verdict
         });
     assert_eq!(mappings.len(), 2);
     assert!(
@@ -1040,6 +1040,159 @@ fn gate4_rebased_replay_uses_each_commit_parent_as_merge_base() {
         mappings[1].main_oid.as_deref(),
         Some(main_commits[1].oid.as_str())
     );
+}
+
+/// 门槛 4 补充：对象库故障使 `git merge-tree` 真实失败时，公共记录只写稳定分类与退出码，
+/// Git 原始错误文本（含本机绝对路径）只留在本地诊断。
+#[test]
+fn gate4_replay_runtime_failure_keeps_git_stderr_out_of_the_record() {
+    /// 让 `git merge-tree --write-tree` 真实失败：先算出复放结果树，再把该松散对象
+    /// 换成同名目录，git 再次复放即以非 0/1 退出码结束，错误文本含本机对象库路径。
+    /// 返回是否成功制造；复放仍能完成时返回 false，由调用方跳过。
+    fn break_result_tree_object(
+        repo: &Path,
+        original: &str,
+        original_parent: &str,
+        landed_parent: &str,
+    ) -> bool {
+        let merge_tree = || {
+            Command::new("git")
+                .current_dir(repo)
+                .arg("merge-tree")
+                .arg("--write-tree")
+                .arg(format!("--merge-base={original_parent}"))
+                .arg(landed_parent)
+                .arg(original)
+                .output()
+                .expect("spawn git merge-tree")
+        };
+        let first = merge_tree();
+        if first.status.code() != Some(0) {
+            return false;
+        }
+        let tree = String::from_utf8_lossy(&first.stdout);
+        let tree = tree.lines().next().unwrap_or_default().trim().to_string();
+        if tree.len() < 3 {
+            return false;
+        }
+        let (fanout, rest) = tree.split_at(2);
+        let object = repo.join(".git/objects").join(fanout).join(rest);
+        if object.is_file() {
+            fs::remove_file(&object).unwrap();
+        }
+        fs::create_dir_all(&object).unwrap();
+        !matches!(merge_tree().status.code(), Some(0) | Some(1))
+    }
+
+    let tmp = temp_dir("gate4-replay-broken-object");
+    run_git(&tmp, &["init", "-b", "main"]);
+    run_git(&tmp, &["config", "user.name", "Test"]);
+    run_git(&tmp, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp, &["config", "gc.auto", "0"]);
+    fs::write(tmp.join("doc.md"), "Date: OLD\n").unwrap();
+    fs::write(tmp.join("x.txt"), "x\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "chore: base"]);
+    let base_oid = run_git(&tmp, &["rev-parse", "HEAD"]);
+
+    let run_a = encode_run_id(1_712_000_060_030, [12u8; 10]).unwrap();
+    let msg = format!("feat: our change\n\nAgent-Run: {run_a}");
+
+    // 先合入的另一个 PR 吸收同一行改动，并多带一个文件
+    run_git(&tmp, &["checkout", "-b", "other"]);
+    fs::write(tmp.join("doc.md"), "Date: NEW\n").unwrap();
+    fs::write(tmp.join("m.txt"), "m\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", "docs: bump date"]);
+    run_git(&tmp, &["checkout", "main"]);
+    run_git(&tmp, &["merge", "--ff-only", "other"]);
+    let main_tip = run_git(&tmp, &["rev-parse", "HEAD"]);
+
+    // 原提交：同一行改成相同值，并新增一个文件
+    run_git(&tmp, &["checkout", "-b", "pr-orig", &base_oid]);
+    fs::write(tmp.join("doc.md"), "Date: NEW\n").unwrap();
+    fs::write(tmp.join("y.txt"), "y\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg]);
+    let pr_commits = read_git_commits(&tmp, &format!("{base_oid}..pr-orig")).unwrap();
+
+    // 落地提交：少了已被吸收的那一处，多一个文件。复放结果树不在对象库中，
+    // `git merge-tree --write-tree` 必须写入新对象。
+    run_git(&tmp, &["checkout", "-b", "pr-landed", &main_tip]);
+    fs::write(tmp.join("y.txt"), "y\n").unwrap();
+    fs::write(tmp.join("z.txt"), "z\n").unwrap();
+    run_git(&tmp, &["add", "."]);
+    run_git(&tmp, &["commit", "-m", &msg]);
+    let main_commits = read_git_commits(&tmp, &format!("{main_tip}..pr-landed")).unwrap();
+
+    assert_eq!(pr_commits.len(), 1);
+    assert_eq!(main_commits.len(), 1);
+    assert_ne!(pr_commits[0].patch_id, main_commits[0].patch_id);
+
+    if !git_merge_tree_replay_supported(&tmp) {
+        eprintln!("skip: git merge-tree lacks --write-tree/--merge-base");
+        return;
+    }
+
+    // 复放在对象库可写时不成立（树不同），先确认这个前提
+    assert_eq!(
+        verify_rebased_replay(&tmp, &pr_commits[0].oid, &main_commits[0].oid).verdict,
+        ReplayVerdict::TreeMismatch
+    );
+
+    let original_parent = run_git(&tmp, &["rev-parse", &format!("{}^", pr_commits[0].oid)]);
+    let landed_parent = run_git(&tmp, &["rev-parse", &format!("{}^", main_commits[0].oid)]);
+    if !break_result_tree_object(&tmp, &pr_commits[0].oid, &original_parent, &landed_parent) {
+        let _ = fs::remove_dir_all(&tmp);
+        eprintln!("skip: git still completed the replay after the object store was broken");
+        return;
+    }
+
+    let outcome = verify_rebased_replay(&tmp, &pr_commits[0].oid, &main_commits[0].oid);
+    let ReplayVerdict::Unavailable(unavailable) = outcome.verdict else {
+        panic!("运行期失败必须归为 Unavailable: {:?}", outcome.verdict);
+    };
+    assert!(
+        matches!(
+            unavailable,
+            ReplayUnavailable::MergeTreeFailed { exit_code: Some(_) }
+        ),
+        "真实对象写入失败必须归为运行期失败: {unavailable:?}"
+    );
+    let diagnostic = outcome
+        .diagnostic
+        .clone()
+        .expect("Git 原始错误文本留在本地诊断");
+    assert!(!diagnostic.trim().is_empty());
+
+    let mappings =
+        map_rebased_commits_with_replay(&pr_commits, &main_commits, |original, landed| {
+            verify_rebased_replay(&tmp, &original.oid, &landed.oid).verdict
+        });
+    assert_eq!(mappings[0].main_oid, None);
+    let reason = mappings[0].unresolved_reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        format!(
+            "patch_id_mismatch: same position/message has different diff (replay unavailable: {})",
+            unavailable.reason()
+        )
+    );
+    // 公共记录不得含本机路径或 Git 原始错误文本
+    assert!(!reason.contains(&tmp.to_string_lossy().to_string()));
+    assert!(!reason.contains("objects"), "{reason}");
+    assert!(!reason.contains("fatal"), "{reason}");
+    for line in diagnostic.lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            assert!(
+                !reason.contains(line),
+                "记录不得包含 Git 原始错误行: {line}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 /// 门槛 3C：真实 CLI 输出形态（含 UTF-8 BOM、Codex error 项与 Claude Code 会话转录）

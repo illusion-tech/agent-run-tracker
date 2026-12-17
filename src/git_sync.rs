@@ -10,6 +10,7 @@
 //! 3. 变基会丢弃已被新基底吸收的改动块，落地提交的补丁因此少一块，`patch-id` 随之改变。
 //!    此时改用复放取证：以原提交的父提交为合并基，把原提交重放到落地提交的父提交上，
 //!    结果树与落地提交的树相同即认定两端是同一变更。复放不成立或无法完成同样失败关闭。
+//!    公共记录只写稳定的失败分类与必要退出码，Git 原始错误文本只用于本地诊断。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -36,19 +37,68 @@ pub enum ReplayVerdict {
     /// 复放有冲突（`git merge-tree --write-tree` 退出码 1）。
     Conflict,
     /// 复放无法完成：Git 能力不足、父提交或对象取不到，或 git 调用失败。
-    Unavailable(String),
+    Unavailable(ReplayUnavailable),
     /// 未尝试复放，只按 `patch-id` 判定。
     NotAttempted,
+}
+
+/// 复放无法完成的稳定分类。
+///
+/// 只有分类与必要退出码可以进公共记录。Git 的原始错误文本可能含本机绝对路径，
+/// 只放进 [`ReplayOutcome::diagnostic`] 供本地诊断，绝不写入任何记录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayUnavailable {
+    /// 本机 `git merge-tree` 缺 `--write-tree`（Git 2.38）或 `--merge-base`（Git 2.40）。
+    MergeTreeUnsupported,
+    /// 原提交的父提交解析不到。
+    OriginalParentMissing,
+    /// 落地提交的父提交解析不到。
+    LandedParentMissing,
+    /// 落地提交的树解析不到。
+    LandedTreeMissing,
+    /// `git merge-tree` 进程未能启动。
+    MergeTreeNotStarted,
+    /// `git merge-tree` 以非 0/1 的退出码结束（对象写入失败等）。
+    MergeTreeFailed { exit_code: Option<i32> },
+}
+
+impl ReplayUnavailable {
+    /// 写进 `unresolved_reason` 的稳定说明：只含分类与必要退出码，不含路径或 Git 原文。
+    pub fn reason(&self) -> String {
+        match self {
+            Self::MergeTreeUnsupported => {
+                "git merge-tree lacks --write-tree/--merge-base (Git 2.40 or newer required)"
+                    .to_string()
+            }
+            Self::OriginalParentMissing => {
+                "original commit parent could not be resolved".to_string()
+            }
+            Self::LandedParentMissing => "landed commit parent could not be resolved".to_string(),
+            Self::LandedTreeMissing => "landed commit tree could not be resolved".to_string(),
+            Self::MergeTreeNotStarted => "git merge-tree could not be started".to_string(),
+            Self::MergeTreeFailed {
+                exit_code: Some(code),
+            } => format!("git merge-tree failed with exit code {code}"),
+            Self::MergeTreeFailed { exit_code: None } => {
+                "git merge-tree was terminated by a signal".to_string()
+            }
+        }
+    }
+}
+
+/// 一次复放取证的判定与本地诊断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayOutcome {
+    /// 判定结果，可直接进入记录。
+    pub verdict: ReplayVerdict,
+    /// Git 的原始错误文本，可能含本机绝对路径；只用于本地诊断。
+    pub diagnostic: Option<String>,
 }
 
 const PATCH_ID_MISMATCH: &str = "patch_id_mismatch: same position/message has different diff";
 const REPLAY_TREE_MISMATCH: &str = "replay_tree_mismatch: replaying the original commit onto the landed parent yields a different tree";
 const REPLAY_CONFLICT: &str =
     "replay_conflict: replaying the original commit onto the landed parent conflicts";
-
-/// 本机 `git merge-tree` 能力不足时的说明：缺 `--write-tree`（Git 2.38）或 `--merge-base`（Git 2.40）。
-pub const REPLAY_UNSUPPORTED: &str =
-    "git merge-tree lacks --write-tree/--merge-base (Git 2.40 or newer required)";
 
 /// 从提交消息末尾提取 `Agent-Run:` trailer 值（若存在）。
 pub fn extract_agent_run_trailer(message: &str) -> Option<String> {
@@ -178,9 +228,11 @@ where
                         mapping.unresolved_reason = Some(REPLAY_CONFLICT.to_string());
                         return mapping;
                     }
-                    ReplayVerdict::Unavailable(detail) => {
+                    ReplayVerdict::Unavailable(reason) => {
+                        // 只写稳定分类与必要退出码，Git 原始错误文本留在本地诊断里。
                         mapping.unresolved_reason = Some(format!(
-                            "{PATCH_ID_MISMATCH} (replay unavailable: {detail})"
+                            "{PATCH_ID_MISMATCH} (replay unavailable: {})",
+                            reason.reason()
                         ));
                         return mapping;
                     }
@@ -332,19 +384,22 @@ pub fn git_merge_tree_replay_supported(repo_dir: &Path) -> bool {
 /// 合并基必须显式指定：git 自动取的是整个 PR 的分叉点，多提交 PR 会得到不同的树。
 /// `git merge-tree --write-tree` 只把结果树写进对象库，不改引用、索引与工作区。冲突时
 /// 退出码为 1 且首行仍输出树 OID，因此必须先判退出码再比对树。
-pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str) -> ReplayVerdict {
+///
+/// Git 的原始错误文本只放进 [`ReplayOutcome::diagnostic`]，判定与记录只用
+/// [`ReplayUnavailable`] 的稳定分类与退出码。
+pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str) -> ReplayOutcome {
+    let unavailable = |reason: ReplayUnavailable| ReplayOutcome {
+        verdict: ReplayVerdict::Unavailable(reason),
+        diagnostic: None,
+    };
     let Some(original_parent) = resolve_rev(repo_dir, &format!("{original_oid}^")) else {
-        return ReplayVerdict::Unavailable(
-            "parent of the original commit is unavailable".to_string(),
-        );
+        return unavailable(ReplayUnavailable::OriginalParentMissing);
     };
     let Some(main_parent) = resolve_rev(repo_dir, &format!("{main_oid}^")) else {
-        return ReplayVerdict::Unavailable(
-            "parent of the landed commit is unavailable".to_string(),
-        );
+        return unavailable(ReplayUnavailable::LandedParentMissing);
     };
     let Some(landed_tree) = resolve_rev(repo_dir, &format!("{main_oid}^{{tree}}")) else {
-        return ReplayVerdict::Unavailable("tree of the landed commit is unavailable".to_string());
+        return unavailable(ReplayUnavailable::LandedTreeMissing);
     };
 
     let out = Command::new("git")
@@ -358,7 +413,10 @@ pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str
     let out = match out {
         Ok(out) => out,
         Err(err) => {
-            return ReplayVerdict::Unavailable(format!("无法执行 git merge-tree: {err}"));
+            return ReplayOutcome {
+                verdict: ReplayVerdict::Unavailable(ReplayUnavailable::MergeTreeNotStarted),
+                diagnostic: Some(err.to_string()),
+            };
         }
     };
 
@@ -366,17 +424,22 @@ pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str
         Some(0) => {
             let tree = String::from_utf8_lossy(&out.stdout);
             let tree = tree.lines().next().unwrap_or_default().trim();
-            if tree.eq_ignore_ascii_case(landed_tree.as_str()) {
-                ReplayVerdict::Matched
-            } else {
-                ReplayVerdict::TreeMismatch
+            ReplayOutcome {
+                verdict: if tree.eq_ignore_ascii_case(landed_tree.as_str()) {
+                    ReplayVerdict::Matched
+                } else {
+                    ReplayVerdict::TreeMismatch
+                },
+                diagnostic: None,
             }
         }
-        Some(1) => ReplayVerdict::Conflict,
-        _ => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let detail = stderr.lines().next().unwrap_or_default().trim();
-            ReplayVerdict::Unavailable(format!("git merge-tree 失败: {detail}"))
-        }
+        Some(1) => ReplayOutcome {
+            verdict: ReplayVerdict::Conflict,
+            diagnostic: None,
+        },
+        exit_code => ReplayOutcome {
+            verdict: ReplayVerdict::Unavailable(ReplayUnavailable::MergeTreeFailed { exit_code }),
+            diagnostic: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        },
     }
 }

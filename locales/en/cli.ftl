@@ -41,6 +41,7 @@ sync-links = { $mode }  added={ $added } duplicates={ $duplicates } preview={ $p
 sync-pr = Synced PR #{ $pr }: { $resolved }/{ $total } commits mapped, review_rework_rounds={ $rounds } -> { $path }
 sync-pr-replay = Replay verification: { $matched }/{ $attempted } commits confirmed as the same change by rebased replay
 sync-pr-replay-unavailable = Replay verification unavailable for { $count } commits ({ $reason }); patch-id judgment only, they stay unresolved
+sync-pr-replay-failed = Replay could not be completed for { $count } commits (Git execution failed or objects are missing); patch-id judgment only, they stay unresolved
 sync-task = Synced task { $task } ({ $status }) -> { $path }
 rebuilt = Rebuilt SQLite cache ({ $count } events) -> { $path }
 publish-unchanged = Nothing to publish: { $unit } is already in { $base }

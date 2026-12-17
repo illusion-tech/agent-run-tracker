@@ -1239,3 +1239,176 @@ fn sync_pr_replay_recovers_a_hunk_already_on_main() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// 让 `git merge-tree --write-tree` 真实失败：先算出复放结果树，再把该松散对象换成
+/// 同名目录，git 再次复放即以非 0/1 退出码结束，错误文本含本机对象库路径。
+/// 返回是否成功制造；复放仍能完成时返回 false，由调用方跳过。
+fn break_result_tree_object(
+    repo: &Path,
+    original: &str,
+    original_parent: &str,
+    landed_parent: &str,
+) -> bool {
+    let merge_tree = || {
+        std::process::Command::new("git")
+            .current_dir(repo)
+            .arg("merge-tree")
+            .arg("--write-tree")
+            .arg(format!("--merge-base={original_parent}"))
+            .arg(landed_parent)
+            .arg(original)
+            .output()
+            .expect("spawn git merge-tree")
+    };
+    let first = merge_tree();
+    if first.status.code() != Some(0) {
+        return false;
+    }
+    let tree = String::from_utf8_lossy(&first.stdout);
+    let tree = tree.lines().next().unwrap_or_default().trim().to_string();
+    if tree.len() < 3 {
+        return false;
+    }
+    let (fanout, rest) = tree.split_at(2);
+    let object = repo.join(".git/objects").join(fanout).join(rest);
+    if object.is_file() {
+        fs::remove_file(&object).unwrap();
+    }
+    fs::create_dir_all(&object).unwrap();
+    !matches!(merge_tree().status.code(), Some(0) | Some(1))
+}
+
+/// 对象库故障使 `git merge-tree` 真实失败：公共 PR 记录只写稳定分类与退出码，
+/// Git 原始错误文本（含本机绝对路径）只写本地诊断；`replay.unavailable` 计入该失败。
+#[test]
+fn sync_pr_replay_runtime_failure_counts_unavailable_and_keeps_paths_local() {
+    let root = temp_dir("pr-replay-broken-object");
+    init_git(&root);
+    run_git(&root, &["config", "gc.auto", "0"]);
+    fs::write(root.join("doc.md"), "Date: OLD\n").unwrap();
+    run_git(&root, &["add", "doc.md"]);
+    run_git(&root, &["commit", "-m", "chore: doc"]);
+    let base_oid = run_git(&root, &["rev-parse", "HEAD"]);
+
+    // 先合入的另一个 PR 吸收同一行改动，并多带一个文件
+    run_git(&root, &["checkout", "-b", "other"]);
+    fs::write(root.join("doc.md"), "Date: NEW\n").unwrap();
+    fs::write(root.join("m.txt"), "m\n").unwrap();
+    run_git(&root, &["add", "doc.md", "m.txt"]);
+    run_git(&root, &["commit", "-m", "docs: bump date"]);
+    run_git(&root, &["checkout", "main"]);
+    run_git(&root, &["merge", "--ff-only", "other"]);
+    let main_tip = run_git(&root, &["rev-parse", "HEAD"]);
+
+    // 原提交：同一行改成相同值，并新增一个文件
+    run_git(&root, &["checkout", "-b", "pr-orig", &base_oid]);
+    fs::write(root.join("doc.md"), "Date: NEW\n").unwrap();
+    fs::write(root.join("y.txt"), "y\n").unwrap();
+    run_git(&root, &["add", "doc.md", "y.txt"]);
+    run_git(&root, &["commit", "-m", "feat: our change"]);
+
+    // 落地提交：少了已被吸收的那一处，多一个文件。复放结果树不在对象库中，
+    // `git merge-tree --write-tree` 必须写入新对象。
+    run_git(&root, &["checkout", "-b", "pr-landed", &main_tip]);
+    fs::write(root.join("y.txt"), "y\n").unwrap();
+    fs::write(root.join("z.txt"), "z\n").unwrap();
+    run_git(&root, &["add", "y.txt", "z.txt"]);
+    run_git(&root, &["commit", "-m", "feat: our change"]);
+
+    let original = run_git(&root, &["rev-parse", "pr-orig"]);
+    let landed = run_git(&root, &["rev-parse", "pr-landed"]);
+    let original_parent = run_git(&root, &["rev-parse", &format!("{original}^")]);
+    let landed_parent = run_git(&root, &["rev-parse", &format!("{landed}^")]);
+
+    if !break_result_tree_object(&root, &original, &original_parent, &landed_parent) {
+        fs::remove_dir_all(&root).unwrap();
+        eprintln!("skip: git still completed the replay after the object store was broken");
+        return;
+    }
+
+    let pr_range = format!("{base_oid}..pr-orig");
+    let main_range = format!("{main_tip}..pr-landed");
+    let json_args = [
+        "--json",
+        "sync",
+        "pr",
+        "--pr",
+        "118",
+        "--pr-range",
+        pr_range.as_str(),
+        "--main-range",
+        main_range.as_str(),
+        "--task",
+        "gh:illusion-tech/demo#118",
+    ];
+    let out = command_in(&root, "demo", &json_args);
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    if result["replay"]["supported"] != Value::Bool(true) {
+        fs::remove_dir_all(&root).unwrap();
+        eprintln!("skip: git merge-tree lacks --write-tree/--merge-base");
+        return;
+    }
+
+    // 运行期失败必须计入 unavailable，且与“复放完成但结果不匹配”可区分
+    assert_eq!(result["total_commits"], 1);
+    assert_eq!(result["resolved"], 0);
+    assert_eq!(result["replay"]["attempted"], 1);
+    assert_eq!(result["replay"]["matched"], 0);
+    assert_eq!(result["replay"]["unavailable"], 1);
+
+    let record_text = fs::read_to_string(root.join(result["path"].as_str().unwrap())).unwrap();
+    let record: Value = serde_json::from_str(&record_text).unwrap();
+    let mapping = &record["commit_mappings"][0];
+    assert!(mapping["main_oid"].is_null());
+    let reason = mapping["unresolved_reason"].as_str().unwrap();
+    assert!(reason.starts_with("patch_id_mismatch"), "{reason}");
+    assert!(
+        reason.contains("replay unavailable: git merge-tree failed with exit code"),
+        "{reason}"
+    );
+
+    // 公共记录不得含本机绝对路径或 Git 原始错误文本
+    let root_path = root.to_string_lossy().to_string();
+    let mappings_text = record["commit_mappings"].to_string();
+    for text in [reason, mappings_text.as_str()] {
+        assert!(!text.contains(&root_path), "公共记录含本机路径: {text}");
+        assert!(!text.contains("objects"), "公共记录含对象库路径: {text}");
+        assert!(
+            !text.contains("fatal"),
+            "公共记录含 Git 原始错误文本: {text}"
+        );
+    }
+
+    // 原始错误文本只写本地诊断
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("could not be completed"), "{stderr}");
+
+    // 文本分支不得把运行期失败解释成 Git 版本不支持
+    let text_args = [
+        "sync",
+        "pr",
+        "--pr",
+        "118",
+        "--pr-range",
+        pr_range.as_str(),
+        "--main-range",
+        main_range.as_str(),
+        "--task",
+        "gh:illusion-tech/demo#118",
+    ];
+    let text_out = command_in(&root, "demo", &text_args);
+    assert!(text_out.status.success(), "{text_out:?}");
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        stdout.contains("Replay could not be completed for 1 commits"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("lacks --write-tree"),
+        "运行期失败不得被解释为 Git 版本不支持: {stdout}"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
