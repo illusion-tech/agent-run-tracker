@@ -4,7 +4,7 @@ use rusqlite::params;
 
 use super::TelemetryDb;
 use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage};
-use crate::coverage::{ApiReading, Cost, CostShare, Row as CoverageRow};
+use crate::coverage::{ApiReading, Cost, CostShare, Row as CoverageRow, Scope};
 use crate::model::{self, ModelId};
 use crate::schema::{NormalizedUsage, has_declared_usage_gap};
 use crate::usage::{self, Bounds};
@@ -145,20 +145,29 @@ impl TelemetryDb {
                     unit: request_id.clone(),
                     ms,
                 });
+                // Ingestion already enforces native record ownership and replay
+                // deduplication. Only a named, individual delta can be separated
+                // from descendant usage even when its scope is run_tree.
+                let request_delta = names_request
+                    && kind == RecordKind::Request
+                    && metric_mode == "delta"
+                    && !missing_baseline;
                 Ok(Measurement {
                     request_id,
-                    splittable: names_request
-                        && kind == RecordKind::Request
-                        && scope == "run_self"
-                        && metric_mode == "delta"
-                        && !missing_baseline,
+                    splittable: request_delta && scope == "run_self",
                     model,
                     effort,
                     kind,
                     has_latency: request_latency_ms.is_some(),
                     missing_baseline,
                     row: CoverageRow {
-                        tree,
+                        scope: if !tree {
+                            Scope::Direct
+                        } else if request_delta {
+                            Scope::SubagentRequest
+                        } else {
+                            Scope::Subtree
+                        },
                         usage: Some(usage),
                         cost: Some(cost),
                         api,

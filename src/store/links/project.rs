@@ -62,7 +62,7 @@ impl Evidence {
                     );
                     let bounds = m.row.usage.unwrap_or_default();
                     let amount = Amount::from_bounds(bounds);
-                    let reason = if m.row.tree {
+                    let reason = if m.row.scope.is_tree() {
                         Some("tree_scope")
                     } else if m.kind == RecordKind::Snapshot {
                         Some("indivisible_counter")
@@ -88,7 +88,7 @@ impl Evidence {
                             Unit {
                                 candidate,
                                 bounds,
-                                tree: m.row.tree,
+                                tree: m.row.scope.is_tree(),
                             },
                         )
                         .is_some()

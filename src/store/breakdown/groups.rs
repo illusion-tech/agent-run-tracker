@@ -1,16 +1,17 @@
-//! Only disjoint, direct records can be assigned. Tree records contribute
-//! through coverage to the denominator, never as a second set of charges.
+//! Only direct records can be assigned to groups. Individually identified
+//! subagent requests also prove a lower bound on unassigned usage.
 
 use std::collections::{BTreeMap, HashMap};
 
 use super::{Amount, By, Distribution, Evidence, Group, RecordKind, timing::Wall};
+use crate::coverage::Scope;
 use crate::store::{
     details::{ModelKey, RunInfo},
     measurements::Measurement,
 };
 use crate::usage::{Bounds, FIELDS};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Sum(Option<Bounds>);
 
 impl Sum {
@@ -28,6 +29,7 @@ pub(super) struct Observations<'a> {
     direct: HashMap<&'a str, Sum>,
     models: BTreeMap<ModelKey, (usize, Sum)>,
     tree: bool,
+    subagent: Sum,
     limits: [u64; FIELDS],
 }
 
@@ -47,8 +49,11 @@ impl<'a> Observations<'a> {
             let high = bounds.exact[i].max(bounds.lower[i]).unwrap_or(0);
             *limit = limit.checked_add(high).ok_or("Token 字段求和溢出")?;
         }
-        if record.row.tree {
+        if record.row.scope.is_tree() {
             self.tree = true;
+            if record.row.scope == Scope::SubagentRequest {
+                self.subagent.add(bounds);
+            }
             return Ok(());
         }
         let direct = if run.missing_usage {
@@ -86,6 +91,10 @@ impl<'a> Observations<'a> {
             "tree_scope"
         });
         let mut result = BTreeMap::new();
+        let split_with_subagents = || Split {
+            unassigned: self.subagent,
+            ..Split::default()
+        };
         for (dim, name) in [
             (By::Role, "role"),
             (By::Harness, "harness"),
@@ -113,7 +122,7 @@ impl<'a> Observations<'a> {
                     sum.add(Bounds::default());
                 }
             }
-            let mut split = Split::default();
+            let mut split = split_with_subagents();
             for (key, (count, wall, sum)) in keys {
                 let evidence = Evidence::Runs {
                     runs: count,
@@ -125,7 +134,7 @@ impl<'a> Observations<'a> {
             result.insert(name, split.finish(total, runs.is_empty(), tree_reason));
         }
         if matches!(by, By::Model | By::All) {
-            let mut split = Split::default();
+            let mut split = split_with_subagents();
             for (key, (records, sum)) in self.models {
                 let named_request = key.attributable();
                 let evidence = Evidence::Model {
@@ -176,9 +185,8 @@ impl Split {
     ) -> Distribution {
         let assigned = self.assigned.amount();
         let unassigned = self.unassigned.amount();
-        // Subtract only exact values. For partial evidence the *direct*
-        // unassignable records, never a difference of lower bounds, prove
-        // the lower bound on the unassigned amount.
+        // Subtract only exact values. With partial evidence, count disjoint
+        // unassignable records without taking a difference of lower bounds.
         let exact = total.and_then(|total| {
             let known = if self.assigned.0.is_some() {
                 assigned.tokens?

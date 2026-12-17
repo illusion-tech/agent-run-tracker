@@ -13,6 +13,9 @@ are described on their GitHub Release pages.
   output, including existing diagnostic strings, stay language independent.
 - On Unix, `art run start` and `art run status` now find the correct active
   Run when the Git metadata directory has a non-UTF-8 name (#22).
+- Count distinct Claude Code subagent and child Run requests once each in
+  observed tokens and estimated cost. Missing calls still leave the full
+  totals unknown (#112).
 
 ## 0.7.0
 

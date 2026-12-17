@@ -1,10 +1,8 @@
 //! Report coverage: how the usage records of a Task add up.
 //!
-//! Each Run states usage of two kinds. Its own usage comes from `run_self`
-//! records. Its tree usage comes from `run_tree` records together with its
-//! `run_self` records, which report disjoint usage. A tree record may
-//! cover some descendants and miss others, so the two kinds are
-//! alternatives, not parts.
+//! Direct records and individually identified subagent request deltas add
+//! to the children's requests. A `run_tree` summary may cover some
+//! descendants and miss others.
 //!
 //! Coverage proves an exact value only where it holds whatever the records
 //! describe; it never compares the times of records. When several
@@ -13,10 +11,9 @@
 //! every legal interpretation exceeds, and the complete value is known only
 //! when one description is complete on its own:
 //!
-//! - **Runs.** Without tree records, a Run is its own usage plus its
-//!   children. With tree records and no usage recorded below it, it is its
-//!   tree usage. With usage recorded below, the two are alternatives, with
-//!   `partial_subtree_coverage`.
+//! - **Runs.** Add the Run's independent usage in either case. When both
+//!   a subtree summary and descendant usage are present, take the larger
+//!   lower bound of the two and flag `partial_subtree_coverage`.
 //! - Every Run is checked against the constraints that hold for every
 //!   source ([`Semantics::ANY`]): an exact value below a proven lower bound
 //!   is withdrawn, with `coverage_bounds_conflict`.
@@ -139,10 +136,25 @@ pub(crate) struct ApiDuration {
     pub exact: Option<u64>,
 }
 
+/// Scope for attribution and for token/cost coverage. Both tree variants
+/// stay out of the Run's direct groups, but only a summary can cover children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Direct,
+    SubagentRequest,
+    Subtree,
+}
+
+impl Scope {
+    pub fn is_tree(self) -> bool {
+        self != Self::Direct
+    }
+}
+
 /// One projected row, as coverage reads it.
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
-    pub tree: bool,
+    pub scope: Scope,
     /// `None` when the row is no evidence about tokens.
     pub usage: Option<Bounds>,
     /// `None` when the row has no cost to state.
@@ -266,16 +278,18 @@ const COST: View<Cost> = View { of: Records::cost };
 /// The usage records of one Run.
 #[derive(Default)]
 pub(crate) struct RunUsage {
-    /// `run_self` records.
-    own: Records,
-    /// `run_tree` records, which report usage disjoint from the `run_self`
-    /// records of the same Run.
+    /// Disjoint evidence. Sum each scope separately to preserve the order
+    /// of floating-point cost additions within a Run.
+    direct: Records,
+    subagent: Records,
+    /// Records which may also describe descendants.
     tree: Records,
     api: Vec<(ApiReading, bool)>,
 }
 
 /// One measure of one Run as its records state it.
 struct Described<M> {
+    /// Direct usage and independent subagent requests.
     own: Option<M>,
     /// `None` when no record states the tree.
     tree: Option<M>,
@@ -285,12 +299,12 @@ impl RunUsage {
     /// Record one projected row.
     pub fn push(&mut self, mut row: Row) {
         if let Some(api) = row.api.take() {
-            self.api.push((api, row.tree));
+            self.api.push((api, row.scope.is_tree()));
         }
-        let records = if row.tree {
-            &mut self.tree
-        } else {
-            &mut self.own
+        let records = match row.scope {
+            Scope::Direct => &mut self.direct,
+            Scope::SubagentRequest => &mut self.subagent,
+            Scope::Subtree => &mut self.tree,
         };
         records.push(row.usage, row.cost);
         records.shares.extend(row.cost_share);
@@ -298,19 +312,17 @@ impl RunUsage {
 
     /// Whether the Run has evidence about tokens.
     fn has_usage(&self) -> bool {
-        let described = self.describe(TOKENS);
-        described.own.is_some() || described.tree.is_some()
+        !self.direct.usage.is_empty() || !self.subagent.usage.is_empty() || self.covers_tree()
     }
 
     /// Whether the Run states the tokens of its tree.
     fn covers_tree(&self) -> bool {
-        self.describe(TOKENS).tree.is_some()
+        !self.tree.usage.is_empty()
     }
 
-    /// One measure of the Run: its own usage, and its tree usage when some
-    /// record states it.
+    /// Independent records contribute in both interpretations of a summary.
     fn describe<M: Measure>(&self, view: View<M>) -> Described<M> {
-        let own = (view.of)(&self.own);
+        let own = add((view.of)(&self.direct), (view.of)(&self.subagent));
         let tree_records = (view.of)(&self.tree);
         Described {
             own,
@@ -582,10 +594,8 @@ struct Subtree {
     cost: Option<Cost>,
 }
 
-/// Weigh the descriptions of one measure of a Run: its own usage plus its
-/// children, and its tree usage. Without tree records the first stands;
-/// with tree records and nothing recorded below, the tree usage; with
-/// both, they are alternatives.
+/// Compare independent usage plus children with independent usage plus
+/// a possible subtree summary. Only the last two terms can overlap.
 fn weigh<M: Measure>(
     id: &str,
     own: Option<M>,
@@ -814,7 +824,7 @@ mod tests {
 
     fn row(tree: bool, usage: Bounds) -> Row {
         Row {
-            tree,
+            scope: if tree { Scope::Subtree } else { Scope::Direct },
             usage: Some(usage),
             cost: None,
             api: None,
@@ -915,6 +925,32 @@ mod tests {
             &HashMap::from([("p", of(vec![at(false, (10, 2)), at(true, (4, 3))]))]),
         );
         assert_eq!(io(&alone), ((Some(14), Some(5)), (Some(14), Some(5))));
+    }
+
+    #[test]
+    fn a_subagent_delta_counts_with_either_side_of_a_subtree_overlap() {
+        let mut request = at(true, (2, 1));
+        request.scope = Scope::SubagentRequest;
+        request.cost = Some(Cost::stated(0.25, Some(0.25)));
+        let mut summary = at(true, (5, 1));
+        summary.cost = Some(Cost::stated(0.5, Some(0.5)));
+        let mut child = at(false, (1, 2));
+        child.cost = Some(Cost::stated(0.75, Some(0.75)));
+
+        let empty_child = family(of(vec![request.clone()]), RunUsage::default());
+        assert!(empty_child.has_unmeasured_runs);
+
+        let independent = family(of(vec![request.clone()]), of(vec![child.clone()]));
+        assert_eq!(independent.token_runs, ["p", "c"]);
+        assert_eq!(io(&independent), ((Some(3), Some(3)), (Some(3), Some(3))));
+        assert_eq!(independent.cost, Some(Cost::stated(1.0, Some(1.0))));
+        assert!(independent.warnings.is_empty());
+
+        let mixed = family(of(vec![request, summary]), of(vec![child]));
+        assert_eq!(mixed.token_runs, ["p"]);
+        assert_eq!(io(&mixed), ((Some(7), Some(3)), (None, None)));
+        assert_eq!(mixed.cost, Some(Cost::stated(1.0, None)));
+        assert!(warned(&mixed, "partial_subtree_coverage"));
     }
 
     #[test]

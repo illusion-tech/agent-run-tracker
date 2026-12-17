@@ -753,7 +753,9 @@ return the same object. There is no per-Run list or raw transcript here.
   support assignment. Snapshot and summary labels carry no token claim.
   Two snapshots of 9,000 and 1,000 can give an exact 90%/10% role split
   while leaving all 10,000 unattributed by model. There is no allocation of
-  Run wall time to models. Tree records can overlap descendants.
+  Run wall time to models. Independent subagent request deltas count toward
+  the work item and can prove `observed_unattributed_tokens` (`tree_scope`).
+  A tree summary that may cover a child still requires an overlap check.
 - `pr_rework` keeps the PR counts and observed rounds defined above, even
   with no Runs. Check the provenance of historical zero counts before
   interpreting them. Without explicit evidence, `rework_retry_evidence`
@@ -979,11 +981,13 @@ merge, task closure, or PR round count alone supplies no independent verdict.
   projection and tree coverage as Task. Include failures, cancellations,
   retries, work on abandoned items, work after acceptance before cutoff,
   unfinished work and uncommitted reviews. A Run shared inside a group
-  counts once. An indivisible Run or overlapping subtree shared between
-  groups enters `cross_group` and the whole cohort once. It contributes to
-  no exact group total. A component touching another queue or predating
-  entry appears only as `outside` exposure. ART never prorates a Run.
-  An empty child under a tree reading does not by itself weaken that
+  counts once. A Run with tree records and its descendants stay together
+  for group assignment, even when their request deltas add. A Run or tree
+  spanning groups enters `cross_group` and the whole cohort once. It
+  contributes to no exact group total. A component touching another queue
+  or predating entry appears only as `outside` exposure. ART never prorates
+  a Run.
+  An empty child under a subtree summary does not by itself weaken that
   reading. Explicit usage gaps, overlapping descendant measurements and
   Runs without any covering evidence can still prevent an exact total.
 - `per_accepted` preserves numerator and denominator. Divide the whole
@@ -1073,9 +1077,10 @@ proven values from lower bounds. The latter is absent if identical. Pretty
 marks a lower bound with `≥` and Compact uses an `observed_` prefix. Missing
 values stay unknown. Model groups distinguish requests from snapshots and
 summaries. A model name on a snapshot alone cannot establish the model's
-token use. Tree records may overlap other Runs. For work item totals, all
-warnings or a single complete snapshot use `report task` JSON from the
-start. Each new invocation reads the current files again.
+token use. `tree_records` includes individual subagent requests as well as
+summaries that may overlap descendants. For work item totals, all warnings
+or a single complete snapshot use `report task` JSON from the start. Each
+new invocation reads the current files again.
 
 ### Work items
 

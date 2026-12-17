@@ -86,9 +86,9 @@ private source. Only the selected deltas enter JSONL. SQLite can rebuild them
 without the private session prefix. The temporary `run_coverage` view combines
 run declarations with distinct request and tool gaps for all reports.
 
-- **Own usage and tree usage.** A Run's own usage comes from its `run_self` records. Its tree usage adds the disjoint `run_tree` records. A summary may overlap descendant usage. A distinct subagent request still contributes its own delta. The current aggregation in `coverage.rs` applies the same conservative comparison to both kinds of evidence (see [Coverage precision checks](#coverage-precision-checks)).
+- **Scope and coverage.** A Run contributes its `run_self` records and independent subagent requests. A `run_tree` record qualifies as an independent request when its decoded native key names one request or attempt, its kind is `request`, its metric mode is `delta` and it has no missing baseline. Ingestion already handles record ownership and replay. Other `run_tree` records may cover descendants. See [Coverage precision checks](#coverage-precision-checks).
   - **Alternative descriptions.** Coverage treats descriptions that may refer to the same usage as alternatives. It takes the largest of their individual lower bounds for each field. Every legal interpretation must meet or exceed this value. An exact value requires a description that is complete on its own. A summary of zero cannot lower the bound. Coverage does not use record timestamps to decide which usage a summary includes.
-  - **Runs.** Without tree records, a Run contributes its own usage plus its children. With tree records and no usage below the Run, it contributes its tree usage. When both are present, the report compares tree usage with own usage plus the children, retaining the higher lower bound per field. This can produce `partial_subtree_coverage` and lose precision for distinct requests.
+  - **Runs.** Add independent usage to the sum of the children. If a subtree summary could cover children, add the independent usage only once and take the larger of the summary and the children's lower bounds per field. Overlap can produce `partial_subtree_coverage` and leaves the complete value unknown. Without evidence below the Run, the summary stands on its own alongside independent usage.
   - A Run that declares missing usage records, or holds records of a retired source (section 6.7), leaves every field of its tree unknown.
   - Every Run is checked against the constraints that hold for every source. An exact value below a proven lower bound, which tree records and child records of different sources can produce together, is withdrawn, with `coverage_bounds_conflict`.
   - **Each metric by its own evidence.** Tokens and cost follow the same rules, each by its own records: a record that states no cost neither covers nor hides a cost, so a token summary never erases the cost of a child.
@@ -169,26 +169,25 @@ replay in the same Run and rejects the same identity in another Run with
 `transcript_unrecorded_calls` and `otel_delivery_unconfirmed` still leave
 exact totals and the full request count unknown.
 
-The current report counts the requests individually but compares subagent
-and descendant usage as alternatives. All ten generated parent/child cases
-understate both token bounds. Each cell gives the proven minimum followed
-by the observed amount.
+All ten generated parent/child cases now match the independently computed
+lower bounds, with no overlap warning. The regression requires equality
+for every case, including a missing price and a stated zero.
 
-| Sample | Cases | Input tokens | Output tokens | Observed cost in USD |
+| Sample | Cases | Observed input | Observed output | Observed cost in USD |
 | --- | ---: | --- | --- | --- |
-| Transcript with a separate root | 3 | 7 → 6, 8 → 6, 9 → 7 | 10 → 9 each | Absent |
-| Transcript with matching or different input categories | 2 | 2 → 1 each | 2 → 1 each | Absent |
-| OTLP with zero or one stated price | 3 | 3 → 2 each | 3 → 2 each | Absent, 0 or 0.25, all correct |
-| OTLP with both prices stated | 2 | 3 → 2 each | 3 → 2 each | 1.00 → 0.75 each |
+| Transcript with a separate root | 3 | 7, 8, 9 | 10 each | Absent |
+| Transcript with matching or different input categories | 2 | 2 each | 2 each | Absent |
+| OTLP with zero or one stated price | 3 | 3 each | 3 each | Absent, 0 or 0.25 |
+| OTLP with both prices stated | 2 | 3 each | 3 each | 1.00 each |
 
-For the smallest transcript pair, messages `side` and `leaf` each state one
-input and one output token. Changing the first input to a cache read leaves
-the same two losses. In the priced OTLP pair the subagent reports (2, 1)
-and the child reports (1, 2). Prices of USD 0.25 and 0.75 in either order
-prove USD 1.00. The two USD 0.25 losses occur without search truncation.
-The separate captured OTLP session agrees with the engine's test-only
-`cost-state` at 194,152 input and 2,523 output tokens, with a price within
-one nanodollar of USD 0.01111644.
+At `e631634` the priced OTLP pair gave (2, 2) and USD 0.75 because the
+report took the larger amount for each field. The subagent's (2, 1) and
+the child's (1, 2) now both count, in either price order. The captured OTLP
+session agrees with the engine's test-only `cost-state` at 194,152 input
+and 2,523 output tokens and USD 0.01111644. Adding an independent child
+with (1, 2) and USD 0.25 yields 194,153 input and 2,525 output tokens
+and USD 0.26111644 across eight requests. Both recorded-session checks
+allow less than one nanodollar of price difference.
 
 **Import order.** A clean JSONL rebuild, one batch, individual records with a
 restart, reopening and replay agree on the entire `TaskSummary`, including
@@ -220,10 +219,7 @@ cases. Neither synthetic loss measures the current adapters. The historical
 token truncation example and counts from retired Claude sources were not
 reproduced under the current contract.
 
-**Priorities.** First preserve the identities and record kinds of delivered
-requests through tree aggregation. Count distinct deltas once and reserve
-overlap comparisons for evidence that can describe the same usage. Keep
-delivery gaps intact. For counters, preserve the possible owners of each
+**Remaining priorities.** For counters, preserve the possible owners of each
 increment so a query containing all eligible owners can count it once
 when the baseline and coverage permit it. Retain the upper limit on the
 first growth and infer zero-valued subsets consistently. These cases support
@@ -247,8 +243,9 @@ exceed the elapsed time when the Runs overlap.
   session counters assigned before filtering. `tree_records` contains only
   the additional records marked `run_tree` on that Run. It excludes the
   direct records and separately linked descendant Runs. Tree-only evidence
-  leaves direct consumption unknown. A tree record may include a child's
-  usage. Use the Task coverage calculation for totals across Runs.
+  leaves direct consumption unknown. An independent subagent request stays
+  in `tree_records` even when its delta adds to a child's usage. Use the
+  Task coverage calculation for totals across Runs.
 - `tokens.exact` gives each proven amount. `tokens.observed` gives lower
   bounds when they differ from the exact fields. Null means unknown and
   zero means a measured zero. A single known side of input plus output can
@@ -274,12 +271,13 @@ moving it into the coverage forest. All dimensions use that same snapshot.
 There is no second pass through the CLI, new event type or new cache table.
 
 The forest determines total input and output. Distribution groups retain
-only direct contributions that survive every interpretation. A tree record
-can describe descendants and never becomes a charge to the parent's role
-or model. The coverage frontier alone is insufficient to distribute tokens.
-For example, a direct parent amount of 12, a tree amount of 7 and a direct
-child amount of 7 can prove 19 without proving 26. The direct lower bounds
-are still usable. Never subtract observed bounds to compute a residual.
+only direct contributions that survive every interpretation. Subagent
+requests stay outside the parent's role and model. For example, a direct
+parent amount of 12, an independent subagent request of 7 and a direct
+child amount of 7 prove 26. The direct records prove 19 assigned tokens
+when both groups are known. The request itself proves 7 unassigned tokens.
+Replacing the request with a summary that can cover the child proves only
+19 overall. Never subtract observed bounds to compute a residual.
 For an exact partition, subtract the exact assigned sum from the exact Task
 total. An exact zero assigned to named model requests can coexist with a
 positive total consisting entirely of counter readings.
@@ -310,11 +308,12 @@ manifest to a dataset declaration. It checks timestamps during the normal
 projection and holds the transaction through selection and measurement.
 The manifest stays in memory. Compare reads the projected records of
 linked Runs once, retaining the identities of all task links and the
-ancestor graph. Each tree reading and its descendants form a single
-allocation unit. A crossing goes into the shared or outside pool. Allocation
-and coverage walk the same forest. For a malformed parent cycle they start
-at a member of the cycle, preferring a tree reading and breaking ties by
-Run ID. Coverage is recomputed for each population from the same records.
+ancestor graph. Each Run with tree records and its descendants form a
+single allocation unit, even when their request deltas add. A crossing goes
+into the shared or outside pool. Allocation and coverage walk the same
+forest. For a malformed parent cycle they start at a member of the cycle,
+preferring a covering summary and breaking ties by Run ID. Coverage is
+recomputed for each population from the same records.
 Compare withholds exact totals for Runs without any covering evidence.
 Explicit usage gaps remain gaps even under a tree reading. Direct diagnostic
 slices exclude tree records. Tree models and efforts stay separate from

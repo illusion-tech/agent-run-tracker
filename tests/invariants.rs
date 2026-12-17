@@ -171,7 +171,7 @@ fn codex_jsonl_reimport_and_item_lifecycle_are_idempotent() {
 }
 
 /// 验收 3：Claude Code 会话转录补齐 input_tokens 包含关系、同一消息的多个内容块只计一次、
-/// 父级子代理（run_tree）与子 Run 的用量严禁重复叠加。
+/// 父级子代理（run_tree）与子 Run 的不同消息分别计量。
 #[test]
 fn claude_code_normalizes_input_dedups_message_blocks_and_parent_child_scopes() {
     let parent_run = encode_run_id(1_700_000_000_200, [2; 10]).unwrap();
@@ -233,11 +233,10 @@ fn claude_code_normalizes_input_dedups_message_blocks_and_parent_child_scopes() 
 
     let summary = db.task_summary(task_id).unwrap();
     // 父 run_self（msg_parallel 的两个内容块只计一次）：input = 1000+4000+500 = 5500, output = 600
-    // 父子代理（run_tree）：2000/400，父的树用量为 7500/1000；子 run_self：2000/400。
-    // 父的树用量不得与子明细叠加：父自身加子也是 7500/1000，已观测值取两者中较大的下界，
-    // 绝不是 9500。子代理可能就是子 Run 的任意部分，完整值未知。
-    assert_eq!(summary.observed_input_tokens, Some(7500));
-    assert_eq!(summary.observed_output_tokens, Some(1000));
+    // msg_sub 与 msg_child 各报告 2000/400，两条独立消息均计入下界。
+    assert_eq!(summary.single_model_requests, 3);
+    assert_eq!(summary.observed_input_tokens, Some(9500));
+    assert_eq!(summary.observed_output_tokens, Some(1400));
     assert_eq!(summary.input_tokens, None);
     assert_eq!(summary.total_tokens, None);
 }

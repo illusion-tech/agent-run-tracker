@@ -1,6 +1,6 @@
 //! Exhaustive reference for §3.2, separate from source measurements.
 //! Current adapters leave Run-level API duration absent.
-use super::{ApiReading, Row, RunNode, RunUsage, cover};
+use super::{ApiReading, Row, RunNode, RunUsage, Scope, cover};
 use std::collections::{HashMap, HashSet};
 
 type Reading = (usize, u64); // anchor, milliseconds
@@ -58,7 +58,11 @@ fn report(
         let extra = unplaced.filter(|_| i == 0).map(|ms| (None, ms));
         for (j, (stream, ms)) in anchored.chain(extra).enumerate() {
             usage.entry(id).or_default().push(Row {
-                tree: i % 2 == 1,
+                scope: if i % 2 == 1 {
+                    Scope::Subtree
+                } else {
+                    Scope::Direct
+                },
                 usage: None,
                 cost: None,
                 cost_share: None,
