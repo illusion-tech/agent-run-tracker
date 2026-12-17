@@ -7,7 +7,11 @@ mod support;
 
 use agent_run_tracker::adapters::claude_otlp::{self, OtlpFilter};
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
-use agent_run_tracker::schema::{EventEnvelope, EventPayload};
+use agent_run_tracker::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT};
+use agent_run_tracker::schema::{
+    EventEnvelope, EventPayload, MetricMode,
+    MetricScope::{self, RunSelf, RunTree},
+};
 use agent_run_tracker::store::{TaskSummary, TelemetryDb};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -198,43 +202,172 @@ fn otlp_delivery_and_the_engines_totals_are_separate_evidence() {
     assert!((result.observed_estimated_cost_usd.unwrap() - cost).abs() < 1e-9);
 }
 
-// A subagent and a child Run may describe any common amount. Enumerate
-// overlap, then add the parent's direct work and a separate root once.
-// The transcript may omit other calls, so only minima can be asserted.
-fn least_usage(own: u64, subagent: u64, child: u64, other: u64) -> u64 {
-    (0..=subagent.min(child))
-        .map(|shared| own + subagent + child - shared + other)
-        .min()
-        .unwrap()
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Native<'a> {
+    Message(&'a str),
+    Request(&'a str),
+}
+
+// The fixture supplies the native identity, scope, input (all categories),
+// output and optional USD. These cases use exact binary fractions for prices.
+type Delta<'a> = (Native<'a>, MetricScope, u64, u64, Option<f64>);
+
+// Check that the generated evidence really is one delta per named request.
+// A Run-local request_id would make a cross-Run duplicate look distinct.
+// Scope only locates a request. Even a subagent's delta is a single charge.
+fn check_distinct_requests(
+    events: &[EventEnvelope],
+    deltas: &[Delta<'_>],
+    gap: &str,
+    max_loss: (u64, u64, f64),
+) {
+    let mut delivered = BTreeMap::new();
+    for event in events {
+        let EventPayload::RequestCompleted {
+            native_message_id,
+            provenance,
+            usage,
+            cost_usd,
+            ..
+        } = &event.payload
+        else {
+            continue;
+        };
+        assert_eq!(provenance.metric_mode, MetricMode::Delta);
+        let id = match (
+            provenance.source.as_str(),
+            native_message_id.as_deref(),
+            event.native_event_id.as_deref(),
+        ) {
+            (CLAUDE_TRANSCRIPT, Some(id), None) => Native::Message(id),
+            (CLAUDE_OTLP, None, Some(id)) => Native::Request(id),
+            other => panic!("unexpected request identity {other:?}"),
+        };
+        let input = usage.uncached_input_tokens.unwrap()
+            + usage.cache_read_input_tokens.unwrap()
+            + usage.cache_write_input_tokens.unwrap();
+        let record = (
+            provenance.scope,
+            input,
+            usage.output_tokens.unwrap(),
+            *cost_usd,
+        );
+        assert!(delivered.insert(id, record).is_none(), "duplicate {id:?}");
+    }
+
+    // Compute the minimum from the source inputs, independently of the
+    // adapter's normalized usage and the report's parent/child aggregation.
+    let (mut input, mut output, mut usd) = (0, 0, None);
+    for &(id, scope, i, o, price) in deltas {
+        assert_eq!(delivered.remove(&id), Some((scope, i, o, price)), "{id:?}");
+        input += i;
+        output += o;
+        if let Some(price) = price {
+            usd = Some(usd.unwrap_or(0.0) + price);
+        }
+    }
+    assert!(delivered.is_empty(), "unexpected requests {delivered:?}");
+
+    let r = reports(events, &[1]).pop().unwrap();
+    request_gap(&r, gap);
+    assert_eq!(r.single_model_requests, deltas.len());
+    assert_eq!(r.run_level_usage_summaries, 0);
+    assert_eq!(r.cumulative_turn_snapshots, 0);
+    let actual = (
+        r.observed_input_tokens.unwrap(),
+        r.observed_output_tokens.unwrap(),
+        r.observed_estimated_cost_usd,
+    );
+
+    let lost_input = input.checked_sub(actual.0).expect("input overestimate");
+    let lost_output = output.checked_sub(actual.1).expect("output overestimate");
+    let lost_usd = match (usd, actual.2) {
+        (None, None) => 0.0,
+        (Some(bound), Some(got)) => bound - got,
+        _ => panic!(
+            "price evidence differs: expected {usd:?}, observed {:?}",
+            actual.2
+        ),
+    };
+    eprintln!(
+        "{gap} bound ({input}, {output}, {usd:?}), observed {actual:?}, loss ({lost_input}, {lost_output}, {lost_usd})"
+    );
+    assert!(
+        lost_input <= max_loss.0 && lost_output <= max_loss.1,
+        "{deltas:?}"
+    );
+    assert!((0.0..=max_loss.2).contains(&lost_usd), "{deltas:?}");
+    if lost_input != 0 || lost_output != 0 || lost_usd != 0.0 {
+        assert!(gaps(&r, "partial_subtree_coverage"));
+    }
+}
+
+#[test]
+fn replay_is_idempotent_and_the_same_native_request_cannot_move_between_runs() {
+    let (p, c) = (run(1), run(2));
+    let log = otlp::line(&[otlp::event(
+        "api_request",
+        "session",
+        0,
+        0,
+        json!({
+            "request_id":"same", "model":"claude", "input_tokens":2, "output_tokens":1,
+            "cache_read_tokens":0, "cache_creation_tokens":0, "cost_usd":0.25,
+        }),
+    )]);
+    let msg = message("same", 0, 2, 1);
+    for (first, second) in [
+        (otlp_events(&p, &log), otlp_events(&c, &log)),
+        (vec![msg.request(&p)], vec![msg.request(&c)]),
+    ] {
+        let root = temp("precision-owner");
+        append(
+            &root,
+            "demo",
+            &p,
+            &[claude_start(&p, None), linked(&p, &task(1))],
+        )
+        .unwrap();
+        append(
+            &root,
+            "demo",
+            &c,
+            &[claude_start(&c, Some(&p)), linked(&c, &task(1))],
+        )
+        .unwrap();
+        assert_eq!(append(&root, "demo", &p, &first).unwrap().written, 1);
+        let replay = append(&root, "demo", &p, &first).unwrap();
+        assert_eq!((replay.written, replay.skipped_duplicates), (0, 1));
+        let err = append(&root, "demo", &c, &second).unwrap_err();
+        assert!(err.contains("record_owned_by_other_run"), "{err}");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
 fn otlp_tree_compares_cost_independently_of_token_counts() {
-    // Price the requests in exact quarters of a dollar. A parent's subagent
-    // has the larger input, its child Run the larger output. Either, both
-    // or neither may state a price.
-    let dollars = |units: u64| units as f64 / 4.0;
-    let requests = |id: &str, agent: Option<&str>, input: u64, price: Option<u64>| {
+    let requests = |id: &str, native: &str, agent: Option<&str>, input: u64, price: Option<f64>| {
         let request = otlp::event(
             "api_request",
             id,
             0,
             0,
             json!({
-                "request_id": format!("req-{id}"), "model":"claude", "agent_id":agent,
+                "request_id":native, "model":"claude", "agent_id":agent,
                 "input_tokens":input, "output_tokens":3-input, "cache_read_tokens":0,
-                "cache_creation_tokens":0, "cost_usd":price.map(dollars), "duration_ms":400
+                "cache_creation_tokens":0, "cost_usd":price, "duration_ms":400
             }),
         );
         otlp_events(id, &otlp::line(&[request]))
     };
     let (p, c) = (run(1), run(2));
-    for (sub, child) in [
-        (None, None),
-        (Some(0), None),
-        (None, Some(1)),
-        (Some(1), Some(3)),
-        (Some(3), Some(1)),
+    let (side, leaf) = (format!("req-{p}"), format!("req-{c}"));
+    for (sub, child, max_usd_loss) in [
+        (None, None, 0.0),
+        (Some(0.0), None, 0.0),
+        (None, Some(0.25), 0.0),
+        (Some(0.25), Some(0.75), 0.25),
+        (Some(0.75), Some(0.25), 0.25),
     ] {
         let mut events = vec![
             claude_start(&p, None),
@@ -242,37 +375,37 @@ fn otlp_tree_compares_cost_independently_of_token_counts() {
             claude_start(&c, Some(&p)),
             linked(&c, &task(1)),
         ];
-        events.extend(requests(&p, Some("side"), 2, sub));
-        events.extend(requests(&c, None, 1, child));
-        let r = reports(&events, &[1]).pop().unwrap();
-        request_gap(&r, "otel_delivery_unconfirmed");
-        assert!(gaps(&r, "partial_subtree_coverage"));
-        assert_eq!(r.observed_input_tokens, Some(least_usage(0, 2, 1, 0)));
-        assert_eq!(r.observed_output_tokens, Some(least_usage(0, 1, 2, 0)));
-        let cost = sub
-            .or(child)
-            .map(|_| dollars(least_usage(0, sub.unwrap_or(0), child.unwrap_or(0), 0)));
-        assert_eq!(r.observed_estimated_cost_usd, cost);
+        events.extend(requests(&p, &side, Some("side"), 2, sub));
+        events.extend(requests(&c, &leaf, None, 1, child));
+        check_distinct_requests(
+            &events,
+            &[
+                (Native::Request(&side), RunTree, 2, 1, sub),
+                (Native::Request(&leaf), RunSelf, 1, 2, child),
+            ],
+            "otel_delivery_unconfirmed",
+            (1, 1, max_usd_loss),
+        );
     }
 }
 
 #[test]
-fn transcript_trees_do_not_double_count_the_child() {
+fn transcript_adds_each_distinct_message_across_the_forest() {
     let (p, c, other) = (run(1), run(2), run(3));
-    for (sub, child) in [(1, 2), (2, 2), (3, 2)] {
+    for (sub, max_input_loss) in [(1, 1), (2, 2), (3, 2)] {
         let subagent = support::Message {
             sidechain: true,
             ..message("side", 3, sub, 3)
         };
         let leaf = support::Message {
             session: "child",
-            ..message("leaf", 6, child, 1)
+            ..message("leaf", 6, 2, 1)
         };
         let separate = support::Message {
             session: "other",
             ..message("root", 9, 3, 4)
         };
-        let r = reports(
+        check_distinct_requests(
             &[
                 claude_start(&p, None),
                 linked(&p, &task(1)),
@@ -285,15 +418,15 @@ fn transcript_trees_do_not_double_count_the_child() {
                 linked(&other, &task(1)),
                 separate.request(&other),
             ],
-            &[1],
-        )
-        .pop()
-        .unwrap();
-        request_gap(&r, "transcript_unrecorded_calls");
-        assert!(gaps(&r, "partial_subtree_coverage"));
-        assert_eq!(r.observed_input_tokens, Some(least_usage(1, sub, child, 3)));
-        assert_eq!(r.observed_output_tokens, Some(least_usage(2, 3, 1, 4)));
-        check_unmeasured_cost(&r);
+            &[
+                (Native::Message("own"), RunSelf, 1, 2, None),
+                (Native::Message("side"), RunTree, sub, 3, None),
+                (Native::Message("leaf"), RunSelf, 2, 1, None),
+                (Native::Message("root"), RunSelf, 3, 4, None),
+            ],
+            "transcript_unrecorded_calls",
+            (max_input_loss, 1, 0.0),
+        );
     }
 }
 
@@ -520,11 +653,10 @@ fn different_thread_anchors_do_not_cancel_equal_values() {
 }
 
 #[test]
-fn a_claude_partition_can_prove_more_than_the_two_input_totals() {
+fn distinct_messages_add_even_when_their_input_categories_match() {
     let (p, c) = (run(1), run(2));
-    // In a homogeneous Claude tree, a cache read cannot be the same
-    // category as an uncached input. Compare both against a same-category
-    // control with the very same totals.
+    // Vary only the sidechain input category. Both messages are distinct
+    // in either case, including when their usage is identical.
     for cached in [0, 1] {
         let side = support::Message {
             sidechain: true,
@@ -538,7 +670,7 @@ fn a_claude_partition_can_prove_more_than_the_two_input_totals() {
             session: "C",
             ..message("leaf", 6, 1, 1)
         };
-        let r = reports(
+        check_distinct_requests(
             &[
                 claude_start(&p, None),
                 linked(&p, &task(1)),
@@ -547,19 +679,12 @@ fn a_claude_partition_can_prove_more_than_the_two_input_totals() {
                 linked(&c, &task(1)),
                 child.request(&c),
             ],
-            &[1],
-        )
-        .pop()
-        .unwrap();
-        request_gap(&r, "transcript_unrecorded_calls");
-        check_unmeasured_cost(&r);
-        assert!(gaps(&r, "partial_subtree_coverage"));
-        let category_bound = least_usage(0, 1 - cached, 1, 0) + least_usage(0, cached, 0, 0);
-        let actual = r.observed_input_tokens.unwrap();
-        assert!(actual >= 1 && actual <= category_bound);
-        assert_eq!(r.observed_output_tokens, Some(1));
-        eprintln!(
-            "Claude partition: cache read {cached}, observed {actual}, category bound {category_bound}"
+            &[
+                (Native::Message("side"), RunTree, 1, 1, None),
+                (Native::Message("leaf"), RunSelf, 1, 1, None),
+            ],
+            "transcript_unrecorded_calls",
+            (1, 1, 0.0),
         );
     }
 }
