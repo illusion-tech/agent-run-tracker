@@ -186,7 +186,7 @@ impl Bounds {
     #[must_use]
     pub fn close(self, semantics: Semantics) -> (Self, Vec<&'static str>) {
         let (projected, conflicts) = self.project(semantics);
-        (projected.for_report(), conflicts)
+        (projected.for_report(None), conflicts)
     }
 
     /// Apply the field constraints used by the SQLite projection and v1
@@ -254,10 +254,21 @@ impl Bounds {
         (self, conflicts)
     }
 
-    /// Apply to each projected share before summing. A zero share with
-    /// undisclosed reasoning must not hide another share's known count.
+    /// Apply per share, before summing. A resumed counter's first output
+    /// growth cannot exceed its reading. Only reasoning attributed to that
+    /// same growth can fill the range. Neither a larger lower bound nor an
+    /// absent ceiling proves an exact value.
     #[must_use]
-    pub(crate) fn for_report(mut self) -> Self {
+    pub(crate) fn for_report(mut self, initial_output_upper: Option<u64>) -> Self {
+        if let Some(upper) = initial_output_upper
+            && self.exact[OUTPUT].is_none()
+            && self.lower[OUTPUT] == Some(upper)
+            && self.lower[REASONING] == Some(upper)
+        {
+            self.exact[OUTPUT] = Some(upper);
+        }
+        // A zero share with undisclosed reasoning must not hide another
+        // share's known count.
         if self.exact[OUTPUT] == Some(0)
             && self.exact[REASONING].is_none()
             && self.lower[REASONING].unwrap_or(0) == 0
@@ -402,6 +413,20 @@ mod tests {
         .close(Semantics::ANY)
         .0;
         assert_eq!((b.exact[CACHE_READ], b.exact[CACHE_WRITE]), (Some(9), None));
+    }
+
+    #[test]
+    fn first_output_requires_matching_bounds_on_the_same_share() {
+        let (projected, conflicts) =
+            bounds([None, None, None, None, None, Some(2)]).project(Semantics::ANY);
+        assert!(conflicts.is_empty());
+        for upper in [None, Some(1), Some(3)] {
+            assert_eq!(projected.for_report(upper), projected);
+        }
+        let pinned = projected.for_report(Some(2));
+        assert_eq!(pinned.exact[OUTPUT], Some(2));
+        assert_eq!(pinned.lower, projected.lower);
+        assert_eq!(projected.exact[OUTPUT], None);
     }
 
     #[test]

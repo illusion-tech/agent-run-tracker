@@ -418,6 +418,8 @@ impl TelemetryDb {
                 );
                 CREATE INDEX IF NOT EXISTS counter_observations_by_stream
                     ON counter_observations (stream_key_json);
+                CREATE INDEX IF NOT EXISTS resumed_counter_by_request
+                    ON counter_observations (request_id) WHERE fresh = 0;
                 CREATE TABLE IF NOT EXISTS anchor_evidence (
                     run_id TEXT NOT NULL,
                     record_id TEXT NOT NULL,
@@ -2009,6 +2011,7 @@ impl TelemetryDb {
         let mut cumulative_turn_snapshots = 0usize;
         let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
+        let mut inferred_initial_output = false;
 
         let coverage = self.task_coverage(&runs, |run, item| {
             match item.kind {
@@ -2021,6 +2024,11 @@ impl TelemetryDb {
             }
             if item.missing_baseline {
                 run_has_missing_baseline.insert(run.row.run_id.as_str());
+                inferred_initial_output |= item.initial_output_upper.is_some()
+                    && item
+                        .row
+                        .usage
+                        .is_some_and(|u| u.exact[crate::usage::OUTPUT].is_some());
             }
             if let Some(model) = &item.model {
                 note_unregistered(&mut unregistered_models, model);
@@ -2038,10 +2046,12 @@ impl TelemetryDb {
             .any(|id| run_has_missing_baseline.contains(id))
         {
             uncertain_coverage = true;
-            coverage_warnings.push(
+            let message = if inferred_initial_output {
+                "missing_initial_baseline: 存在缺失初始基线的累计流，已根据推理量确定部分首段输出增量"
+            } else {
                 "missing_initial_baseline: 存在缺失初始基线的累计流，缺少基线的字段完整值未知"
-                    .to_string(),
-            );
+            };
+            coverage_warnings.push(message.to_string());
         }
         let observed = coverage.totals.lower_usage();
         let exact = coverage.totals.exact_usage();

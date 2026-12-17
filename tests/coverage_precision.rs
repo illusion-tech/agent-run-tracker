@@ -759,15 +759,138 @@ fn known_counter_categories_and_independent_field_baselines() {
             .filter(|&base| base < first)
             .map(|base| 3 - base)
             .collect();
-        assert_eq!(r.observed_output_tokens, allowed.iter().min().copied());
-        if let Some(n) = r.output_tokens {
-            assert!(allowed.iter().all(|&value| value == n));
-        }
-        assert_eq!(r.total_tokens, r.output_tokens.map(|n| n + 6));
+        let minimum = *allowed.iter().min().unwrap();
+        let exact = allowed.iter().all(|&n| n == minimum).then_some(minimum);
+        assert_eq!(r.observed_output_tokens, Some(minimum));
+        assert_eq!(r.output_tokens, exact, "first output {first}");
+        assert_eq!(r.total_tokens, exact.map(|n| n + 6));
+        assert_eq!(gaps(&r, "已根据推理量"), exact.is_some());
         check_unmeasured_cost(&r);
+
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&events).unwrap();
+        let rows = db.run_details(&task(1), None).unwrap();
+        let detail = &rows[0].direct;
+        assert!(detail.missing_initial_baseline);
+        assert_eq!(detail.tokens.exact.output_tokens, exact);
+        assert_eq!(detail.tokens.exact.total_tokens, exact.map(|n| n + 6));
+        assert_eq!(detail.tokens.exact.reasoning_output_tokens, Some(1));
         eprintln!(
             "Codex first output {first}, possible totals {allowed:?}, exact {:?}",
             r.output_tokens
         );
     }
+}
+
+#[test]
+fn only_reasoning_in_the_bounded_growth_can_pin_output() {
+    let a = run(1);
+    for (first, next, lower, reasoning) in [
+        // No reasoning evidence.
+        (
+            json!({"output_tokens":1}),
+            json!({"output_tokens":3}),
+            2,
+            None,
+        ),
+        // Reasoning is known, but no reading limits output.
+        (
+            json!({"reasoning_output_tokens":1}),
+            json!({"reasoning_output_tokens":1}),
+            1,
+            Some(1),
+        ),
+        // The one reasoning token belongs to the second increment.
+        (
+            json!({"output_tokens":1,"reasoning_output_tokens":0}),
+            json!({"output_tokens":2,"reasoning_output_tokens":1}),
+            1,
+            Some(1),
+        ),
+    ] {
+        let events = [
+            started(&a),
+            linked(&a, &task(1)),
+            snapshot(&a, 1, Some(10), true, first),
+            snapshot(&a, 2, Some(20), false, next),
+        ];
+        let r = reports(&events, &[1]).pop().unwrap();
+        assert_eq!(r.reasoning_output_tokens, reasoning);
+        assert_eq!(r.observed_output_tokens, Some(lower));
+        assert_eq!((r.output_tokens, r.total_tokens), (None, None));
+    }
+}
+
+#[test]
+fn a_first_output_reading_is_no_ceiling_for_uncertain_ownership() {
+    let (a, b) = (run(1), run(2));
+    for (time, other, warning, lower) in [
+        (10, 1, "ambiguous_counter_order", 3),
+        (5, 2, "counter_order_conflict", 2),
+    ] {
+        // A owns one reasoning token. B can own the first output growth,
+        // or conflict with the value order and widen A's range to [0, 2].
+        let events = [
+            started(&a),
+            linked(&a, &task(1)),
+            snapshot(
+                &a,
+                1,
+                Some(10),
+                true,
+                json!({"output_tokens":1,"reasoning_output_tokens":1}),
+            ),
+            snapshot(
+                &a,
+                2,
+                Some(20),
+                false,
+                json!({"output_tokens":3,"reasoning_output_tokens":1}),
+            ),
+            started(&b),
+            linked(&b, &task(2)),
+            snapshot(
+                &b,
+                3,
+                Some(time),
+                true,
+                json!({"output_tokens":other,"reasoning_output_tokens":0}),
+            ),
+        ];
+        let rows = reports(&events, &[1, 2]);
+        assert!(gaps(&rows[0], warning));
+        assert_eq!(rows[0].reasoning_output_tokens, Some(1));
+        assert_eq!(rows[0].observed_output_tokens, Some(lower));
+        for r in rows {
+            assert_eq!((r.output_tokens, r.total_tokens), (None, None));
+        }
+    }
+}
+
+#[test]
+fn reasoning_from_another_stream_cannot_fill_a_resumed_counter() {
+    let a = run(1);
+    let other = r#"{"type":"thread.started","thread_id":"other"}
+{"type":"turn.completed","timestamp_ms":20,"model":"m","usage":{"output_tokens":3,"reasoning_output_tokens":1}}"#;
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        snapshot(
+            &a,
+            1,
+            Some(10),
+            true,
+            json!({"output_tokens":1,"reasoning_output_tokens":1}),
+        ),
+        parse_codex_jsonl(&a, Some("other"), "prod", None, "1", other)
+            .unwrap()
+            .remove(0),
+    ];
+    let r = reports(&events, &[1]).pop().unwrap();
+    assert!(gaps(&r, "missing_initial_baseline"));
+    assert_eq!(r.observed_output_tokens, Some(3));
+    assert_eq!(
+        (r.output_tokens, r.reasoning_output_tokens, r.total_tokens),
+        (None, None, None)
+    );
 }
