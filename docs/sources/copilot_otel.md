@@ -50,6 +50,14 @@ exported only when the invocation ends, so a file captured mid-session holds
 tools stay pending, `first_pending_offset` stops the cursor at the first such
 span, and the completed invocations of the same file still import.
 
+A subagent invocation is a separate trace whose `invoke_agent` span carries
+`gen_ai.agent.name` (for example `explore`) and no
+`gen_ai.agent.invocation.root` attribute, with `parentSpanId` pointing at the
+parent session's `execute_tool task` span. The App emits no `gen_ai.agent.id`
+and no agent instance ID, so `agent_definitions` registers the name and
+`agent_instances` stays empty. The parent `execute_tool task` span also carries
+`gen_ai.transfer.target.name` and `gen_ai.transfer.mode`.
+
 The output is a sanitized cardinality report. Raw IDs, prompt/response content,
 tool arguments/results, paths and raw attribute maps are not printed. Content
 attributes are counted so a capture-enabled file is visible as a policy
