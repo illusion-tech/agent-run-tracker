@@ -4,7 +4,7 @@ use agent_run_tracker::store::{
 };
 
 fn text(pretty: bool) -> Text {
-    let mut text = Text::new(pretty);
+    let mut text = Text::new(pretty, crate::Lang::En);
     text.color = false;
     text
 }
@@ -103,6 +103,15 @@ fn folded_gaps_group_by_actual_reason_separately_from_other_warning_codes() {
         s.runs.reverse();
         s.coverage_warnings.reverse();
         assert_eq!(report, text(pretty).task(&s));
+        let mut zh = Text::new(pretty, crate::Lang::Zh);
+        zh.color = false;
+        let localized = zh.task(&s);
+        assert!(localized.contains("5/7"));
+        assert_eq!(localized.matches("common").count(), 3);
+        assert!(!localized.contains("run_e") && !localized.contains("run_f"));
+        if !pretty {
+            assert_eq!(localized, report);
+        }
         assert!(report.contains("5/7"));
         assert_eq!(report.matches("common").count(), 3);
         assert!(report.contains("retired_source: independent evidence"));
@@ -220,4 +229,22 @@ fn model_counts_are_bounded_and_ordered_by_count_then_name() {
         plain = plain.replace(&format!("\x1b[{code}m"), "");
     }
     assert_eq!(plain, text(true).summary(&s));
+}
+
+#[test]
+fn localized_quantities_are_exact_and_unknown_is_distinct_from_zero() {
+    let mut zh = Text::new(true, crate::Lang::Zh);
+    zh.color = false;
+    assert_eq!(zh.optional(Some(0)), "0");
+    assert_eq!(zh.optional(None), "未知");
+    assert_eq!(
+        zh.quantity(u64::MAX, "run"),
+        "18,446,744,073,709,551,615 次 Run"
+    );
+    assert_eq!(text(true).quantity(1, "run"), "1 run");
+    assert_eq!(text(true).quantity(0, "run"), "0 runs");
+    assert_eq!(
+        text(true).quantity(9_007_199_254_740_993_u64, "run"),
+        "9,007,199,254,740,993 runs"
+    );
 }

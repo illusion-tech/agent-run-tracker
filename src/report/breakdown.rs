@@ -4,6 +4,7 @@ use agent_run_tracker::store::{
     RecordKind,
     breakdown::{Breakdown, Distribution, Evidence, Group, Timing},
 };
+use unicode_width::UnicodeWidthStr;
 
 fn record_kind(kind: RecordKind) -> &'static str {
     match kind {
@@ -13,8 +14,8 @@ fn record_kind(kind: RecordKind) -> &'static str {
     }
 }
 
-fn group_label(group: &Group) -> String {
-    let key = field(group.key.as_deref().unwrap_or("unknown"));
+fn group_label(group: &Group, ui: &Text) -> String {
+    let key = ui.data_field(group.key.as_deref(), "unknown");
     match &group.evidence {
         Evidence::Runs { .. } => key,
         Evidence::Model { effort, kind, .. } => {
@@ -32,9 +33,13 @@ impl Text {
             self.row("Tokens", tokens);
             self.row(
                 "Runs",
-                format!(
-                    "{} total  ·  {} shared  ·  {} without commits  ·  {} failed or cancelled",
-                    b.runs, b.shared_runs, b.no_commit_runs, b.failed_or_cancelled_runs
+                msg!(
+                    self.lang,
+                    "runs-state",
+                    total = b.runs,
+                    shared = b.shared_runs,
+                    unlinked = b.no_commit_runs,
+                    failed = b.failed_or_cancelled_runs
                 ),
             );
         } else {
@@ -60,10 +65,7 @@ impl Text {
         if let Some(totals) = &b.linked {
             self.linked_rows(totals);
         } else if self.pretty {
-            self.row(
-                "Rework / retry",
-                "costs unknown  ·  no repair or retry links in Run details",
-            );
+            self.row("Rework / retry", self.lang.text("no-rework"));
         } else {
             self.row(
                 "Costs",
@@ -98,7 +100,7 @@ impl Text {
             match (exact, lower) {
                 (Some(n), _) => self.number(n),
                 (None, Some(n)) => format!("≥{}", self.number(n)),
-                _ => "unknown".into(),
+                _ => self.unknown(),
             }
         } else {
             let mut s = format!("{name}={}", self.optional(exact));
@@ -116,7 +118,14 @@ impl Text {
         if self.pretty {
             self.row(
                 "Reported wall",
-                format!("{wall} ms  ·  {records}/{runs} runs  ·  clock {clock}"),
+                msg!(
+                    self.lang,
+                    "wall-clock",
+                    wall = wall,
+                    records = records,
+                    runs = runs,
+                    clock = clock
+                ),
             );
         } else {
             self.row(
@@ -128,7 +137,7 @@ impl Text {
             if self.pretty {
                 self.row(
                     "Timeline",
-                    self.paint(WARN, format!("unknown  ·  {reason}")),
+                    self.paint(WARN, msg!(self.lang, "no-timeline", reason = reason)),
                 );
             } else {
                 self.row("Timeline", format!("unavailable_reason={reason}"));
@@ -142,11 +151,22 @@ impl Text {
             if self.pretty {
                 self.row(
                     "Timeline (ms)",
-                    format!("{union} union  ·  {span} span  ·  {gap} gap"),
+                    msg!(
+                        self.lang,
+                        "wall-union",
+                        union = union,
+                        span = span,
+                        gap = gap
+                    ),
                 );
                 self.row(
                     "Overlap (ms)",
-                    format!("{parallel} parallel  ·  {extra} extra coverage"),
+                    msg!(
+                        self.lang,
+                        "wall-parallel",
+                        parallel = parallel,
+                        extra = extra
+                    ),
                 );
             } else {
                 self.row(
@@ -160,10 +180,20 @@ impl Text {
         for c in &t.conflicts {
             self.row(
                 "Conflict",
-                format!(
-                    "run_id={} reported_ms={} interval_ms={}",
-                    c.run_id, c.reported_ms, c.interval_ms
-                ),
+                if self.pretty {
+                    msg!(
+                        self.lang,
+                        "conflict-time",
+                        id = c.run_id,
+                        reported = c.reported_ms,
+                        interval = c.interval_ms
+                    )
+                } else {
+                    format!(
+                        "run_id={} reported_ms={} interval_ms={}",
+                        c.run_id, c.reported_ms, c.interval_ms
+                    )
+                },
             );
         }
     }
@@ -182,7 +212,7 @@ impl Text {
         let width = if self.pretty {
             d.groups
                 .iter()
-                .map(|g| group_label(g).chars().count())
+                .map(|g| group_label(g, self).width())
                 .max()
                 .unwrap_or(0)
                 .max(16)
@@ -191,17 +221,25 @@ impl Text {
         };
         if self.pretty {
             let note = d.reason.map(|r| format!("  ·  {r}")).unwrap_or_default();
-            self.section(name, format!("{a} attributed  ·  {u} unattributed{note}"));
+            self.section(
+                name,
+                msg!(self.lang, "attributed", a = a, u = u, note = note),
+            );
             if !d.groups.is_empty() {
                 let (unit, wall) = if name == "model" {
                     ("Records", "")
                 } else {
                     ("Runs", "Wall ms")
                 };
+                let pad = |s: &str, w| super::padded(&self.label(s), w, true);
                 self.lines.push(
                     format!(
-                        "  {:<width$} {unit:>7} {:>12} {:>9} {wall:>12}",
-                        "Group", "Tokens", "of task"
+                        "  {} {} {} {} {}",
+                        super::padded(&self.label("Group"), width, false),
+                        pad(unit, 7),
+                        pad("Tokens", 12),
+                        pad("of task", 9),
+                        pad(wall, 12)
                     )
                     .trim_end()
                     .to_owned(),
@@ -212,7 +250,7 @@ impl Text {
             self.row("By", format!("by={name} {a} {u}{note}"));
         }
         for g in &d.groups {
-            let key = field(g.key.as_deref().unwrap_or("unknown"));
+            let key = self.data_field(g.key.as_deref(), "unknown");
             let value = self.amount("tokens", g.amount.tokens, g.amount.observed_tokens);
             let (count, wall) = match &g.evidence {
                 Evidence::Runs {
@@ -256,15 +294,20 @@ impl Text {
                     (*records, String::new())
                 }
             };
-            let label = group_label(g);
+            let label = group_label(g, self);
             let share = match (g.amount.tokens, total) {
                 (Some(n), Some(t)) if t > 0 => format!("{:.1}%", 100.0 * n as f64 / t as f64),
                 _ => "—".into(),
             };
             self.lines.push(
-                format!("  {label:<width$} {count:>7} {value:>12} {share:>9} {wall:>12}")
-                    .trim_end()
-                    .to_owned(),
+                format!(
+                    "  {} {count:>7} {} {share:>9} {}",
+                    super::padded(&label, width, false),
+                    super::padded(&value, 12, true),
+                    super::padded(&wall, 12, true)
+                )
+                .trim_end()
+                .to_owned(),
             );
         }
     }

@@ -80,11 +80,16 @@ fn views(d: &Path, kind: &str) -> (Value, String, String) {
     (value, compact, pretty)
 }
 
-#[test]
-fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
+pub(super) fn sample_repo() -> PathBuf {
     let d = fixture();
     put(&d, IMPL, &sample(IMPL));
     put(&d, REVIEW, &sample(REVIEW));
+    d
+}
+
+#[test]
+fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
+    let d = sample_repo();
     let (j, c, p) = views(&d, "task");
     assert_eq!(j["total_tokens"], Value::Null);
     assert_eq!(j["request_count_known"], false);
@@ -391,7 +396,7 @@ fn private_help_uses_the_report_action_instead_of_an_option_value() {
         assert!(out.stdout.is_empty());
         assert_eq!(
             String::from_utf8(out.stderr).unwrap().trim(),
-            format!("invalid_arguments: 请核对 art report {action} --help")
+            format!("invalid_arguments: Check art report {action} --help")
         );
         let out = run_art(
             &d,

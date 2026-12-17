@@ -470,6 +470,7 @@ fn text_output_names_what_the_import_leaves() {
         SESSION,
     ]);
     let out = Command::new(art_bin())
+        .env("ART_LANG", "en")
         .current_dir(&cli.root)
         .env("ART_CONFIG", cli.root.join("config.json"))
         .args(&all)

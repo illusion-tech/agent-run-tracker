@@ -47,26 +47,34 @@ impl Report<'_> {
                 .sum::<usize>()
     }
 
-    pub fn print(&self) {
+    pub fn print(&self, lang: crate::Lang) {
         let id = &self.identity;
-        if let Some(version) = &id.harness_version {
-            println!("  harness version : {version}");
-        } else {
-            println!(
-                "  harness version : unknown ({})",
-                id.version_reason.unwrap_or("missing")
-            );
-        }
+        let version = id.harness_version.clone().unwrap_or_else(|| {
+            msg!(
+                lang,
+                "version-unknown",
+                reason = id.version_reason.unwrap_or("missing")
+            )
+        });
+        lang.field("harness-version", 16, version);
         for model in &id.observed_models {
-            println!(
-                "  model     : {} -> {} ({} requests)",
-                model.raw_model_id.unwrap_or("[withheld]"),
-                model.canonical_id.as_deref().unwrap_or("unregistered"),
-                model.requests
+            lang.field(
+                "model",
+                10,
+                msg!(
+                    lang,
+                    "model-usage",
+                    raw = model.raw_model_id.unwrap_or(&lang.text("withheld")),
+                    canonical = model
+                        .canonical_id
+                        .as_deref()
+                        .unwrap_or(&lang.text("unregistered")),
+                    count = model.requests
+                ),
             );
         }
-        println!("  unattributed requests : {}", id.unattributed_requests);
-        println!("  range     : {}", self.range);
+        lang.field("unattributed-requests", 22, id.unattributed_requests);
+        lang.field("range", 10, &self.range);
     }
 }
 

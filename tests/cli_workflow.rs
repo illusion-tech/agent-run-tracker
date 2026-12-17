@@ -18,6 +18,8 @@ mod active_run;
 mod claude_range;
 #[path = "cli_workflow/codex_desktop.rs"]
 mod codex_desktop;
+#[path = "cli_workflow/i18n.rs"]
+mod i18n;
 #[path = "cli_workflow/inspect.rs"]
 mod inspect;
 #[path = "cli_workflow/locate.rs"]
@@ -77,6 +79,7 @@ fn art_bin() -> &'static str {
 
 fn run_art(cwd: &Path, config_path: &Path, args: &[&str]) -> std::process::Output {
     Command::new(art_bin())
+        .env("ART_LANG", "en")
         .current_dir(cwd)
         .env("ART_CONFIG", config_path)
         .args(args)

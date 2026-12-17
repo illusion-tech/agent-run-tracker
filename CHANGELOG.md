@@ -5,6 +5,13 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+- Select English or Simplified Chinese for CLI help, Pretty reports and
+  human-readable diagnostics with `--lang` or `ART_LANG`. Both catalogs ship
+  in the binary. `--lang auto` follows system preferences. Compact and JSON
+  output, including existing diagnostic strings, stay language independent.
+
 ## 0.7.0
 
 ### Highlights

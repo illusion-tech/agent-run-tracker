@@ -36,6 +36,12 @@ publish. Leave consent, commit conventions and external issue creation to the
 project. If tracking is declined, skip it. If authorization or destination is
 unclear, pause tracking and continue the underlying task.
 
+If `art --help` lists `--lang`, use `--lang zh-CN` or `--lang en` for a
+person who requests that language. `--lang auto` bypasses `ART_LANG` for
+one invocation. Keep using stable options, diagnostic codes and JSON fields
+in automation. Display language does not change Compact or JSON, including
+string values such as `preview`, `guidance`, `refine` and error messages.
+
 ## Check or install the CLI
 
 This Skill targets `art 0.7.0`. Use the CLI and Skill from the same release

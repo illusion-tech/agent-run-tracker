@@ -150,7 +150,7 @@ fn lookup_attributes_every_adapter_to_its_registered_surface() {
                 .find(|l| l.split_whitespace().next() == Some(id))
                 .unwrap();
             if names.is_empty() {
-                assert!(line.contains("无适配器"));
+                assert!(line.contains("no adapters in this build"));
             } else {
                 assert!(line.contains(&names.join(", ")));
             }

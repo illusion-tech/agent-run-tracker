@@ -12,12 +12,10 @@ use crate::{CliError, GlobalOpts, WriteError, capabilities};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// 查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
     #[command(
         after_help = "art --json registry lookup --harness \"MiniMax Code\" --model MiniMax-M4\nart --json ingest capabilities --harness minimax/minimax-code/desktop"
     )]
     Lookup(Inputs),
-    /// 只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
     #[command(
         after_help = "art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4"
     )]
@@ -27,10 +25,8 @@ pub(super) enum Command {
 #[derive(Args)]
 #[group(required = true, multiple = true)]
 pub(super) struct Inputs {
-    /// 执行框架与入口（如 openai/codex/desktop）。
     #[arg(long)]
     harness: Option<String>,
-    /// 模型（如 minimax/MiniMax-M4）。
     #[arg(long)]
     model: Option<String>,
 }
@@ -92,28 +88,29 @@ impl<'a> Field<'a> {
         }
     }
 
-    fn describe(&self, name: &str) -> String {
+    fn describe(&self, lang: crate::Lang, name: &str) -> String {
         let status = self
             .kind
-            .unwrap_or(if self.valid { "valid" } else { "invalid" });
-        let mut line = format!("{name} {:?} [{status}]", self.input);
+            .map(str::to_owned)
+            .unwrap_or_else(|| lang.text(if self.valid { "valid" } else { "invalid" }));
+        let mut line = format!("{} {:?} [{status}]", lang.text(name), self.input);
         if let Some(by_id) = &self.adapters {
             for (id, adapters) in by_id {
                 let names = if adapters.is_empty() {
-                    "当前构建无适配器".to_owned()
+                    lang.text("no-adapters")
                 } else {
                     adapters.iter().copied().collect::<Vec<_>>().join(", ")
                 };
                 line.push_str(&format!("\n  {id}  [{names}]"));
             }
             if !by_id.is_empty() {
-                line.push_str("\n  详情请用 art ingest capabilities --harness <ID>");
+                line.push_str(&format!("\n  {}", lang.text("capabilities-hint")));
             }
         } else if !self.candidates.is_empty() {
             line.push_str(&format!("  {}", self.candidates.join(", ")));
         }
-        if let Some(hint) = self.refine {
-            line.push_str(&format!("  {hint}"));
+        if self.refine.is_some() {
+            line.push_str(&format!("  {}", lang.text("refine")));
         }
         line
     }
@@ -132,7 +129,7 @@ pub(super) fn execute(command: Command, opts: &GlobalOpts) -> Result<(), CliErro
         if opts.json {
             report[key] = json!(field);
         } else {
-            lines.push(field.describe(key));
+            lines.push(field.describe(opts.lang, key));
         }
     };
     let unavailable = |err: RegistryError| CliError::Runtime(err.to_string());

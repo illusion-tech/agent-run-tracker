@@ -58,7 +58,7 @@ pub(super) fn restore(
     )?;
     super::check_dataset(&root, &repo, &identity.task_ids)?;
     let started = started_event(&identity);
-    let (terminal, ended) = outcome.event_at(&id, identity.started_at_ms, ended_at_ms)?;
+    let (terminal, ended) = outcome.event_at(cli, &id, identity.started_at_ms, ended_at_ms)?;
     let data = DataRepo::new(&root);
     let mut txn = data.begin(
         RunRef {
@@ -92,7 +92,15 @@ pub(super) fn restore(
             })
         );
     } else if !cli.quiet {
-        println!("Restored {id} ({:?})", terminal.status);
+        println!(
+            "{}",
+            msg!(
+                cli.lang,
+                "restored",
+                run = id,
+                status = format!("{:?}", terminal.status)
+            )
+        );
     }
     Ok(())
 }
