@@ -6,7 +6,10 @@
 //! 2. 严禁仅凭消息或位置认定同一变更：同消息不同改动（`patch_id_mismatch`）、顺序不一致
 //!    （`commit_order_mismatch`）、空 diff/无 patch-id（`missing_patch_id`）、多候选共享同一
 //!    patch-id（`ambiguous_patch_id`）或提交数不等（`commit_count_mismatch`）一律失败关闭，
-//!    保留 `main_oid = None` 并记录明确 `unresolved_reason`。
+//!    保留 `main_oid = None` 并记录明确 `unresolved_reason`；
+//! 3. 变基会丢弃已被新基底吸收的改动块，落地提交的补丁因此少一块，`patch-id` 随之改变。
+//!    此时改用复放取证：以原提交的父提交为合并基，把原提交重放到落地提交的父提交上，
+//!    结果树与落地提交的树相同即认定两端是同一变更。复放不成立或无法完成同样失败关闭。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -22,6 +25,30 @@ pub struct GitCommitInfo {
     pub message: String,
     pub patch_id: Option<String>,
 }
+
+/// 复放取证的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayVerdict {
+    /// 复放成功，结果树与落地提交的树相同：两端是同一变更。
+    Matched,
+    /// 复放无冲突，但结果树与落地提交的树不同。
+    TreeMismatch,
+    /// 复放有冲突（`git merge-tree --write-tree` 退出码 1）。
+    Conflict,
+    /// 复放无法完成：Git 能力不足、父提交或对象取不到，或 git 调用失败。
+    Unavailable(String),
+    /// 未尝试复放，只按 `patch-id` 判定。
+    NotAttempted,
+}
+
+const PATCH_ID_MISMATCH: &str = "patch_id_mismatch: same position/message has different diff";
+const REPLAY_TREE_MISMATCH: &str = "replay_tree_mismatch: replaying the original commit onto the landed parent yields a different tree";
+const REPLAY_CONFLICT: &str =
+    "replay_conflict: replaying the original commit onto the landed parent conflicts";
+
+/// 本机 `git merge-tree` 能力不足时的说明：缺 `--write-tree`（Git 2.38）或 `--merge-base`（Git 2.40）。
+pub const REPLAY_UNSUPPORTED: &str =
+    "git merge-tree lacks --write-tree/--merge-base (Git 2.40 or newer required)";
 
 /// 从提交消息末尾提取 `Agent-Run:` trailer 值（若存在）。
 pub fn extract_agent_run_trailer(message: &str) -> Option<String> {
@@ -45,6 +72,23 @@ pub fn map_rebased_commits(
     final_pr_commits: &[GitCommitInfo],
     merged_main_commits: &[GitCommitInfo],
 ) -> Vec<CommitOidMapping> {
+    map_rebased_commits_with_replay(final_pr_commits, merged_main_commits, |_, _| {
+        ReplayVerdict::NotAttempted
+    })
+}
+
+/// 同 [`map_rebased_commits`]，但允许在 `patch-id` 不同时用复放取证决定两端是否为同一变更。
+///
+/// `replay` 只在两端 `patch-id` 不同、位置相同且不属顺序不一致时被调用。复放通过后，
+/// `Agent-Run:` trailer 与提交消息的核对照常执行，不因复放通过而跳过。
+pub fn map_rebased_commits_with_replay<F>(
+    final_pr_commits: &[GitCommitInfo],
+    merged_main_commits: &[GitCommitInfo],
+    mut replay: F,
+) -> Vec<CommitOidMapping>
+where
+    F: FnMut(&GitCommitInfo, &GitCommitInfo) -> ReplayVerdict,
+{
     if final_pr_commits.len() != merged_main_commits.len() {
         let reason = format!(
             "commit_count_mismatch: pr={}, main={} (possible squash or non-rebase merge)",
@@ -86,73 +130,75 @@ pub fn map_rebased_commits(
             let main_run = extract_agent_run_trailer(&main_commit.message);
             let pr_msg = pr_commit.message.trim();
             let main_msg = main_commit.message.trim();
+            let run_mismatch = pr_run != main_run;
+
+            let mut mapping = CommitOidMapping {
+                original_oid: pr_commit.oid.clone(),
+                main_oid: None,
+                primary_run_id: pr_run,
+                unresolved_reason: None,
+            };
 
             let (Some(pr_pid), Some(main_pid)) = (
                 pr_commit.patch_id.as_deref(),
                 main_commit.patch_id.as_deref(),
             ) else {
-                return CommitOidMapping {
-                    original_oid: pr_commit.oid.clone(),
-                    main_oid: None,
-                    primary_run_id: pr_run,
-                    unresolved_reason: Some(
-                        "missing_patch_id: empty diff or unverifiable patch-id".to_string(),
-                    ),
-                };
+                mapping.unresolved_reason =
+                    Some("missing_patch_id: empty diff or unverifiable patch-id".to_string());
+                return mapping;
             };
 
             if pr_patch_counts.get(pr_pid).copied().unwrap_or(0) > 1
                 || main_patch_counts.get(main_pid).copied().unwrap_or(0) > 1
             {
-                return CommitOidMapping {
-                    original_oid: pr_commit.oid.clone(),
-                    main_oid: None,
-                    primary_run_id: pr_run,
-                    unresolved_reason: Some(
-                        "ambiguous_patch_id: multiple commits share identical patch-id".to_string(),
-                    ),
-                };
+                mapping.unresolved_reason = Some(
+                    "ambiguous_patch_id: multiple commits share identical patch-id".to_string(),
+                );
+                return mapping;
             }
 
             if pr_pid != main_pid {
-                let reason = if main_patch_index
+                if main_patch_index
                     .get(pr_pid)
                     .is_some_and(|&m_idx| m_idx != idx)
                 {
-                    "commit_order_mismatch: patch-id found at different commit position".to_string()
-                } else {
-                    "patch_id_mismatch: same position/message has different diff".to_string()
-                };
-                return CommitOidMapping {
-                    original_oid: pr_commit.oid.clone(),
-                    main_oid: None,
-                    primary_run_id: pr_run,
-                    unresolved_reason: Some(reason),
-                };
+                    mapping.unresolved_reason = Some(
+                        "commit_order_mismatch: patch-id found at different commit position"
+                            .to_string(),
+                    );
+                    return mapping;
+                }
+                match replay(pr_commit, main_commit) {
+                    ReplayVerdict::Matched => {}
+                    ReplayVerdict::TreeMismatch => {
+                        mapping.unresolved_reason = Some(REPLAY_TREE_MISMATCH.to_string());
+                        return mapping;
+                    }
+                    ReplayVerdict::Conflict => {
+                        mapping.unresolved_reason = Some(REPLAY_CONFLICT.to_string());
+                        return mapping;
+                    }
+                    ReplayVerdict::Unavailable(detail) => {
+                        mapping.unresolved_reason = Some(format!(
+                            "{PATCH_ID_MISMATCH} (replay unavailable: {detail})"
+                        ));
+                        return mapping;
+                    }
+                    ReplayVerdict::NotAttempted => {
+                        mapping.unresolved_reason = Some(PATCH_ID_MISMATCH.to_string());
+                        return mapping;
+                    }
+                }
             }
 
-            if pr_run != main_run {
-                CommitOidMapping {
-                    original_oid: pr_commit.oid.clone(),
-                    main_oid: None,
-                    primary_run_id: pr_run,
-                    unresolved_reason: Some("agent_run_trailer_mismatch".to_string()),
-                }
+            if run_mismatch {
+                mapping.unresolved_reason = Some("agent_run_trailer_mismatch".to_string());
             } else if pr_msg != main_msg {
-                CommitOidMapping {
-                    original_oid: pr_commit.oid.clone(),
-                    main_oid: None,
-                    primary_run_id: pr_run,
-                    unresolved_reason: Some("commit_message_mismatch".to_string()),
-                }
+                mapping.unresolved_reason = Some("commit_message_mismatch".to_string());
             } else {
-                CommitOidMapping {
-                    original_oid: pr_commit.oid.clone(),
-                    main_oid: Some(main_commit.oid.clone()),
-                    primary_run_id: pr_run,
-                    unresolved_reason: None,
-                }
+                mapping.main_oid = Some(main_commit.oid.clone());
             }
+            mapping
         })
         .collect()
 }
@@ -245,4 +291,92 @@ pub fn read_git_commits(repo_dir: &Path, rev_range: &str) -> Result<Vec<GitCommi
         });
     }
     Ok(commits)
+}
+
+fn resolve_rev(repo_dir: &Path, rev: &str) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(repo_dir)
+        .args(["rev-parse", "--verify", "--quiet", rev])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let oid = text.lines().next()?.trim();
+    (!oid.is_empty()).then(|| oid.to_string())
+}
+
+/// 本机 `git merge-tree` 是否同时支持 `--write-tree`（Git 2.38）与 `--merge-base`（Git 2.40）。
+///
+/// 帮助文本写作 `--[no-]merge-base`，因此按 `merge-base` 子串匹配，不按完整选项名。
+pub fn git_merge_tree_replay_supported(repo_dir: &Path) -> bool {
+    let Ok(out) = Command::new("git")
+        .current_dir(repo_dir)
+        .args(["merge-tree", "-h"])
+        .output()
+    else {
+        return false;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.contains("write-tree") && text.contains("merge-base")
+}
+
+/// 复放取证：以 `original_oid` 的父提交为合并基，把 `original_oid` 重放到 `main_oid` 的
+/// 父提交上，结果树与 `main_oid` 的树相同即判定两端是同一变更。
+///
+/// 合并基必须显式指定：git 自动取的是整个 PR 的分叉点，多提交 PR 会得到不同的树。
+/// `git merge-tree --write-tree` 只把结果树写进对象库，不改引用、索引与工作区。冲突时
+/// 退出码为 1 且首行仍输出树 OID，因此必须先判退出码再比对树。
+pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str) -> ReplayVerdict {
+    let Some(original_parent) = resolve_rev(repo_dir, &format!("{original_oid}^")) else {
+        return ReplayVerdict::Unavailable(
+            "parent of the original commit is unavailable".to_string(),
+        );
+    };
+    let Some(main_parent) = resolve_rev(repo_dir, &format!("{main_oid}^")) else {
+        return ReplayVerdict::Unavailable(
+            "parent of the landed commit is unavailable".to_string(),
+        );
+    };
+    let Some(landed_tree) = resolve_rev(repo_dir, &format!("{main_oid}^{{tree}}")) else {
+        return ReplayVerdict::Unavailable("tree of the landed commit is unavailable".to_string());
+    };
+
+    let out = Command::new("git")
+        .current_dir(repo_dir)
+        .arg("merge-tree")
+        .arg("--write-tree")
+        .arg(format!("--merge-base={original_parent}"))
+        .arg(&main_parent)
+        .arg(original_oid)
+        .output();
+    let out = match out {
+        Ok(out) => out,
+        Err(err) => {
+            return ReplayVerdict::Unavailable(format!("无法执行 git merge-tree: {err}"));
+        }
+    };
+
+    match out.status.code() {
+        Some(0) => {
+            let tree = String::from_utf8_lossy(&out.stdout);
+            let tree = tree.lines().next().unwrap_or_default().trim();
+            if tree.eq_ignore_ascii_case(landed_tree.as_str()) {
+                ReplayVerdict::Matched
+            } else {
+                ReplayVerdict::TreeMismatch
+            }
+        }
+        Some(1) => ReplayVerdict::Conflict,
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr.lines().next().unwrap_or_default().trim();
+            ReplayVerdict::Unavailable(format!("git merge-tree 失败: {detail}"))
+        }
+    }
 }

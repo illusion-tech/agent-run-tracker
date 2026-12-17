@@ -400,13 +400,15 @@ was then. Checks include the following restrictions.
 
 ## 5. Deterministic Rebase SHA Backfill (`git_sync.rs`)
 
-When a PR is merged via rebase (linear history), commit SHAs change between the PR branch and `main`. `art sync pr` resolves `original_oid -> main_oid` in two deterministic steps:
+When a PR is merged via rebase (linear history), commit SHAs change between the PR branch and `main`. `art sync pr` resolves `original_oid -> main_oid` in two deterministic steps, with content evidence from `git patch-id --stable` and, where that differs, from a replay of the commit:
 
 1. Read the commit list in `--pr-range` (final queued PR head) and `--main-range` (commits landed on `main`).
-2. Match commits strictly by `git patch-id --stable` (plus commit position verification):
+2. Match commits by `git patch-id --stable` (plus commit position verification):
    - **Exact 1-to-1 match**: Backfills `main_oid` on both `primary_author` and `contributing` commit links.
-   - **Squash / ambiguity / unmatched**: Fails closed—leaves `main_oid = null` and records an explicit `unresolved_reason` surfaced by `art report doctor`.
-3. Works identically on both SHA-1 (40-hex) and SHA-256 (64-hex) Git repositories.
+   - **Different patch-id at the same position**: Rebase drops a hunk the new base already contains, so the landed patch is shorter and its patch-id changes. ART then replays the original commit onto the landed parent with `git merge-tree --write-tree --merge-base=<original_oid^> <main_oid^> <original_oid>` and compares the result with the tree of `main_oid`. Equal trees mean the same change. The merge base must be the parent of that commit: git's own merge base is the fork point of the whole PR, which yields a different tree for later commits of the same PR. Position, `Agent-Run:` trailer and commit message are verified afterwards as for any other pair.
+   - **Squash / ambiguity / unmatched / replay not established**: Fails closed—leaves `main_oid = null` and records an explicit `unresolved_reason` (`replay_tree_mismatch`, `replay_conflict`, or `patch_id_mismatch` with `replay unavailable: <reason>`) surfaced by `art report doctor`.
+3. Replay needs `git merge-tree --write-tree` (Git 2.38) and `--merge-base` (Git 2.40). Without them ART falls back to the patch-id judgment and says so in its output and in `unresolved_reason`; it never resolves a commit silently. `git merge-tree --write-tree` only writes the resulting tree into the object database and leaves refs, index and working tree untouched.
+4. Works identically on both SHA-1 (40-hex) and SHA-256 (64-hex) Git repositories.
 
 ## 6. Identity and Write Model (Schema v3)
 

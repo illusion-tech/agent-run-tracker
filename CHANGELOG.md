@@ -18,6 +18,10 @@ are described on their GitHub Release pages.
   totals unknown (#112).
 - Report zero reasoning tokens when output is known to be zero, including
   a Run's share of a cumulative counter (#115).
+- Recover a rebased commit whose hunk the new base already contained:
+  `art sync pr` verifies a differing patch-id at the same position by
+  replaying the original commit onto the landed parent, and backfills
+  `main_oid` when the resulting tree equals the landed tree (#117).
 
 ## 0.7.0
 

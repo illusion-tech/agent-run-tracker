@@ -40,7 +40,10 @@ use agent_run_tracker::config::{
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
     resolve_repo_name, save_user_config,
 };
-use agent_run_tracker::git_sync::{map_rebased_commits, read_git_commits};
+use agent_run_tracker::git_sync::{
+    REPLAY_UNSUPPORTED, ReplayVerdict, git_merge_tree_replay_supported,
+    map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
+};
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
 use agent_run_tracker::publish::{
@@ -3085,7 +3088,25 @@ fn handle_sync(
             let repo_dir = git_repo.unwrap_or_else(|| cwd.to_path_buf());
             let pr_commits = read_git_commits(&repo_dir, &pr_range)?;
             let main_commits = read_git_commits(&repo_dir, &main_range)?;
-            let mappings = map_rebased_commits(&pr_commits, &main_commits);
+            // patch-id 不同时的复放取证：合并基取每个提交自己的父提交。能力不足时退回
+            // patch-id 判定并写明原因，不静默当作已解析。
+            let replay_supported = git_merge_tree_replay_supported(&repo_dir);
+            let mut replay_attempted = 0usize;
+            let mut replay_matched = 0usize;
+            let mut replay_unavailable = 0usize;
+            let mappings =
+                map_rebased_commits_with_replay(&pr_commits, &main_commits, |original, landed| {
+                    if !replay_supported {
+                        replay_unavailable += 1;
+                        return ReplayVerdict::Unavailable(REPLAY_UNSUPPORTED.to_string());
+                    }
+                    replay_attempted += 1;
+                    let verdict = verify_rebased_replay(&repo_dir, &original.oid, &landed.oid);
+                    if verdict == ReplayVerdict::Matched {
+                        replay_matched += 1;
+                    }
+                    verdict
+                });
             let resolved = mappings.iter().filter(|m| m.main_oid.is_some()).count();
             let record = PrSyncRecord {
                 schema_version: SCHEMA_VERSION,
@@ -3107,6 +3128,12 @@ fn handle_sync(
                         "review_rework_rounds": rework_rounds,
                         "total_commits": record.commit_mappings.len(),
                         "resolved": resolved,
+                        "replay": {
+                            "supported": replay_supported,
+                            "attempted": replay_attempted,
+                            "matched": replay_matched,
+                            "unavailable": replay_unavailable,
+                        },
                         "path": path,
                     })
                 );
@@ -3125,6 +3152,27 @@ fn handle_sync(
                         path = path.display()
                     )
                 );
+                if replay_unavailable > 0 {
+                    println!(
+                        "{}",
+                        msg!(
+                            cli.lang,
+                            "sync-pr-replay-unavailable",
+                            reason = REPLAY_UNSUPPORTED,
+                            count = replay_unavailable
+                        )
+                    );
+                } else if replay_attempted > 0 {
+                    println!(
+                        "{}",
+                        msg!(
+                            cli.lang,
+                            "sync-pr-replay",
+                            matched = replay_matched,
+                            attempted = replay_attempted
+                        )
+                    );
+                }
             }
             Ok(())
         }

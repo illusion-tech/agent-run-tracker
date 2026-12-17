@@ -1169,3 +1169,73 @@ fn v1_validation_requires_a_count_or_explicit_null() {
     assert_eq!(validate(&record), Some(0));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn sync_pr_replay_recovers_a_hunk_already_on_main() {
+    let root = temp_dir("pr-replay");
+    init_git(&root);
+    fs::write(root.join("doc.md"), "Date: OLD\n").unwrap();
+    run_git(&root, &["add", "doc.md"]);
+    run_git(&root, &["commit", "-m", "chore: doc"]);
+    let base_oid = run_git(&root, &["rev-parse", "HEAD"]);
+
+    // 先合入的另一个 PR 把同一行改成相同的值
+    run_git(&root, &["checkout", "-b", "other"]);
+    fs::write(root.join("doc.md"), "Date: NEW\n").unwrap();
+    run_git(&root, &["add", "doc.md"]);
+    run_git(&root, &["commit", "-m", "docs: bump date"]);
+    run_git(&root, &["checkout", "main"]);
+    run_git(&root, &["merge", "--ff-only", "other"]);
+    let main_tip = run_git(&root, &["rev-parse", "HEAD"]);
+
+    // 本 PR：同一行改成相同值，并新增一个文件
+    run_git(&root, &["checkout", "-b", "pr-orig", &base_oid]);
+    fs::write(root.join("doc.md"), "Date: NEW\n").unwrap();
+    fs::write(root.join("y.txt"), "y\n").unwrap();
+    run_git(&root, &["add", "doc.md", "y.txt"]);
+    run_git(&root, &["commit", "-m", "feat: our change"]);
+    run_git(&root, &["checkout", "-b", "pr-rebased", "pr-orig"]);
+    run_git(&root, &["rebase", "main"]);
+    let landed = run_git(&root, &["rev-parse", "pr-rebased"]);
+
+    let pr_range = format!("{base_oid}..pr-orig");
+    let main_range = format!("{main_tip}..pr-rebased");
+    let args = [
+        "--json",
+        "sync",
+        "pr",
+        "--pr",
+        "117",
+        "--pr-range",
+        pr_range.as_str(),
+        "--main-range",
+        main_range.as_str(),
+        "--task",
+        "gh:illusion-tech/demo#117",
+    ];
+    let result = json_in(&root, "demo", &args);
+    assert_eq!(result["total_commits"], 1);
+
+    let record: Value =
+        serde_json::from_slice(&fs::read(root.join(result["path"].as_str().unwrap())).unwrap())
+            .unwrap();
+    let mapping = &record["commit_mappings"][0];
+
+    if result["replay"]["supported"] == Value::Bool(true) {
+        assert_eq!(result["resolved"], 1);
+        assert_eq!(result["replay"]["attempted"], 1);
+        assert_eq!(result["replay"]["matched"], 1);
+        assert_eq!(result["replay"]["unavailable"], 0);
+        assert_eq!(mapping["main_oid"], landed);
+        assert!(mapping["unresolved_reason"].is_null());
+    } else {
+        // Git 能力不足：退回 patch-id 判定并写明原因，不静默当作已解析
+        assert_eq!(result["resolved"], 0);
+        assert_eq!(result["replay"]["unavailable"], 1);
+        assert!(mapping["main_oid"].is_null());
+        let reason = mapping["unresolved_reason"].as_str().unwrap();
+        assert!(reason.contains("patch_id_mismatch"), "{reason}");
+        assert!(reason.contains("replay unavailable"), "{reason}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
