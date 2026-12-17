@@ -33,7 +33,7 @@ fn help_is_local_before_config_or_execution() {
         "{mirror}"
     );
     let zh = success("zh-CN", &["report", "task", "--help"]);
-    assert!(zh.contains("用法:") && zh.contains("显示帮助"));
+    assert!(zh.contains("用法:") && zh.contains("显示帮助") && zh.contains("--lang <LANG>"));
     assert_eq!(
         success("en", &["--lang", "zh-CN", "help", "report", "task"]),
         zh
@@ -43,7 +43,12 @@ fn help_is_local_before_config_or_execution() {
         zh
     );
     let en = success("en", &["report", "task", "--help"]);
-    assert!(en.contains("Usage:") && en.contains("for one work item"));
+    assert!(
+        en.contains("Usage:") && en.contains("for one work item") && en.contains("--lang <LANG>")
+    );
+    let group_help = success("zh-CN", &["--json", "report", "--lang=en", "--help"]);
+    assert!(group_help.contains("Show matching Runs") && group_help.contains("--lang <LANG>"));
+    assert!(!group_help.contains("读取工作项"), "{group_help}");
     assert_eq!(
         success("zh-CN", &["report", "--lang", "en", "task", "--help"]),
         en
@@ -150,6 +155,49 @@ fn protected_errors_remain_redacted() {
         }
     }
 }
+
+// Captured from v0.7.0 (aeb3a9a) with `art --json <group>`. Only the
+// executable name in Usage varies between Windows and Unix. Comparing the
+// current locales to each other would miss a shared loss of help text.
+#[test]
+fn missing_subcommand_json_matches_v070() {
+    let bin = std::path::Path::new(super::art_bin())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    for (group, baseline) in [
+        ("report", include_str!("../fixtures/cli-v0.7.0/report.txt")),
+        ("run", include_str!("../fixtures/cli-v0.7.0/run.txt")),
+        ("sync", include_str!("../fixtures/cli-v0.7.0/sync.txt")),
+        ("ingest", include_str!("../fixtures/cli-v0.7.0/ingest.txt")),
+        (
+            "registry",
+            include_str!("../fixtures/cli-v0.7.0/registry.txt"),
+        ),
+    ] {
+        let message = baseline
+            .replace("\r\n", "\n")
+            .replace("Usage: art ", &format!("Usage: {bin} "));
+        let expected = serde_json::json!({"ok":false,"kind":"validation","error":message});
+        for args in [
+            &["--json", group][..],
+            &["--lang=en", "--json", group],
+            &["--json", group, "--lang", "zh-CN"],
+            &["--json", group, "--lang=en"],
+        ] {
+            let out = run("auto", args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!("{expected}\n"),
+                "{args:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn regular_parse_errors_json_do_not_change_with_language() {
     let args = ["--json", "report", "task", "--oops"];

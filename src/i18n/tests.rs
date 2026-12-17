@@ -34,10 +34,19 @@ fn explicit_selection_then_environment_then_system_preferences() {
 fn flag_scan_stops_at_the_option_terminator() {
     assert_eq!(
         requested(["report", "--lang", "en", "--", "--lang=zh-CN"]),
-        Ok(Some("en".into()))
+        Ok(Some(LanguageFlag {
+            value: "en".into(),
+            tokens: 1..3
+        }))
     );
     assert_eq!(requested(["--", "--lang=bogus"]), Ok(None));
-    assert_eq!(requested(["--lang=auto"]), Ok(Some("auto".into())));
+    assert_eq!(
+        requested(["--lang=auto"]),
+        Ok(Some(LanguageFlag {
+            value: "auto".into(),
+            tokens: 0..1
+        }))
+    );
     for args in [
         &["--lang"][..],
         &["--lang="],
@@ -52,7 +61,10 @@ fn flag_scan_stops_at_the_option_terminator() {
         use std::os::unix::ffi::OsStrExt;
         assert_eq!(
             requested([OsStr::from_bytes(b"/tmp/\xff"), OsStr::new("--lang=zh-CN")]),
-            Ok(Some("zh-CN".into()))
+            Ok(Some(LanguageFlag {
+                value: "zh-CN".into(),
+                tokens: 1..2
+            }))
         );
     }
 }

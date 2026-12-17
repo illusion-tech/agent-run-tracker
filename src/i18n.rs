@@ -151,31 +151,43 @@ fn resolve<I: Iterator<Item = String>>(
         .unwrap_or(Lang::En)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LanguageFlag {
+    pub(crate) value: String,
+    // Positions in the argument list, excluding argv[0].
+    pub(crate) tokens: std::ops::Range<usize>,
+}
+
 // clap may return help or an error before a typed Cli exists. Read only the
 // language flag, keeping all other arguments as native OsStrings.
 pub(crate) fn requested<I: IntoIterator<Item = impl AsRef<OsStr>>>(
     args: I,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<LanguageFlag>, ()> {
     let mut selected = None;
-    let mut it = args.into_iter().take_while(|a| a.as_ref() != "--");
-    while let Some(arg) = it.next() {
-        let code = if arg.as_ref() == "--lang" {
-            it.next()
-                .and_then(|s| s.as_ref().to_str().map(str::to_owned))
-                .ok_or(())?
+    let mut it = args
+        .into_iter()
+        .take_while(|a| a.as_ref() != "--")
+        .enumerate();
+    while let Some((index, arg)) = it.next() {
+        let (code, width) = if arg.as_ref() == "--lang" {
+            let (_, value) = it.next().ok_or(())?;
+            (value.as_ref().to_str().ok_or(())?.to_owned(), 2)
         } else if let Some(s) = arg
             .as_ref()
             .to_str()
             .and_then(|s| s.strip_prefix("--lang="))
         {
-            s.to_owned()
+            (s.to_owned(), 1)
         } else {
             continue;
         };
         if selected.is_some() || !matches!(code.as_str(), "en" | "zh-CN" | "auto") {
             return Err(());
         }
-        selected = Some(code);
+        selected = Some(LanguageFlag {
+            value: code,
+            tokens: index..index + width,
+        });
     }
     Ok(selected)
 }

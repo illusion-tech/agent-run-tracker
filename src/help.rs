@@ -41,6 +41,11 @@ fn localize(cmd: Command, path: &str, lang: Lang) -> Command {
             localize(sub, &child, lang)
         })
         .mut_args(|arg| {
+            let arg = if arg.get_id() == "lang" {
+                arg.hide(false)
+            } else {
+                arg
+            };
             let mut text = lang.text(&arg_key(path, &arg));
             let section = if arg.is_positional() {
                 "arguments"
@@ -81,6 +86,25 @@ fn localize(cmd: Command, path: &str, lang: Lang) -> Command {
         cmd = cmd.after_help(text);
     }
     cmd
+}
+
+// A trailing --lang counts as an argument to clap. With no other options
+// in the group it replaces v0.7.0's full subcommand help with a short error.
+// After private diagnostics have been handled, retry only this error without
+// the validated selector. Never dispatch a command or replace other errors.
+pub(super) fn json_error(err: &clap::Error, flag: Option<&crate::i18n::LanguageFlag>) -> String {
+    if err.kind() == ErrorKind::MissingSubcommand
+        && let Some(flag) = flag
+    {
+        let mut argv: Vec<_> = std::env::args_os().collect();
+        argv.drain(flag.tokens.start + 1..flag.tokens.end + 1);
+        if let Err(help) = Cli::command().try_get_matches_from(argv)
+            && help.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        {
+            return help.to_string();
+        }
+    }
+    err.to_string()
 }
 
 pub(super) fn display(original: clap::Error, lang: Lang) -> ! {
