@@ -6,10 +6,11 @@
 //! common case: the nearest ancestor that holds `.git` is the worktree top;
 //! a `.git` directory is the Git directory, and a `.git` file names it with
 //! a `gitdir: ` line, relative to the file, as linked worktrees and
-//! submodules do. As Git reads such a file, and `commondir`, only the line
-//! terminators at its end are removed: spaces belong to the path. A directory inside Git metadata, or a bare repository, is
-//! not a worktree and is refused. A relative start is resolved against the
-//! working directory of the process first.
+//! submodules do. In these files and in `commondir`, Git strips only the
+//! trailing line terminators. Spaces belong to the path. On Unix the path
+//! bytes need not be UTF-8. A directory inside Git metadata or a bare
+//! repository is refused. A relative start is resolved against the working
+//! directory of the process first.
 //!
 //! A Git directory is recognised as Git recognises one: `HEAD` holds a
 //! symbolic ref under `refs/` or an object name, and `objects` and `refs`
@@ -39,7 +40,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -145,7 +146,9 @@ fn in_process(cwd: &Path) -> Result<Option<PathBuf>, String> {
 /// declares a repository format that the Git on `PATH` may not support.
 /// An unreadable configuration counts as one that does.
 fn configures_worktree(git_dir: &Path) -> bool {
-    let common = common_dir(git_dir).unwrap_or_else(|| git_dir.to_path_buf());
+    let Ok(common) = common_dir(git_dir) else {
+        return true;
+    };
     [common.join("config"), git_dir.join("config.worktree")]
         .iter()
         .any(|file| match fs::read_to_string(file) {
@@ -251,48 +254,70 @@ fn ask_git(cwd: &Path, env: &DiscoveryEnv) -> Result<PathBuf, String> {
     if !out.status.success() {
         return Err("当前目录不是 Git 仓库（无法定位 worktree 活动运行指针）".to_string());
     }
-    let raw =
-        String::from_utf8(out.stdout).map_err(|err| format!("git-dir 输出不是 UTF-8: {err}"))?;
-    let mut lines = raw.lines();
-    if lines.next() != Some("true") {
+    // Git prints one flag and one path. Use the flag's line ending to
+    // remove exactly one terminator. A Unix path can itself contain CR or LF.
+    let dir = if let Some(rest) = out.stdout.strip_prefix(b"true\n") {
+        rest.strip_suffix(b"\n").unwrap_or(rest)
+    } else if let Some(rest) = out.stdout.strip_prefix(b"true\r\n") {
+        rest.strip_suffix(b"\r\n").unwrap_or(rest)
+    } else {
         return Err("请在 Git 工作树内操作活动运行，裸仓或 Git 元数据目录不可用".into());
+    };
+    if dir.is_empty() {
+        return Err("缺少 Git 目录".into());
     }
-    let dir = lines
-        .next()
-        .filter(|dir| !dir.is_empty())
-        .ok_or("缺少 Git 目录")?;
-    if lines.next().is_some() {
+    // Preserve .. after a symlink. Never create a directory from malformed output.
+    let path = cwd.join(git_path(dir).map_err(|err| format!("git-dir 输出不是 UTF-8: {err}"))?);
+    if !path.is_dir() {
         return Err("无法确定 Git 工作树目录".into());
     }
-    // Joined, not tidied: `..` in what Git reports may follow a symbolic
-    // link.
-    Ok(cwd.join(dir))
+    Ok(path)
+}
+
+/// Git uses native path bytes on Unix. Other platforms retain the UTF-8
+/// contract for paths in metadata files and the output of Git.
+fn git_path(bytes: &[u8]) -> io::Result<&Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(Path::new)
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))
+    }
+}
+
+/// Git strips only trailing line terminators from a path file.
+fn git_file_value(file: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = fs::read(file)?;
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    Ok(bytes)
 }
 
 /// The Git directory that a `.git` file names.
 fn linked(file: &Path) -> Result<PathBuf, String> {
-    let text =
-        fs::read_to_string(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-    // As Git reads it: the fixed prefix, then the path up to the line end,
-    // whose spaces are part of it.
-    let target = git_file_value(&text)
-        .strip_prefix("gitdir: ")
+    let read_error = |err| format!("读取 {} 失败: {err}", file.display());
+    let value = git_file_value(file).map_err(read_error)?;
+    let target = value
+        .strip_prefix(b"gitdir: ")
         .filter(|target| !target.is_empty())
         .ok_or_else(|| format!("{} 不是有效的 gitdir 文件", file.display()))?;
     let base = file.parent().unwrap_or(Path::new(""));
-    Ok(base.join(target))
+    Ok(base.join(git_path(target).map_err(read_error)?))
 }
 
-/// The common directory of a linked worktree's Git directory, if it has one.
-fn common_dir(git_dir: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(git_dir.join("commondir")).ok()?;
-    Some(git_dir.join(git_file_value(&text)))
-}
-
-/// The value of a file that Git writes with one path: everything but the
-/// line terminators at its end. Git keeps any other byte, spaces included.
-fn git_file_value(text: &str) -> &str {
-    text.trim_end_matches(['\n', '\r'])
+/// Shared refs live in the Git directory itself unless commondir names another.
+fn common_dir(git_dir: &Path) -> io::Result<PathBuf> {
+    match git_file_value(&git_dir.join("commondir")) {
+        Ok(value) => Ok(git_dir.join(git_path(&value)?)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(git_dir.to_owned()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether `dir` is a Git directory as Git recognises one: `HEAD` holds a
@@ -304,15 +329,9 @@ fn is_git_dir(dir: &Path) -> bool {
     let valid_head = head
         .strip_prefix("ref:")
         .map_or_else(|| is_hex(head), |name| name.trim().starts_with("refs/"));
-    let common = if dir.join("commondir").exists() {
-        match common_dir(dir) {
-            Some(common) => common,
-            None => return false,
-        }
-    } else {
-        dir.to_path_buf()
-    };
-    valid_head && common.join("objects").is_dir() && common.join("refs").is_dir()
+    valid_head
+        && common_dir(dir)
+            .is_ok_and(|common| common.join("objects").is_dir() && common.join("refs").is_dir())
 }
 
 /// Whether `value` is a full object name in hex, of either case.
@@ -330,11 +349,7 @@ pub struct Unsupported;
 /// [`Unsupported`] for a layout other than the files ref backend, or a ref
 /// whose content it cannot read.
 pub fn head_oid(git_dir: &Path) -> Result<Option<String>, Unsupported> {
-    let common = match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(text) => git_dir.join(git_file_value(&text)),
-        Err(err) if err.kind() == ErrorKind::NotFound => git_dir.to_path_buf(),
-        Err(_) => return Err(Unsupported),
-    };
+    let common = common_dir(git_dir).map_err(|_| Unsupported)?;
     if common.join("reftable").exists() || git_dir.join("reftable").exists() {
         return Err(Unsupported);
     }
@@ -681,6 +696,32 @@ mod tests {
         }
         assert_ne!(heads[0], heads[1]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_git_dir_and_common_dir_are_read_in_process() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = temp("raw-common-dir").canonicalize().unwrap();
+        let tree = root.join("tree");
+        let metadata = root.join(OsStr::from_bytes(b"meta-\xff"));
+        let common = root.join(OsStr::from_bytes(b"shared-\xfe "));
+        git_dir(&common);
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let oid = "a".repeat(40);
+        fs::write(common.join("refs/heads/main"), &oid).unwrap();
+        fs::create_dir(&metadata).unwrap();
+        fs::write(metadata.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(metadata.join("commondir"), b"../shared-\xfe \r\n").unwrap();
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join(".git"), b"gitdir: ../meta-\xff\r\n").unwrap();
+
+        let found = in_process(&tree).unwrap().expect("no Git subprocess");
+        assert!(same(&found, &metadata));
+        assert_eq!(head_oid(&found), Ok(Some(oid)));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

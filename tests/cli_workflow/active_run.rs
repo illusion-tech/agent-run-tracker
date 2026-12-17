@@ -1325,66 +1325,161 @@ fn switching_data_branches_mid_ingest_cannot_recreate_a_missing_run() {
     assert!(!w.pointer().exists());
 }
 
-/// Two worktrees whose Git directories differ only by a trailing space each
-/// start their own Run, at their own HEAD, by in-process discovery.
 #[cfg(unix)]
-#[test]
-fn a_git_dir_whose_name_ends_in_a_space_keeps_its_own_run() {
-    let w = Workspace::new("trailing-space");
-    let mut trees = Vec::new();
-    for (name, meta) in [("one", "metadata"), ("two", "metadata ")] {
-        let tree = w.root.join(name);
-        fs::create_dir(&tree).unwrap();
-        let separate = format!("--separate-git-dir={}", w.root.join(meta).display());
-        run_git(
-            &tree,
-            &["init", "-q", "--template=", "-b", "main", &separate],
-        );
-        run_git(
-            &tree,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.com",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                name,
-            ],
-        );
-        let head = run_git(&tree, &["rev-parse", "HEAD"]);
-        trees.push((tree, w.root.join(meta), head));
+mod git_dir_paths {
+    use super::*;
+    use agent_run_tracker::git_dir::DISCOVERY_ENV;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    const START: &[&str] = &[
+        "start",
+        "--harness",
+        "openai/codex/cli",
+        "--task",
+        "gh:example/demo#2",
+        "--year-month",
+        MONTH,
+    ];
+
+    fn run(w: &Workspace, tree: &Path, ask_git: bool, args: &[&str]) -> Output {
+        let mut cmd = w.command(tree);
+        for name in DISCOVERY_ENV {
+            cmd.env_remove(name);
+        }
+        if ask_git {
+            cmd.env("GIT_CEILING_DIRECTORIES", &w.root);
+        }
+        cmd.args(["--repo", "demo", "--data-repo"])
+            .arg(&w.data)
+            .arg("run")
+            .args(args)
+            .output()
+            .unwrap()
     }
-    let (tree, meta, head) = &trees[1];
-    w.declare(tree);
-    // Without discovery variables, so that discovery runs in process.
-    let out = Command::new(art_bin())
-        .current_dir(tree)
-        .env("ART_CONFIG", w.root.join("config.json"))
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CEILING_DIRECTORIES")
-        .args(["--json", "--repo", "demo", "--data-repo"])
-        .arg(&w.data)
-        .args([
-            "run",
-            "start",
-            "--harness",
-            "openai/codex/cli",
-            "--task",
-            &work_item("two"),
-            "--year-month",
-            MONTH,
-        ])
-        .output()
-        .unwrap();
-    let run = success(out);
-    let id = run["run_id"].as_str().unwrap();
-    assert!(meta.join("art/active-run.json").exists());
-    assert!(!trees[0].1.join("art").exists());
-    let record = fs::read_to_string(w.runs().join(format!("{id}.jsonl"))).unwrap();
-    assert!(record.contains(head.as_str()), "{record}");
-    assert!(!record.contains(trees[0].2.as_str()), "{record}");
+
+    fn check_separate_dirs(ask_git: bool) {
+        let w = Workspace::new("git-dir-bytes");
+        w.declare(&w.tree);
+        // A trimmed or lossy path would select a neighbour's active Run.
+        for (name, dir) in [
+            ("one", &b"metadata"[..]),
+            ("two", b"metadata "),
+            ("three", "metadata-\u{fffd}".as_bytes()),
+            ("four", b"metadata-\xff"),
+        ] {
+            let tree = w.root.join(name);
+            let meta = w.root.join(OsStr::from_bytes(dir));
+            fs::create_dir(&tree).unwrap();
+            let init = Command::new("git")
+                .current_dir(&tree)
+                .args([
+                    "init",
+                    "-q",
+                    "--template=",
+                    "-b",
+                    "main",
+                    "--separate-git-dir",
+                ])
+                .arg(&meta)
+                .output()
+                .unwrap();
+            assert!(init.status.success(), "{init:?}");
+            run_git(
+                &tree,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    name,
+                ],
+            );
+            let head = run_git(&tree, &["rev-parse", "HEAD"]);
+            let start = success(run(&w, &tree, ask_git, START));
+            let id = start["run_id"].as_str().unwrap();
+            assert_eq!(start["base_oid"], head);
+            let pointer: Value =
+                serde_json::from_slice(&fs::read(meta.join("art/active-run.json")).unwrap())
+                    .unwrap();
+            assert_eq!(pointer["run_id"], id);
+            let record = fs::read_to_string(w.runs().join(format!("{id}.jsonl"))).unwrap();
+            assert!(record.contains(&head), "{record}");
+            assert_eq!(
+                success(run(&w, &tree, ask_git, &["status"]))["active"]["run_id"],
+                id
+            );
+        }
+    }
+
+    #[test]
+    fn separate_dirs_in_process() {
+        check_separate_dirs(false);
+    }
+
+    #[test]
+    fn separate_dirs_via_git() {
+        check_separate_dirs(true);
+    }
+
+    #[test]
+    fn git_dir_env_preserves_carriage_returns_and_newlines() {
+        let w = Workspace::new("git-dir-env");
+        let start = success(w.start(&w.tree, "one"));
+        let mut meta = w.tree.join(".git");
+        for name in [b"meta-\xff\r".as_slice(), b"meta-\xff\nnested"] {
+            let next = w.root.join(OsStr::from_bytes(name));
+            fs::rename(meta, &next).unwrap();
+            meta = next;
+            let status = w
+                .command(&w.tree)
+                .env("GIT_DIR", &meta)
+                .env("GIT_WORK_TREE", &w.tree)
+                .args(["run", "status"])
+                .output()
+                .unwrap();
+            assert_eq!(success(status)["active"]["run_id"], start["run_id"]);
+        }
+    }
+
+    #[test]
+    fn renamed_metadata_keeps_the_original_run() {
+        let w = Workspace::new("renamed-git-dir");
+        let start = success(w.start(&w.tree, "one"));
+        let id = start["run_id"].as_str().unwrap();
+        let before = fs::read(w.pointer()).unwrap();
+        let meta = w.root.join(OsStr::from_bytes(b"moved-\xff"));
+        let dot_git = w.tree.join(".git");
+        fs::rename(&dot_git, &meta).unwrap();
+        fs::write(&dot_git, b"gitdir: ../moved-\xff\n").unwrap();
+        for ask_git in [false, true] {
+            assert_eq!(
+                success(run(&w, &w.tree, ask_git, &["status"]))["active"]["run_id"],
+                id
+            );
+            assert!(start_refused(run(&w, &w.tree, ask_git, START)).contains(id));
+            assert_eq!(fs::read(meta.join("art/active-run.json")).unwrap(), before);
+        }
+        assert_eq!(fs::read_dir(w.runs()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn missing_metadata_never_creates_a_run() {
+        let w = Workspace::new("missing-git-dir");
+        let tree = w.root.join("broken");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join(".git"), b"gitdir: ../missing-\xff\n").unwrap();
+        w.declare(&tree);
+        for ask_git in [false, true] {
+            let out = run(&w, &tree, ask_git, START);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(!w.runs().exists());
+            assert!(!w.root.join(OsStr::from_bytes(b"missing-\xff")).exists());
+        }
+    }
 }

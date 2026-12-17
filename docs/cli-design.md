@@ -215,9 +215,14 @@ is asked (`src/git_dir.rs`) when a discovery variable such as `GIT_DIR` or
 sets `core.worktree`, sets `core.bare` to anything but false, or includes
 other configuration, declares a repository format version above 1 or an
 extension other than `objectformat` (whether the Git on `PATH` supports it
-is for Git to say), or the walk would cross a file system boundary. A `.git`
-file and `commondir` are read as Git reads them: only the line terminators
-at the end are removed, so a path keeps its trailing spaces.
+is for Git to say), or the walk would cross a file system boundary.
+
+On Unix, the Git directory and the shared directory of a linked worktree
+may have non-UTF-8 names. ART preserves the path bytes in `.git` and
+`commondir` files and in Git's output. In path files Git strips trailing
+CR and LF bytes but keeps spaces. The Git directory locates the pointer
+on disk. The data root stored in the pointer and paths returned in JSON
+still have to be valid UTF-8.
 
 - Stores `run_id`, `role`, `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo`, and `data_repo`. The work items of the Run are records of its file, not of the pointer.
 - Start creates the data root if needed, resolves links and `..`, and uses the resulting canonical path for both the JSONL and the pointer. Changing a link or removing the original working directory cannot redirect the active run. An optional `--data-repo` must still resolve to the saved directory.

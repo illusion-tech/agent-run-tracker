@@ -11,6 +11,8 @@ are described on their GitHub Release pages.
   human-readable diagnostics with `--lang` or `ART_LANG`. Both catalogs ship
   in the binary. `--lang auto` follows system preferences. Compact and JSON
   output, including existing diagnostic strings, stay language independent.
+- On Unix, `art run start` and `art run status` now find the correct active
+  Run when the Git metadata directory has a non-UTF-8 name (#22).
 
 ## 0.7.0
 
