@@ -1348,10 +1348,10 @@ App 采集实测记录（Copilot App 2.103.3 / runtime 1.0.126-4）：
   `session.shutdown.accountingSnapshot`；`sourceSessionId` 等于 session 目录名。
 - 用现有 `copilot-session` reader 直接解析真实 App journal 成功（见上方交付项），
   说明 App 本地 journal 的**可见性与 OTel-primary 对账**不需要额外适配。
-- 但 `copilot-session` ingest 只做对账、写 0 个 fact，App 的 canonical 记账仍
-  需要 App 侧 OTel 出口。App 有 OTel 策略（`[rust:otel]`），但 OTel 开关是 host
-  注入的 SDK 选项而非 CLI 环境变量，App 未暴露用户配置面，因此 App OTel 采集
-  落点未确认。
+- App 的 canonical 记账需要 App 侧 OTel 出口；App 以 in-process 方式加载 runtime，
+  runtime 直接读 `process.env` 的 `COPILOT_OTEL_*`/`OTEL_*`（设置
+  `..._FILE_EXPORTER_PATH` 或 `..._ENDPOINT` 即自动启用），因此从带这些变量的
+  shell 启动 App 即可采集；没有 UI/`settings.json` 配置键
 
 验收：
 
@@ -1363,13 +1363,17 @@ App 采集实测记录（Copilot App 2.103.3 / runtime 1.0.126-4）：
 - [x] 两种 arrival order 的 expected projection 相同
 - [x] source session 与 evidence container 的映射已固定
 - [x] primary meter 的完备枚举证据已记录，或明确只能报告 partial
-- [ ] App OTel 出口可配置性（真实 App 采集）——App 日志有
-  `[rust:otel] OTel session policy applied`，说明存在 OTel 策略；但 OTel 开关是
-  host 注入的 SDK 选项（`CopilotClientOptions.observability.telemetry` →
-  `COPILOT_OTEL_ENABLED`、`COPILOT_OTEL_EXPORTER_TYPE`、
-  `COPILOT_OTEL_FILE_EXPORTER_PATH`、`OTEL_EXPORTER_OTLP_ENDPOINT`），App 的
-  `config.json`/`settings.json` 没有任何 OTel 键，`cli-main.js` 也不读取这些变量。
-  因此 App 侧没有用户可控的 OTel 入口，落点未知，不能据此确认可采集
+- [x] App OTel 出口可配置（仅环境变量，无 UI）——App 以 in-process 方式加载
+  `runtime.node`（`app.js`："in-process mode: loading the native runtime .node
+  addon"），runtime 直接读 `process.env`，因此从带这些变量的 shell 启动 App 即可
+  启用。runtime 自带文档（`cli-native.node`）列明：`COPILOT_OTEL_ENABLED=true`、
+  `COPILOT_OTEL_EXPORTER_TYPE=file|otlp-http`、`COPILOT_OTEL_FILE_EXPORTER_PATH`
+  （设置即自动启用）、`OTEL_EXPORTER_OTLP_ENDPOINT`（设置即自动启用）、
+  `COPILOT_OTEL_SOURCE_NAME`、`OTEL_SERVICE_NAME`、`OTEL_RESOURCE_ATTRIBUTES`、
+  `OTEL_EXPORTER_OTLP_HEADERS`、`COPILOT_OTEL_FILE_EXPORTER_MAX_BYTES`、
+  `OTEL_LOG_LEVEL`、`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`；另有 managed
+  OTLP（企业 managed settings 可配 OTLP headers）。没有 UI/`settings.json` 键；
+  从快捷方式启动的 App 不继承 shell 环境
 
 ### Phase 1：冻结 canonical contract
 
