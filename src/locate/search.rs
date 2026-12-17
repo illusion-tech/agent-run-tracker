@@ -376,6 +376,7 @@ fn validate(snapshot: &mut Snapshot, layout: Layout, anchor: &str) -> Result<()>
         crate::INSPECT_PRODUCER,
         CodexUsage::Defer,
         Some(&snapshot.text),
+        false,
     )
     .map_err(|_| Error::InvalidLog)?;
     if output.mcode.is_some_and(|p| p.incomplete_tail) {

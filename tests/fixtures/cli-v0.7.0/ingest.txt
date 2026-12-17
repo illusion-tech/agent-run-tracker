@@ -8,6 +8,8 @@ Commands:
   codex             自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
   claude-code       导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 `~/.claude/projects/<项目>/<会话>.jsonl`）并幂等追加到对应 Run 文件。
   claude-code-otel  导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
+  copilot-otel      显式导入 GitHub Copilot 本地 OTel file exporter 的一个完整 session 文件。
+  copilot-session   用既有 OTel primary 校验一个 Copilot session journal；不写计量 fact。
   antigravity       导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
   mcode             导入 MiniMax Code 本地会话日志（会话目录下的 `messages.jsonl`）并幂等追加到对应 Run 文件。
   zcode             导入 ZCode 本地会话库的用量表（`<data-dir>/db/db.sqlite`，只读打开）并幂等追加到对应 Run 文件。
