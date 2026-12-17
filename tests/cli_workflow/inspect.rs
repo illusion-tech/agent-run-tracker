@@ -410,6 +410,72 @@ fn copilot_explicit_otel_ingest_requires_run_and_is_idempotent() {
 }
 
 #[test]
+fn copilot_otel_session_filter_selects_one_session_of_a_shared_file() {
+    let root = temp_dir("copilot-session-filter");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/copilot-cli-1.0.125/tool-otel.jsonl");
+    let source = fs::read_to_string(&fixture).unwrap();
+    // A second session in the same append-only file, as the App produces.
+    let other = source
+        .replace("session-tool-fixture", "session-other-fixture")
+        .replace("trace-tool-fixture", "trace-other-fixture")
+        .replace("call-tool-request-one-fixture", "call-other-one-fixture")
+        .replace("call-tool-request-two-fixture", "call-other-two-fixture")
+        .replace("span-chat-one-fixture", "span-other-chat-one")
+        .replace("span-chat-two-fixture", "span-other-chat-two")
+        .replace("span-agent-fixture", "span-other-agent")
+        .replace("span-tool-fixture", "span-other-tool")
+        .replace("tool-call-fixture", "tool-call-other-fixture")
+        .replace("interaction-tool-fixture", "interaction-other-fixture");
+    let shared = root.join("shared-otel.jsonl");
+    fs::write(&shared, format!("{source}{other}")).unwrap();
+
+    let base = [
+        "--data-repo",
+        data_repo.to_str().unwrap(),
+        "--repo",
+        "demo",
+        "ingest",
+        "copilot-otel",
+        "--file",
+        shared.to_str().unwrap(),
+        "--year-month",
+        "2026-12",
+    ];
+    // Without a session the shared file is rejected.
+    let mut unfiltered = vec!["--json"];
+    unfiltered.extend(base);
+    unfiltered.extend(["--run", "run_01kbg8m2q4r6t8v9x0z2b4d6f8"]);
+    let rejected = run_art(&root, &config, &unfiltered);
+    assert_eq!(rejected.status.code(), Some(2));
+
+    let mut args = vec!["--json"];
+    args.extend(base);
+    args.extend([
+        "--run",
+        "run_01kbg8m2q4r6t8v9x0z2b4e011",
+        "--session",
+        "session-tool-fixture",
+    ]);
+    let imported = run_art(&root, &config, &args);
+    assert!(imported.status.success(), "{imported:?}");
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join("run_01kbg8m2q4r6t8v9x0z2b4e011.jsonl"),
+    )
+    .unwrap();
+    assert!(public.contains("\"event_type\":\"request_completed\""));
+    assert!(!public.contains("session-other-fixture"));
+    assert!(!public.contains("call-other-one-fixture"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
     let root = temp_dir("watch-copilot");
     let data_repo = root.join("data");
