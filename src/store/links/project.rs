@@ -23,11 +23,26 @@ pub struct Candidate {
     pub amount: Amount,
 }
 
+// Only the projected candidate and bounds participate in the v1 digest.
+// A report may prove a tighter subtotal from the same selected facts.
 #[derive(Serialize)]
 struct Unit {
     candidate: Candidate,
     bounds: Bounds,
     tree: bool,
+    #[serde(skip)]
+    initial_output_upper: Option<u64>,
+}
+
+impl Unit {
+    fn reported(&self) -> Bounds {
+        self.bounds.for_report(self.initial_output_upper)
+    }
+
+    fn into_candidate(mut self) -> Candidate {
+        self.candidate.amount = Amount::from_bounds(self.reported());
+        self.candidate
+    }
 }
 
 struct Run {
@@ -89,6 +104,7 @@ impl Evidence {
                                 candidate,
                                 bounds,
                                 tree: m.row.scope.is_tree(),
+                                initial_output_upper: m.initial_output_upper,
                             },
                         )
                         .is_some()
@@ -124,7 +140,7 @@ impl Evidence {
 
     pub fn candidates(mut self, id: &str) -> Result<Vec<Candidate>> {
         let run = self.runs.remove(id).ok_or("missing_run")?;
-        Ok(run.units.into_values().map(|u| u.candidate).collect())
+        Ok(run.units.into_values().map(Unit::into_candidate).collect())
     }
 
     // Bind just the selected evidence. A later, unrelated request must not
@@ -377,7 +393,8 @@ impl<'a> Selection<'a> {
             let mut measured = false;
             for unit in units.values().filter(|u| !u.tree) {
                 measured = true;
-                bounds = Some(bounds.map_or(unit.bounds, |old| old.add(&unit.bounds)));
+                let reported = unit.reported();
+                bounds = Some(bounds.map_or(reported, |old| old.add(&reported)));
             }
             if !measured || info.missing_usage {
                 missing_tokens = true;

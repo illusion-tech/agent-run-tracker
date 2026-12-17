@@ -25,6 +25,8 @@ are described on their GitHub Release pages.
   cannot be completed keeps the pair unresolved, records only a stable
   classification with the exit code, and counts in `replay.unavailable`
   (#117).
+- Recover exact output and total tokens for a resumed Codex counter when
+  the first reading and its proven reasoning count agree (#114).
 
 ## 0.7.0
 

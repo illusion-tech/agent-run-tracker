@@ -100,7 +100,7 @@ run declarations with distinct request and tool gaps for all reports.
   - Reasoning tokens are a nonnegative subset of output for every source. An exact output of zero proves zero reasoning tokens, even when the source omits that field. A lower bound of zero alone gives no such guarantee. Apply this rule after counter attribution and conflict checks, before adding shares. Reading a cached share or a Desktop summary uses the same rule. The original observations keep the fields the source disclosed.
   - A part whose lower bound fills what its exact whole leaves it is exact: reasoning at least the exact output, a category at least the exact input total, or, in a partition, at least the total less the other categories' lower bounds.
 
-  `Bounds::close` combines two steps. `Bounds::project` applies the source constraints after attribution, raises lower bounds, and withdraws exact values contradicted by evidence. `Bounds::for_report` then infers zero reasoning for a share whose exact output is zero. Reports do this before summing shares so an omitted field on a zero-output share preserves known reasoning on other shares. Counter attribution uses only disclosed fields (section 6.3).
+  `Bounds::close` combines two steps. `Bounds::project` applies the source constraints after attribution, raises lower bounds, and withdraws exact values contradicted by evidence. In reports, `Bounds::for_report` also uses an eligible resumed reading's output ceiling (section 6.3) and infers zero reasoning for an exact output of zero. These deductions apply to each share before summing, so an omitted field on a zero-output share preserves known reasoning on other shares. Counter attribution uses only disclosed fields.
 - **One order at every level.** Usage is merged and closed in four levels, each on the result of the one before: a record keeps what it discloses; a counter share merges disclosed values and detects conflicts on them before it is closed once; a session decides its tree records against its own records; a Run adds its sessions and weighs them against its children. Every level keeps the closed range, lower bounds included, not only the conflicts it finds.
 - **Evidence never lowers a bound.** More records, an anchor for a record that had none, or a record that states only a cost never lower an observed value; they can only withdraw exact values. A record that states only a cost is no evidence about tokens.
 - **Report fields**: Every field is decided on its own: a report field is complete when every amount of that field is exact, whatever the other fields; its observed value adds the lower bounds. Cost and API duration follow the same rule.
@@ -152,10 +152,10 @@ and give no estimate of how often a loss occurs in practice.
   still follow the same zero rule for exact input.
 - Two additional cases check the reasoning constraint within a single Run.
   A resumed reading gives output 1. A reading with baseline evidence gives 3.
-  Both give reasoning 1, so the first growth includes that token and cannot
-  exceed 1. The output bound is 3 but its exact value and the derived total
-  of 9 (input 6) are missing. Changing the first output to 2 permits either
-  2 or 3 overall. The reported minimum of 2 is then sufficient.
+  Both give reasoning 1. The first growth includes that token and cannot
+  exceed 1, so the report now gives exactly 3 output tokens and 9 total
+  (6 input). Changing the first output to 2 permits either 2 or 3 overall.
+  The lower bound is then 2 and the exact output and total stay unknown.
 
 **Claude Code.** Each generated request is a `RequestCompleted` delta.
 The [transcript](sources/claude_code_transcript.md) identifies a message by
@@ -301,10 +301,11 @@ The portable reference is `q_` plus the full lowercase SHA-256 of UTF-8
 `art:103:v1`, a zero byte, the Run ID, a zero byte and the projected
 request ID. It identifies evidence without copying the native ID. The
 writer also hashes the normalized claim and selected facts. Version 1
-binds the projected bounds of each selected record before the report
-infers a zero reasoning count. Explicit zero and an undisclosed count
-retain distinct bindings even when both reports show zero. This applies
-to whole Runs and request selections, including after a cache rebuild.
+binds the projected bounds and candidate amount before report deductions.
+Explicit zero and an undisclosed reasoning count retain distinct bindings
+even when both show zero. A tighter output bound can improve a candidate
+amount and a whole-Run subtotal without changing the binding, including
+after a cache rebuild. A counter remains indivisible.
 Neither hash authenticates external evidence. Explicit rebuild validates
 bindings before commit. A reporting query can expose stale IDs without
 attributing those amounts.
@@ -633,9 +634,9 @@ compares a reading as a whole:
 2. A group's growth is its value minus the value of the previous group. The
    first group's growth is its value when any of its readings states that
    the counter started at zero; a reading that does not say so only lacks
-   that evidence and never outweighs it. When no reading of the first group
-   states it, the growth is unknown, with a lower bound of zero, and the
-   field reports `missing_initial_baseline`.
+   that evidence and never outweighs it. Otherwise the first growth ranges
+   from zero to the first reading. A nonzero range carries the diagnostic
+   `missing_initial_baseline` even if another field later proves the growth.
 3. The growth goes to the group's earliest reading by upstream time (the
    request end when known, otherwise the recorded time). Other readings of
    the group add zero.
@@ -703,9 +704,17 @@ of the source afterwards (section 3.2), so an input total that the semantics
 force follows from its attributed categories. The proven lower bounds of all
 shares never add up to more than the counter reached.
 
-A report's full value counts a field only when every share of that field is
-exact, so a field whose baseline is known stays complete while another field
-of the same stream reports `missing_initial_baseline`.
+For a resumed counter, a report can recover the first output ceiling from
+the original reading in `counter_observations`, keyed by request and Run.
+The reading must also disclose the reasoning count attributed in full to
+that same share. If the proven reasoning count fills the output ceiling,
+the first output growth is exact. A larger ceiling, absent output reading,
+uncertain ownership, unseen growth or conflicting evidence leaves the range
+open. Another Run, counter stream or increment cannot supply the reasoning
+count. The original observations and projected shares stay unchanged.
+
+A report counts a field as exact only when every contributing share is
+exact. A missing baseline on one field need not obscure another.
 Its observed value adds the lower bounds. The result is a function of the
 set of readings: line order, file order, import order, batch boundaries,
 database reopening and identity spelling never change it.

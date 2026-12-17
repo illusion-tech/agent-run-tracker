@@ -39,6 +39,7 @@ pub(super) struct Measurement {
     pub has_latency: bool,
     pub missing_baseline: bool,
     pub row: CoverageRow,
+    pub initial_output_upper: Option<u64>,
 }
 
 impl TelemetryDb {
@@ -49,13 +50,13 @@ impl TelemetryDb {
     /// The v1 binding hashes the projected fields, including whether the
     /// source disclosed zero reasoning. Report deductions are not evidence.
     pub(super) fn binding_measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
-        self.read_measurements(run_id, std::convert::identity)
+        self.read_measurements(run_id, |bounds, _| bounds)
     }
 
     fn read_measurements(
         &self,
         run_id: &str,
-        view: fn(Bounds) -> Bounds,
+        view: fn(Bounds, Option<u64>) -> Bounds,
     ) -> Result<Vec<Measurement>, String> {
         let mut rstmt = self
             .conn
@@ -70,8 +71,15 @@ impl TelemetryDb {
                         lo_reasoning_output_tokens, source_anchor,
                         request_id, lo_cost_usd, cost_share_nanos,
                         cost_share_after, uncached_input_tokens,
-                        lo_uncached_input_tokens
-                 FROM projected_requests WHERE run_id = ?1",
+                        lo_uncached_input_tokens,
+                        CASE WHEN metric_mode = 'cumulative_snapshot'
+                                   AND missing_initial_baseline AND output_tokens IS NULL
+                        THEN (SELECT c.output_tokens FROM counter_observations c
+                              WHERE c.fresh = 0 AND c.request_id = r.request_id
+                                AND c.run_id = r.run_id
+                                AND c.reasoning_output_tokens = r.reasoning_output_tokens)
+                        END
+                 FROM projected_requests r WHERE run_id = ?1",
             )
             .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
         let rows = rstmt
@@ -114,10 +122,30 @@ impl TelemetryDb {
                     }
                     _ => observed,
                 };
-                let usage = view(Bounds {
-                    exact: usage::fields(&exact),
-                    lower: usage::fields(&lower),
-                });
+                // The first group's upper bound is its cumulative reading.
+                // Use it only when the same record owns the entire reasoning
+                // prefix. A gap in ordering or coverage can widen a share for
+                // reasons other than the missing baseline.
+                let initial_output_upper = match row.get::<_, Option<i64>>(28)? {
+                    Some(upper) => {
+                        let gaps: Option<String> = row.get(15)?;
+                        gaps.as_deref()
+                            .filter(|g| {
+                                g.split(',').all(|code| {
+                                    matches!(code, "missing_initial_baseline" | "missing_timestamp")
+                                })
+                            })
+                            .map(|_| upper as u64)
+                    }
+                    None => None,
+                };
+                let usage = view(
+                    Bounds {
+                        exact: usage::fields(&exact),
+                        lower: usage::fields(&lower),
+                    },
+                    initial_output_upper,
+                );
                 let request_id: String = row.get(22)?;
                 let lo_cost_usd: Option<f64> = row.get(23)?;
                 let share = row
@@ -174,6 +202,7 @@ impl TelemetryDb {
                     kind,
                     has_latency: request_latency_ms.is_some(),
                     missing_baseline,
+                    initial_output_upper,
                     row: CoverageRow {
                         scope: if !tree {
                             Scope::Direct
