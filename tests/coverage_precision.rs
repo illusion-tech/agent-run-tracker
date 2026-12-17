@@ -132,13 +132,7 @@ fn no_measurement_and_a_measured_zero_are_distinct() {
         assert_eq!(r.total_tokens, value);
         assert_eq!(r.cache_read_input_tokens, value);
         assert_eq!(r.cache_write_input_tokens, value);
-        eprintln!(
-            "Output {value:?}, inferred reasoning {:?}",
-            r.reasoning_output_tokens
-        );
-        if let Some(n) = r.reasoning_output_tokens {
-            assert_eq!(Some(n), value);
-        }
+        assert_eq!(r.reasoning_output_tokens, value);
         check_unmeasured_cost(r);
     }
 }
@@ -595,7 +589,8 @@ impl CounterChecks {
         assert_eq!(unknown_totals, 42);
         // Upper limits on known precision losses. A tighter report can improve
         // these figures without changing what the independent histories prove.
-        assert!(missed[0] <= 4 && missed[1] <= 4 && missed_totals <= 6 && missed_reasoning <= 4);
+        assert!(missed[0] <= 4 && missed[1] <= 4 && missed_totals <= 6);
+        assert_eq!(missed_reasoning, 0);
         for (losses, limit) in shortfalls.iter().zip([2, 1]) {
             assert!(losses.len() <= 4 && losses.iter().all(|&loss| loss <= limit));
         }
@@ -636,6 +631,38 @@ fn counter_precision_by_task_population() {
         }
     }
     checks.finish();
+}
+
+#[test]
+fn zero_output_lower_bound_keeps_reasoning_unknown() {
+    let id = run(1);
+    let events = [
+        started(&id),
+        linked(&id, &task(1)),
+        snapshot(
+            &id,
+            1,
+            Some(10),
+            true,
+            json!({"input_tokens":9, "output_tokens":4}),
+        ),
+    ];
+    let r = reports(&events, &[1]).pop().unwrap();
+    assert!(gaps(&r, "missing_initial_baseline"));
+    assert_eq!(r.observed_output_tokens, Some(0));
+    assert_eq!((r.output_tokens, r.reasoning_output_tokens), (None, None));
+    assert_eq!(r.total_tokens, None);
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&events).unwrap();
+    let details = db.run_details(&task(1), None).unwrap();
+    let row = &details[0].direct;
+    assert!(row.missing_initial_baseline);
+    assert_eq!(row.tokens.exact.output_tokens, None);
+    assert_eq!(row.tokens.exact.reasoning_output_tokens, None);
+    let observed = row.tokens.observed.as_ref().unwrap();
+    assert_eq!(observed.output_tokens, Some(0));
+    assert_eq!(observed.reasoning_output_tokens, None);
 }
 
 #[test]

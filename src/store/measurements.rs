@@ -100,10 +100,15 @@ impl TelemetryDb {
                     }
                     _ => observed,
                 };
-                let usage = Bounds {
+                let mut usage = Bounds {
                     exact: usage::fields(&exact),
                     lower: usage::fields(&lower),
                 };
+                // Earlier caches and Desktop summaries can lack the derived
+                // zero. Resolve it per share before adding it to other records.
+                if exact.output_tokens == Some(0) && exact.reasoning_output_tokens.is_none() {
+                    usage.pin_reasoning();
+                }
                 let request_id: String = row.get(22)?;
                 let lo_cost_usd: Option<f64> = row.get(23)?;
                 let share = row

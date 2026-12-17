@@ -102,6 +102,7 @@ fn filter_does_not_reset_counters_or_disclose_unrelated_runs() {
     assert_eq!(details[0].run.task_ids, [task(1), task(2)]);
     assert!(details[0].run.shared);
     assert_eq!(details[0].direct.tokens.exact.total_tokens, Some(15));
+    assert_eq!(details[0].direct.tokens.exact.reasoning_output_tokens, None);
     assert_eq!(details, db.run_details(&task(1), Some(&b)).unwrap());
     assert!(db.run_details(&task(2), Some(&a)).unwrap().is_empty());
     assert!(db.run_details(&task(3), None).unwrap().is_empty());
@@ -132,9 +133,14 @@ fn zero_missing_and_a_missing_counter_baseline_are_distinct() {
     let rows = db.run_details(&task(1), None).unwrap();
     assert_eq!(rows[0].run.wall_time_ms, Some(0));
     assert_eq!(rows[0].direct.tokens.exact.total_tokens, Some(0));
+    assert_eq!(rows[0].direct.tokens.exact.reasoning_output_tokens, Some(0));
+    if let Some(observed) = &rows[0].direct.tokens.observed {
+        assert_eq!(observed.reasoning_output_tokens, Some(0));
+    }
     assert_eq!(rows[1].run.wall_time_ms, None);
     assert_eq!(rows[1].ended_at_ms, None);
     assert!(rows[1].direct.tokens.exact.total_tokens.is_none());
+    assert_eq!(rows[1].direct.tokens.exact.reasoning_output_tokens, None);
     assert!(rows[1].direct.tokens.observed.is_none());
     assert!(rows[1].direct.models.is_empty());
     let incomplete = &rows[2].direct;
@@ -145,6 +151,59 @@ fn zero_missing_and_a_missing_counter_baseline_are_distinct() {
     assert_eq!(lower.cache_read_input_tokens, Some(10));
     assert_eq!(lower.reasoning_output_tokens, Some(2));
     assert_eq!(lower.uncached_input_tokens, None);
+}
+
+#[test]
+fn reopening_a_cached_zero_share_does_not_require_rewriting_the_counter() {
+    let (a, b) = (run(1), run(2));
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        reading(&a, "first", 10, 2, 1),
+        started(&b),
+        linked(&b, &task(2)),
+        reading(&b, "next", 20, 5, 1),
+    ];
+    let root = support::temp("zero-share");
+    let path = root.join("projection.db");
+    {
+        let mut db = TelemetryDb::open(&path).unwrap();
+        db.ingest_events(&events).unwrap();
+    }
+    // Earlier caches stored the correct share but left its subset absent.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE requests SET reasoning_output_tokens = NULL, lo_reasoning_output_tokens = NULL
+             WHERE output_tokens = 0",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    let db = TelemetryDb::open(&path).unwrap();
+    let summary = db.task_summary(&task(2)).unwrap();
+    assert_eq!(summary.output_tokens, Some(0));
+    assert_eq!(summary.reasoning_output_tokens, Some(0));
+    assert_eq!(summary.total_tokens, Some(3));
+    let detail = db.run_details(&task(2), None).unwrap();
+    assert_eq!(
+        detail[0].direct.tokens.exact.reasoning_output_tokens,
+        Some(0)
+    );
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let counts: (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), count(reasoning_output_tokens) FROM counter_observations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 0));
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
