@@ -42,11 +42,12 @@ runs:
       run: |
         set -euo pipefail
 
-        component_args=()
+        # macOS 自带的 Bash 在 set -u 下展开空数组会报错。
+        install_args=("$CHANNEL" --profile minimal)
         for component in $COMPONENTS; do
-          component_args+=(--component "$component")
+          install_args+=(--component "$component")
         done
-        rustup toolchain install "$CHANNEL" --profile minimal "${component_args[@]}"
+        rustup toolchain install "${install_args[@]}"
 
     - name: Pin toolchain for the job
       shell: bash
