@@ -583,6 +583,41 @@ use the same file, source options and bounds for an authorized import.
 | ZCode | `first_turn_at_ms`, `last_turn_at_ms` from published units | `session.version` |
 | OpenCode | `first_seq`, `last_seq` of published assistant messages | `session_v2.version` |
 
+#### Copilot sources
+
+Copilot has three readers and one report-only command. The OTel reader is the
+only one that writes accounting facts; the journal reader reconciles an
+existing OTel primary; the cloud reader reports raw billing units and writes
+nothing.
+
+- `art ingest copilot-otel --file <otel.jsonl> --run <RUN> [--session <ID>]`
+  imports one complete source session. It requires an explicit `--run`, claims
+  one root `invoke_agent` unit per trace, and writes the session's primary
+  registration, its requests and its tools atomically. `--session` selects one
+  `gen_ai.conversation.id` from a file that holds several sessions, which the
+  App's append-only OTel file does; without it a multi-session file is
+  rejected. `art ingest inspect copilot-otel` previews the same file and writes
+  nothing.
+- `art ingest copilot-session --file <events.jsonl> --run <RUN>` reconciles a
+  persisted journal against an existing OTel primary. It writes zero events
+  and rejects a journal call the primary cannot account for.
+- `art copilot watch --file <otel.jsonl> --run <RUN> [--once] [--hook]` follows
+  a growing OTel file. It never infers ownership from the active Run: the
+  target Run is explicit. `--hook` reads the event JSON from stdin, accepts
+  `sessionId` and Claude Code's `session_id`, verifies it against the file's
+  source session, and runs one collection; a mismatch or a file with no chat
+  span yet is refused. The cursor stops at the earliest pending span, so an
+  invocation whose root span has not been exported yet is not skipped.
+- `art copilot install-hooks --otel-file <path> --run <RUN>` writes the hook
+  configuration that triggers one collection at `sessionEnd`.
+- `art copilot cloud --file <agent-tasks.json>` reports the Agent Tasks
+  aggregate in raw billing units. It writes no ART event.
+
+The watcher keeps private state only: the session anchor, the source file, the
+unit-to-Run binding, the source cursor, the last imported native IDs and the
+runtime generation. Deleting that state never changes a committed statistic,
+because the public facts and claims are the authority.
+
 ### Synchronization (`art sync`)
 
 - `art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>] [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]`
