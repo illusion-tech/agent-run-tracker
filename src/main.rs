@@ -1046,7 +1046,22 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
     Ok(cli)
 }
 
+/// The process entry point. The clap-derived dispatch tree needs more stack
+/// than the default main thread reserves on Windows, so the real work runs on
+/// a dedicated thread with an explicit stack.
 fn main() -> ExitCode {
+    const STACK_BYTES: usize = 16 * 1024 * 1024;
+    let Ok(handle) = std::thread::Builder::new()
+        .name("art".to_owned())
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+    else {
+        return ExitCode::FAILURE;
+    };
+    handle.join().unwrap_or(ExitCode::FAILURE)
+}
+
+fn run() -> ExitCode {
     let requested = i18n::requested(env::args_os().skip(1));
     let flag = requested.as_ref().ok().and_then(Option::as_ref);
     let lang = Lang::resolve(flag.map(|f| f.value.as_str()));
@@ -2385,6 +2400,7 @@ fn read_source(
     producer_id: &str,
     codex_usage: CodexUsage,
     snapshot: Option<&str>,
+    publishing: bool,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
         if let Some(text) = snapshot {
@@ -2463,7 +2479,7 @@ fn read_source(
         }
         CliAdapterKind::CopilotOtel => {
             let parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
-            let events = if importing {
+            let events = if publishing {
                 parsed
                     .events(run_id, producer_id)
                     .map_err(CliError::Validation)?
@@ -2619,6 +2635,7 @@ fn ingest_log(
         &effective_producer_id,
         CodexUsage::Defer,
         None,
+        true,
     )?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
@@ -3584,6 +3601,7 @@ fn handle_ingest(
                 &producer_id,
                 CodexUsage::Project,
                 snapshot.as_deref(),
+                false,
             )
             .map_err(|e| {
                 if snapshot.is_some() {
