@@ -29,7 +29,18 @@ For `execute_tool` spans, explicit ingest requires
 canonical request; a tool's parent span alone never creates that relation.
 Tool terminal state is operation-specific: end time plus `process.exit.code`,
 structured error/cancel evidence or tool span status is evaluated without
-requiring a model finish reason.
+requiring a model finish reason. A span that ends without any of that evidence
+is `unknown` and reported in `unknown_spans`, never in `error_spans`: the App
+writes `status.code = UNSET` for successful non-shell tools such as `grep`,
+`view` and `task_complete`, which carry no `process.exit.code`.
+
+The App generation (Copilot App 2.103.3, runtime 1.0.126-4) writes the same
+flattened JSONL to one append-only file that accumulates across sessions and
+carries several `service.instance.id` values. Its root `invoke_agent` span is
+exported only when the invocation ends, so a file captured mid-session holds
+`chat` and `execute_tool` spans whose trace has no root yet. Those calls and
+tools stay pending, `first_pending_offset` stops the cursor at the first such
+span, and the completed invocations of the same file still import.
 
 The output is a sanitized cardinality report. Raw IDs, prompt/response content,
 tool arguments/results, paths and raw attribute maps are not printed. Content
