@@ -55,7 +55,7 @@ impl Evidence {
             let id = &info.row.run_id;
             let mut units = BTreeMap::new();
             if targets.contains(id.as_str()) {
-                for m in db.measurements(id).map_err(|_| "read_failed")? {
+                for m in db.binding_measurements(id).map_err(|_| "read_failed")? {
                     let key = format!(
                         "q_{:x}",
                         Sha256::digest(format!("art:103:v1\0{id}\0{}", m.request_id))

@@ -184,7 +184,7 @@ impl NormalizedUsage {
     /// for every source.
     pub(crate) fn observed_lower_bound(&self) -> Self {
         crate::usage::Bounds::disclosed(self)
-            .close(crate::usage::Semantics::ANY)
+            .project(crate::usage::Semantics::ANY)
             .0
             .lower_usage()
     }
