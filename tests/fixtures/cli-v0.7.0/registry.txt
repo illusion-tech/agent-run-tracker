@@ -1,0 +1,15 @@
+离线查询或校验执行框架与模型 ID，无需配置或数据仓。
+
+Usage: art registry [OPTIONS] <COMMAND>
+
+Commands:
+  lookup  查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
+  check   只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --data-repo <DATA_REPO>  公开或本地 JSONL 数据仓根目录（覆盖用户配置与 ART_DATA_REPO）。
+      --repo <REPO>            目标业务仓库名（例如 laneflow；覆盖用户配置与 ART_REPO）。
+      --json                   输出结构化 JSON，供 Agent 与脚本消费。
+  -q, --quiet                  静默常规提示输出。
+  -h, --help                   Print help

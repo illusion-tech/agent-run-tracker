@@ -1,0 +1,23 @@
+质量、投入、交付速度与覆盖率统计报告。
+
+Usage: art report [OPTIONS] <COMMAND>
+
+Commands:
+  links      核对已关联的小计和依据。仅指定 Run 时展开可选请求引用。
+  task       输出单个 Task 的全景报告（质量 / 投入 / 耗时 / 覆盖率）。
+  runs       读取工作项内所有命中的 Run 明细。至少指定一个筛选条件，多条件取交集。
+  breakdown  按维度解释单个工作项的 Token 投入、时间轴和已记录的评审返工。
+  compare    对照同类工作项的验收、投入与交付时间。仅使用声明的截止快照。
+  summary    输出全局与按模型/档位分组的汇总统计。
+  doctor     诊断采集不完整的运行、未解析 main_oid 的提交及缺少评审返工轮次的 PR。
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+      --data-repo <DATA_REPO>  公开或本地 JSONL 数据仓根目录（覆盖用户配置与 ART_DATA_REPO）。
+      --pretty                 分区显示报告，突出状态与覆盖缺口（默认）。
+      --compact                逐行显示带字段名的简洁摘要，适合 Agent 快速阅读。
+      --repo <REPO>            目标业务仓库名（例如 laneflow；覆盖用户配置与 ART_REPO）。
+      --json                   输出结构化 JSON，供 Agent 与脚本消费。
+      --minify                 配合 --json 将完整报告输出为单行。
+  -q, --quiet                  静默常规提示输出。
+  -h, --help                   Print help

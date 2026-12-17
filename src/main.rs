@@ -145,22 +145,33 @@ impl From<WriteError> for CliError {
 #[derive(Parser)]
 #[command(name = "art", version)]
 struct Cli {
-    #[arg(long, global=true, value_parser=["auto","en","zh-CN"])]
-    lang: Option<String>,
+    // clap embeds these descriptions, group summaries and leaf descriptions
+    // in the JSON error for a missing subcommand. Keep that metadata stable
+    // independently of the Fluent overrides used by explicit help.
+    /// 公开或本地 JSONL 数据仓根目录（覆盖用户配置与 ART_DATA_REPO）。
     #[arg(long, global = true)]
     data_repo: Option<PathBuf>,
 
+    /// 目标业务仓库名（例如 laneflow；覆盖用户配置与 ART_REPO）。
     #[arg(long, global = true)]
     repo: Option<String>,
 
+    /// 输出结构化 JSON，供 Agent 与脚本消费。
     #[arg(long, global = true)]
     json: bool,
 
+    /// 仅用于 report，配合 --json 将完整报告输出为单行。
     #[arg(long = "minify")]
     minify_report: bool,
 
+    /// 静默常规提示输出。
     #[arg(short, long, global = true)]
     quiet: bool,
+
+    // Append after the original flags to keep clap's inherited display order.
+    // Only the localized help tree advertises this new display option.
+    #[arg(long, global = true, hide = true, value_parser = ["auto", "en", "zh-CN"])]
+    lang: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -179,31 +190,39 @@ enum Commands {
 
     NewId,
 
+    /// 离线查询或校验执行框架与模型 ID，无需配置或数据仓。
     Registry {
         #[command(subcommand)]
         action: registry::Command,
     },
 
+    /// Run 生命周期管理（自动感知当前 Git worktree 的活动 Run）。
     Run {
         #[command(subcommand)]
         action: RunCommand,
     },
 
+    /// 从 Harness 官方出口导入、归一化、脱敏并落盘事件。
     Ingest {
         #[command(subcommand)]
         action: IngestCommand,
     },
 
+    /// 与 Git / PR / 本地 SQLite 缓存同步。
     Sync {
         #[command(subcommand)]
         action: SyncCommand,
     },
 
+    /// 质量、投入、交付速度与覆盖率统计报告。
     Report {
+        /// 分区显示报告，突出状态与覆盖缺口（默认）。
         #[arg(long, global = true, conflicts_with = "json")]
         pretty: bool,
+        /// 逐行显示带字段名的简洁摘要，适合 Agent 快速阅读。
         #[arg(long, global = true, conflicts_with_all = ["pretty", "json"])]
         compact: bool,
+        /// 配合 --json 将完整报告输出为单行。
         #[arg(long, global = true)]
         minify: bool,
         #[command(subcommand)]
@@ -350,6 +369,7 @@ enum CliAdapterKind {
 
 #[derive(Subcommand)]
 enum RunCommand {
+    /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
     Start {
         #[arg(long = "task", value_name = "TASK_ID")]
         task: Vec<String>,
@@ -365,8 +385,10 @@ enum RunCommand {
         year_month: Option<String>,
     },
 
+    /// 查看当前 worktree 的活动 Run 上下文。
     Status,
 
+    /// 为当前（或指定）Run 追加关联工作项。只增不删：已关联的工作项不重复写入，Run 结束后拒绝新的关联。
     LinkTask {
         #[arg(long = "task", value_name = "TASK_ID", required = true)]
         task: Vec<String>,
@@ -376,6 +398,7 @@ enum RunCommand {
         year_month: Option<String>,
     },
 
+    /// 将提交关联到当前（或指定）Run。
     LinkCommit {
         #[arg(long)]
         oid: Option<String>,
@@ -389,6 +412,8 @@ enum RunCommand {
         year_month: Option<String>,
     },
 
+    /// 按原记录的起点结束 Run。隐式结束可复用已有终态并清理指针，显式 --run 保留指针。
+    /// 终态只记录 Run 如何结束，不含用量或成本；token 与估算成本用 `art report task <TASK_ID>` 查看，由各 Run 的记录汇总。
     End {
         #[arg(long, value_enum)]
         status: CliRunStatus,
@@ -404,6 +429,9 @@ enum RunCommand {
         year_month: Option<String>,
     },
 
+    /// 按原身份重建一个已结束的 Run，用于从私有上游日志重新采集 ART 不再读取的旧记录。
+    /// 新建 Run 文件并写入给定的 `run_started` 与 `run_ended`，不读写工作树指针；文件已存在时拒绝。
+    /// 之后用 `ingest --run` 与 `run link-commit --run` 补齐请求与提交关联。
     Restore {
         #[arg(long)]
         run: String,
@@ -435,10 +463,10 @@ enum RunCommand {
         known_wait_ms: Option<u64>,
     },
 
-    ClearEnded {
-        run_id: String,
-    },
+    /// 只清理已结束的活动运行指针。核对指定 ID 和原记录，不写入终态。
+    ClearEnded { run_id: String },
 
+    /// 列出历史 Run（可按 task、status 过滤）。
     List {
         #[arg(long)]
         task: Option<String>,
@@ -451,14 +479,17 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum IngestCommand {
+    /// 在明确授权的本机目录中按原生会话身份只读定位日志。默认不返回路径。
     Locate(locate::Query),
 
+    /// 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
     #[command(after_help = "art --json ingest capabilities --harness minimax/minimax-code/desktop")]
     Capabilities {
         #[arg(long)]
         harness: String,
     },
 
+    /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
     Codex {
         #[arg(long)]
         file: PathBuf,
@@ -482,6 +513,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 `~/.claude/projects/<项目>/<会话>.jsonl`）并幂等追加到对应 Run 文件。
     ClaudeCode {
         #[arg(long)]
         file: PathBuf,
@@ -501,6 +533,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
     ClaudeCodeOtel {
         #[arg(long)]
         file: PathBuf,
@@ -520,6 +553,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
     Antigravity {
         #[arg(long)]
         file: PathBuf,
@@ -543,6 +577,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 MiniMax Code 本地会话日志（会话目录下的 `messages.jsonl`）并幂等追加到对应 Run 文件。
     Mcode {
         #[arg(long)]
         file: PathBuf,
@@ -562,6 +597,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 ZCode 本地会话库的用量表（`<data-dir>/db/db.sqlite`，只读打开）并幂等追加到对应 Run 文件。
     Zcode {
         #[arg(long)]
         file: PathBuf,
@@ -581,6 +617,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 导入 OpenCode 本地会话库（`<data-dir>/opencode.db`，只读打开）并幂等追加到对应 Run 文件。
     Opencode {
         #[arg(long)]
         file: PathBuf,
@@ -600,6 +637,7 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 预览所选区间的请求、模型、引擎版本、实际边界与脱敏结果，不落盘（dry-run）。
     #[command(
         after_help = "art --json ingest inspect mcode --file <PATH> --since-ms <START> --until-ms <END>"
     )]
@@ -647,6 +685,7 @@ enum IngestCommand {
 
 #[derive(Subcommand)]
 enum SyncCommand {
+    /// 仅离线合并明确的修复、重试和验收关联。预览不会写入数据仓。
     Links {
         #[arg(long)]
         file: PathBuf,
@@ -655,6 +694,7 @@ enum SyncCommand {
         #[arg(long, conflicts_with = "dry_run")]
         expect: Option<String>,
     },
+    /// 对齐最终入队 PR 提交序列与合入 main 后的提交序列，写入 `prs/<bucket>/pr-<n>.json`。
     Pr {
         #[arg(long)]
         pr: u64,
@@ -672,6 +712,7 @@ enum SyncCommand {
         first_review_passed: Option<bool>,
     },
 
+    /// 记录无 PR 的纯调研/评审 Task 闭环状态到 `tasks/<bucket>/task-<n>.json`。
     Task {
         #[arg(long)]
         issue: u64,
@@ -683,6 +724,7 @@ enum SyncCommand {
         note: Option<String>,
     },
 
+    /// 删除并从 JSONL 全量幂等重建本地 SQLite 索引缓存。
     Rebuild {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -691,6 +733,7 @@ enum SyncCommand {
 
 #[derive(Subcommand)]
 enum ReportCommand {
+    /// 核对已关联的小计和依据。仅指定 Run 时展开可选请求引用。
     Links {
         task_id: String,
         #[arg(long)]
@@ -700,12 +743,14 @@ enum ReportCommand {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// 输出单个 Task 的全景报告（质量 / 投入 / 耗时 / 覆盖率）。
     Task {
         task_id: String,
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
+    /// 读取工作项内所有命中的 Run 明细。至少指定一个筛选条件，多条件取交集。
     #[command(group(clap::ArgGroup::new("selector")
         .args(["run", "failed_or_cancelled", "incomplete"]).required(true).multiple(true)))]
     Runs {
@@ -720,6 +765,7 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
 
+    /// 按维度解释单个工作项的 Token 投入、时间轴和已记录的评审返工。
     Breakdown {
         task_id: String,
         #[arg(long, value_enum, default_value = "role")]
@@ -730,6 +776,7 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
 
+    /// 对照同类工作项的验收、投入与交付时间。仅使用声明的截止快照。
     Compare {
         #[arg(long, value_name = "FILE")]
         cohort: PathBuf,
@@ -737,11 +784,13 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
 
+    /// 输出全局与按模型/档位分组的汇总统计。
     Summary {
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
+    /// 诊断采集不完整的运行、未解析 main_oid 的提交及缺少评审返工轮次的 PR。
     Doctor {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -892,7 +941,8 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
 
 fn main() -> ExitCode {
     let requested = i18n::requested(env::args_os().skip(1));
-    let lang = Lang::resolve(requested.as_ref().ok().and_then(|s| s.as_deref()));
+    let flag = requested.as_ref().ok().and_then(Option::as_ref);
+    let lang = Lang::resolve(flag.map(|f| f.value.as_str()));
     let parse = if requested.is_err() {
         Err(clap::Error::raw(
             clap::error::ErrorKind::InvalidValue,
@@ -948,7 +998,7 @@ fn main() -> ExitCode {
         Err(err) if err.use_stderr() && env::args_os().any(|arg| arg == "--json") => {
             eprintln!(
                 "{}",
-                json!({"ok": false, "kind": "validation", "error": err.to_string()})
+                json!({"ok": false, "kind": "validation", "error": help::json_error(&err, flag)})
             );
             return ExitCode::from(2);
         }

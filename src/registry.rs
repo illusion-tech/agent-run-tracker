@@ -12,10 +12,12 @@ use crate::{CliError, GlobalOpts, WriteError, capabilities};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// 查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
     #[command(
         after_help = "art --json registry lookup --harness \"MiniMax Code\" --model MiniMax-M4\nart --json ingest capabilities --harness minimax/minimax-code/desktop"
     )]
     Lookup(Inputs),
+    /// 只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
     #[command(
         after_help = "art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4"
     )]
