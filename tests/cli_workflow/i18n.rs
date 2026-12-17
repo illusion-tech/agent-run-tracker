@@ -180,20 +180,26 @@ fn missing_subcommand_json_matches_v070() {
             .replace("\r\n", "\n")
             .replace("Usage: art ", &format!("Usage: {bin} "));
         let expected = serde_json::json!({"ok":false,"kind":"validation","error":message});
-        for args in [
-            &["--json", group][..],
-            &["--lang=en", "--json", group],
-            &["--json", group, "--lang", "zh-CN"],
-            &["--json", group, "--lang=en"],
-        ] {
-            let out = run("auto", args);
-            assert_eq!(out.status.code(), Some(2), "{args:?}");
-            assert!(out.stdout.is_empty(), "{args:?}");
-            assert_eq!(
-                String::from_utf8(out.stderr).unwrap(),
-                format!("{expected}\n"),
-                "{args:?}"
-            );
+        let expected = format!("{expected}\n");
+        for lang in ["en", "zh-CN"] {
+            let inline = format!("--lang={lang}");
+            // Exercise ART_LANG alone, plus both flag forms on each side of the group.
+            for args in [
+                &["--json", group][..],
+                &["--lang", lang, "--json", group],
+                &[&inline, "--json", group],
+                &["--json", group, "--lang", lang],
+                &["--json", group, &inline],
+            ] {
+                let out = run(lang, args);
+                assert_eq!(out.status.code(), Some(2), "{lang} {args:?}");
+                assert!(out.stdout.is_empty(), "{lang} {args:?}");
+                assert_eq!(
+                    String::from_utf8(out.stderr).unwrap(),
+                    expected,
+                    "{lang} {args:?}"
+                );
+            }
         }
     }
 }
