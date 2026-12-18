@@ -839,6 +839,72 @@ fn equal_reasoning_groups_do_not_depend_on_execution_ids() {
 }
 
 #[test]
+fn repeated_first_output_can_omit_reasoning_on_either_record() {
+    let a = run(1);
+    for times in [
+        [Some(10), Some(20), Some(30)],
+        [None; 3],
+        [Some(10), None, Some(30)],
+        [Some(10); 3],
+    ] {
+        // Either duplicate can represent output. The later, larger
+        // reading can also be chosen to represent the reasoning prefix.
+        for ids in [[1, 2, 3], [2, 1, 3], [3, 2, 1]] {
+            let reading = |i: usize, output| {
+                let mut usage = json!({"input_tokens":6, "output_tokens":output});
+                if i != 1 {
+                    usage["reasoning_output_tokens"] = json!(1);
+                }
+                snapshot(&a, ids[i], times[i], i < 2, usage)
+            };
+            for (first, output, lower) in [(1, Some(3), 3), (2, None, 2)] {
+                let events = [
+                    started(&a),
+                    linked(&a, &task(1)),
+                    reading(0, first),
+                    reading(1, first),
+                    reading(2, 3),
+                ];
+                let r = reports(&events, &[1]).pop().unwrap();
+                assert_eq!(r.output_tokens, output, "{times:?} {ids:?} first={first}");
+                assert_eq!(r.observed_output_tokens, Some(lower));
+                assert_eq!(r.total_tokens, output.map(|n| n + 6));
+                assert_eq!(r.reasoning_output_tokens, Some(1));
+                assert!(gaps(&r, "missing_initial_baseline"));
+                assert!(!gaps(&r, "usage_field_conflict"));
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_first_output_rejects_contradictory_reasoning_counts() {
+    let a = run(1);
+    let reading = |i, output, reasoning| {
+        snapshot(
+            &a,
+            i,
+            None,
+            i < 3,
+            json!({
+                "input_tokens":6, "output_tokens":output, "reasoning_output_tokens":reasoning
+            }),
+        )
+    };
+    // The same cumulative output cannot contain both one and zero
+    // reasoning tokens. A disclosed zero differs from an omitted field.
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        reading(1, 1, 1),
+        reading(2, 1, 0),
+        reading(3, 3, 1),
+    ];
+    let r = reports(&events, &[1]).pop().unwrap();
+    assert_eq!((r.output_tokens, r.total_tokens), (None, None));
+}
+
+#[test]
 fn an_ambiguous_reasoning_group_cannot_supply_another_runs_output() {
     let (a, b) = (run(1), run(2));
     for time in [None, Some(10)] {

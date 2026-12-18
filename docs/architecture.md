@@ -716,12 +716,18 @@ from ordinal 4 to 10. Its ID sorts ahead of ordinal 2, but both readings
 still state the same cumulative reasoning count.
 
 For reports, ART reuses attribution on the full stream, including context.
-It places the proven reasoning prefix on the first output growth and
-counts it once, before checking the subset constraint. Equality proves
-the exact output. A larger ceiling leaves a range. An absent ceiling,
-uncertain ownership, unseen growth, conflicting readings or a reasoning
-increment from another Run or stream cannot supply this proof. A conflict
-caused solely by the representative choice is removed for that record,
+It counts the proven reasoning prefix once, on the first output growth.
+The reading chosen to carry that growth may differ from the one that
+disclosed the prefix. Once the Run is known, all other shares of the
+same output value have zero output growth. They therefore have zero
+reasoning growth even when a reading omits reasoning and its timestamp.
+Conflicting disclosures still prevent this deduction.
+
+A prefix that fills the output ceiling proves the exact output. A
+larger ceiling leaves a range. An absent ceiling, uncertain ownership,
+unseen growth, conflicting readings or a reasoning increment from
+another Run or stream cannot supply this proof. A conflict caused
+solely by the representative choice is removed for that record,
 preserving other diagnostics. Cached observations, projected shares and
 v1 link bindings retain their original values.
 

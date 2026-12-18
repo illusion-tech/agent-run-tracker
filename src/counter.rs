@@ -147,22 +147,26 @@ pub(crate) fn initial_output(
     let count = first()
         .filter(|(_, r)| r.run_id == owner.run_id)
         .find_map(|(_, r)| r.usage.reasoning_output_tokens)?;
-    if count == 0
-        || count > upper
-        || first().any(|(i, r)| {
-            r.usage.reasoning_output_tokens.is_some_and(|n| n != count)
-                || (r.run_id == owner.run_id
-                    && shares[i].fields[REASONING]
-                        .and_then(Bound::exact_value)
-                        .is_none())
-        })
-    {
+    if count == 0 || count > upper {
         return None;
     }
     let reasoning = readings.iter().zip(&*shares).position(|(r, share)| {
         r.usage.reasoning_output_tokens == Some(count)
             && share.fields[REASONING] == Some(Bound::exact(count))
     })?;
+    // The prefix moves from `reasoning` to `output`, even if the output
+    // representative omitted reasoning. Every other reading of this
+    // output value in the Run has zero growth. Apply the report's subset
+    // rule before deciding whether its reasoning share is still unknown.
+    if first().any(|(i, r)| {
+        r.usage.reasoning_output_tokens.is_some_and(|n| n != count)
+            || (r.run_id == owner.run_id
+                && i != output
+                && i != reasoning
+                && shares[i].bounds().for_report(None).exact[REASONING] != Some(0))
+    }) {
+        return None;
+    }
     if owner.run_id != readings[reasoning].run_id
         || readings.iter().zip(&*shares).any(|(r, share)| {
             (r.usage.output_tokens == Some(upper) || r.usage.reasoning_output_tokens == Some(count))
