@@ -1,0 +1,69 @@
+---
+name: art-governance
+description: Lightweight contributor governance for agent-run-tracker: Conventional Commits, paired canonical Harness/Model and optional Agent-Run trailers, PR review thread etiquette, compatibility/i18n/user-skill synchronization, and local verification commands.
+---
+
+# ART Governance
+
+Use this skill when creating Issues, writing commits, opening PRs, addressing review feedback, or changing CLI/schema/registry/adapter behavior in `agent-run-tracker`.
+
+## Issue and PR Workflow
+
+- Default to one Issue per PR. Use `Closes #<issue>` in the PR body and `Refs: #<issue>` in commit trailers.
+- Keep scope narrow and document out-of-scope items, verification results, and compatibility impact in the PR description.
+- When addressing PR review feedback:
+  - Reply directly on **every** handled review thread citing the fix commit SHA and exact change.
+  - Leave threads open so the reviewer can re-verify and resolve them.
+
+## Commit Convention
+
+Use Conventional Commits (e.g., `feat(pricing): ...`, `fix(store): ...`, `docs(governance): ...`).
+
+- Do **not** use `Co-authored-by` or `Made-with:` for AI tools or models (human co-authors remain allowed above `Refs:`).
+- When an AI agent participates, append a paired `Harness:` and `Model:` trailer using exact registered canonical IDs, verified offline with the installed `art` CLI:
+
+```sh
+art --json registry check --harness <publisher/product/surface> --model <lab/model>
+```
+
+```text
+<type>[optional scope]: <concise summary>
+
+<body: why, contract change, compatibility impact>
+
+Harness: <canonical harness ID>
+Model: <canonical model ID>
+Agent-Run: <optional: run_<26-char lowercase Crockford Base32 ULID>>
+Refs: #<issue>
+```
+
+- `Agent-Run:` is optional and used only when `art.telemetry.enabled` is `true` (see `.agents/skills/art-telemetry/SKILL.md`).
+- Never record volatile aggregates (tokens, latency, cost, or `Effort:`) in commit messages.
+
+## Compatibility and Synchronization
+
+`agent-run-tracker` and `agent-run-registry` are published crates with real downstream data repositories:
+
+- Follow `docs/compatibility.md`: distinguish read-only reporting/cache compatibility for historical records from write-time and `art validate` checks.
+- When changing CLI behavior, schemas, registries, pricelists, or adapters, keep these synchronized in the same PR:
+  - `docs/` (normative docs, `docs/sources/`, `docs/registry.md`, `docs/compatibility.md`)
+  - `locales/en/` and `locales/zh-CN/` (for any user-facing CLI text)
+  - `skills/agent-run-tracker/` (the portable end-user Skill)
+  - `CHANGELOG.md` (when user-visible behavior or upgrade steps change)
+- Keep `.agents/skills/` as the sole copy of repo-internal skills; do not duplicate into tool-specific directories.
+
+## Local Verification
+
+Run these checks before opening or updating a PR:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+When dependencies or `Cargo.lock` change, also verify:
+
+```sh
+cargo-deny --locked check advisories
+```
