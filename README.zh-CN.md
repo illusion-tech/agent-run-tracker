@@ -18,7 +18,7 @@ ART 把 AI 编程助手的运行记录与 Git 提交和工作项关联起来。�
 
 **两次运行都成功了，为什么 token 总量还是未知？** 在这组[合成数据][sample]中，负责实现的 Agent 为工作项 `gh:example/widget#42` 关联了一次提交。评审也成功结束了，但缺少回复记录。两次运行中只有一次记录完整。
 
-`art 0.7.0` 默认使用 Pretty 格式。报告开头就能看到已观测用量和覆盖缺口。
+`art 0.8.0` 默认使用 Pretty 格式。报告开头就能看到已观测用量和覆盖缺口。
 
 ```text
 ART  /  TASK  gh:example/widget#42   [UNCERTAIN]
@@ -36,21 +36,21 @@ ART 已观测到至少 1,200 个输入 token 和 300 个输出 token，完整总
 
 ## 运行示例
 
-请用与本页同一版本的[示例数据][sample]。在 [v0.7.0 发布页][release]下载 **Source code (zip)**，解压后进入本页所在的根目录。
+请用与本页同一版本的[示例数据][sample]。在 [v0.8.0 发布页][release]下载 **Source code (zip)**，解压后进入本页所在的根目录。
 
 无需安装编程助手、提供真实日志、克隆 Git 仓库或预先配置 ART。示例只在本地运行，不会发布数据。
 
 ### 安装命令行工具
 
-如果 `art --version` 输出 `art 0.7.0`，可直接[生成报告](#生成报告)。
+如果 `art --version` 输出 `art 0.8.0`，可直接[生成报告](#生成报告)。
 首次安装需要通过 [rustup][rustup] 安装 Rust 1.100.0 工具链和 Cargo，准备本机 C 编译器与链接器，并将 Cargo 的 `bin` 目录加入 `PATH`。如需保留已有版本，在安装命令中用 `--root` 指定新目录，并在当前终端中将该目录下的 `bin` 放在 `PATH` 首位。
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.7.0 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.8.0 --locked
 art --version
 ```
 
-确认版本为 `art 0.7.0` 后再继续。[发行说明][release]列出了发布所用的源码提交。接入项目无需添加 Cargo 依赖。
+确认版本为 `art 0.8.0` 后再继续。[发行说明][release]列出了发布所用的源码提交。接入项目无需添加 Cargo 依赖。
 
 ### 生成报告
 
@@ -122,11 +122,11 @@ art --repo demo --data-repo examples/first-report report compare --cohort exampl
 
 ## 选择显示语言
 
-用 `art --help` 确认当前版本是否提供 `--lang`。开发版已内置英语和简体中文，上方示例使用的已发布版本 0.7.0 尚无此选项。在当前源码根目录可以直接试用。
+`art 0.8.0` 已内置英语和简体中文，可通过 `--lang` 选择显示语言：
 
 ```sh
-cargo run --locked -- --lang zh-CN report task --help
-cargo run --locked -- report task --lang=en --help
+art --lang zh-CN report task --help
+art report task --lang=en --help
 ```
 
 在支持该选项的版本中，给上面的示例命令加上 `--lang zh-CN`，例如把 `art --data-repo` 换成 `art --lang zh-CN --data-repo`，报告开头会显示以下内容。
@@ -160,7 +160,7 @@ Token 数        总量 未知
 [sample]: examples/first-report/data/
 [implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
 [rustup]: https://rustup.rs/
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.7.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.8.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [adapters]: docs/adapters.md
 [identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline
