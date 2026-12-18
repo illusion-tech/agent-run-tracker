@@ -2021,7 +2021,13 @@ impl TelemetryDb {
         }
         let joint = counters.finish(self, &nodes, &mut usage)?;
         let mut coverage = cover(&nodes, &usage);
-        coverage.totals = coverage.totals.add(&joint);
+        coverage.totals = coverage.totals.add(&joint.bounds);
+        if !joint.conflicts.is_empty() {
+            let fields = joint.conflicts.into_iter().collect::<Vec<_>>().join(", ");
+            coverage
+                .warnings
+                .push(format!("usage_field_conflict: {fields}"));
+        }
         Ok(coverage)
     }
 

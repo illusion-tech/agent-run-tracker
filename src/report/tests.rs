@@ -77,6 +77,29 @@ fn failure_and_missing_evidence_are_distinct_and_do_not_depend_on_row_order() {
 }
 
 #[test]
+fn joint_counter_conflicts_name_the_affected_fields_in_both_languages() {
+    let db = TelemetryDb::open_in_memory().unwrap();
+    let mut task = db.task_summary("gh:example/widget#42").unwrap();
+    let warning = "usage_field_conflict: input_tokens, output_tokens";
+    task.coverage_warnings.push(warning.to_owned());
+    for (lang, phrase) in [
+        (crate::Lang::En, "counter increment"),
+        (crate::Lang::Zh, "分段增量"),
+    ] {
+        let mut report = Text::new(true, lang);
+        report.color = false;
+        let shown = report.task(&task);
+        for detail in [
+            phrase,
+            "usage_field_conflict",
+            "input_tokens, output_tokens",
+        ] {
+            assert!(shown.contains(detail), "{shown}");
+        }
+    }
+}
+
+#[test]
 fn folded_gaps_group_by_actual_reason_separately_from_other_warning_codes() {
     let db = TelemetryDb::open_in_memory().unwrap();
     let mut s = db.task_summary("gh:example/widget#42").unwrap();

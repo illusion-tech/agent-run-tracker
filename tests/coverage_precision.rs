@@ -805,30 +805,159 @@ fn joint_growth_checks_omissions_separately_for_each_field() {
     );
 }
 
+fn check_joint_totals(events: &[EventEnvelope], lower: u64, exact: Option<u64>, conflict: bool) {
+    use agent_run_tracker::store::breakdown::By;
+
+    let r = reports(events, &[1]).pop().unwrap();
+    assert_eq!(r.input_tokens, Some(4));
+    assert_eq!(r.output_tokens, exact);
+    assert_eq!(r.total_tokens, exact.map(|n| n + 4));
+    assert_eq!(r.observed_output_tokens, Some(lower));
+    assert_eq!(gaps(&r, "usage_field_conflict"), conflict);
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(events).unwrap();
+    let split = db.task_breakdown(&task(1), By::All, false).unwrap();
+    assert_eq!(split.amount.tokens, r.total_tokens);
+    assert_eq!(
+        split.amount.observed_tokens,
+        exact.is_none().then_some(lower + 4)
+    );
+    assert_eq!(split.warnings.contains("usage_field_conflict"), conflict);
+}
+
 #[test]
-fn joint_growth_cannot_repair_a_different_conflicting_increment() {
+fn joint_growth_checks_the_subset_in_each_increment() {
     let (a, b) = (run(1), run(2));
-    let initial = json!({"input_tokens":2, "output_tokens":2, "reasoning_output_tokens":0});
+    // The first two output tokens cannot cover reasoning in the next
+    // increment, whether that increment has one possible owner or two.
+    for (owners, output) in [(2, 3), (1, 3), (2, 4)] {
+        let first = json!({"input_tokens":2,"output_tokens":2,"reasoning_output_tokens":0});
+        let next = json!({"input_tokens":4,"output_tokens":output,"reasoning_output_tokens":2});
+        let mut events = vec![
+            started(&a),
+            linked(&a, &task(1)),
+            started(&b),
+            linked(&b, &task(1)),
+            snapshot(&a, 1, Some(10), false, first.clone()),
+            snapshot(&b, 2, Some(10), false, first),
+            snapshot(&a, 3, Some(20), false, next.clone()),
+        ];
+        if owners == 2 {
+            events.push(snapshot(&b, 4, Some(20), false, next));
+        }
+        check_joint_totals(&events, 4, (output == 4).then_some(4), output == 3);
+    }
+}
+
+#[test]
+fn joint_growth_cannot_hide_a_conflict_behind_an_omitted_subset() {
+    let (a, b, c) = (run(1), run(2), run(3));
+    let first = json!({"input_tokens":2,"output_tokens":2,"reasoning_output_tokens":0});
+    let next = json!({"input_tokens":4,"output_tokens":3,"reasoning_output_tokens":2});
+    // C could hold some reasoning. Ownership cannot change the two
+    // cumulative readings that bound growth of the entire stream.
     let events = [
         started(&a),
         linked(&a, &task(1)),
         started(&b),
         linked(&b, &task(1)),
-        snapshot(&a, 1, Some(10), false, initial.clone()),
-        snapshot(&b, 2, Some(10), false, initial),
-        // Output grows by one but reasoning grows by two.
+        started(&c),
+        linked(&c, &task(2)),
+        snapshot(&a, 1, Some(10), false, first.clone()),
+        snapshot(&b, 2, Some(10), false, first),
         snapshot(
-            &a,
+            &c,
             3,
-            Some(20),
+            Some(15),
             false,
-            json!({"input_tokens":4, "output_tokens":3, "reasoning_output_tokens":2}),
+            json!({"input_tokens":2,"output_tokens":2}),
         ),
+        snapshot(&a, 4, Some(20), false, next.clone()),
+        snapshot(&b, 5, Some(20), false, next),
     ];
-    let r = reports(&events, &[1]).pop().unwrap();
-    assert!(gaps(&r, "usage_field_conflict"));
-    assert_eq!(r.input_tokens, Some(4));
-    assert_eq!((r.output_tokens, r.total_tokens), (None, None));
+    check_joint_totals(&events, 3, None, true);
+}
+
+#[test]
+fn joint_growth_needs_a_boundary_before_adding_reasoning() {
+    let (a, b) = (run(1), run(2));
+    // Only the final reading discloses reasoning. Both reasoning tokens
+    // may already be included in the first two output tokens.
+    let first = json!({"input_tokens":2,"output_tokens":2});
+    let next = json!({"input_tokens":4,"output_tokens":3,"reasoning_output_tokens":2});
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        started(&b),
+        linked(&b, &task(1)),
+        snapshot(&a, 1, Some(10), false, first.clone()),
+        snapshot(&b, 2, Some(10), false, first),
+        snapshot(&a, 3, Some(20), false, next.clone()),
+        snapshot(&b, 4, Some(20), false, next),
+    ];
+    check_joint_totals(&events, 3, Some(3), false);
+}
+
+#[test]
+fn joint_growth_adds_only_reasoning_after_the_shared_output() {
+    let (a, b, c) = (run(1), run(2), run(3));
+    // C reports a cumulative three. The reasoning already present at
+    // the first output reading is part of those two tokens.
+    for (prefix, output, second_time) in [
+        (0, None, 10),
+        (1, None, 10),
+        (0, Some(5), 10),
+        (0, None, 11),
+    ] {
+        let first = json!({"input_tokens":2,"output_tokens":2,"reasoning_output_tokens":prefix});
+        let mut next = json!({"input_tokens":4,"reasoning_output_tokens":3});
+        if let Some(n) = output {
+            next["output_tokens"] = json!(n);
+        }
+        let events = [
+            started(&a),
+            linked(&a, &task(1)),
+            started(&b),
+            linked(&b, &task(1)),
+            started(&c),
+            linked(&c, &task(1)),
+            snapshot(&a, 1, Some(10), false, first.clone()),
+            snapshot(&b, 2, Some(second_time), false, first),
+            snapshot(&c, 3, Some(20), false, next),
+        ];
+        check_joint_totals(&events, 2 + (3 - prefix), output, false);
+    }
+}
+
+#[test]
+fn joint_growth_treats_each_cache_category_as_a_subset_of_input() {
+    let (a, b) = (run(1), run(2));
+    // Both categories can describe the same two input tokens. The first
+    // two tokens contain neither, so they cannot cover this later growth.
+    for input in [Some(3), Some(4), None] {
+        let first = json!({"input_tokens":2,"cached_input_tokens":0,"cache_write_input_tokens":0});
+        let mut next = json!({"cached_input_tokens":2,"cache_write_input_tokens":2});
+        if let Some(n) = input {
+            next["input_tokens"] = json!(n);
+        }
+        let events = [
+            started(&a),
+            linked(&a, &task(1)),
+            started(&b),
+            linked(&b, &task(1)),
+            snapshot(&a, 1, Some(10), false, first.clone()),
+            snapshot(&b, 2, Some(10), false, first),
+            snapshot(&a, 3, Some(20), false, next.clone()),
+            snapshot(&b, 4, Some(20), false, next),
+        ];
+        let r = reports(&events, &[1]).pop().unwrap();
+        assert_eq!(r.cache_read_input_tokens, Some(2));
+        assert_eq!(r.cache_write_input_tokens, Some(2));
+        assert_eq!(r.observed_input_tokens, Some(4));
+        assert_eq!(r.input_tokens, input.filter(|&n| n == 4));
+        assert_eq!(gaps(&r, "usage_field_conflict"), input == Some(3));
+    }
 }
 
 #[test]

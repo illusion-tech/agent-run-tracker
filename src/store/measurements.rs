@@ -1,6 +1,6 @@
 //! Shared interpretation of the projected records behind Task and Run reports.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::params;
 
@@ -72,6 +72,13 @@ pub(super) struct TaskCounters<'a> {
     shares: HashMap<String, (&'a str, Bounds)>,
 }
 
+/// Only a joint reading can reveal some conflicts. Report them on the
+/// Task, without assigning the conflicting increment to a particular Run.
+pub(super) struct JointUsage {
+    pub bounds: Bounds,
+    pub conflicts: BTreeSet<&'static str>,
+}
+
 impl<'a> TaskCounters<'a> {
     pub fn collect(&mut self, run: &'a super::details::RunInfo, record: &mut Measurement) {
         if record.kind == RecordKind::Snapshot
@@ -87,8 +94,11 @@ impl<'a> TaskCounters<'a> {
 
     /// Pool the selected direct readings once per eligible stream.
     /// The sum belongs to the Task and cannot be split between Runs.
-    fn join(&mut self, db: &TelemetryDb, excluded: &HashSet<&str>) -> Result<Bounds, String> {
-        let mut joint = Bounds::zero();
+    fn join(&mut self, db: &TelemetryDb, excluded: &HashSet<&str>) -> Result<JointUsage, String> {
+        let mut joint = JointUsage {
+            bounds: Bounds::zero(),
+            conflicts: BTreeSet::new(),
+        };
         let runs: HashSet<_> = self
             .shares
             .values()
@@ -129,8 +139,9 @@ impl<'a> TaskCounters<'a> {
                     (*id == row.run_id && !excluded.contains(id)).then_some(*bounds)
                 })
                 .collect();
-            if let Some(total) = counter::joint_usage(&readings, &selected) {
-                joint = joint.add(&total);
+            if let Some((total, conflicts)) = counter::joint_usage(&readings, &selected) {
+                joint.bounds = joint.bounds.add(&total);
+                joint.conflicts.extend(conflicts);
                 // Keep these Runs present in the forest, with their
                 // direct counter tokens counted only by the Task term.
                 for (row, part) in rows.iter().zip(selected) {
@@ -153,14 +164,11 @@ impl<'a> TaskCounters<'a> {
         db: &TelemetryDb,
         nodes: &[RunNode<'a>],
         usage: &mut HashMap<&'a str, RunUsage>,
-    ) -> Result<Bounds, String> {
-        if self.shares.is_empty() {
-            return Ok(Bounds::zero());
-        }
+    ) -> Result<JointUsage, String> {
         // A tree summary and its descendants are alternatives. A shared
         // increment below a summary cannot simply be added to that summary.
         let mut covered = HashSet::new();
-        if usage.values().any(RunUsage::covers_tree) {
+        if !self.shares.is_empty() && usage.values().any(RunUsage::covers_tree) {
             walk_forest(nodes, usage, |i, parent| {
                 if let Some(parent) = parent {
                     let id = nodes[parent].run_id;
