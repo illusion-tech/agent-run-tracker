@@ -357,8 +357,8 @@ impl<'a> Population<'a> {
         let usage = if direct { &self.direct } else { &self.usage };
         let nodes: Vec<_> = runs.iter().copied().map(node).collect();
         let coverage = cover(&nodes, usage);
-        if !mixed {
-            for message in coverage.warnings {
+        let mut record_warnings = |messages: Vec<String>| {
+            for message in messages {
                 if let Some((code, _)) = message.split_once(':') {
                     match code {
                         "partial_subtree_coverage" => {
@@ -373,6 +373,10 @@ impl<'a> Population<'a> {
                     }
                 }
             }
+        };
+        if !mixed {
+            record_warnings(coverage.warnings);
+            record_warnings(coverage.cost_warnings);
             // Absence alone weakens the total only outside tree coverage.
             // Direct slices pass no tree readings, so require their own evidence.
             result.amount = Amount::from_bounds(if coverage.has_unmeasured_runs {
@@ -380,6 +384,8 @@ impl<'a> Population<'a> {
             } else {
                 coverage.totals
             });
+        } else {
+            record_warnings(coverage.cost_warnings);
         }
         let registry = agent_run_registry::pricelist().ok();
         result.cost = coverage

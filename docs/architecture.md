@@ -403,7 +403,11 @@ time (`coverage` / `store::measurements` / report builders):
   `cost_usd` and `cost_basis` to be paired.
 - **Native cost preservation & record kinds**: Records that already carry a
   native `cost_usd` keep their native value and `cost_basis` (e.g.
-  `sdk_estimated`, `billed_actual`, or legacy `unknown`). Only
+  `sdk_estimated`, `billed_actual`, or legacy `unknown`), except that
+  historical v3 events stamped `cost_basis = "pricelist_recomputed"` store no
+  `pricelist_version` and therefore project under `cost_basis = "unknown"` with
+  `pricing_gaps = ["historical_pricelist_version_unknown"]` so unverified
+  historical amounts never blend into the current bundled pricelist bucket. Only
   `RecordKind::Request` records without native cost attempt pricelist
   recomputation; `Snapshot` and `Summary` records without native cost remain
   unpriced.

@@ -546,11 +546,18 @@ mod pricelist {
             "https:///path",
             "https://:443/path",
             "https://user@example.com/path",
+            "https://example.com:65536/pricing",
+            "https://example.com:0/pricing",
+            "https://example.com:0443/pricing",
         ] {
             let mut bad_url = pricelist_fixture();
             bad_url["models"]["lab/model-a"][0]["source"] = url.into();
             assert!(parse(&bad_url).is_err(), "{url}");
         }
+        let mut valid_port_url = pricelist_fixture();
+        valid_port_url["models"]["lab/model-a"][0]["source"] =
+            "https://example.com:443/pricing".into();
+        assert!(parse(&valid_port_url).is_ok());
 
         let mut missing_checked_at = pricelist_fixture();
         missing_checked_at["models"]["lab/model-a"][0]
@@ -566,5 +573,45 @@ mod pricelist {
         let mut unknown_field = pricelist_fixture();
         unknown_field["extra"] = true.into();
         assert!(parse(&unknown_field).is_err());
+
+        // Duplicate canonical model key in JSON with distinct valid effective dates
+        // must fail rather than silently overwriting the earlier timeline.
+        let duplicate_model_json = r#"{
+            "schema_version": 1,
+            "pricelist_version": "2026-12-18",
+            "currency": "USD",
+            "unit": "per_1m_tokens",
+            "note": "Public list reference rates.",
+            "models": {
+                "lab/model-a": [
+                    {
+                        "effective_date": "2026-12-03",
+                        "checked_at": "2026-12-18",
+                        "input": 3.0,
+                        "cache_read": 0.15,
+                        "cache_write": 3.0,
+                        "output": 15.0,
+                        "tier": "standard",
+                        "source": "https://example.com/pricing"
+                    }
+                ],
+                "lab/model-a": [
+                    {
+                        "effective_date": "2027-01-12",
+                        "checked_at": "2026-12-18",
+                        "input": 3.0,
+                        "cache_read": 0.15,
+                        "cache_write": 3.75,
+                        "output": 15.0,
+                        "tier": "standard",
+                        "source": "https://example.com/pricing"
+                    }
+                ]
+            }
+        }"#;
+        let dup_err = PricelistRegistry::parse_with_models(duplicate_model_json, &model_fixture())
+            .unwrap_err()
+            .to_string();
+        assert!(dup_err.contains("duplicate"), "{dup_err}");
     }
 }

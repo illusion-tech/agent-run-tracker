@@ -145,14 +145,14 @@ impl Text {
                 ),
             );
         }
-        if group.cost.cost_basis.is_some() {
+        if group.cost.has_amounts() || !group.cost.pricing_gaps.is_empty() {
             let indent = if self.pretty { "  " } else { "" };
             self.render_cost(
                 "Estimate",
                 &format!("{indent}Estimated cost"),
                 indent,
                 &group.cost,
-                false,
+                true,
             );
         }
         for m in &group.models {
@@ -173,7 +173,7 @@ impl Text {
                 } else {
                     self.row("      Tokens", self.lang.text("unknown-model"));
                 }
-                if m.cost.cost_basis.is_some() {
+                if m.cost.has_amounts() || !m.cost.pricing_gaps.is_empty() {
                     self.render_cost("Estimate", "      Estimated cost", "      ", &m.cost, false);
                 }
             } else {
@@ -185,7 +185,7 @@ impl Text {
                     "scope={scope} model_id={id} effort={effort} kind={kind} records={} {usage}",
                     m.records
                 ));
-                if m.cost.cost_basis.is_some() {
+                if m.cost.has_amounts() || !m.cost.pricing_gaps.is_empty() {
                     self.render_cost("Estimate", "Estimated cost", "", &m.cost, false);
                 }
             }
