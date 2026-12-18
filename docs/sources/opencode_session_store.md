@@ -196,13 +196,18 @@ nothing.
   it settled; a later import of the same range publishes the calls that have
   ended since, and a replay that changes nothing writes nothing.
 - **Coverage**: the store does not prove that it holds everything the
-  engine counted: the token rollups of `session_v2` exceed the sums of the
-  message rows in the measured sessions that were still running, and
-  nothing states that a session holds every request the engine sent. A Run
-  with OpenCode requests therefore has the coverage gap
+  engine counted, and some model requests leave no message at all. The
+  call that titles a session, the generate helper and a summary the
+  compaction precomputes in the background bill their usage into the
+  session rollups alone (`SessionEvent.UsageRecorded`, `source` `title`,
+  `generate` and their kin): no row names them, so no request record can,
+  and their usage is part of the Run's unrecorded total — one reason the
+  `session_v2` rollups exceed the sums of the message rows. A Run with
+  OpenCode requests therefore has the coverage gap
   `transcript_unrecorded_calls`, as a Run of a session transcript, of
-  MiniMax Code or of ZCode: each request keeps its exact output usage and
-  latency, while the Run's exact totals stay unknown and are lower bounds.
+  MiniMax Code or of ZCode: each request that the store names keeps its
+  exact output usage and latency, while the Run's exact totals stay
+  unknown and are lower bounds.
 
 ## Measured coverage
 
