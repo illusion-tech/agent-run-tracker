@@ -17,27 +17,35 @@ pub struct WatchState {
     pub generation: Option<String>,
     /// Bytes of this generation that are committed and not before pending evidence.
     pub committed_offset: u64,
-    /// Earliest byte offset of evidence that may still change.
-    pub pending_from_offset: Option<u64>,
+    /// Unfinished evidence per source session, oldest generation first.
+    ///
+    /// The state file is shared by every session of one file, so the
+    /// watermark is keyed by session: one session's hook must not clear
+    /// another session's recovery evidence. A session keeps every
+    /// generation that still holds unfinished evidence, because one long
+    /// invocation can span several rotations before its root is exported.
+    /// Each entry names the generation and the physical byte offset inside
+    /// that generation, never an offset of a concatenated text.
+    #[serde(default)]
+    pub pending: BTreeMap<String, Vec<PendingEvidence>>,
     /// Authorized source session anchor to Run, established before its facts.
     pub bindings: BTreeMap<String, String>,
-    /// The generation that held unfinished evidence when the file rotated.
-    /// The old file may still be on disk, and its pending calls close with a
-    /// root that lands in the next generation, so the watcher re-reads it
-    /// instead of dropping the evidence.
-    #[serde(default)]
-    pub previous: Option<PreviousGeneration>,
 }
 
-/// A rotated generation that still held unfinished evidence.
+/// Unfinished evidence of one session in one file generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviousGeneration {
-    /// Fingerprint of the rotated file.
+pub struct PendingEvidence {
+    /// Fingerprint of the generation that holds the evidence.
     pub generation: String,
-    /// Earliest pending byte offset in that generation.
-    pub pending_from_offset: u64,
-    /// Rotated file name, when one was found.
-    pub rotated_path: Option<PathBuf>,
+    /// Physical byte offset inside that generation's file.
+    pub offset: u64,
+}
+
+impl PendingEvidence {
+    /// Whether this evidence lives in `generation`.
+    pub fn is_in(&self, generation: &str) -> bool {
+        self.generation == generation
+    }
 }
 
 /// The state file of one source path under the data repository.
@@ -149,9 +157,14 @@ mod tests {
         let state = WatchState {
             generation: Some("generation".into()),
             committed_offset: 42,
-            pending_from_offset: Some(7),
+            pending: BTreeMap::from([(
+                "src".into(),
+                vec![PendingEvidence {
+                    generation: "generation".into(),
+                    offset: 7,
+                }],
+            )]),
             bindings: BTreeMap::from([("src".into(), "run".into())]),
-            previous: None,
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path).unwrap(), state);

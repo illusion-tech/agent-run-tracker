@@ -444,6 +444,87 @@ impl Parsed {
         self.calls.len()
     }
 
+    /// Every pending byte offset in the parsed text, ascending.
+    ///
+    /// Used to map each unfinished span back to the generation that holds it
+    /// when the parse input was a concatenation of several generations.
+    pub fn pending_offsets(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self
+            .calls
+            .iter()
+            .filter(|call| matches!(call.status, TerminalStatus::Pending))
+            .map(|call| call.offset)
+            .chain(
+                self.tools
+                    .iter()
+                    .filter(|tool| matches!(tool.status, TerminalStatus::Pending))
+                    .map(|tool| tool.offset),
+            )
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The earliest pending byte offset of each source session.
+    ///
+    /// Offsets are in the coordinates of the parsed text, so the caller can
+    /// map them back to a physical file when the parse input was a
+    /// concatenation.
+    pub fn pending_offsets_by_session(&self) -> BTreeMap<&str, u64> {
+        let mut out: BTreeMap<&str, u64> = BTreeMap::new();
+        for call in &self.calls {
+            if !matches!(call.status, TerminalStatus::Pending) {
+                continue;
+            }
+            if let Some(session) = call.conversation.as_deref() {
+                out.entry(session)
+                    .and_modify(|offset| *offset = (*offset).min(call.offset))
+                    .or_insert(call.offset);
+            }
+        }
+        for tool in &self.tools {
+            if !matches!(tool.status, TerminalStatus::Pending) {
+                continue;
+            }
+            if let Some(session) = tool.conversation.as_deref() {
+                out.entry(session)
+                    .and_modify(|offset| *offset = (*offset).min(tool.offset))
+                    .or_insert(tool.offset);
+            }
+        }
+        out
+    }
+
+    /// The single source session of the file, or an error when it holds
+    /// none or several.
+    ///
+    /// # Errors
+    /// Rejects a file with no chat call or more than one source session.
+    pub fn unique_source_session(&self) -> Result<String, String> {
+        let sessions: BTreeSet<&str> = self
+            .calls
+            .iter()
+            .filter_map(|call| call.conversation.as_deref())
+            .collect();
+        if sessions.is_empty() {
+            return Err(
+                "Copilot OTel 文件没有受支持的 chat span，未生成计量事实 (copilot_missing_chat)"
+                    .into(),
+            );
+        }
+        if sessions.len() != 1 {
+            return Err(format!(
+                "Copilot OTel 导入一次只接受一个 source session，实际为 {} 个 (copilot_multiple_source_sessions)",
+                sessions.len()
+            ));
+        }
+        Ok(sessions
+            .first()
+            .copied()
+            .expect("the preceding check proves one source session")
+            .to_owned())
+    }
+
     /// The one source session of an explicit import.
     ///
     /// # Errors

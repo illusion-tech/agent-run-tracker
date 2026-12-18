@@ -643,6 +643,19 @@ impl NumericConstraint {
         }
     }
 
+    /// Raise the lower bound without stating an exact value.
+    ///
+    /// Evidence that is irreconcilable with the exact value still proves the
+    /// value is at least that much, so it must not be dropped.
+    #[must_use]
+    pub fn at_least_lower_bound(mut self, bound: u64) -> Self {
+        self.lower_bound = match self.lower_bound {
+            Some(current) => Some(current.max(bound)),
+            None => Some(bound),
+        };
+        self
+    }
+
     /// Deterministically joins compatible evidence constraints.
     ///
     /// # Errors
