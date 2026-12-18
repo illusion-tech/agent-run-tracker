@@ -254,3 +254,136 @@ fn preview_and_import_agree_on_a_range() {
         "{steps:?}"
     );
 }
+
+#[test]
+fn compact_calls_follow_sent_across_end_of_run_replay_and_rebuild() {
+    let cli = Cli::new();
+    let (id, log) = cli.start();
+    let calls = include_str!("../fixtures/claude-compact.jsonl.record");
+    let file = cli.root.join("calls.jsonl.record");
+    fs::write(&file, calls.lines().next().unwrap()).unwrap();
+    let start = "1797465600000";
+    let bounds = ["--since-ms", start, "--until-ms", start];
+    let preview = [
+        "ingest",
+        "inspect",
+        "claude-code",
+        "--file",
+        file.to_str().unwrap(),
+    ];
+    let ingest = [
+        "ingest",
+        "claude-code",
+        "--run",
+        &id,
+        "--file",
+        file.to_str().unwrap(),
+    ];
+    for args in [&preview[..], &ingest[..]] {
+        let pending = cli.json(&[args, &bounds, &["--finalize"]].concat());
+        assert_eq!(pending["pending_requests"], 1);
+    }
+    assert_eq!(requests(&log), 0);
+    cli.json(&[
+        "run",
+        "end",
+        "--status",
+        "succeeded",
+        "--completeness",
+        "partial",
+        "--gap-reason",
+        "missing_response_records",
+    ]);
+    fs::write(&file, calls).unwrap();
+    let report = cli.json(&[&preview[..], &bounds].concat());
+    assert_eq!(report["requests"], 1);
+    assert_eq!(report["pending_requests"], 0);
+    assert_eq!(
+        report["range"]["first_request_at_ms"],
+        1_797_465_600_000_i64
+    );
+    assert_eq!(
+        report["range"]["last_request_at_ms"],
+        report["range"]["first_request_at_ms"]
+    );
+    assert_eq!(report["identity"]["harness_version"], "2.1.347");
+    assert_eq!(
+        report["identity"]["observed_models"][0]["raw_model_id"],
+        "claude-fable-5-2"
+    );
+    let later = cli.json(&[&preview[..], &["--since-ms", "1797465600001"]].concat());
+    assert_eq!(later["requests"], 0);
+    assert_eq!(later["pending_requests"], 0);
+    let write = [&ingest[..], &bounds].concat();
+    assert_eq!(cli.json(&write)["events_written"], 1);
+    assert_eq!(requests(&log), 1);
+    let before = fs::read(&log).unwrap();
+    assert_eq!(cli.json(&write)["events_written"], 0);
+    let copy = cli.root.join("renamed.jsonl");
+    fs::copy(&file, &copy).unwrap();
+    let replay = cli.json(&[
+        "ingest",
+        "claude-code",
+        "--file",
+        copy.to_str().unwrap(),
+        "--run",
+        &id,
+    ]);
+    assert_eq!(replay["events_written"], 0);
+    cli.json(&["validate"]);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(fs::read(&log).unwrap(), before);
+}
+
+#[test]
+fn a_bad_compaction_fails_before_writes_and_localizes_only_safe_details() {
+    let cli = Cli::new();
+    let (_, log) = cli.start();
+    let calls = include_str!("../fixtures/claude-compact.jsonl.record");
+    let mut bad: Value = serde_json::from_str(calls.lines().next().unwrap()).unwrap();
+    bad["uuid"] = json!("another");
+    bad["attachment"]["source"] = json!("PRIVATE");
+    let file = cli.write(&[calls.trim_end().to_owned(), bad.to_string()]);
+    let before = fs::read(&log).unwrap();
+    let mut errors = Vec::new();
+    for lang in ["en", "zh-CN"] {
+        let preview = [
+            "--lang",
+            lang,
+            "ingest",
+            "inspect",
+            "claude-code",
+            "--file",
+            &file,
+        ];
+        let import = ["--lang", lang, "ingest", "claude-code", "--file", &file];
+        for args in [&preview[..], &import[..]] {
+            let out = cli.art(args);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stdout.is_empty());
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert!(
+                err["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unsupported_model_call_source")
+            );
+            assert!(!err.to_string().contains("PRIVATE"));
+            errors.push(err);
+        }
+        let out = run_art(&cli.root, &cli.root.join("config.json"), &preview);
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains(if lang == "en" {
+                "byte offset"
+            } else {
+                "字节偏移"
+            }),
+            "{err}"
+        );
+        assert!(err.contains("source=compact") && !err.contains("PRIVATE"));
+    }
+    assert!(errors.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(fs::read(log).unwrap(), before);
+}

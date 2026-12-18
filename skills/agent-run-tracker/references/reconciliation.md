@@ -294,7 +294,8 @@ Add `--finalize` to both only if
 the original import used it, or the transcript has stopped growing. A Run
 with a `retired_source` notice or warning holds records an earlier version
 wrote from stream-json or OTel. They count for nothing; do not delete them.
-Import the original session transcript and each subagent file into that
+Import the original session transcript, each subagent file and any
+[compaction log](sources/claude_code_transcript.md) separately into that
 Run to restore its observed usage. If the transcript is lost or written by
 an engine older than 2.1.335, leave the Run as it is: its usage stays
 unknown.

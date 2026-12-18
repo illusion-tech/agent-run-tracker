@@ -1,4 +1,7 @@
 # `claude_code_transcript` (`src/adapters/claude_transcript.rs`, `adapter_version = "claude-code-transcript-0.1"`)
+
+The [compaction log](#compaction-calls) uses `claude-code-transcript-0.2`.
+
 Claude Code is imported from its session transcript, described below. The OTel
 logs that Claude Code exports are a source of their own
 ([Claude Code OTel logs](claude_code_otlp.md)), imported with
@@ -27,13 +30,15 @@ requests even after a continuation has replaced their session IDs.
   - it claims only its own identity, joins no anchor and is no counter reading, so it never changes a report of its own or of another business repository;
   - its Run has the coverage gap `retired_source`: it is no complete Run, its tree's exact totals are unknown, and the report warns with the number of such records and their source.
 
-  Nothing needs to be deleted. Importing the original session transcript and its subagent files into the same Run restores the observed usage, and the retired records keep counting for nothing. A Run whose transcript is lost or written by an engine older than 2.1.335 stays as it is: its usage is reported as unknown, never as a complete zero.
+  Nothing needs to be deleted. Importing the main transcript, each subagent file and any compaction log into the same Run restores the observed usage, and the retired records keep counting for nothing. A Run whose transcript is lost or written by an engine older than 2.1.335 stays as it is: its usage is reported as unknown, never as a complete zero.
 
 Desktop and the interactive CLI both write it, with no setup.
 
-Claude Code writes one session transcript per session, plus one file per
-subagent under the session's `subagents/` directory. Desktop and the CLI write
-the same format. `art ingest claude-code` recognizes it as the source
+Claude Code writes a main transcript, one file per subagent under
+`<session>/subagents/` and, when available, a separate
+[compaction log](#compaction-calls) at
+`<session>/subagents/model-calls/calls.jsonl.record` (first observed in
+2.1.340). Desktop and the CLI write the same format. `art ingest claude-code` recognizes it as the source
 `claude_code_transcript`, judged record by record. A record belongs to the
 transcript when it has a `type`, names no `session_id` and carries `sessionId`;
 a `user` or `assistant` record also carries `uuid` and `parentUuid`. The file
@@ -54,8 +59,8 @@ engine is held to nothing. Older engines wrote
 messages while they streamed and could leave usage short of the final
 count, which this contract does not model.
 
-The anchor is `sessionId`; only its digest is published. A subagent file
-keeps the session ID of its parent, so it has the same anchor. A file may
+The anchor is `sessionId` and only its digest is published. Subagent and
+compaction files share the parent's session anchor. A file may
 hold records of several sessions: a session derived from another, such as
 a fork, copies the records of its parent into its own file and appends its
 own. Each record belongs to the session it names, and an explicit
@@ -160,11 +165,10 @@ declares.
   start and latency stay `null`, and the request is partial with
   `gap_reason = "missing_request_start"`; a file without any `api-request`
   is imported the same way.
-- **Subagents**: records with `isSidechain = true` belong to a subagent that
-  has no session of its own, so they are `run_tree` records of the Run they
-  are imported into.
-  The session file and each subagent file are imported separately; records
-  are keyed by native IDs, so they never collide.
+- **Subagents**: ordinary records with `isSidechain = true` belong to a
+  subagent without its own session. They are `run_tree` records of the Run
+  they are imported into. [Compaction calls](#compaction-calls) have a
+  dedicated scope rule. Import each file separately.
 - **Claims**: the source claims its own messages, as every source does
   (architecture section 6.2). Records that an earlier version wrote from the
   same file as stream-json are retired (the start of this page), never merged.
@@ -175,12 +179,67 @@ declares.
   totals and its request count stay unknown.
 - **Ranges**: see [Range import](#range-import) below.
 
+## Compaction calls
+
+The engine can write context compactions separately in
+`<project>/<session>/subagents/model-calls/calls.jsonl.record`. Check for
+that file alongside the main transcript and each subagent file. Preview and
+import each file separately with `--file` and the same session's Run bounds.
+The file name plays no part in parsing or identity. Session lookup only
+finds the main transcript. Use the transcript files or the OTel log for a
+session, never both.
+
+Compactions carry `adapter_version = "claude-code-transcript-0.2"`.
+Upgrade the data repository's readers and validator before sharing these
+records. Older validators reject the new record kinds. The main and
+subagent records keep `claude-code-transcript-0.1` and need no migration.
+
+The [observations in #119](https://github.com/illusion-tech/agent-run-tracker/issues/119)
+cover 62 calls in ten sessions on engines 2.1.340, 2.1.341, 2.1.345 and
+2.1.347. The earliest observed version is 2.1.340. Sessions compacted only
+on 2.1.337 or earlier had no such file. Availability on other versions is
+unverified. The transcript reader still supports engines from 2.1.335.
+
+- Each `attachment` with `attachment.type = model_call` and
+  `attachment.source = compact` carries either `sent` or `came`. Follow
+  `parentUuid` from `came` to an earlier `sent` in the same `sessionId`,
+  directly or through one `user` record. Interleaved calls can finish in
+  any order. The two timestamps give the start, end and elapsed time.
+- The `sent` timestamp selects the whole call, including a later `came`
+  beyond the upper bound. Until `came` arrives, a selected `sent` counts
+  toward `pending_requests` even with `--finalize`. Reimport the same range
+  after the write, using `--run` if the Run has ended. A paired call is
+  published immediately, even at the end of the file.
+- `sent.model` and `sent.output_config.effort` supply the raw model and
+  requested effort. An answered `came` requires a request ID, a stop reason
+  and all four usage counts. They map to the same fields as message usage.
+  ART stores only the selected facts, excluding message content, request
+  parameters and arbitrary keys in the usage object.
+- With `isAnswered = false`, publish an incomplete request, or an aborted
+  request when `isAborted = true`. Keep disclosed counts. A missing response
+  adds `missing_response` and absent usage adds `missing_usage`. Undisclosed
+  counts stay unknown.
+- `came.requestId` identifies the request (`compact_req`). An unanswered
+  call without it uses the `sent` record's `uuid` (`compact_attempt`).
+  Both bind `native_event_id` and leave `native_message_id` empty. Replaying
+  the same records from another path adds no usage.
+- These are `run_self` deltas. The pair `agentId = model-calls` and
+  `isSidechain = true` identifies the session's compaction log. It gives no
+  independent child agent identity. This agrees with the scope of an OTel
+  request without `agent_id`. Ordinary subagent records remain `run_tree`.
+  The coverage gap `transcript_unrecorded_calls` still applies.
+- Unsupported sources (`unsupported_model_call_source`), malformed records
+  (`invalid_model_call`) and missing or ambiguous parent links
+  (`unpaired_model_call`) fail before any write. The diagnostic gives a
+  byte offset without echoing the payload.
+
 ## Range import
 
 [Preview](../cli-design.md#preview-identity-and-selection) uses the same
 start point for its request bounds. It checks `version` across the attempt
-and message records of each published request. Conflicting versions give
-a null engine version. Out-of-range and pending requests add no evidence.
+and message records of each published request, or both endpoints of a
+compaction. Conflicting versions give a null engine version. Out-of-range
+and pending requests add no evidence.
 
 `art ingest claude-code` and `art ingest inspect claude-code` take the
 bounds of [Range import](ranges.md). Preview and import apply them alike.
@@ -189,10 +248,11 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   `api-request`, every record of its message and every tool whose
   `tool_use` block that message holds, with its result. An unanswered
   attempt (`api-request` that no message names) is a unit of its own.
-- **Start point**: a unit's start point is the `timestamp` of its
-  `api-request` when the file holds one, else the earliest `timestamp`
-  among the records of its message. A ranged import fails before writes with
-  `missing_range_timestamp` when a unit's start point has no timestamp.
+- **Start point**: use the `sent` timestamp for a compaction. For other
+  requests use the `timestamp` of the `api-request` when present, else the
+  earliest `timestamp` among the records of the message. A missing start
+  fails ranged import with `missing_range_timestamp`. Compaction records
+  require valid timestamps even without bounds (`invalid_model_call`).
 - **A fault of a unit**: a usage that contradicts itself, such as reasoning
   above the output it belongs to, is a fault of its unit and fails the
   import, before writes, with `contradicted_usage` when that unit is
@@ -222,8 +282,8 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   Run's totals are lower bounds in any case (`transcript_unrecorded_calls`).
   A Run that ends with no pending unit needs no declaration, even when its
   range selected nothing.
-- **Subagent and derived files**: the same rule applies to each subagent
-  file. A session derived from another copies its parent's records, and a
+- **Subagent, compaction and derived files**: apply the bounds separately to
+  each file. A session derived from another copies its parent's records, and a
   continued session carries the previous session's tail, with their native
   IDs and times, so a range that starts after the copied or carried
   records leaves them out. A derived session's file that copies its

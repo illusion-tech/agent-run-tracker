@@ -8,7 +8,7 @@ marked "new" and the summary and revision kinds are still targets.
 | --- | --- | --- | --- | --- |
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` | Record ordinals (new) |
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or nonblank record count when absent; responses by `response_id` | Anchor, five token fields | `--from-ordinal` / `--to-ordinal` |
-| `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
+| `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; compactions by `requestId` or `sent` UUID; tools by `tool_use` ID | None (delta records) | `--since-ms` / `--until-ms` by request start (new) |
 | `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`; failed requests by `client_request_id`; tools by `tool_use_id` | None (delta records) | `--since-ms` / `--until-ms` by request event time |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) | `--from-step` / `--to-step`, time bounds |
 | `minimax_code_session_jsonl` | None published; the session ID in `manifest.json` only checks `--source-anchor` | Requests by `responseId`; tools by `toolCallId`; child calls by `child_tool_call_id`, else the parent call ID and index | None (delta records) | `--since-ms` / `--until-ms` by request creation time |
@@ -28,8 +28,9 @@ marked "new" and the summary and revision kinds are still targets.
   session as its anchor, so history a fork copied matches the record of its
   origin ([`opencode_session_store`](opencode_session_store.md)).
 - An identity that names a native ID binds it. A transcript request keyed
-  by `message.id` carries the same `native_message_id`; a tool keyed by its
-  `tool_use` ID carries it in `native_event_id`. A record is located by
+  by `message.id` carries that `native_message_id`. Compactions bind the
+  request ID (`compact_req`) or fallback UUID (`compact_attempt`) in
+  `native_event_id`. A tool binds its `tool_use` ID there. A record is located by
   logical ordinal only when the upstream log gives it no native event ID.
 - A cumulative counter's `owner_id` is its source anchor.
 - A MiniMax Code session log records the model replies of one session, not

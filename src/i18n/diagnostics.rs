@@ -48,6 +48,18 @@ impl Lang {
                 hint
             }
             "run_without_work_item" => self.text("missing-work-item"),
+            "invalid_model_call" => msg!(
+                self,
+                "invalid-model-call",
+                offset = fields.next()?,
+                field = fields.next()?
+            ),
+            "unsupported_model_call_source" => msg!(
+                self,
+                "unsupported-model-call-source",
+                offset = fields.next()?
+            ),
+            "unpaired_model_call" => msg!(self, "unpaired-model-call", offset = fields.next()?),
             _ => return None,
         };
         Some(format!("{detail} ({code})"))

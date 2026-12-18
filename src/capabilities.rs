@@ -86,10 +86,10 @@ const SOURCES: &[Source] = &[
         required_args: &["--file"],
         ranges: &[Range::millis(
             "request",
-            "api-request or first message record",
+            "api-request, first message record or model_call.sent",
         )],
         version_source: Some("version"),
-        guidance: "选会话转录或 OTel 日志其中之一。转录按请求起点选择，子会话文件需单独预览。",
+        guidance: "同一会话只选转录或 OTel 之一。转录按请求起点选择，主文件、子代理和压缩文件 calls.jsonl.record 需分别预览并导入。",
         pending_fields: &["pending_requests", "pending_tools"],
     },
     Source {

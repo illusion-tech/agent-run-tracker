@@ -1,4 +1,4 @@
-//! Claude Code 会话转录适配器（`adapter_version = "claude-code-transcript-0.1"`）。
+//! Claude Code 会话转录适配器。常规转录保留 0.1，压缩调用使用 0.2。
 //!
 //! 契约见 `docs/sources/claude_code_transcript.md`：
 //! - 以带 `sessionId`、`uuid`、`parentUuid` 的 `user` / `assistant` 记录识别格式；
@@ -9,10 +9,13 @@
 //! - 无回复的 `api-request` 在执行框架改发下一条请求后或 `--finalize` 时记为 `incomplete`
 //!   的尝试：同一会话中，后来的 `api-request` 以它为 `base`，或同一条线的下一条没有
 //!   `base`；API 错误占位消息不是请求；`cost-state` 不导入。
+//! - 压缩文件的 `model_call` 由同会话的 `sent` 和 `came` 配对，按 `sent` 时间选取。
 //! - 只发布记录类型、身份、时间与数值，不发布正文、参数或路径。
 //! - 范围导入（同一页的 Range import 一节）按单位的起点选择：有
 //!   `api-request` 时取其时间，否则取消息最早记录的时间；整份文件判定，只发布选中单位，
 //!   并报告选中而尚未发布的请求与工具。
+
+mod compact;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -210,7 +213,13 @@ struct Tool {
 }
 
 fn usage_of(record: &Value) -> Option<(NormalizedUsage, Value)> {
-    let usage = record.get("message")?.get("usage")?.as_object()?;
+    let normalized = normalize_usage(record.get("message")?.get("usage")?)?;
+    let raw = raw_of(&normalized);
+    Some((normalized, raw))
+}
+
+fn normalize_usage(usage: &Value) -> Option<NormalizedUsage> {
+    let usage = usage.as_object()?;
     let field = |name: &str| usage.get(name).and_then(Value::as_u64);
     let uncached = field("input_tokens");
     let cache_read = field("cache_read_input_tokens");
@@ -220,16 +229,14 @@ fn usage_of(record: &Value) -> Option<(NormalizedUsage, Value)> {
         .get("output_tokens_details")
         .and_then(|d| d.get("thinking_tokens"))
         .and_then(Value::as_u64);
-    let normalized = NormalizedUsage {
+    Some(NormalizedUsage {
         input_tokens: None,
         uncached_input_tokens: uncached,
         cache_read_input_tokens: cache_read,
         cache_write_input_tokens: cache_write,
         output_tokens: output,
         reasoning_output_tokens: reasoning,
-    };
-    let raw = raw_of(&normalized);
-    Some((normalized, raw))
+    })
 }
 
 /// The raw usage a record states, in the names of the transcript.
@@ -287,7 +294,7 @@ fn text(record: &Value, path: &[&str]) -> Option<String> {
     value.as_str().map(ToOwned::to_owned)
 }
 
-/// Parse one whole session transcript, or one subagent file, of `run_id`.
+/// Parse one whole transcript file (main, subagent or compaction) of `run_id`.
 ///
 /// # Errors
 /// As [`parse_with_filter`].
@@ -306,7 +313,7 @@ pub fn parse(
         .map(|parsed| parsed.events)
 }
 
-/// Parse one session transcript, or one subagent file, of `run_id`,
+/// Parse one transcript file (main, subagent or compaction) of `run_id`,
 /// publishing the units that `filter` selects and counting those pending.
 ///
 /// # Errors
@@ -583,6 +590,15 @@ pub fn parse_with_filter(
             pending.pending_tools += 1;
         }
     }
+    compact::collect(
+        &ctx,
+        lines,
+        &anchors,
+        filter,
+        &mut preview,
+        &mut out,
+        &mut pending,
+    )?;
     out.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.ingest_event_id.cmp(&b.1.ingest_event_id))
@@ -634,6 +650,7 @@ struct Context<'a> {
 impl Context<'_> {
     fn provenance(
         &self,
+        version: &str,
         anchor: Option<&PublicAnchor>,
         scope: MetricScope,
         gaps: &[&str],
@@ -650,7 +667,7 @@ impl Context<'_> {
                 Completeness::Partial
             },
             gap_reason: (!gaps.is_empty()).then(|| gaps.join(",")),
-            adapter_version: ADAPTER_VERSION.to_owned(),
+            adapter_version: version.to_owned(),
         }
     }
 
@@ -729,6 +746,7 @@ impl Context<'_> {
                 cost_basis: None,
                 counter_stream: None,
                 provenance: self.provenance(
+                    ADAPTER_VERSION,
                     message.anchor.as_ref(),
                     scope(message.sidechain),
                     &gaps,
@@ -775,6 +793,7 @@ impl Context<'_> {
                 cost_basis: None,
                 counter_stream: None,
                 provenance: self.provenance(
+                    ADAPTER_VERSION,
                     attempt.anchor.as_ref(),
                     scope(attempt.sidechain),
                     &gaps,
@@ -811,7 +830,12 @@ impl Context<'_> {
                 attempt_count: 1,
                 started_at_ms: tool.started_at_ms,
                 ended_at_ms,
-                provenance: self.provenance(tool.anchor.as_ref(), scope(tool.sidechain), &gaps),
+                provenance: self.provenance(
+                    ADAPTER_VERSION,
+                    tool.anchor.as_ref(),
+                    scope(tool.sidechain),
+                    &gaps,
+                ),
             },
         }
     }

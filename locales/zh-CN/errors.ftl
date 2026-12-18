@@ -2,6 +2,9 @@ error = 错误
 validation-error = 校验错误
 invalid-lang = --lang 只能指定一次，可选 auto、en 或 zh-CN。
 check-ingest = 请核对 art ingest locate --help 或 art ingest inspect --help。
+invalid-model-call = 字节偏移 { $offset } 的压缩 model_call 字段 { $field } 缺失或无效。
+unsupported-model-call-source = 字节偏移 { $offset } 的 model_call 仅支持 source=compact。
+unpaired-model-call = 字节偏移 { $offset } 的 model_call 无法唯一配对，请检查同一会话的 uuid 和 parentUuid。
 check-report = 请核对 art report { $action } --help
 parse-conflict = 参数冲突或重复。
 parse-required = 缺少必填参数。

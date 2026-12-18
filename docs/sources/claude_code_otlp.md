@@ -89,7 +89,7 @@ data repository (architecture section 6.2, one source per anchor).
 | `claude_code.tool_result` | One tool call per `tool_use_id`, which is also `native_event_id`. `request_id`, when the event states it, names the request record of the session that holds it. Upstream leaves it out when the response had no request ID or no API response produced the call; such a tool has no request, and its `request_id` stays `null`. `success` maps to `succeeded` or `failed`; it ends at `event.timestamp` and starts `duration_ms` earlier. `tool_name` as written, `tool_category` as for the transcript, `attempt_count = 1`. |
 | `claude_code.tool_decision` with `decision = reject` | One tool call per `tool_use_id` with status `cancelled` and no times: a rejected call has no `tool_result`. |
 | `claude_code.tool_decision` with `decision = accept` | Nothing on its own. A tool whose result has not arrived is pending; with `--finalize` it is published with status `unknown`, unless it names a request that is not in the file ([Ranges](#ranges)). |
-| `agent_id` on an event | The record is `run_tree`, as a transcript record with `isSidechain = true`; without it the record is `run_self`. |
+| `agent_id` on an event | The record is `run_tree`, as an ordinary subagent transcript record; without it the record is `run_self`. |
 | Other events | Not imported, among them `user_prompt`, `assistant_response`, `compaction` and `subagent_completed`. |
 
 - **Query source**: `query_source` is not mapped. Every request counts,
@@ -174,9 +174,10 @@ had no gap in any of them.
 | Desktop | Transcript messages | 10 | 22 | 726,101 | 84,460 | 2,842 | none |
 
 In both sessions the OTel totals equal `cost-state` in every field and in
-cost. The transcript has no record of the compaction request, nor, in
-Desktop, of a prompt suggestion request; every other request carries the
-same `requestId` and usage in both sources.
+cost. The transcript messages in these measurements omit the compaction
+request and, on Desktop, a prompt suggestion. Every other request carries
+the same `requestId` and usage in both sources. The comparison did not
+include a separate [compaction log](claude_code_transcript.md#compaction-calls).
 
 The interactive terminal CLI (entry `cli`) is not yet measured. It must
 show the same agreement before the source supports it.

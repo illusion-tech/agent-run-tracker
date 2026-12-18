@@ -5,11 +5,21 @@ within an authorized `projects` root. Inspect subagent files and mixed-ID
 forks manually. For continuations choose the first new request after
 inherited history even when the new ID covers every record.
 
-`art ingest claude-code` reads a Claude Code session transcript
-(`~/.claude/projects/<project>/<session>.jsonl`) and its subagent files.
-Import the session file and each subagent file separately. Select this Run
-by inclusive millisecond bounds when the session spans several Runs. The
-transcript misses some API calls, so totals stay lower bounds.
+For `art ingest claude-code`, check these files under the authorized
+`~/.claude/projects/<project>/` directory. Preview and import each separately.
+
+- `<session>.jsonl` holds the main transcript.
+- `<session>/subagents/agent-*.jsonl` holds individual subagents.
+- `<session>/subagents/model-calls/calls.jsonl.record` holds compactions
+  when present. The earliest observed engine is 2.1.340. Sessions compacted
+  only on 2.1.337 or earlier had no such file. Check for it explicitly.
+
+Before sharing compaction records, upgrade the data repository's readers
+and validator to a version that supports them.
+
+Choose either these files or OTel for a session. Keep inclusive millisecond
+bounds when a session spans Runs. Even with the compaction log, transcript
+totals remain lower bounds.
 
 For a Claude Code session transcript, inspect without an execution ID. If
 the session served only this Run, no bounds are needed. If it also serves an
@@ -23,9 +33,10 @@ minus one.
     has a prompt of its own;
   - otherwise, such as when one prompt asks for several tasks with a Run
     each, the start of the task's first request as verified in the
-    transcript: the `timestamp` of its `api-request`, or of the earliest
-    record of its message when it has none. A shared prompt's time would
-    select the earlier task's requests too.
+    transcript. Use the `timestamp` of its `api-request`, or of the earliest
+    message record when it has none. For a compaction use the `sent`
+    record's `timestamp`. A shared prompt's time would select the earlier
+    task's requests too.
 
   That request often runs `art run start` itself, so it starts before
   `started_at_ms`. Use `started_at_ms` only after confirming that ART
@@ -59,6 +70,13 @@ stopped writing to the file.
 ```sh
 art --json ingest claude-code --file "$log" --since-ms "$start" --until-ms "$end"
 ```
+
+Repeat both commands with `$log` set to each authorized subagent file and
+the compaction log when present. A compaction belongs to the range holding
+its `sent` time even if `came` arrives later. A lone `sent` stays pending
+even with `--finalize`. Repeat the same bounds once `came` arrives. For an
+ended Run add `--run "$run"` to target that Run. Replaying a file or its
+copy adds no duplicate requests.
 
 Without bounds, drop both options from both commands.
 

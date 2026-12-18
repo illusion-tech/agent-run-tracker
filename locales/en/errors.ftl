@@ -2,6 +2,9 @@ error = error
 validation-error = validation error
 invalid-lang = Specify --lang only once. Choose auto, en or zh-CN.
 check-ingest = Check art ingest locate --help or art ingest inspect --help.
+invalid-model-call = Missing or invalid { $field } in the compaction model_call at byte offset { $offset }.
+unsupported-model-call-source = Only source=compact is supported for model_call at byte offset { $offset }.
+unpaired-model-call = Cannot uniquely pair model_call at byte offset { $offset }. Check uuid and parentUuid within the same session.
 check-report = Check art report { $action } --help
 parse-conflict = Conflicting or repeated arguments.
 parse-required = A required argument is missing.
