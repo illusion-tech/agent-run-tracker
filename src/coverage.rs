@@ -310,13 +310,17 @@ impl RunUsage {
         records.shares.extend(row.cost_share);
     }
 
+    pub fn push_direct_tokens(&mut self, bounds: Bounds) {
+        self.direct.usage.push(bounds);
+    }
+
     /// Whether the Run has evidence about tokens.
     fn has_usage(&self) -> bool {
         !self.direct.usage.is_empty() || !self.subagent.usage.is_empty() || self.covers_tree()
     }
 
     /// Whether the Run states the tokens of its tree.
-    fn covers_tree(&self) -> bool {
+    pub(crate) fn covers_tree(&self) -> bool {
         !self.tree.usage.is_empty()
     }
 

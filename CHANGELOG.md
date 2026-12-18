@@ -27,6 +27,8 @@ are described on their GitHub Release pages.
   (#117).
 - Recover exact output and total tokens for a resumed Codex counter when
   the first reading and its proven reasoning count agree (#114).
+- Count a Codex counter increment once when a work item includes every
+  possible owner. Individual Run shares can still be unknown (#113).
 
 ## 0.7.0
 

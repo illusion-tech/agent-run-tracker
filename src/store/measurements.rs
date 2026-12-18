@@ -1,13 +1,15 @@
 //! Shared interpretation of the projected records behind Task and Run reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
 use super::{CounterObservation, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
 use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage};
 use crate::counter;
-use crate::coverage::{ApiReading, Cost, CostShare, Row as CoverageRow, Scope};
+use crate::coverage::{
+    ApiReading, Cost, CostShare, Row as CoverageRow, RunNode, RunUsage, Scope, walk_forest,
+};
 use crate::model::{self, ModelId};
 use crate::schema::{NormalizedUsage, has_declared_usage_gap};
 use crate::usage::{self, Bounds};
@@ -61,6 +63,119 @@ pub(super) struct Measurement {
     pub row: CoverageRow,
     pub reported: Option<Box<Bounds>>,
     pub inferred_initial_output: bool,
+}
+
+/// Direct counter shares waiting for the Task population. Their original
+/// bounds have already been observed by the breakdown and stay in SQLite.
+#[derive(Default)]
+pub(super) struct TaskCounters<'a> {
+    shares: HashMap<String, (&'a str, Bounds)>,
+}
+
+impl<'a> TaskCounters<'a> {
+    pub fn collect(&mut self, run: &'a super::details::RunInfo, record: &mut Measurement) {
+        if record.kind == RecordKind::Snapshot
+            && record.row.scope == Scope::Direct
+            && let Some(bounds) = record.row.usage.take()
+        {
+            self.shares.insert(
+                std::mem::take(&mut record.request_id),
+                (&run.row.run_id, bounds),
+            );
+        }
+    }
+
+    /// Pool the selected direct readings once per eligible stream.
+    /// The sum belongs to the Task and cannot be split between Runs.
+    fn join(&mut self, db: &TelemetryDb, excluded: &HashSet<&str>) -> Result<Bounds, String> {
+        let mut joint = Bounds::zero();
+        let runs: HashSet<_> = self
+            .shares
+            .values()
+            .map(|&(id, _)| id)
+            .filter(|id| !excluded.contains(id))
+            .collect();
+        if runs.len() < 2
+            || db.state(UNAVAILABLE_CONTEXT)?.is_some()
+            || db.state(INVALID_CONTEXT)?.is_some()
+        {
+            return Ok(joint);
+        }
+        let read_error = |e| format!("读取累计流候选归属失败: {e}");
+        let mut stmt = db
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT c.stream_key_json
+             FROM counter_observations c JOIN requests r ON r.request_id = c.request_id
+             WHERE c.run_id = ?1 AND instr(r.gap_reason, 'ambiguous_counter_order') > 0",
+            )
+            .map_err(read_error)?;
+        let mut streams = HashSet::new();
+        for id in &runs {
+            for key in stmt
+                .query_map([id], |r| r.get::<_, String>(0))
+                .map_err(read_error)?
+            {
+                streams.insert(key.map_err(read_error)?);
+            }
+        }
+        for key in streams {
+            let rows = db.counter_observations(&key)?;
+            let readings: Vec<_> = rows.iter().map(CounterObservation::reading).collect();
+            let selected: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let (id, bounds) = self.shares.get(row.request_id.as_ref()?)?;
+                    (*id == row.run_id && !excluded.contains(id)).then_some(*bounds)
+                })
+                .collect();
+            if let Some(total) = counter::joint_usage(&readings, &selected) {
+                joint = joint.add(&total);
+                // Keep these Runs present in the forest, with their
+                // direct counter tokens counted only by the Task term.
+                for (row, part) in rows.iter().zip(selected) {
+                    if part.is_some()
+                        && let Some((_, bounds)) = row
+                            .request_id
+                            .as_ref()
+                            .and_then(|id| self.shares.get_mut(id))
+                    {
+                        *bounds = Bounds::zero();
+                    }
+                }
+            }
+        }
+        Ok(joint)
+    }
+
+    pub fn finish(
+        mut self,
+        db: &TelemetryDb,
+        nodes: &[RunNode<'a>],
+        usage: &mut HashMap<&'a str, RunUsage>,
+    ) -> Result<Bounds, String> {
+        if self.shares.is_empty() {
+            return Ok(Bounds::zero());
+        }
+        // A tree summary and its descendants are alternatives. A shared
+        // increment below a summary cannot simply be added to that summary.
+        let mut covered = HashSet::new();
+        if usage.values().any(RunUsage::covers_tree) {
+            walk_forest(nodes, usage, |i, parent| {
+                if let Some(parent) = parent {
+                    let id = nodes[parent].run_id;
+                    if covered.contains(id) || usage.get(id).is_some_and(RunUsage::covers_tree) {
+                        covered.insert(nodes[i].run_id);
+                    }
+                }
+            });
+        }
+        let joint = self.join(db, &covered)?;
+        for (id, bounds) in self.shares.into_values() {
+            usage.entry(id).or_default().push_direct_tokens(bounds);
+        }
+        Ok(joint)
+    }
 }
 
 impl TelemetryDb {

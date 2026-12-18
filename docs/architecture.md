@@ -130,21 +130,21 @@ and the second reports (2 or 3, 1 or 3). Crossing these with a zero or missing
 baseline and ordered, tied or absent times gives 24 evidence sets. Each is
 queried for either Run alone and both together. For each field independently
 (section 6.3), try both orders consistent with that field and its timestamps,
-and every integer baseline allowed by the first reading. Results at
-`9b6787d` count fields across these 72 reports. The cases are constructed
-and give no estimate of how often a loss occurs in practice.
+and every integer baseline allowed by the first reading. The 72 reports now
+match every minimum, exact value and unknown in this matrix.
 
 | Field | Undetermined | Exact and reported | Exact but omitted | Lower bound shortfall |
 | --- | ---: | ---: | ---: | --- |
-| Input | 36 | 32 | 4 | 2 tokens each in the four omissions |
-| Output | 36 | 32 | 4 | 1 token each in the four omissions |
-| Derived total | 42 | 24 | 6 | No separate observed field |
+| Input | 36 | 36 | 0 | 0 |
+| Output | 36 | 36 | 0 | 0 |
+| Derived total | 42 | 30 | 0 | No separate observed field |
 
-- The eight input and output losses occur in six joint reports. With a zero
-  baseline, two readings of (2, 1) at the same time leave either Run's share
-  uncertain. Together the Runs must have (2, 1). Adding their individual
-  minima gives (0, 0). A missing baseline can make even the joint sum unknown.
-  Equal readings on distinct threads add independently.
+- With a zero baseline, two readings of (2, 1) at the same time leave
+  either Run's share uncertain. Their individual lower bounds are (0, 0).
+  A Task containing both proves (2, 1) and 3 total. This recovers four
+  input counts, four output counts and six totals across the joint reports.
+  A missing baseline can still leave the joint sum unknown. Equal readings
+  on distinct threads add independently.
 - All four zero-output shares in the matrix and the separate (0, 0)
   reading now give exactly zero reasoning tokens. A Run with no reading,
   a resumed reading with only a zero lower bound, and positive output
@@ -731,11 +731,27 @@ solely by the representative choice is removed for that record,
 preserving other diagnostics. Cached observations, projected shares and
 v1 link bindings retain their original values.
 
-A report counts a field as exact only when every contributing share is
-exact. A missing baseline on one field need not obscure another.
-Its observed value adds the lower bounds. The result is a function of the
-set of readings: line order, file order, import order, batch boundaries,
-database reopening and identity spelling never change it.
+A Task can prove the sum of several uncertain shares. For each field,
+start with the groups and growth windows of the **full stream**, including
+context and Runs outside the Task. An exact increment with several possible
+owners contributes once when the selection includes every candidate.
+A later reader of the same value need not be present. A missing baseline
+still limits the first increment, and a tie alone cannot resolve a conflict,
+a possible hidden increment or unavailable context.
+
+Task and Breakdown apply this proof to direct snapshots that no ancestor
+summary can cover. They count the other increments of that field separately
+and compare the resulting stream bound with the sum of the projected
+bounds. Taking the larger preserves subset evidence such as reasoning
+without counting it twice. Any unresolved growth still prevents an exact
+sum. A stream counted jointly contributes its tokens once to the Task.
+The original Run shares, model observations, link bindings and
+`ambiguous_counter_order` diagnostics stay intact. A snapshot's model
+does not acquire the joint usage.
+
+The result depends on the set of readings. Line order, file order, import
+order, batch boundaries, database reopening and identity spelling do not
+change which candidates the Task includes.
 
 #### Scope
 

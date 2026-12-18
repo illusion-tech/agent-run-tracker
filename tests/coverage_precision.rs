@@ -493,11 +493,7 @@ fn snapshot(
 #[derive(Default)]
 struct CounterChecks {
     unknown: [usize; 2],
-    missed: [usize; 2],
-    shortfalls: [Vec<u64>; 2],
     unknown_totals: usize,
-    missed_totals: usize,
-    missed_reasoning: usize,
 }
 
 impl CounterChecks {
@@ -539,66 +535,27 @@ impl CounterChecks {
             if field == 0 {
                 assert_eq!(r.cache_read_input_tokens, subset);
                 assert_eq!(r.cache_write_input_tokens, subset);
-            } else if r.reasoning_output_tokens != subset {
-                assert_eq!((r.reasoning_output_tokens, subset), (None, Some(0)));
-                self.missed_reasoning += 1;
+            } else {
+                assert_eq!(r.reasoning_output_tokens, subset);
             }
-            let observed = observed.expect("both readings state this field");
-            assert!(observed <= lo, "overestimate: {r:?}, allowed {possible:?}");
-            if let Some(n) = exact {
-                assert_eq!(observed, n);
-                assert_eq!(Some(n), proven, "false exact: {r:?}, allowed {possible:?}");
-            }
-            if proven.is_none() {
-                self.unknown[field] += 1;
-            }
-            if proven.is_some() && exact.is_none() {
-                self.missed[field] += 1;
-            }
-            if observed < lo {
-                self.shortfalls[field].push(lo - observed);
-            }
-            // Independently uncertain Run shares can still have a
-            // fixed sum when the Task holds every possible owner.
-            if observed < lo || exact != proven {
-                assert_eq!(selected, 3);
-                assert_eq!(values[0], values[1]);
-                assert_eq!(times[0], times[1]);
-                assert!(!resumed && gaps(r, "ambiguous_counter_order"), "{r:?}");
-            }
+            assert_eq!(
+                observed,
+                Some(lo),
+                "field {field}: {r:?}, allowed {possible:?}"
+            );
+            assert_eq!(exact, proven, "field {field}: {r:?}, allowed {possible:?}");
+            self.unknown[field] += usize::from(proven.is_none());
         }
-        if total.is_none() {
-            self.unknown_totals += 1;
-        }
-        if r.total_tokens != total {
-            assert!(r.total_tokens.is_none() && total.is_some() && selected == 3);
-            self.missed_totals += 1;
-        }
+        assert_eq!(r.total_tokens, total);
+        self.unknown_totals += usize::from(total.is_none());
     }
 
     fn finish(self) {
-        let Self {
-            unknown,
-            missed,
-            shortfalls,
-            unknown_totals,
-            missed_totals,
-            missed_reasoning,
-        } = self;
-        assert_eq!(unknown, [36, 36]);
-        assert_eq!(unknown_totals, 42);
-        // Upper limits on known precision losses. A tighter report can improve
-        // these figures without changing what the independent histories prove.
-        assert!(missed[0] <= 4 && missed[1] <= 4 && missed_totals <= 6);
-        assert_eq!(missed_reasoning, 0);
-        for (losses, limit) in shortfalls.iter().zip([2, 1]) {
-            assert!(losses.len() <= 4 && losses.iter().all(|&loss| loss <= limit));
-        }
+        assert_eq!(self.unknown, [36, 36]);
+        assert_eq!(self.unknown_totals, 42);
         eprintln!(
-            "Codex (input, output): {unknown:?} indeterminate, {missed:?} missed exact, shortfalls {shortfalls:?}"
-        );
-        eprintln!(
-            "Derived: {unknown_totals} indeterminate totals, {missed_totals} missed totals, {missed_reasoning} missed reasoning zeros"
+            "Codex: 72 reports, {:?} indeterminate fields, {} indeterminate totals, all exact values and lower bounds matched",
+            self.unknown, self.unknown_totals
         );
     }
 }
@@ -631,6 +588,247 @@ fn counter_precision_by_task_population() {
         }
     }
     checks.finish();
+}
+
+#[test]
+fn joint_counter_growth_needs_every_candidate_but_not_every_reader() {
+    use agent_run_tracker::store::breakdown::By;
+    let mut events = Vec::new();
+    // Three earliest Runs, including an untimed reader, and a later one.
+    // Task 1 lacks a candidate. Task 2 lacks only the later reader.
+    for (i, time) in [Some(10), None, Some(10), Some(20)].into_iter().enumerate() {
+        let id = run(i as u8 + 1);
+        events.push(started(&id));
+        if i != 1 {
+            events.push(linked(&id, &task(1)));
+        }
+        if i != 3 {
+            events.push(linked(&id, &task(2)));
+        }
+        let usage = json!({"input_tokens":2,"output_tokens":1,"cached_input_tokens":1,"reasoning_output_tokens":1});
+        events.push(snapshot(&id, i, time, false, usage.clone()));
+        if i == 0 {
+            events.push(snapshot(&id, 5, time, false, usage));
+        }
+    }
+    let r = reports(&events, &[1, 2]);
+    assert_eq!(
+        (r[0].observed_input_tokens, r[0].observed_output_tokens),
+        (Some(0), Some(0))
+    );
+    assert_eq!(
+        (r[0].input_tokens, r[0].output_tokens, r[0].total_tokens),
+        (None, None, None)
+    );
+    let joint = &r[1];
+    assert_eq!(
+        (joint.observed_input_tokens, joint.observed_output_tokens),
+        (Some(2), Some(1))
+    );
+    assert_eq!(
+        (joint.input_tokens, joint.output_tokens, joint.total_tokens),
+        (Some(2), Some(1), Some(3))
+    );
+    assert_eq!(
+        (joint.cache_read_input_tokens, joint.reasoning_output_tokens),
+        (Some(1), Some(1))
+    );
+    assert!(joint.uncertain_coverage && gaps(joint, "ambiguous_counter_order"));
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&events).unwrap();
+    for run in db.run_details(&task(2), None).unwrap() {
+        assert_eq!(run.direct.tokens.exact.total_tokens, None);
+        assert_eq!(run.direct.tokens.observed.unwrap().total_tokens, Some(0));
+        assert!(run.direct.models.iter().all(|m| m.tokens.is_none()));
+    }
+    let split = db.task_breakdown(&task(2), By::All, false).unwrap();
+    assert_eq!(split.amount.tokens, Some(3));
+    let models = &split.by["model"];
+    assert_eq!(
+        (models.attributed_tokens, models.unattributed_tokens),
+        (Some(0), Some(3))
+    );
+    assert!(models.groups.iter().all(|g| g.amount.tokens.is_none()));
+}
+
+#[test]
+fn joint_growth_counts_only_the_selected_increments_of_one_stream() {
+    let (a, b, c) = (run(1), run(2), run(3));
+    let reading = |id: &str, execution, n| {
+        snapshot(
+            id,
+            execution,
+            None,
+            false,
+            json!({"input_tokens":n, "output_tokens":1}),
+        )
+    };
+    // The input increments are 2 (A/B) and 3 (B/C). The output needs
+    // A/B/C. Neither pair can use the other increment, even in this stream.
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        linked(&a, &task(3)),
+        started(&b),
+        linked(&b, &task(1)),
+        linked(&b, &task(2)),
+        linked(&b, &task(3)),
+        started(&c),
+        linked(&c, &task(2)),
+        linked(&c, &task(3)),
+        reading(&a, 1, 2),
+        reading(&b, 2, 2),
+        reading(&b, 3, 5),
+        reading(&c, 4, 5),
+    ];
+    let r = reports(&events, &[1, 2, 3]);
+    for (row, input) in r[..2].iter().zip([2, 3]) {
+        assert_eq!(
+            (row.observed_input_tokens, row.observed_output_tokens),
+            (Some(input), Some(0))
+        );
+        assert_eq!(
+            (row.input_tokens, row.output_tokens, row.total_tokens),
+            (None, None, None)
+        );
+    }
+    assert_eq!(
+        (r[2].input_tokens, r[2].output_tokens, r[2].total_tokens),
+        (Some(5), Some(1), Some(6))
+    );
+}
+
+#[test]
+fn joint_output_does_not_add_a_reasoning_bound_twice() {
+    let (a, b) = (run(1), run(2));
+    // Only A can be first to disclose reasoning. The untimed reading
+    // and B can both be first to disclose output. Swapping A's IDs can
+    // put its reasoning lower bound on either record.
+    for [x, y] in [[1, 2], [2, 1]] {
+        let events = [
+            started(&a),
+            linked(&a, &task(1)),
+            started(&b),
+            linked(&b, &task(1)),
+            snapshot(
+                &a,
+                x,
+                None,
+                false,
+                json!({"output_tokens":2, "reasoning_output_tokens":1}),
+            ),
+            snapshot(&a, y, Some(10), false, json!({"reasoning_output_tokens":1})),
+            snapshot(
+                &b,
+                3,
+                Some(20),
+                false,
+                json!({"output_tokens":2, "reasoning_output_tokens":1}),
+            ),
+        ];
+        let r = reports(&events, &[1]).pop().unwrap();
+        assert_eq!(r.reasoning_output_tokens, Some(1));
+        assert_eq!(r.observed_output_tokens, Some(2), "{x}, {y}");
+        assert_eq!(r.output_tokens, Some(2));
+    }
+}
+
+#[test]
+fn joint_growth_does_not_close_other_unknown_increments() {
+    let (a, b) = (run(1), run(2));
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        started(&b),
+        linked(&b, &task(1)),
+        snapshot(
+            &a,
+            1,
+            Some(10),
+            true,
+            json!({"input_tokens":4,"output_tokens":1}),
+        ),
+        snapshot(
+            &a,
+            2,
+            Some(20),
+            false,
+            json!({"input_tokens":7,"output_tokens":3}),
+        ),
+        snapshot(
+            &b,
+            3,
+            Some(20),
+            false,
+            json!({"input_tokens":7,"output_tokens":3}),
+        ),
+    ];
+    let r = reports(&events, &[1]).pop().unwrap();
+    assert!(gaps(&r, "missing_initial_baseline"));
+    assert_eq!(
+        (r.observed_input_tokens, r.observed_output_tokens),
+        (Some(3), Some(2))
+    );
+    assert_eq!(
+        (r.input_tokens, r.output_tokens, r.total_tokens),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn joint_growth_checks_omissions_separately_for_each_field() {
+    let (a, b, c) = (run(1), run(2), run(3));
+    // C could have consumed the input without reporting it. Its output
+    // reading is zero, so only A and B can own the output increment.
+    let both = json!({"input_tokens":2,"output_tokens":1});
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        started(&b),
+        linked(&b, &task(1)),
+        started(&c),
+        linked(&c, &task(2)),
+        snapshot(&a, 1, Some(10), false, both.clone()),
+        snapshot(&b, 2, Some(10), false, both),
+        snapshot(&c, 3, Some(10), false, json!({"output_tokens":0})),
+    ];
+    let r = reports(&events, &[1]).pop().unwrap();
+    assert!(gaps(&r, "undisclosed_field_growth"));
+    assert_eq!(
+        (r.observed_input_tokens, r.observed_output_tokens),
+        (Some(0), Some(1))
+    );
+    assert_eq!(
+        (r.input_tokens, r.output_tokens, r.total_tokens),
+        (None, Some(1), None)
+    );
+}
+
+#[test]
+fn joint_growth_cannot_repair_a_different_conflicting_increment() {
+    let (a, b) = (run(1), run(2));
+    let initial = json!({"input_tokens":2, "output_tokens":2, "reasoning_output_tokens":0});
+    let events = [
+        started(&a),
+        linked(&a, &task(1)),
+        started(&b),
+        linked(&b, &task(1)),
+        snapshot(&a, 1, Some(10), false, initial.clone()),
+        snapshot(&b, 2, Some(10), false, initial),
+        // Output grows by one but reasoning grows by two.
+        snapshot(
+            &a,
+            3,
+            Some(20),
+            false,
+            json!({"input_tokens":4, "output_tokens":3, "reasoning_output_tokens":2}),
+        ),
+    ];
+    let r = reports(&events, &[1]).pop().unwrap();
+    assert!(gaps(&r, "usage_field_conflict"));
+    assert_eq!(r.input_tokens, Some(4));
+    assert_eq!((r.output_tokens, r.total_tokens), (None, None));
 }
 
 #[test]
