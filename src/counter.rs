@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::NormalizedUsage;
 pub use crate::usage::FIELDS;
-use crate::usage::{Bounds, usage_of};
+use crate::usage::{Bounds, OUTPUT, REASONING, usage_of};
 
 /// One cumulative reading of a counter stream.
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +115,70 @@ fn get(usage: &NormalizedUsage, field: usize) -> Option<u64> {
 /// read, so no growth is proven beyond zero.
 pub fn attribute(readings: &[Reading<'_>], unseen: bool) -> Vec<Share> {
     attribute_with(readings, unseen, hidden_growth)
+}
+
+/// A resumed output prefix and the representative of its reasoning group.
+/// The storage tie-breaker may put the latter on a larger output reading.
+/// Align them for reporting only, before applying the subset constraint.
+pub(crate) fn initial_output(
+    readings: &[Reading<'_>],
+    shares: &mut [Share],
+) -> Option<(usize, usize)> {
+    let upper = readings
+        .iter()
+        .filter_map(|r| r.usage.output_tokens)
+        .min()?;
+    let first = || {
+        readings
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.usage.output_tokens == Some(upper))
+    };
+    let (output, owner) = first().find(|(i, _)| {
+        shares[*i].missing_initial_baseline
+            && shares[*i].fields[OUTPUT]
+                == Some(Bound {
+                    lo: 0,
+                    hi: Some(upper),
+                })
+    })?;
+    // The first output group must already contain the reasoning prefix.
+    // A delta of the same size at a different cumulative value is unrelated.
+    let count = first()
+        .filter(|(_, r)| r.run_id == owner.run_id)
+        .find_map(|(_, r)| r.usage.reasoning_output_tokens)?;
+    if count == 0
+        || count > upper
+        || first().any(|(i, r)| {
+            r.usage.reasoning_output_tokens.is_some_and(|n| n != count)
+                || (r.run_id == owner.run_id
+                    && shares[i].fields[REASONING]
+                        .and_then(Bound::exact_value)
+                        .is_none())
+        })
+    {
+        return None;
+    }
+    let reasoning = readings.iter().zip(&*shares).position(|(r, share)| {
+        r.usage.reasoning_output_tokens == Some(count)
+            && share.fields[REASONING] == Some(Bound::exact(count))
+    })?;
+    if owner.run_id != readings[reasoning].run_id
+        || readings.iter().zip(&*shares).any(|(r, share)| {
+            (r.usage.output_tokens == Some(upper) || r.usage.reasoning_output_tokens == Some(count))
+                && (share.ambiguous_order
+                    || share.order_conflict
+                    || share.unseen_readings
+                    || share.undisclosed_growth)
+        })
+    {
+        return None;
+    }
+    if output != reasoning {
+        shares[reasoning].fields[REASONING] = Some(Bound::exact(0));
+        shares[output].fields[REASONING] = Some(Bound::exact(count));
+    }
+    Some((output, reasoning))
 }
 
 /// How readings that omit a field are attributed; see [`hidden_growth`].

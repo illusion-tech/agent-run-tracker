@@ -783,6 +783,132 @@ fn known_counter_categories_and_independent_field_baselines() {
 }
 
 #[test]
+fn equal_reasoning_groups_do_not_depend_on_execution_ids() {
+    let a = run(1);
+    for time in [None, Some(10)] {
+        for (first, reasoning, expected, lower) in
+            [(1, 1, Some(3), 3), (2, 1, None, 2), (2, 2, Some(3), 3)]
+        {
+            let mut baseline = None;
+            // Exchange the two execution identities without changing the
+            // measured values. Either record can sort first within the Run.
+            for ids in [[1, 2], [2, 1]] {
+                let reading = |i: usize, output: u64| {
+                    snapshot(
+                        &a,
+                        ids[i],
+                        time,
+                        i == 0,
+                        json!({
+                            "input_tokens":6, "output_tokens":output, "reasoning_output_tokens":reasoning
+                        }),
+                    )
+                };
+                let events = [
+                    started(&a),
+                    linked(&a, &task(1)),
+                    reading(0, first),
+                    reading(1, 3),
+                ];
+                let r = reports(&events, &[1]).pop().unwrap();
+                assert!(gaps(&r, "missing_initial_baseline"));
+                assert_eq!(
+                    r.observed_output_tokens,
+                    Some(lower),
+                    "{time:?} {ids:?} {first}/{reasoning}"
+                );
+                assert_eq!(r.output_tokens, expected);
+                assert_eq!(r.total_tokens, expected.map(|n| n + 6));
+                assert_eq!(r.reasoning_output_tokens, Some(reasoning));
+                let mut db = TelemetryDb::open_in_memory().unwrap();
+                db.ingest_events(&events).unwrap();
+                let rows = db.run_details(&task(1), None).unwrap();
+                let detail = &rows[0].direct.tokens;
+                assert_eq!(detail.exact.output_tokens, expected);
+                assert_eq!(detail.exact.total_tokens, r.total_tokens);
+                assert_eq!(detail.exact.reasoning_output_tokens, Some(reasoning));
+                assert!(!gaps(&r, "usage_field_conflict"));
+                if let Some(expected) = &baseline {
+                    assert_eq!(&(r, rows), expected);
+                } else {
+                    baseline = Some((r, rows));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_ambiguous_reasoning_group_cannot_supply_another_runs_output() {
+    let (a, b) = (run(1), run(2));
+    for time in [None, Some(10)] {
+        let events = [
+            started(&a),
+            linked(&a, &task(1)),
+            snapshot(
+                &a,
+                1,
+                time,
+                true,
+                json!({"output_tokens":1,"reasoning_output_tokens":1}),
+            ),
+            started(&b),
+            linked(&b, &task(2)),
+            snapshot(
+                &b,
+                2,
+                time,
+                false,
+                json!({"output_tokens":3,"reasoning_output_tokens":1}),
+            ),
+        ];
+        let rows = reports(&events, &[1, 2]);
+        assert!(gaps(&rows[0], "ambiguous_counter_order"));
+        assert_eq!(rows[0].observed_output_tokens, Some(0));
+        assert_eq!(rows[0].output_tokens, None);
+        assert_eq!(rows[0].reasoning_output_tokens, None);
+        assert_eq!(rows[1].output_tokens, Some(2));
+    }
+}
+
+#[test]
+fn correcting_a_representative_keeps_a_real_conflict_in_the_same_run() {
+    let a = run(1);
+    // On the other thread, reasoning grows by two while output grows by
+    // only one. The second reading cannot be an exact output increment.
+    let other = r#"{"type":"thread.started","thread_id":"other"}
+{"type":"turn.completed","timestamp_ms":10,"model":"m","usage":{"output_tokens":2,"reasoning_output_tokens":0}}
+{"type":"turn.completed","timestamp_ms":20,"model":"m","usage":{"output_tokens":3,"reasoning_output_tokens":2}}"#;
+    for ids in [[1, 2], [2, 1]] {
+        let mut events = vec![
+            started(&a),
+            linked(&a, &task(1)),
+            snapshot(
+                &a,
+                ids[0],
+                None,
+                true,
+                json!({"output_tokens":2,"reasoning_output_tokens":2}),
+            ),
+            snapshot(
+                &a,
+                ids[1],
+                None,
+                false,
+                json!({"output_tokens":3,"reasoning_output_tokens":2}),
+            ),
+        ];
+        events.extend(parse_codex_jsonl(&a, Some("other"), "prod", None, "1", other).unwrap());
+        let r = reports(&events, &[1]).pop().unwrap();
+        let gaps = r.runs[0].gap_reason.as_deref().unwrap();
+        assert_eq!(gaps.matches("usage_field_conflict").count(), 1, "{gaps}");
+        assert_eq!(r.output_tokens, None);
+        assert_eq!(r.observed_output_tokens, Some(7));
+        assert_eq!(r.reasoning_output_tokens, Some(4));
+    }
+}
+
+#[test]
 fn only_reasoning_in_the_bounded_growth_can_pin_output() {
     let a = run(1);
     for (first, next, lower, reasoning) in [

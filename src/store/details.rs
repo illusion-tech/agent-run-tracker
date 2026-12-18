@@ -338,7 +338,12 @@ impl TelemetryDb {
                 },
             )
             .map_err(|err| format!("查询 list_runs 失败: {err}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("读取 list_runs 失败: {err}"))
+        let mut runs = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取 list_runs 失败: {err}"))?;
+        for info in &mut runs {
+            self.resumed_gap_reason(&info.row.run_id, &mut info.row.gap_reason)?;
+        }
+        Ok(runs)
     }
 }

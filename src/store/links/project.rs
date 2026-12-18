@@ -31,12 +31,12 @@ struct Unit {
     bounds: Bounds,
     tree: bool,
     #[serde(skip)]
-    initial_output_upper: Option<u64>,
+    reported: Option<Box<Bounds>>,
 }
 
 impl Unit {
     fn reported(&self) -> Bounds {
-        self.bounds.for_report(self.initial_output_upper)
+        self.reported.as_deref().copied().unwrap_or(self.bounds)
     }
 
     fn into_candidate(mut self) -> Candidate {
@@ -104,7 +104,7 @@ impl Evidence {
                                 candidate,
                                 bounds,
                                 tree: m.row.scope.is_tree(),
-                                initial_output_upper: m.initial_output_upper,
+                                reported: m.reported,
                             },
                         )
                         .is_some()

@@ -299,6 +299,33 @@ pub(crate) fn drop_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+struct CounterObservation {
+    id: String,
+    request_id: Option<String>,
+    run_id: String,
+    order_ms: Option<i64>,
+    fresh: bool,
+    completeness: String,
+    gap_reason: Option<String>,
+    usage: NormalizedUsage,
+    /// The cumulative cost in billionths of a dollar, as the only
+    /// field of a usage, so it is attributed like a token field.
+    cost: NormalizedUsage,
+    share_json: Option<String>,
+}
+
+impl CounterObservation {
+    fn reading(&self) -> Reading<'_> {
+        Reading {
+            id: &self.id,
+            run_id: &self.run_id,
+            order_ms: self.order_ms,
+            fresh: self.fresh,
+            usage: &self.usage,
+        }
+    }
+}
+
 impl TelemetryDb {
     /// Open a projection cache. A damaged or foreign SQLite file is removed
     /// and rebuilt: the projection is derived from the Run files.
@@ -418,8 +445,8 @@ impl TelemetryDb {
                 );
                 CREATE INDEX IF NOT EXISTS counter_observations_by_stream
                     ON counter_observations (stream_key_json);
-                CREATE INDEX IF NOT EXISTS resumed_counter_by_request
-                    ON counter_observations (request_id) WHERE fresh = 0;
+                CREATE INDEX IF NOT EXISTS resumed_counters_by_run
+                    ON counter_observations (run_id) WHERE fresh = 0;
                 CREATE TABLE IF NOT EXISTS anchor_evidence (
                     run_id TEXT NOT NULL,
                     record_id TEXT NOT NULL,
@@ -565,20 +592,19 @@ impl TelemetryDb {
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens, NULL,
                            NULL, NULL, NULL, NULL, NULL
                     FROM desktop_usage WHERE has_summary;
-                CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
-                    WITH gaps AS (
-                        SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason
+                CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
+                        SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason, request_id
                         FROM projected_requests WHERE completeness != 'complete'
-                        UNION
-                        SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness)
+                        UNION ALL
+                        SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness), NULL
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
-                        UNION
+                        UNION ALL
                         -- A session transcript does not record every API call
                         -- of the process, and a ZCode or OpenCode session
                         -- store does not prove that it holds every request:
                         -- their requests are exact, the usage of the Run is
                         -- only a lower bound.
-                        SELECT DISTINCT run_id, 'transcript_unrecorded_calls'
+                        SELECT DISTINCT run_id, 'transcript_unrecorded_calls', NULL
                         FROM projected_requests
                         WHERE source IN (
                             'claude_code_transcript',
@@ -586,19 +612,20 @@ impl TelemetryDb {
                             'zcode_session_store',
                             'opencode_session_store'
                         )
-                        UNION
+                        UNION ALL
                         -- Nothing in an OTel log proves that every exported
                         -- event arrived: its requests are exact, the usage of
                         -- the Run is only a lower bound.
-                        SELECT DISTINCT run_id, 'otel_delivery_unconfirmed'
+                        SELECT DISTINCT run_id, 'otel_delivery_unconfirmed', NULL
                         FROM projected_requests WHERE source = 'claude_code_otlp'
-                        UNION
+                        UNION ALL
                         -- Records of a retired source are usage that ART no
                         -- longer reads.
-                        SELECT DISTINCT run_id, 'retired_source' FROM retired_records
-                    ), grouped AS (
-                        SELECT run_id, group_concat(reason, ',' ORDER BY reason) AS reasons
-                        FROM gaps GROUP BY run_id
+                        SELECT DISTINCT run_id, 'retired_source', NULL FROM retired_records;
+                CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
+                    WITH grouped AS (
+                        SELECT run_id, group_concat(DISTINCT reason ORDER BY reason) AS reasons
+                        FROM run_gaps GROUP BY run_id
                     )
                     SELECT r.*,
                         CASE WHEN g.run_id IS NULL THEN r.completeness ELSE 'partial' END AS coverage,
@@ -703,21 +730,7 @@ impl TelemetryDb {
         Ok(())
     }
 
-    fn recompute_stream(&self, key_json: &str) -> Result<(), String> {
-        struct Row {
-            id: String,
-            request_id: Option<String>,
-            run_id: String,
-            order_ms: Option<i64>,
-            fresh: bool,
-            completeness: String,
-            gap_reason: Option<String>,
-            usage: NormalizedUsage,
-            /// The cumulative cost in billionths of a dollar, as the only
-            /// field of a usage, so it is attributed like a token field.
-            cost: NormalizedUsage,
-            share_json: Option<String>,
-        }
+    fn counter_observations(&self, key_json: &str) -> Result<Vec<CounterObservation>, String> {
         let read_error = |err: rusqlite::Error| format!("读取累计快照失败: {err}");
         let mut stmt = self
             .conn
@@ -729,58 +742,56 @@ impl TelemetryDb {
                  FROM counter_observations WHERE stream_key_json = ?1",
             )
             .map_err(read_error)?;
-        let rows: Vec<Row> = stmt
-            .query_map(params![key_json], |row| {
-                let token = |idx| -> rusqlite::Result<Option<u64>> {
-                    Ok(row.get::<_, Option<i64>>(idx)?.map(|v| v as u64))
-                };
-                Ok(Row {
-                    id: row.get(0)?,
-                    request_id: row.get(1)?,
-                    run_id: row.get(2)?,
-                    order_ms: row.get(3)?,
-                    fresh: row.get::<_, i64>(4)? != 0,
-                    completeness: row.get(5)?,
-                    gap_reason: row.get(6)?,
-                    usage: NormalizedUsage {
-                        input_tokens: token(7)?,
-                        uncached_input_tokens: token(13)?,
-                        cache_read_input_tokens: token(8)?,
-                        cache_write_input_tokens: token(9)?,
-                        output_tokens: token(10)?,
-                        reasoning_output_tokens: token(11)?,
-                    },
-                    share_json: row.get(12)?,
-                    cost: NormalizedUsage {
-                        output_tokens: row.get::<_, Option<f64>>(14)?.map(to_nanos),
-                        ..NormalizedUsage::default()
-                    },
-                })
+        stmt.query_map(params![key_json], |row| {
+            let token = |idx| -> rusqlite::Result<Option<u64>> {
+                Ok(row.get::<_, Option<i64>>(idx)?.map(|v| v as u64))
+            };
+            Ok(CounterObservation {
+                id: row.get(0)?,
+                request_id: row.get(1)?,
+                run_id: row.get(2)?,
+                order_ms: row.get(3)?,
+                fresh: row.get::<_, i64>(4)? != 0,
+                completeness: row.get(5)?,
+                gap_reason: row.get(6)?,
+                usage: NormalizedUsage {
+                    input_tokens: token(7)?,
+                    uncached_input_tokens: token(13)?,
+                    cache_read_input_tokens: token(8)?,
+                    cache_write_input_tokens: token(9)?,
+                    output_tokens: token(10)?,
+                    reasoning_output_tokens: token(11)?,
+                },
+                share_json: row.get(12)?,
+                cost: NormalizedUsage {
+                    output_tokens: row.get::<_, Option<f64>>(14)?.map(to_nanos),
+                    ..NormalizedUsage::default()
+                },
             })
-            .map_err(read_error)?
-            .collect::<Result<_, _>>()
-            .map_err(read_error)?;
-        fn reading_of(row: &Row) -> Reading<'_> {
-            Reading {
-                id: &row.id,
-                run_id: &row.run_id,
-                order_ms: row.order_ms,
-                fresh: row.fresh,
-                usage: &row.usage,
-            }
-        }
-        let readings: Vec<Reading<'_>> = rows.iter().map(reading_of).collect();
+        })
+        .map_err(read_error)?
+        .collect::<Result<_, _>>()
+        .map_err(read_error)
+    }
+
+    fn stream_semantics(key_json: &str) -> Result<Semantics, String> {
+        serde_json::from_str::<CounterStreamKey>(key_json)
+            .map(|key| Semantics::of(&key.source))
+            .map_err(|err| format!("解析计数流键失败: {err}"))
+    }
+
+    fn recompute_stream(&self, key_json: &str) -> Result<(), String> {
+        let rows = self.counter_observations(key_json)?;
+        let readings: Vec<_> = rows.iter().map(CounterObservation::reading).collect();
         let unavailable = self.state(UNAVAILABLE_CONTEXT)?.is_some();
         let invalid = self.state(INVALID_CONTEXT)?.is_some();
         let unseen = unavailable || invalid;
-        let semantics = serde_json::from_str::<CounterStreamKey>(key_json)
-            .map(|key| Semantics::of(&key.source))
-            .map_err(|err| format!("解析计数流键失败: {err}"))?;
+        let semantics = Self::stream_semantics(key_json)?;
         let cost_readings: Vec<Reading<'_>> = rows
             .iter()
             .map(|row| Reading {
                 usage: &row.cost,
-                ..reading_of(row)
+                ..row.reading()
             })
             .collect();
         let cost_shares = attribute(&cost_readings, unseen);
@@ -2024,11 +2035,7 @@ impl TelemetryDb {
             }
             if item.missing_baseline {
                 run_has_missing_baseline.insert(run.row.run_id.as_str());
-                inferred_initial_output |= item.initial_output_upper.is_some()
-                    && item
-                        .row
-                        .usage
-                        .is_some_and(|u| u.exact[crate::usage::OUTPUT].is_some());
+                inferred_initial_output |= item.inferred_initial_output;
             }
             if let Some(model) = &item.model {
                 note_unregistered(&mut unregistered_models, model);

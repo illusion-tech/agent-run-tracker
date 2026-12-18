@@ -1,9 +1,12 @@
 //! Shared interpretation of the projected records behind Task and Run reports.
 
+use std::collections::HashMap;
+
 use rusqlite::params;
 
-use super::TelemetryDb;
+use super::{CounterObservation, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
 use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage};
+use crate::counter;
 use crate::coverage::{ApiReading, Cost, CostShare, Row as CoverageRow, Scope};
 use crate::model::{self, ModelId};
 use crate::schema::{NormalizedUsage, has_declared_usage_gap};
@@ -30,6 +33,23 @@ pub enum RecordKind {
     Summary,
 }
 
+// An adjustment only replaces the two output fields. Preserve every
+// unrelated category exactly as the cache and the v1 binding saw it.
+struct ResumedOutput {
+    bounds: Bounds,
+    original_gap: Option<String>,
+}
+
+impl ResumedOutput {
+    fn apply(self, mut projected: Bounds) -> Bounds {
+        for field in [usage::OUTPUT, usage::REASONING] {
+            projected.exact[field] = self.bounds.exact[field];
+            projected.lower[field] = self.bounds.lower[field];
+        }
+        projected
+    }
+}
+
 pub(super) struct Measurement {
     pub request_id: String,
     pub splittable: bool,
@@ -39,25 +59,145 @@ pub(super) struct Measurement {
     pub has_latency: bool,
     pub missing_baseline: bool,
     pub row: CoverageRow,
-    pub initial_output_upper: Option<u64>,
+    pub reported: Option<Box<Bounds>>,
+    pub inferred_initial_output: bool,
 }
 
 impl TelemetryDb {
-    pub(super) fn measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
-        self.read_measurements(run_id, Bounds::for_report)
+    /// Reuse the complete stream, including context readings. Only resumed
+    /// streams with an unresolved local output share need a second look.
+    fn resumed_outputs(&self, run_id: &str) -> Result<HashMap<String, ResumedOutput>, String> {
+        let mut reports = HashMap::new();
+        let read_error = |e| format!("读取累计流首段失败: {e}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT c.stream_key_json
+             FROM counter_observations c JOIN requests r ON r.request_id = c.request_id
+             WHERE c.run_id = ?1 AND c.fresh = 0 AND c.output_tokens IS NOT NULL
+               AND r.missing_initial_baseline AND r.output_tokens IS NULL
+               AND r.gap_reason = c.gap_reason
+               AND NOT EXISTS (SELECT 1 FROM projection_state WHERE key IN (?2, ?3))",
+            )
+            .map_err(read_error)?;
+        let streams = stmt
+            .query_map(params![run_id, UNAVAILABLE_CONTEXT, INVALID_CONTEXT], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(read_error)?;
+        for key in streams {
+            let key = key.map_err(read_error)?;
+            let semantics = Self::stream_semantics(&key)?;
+            let rows = self.counter_observations(&key)?;
+            let readings: Vec<_> = rows.iter().map(CounterObservation::reading).collect();
+            let mut shares = counter::attribute(&readings, false);
+            let Some((first, holder)) = counter::initial_output(&readings, &mut shares) else {
+                continue;
+            };
+            let (Some(id), Some(other)) = (&rows[first].request_id, &rows[holder].request_id)
+            else {
+                continue;
+            };
+            if rows[first].run_id != run_id {
+                continue;
+            }
+            let project = |i: usize, upper| {
+                let (bounds, conflicts) = shares[i].bounds().project(semantics);
+                let row = &rows[i];
+                conflicts.is_empty().then(|| ResumedOutput {
+                    bounds: bounds.for_report(upper),
+                    original_gap: row.gap_reason.clone().or_else(|| {
+                        (row.completeness != "complete")
+                            .then(|| format!("request_{}", row.completeness))
+                    }),
+                })
+            };
+            let upper = shares[first].fields[usage::OUTPUT].and_then(|b| b.hi);
+            let Some(prefix) = project(first, upper) else {
+                continue;
+            };
+            if first != holder {
+                let Some(rest) = project(holder, None) else {
+                    continue;
+                };
+                reports.insert(other.clone(), rest);
+            }
+            reports.insert(id.clone(), prefix);
+        }
+        Ok(reports)
     }
 
-    /// The v1 binding hashes the projected fields, including whether the
-    /// source disclosed zero reasoning. Report deductions are not evidence.
-    pub(super) fn binding_measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
-        self.read_measurements(run_id, |bounds, _| bounds)
-    }
-
-    fn read_measurements(
+    // A prefix stored against a smaller later increment can cause a
+    // spurious usage_field_conflict. Reassemble the gaps by request so
+    // real conflicts on other records of the same Run are never erased.
+    pub(super) fn resumed_gap_reason(
         &self,
         run_id: &str,
-        view: fn(Bounds, Option<u64>) -> Bounds,
-    ) -> Result<Vec<Measurement>, String> {
+        reason: &mut Option<String>,
+    ) -> Result<(), String> {
+        if !reason.as_deref().is_some_and(|s| {
+            s.contains("usage_field_conflict") && s.contains("missing_initial_baseline")
+        }) {
+            return Ok(());
+        }
+        let corrections = self.resumed_outputs(run_id)?;
+        if corrections.is_empty() {
+            return Ok(());
+        }
+        let read_error = |e| format!("读取累计流覆盖诊断失败: {e}");
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT request_id, reason FROM run_gaps WHERE run_id = ?1")
+            .map_err(read_error)?;
+        let gaps = stmt
+            .query_map([run_id], |r| {
+                let id: Option<String> = r.get(0)?;
+                match id.as_ref().and_then(|id| corrections.get(id)) {
+                    Some(c) => Ok(c.original_gap.clone()),
+                    None => r.get(1),
+                }
+            })
+            .map_err(read_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(read_error)?;
+        let declared: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT gap_reason FROM runs WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .map_err(read_error)?;
+        let distinct = gaps
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>();
+        *reason = Some(
+            declared
+                .into_iter()
+                .chain(distinct)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        Ok(())
+    }
+
+    pub(super) fn measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
+        let mut records = self.binding_measurements(run_id)?;
+        for record in &mut records {
+            record.row.usage = record.row.usage.map(|b| {
+                record
+                    .reported
+                    .take()
+                    .map_or_else(|| b.for_report(None), |r| *r)
+            });
+        }
+        Ok(records)
+    }
+
+    /// Keep the v1 projection separate from deductions used in reports.
+    pub(super) fn binding_measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
+        let mut reports = self.resumed_outputs(run_id)?;
         let mut rstmt = self
             .conn
             .prepare_cached(
@@ -71,15 +211,8 @@ impl TelemetryDb {
                         lo_reasoning_output_tokens, source_anchor,
                         request_id, lo_cost_usd, cost_share_nanos,
                         cost_share_after, uncached_input_tokens,
-                        lo_uncached_input_tokens,
-                        CASE WHEN metric_mode = 'cumulative_snapshot'
-                                   AND missing_initial_baseline AND output_tokens IS NULL
-                        THEN (SELECT c.output_tokens FROM counter_observations c
-                              WHERE c.fresh = 0 AND c.request_id = r.request_id
-                                AND c.run_id = r.run_id
-                                AND c.reasoning_output_tokens = r.reasoning_output_tokens)
-                        END
-                 FROM projected_requests r WHERE run_id = ?1",
+                        lo_uncached_input_tokens
+                 FROM projected_requests WHERE run_id = ?1",
             )
             .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
         let rows = rstmt
@@ -122,31 +255,18 @@ impl TelemetryDb {
                     }
                     _ => observed,
                 };
-                // The first group's upper bound is its cumulative reading.
-                // Use it only when the same record owns the entire reasoning
-                // prefix. A gap in ordering or coverage can widen a share for
-                // reasons other than the missing baseline.
-                let initial_output_upper = match row.get::<_, Option<i64>>(28)? {
-                    Some(upper) => {
-                        let gaps: Option<String> = row.get(15)?;
-                        gaps.as_deref()
-                            .filter(|g| {
-                                g.split(',').all(|code| {
-                                    matches!(code, "missing_initial_baseline" | "missing_timestamp")
-                                })
-                            })
-                            .map(|_| upper as u64)
-                    }
-                    None => None,
+                let usage = Bounds {
+                    exact: usage::fields(&exact),
+                    lower: usage::fields(&lower),
                 };
-                let usage = view(
-                    Bounds {
-                        exact: usage::fields(&exact),
-                        lower: usage::fields(&lower),
-                    },
-                    initial_output_upper,
-                );
                 let request_id: String = row.get(22)?;
+                let reported = reports
+                    .remove(&request_id)
+                    .map(|r| Box::new(r.apply(usage)));
+                let inferred_initial_output = exact.output_tokens.is_none()
+                    && reported
+                        .as_ref()
+                        .is_some_and(|b| b.exact[usage::OUTPUT].is_some());
                 let lo_cost_usd: Option<f64> = row.get(23)?;
                 let share = row
                     .get::<_, Option<i64>>(24)?
@@ -202,7 +322,8 @@ impl TelemetryDb {
                     kind,
                     has_latency: request_latency_ms.is_some(),
                     missing_baseline,
-                    initial_output_upper,
+                    reported,
+                    inferred_initial_output,
                     row: CoverageRow {
                         scope: if !tree {
                             Scope::Direct
