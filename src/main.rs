@@ -3220,6 +3220,10 @@ fn watch_copilot_otel(
         .map_err(|err| CliError::Runtime(format!("无法解析源文件 {}: {err}", file.display())))?;
     let state_path = agent_run_tracker::copilot::watch::state_path(&target.root, &canonical)
         .map_err(CliError::Runtime)?;
+    // Hooks of several sessions share one state file. Serialize the read,
+    // update and save so one session's hook cannot overwrite another's
+    // pending evidence or binding.
+    let lock_path = state_path.with_extension("lock");
     let mut state =
         agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
 
@@ -3238,16 +3242,22 @@ fn watch_copilot_otel(
         }
         let raw = String::from_utf8(bytes.clone())
             .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
-
-        // The session this round serves: the hook's session, else the one
-        // the file holds. Pending state is keyed by session, so one
-        // session's hook never clears another's recovery evidence.
         let current_parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
+
+        // The session this round serves. A hook names it; otherwise the
+        // current file or, when the current generation carries only a late
+        // root, the session whose archived evidence is still pending.
         let session_id = match &hook_session {
             Some(session) => session.clone(),
-            None => current_parsed
-                .unique_source_session()
-                .map_err(CliError::Validation)?,
+            None => match current_parsed.unique_source_session() {
+                Ok(session) => session,
+                Err(_) => pending_session(&state, &canonical, &generation).ok_or_else(|| {
+                    CliError::Validation(
+                        "OTel 文件没有可识别的 source session，归档也无待恢复证据 (copilot_missing_chat)"
+                            .into(),
+                    )
+                })?,
+            },
         };
         let anchor = PublicAnchor::derive(COPILOT_SESSION, &session_id).to_string();
 
@@ -3257,8 +3267,12 @@ fn watch_copilot_otel(
         // generation re-evaluate an older chat's terminal state, which
         // merging already-parsed results cannot do.
         let mut merged = String::new();
-        // (generation, start, len) of each recovered tail inside `merged`.
-        let mut segments: Vec<(String, usize, usize)> = Vec::new();
+        // (generation, from, start, len): `from` is the offset inside that
+        // generation's own file, `start` its position in `merged`.
+        let mut segments: Vec<(String, usize, usize, usize)> = Vec::new();
+        // Generations whose archive could not be read now. They keep their
+        // pending entry so a later round retries instead of dropping them.
+        let mut unreadable: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
         if let Some(entries) = state.pending.get(&anchor) {
             for pending in entries {
                 if pending.is_in(generation.as_deref().unwrap_or_default()) {
@@ -3272,28 +3286,32 @@ fn watch_copilot_otel(
                         let from = (pending.offset as usize).min(old_raw.len());
                         let start = merged.len();
                         merged.push_str(&old_raw[from..]);
-                        segments.push((pending.generation.clone(), start, merged.len() - start));
+                        segments.push((
+                            pending.generation.clone(),
+                            from,
+                            start,
+                            merged.len() - start,
+                        ));
                     }
                     None => {
-                        // The old file is gone: its pending evidence cannot be
-                        // recovered. Surface the gap instead of silently
-                        // committing the newer generations alone.
+                        // The archive is not readable yet. Keep the entry so
+                        // the next round retries; only a successful recovery
+                        // retires it.
                         eprintln!(
-                            "warning: 轮转前的 pending 证据无法恢复 (pending_recovery_unavailable)"
+                            "warning: 轮转前的 pending 证据暂时不可读，保留待重试 (pending_recovery_unavailable)"
                         );
+                        unreadable.push(pending.clone());
                     }
                 }
             }
         }
         let current_start = merged.len();
         merged.push_str(&raw);
-        let snapshot = if segments.is_empty() {
-            None
-        } else {
-            Some(merged)
-        };
-        let import_text = snapshot.as_deref().unwrap_or(&raw);
-        let mut parsed = copilot_otel::parse(import_text).map_err(CliError::Validation)?;
+        // The verified immutable snapshot is what the session check, the
+        // import and the cursor all use, so none of them re-reads the file
+        // after the check.
+        let snapshot = merged;
+        let mut parsed = copilot_otel::parse(&snapshot).map_err(CliError::Validation)?;
         if let Some(session) = &hook_session {
             // A multi-session file holds the hook's session alongside
             // others, so the whole-file match cannot answer on its own:
@@ -3342,6 +3360,8 @@ fn watch_copilot_otel(
         // not yet is a normal mid-session state. Skip the import this round
         // and keep the pending watermark instead of failing the watcher.
         if parsed.has_final_calls() {
+            // The same verified snapshot the session check used is imported,
+            // so the check, the import and the cursor never disagree.
             ingest_log_inner(
                 log,
                 (
@@ -3350,7 +3370,7 @@ fn watch_copilot_otel(
                     producer_id.clone(),
                 ),
                 hook_session.as_deref(),
-                snapshot.as_deref(),
+                Some(&snapshot),
                 cwd,
                 cfg,
                 cli,
@@ -3359,6 +3379,8 @@ fn watch_copilot_otel(
 
         // Map every still-pending offset back to the generation that holds it
         // and the physical byte offset inside that generation's own file.
+        // A recovered tail starts at `from` in that file, so the original
+        // offset is `from` plus the offset inside the tail.
         let mut new_entries: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
         for offset in parsed.pending_offsets() {
             if offset >= current_start as u64 {
@@ -3366,16 +3388,20 @@ fn watch_copilot_otel(
                     generation: generation.clone().unwrap_or_default(),
                     offset: offset - current_start as u64,
                 });
-            } else if let Some((generation_name, start, _)) = segments
-                .iter()
-                .find(|(_, start, len)| offset >= *start as u64 && offset < (*start + *len) as u64)
+            } else if let Some((generation_name, from, start, _)) =
+                segments.iter().find(|(_, _, start, len)| {
+                    offset >= *start as u64 && offset < (*start + *len) as u64
+                })
             {
                 new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
                     generation: generation_name.clone(),
-                    offset: offset - *start as u64,
+                    offset: *from as u64 + (offset - *start as u64),
                 });
             }
         }
+        // An archive that could not be read now keeps its entry, so a later
+        // round retries instead of retiring the evidence.
+        new_entries.extend(unreadable);
         // One entry per generation, oldest first.
         let mut unique: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
         for entry in new_entries {
@@ -3389,20 +3415,75 @@ fn watch_copilot_otel(
         if unique.is_empty() {
             state.pending.remove(&anchor);
         } else {
-            state.pending.insert(anchor, unique);
+            state.pending.insert(anchor.clone(), unique);
         }
         state.committed_offset = current_parsed
             .pending_offsets_by_session()
             .get(session_id.as_str())
             .copied()
             .unwrap_or(bytes.len() as u64);
-        agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
+        // Re-read under the lock and merge only this session's changes, so a
+        // concurrent hook of another session keeps its own pending state.
+        let _lock = agent_run_tracker::fs_atomic::IngestLock::acquire(
+            &lock_path,
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(CliError::Runtime)?;
+        let mut fresh =
+            agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
+        fresh.generation = state.generation.clone();
+        fresh.committed_offset = state.committed_offset;
+        match state.pending.get(&anchor) {
+            Some(entries) => {
+                fresh.pending.insert(anchor.clone(), entries.clone());
+            }
+            None => {
+                fresh.pending.remove(&anchor);
+            }
+        }
+        if let Some(owner) = state.bindings.get(&anchor) {
+            fresh.bindings.insert(anchor.clone(), owner.clone());
+        }
+        agent_run_tracker::copilot::watch::save(&state_path, &fresh).map_err(CliError::Runtime)?;
+        state = fresh;
 
         if once {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(interval_ms));
     }
+}
+
+/// The session whose archived evidence is still pending, when the current
+/// generation has no chat span of its own.
+///
+/// A long invocation exports its chat spans first and its root only at the
+/// end, so a generation that holds only the late root still belongs to the
+/// session the archive is waiting for. The session is read from the archived
+/// span itself; the published anchor is a digest and cannot be reversed.
+fn pending_session(
+    state: &agent_run_tracker::copilot::watch::WatchState,
+    canonical: &Path,
+    generation: &Option<String>,
+) -> Option<String> {
+    let current = generation.as_deref().unwrap_or_default();
+    for entries in state.pending.values() {
+        for pending in entries.iter().filter(|entry| !entry.is_in(current)) {
+            let Some(path) = rotated_source(canonical, &pending.generation) else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(parsed) = copilot_otel::parse(&text) else {
+                continue;
+            };
+            if let Ok(session) = parsed.unique_source_session() {
+                return Some(session);
+            }
+        }
+    }
+    None
 }
 
 /// Find the rotated file that held `previous`'s generation.
