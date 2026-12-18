@@ -17,9 +17,15 @@ nothing until it settles, so import the same range again later; add
 `--finalize` to both commands only after the session has ended. A context
 compaction produces no records at all: its message is an operation's
 cumulative usage over zero to several model calls, not a call of its own,
-and its usage stays in the Run's lower-bound totals. Requests
-that leave no message, such as the call that titles a session, are not
-recordable and stay in the Run's lower-bound totals.
+and its usage is unrecorded — missing from the observed totals, not part
+of them. Requests that leave no message, such as the call that titles a
+session, are unrecorded the same way. When a selection records no request
+at all — only compactions, say — ART adds no coverage gap of its own;
+declare it when the Run ends:
+
+```bash
+art run end --status succeeded --completeness partial --gap-reason transcript_unrecorded_calls
+```
 
 ```sh
 art --json ingest inspect opencode --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
