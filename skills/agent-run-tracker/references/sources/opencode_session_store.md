@@ -12,10 +12,12 @@ that holds every session of the user, so keep the file private.
 `--source-anchor` names the session to import and is required; only its
 digest is published. A session that a parent started (a subagent session)
 imports into its own Run, started with `art run start --parent`. A message
-that is still streaming, and a `running` context compaction, is counted in
-`pending_messages` and publishes
+that is still streaming is counted in `pending_messages` and publishes
 nothing until it settles, so import the same range again later; add
-`--finalize` to both commands only after the session has ended. Requests
+`--finalize` to both commands only after the session has ended. A context
+compaction produces no records at all: its message is an operation's
+cumulative usage over zero to several model calls, not a call of its own,
+and its usage stays in the Run's lower-bound totals. Requests
 that leave no message, such as the call that titles a session, are not
 recordable and stay in the Run's lower-bound totals.
 

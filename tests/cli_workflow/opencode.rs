@@ -116,20 +116,20 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
         json!({
             "ok": true,
             "dry_run": true,
-            "events": 25,
-            "requests": 13,
+            "events": 23,
+            "requests": 11,
             "identity": {
                 "source": "opencode_session_store",
                 "harness_version": "2.4.6", "version_reason": null,
                 "registry_version": agent_run_registry::VERSION,
-                "observed_models": [{"raw_model_id": "mimo-v2.6-pro", "canonical_id": "xiaomi/mimo-v2.6-pro", "registered": true, "requests": 12}],
-                "unattributed_requests": 1
+                "observed_models": [{"raw_model_id": "mimo-v2.6-pro", "canonical_id": "xiaomi/mimo-v2.6-pro", "registered": true, "requests": 11}],
+                "unattributed_requests": 0
             },
-            "range": {"requested": {}, "unit": "message", "inclusive": true, "first_seq": 10, "last_seq": 140},
+            "range": {"requested": {}, "unit": "message", "inclusive": true, "first_seq": 10, "last_seq": 120},
             "tools": 12,
             "child_tools": 0,
             "redaction_violations": [],
-            "pending_messages": 2,
+            "pending_messages": 1,
             "pending_tools": 3,
             "subagent_session": false,
             "forked_session": false,
@@ -151,9 +151,9 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "adapter": "opencode",
             "run_id": run,
             "producer_id": import["producer_id"],
-            "events_written": 25,
+            "events_written": 23,
             "events_skipped_duplicate": 0,
-            "pending_messages": 2,
+            "pending_messages": 1,
             "pending_tools": 3,
             "subagent_session": false,
             "forked_session": false,
@@ -174,14 +174,14 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             replay["events_skipped_duplicate"].clone(),
             replay["producer_id"].clone()
         ),
-        (json!(0), json!(25), import["producer_id"].clone())
+        (json!(0), json!(23), import["producer_id"].clone())
     );
     let out = cli.art(&["validate"]);
     assert!(out.status.success(), "{out:?}");
     // The file of the Run holds every record once, names the source of each,
     // and neither the planted text nor the session.
     let text = fs::read_to_string(&file).unwrap();
-    assert_eq!(count(&text, r#""event_type":"request_completed""#), 13);
+    assert_eq!(count(&text, r#""event_type":"request_completed""#), 11);
     assert_eq!(count(&text, r#""event_type":"tool_call_completed""#), 12);
     assert_eq!(
         count(
@@ -232,8 +232,8 @@ fn ranges_go_to_adjacent_runs_and_are_collected_once() {
     let dry = cli.json(&[&["ingest", "inspect"][..], &late[1..]].concat());
     assert_eq!(dry["range"]["requested"], json!({"from_seq": 30}));
     assert_eq!(dry["range"]["first_seq"], 30);
-    assert_eq!(dry["range"]["last_seq"], 140);
-    assert_eq!(dry["events"], 20);
+    assert_eq!(dry["range"]["last_seq"], 120);
+    assert_eq!(dry["events"], 18);
     assert_eq!(cli.json(&late)["events_written"], dry["events"]);
     assert_eq!(cli.json(&early)["events_written"], 0);
     assert_eq!(cli.json(&late)["events_written"], 0);
@@ -287,7 +287,7 @@ fn finalize_publishes_a_streaming_message_as_it_stands() {
             import["pending_messages"].clone(),
             import["pending_tools"].clone(),
         ),
-        (json!(30), json!(0), json!(0))
+        (json!(27), json!(0), json!(0))
     );
     // The message settled: its settled content is another content under an
     // identity the Run already holds.
@@ -331,7 +331,7 @@ fn a_later_import_publishes_what_was_pending() {
             first["pending_messages"].clone(),
             first["pending_tools"].clone(),
         ),
-        (json!(25), json!(2), json!(3))
+        (json!(23), json!(1), json!(3))
     );
     // The message settles and its running call ends, in the same file.
     let grown = cli.store("store", support::opencode_sql("msg-settled.sql"));
@@ -353,7 +353,7 @@ fn a_later_import_publishes_what_was_pending() {
             later["pending_messages"].clone(),
             later["pending_tools"].clone(),
         ),
-        (json!(3), json!(25), json!(1), json!(1))
+        (json!(3), json!(23), json!(0), json!(1))
     );
     let again = cli.json(&[
         "ingest",
@@ -368,7 +368,7 @@ fn a_later_import_publishes_what_was_pending() {
             again["events_written"].clone(),
             again["events_skipped_duplicate"].clone()
         ),
-        (json!(0), json!(28))
+        (json!(0), json!(26))
     );
     let out = cli.art(&["validate"]);
     assert!(out.status.success(), "{out:?}");
@@ -479,7 +479,7 @@ fn text_output_names_what_the_import_leaves() {
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     for line in [
-        "pending messages  : 2",
+        "pending messages  : 1",
         "pending tools     : 3",
         "copied history    : 0",
         "redaction : PASS (0 violations)",
