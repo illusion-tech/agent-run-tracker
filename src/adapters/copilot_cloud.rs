@@ -92,10 +92,14 @@ fn collect_session(session: &Value, parsed: &mut Parsed) {
     };
     let Some(kind) = usage.get("type").and_then(Value::as_str) else {
         parsed.diagnostics.unknown_usage_types += 1;
+        parsed.diagnostics.sessions_without_usage += 1;
         return;
     };
     let Some(amount) = number(usage, "amount") else {
+        // A null amount is not a read amount. Counting the session as
+        // usage-bearing would present a known part as a complete aggregate.
         parsed.diagnostics.unknown_usage_types += 1;
+        parsed.diagnostics.sessions_without_usage += 1;
         return;
     };
     match kind {
@@ -106,6 +110,7 @@ fn collect_session(session: &Value, parsed: &mut Parsed) {
                 parsed.diagnostics.usage_rows += 1;
             } else {
                 parsed.diagnostics.unknown_usage_types += 1;
+                parsed.diagnostics.sessions_without_usage += 1;
             }
         }
         "premium_requests" => {
@@ -117,9 +122,13 @@ fn collect_session(session: &Value, parsed: &mut Parsed) {
                 parsed.diagnostics.usage_rows += 1;
             } else {
                 parsed.diagnostics.unknown_usage_types += 1;
+                parsed.diagnostics.sessions_without_usage += 1;
             }
         }
-        _ => parsed.diagnostics.unknown_usage_types += 1,
+        _ => {
+            parsed.diagnostics.unknown_usage_types += 1;
+            parsed.diagnostics.sessions_without_usage += 1;
+        }
     }
 }
 

@@ -21,6 +21,23 @@ pub struct WatchState {
     pub pending_from_offset: Option<u64>,
     /// Authorized source session anchor to Run, established before its facts.
     pub bindings: BTreeMap<String, String>,
+    /// The generation that held unfinished evidence when the file rotated.
+    /// The old file may still be on disk, and its pending calls close with a
+    /// root that lands in the next generation, so the watcher re-reads it
+    /// instead of dropping the evidence.
+    #[serde(default)]
+    pub previous: Option<PreviousGeneration>,
+}
+
+/// A rotated generation that still held unfinished evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousGeneration {
+    /// Fingerprint of the rotated file.
+    pub generation: String,
+    /// Earliest pending byte offset in that generation.
+    pub pending_from_offset: u64,
+    /// Rotated file name, when one was found.
+    pub rotated_path: Option<PathBuf>,
 }
 
 /// The state file of one source path under the data repository.
@@ -134,6 +151,7 @@ mod tests {
             committed_offset: 42,
             pending_from_offset: Some(7),
             bindings: BTreeMap::from([("src".into(), "run".into())]),
+            previous: None,
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path).unwrap(), state);

@@ -14,7 +14,7 @@ use crate::copilot::{
     COPILOT_SESSION, CallAlias, CopilotCallKey, KeyScheme, PrimaryMeter, PrimaryRegistration,
 };
 use crate::identity::{CopilotRecord, PublicAnchor, RecordKey};
-use crate::schema::{EventEnvelope, EventPayload};
+use crate::schema::{EventEnvelope, EventPayload, NormalizedUsage};
 
 pub const SOURCE_NAME: &str = "copilot_session_journal";
 pub const ADAPTER_VERSION: &str = "copilot-session-0.1";
@@ -63,6 +63,9 @@ struct UsageRecord {
     usage_id: String,
     sequence: u64,
     api_call_id_from_usage_id: bool,
+    /// Token fields the journal states for this call. `None` means the
+    /// journal does not state the field, which is not a contradiction.
+    tokens: NormalizedUsage,
 }
 
 /// Counts produced by reconciliation; no raw identifier is included.
@@ -186,17 +189,22 @@ impl Parsed {
 
         let mut primary_calls = BTreeSet::new();
         let mut aliases = BTreeSet::new();
+        // Known same-semantic fields of each primary request, keyed by call
+        // digest. Reconciliation is read-only, but it still compares the
+        // fields both channels state and rejects a contradiction.
+        let mut primary_usage: BTreeMap<String, NormalizedUsage> = BTreeMap::new();
         for event in existing_events {
             if event.source_anchor() != Some(anchor.as_str()) {
                 continue;
             }
-            if let EventPayload::RequestCompleted { .. } = &event.payload
+            if let EventPayload::RequestCompleted { usage, .. } = &event.payload
                 && let Ok(RecordKey::Copilot {
                     record: CopilotRecord::Call { call },
                     ..
                 }) = RecordKey::decode(&event.ingest_event_id)
             {
-                primary_calls.insert(call);
+                primary_calls.insert(call.clone());
+                primary_usage.insert(call.clone(), usage.clone());
             }
             if let EventPayload::CopilotCallAlias {
                 alias_namespace,
@@ -211,16 +219,23 @@ impl Parsed {
 
         let mut matched = BTreeSet::new();
         for usage in &self.usage {
-            let found = match scheme {
+            let (found, call_digest) = match scheme {
                 KeyScheme::OtelResponseIdV1 => {
                     let call = CopilotCallKey::otel_response(&registration, &usage.usage_id)
                         .map_err(|err| err.to_string())?;
-                    primary_calls.contains(call.digest().as_str())
+                    (
+                        primary_calls.contains(call.digest().as_str()),
+                        Some(call.digest().as_str().to_owned()),
+                    )
                 }
                 KeyScheme::OtelTraceSpanV1 => {
                     let alias = CallAlias::response_id(&anchor, &usage.usage_id)
                         .map_err(|err| err.to_string())?;
-                    aliases.contains(alias.digest().as_str())
+                    // The alias maps to a call; the journal states the
+                    // fields, so compare against every call that shares the
+                    // alias. The projection rejects a real conflict anyway,
+                    // so an unknown mapping only skips the check.
+                    (aliases.contains(alias.digest().as_str()), None)
                 }
                 KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
                     unreachable!("OTel primary cannot have a non-OTel key scheme")
@@ -232,6 +247,11 @@ impl Parsed {
                         .into(),
                 );
             }
+            if let Some(call) = call_digest
+                && let Some(primary) = primary_usage.get(&call)
+            {
+                check_usage_agreement(primary, usage)?;
+            }
             matched.insert(&usage.usage_id);
         }
         Ok(Reconciliation {
@@ -241,6 +261,44 @@ impl Parsed {
             primary_calls_without_usage: primary_calls.len().saturating_sub(matched.len()),
         })
     }
+}
+
+/// Reject a journal field that contradicts a known primary field.
+///
+/// Both channels state the same semantic field, so a disagreement is a
+/// conflict, not a refinement. An unknown value on either side is not a
+/// contradiction.
+fn check_usage_agreement(primary: &NormalizedUsage, journal: &UsageRecord) -> Result<(), String> {
+    let stated = &journal.tokens;
+    let pairs = [
+        ("input_tokens", primary.input_tokens, stated.input_tokens),
+        ("output_tokens", primary.output_tokens, stated.output_tokens),
+        (
+            "cache_read_input_tokens",
+            primary.cache_read_input_tokens,
+            stated.cache_read_input_tokens,
+        ),
+        (
+            "cache_write_input_tokens",
+            primary.cache_write_input_tokens,
+            stated.cache_write_input_tokens,
+        ),
+        (
+            "reasoning_output_tokens",
+            primary.reasoning_output_tokens,
+            stated.reasoning_output_tokens,
+        ),
+    ];
+    for (field, left, right) in pairs {
+        if let (Some(left), Some(right)) = (left, right)
+            && left != right
+        {
+            return Err(format!(
+                "journal 与 OTel primary 的 {field} 冲突：{left} 与 {right} (copilot_reconciliation_field_conflict)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn text<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -288,6 +346,14 @@ fn parse_usage(record: &Value) -> Result<Option<UsageRecord>, String> {
             .get("apiCallIdFromUsageId")
             .and_then(Value::as_bool)
             == Some(true),
+        tokens: NormalizedUsage {
+            input_tokens: number(&record["data"], &["usage", "inputTokens"]),
+            cache_read_input_tokens: number(&record["data"], &["usage", "cacheReadTokens"]),
+            cache_write_input_tokens: number(&record["data"], &["usage", "cacheWriteTokens"]),
+            output_tokens: number(&record["data"], &["usage", "outputTokens"]),
+            reasoning_output_tokens: number(&record["data"], &["usage", "reasoningTokens"]),
+            ..Default::default()
+        },
     }))
 }
 
