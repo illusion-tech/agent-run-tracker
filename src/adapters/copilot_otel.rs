@@ -111,6 +111,9 @@ struct Call {
     trace: String,
     span: String,
     parent_span: Option<String>,
+    /// Byte offset of the span's line, used to stop the watcher cursor at
+    /// the earliest pending evidence of the retained session.
+    offset: u64,
     started_at_ms: Option<i64>,
     ended_at_ms: Option<i64>,
     requested_model: Option<String>,
@@ -125,6 +128,9 @@ struct Invocation {
     conversation: Option<String>,
     trace: String,
     span: String,
+    /// The span that invoked this agent. A subagent invocation names the
+    /// parent `execute_tool task` span, which lives in the parent trace.
+    parent_span: Option<String>,
     root: bool,
 }
 
@@ -132,7 +138,11 @@ struct Invocation {
 struct ToolExecution {
     conversation: Option<String>,
     trace: String,
+    span: String,
     parent_span: Option<String>,
+    /// Byte offset of the span's line, used to stop the watcher cursor at
+    /// the earliest pending evidence of the retained session.
+    offset: u64,
     tool_call_id: Option<String>,
     tool_name: Option<String>,
     tool_category: Option<String>,
@@ -155,20 +165,8 @@ pub struct Parsed {
 }
 
 impl Parsed {
-    /// Keep only the spans of one source session.
-    ///
-    /// The App writes one append-only OTel file that accumulates several
-    /// sessions, while an explicit import still accepts exactly one. The
-    /// caller names the session it wants; the remaining spans are dropped
-    /// rather than rejected.
-    pub fn retain_session(&mut self, session_id: &str) {
-        let belongs = |conversation: Option<&str>| conversation == Some(session_id);
-        self.calls
-            .retain(|call| belongs(call.conversation.as_deref()));
-        self.tools
-            .retain(|tool| belongs(tool.conversation.as_deref()));
-        self.invocations
-            .retain(|invocation| belongs(invocation.conversation.as_deref()));
+    /// Recompute the diagnostics that depend on the retained spans.
+    fn recompute(&mut self) {
         self.diagnostics.chat_spans = self.calls.len();
         self.diagnostics.invoke_agent_spans = self.invocations.len();
         self.diagnostics.tool_spans = self.tools.len();
@@ -217,7 +215,136 @@ impl Parsed {
         self.diagnostics.error_spans = error_spans;
         self.diagnostics.unknown_spans = unknown_spans;
         self.diagnostics.cancelled_spans = cancelled_spans;
+    }
+
+    /// Merge another parse of the same session into this one.
+    ///
+    /// A rotated file may still hold the pending evidence of the previous
+    /// generation, and a late root in the next generation closes it, so the
+    /// watcher merges both parses before building the facts.
+    pub fn merge(&mut self, other: Parsed) {
+        self.calls.extend(other.calls);
+        self.tools.extend(other.tools);
+        self.invocations.extend(other.invocations);
+        self.agent_definitions.extend(other.agent_definitions);
+        self.agent_instances.extend(other.agent_instances);
+        self.diagnostics.records += other.diagnostics.records;
+        self.diagnostics.spans += other.diagnostics.spans;
+        self.diagnostics.metrics += other.diagnostics.metrics;
+        self.diagnostics.content_attributes += other.diagnostics.content_attributes;
+        self.recompute();
+    }
+
+    /// Keep only the spans of one source session.
+    ///
+    /// The App writes one append-only OTel file that accumulates several
+    /// sessions, while an explicit import still accepts exactly one. The
+    /// caller names the session it wants; the remaining spans are dropped
+    /// rather than rejected.
+    pub fn retain_session(&mut self, session_id: &str) {
+        let belongs = |conversation: Option<&str>| conversation == Some(session_id);
+        self.calls
+            .retain(|call| belongs(call.conversation.as_deref()));
+        self.tools
+            .retain(|tool| belongs(tool.conversation.as_deref()));
+        self.invocations
+            .retain(|invocation| belongs(invocation.conversation.as_deref()));
+        self.diagnostics.chat_spans = self.calls.len();
+        self.diagnostics.invoke_agent_spans = self.invocations.len();
+        self.diagnostics.tool_spans = self.tools.len();
+        self.diagnostics.root_invocations = self
+            .invocations
+            .iter()
+            .filter(|invocation| invocation.root)
+            .count();
+        self.diagnostics.subagent_invocations = self
+            .invocations
+            .iter()
+            .filter(|invocation| !invocation.root)
+            .count();
+        self.diagnostics.source_sessions = self.unique_source_sessions();
+        self.diagnostics.response_id_calls = self.unique_response_ids();
+        self.diagnostics.trace_span_fallback_calls = self
+            .calls
+            .iter()
+            .filter(|call| call.response.is_none())
+            .count();
+        self.diagnostics.canonical_call_candidates = self.unique_call_identities().len();
         self.diagnostics.first_pending_offset = None;
+        self.diagnostics.pending_calls = self
+            .calls
+            .iter()
+            .filter(|call| matches!(call.status, TerminalStatus::Pending))
+            .count();
+        self.diagnostics.pending_tools = self
+            .tools
+            .iter()
+            .filter(|tool| matches!(tool.status, TerminalStatus::Pending))
+            .count();
+        // Recompute the watermark over the retained session only: a pending
+        // span of another session must not pin the cursor forever.
+        self.diagnostics.first_pending_offset = self
+            .calls
+            .iter()
+            .filter(|call| matches!(call.status, TerminalStatus::Pending))
+            .map(|call| call.offset)
+            .chain(
+                self.tools
+                    .iter()
+                    .filter(|tool| matches!(tool.status, TerminalStatus::Pending))
+                    .map(|tool| tool.offset),
+            )
+            .min();
+        let (mut error_spans, mut unknown_spans, mut cancelled_spans) = (0, 0, 0);
+        for status in self
+            .calls
+            .iter()
+            .map(|call| call.status)
+            .chain(self.tools.iter().map(|tool| tool.status))
+        {
+            match status {
+                TerminalStatus::Failed => error_spans += 1,
+                TerminalStatus::Unknown => unknown_spans += 1,
+                TerminalStatus::Cancelled => cancelled_spans += 1,
+                TerminalStatus::Pending | TerminalStatus::Succeeded => {}
+            }
+        }
+        self.diagnostics.error_spans = error_spans;
+        self.diagnostics.unknown_spans = unknown_spans;
+        self.diagnostics.cancelled_spans = cancelled_spans;
+        self.diagnostics.first_pending_offset = None;
+    }
+
+    /// Whether any span of `session_id` is present in the file.
+    ///
+    /// A multi-session file holds the hook's session alongside others, so
+    /// the whole-file match cannot answer this on its own.
+    pub fn contains_session(&self, session_id: &str) -> bool {
+        self.calls
+            .iter()
+            .any(|call| call.conversation.as_deref() == Some(session_id))
+            || self
+                .tools
+                .iter()
+                .any(|tool| tool.conversation.as_deref() == Some(session_id))
+            || self
+                .invocations
+                .iter()
+                .any(|invocation| invocation.conversation.as_deref() == Some(session_id))
+    }
+
+    /// Whether the file holds at least one finished call or tool.
+    ///
+    /// A watcher that has only pending evidence must wait for the next round
+    /// instead of failing the run.
+    pub fn has_final_calls(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|call| call.status != TerminalStatus::Pending)
+            || self
+                .tools
+                .iter()
+                .any(|tool| tool.status != TerminalStatus::Pending)
     }
 
     pub fn unique_response_ids(&self) -> usize {
@@ -372,12 +499,128 @@ impl Parsed {
             .map(|session| session == session_id)
     }
 
+    /// The span's trace, resolved from any record that owns that span.
+    ///
+    /// A subagent invocation names the parent `execute_tool task` span, so a
+    /// span may belong to an invocation, a chat call or a tool execution.
+    fn span_trace(&self, span: &str) -> Option<&str> {
+        if let Some(invocation) = self
+            .invocations
+            .iter()
+            .find(|invocation| invocation.span == span)
+        {
+            return Some(invocation.trace.as_str());
+        }
+        if let Some(call) = self.calls.iter().find(|call| call.span == span) {
+            return Some(call.trace.as_str());
+        }
+        self.tools
+            .iter()
+            .find(|tool| tool.span == span)
+            .map(|tool| tool.trace.as_str())
+    }
+
+    /// The one verified root invocation that owns `trace`.
+    ///
+    /// A subagent trace has no root of its own: its `invoke_agent` names the
+    /// parent `execute_tool task` span, which lives in the parent trace, so
+    /// the parent trace's root invocation owns the subagent's calls and
+    /// tools. A trace with no verified root, or one whose parent chain does
+    /// not resolve, returns `None` and the caller rejects the file.
+    fn owning_root(&self, trace: &str, conversation: Option<&str>) -> Option<&Invocation> {
+        let roots: Vec<&Invocation> = self
+            .invocations
+            .iter()
+            .filter(|invocation| {
+                invocation.root
+                    && invocation.trace == trace
+                    && invocation.conversation.as_deref() == conversation
+            })
+            .collect();
+        if let [only] = roots.as_slice() {
+            return Some(only);
+        }
+        if !roots.is_empty() {
+            return None;
+        }
+        let parent_span = self
+            .invocations
+            .iter()
+            .find(|invocation| invocation.trace == trace && !invocation.root)
+            .and_then(|invocation| invocation.parent_span.as_deref())?;
+        let parent_trace = self.span_trace(parent_span)?;
+        let parent_roots: Vec<&Invocation> = self
+            .invocations
+            .iter()
+            .filter(|invocation| {
+                invocation.root
+                    && invocation.trace == parent_trace
+                    && invocation.conversation.as_deref() == conversation
+            })
+            .collect();
+        match parent_roots.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The key scheme already registered for `anchor`, when one exists.
+    ///
+    /// # Errors
+    /// Rejects malformed existing JSONL or an inconsistent registration.
+    pub fn existing_key_scheme(
+        existing_run_files: &[String],
+        anchor: &PublicAnchor,
+    ) -> Result<Option<KeyScheme>, String> {
+        let mut held: Option<KeyScheme> = None;
+        for contents in existing_run_files {
+            for (line, raw) in contents.lines().enumerate() {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let existing: EventEnvelope = serde_json::from_str(raw).map_err(|err| {
+                    format!("已有 Copilot Run 文件第 {} 行无法解析: {err}", line + 1)
+                })?;
+                let EventPayload::CopilotPrimary {
+                    key_scheme,
+                    provenance,
+                    ..
+                } = &existing.payload
+                else {
+                    continue;
+                };
+                let Some(existing_anchor) = &provenance.source_anchor else {
+                    return Err("已有 Copilot primary 缺少 source_anchor".into());
+                };
+                if existing_anchor != anchor.as_str() {
+                    continue;
+                }
+                match held {
+                    None => held = Some(*key_scheme),
+                    Some(previous) if previous != *key_scheme => {
+                        return Err(
+                            "同一 session 的公开 primary registration 不一致 (copilot_primary_conflict)"
+                                .into(),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(held)
+    }
+
     /// Build the canonical accounting events of one explicit OTel import.
     ///
     /// This reader requires one source session and one verified root
     /// `invoke_agent` per chat trace. It never infers ownership from a
     /// currently active Run: the caller supplies the explicit Run and the
     /// writer atomically claims every unit start.
+    ///
+    /// `existing_key_scheme` is the scheme already registered for the source
+    /// session, when one exists. Reusing it is what keeps a growing log
+    /// importable: a later batch may hold a call without a response ID, and
+    /// reselecting the scheme per batch would conflict with the registration.
     ///
     /// # Errors
     /// Rejects multiple sessions, content capture, missing source identity,
@@ -386,6 +629,19 @@ impl Parsed {
         &self,
         run_id: &str,
         producer_instance_id: &str,
+    ) -> Result<Vec<EventEnvelope>, String> {
+        self.events_with_key_scheme(run_id, producer_instance_id, None)
+    }
+
+    /// Build the events, reusing a key scheme the session already registered.
+    ///
+    /// # Errors
+    /// See [`Parsed::events`].
+    pub fn events_with_key_scheme(
+        &self,
+        run_id: &str,
+        producer_instance_id: &str,
+        existing_key_scheme: Option<KeyScheme>,
     ) -> Result<Vec<EventEnvelope>, String> {
         if self.diagnostics.content_attributes != 0 {
             return Err("Copilot OTel 文件启用了内容捕获，显式导入拒绝处理敏感属性 (copilot_content_capture)".into());
@@ -419,11 +675,11 @@ impl Parsed {
             .first()
             .expect("the preceding check proves one source session");
         let anchor = PublicAnchor::derive(COPILOT_SESSION, source_session);
-        let key_scheme = if final_calls.iter().all(|call| call.response.is_some()) {
-            KeyScheme::OtelResponseIdV1
-        } else {
-            KeyScheme::OtelTraceSpanV1
-        };
+        // A session can grow, and a legal request may lack a response ID (a
+        // failed call still has a trace and span). The first registration
+        // therefore uses the trace/span scheme, the only one that covers every
+        // legal request, and a later batch reuses it instead of reselecting.
+        let key_scheme = existing_key_scheme.unwrap_or(KeyScheme::OtelTraceSpanV1);
         let registration = PrimaryRegistration::new(anchor.clone(), PrimaryMeter::Otel, key_scheme)
             .map_err(|err| err.to_string())?;
 
@@ -451,22 +707,13 @@ impl Parsed {
         let mut calls_by_span: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
         let mut calls_by_response: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
         for call in &final_calls {
-            let roots: Vec<&Invocation> = self
-                .invocations
-                .iter()
-                .filter(|invocation| {
-                    invocation.root
-                        && invocation.trace == call.trace
-                        && invocation.conversation.as_deref() == Some(source_session)
-                })
-                .collect();
-            if roots.len() != 1 {
-                return Err(format!(
-                    "Copilot chat trace 必须有且仅有一个已验证的 root invoke_agent，实际为 {} 个 (copilot_unverified_invocation)",
-                    roots.len()
-                ));
-            }
-            let invocation = roots[0];
+            let Some(invocation) = self.owning_root(&call.trace, call.conversation.as_deref())
+            else {
+                return Err(
+                    "Copilot chat trace 缺少可验证的 root invoke_agent (copilot_unverified_invocation)"
+                        .into(),
+                );
+            };
             let unit = CopilotUnitKey::new(
                 anchor.clone(),
                 UnitKind::AgentInvocation,
@@ -498,12 +745,12 @@ impl Parsed {
             }
 
             let call_key = match key_scheme {
-                KeyScheme::OtelResponseIdV1 => CopilotCallKey::otel_response(
-                    &registration,
-                    call.response
-                        .as_deref()
-                        .expect("the selected scheme requires every response ID"),
-                ),
+                KeyScheme::OtelResponseIdV1 => {
+                    let response = call.response.as_deref().ok_or(
+                        "Copilot chat 已登记 response-ID scheme，但该请求缺少 response ID (copilot_key_scheme_insufficient)",
+                    )?;
+                    CopilotCallKey::otel_response(&registration, response)
+                }
                 KeyScheme::OtelTraceSpanV1 => {
                     CopilotCallKey::otel_trace_span(&registration, &call.trace, &call.span)
                 }
@@ -667,22 +914,12 @@ impl Parsed {
                 .tool_name
                 .as_deref()
                 .ok_or("Copilot execute_tool 缺少 gen_ai.tool.name (copilot_missing_tool_name)")?;
-            let roots: Vec<&Invocation> = self
-                .invocations
-                .iter()
-                .filter(|invocation| {
-                    invocation.root
-                        && invocation.trace == tool.trace
-                        && invocation.conversation.as_deref() == Some(source_session)
-                })
-                .collect();
-            if roots.len() != 1 {
-                return Err(format!(
-                    "Copilot execute_tool 必须关联一个已验证的 root invoke_agent，实际为 {} 个 (copilot_unverified_tool_invocation)",
-                    roots.len()
-                ));
-            }
-            let root = roots[0];
+            let Some(root) = self.owning_root(&tool.trace, tool.conversation.as_deref()) else {
+                return Err(
+                    "Copilot execute_tool 缺少可验证的 root invoke_agent (copilot_unverified_tool_invocation)"
+                        .into(),
+                );
+            };
             let from_span = tool
                 .model_call_span
                 .as_deref()
@@ -1032,7 +1269,7 @@ fn content_attribute_count(record: &Value, attrs: &serde_json::Map<String, Value
     span_attrs + event_attrs
 }
 
-fn parse_call(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<Call> {
+fn parse_call(record: &Value, attrs: &serde_json::Map<String, Value>, offset: u64) -> Option<Call> {
     if string(attrs, "gen_ai.operation.name") != Some("chat") {
         return None;
     }
@@ -1046,6 +1283,7 @@ fn parse_call(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<
             .get("parentSpanId")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        offset,
         started_at_ms: time_ms(record, "startTime"),
         ended_at_ms: time_ms(record, "endTime"),
         requested_model: string(attrs, "gen_ai.request.model").map(str::to_owned),
@@ -1071,6 +1309,10 @@ fn parse_invocation(record: &Value, attrs: &serde_json::Map<String, Value>) -> O
         conversation: string(attrs, "gen_ai.conversation.id").map(str::to_owned),
         trace: record.get("traceId")?.as_str()?.to_owned(),
         span: record.get("spanId")?.as_str()?.to_owned(),
+        parent_span: record
+            .get("parentSpanId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         root: attrs
             .get("gen_ai.agent.invocation.root")
             .and_then(Value::as_bool)
@@ -1078,17 +1320,23 @@ fn parse_invocation(record: &Value, attrs: &serde_json::Map<String, Value>) -> O
     })
 }
 
-fn parse_tool(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<ToolExecution> {
+fn parse_tool(
+    record: &Value,
+    attrs: &serde_json::Map<String, Value>,
+    offset: u64,
+) -> Option<ToolExecution> {
     if string(attrs, "gen_ai.operation.name") != Some("execute_tool") {
         return None;
     }
     Some(ToolExecution {
         conversation: string(attrs, "gen_ai.conversation.id").map(str::to_owned),
         trace: record.get("traceId")?.as_str()?.to_owned(),
+        span: record.get("spanId")?.as_str()?.to_owned(),
         parent_span: record
             .get("parentSpanId")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        offset,
         tool_call_id: string(attrs, "gen_ai.tool.call.id").map(str::to_owned),
         tool_name: string(attrs, "gen_ai.tool.name").map(str::to_owned),
         tool_category: string(attrs, "gen_ai.tool.type").map(str::to_owned),
@@ -1207,7 +1455,7 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                     }
                     Some("execute_tool") => {
                         parsed.diagnostics.tool_spans += 1;
-                        if let Some(tool) = parse_tool(&record, attrs) {
+                        if let Some(tool) = parse_tool(&record, attrs, line_offset) {
                             match tool.status {
                                 TerminalStatus::Failed => {
                                     parsed.diagnostics.error_spans += 1;
@@ -1230,7 +1478,7 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                         }
                     }
                     Some("chat") => {
-                        let call = parse_call(&record, attrs).ok_or_else(|| {
+                        let call = parse_call(&record, attrs, line_offset).ok_or_else(|| {
                             format!(
                                 "第 {} 行的 chat span 缺少 trace/span identity (invalid_copilot_chat_span)",
                                 index + 1
@@ -1275,24 +1523,36 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
         }
     }
 
-    // The App exports the root `invoke_agent` span only when the invocation
+    // A trace is attributable when it holds a verified root invocation,
+    // either its own or the one of the parent trace that a subagent chain
+    // resolves to. The App exports the root span only when the invocation
     // ends, so a file captured mid-session holds chat and tool spans whose
-    // trace has no root yet. Those calls cannot be attributed to a unit, so
-    // they stay pending and the cursor stops at their first span instead of
-    // failing the whole import.
-    let root_traces: BTreeSet<&str> = parsed
-        .invocations
-        .iter()
-        .filter(|invocation| invocation.root)
-        .map(|invocation| invocation.trace.as_str())
-        .collect();
+    // trace has no root yet; those stay pending and the cursor stops at
+    // their first span instead of failing the whole import.
+    let mut verified_traces: BTreeSet<String> = BTreeSet::new();
+    for call in &parsed.calls {
+        if parsed
+            .owning_root(&call.trace, call.conversation.as_deref())
+            .is_some()
+        {
+            verified_traces.insert(call.trace.clone());
+        }
+    }
+    for tool in &parsed.tools {
+        if parsed
+            .owning_root(&tool.trace, tool.conversation.as_deref())
+            .is_some()
+        {
+            verified_traces.insert(tool.trace.clone());
+        }
+    }
     for call in &mut parsed.calls {
-        if !root_traces.contains(call.trace.as_str()) {
+        if !verified_traces.contains(&call.trace) {
             call.status = TerminalStatus::Pending;
         }
     }
     for tool in &mut parsed.tools {
-        if !root_traces.contains(tool.trace.as_str()) {
+        if !verified_traces.contains(&tool.trace) {
             tool.status = TerminalStatus::Pending;
         }
     }
@@ -1328,13 +1588,13 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
     if let Some(offset) = parsed
         .calls
         .iter()
-        .filter(|call| !root_traces.contains(call.trace.as_str()))
+        .filter(|call| !verified_traces.contains(&call.trace))
         .filter_map(|call| trace_first.get(call.trace.as_str()))
         .chain(
             parsed
                 .tools
                 .iter()
-                .filter(|tool| !root_traces.contains(tool.trace.as_str()))
+                .filter(|tool| !verified_traces.contains(&tool.trace))
                 .filter_map(|tool| trace_first.get(tool.trace.as_str())),
         )
         .min()
