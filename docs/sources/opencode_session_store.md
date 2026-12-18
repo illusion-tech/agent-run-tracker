@@ -1,4 +1,4 @@
-# `opencode_session_store` (`src/adapters/opencode.rs`, `adapter_version = "opencode-session-store-0.1"`)
+# `opencode_session_store` (`src/adapters/opencode.rs`, `adapter_version = "opencode-session-store-0.2"`)
 The source is `opencode_session_store`: the session store that OpenCode
 keeps on the local machine. It is designed in #78, whose measurement and
 design are revised by the source review of PR #79 against OpenCode v2.5.1.
@@ -16,13 +16,13 @@ the engine split them out:
 | Table | One row is | Columns read |
 | --- | --- | --- |
 | `session_v2` | one session | `id`, `parent_id`, `fork_session_id`, `fork_boundary`, `version` |
-| `session_message` | one message of a session | `id`, `type`, `seq`, `data`, of its `model.id`, `finish`, `error.type`, `tokens` and `time` |
+| `session_message` | one message of a session | `id`, `type`, `seq`, `data`, of its `model.id`, `finish`, `status`, `error.type`, `tokens` and `time` |
 | `session_part` | one part of a message, when the session writes parts in rows | `message_id`, `type`, `data`, of its tool `id`, `name`, `state.status`, `state.error.type` and `time` |
 
 Times are milliseconds since the Unix epoch. Prompts, message text, tool
 arguments and results, titles, directories, `metadata`, `share_url`,
-`providerID`, `cost` and error messages are columns or JSON members the
-adapter does not read, and never reach a record. The measured store of one
+`providerID`, `credentialID`, `cost` and error messages are columns or JSON
+members the adapter does not read, and never reach a record. The measured store of one
 machine holds two layouts of a message's parts, split by the engine version
 that wrote the session: sessions up to 2.1.4 hold them inline in the
 `content[]` of the message `data`, sessions from 2.4.1 hold them in
@@ -98,6 +98,9 @@ nothing.
 | assistant message without `finish` | A request still running, or one the engine never settled: pending while the session may still grow, and under `--finalize` published with status `incomplete`, the gap `missing_request_end` and its start time only (Ranges). |
 | assistant message with `tokens` | The usage below. |
 | assistant message whose `tokens` counts are all zero or absent | Unknown usage (`gap_reason = "missing_usage"`): the engine writes zero for every count a provider left out (`SessionUsage.tokens`), which states nothing. |
+| `compaction` message with `status` `completed` or `failed` | One request, the request of the context compaction itself: the engine sends a model request to write the summary and stores its own `tokens` and `cost` on the message (`CompactionUsage`, OpenCode). Same identity, usage and cost rules as a reply. `status` `completed` is `succeeded`; `failed` with `error.type` `aborted` is `aborted`, any other `failed` is `failed`. A `failed` compaction states no `model`, so its `raw_model_id` is the unknown marker and preview counts it unattributed. Its `time` holds only `created`, so the record states no end and no latency, with the gap `missing_timestamp`. |
+| `compaction` message with `status` `running` | A request still in flight: pending while the session may still grow, and under `--finalize` published with status `incomplete`, the gap `missing_request_end` and its start time only (Ranges). |
+| `compaction` message with a `status` the contract does not name | A request with status `incomplete` and the gap `unknown_request_status`. The engine states `running`, `completed` and `failed`; no measured message is such. |
 | `tool` item, inline or in `session_part` | One tool call, keyed by its call ID, which is also `native_event_id` and `native_item_id`; `request_id` is the entity of the request of its message. `time.created` and `time.completed` are its start and end (`Timing`). `tool_name` as written, `attempt_count = 1`, since the engine writes no retry of a call. |
 | `tool` item with `state.status` `completed` | A call with status `succeeded`. |
 | `tool` item with `state.status` `error` and `state.error.type` `aborted` | A call with status `cancelled`. |
@@ -115,7 +118,8 @@ nothing.
   (`record_owned_by_other_run`). Records with the same identity and the same
   content are one record; different content under one identity fails before
   writes with `conflicting_record`.
-- **Usage**: only the output side of a reply is published. The engine stores
+- **Usage**: only the output side of a request is published, of a reply and
+  of a compaction alike. The engine stores
   `tokens.output` as the **visible** output, the total minus the reasoning,
   and `tokens.reasoning` beside it (`SessionUsage.tokens` of OpenCode v2.5.1
   takes `Usage.visibleOutputTokens`). The two are disjoint components of the
@@ -162,7 +166,10 @@ nothing.
   (Completion). A message without `time.streamed` publishes no end and no
   latency, with the gap `missing_timestamp`. A tool call keeps its own span,
   `time.created` to `time.completed`, which starts when the engine issued
-  the call and includes a wait for a free execution slot.
+  the call and includes a wait for a free execution slot. A compaction states
+  no end at all: its `time` holds only `created` (`SessionMessage.Compaction`),
+  so its record keeps the start and publishes no end and no latency, with the
+  gap `missing_timestamp`.
 - **Tool category**: the built-in tools record by name as for ZCode: `shell`
   is `shell_exec`, `read` is `file_read`, `write`, `edit` and `patch` are
   `file_write`, `grep`, `glob` and `list` are `search`, `webfetch` and
@@ -200,25 +207,32 @@ nothing.
 ## Measured coverage
 
 The contract rests on the store of one Windows x64 machine, read on
-2026-12-13 with OpenCode 2.5.1 (sessions written by 2.0.15 to 2.4.6): 30
-sessions, 3,561 messages and 248 part rows.
+2026-12-18 and 2026-12-19 with OpenCode 2.6.4 (sessions written by 2.0.15
+to 2.6.4). The store is live and grows while it is read; the counts are the
+reads. The compaction rules rest on the official message model
+(`SessionMessage.Compaction`), not on a measured compaction: no read has
+caught one yet.
 
 | Measure | Count |
 | --- | ---: |
-| Sessions; those with a `parent_id` | 30; 14 |
-| Assistant messages, of which carrying `tokens` | 2,962; 2,905 |
-| `finish` values: `stop`, `tool-calls`, `error`, `length`, unstamped | 248, 2,660, 58, 1, 34 |
-| Errors by `error.type`: `provider.transport`, `aborted` | 55, 4 |
-| Tool items, in `session_part` rows / inline `content[]` | 248 / 3,918 |
-| Tool `state.status`: `completed`, `error`, `running` | 3,984, 72, 1 |
-| Tool items carrying a registry `namespace` | 0 of 4,166 |
-| Sessions whose message token sums equal the `session_v2` rollups exactly | 12 of 30; every other session was still running, and each differs only by the messages it held in flight |
+| Sessions; those with a `parent_id`, with `fork_session_id` | 30; 14, 0 |
+| Messages | 3,922 (assistant 3,249, idle 256, user 179, synthetic 174, system 12, `model-switched` 6, `location-switched` 1, compaction 0) |
+| Assistant messages carrying `tokens` | 3,185 |
+| `finish` values: `stop`, `tool-calls`, `error`, `length`, unstamped | 260, 2,966, 63, 1, 1 |
+| Errors by `error.type`: `provider.transport`, `aborted` | 59, 4 |
+| Tool items, in `session_part` rows / inline `content[]` | 1,208 rows, split by session: older sessions inline, 2.4.1+ in rows |
+| Tool `state.status`: `completed`, `error`, `running` | 585, 13, 1 |
+| Tool items carrying a registry `namespace` | 0 |
+| Assistant `time` shapes: `(created, firstToken, streamed, completed)`, without `firstToken`, without `streamed`, in flight | 375, 2,868, 7, 1 |
 | Messages whose `tokens.input` is below `tokens.cache.read` | every message with a cache read |
-| Rows with `fork_session_id` | 0 |
 | Messages in both layouts at once | 0 |
+| v2.5.1 reading (2026-12-13): sessions / messages / part rows | 30 / 3,561 / 248 |
 
 The fork rule rests on the official copy implementation
 (`projector.ts`), not on a measured fork: the measured store holds none.
+The 2.6.4 schema adds `credentialID` to the assistant and compaction
+messages and six tables beside the three the adapter reads; none is read,
+and no table holds usage beside `session_message`.
 
 ## Ranges
 
@@ -285,6 +299,12 @@ requires:
   scenarios of the official tests to publish no input field and to declare
   `input_usage_unproven`, with its stored counts in `raw_usage` only;
 - a request without `tokens` to carry `missing_usage` and no usage field;
+- a `compaction` with `status` `completed` (with its own cost and tokens) and
+  one with `status` `failed` to be requests of their own, with the same
+  usage rules as a reply and no end and no latency
+  (`missing_timestamp`), and their usage never counted as an assistant's;
+- a `compaction` with `status` `running` to publish nothing until
+  `--finalize` publishes it as `incomplete` with `missing_request_end`;
 - no `cost_usd`, no `cost_basis` and no amount in any record;
 - a call with `completed`, one with `error` and one with `error` and
   `aborted`, each with its own status, and a call without its end to carry
