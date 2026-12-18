@@ -156,6 +156,9 @@ and give no estimate of how often a loss occurs in practice.
   exceed 1, so the report now gives exactly 3 output tokens and 9 total
   (6 input). Changing the first output to 2 permits either 2 or 3 overall.
   The lower bound is then 2 and the exact output and total stay unknown.
+  The same checks with missing or tied timestamps exchange execution
+  IDs and compare complete Task and Run reports. A CLI check inserts six
+  unmetered items between readings and validates both existing bindings.
 
 **Claude Code.** Each generated request is a `RequestCompleted` delta.
 The [transcript](sources/claude_code_transcript.md) identifies a message by
@@ -704,14 +707,23 @@ of the source afterwards (section 3.2), so an input total that the semantics
 force follows from its attributed categories. The proven lower bounds of all
 shares never add up to more than the counter reached.
 
-For a resumed counter, a report can recover the first output ceiling from
-the original reading in `counter_observations`, keyed by request and Run.
-The reading must also disclose the reasoning count attributed in full to
-that same share. If the proven reasoning count fills the output ceiling,
-the first output growth is exact. A larger ceiling, absent output reading,
-uncertain ownership, unseen growth or conflicting evidence leaves the range
-open. Another Run, counter stream or increment cannot supply the reasoning
-count. The original observations and projected shares stay unchanged.
+For a resumed counter the first output value bounds its first growth
+from above. A reasoning count disclosed at that boundary bounds it from
+below if the reasoning group proves that entire prefix for the same Run.
+The two groups can have different representative records. For example,
+without timestamps, adding unrelated log items can move a later reading
+from ordinal 4 to 10. Its ID sorts ahead of ordinal 2, but both readings
+still state the same cumulative reasoning count.
+
+For reports, ART reuses attribution on the full stream, including context.
+It places the proven reasoning prefix on the first output growth and
+counts it once, before checking the subset constraint. Equality proves
+the exact output. A larger ceiling leaves a range. An absent ceiling,
+uncertain ownership, unseen growth, conflicting readings or a reasoning
+increment from another Run or stream cannot supply this proof. A conflict
+caused solely by the representative choice is removed for that record,
+preserving other diagnostics. Cached observations, projected shares and
+v1 link bindings retain their original values.
 
 A report counts a field as exact only when every contributing share is
 exact. A missing baseline on one field need not obscure another.

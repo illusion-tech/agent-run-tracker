@@ -579,19 +579,9 @@ fn check_v1_binding(d: &Path, link: Value, binding: &str, field: &str, tokens: u
     assert_eq!(fs::read(d.join(FILE)).unwrap(), before);
 }
 
-#[test]
-fn v1_binding_keeps_the_projection_when_the_first_counter_share_becomes_exact() {
-    let d = pr_fixture();
-    restore_as(&d, TASK, B, "openai/codex/cli");
-    fs::write(
-        d.join("counter.jsonl"),
-        r#"{"type":"thread.started","thread_id":"S"}
-{"type":"turn.completed","timestamp_ms":1797242463000,"model":"m","missing_initial_baseline":true,"usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,"output_tokens":1,"reasoning_output_tokens":1}}
-{"type":"turn.completed","timestamp_ms":1797242464000,"model":"m","usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,"output_tokens":3,"reasoning_output_tokens":1}}
-"#,
-    ).unwrap();
+fn ingest_counter(d: &Path) {
     read(
-        &d,
+        d,
         &[
             "ingest",
             "codex",
@@ -607,6 +597,67 @@ fn v1_binding_keeps_the_projection_when_the_first_counter_share_becomes_exact() 
             B,
         ],
     );
+}
+
+#[test]
+fn unmetered_items_do_not_change_resumed_output_or_invalidate_old_links() {
+    // The same two counter observations have ordinals 2/4 or 2/10.
+    // The v1 bindings come from dd9661d, before the output deduction.
+    for (items, binding) in [
+        (
+            0,
+            "3158b11bf88ae1ac3e0aa9711b24e4eb0a8ff73d80e6e6078d897bd2e42845fd",
+        ),
+        (
+            6,
+            "c52fa9b4a03628c51d1f3204d96f8a546f9378772a3c2d786454e364e879deb7",
+        ),
+    ] {
+        let d = pr_fixture();
+        restore_as(&d, TASK, B, "openai/codex/cli");
+        let mut lines = String::from("{\"type\":\"thread.started\",\"thread_id\":\"S\"}\n");
+        for (index, output) in [1, 3].into_iter().enumerate() {
+            lines.push_str("{\"type\":\"turn.started\"}\n");
+            if index == 1 {
+                for i in 0..items {
+                    lines.push_str(&format!(
+                        "{}\n",
+                        json!({"type":"item.completed",
+                        "item":{"type":"reasoning","id":format!("item-{i}"),"text":"sample"}})
+                    ));
+                }
+            }
+            lines.push_str(&format!(
+                "{}\n",
+                json!({"type":"turn.completed","model":"m",
+                "missing_initial_baseline":index == 0,
+                "usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,
+                         "output_tokens":output,"reasoning_output_tokens":1}})
+            ));
+        }
+        fs::write(d.join("counter.jsonl"), lines).unwrap();
+        ingest_counter(&d);
+        let task = read(&d, &["report", "task", TASK]);
+        assert_eq!(task["observed_output_tokens"], 3);
+        assert_eq!(task["output_tokens"], 3);
+        assert_eq!(task["reasoning_output_tokens"], 1);
+        assert_eq!(task["total_tokens"], 9);
+        check_v1_binding(&d, repair(B), binding, "tokens", 9);
+    }
+}
+
+#[test]
+fn v1_binding_keeps_the_projection_when_the_first_counter_share_becomes_exact() {
+    let d = pr_fixture();
+    restore_as(&d, TASK, B, "openai/codex/cli");
+    fs::write(
+        d.join("counter.jsonl"),
+        r#"{"type":"thread.started","thread_id":"S"}
+{"type":"turn.completed","timestamp_ms":1797242463000,"model":"m","missing_initial_baseline":true,"usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,"output_tokens":1,"reasoning_output_tokens":1}}
+{"type":"turn.completed","timestamp_ms":1797242464000,"model":"m","usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,"output_tokens":3,"reasoning_output_tokens":1}}
+"#,
+    ).unwrap();
+    ingest_counter(&d);
     // 37adcd0 bound the same readings with only a lower bound of nine.
     check_v1_binding(
         &d,
