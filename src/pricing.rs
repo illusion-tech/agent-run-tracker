@@ -237,6 +237,7 @@ pub enum PricingGap {
     BeforeEarliestEffectiveDate,
     MissingRate(MissingRateGap),
     IncompleteUsage,
+    HistoricalPricelistVersionUnknown,
 }
 
 impl PricingGap {
@@ -253,6 +254,9 @@ impl PricingGap {
                 gap.category.as_str()
             ),
             Self::IncompleteUsage => "incomplete_usage".to_owned(),
+            Self::HistoricalPricelistVersionUnknown => {
+                "historical_pricelist_version_unknown".to_owned()
+            }
         }
     }
 }
@@ -512,9 +516,15 @@ pub fn price_record(
     pricelist: Option<&PricelistRegistry>,
 ) -> RecordPricing {
     if native_cost_usd.is_some() || native_lo_cost_usd.is_some() {
-        let basis = native_cost_basis
-            .and_then(CostBasisKey::parse)
-            .unwrap_or(CostBasisKey::Unknown);
+        let parsed_basis = native_cost_basis.and_then(CostBasisKey::parse);
+        let (basis, gaps) = match parsed_basis {
+            Some(CostBasisKey::PricelistRecomputed) => (
+                CostBasisKey::Unknown,
+                vec![PricingGap::HistoricalPricelistVersionUnknown],
+            ),
+            Some(other) => (other, Vec::new()),
+            None => (CostBasisKey::Unknown, Vec::new()),
+        };
         let lo = native_lo_cost_usd.or(native_cost_usd).unwrap_or(0.0);
         return RecordPricing {
             outcome: RecordCostOutcome::Native {
@@ -524,7 +534,7 @@ pub fn price_record(
                     exact: native_cost_usd,
                 },
             },
-            gaps: Vec::new(),
+            gaps,
         };
     }
 

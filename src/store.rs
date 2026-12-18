@@ -2078,7 +2078,8 @@ impl TelemetryDb {
                             unpriced_missing_rates.insert(missing);
                         }
                         PricingGap::IncompleteUsage => saw_incomplete_usage = true,
-                        PricingGap::UnregisteredOrUnknownModel => {}
+                        PricingGap::UnregisteredOrUnknownModel
+                        | PricingGap::HistoricalPricelistVersionUnknown => {}
                     }
                 }
                 unpriced_missing_timestamp_requests += u64::from(saw_missing_timestamp);

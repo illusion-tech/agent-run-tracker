@@ -54,7 +54,44 @@ pub struct PricelistRegistry {
     currency: String,
     unit: String,
     note: String,
+    #[serde(deserialize_with = "deserialize_unique_models")]
     models: BTreeMap<String, Vec<PriceEntry>>,
+}
+
+fn deserialize_unique_models<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Vec<PriceEntry>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueModelsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueModelsVisitor {
+        type Value = BTreeMap<String, Vec<PriceEntry>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map from canonical model ID to price timeline without duplicate keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some(key) = access.next_key::<String>()? {
+                if map.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate model key `{key}` in pricelist"
+                    )));
+                }
+                let entries = access.next_value::<Vec<PriceEntry>>()?;
+                map.insert(key, entries);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueModelsVisitor)
 }
 
 impl PricelistRegistry {
@@ -258,7 +295,14 @@ fn valid_https_url(url: &str) -> bool {
         return false;
     }
     let host = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some((host, port))
+            if !port.is_empty()
+                && !port.starts_with('0')
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok() =>
+        {
+            host
+        }
         Some(_) => return false,
         None => authority,
     };

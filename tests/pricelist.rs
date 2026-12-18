@@ -1881,3 +1881,442 @@ fn mixed_cost_json_emits_explicit_null_top_level_amounts_across_reports() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn historical_unversioned_pricelist_recomputed_isolates_from_current_pricelist() {
+    let root = temp("p2_hist_unversioned_pl");
+    let r_hist = run(52);
+    let r_curr = run(53);
+    let r_hist_cmp = run(59);
+    let r_curr_cmp = run(60);
+    let t_same = task(320);
+    let t_a = task(321);
+    let t_b = task(322);
+
+    append(
+        &root,
+        "demo",
+        &r_hist,
+        &[
+            started(&r_hist),
+            linked(&r_hist, &t_same),
+            ended_event(&r_hist, RunStatus::Succeeded, 100),
+            req_event(
+                &r_hist,
+                1,
+                ANTIGRAVITY_TRANSCRIPT,
+                "gemini-4-neon",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                Some((0.25, CostBasis::PricelistRecomputed)),
+            ),
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_curr,
+        &[
+            started(&r_curr),
+            linked(&r_curr, &t_same),
+            ended_event(&r_curr, RunStatus::Succeeded, 100),
+            req_event(
+                &r_curr,
+                1,
+                CLAUDE_TRANSCRIPT,
+                "claude-opus-5-5",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    uncached_input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                None,
+            ),
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_hist_cmp,
+        &[
+            started(&r_hist_cmp),
+            linked(&r_hist_cmp, &t_a),
+            ended_event(&r_hist_cmp, RunStatus::Succeeded, 100),
+            req_event(
+                &r_hist_cmp,
+                1,
+                ANTIGRAVITY_TRANSCRIPT,
+                "gemini-4-neon",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                Some((0.25, CostBasis::PricelistRecomputed)),
+            ),
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_curr_cmp,
+        &[
+            started(&r_curr_cmp),
+            linked(&r_curr_cmp, &t_b),
+            ended_event(&r_curr_cmp, RunStatus::Succeeded, 100),
+            req_event(
+                &r_curr_cmp,
+                1,
+                CLAUDE_TRANSCRIPT,
+                "claude-opus-5-5",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    uncached_input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                None,
+            ),
+        ],
+    )
+    .unwrap();
+
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let dir = repo_dir(&root, "demo");
+    let cohort_json = json!({
+        "schema_version": 1,
+        "scope": {
+            "dataset": "demo",
+            "study": "s",
+            "snapshot": "s1",
+            "task_family": "demo",
+            "difficulty": "standard",
+            "clock": "utc",
+            "start_ms": 0,
+            "end_exclusive_ms": 2_000_000_000_000_i64,
+            "cutoff_ms": 2_000_000_000_000_i64
+        },
+        "groups": [
+            {"id": "g_hist", "token_basis": "tokens-v1", "acceptance_rule": "pr_merged", "strategy": [{"role": "implementation"}]},
+            {"id": "g_curr", "token_basis": "tokens-v1", "acceptance_rule": "pr_merged", "strategy": [{"role": "implementation"}]}
+        ],
+        "members": [
+            {"task_id": t_a, "group": "g_hist", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d1", "first": "pass", "first_at_ms": 100, "first_ref": "f1"},
+            {"task_id": t_b, "group": "g_curr", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d2", "first": "pass", "first_at_ms": 100, "first_ref": "f2"}
+        ]
+    });
+    let cohort = Cohort::parse(
+        cohort_json.to_string().as_bytes(),
+        "demo",
+        "gh:illusion-tech/demo",
+    )
+    .unwrap();
+    let cmp = db.compare_repo_dir(&dir, cohort).unwrap();
+
+    let sum = db.task_summary(&t_same).unwrap();
+    assert_eq!(sum.cost_basis, Some(ReportedCostBasis::Mixed));
+    assert_eq!(sum.pricelist_versions, vec!["2026-12-18"]);
+    assert!(
+        sum.pricing_gaps
+            .contains(&"historical_pricelist_version_unknown".to_owned()),
+        "{:?}",
+        sum.pricing_gaps
+    );
+    assert!(
+        (sum.cost_by_basis[&CostBasisKey::Unknown]
+            .observed_estimated_cost_usd
+            .unwrap()
+            - 0.25)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (sum.cost_by_basis[&CostBasisKey::PricelistRecomputed]
+            .observed_estimated_cost_usd
+            .unwrap()
+            - 0.014)
+            .abs()
+            < 1e-12
+    );
+    assert!(cmp.warnings.contains("cost_basis_mismatch"));
+    assert_eq!(
+        cmp.all.included.cost.cost_basis,
+        Some(ReportedCostBasis::Mixed)
+    );
+    assert!(
+        cmp.all
+            .included
+            .cost
+            .pricing_gaps
+            .contains(&"historical_pricelist_version_unknown".to_owned()),
+        "{:?}",
+        cmp.all.included.cost.pricing_gaps
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compare_preserves_cost_coverage_warnings_across_different_token_bases() {
+    let root = temp("p2_compare_cost_warnings");
+    let r_parent = run(54);
+    let r_child = run(55);
+    let r_other = run(56);
+    let t_a = task(323);
+    let t_b = task(324);
+
+    let mut tree_ev = reading(&r_parent, "tree", 10, 500, 100);
+    if let EventPayload::RequestCompleted {
+        ref mut cost_usd,
+        ref mut cost_basis,
+        ref mut provenance,
+        ..
+    } = tree_ev.payload
+    {
+        provenance.scope = MetricScope::RunTree;
+        *cost_usd = Some(0.10);
+        *cost_basis = Some(CostBasis::SdkEstimated);
+    }
+
+    append(
+        &root,
+        "demo",
+        &r_parent,
+        &[
+            started(&r_parent),
+            linked(&r_parent, &t_a),
+            ended_event(&r_parent, RunStatus::Succeeded, 100),
+            tree_ev,
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_child,
+        &[
+            started_under(&r_child, Some(&r_parent)),
+            linked(&r_child, &t_a),
+            ended_event(&r_child, RunStatus::Succeeded, 100),
+            req_event(
+                &r_child,
+                1,
+                ANTIGRAVITY_TRANSCRIPT,
+                "gemini-4-neon",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                Some((0.04, CostBasis::SdkEstimated)),
+            ),
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_other,
+        &[
+            started(&r_other),
+            linked(&r_other, &t_b),
+            ended_event(&r_other, RunStatus::Succeeded, 100),
+            req_event(
+                &r_other,
+                1,
+                ANTIGRAVITY_TRANSCRIPT,
+                "gemini-4-neon",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                Some((0.02, CostBasis::SdkEstimated)),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let cohort_json = json!({
+        "schema_version": 1,
+        "scope": {
+            "dataset": "demo",
+            "study": "s",
+            "snapshot": "s1",
+            "task_family": "demo",
+            "difficulty": "standard",
+            "clock": "utc",
+            "start_ms": 0,
+            "end_exclusive_ms": 2_000_000_000_000_i64,
+            "cutoff_ms": 2_000_000_000_000_i64
+        },
+        "groups": [
+            {"id": "g_v1", "token_basis": "tokens-v1", "acceptance_rule": "pr_merged", "strategy": [{"role": "implementation"}]},
+            {"id": "g_v2", "token_basis": "tokens-v2", "acceptance_rule": "pr_merged", "strategy": [{"role": "implementation"}]}
+        ],
+        "members": [
+            {"task_id": t_a, "group": "g_v1", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d1", "first": "pass", "first_at_ms": 100, "first_ref": "f1"},
+            {"task_id": t_b, "group": "g_v2", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d2", "first": "pass", "first_at_ms": 100, "first_ref": "f2"}
+        ]
+    });
+    let cohort = Cohort::parse(
+        cohort_json.to_string().as_bytes(),
+        "demo",
+        "gh:illusion-tech/demo",
+    )
+    .unwrap();
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let cmp = db
+        .compare_repo_dir(&repo_dir(&root, "demo"), cohort)
+        .unwrap();
+
+    assert!(cmp.warnings.contains("token_basis_mismatch"));
+    assert!(
+        cmp.all.warnings.contains("partial_subtree_coverage"),
+        "{:?}",
+        cmp.all.warnings
+    );
+    assert!(!cmp.all.warnings.contains("usage_incomplete"));
+    assert_eq!(cmp.all.included.cost.estimated_cost_usd, None);
+    let obs = cmp.all.included.cost.observed_estimated_cost_usd.unwrap();
+    assert!((obs - 0.12).abs() < 1e-8, "observed={obs}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn report_runs_text_renders_pricing_gaps_and_pricelist_details() {
+    let root = temp("p2_report_runs_text");
+    let r_minimax = run(57);
+    let r_claude = run(58);
+    let t = task(325);
+
+    append(
+        &root,
+        "demo",
+        &r_minimax,
+        &[
+            started(&r_minimax),
+            linked(&r_minimax, &t),
+            ended_event(&r_minimax, RunStatus::Succeeded, 100),
+            req_event(
+                &r_minimax,
+                1,
+                MCODE_SESSION,
+                "MiniMax-M4",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    cache_write_input_tokens: Some(80),
+                    ..NormalizedUsage::default()
+                },
+                None,
+            ),
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_claude,
+        &[
+            started(&r_claude),
+            linked(&r_claude, &t),
+            ended_event(&r_claude, RunStatus::Succeeded, 100),
+            req_event(
+                &r_claude,
+                1,
+                CLAUDE_TRANSCRIPT,
+                "claude-opus-5-5",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    uncached_input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                None,
+            ),
+        ],
+    )
+    .unwrap();
+
+    for mode_flag in ["--pretty", "--compact"] {
+        let gap_out = Command::new(art_bin())
+            .args([
+                "--data-repo",
+                root.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "report",
+                "runs",
+                &t,
+                "--run",
+                &r_minimax,
+                mode_flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            gap_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&gap_out.stderr)
+        );
+        let gap_text = String::from_utf8_lossy(&gap_out.stdout);
+        assert!(
+            gap_text.contains("missing_rate:minimax/MiniMax-M4@2026-12-03:cache_write"),
+            "{mode_flag}: {gap_text}"
+        );
+
+        let pl_out = Command::new(art_bin())
+            .args([
+                "--data-repo",
+                root.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "report",
+                "runs",
+                &t,
+                "--run",
+                &r_claude,
+                mode_flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            pl_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pl_out.stderr)
+        );
+        let pl_text = String::from_utf8_lossy(&pl_out.stdout);
+        assert!(
+            pl_text.contains("2026-12-03")
+                && pl_text.contains("2026-12-18")
+                && pl_text.contains(agent_run_registry::VERSION),
+            "{mode_flag}: {pl_text}"
+        );
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}

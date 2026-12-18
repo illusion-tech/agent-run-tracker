@@ -448,7 +448,7 @@ impl TelemetryDb {
                     let gap_codes: Vec<String> = priced.gaps.iter().map(PricingGap::code).collect();
                     match priced.outcome {
                         RecordCostOutcome::Native { basis, scalar } => (
-                            Cost::stated(basis, scalar.lo, scalar.exact),
+                            Cost::stated(basis, scalar.lo, scalar.exact).with_gaps(gap_codes),
                             priced.gaps,
                             Some(basis),
                         ),

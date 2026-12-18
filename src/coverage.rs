@@ -785,6 +785,7 @@ pub(crate) struct Coverage<'a> {
     pub cost: Option<Cost>,
     pub api: Option<ApiDuration>,
     pub warnings: Vec<String>,
+    pub cost_warnings: Vec<String>,
 }
 
 /// The value of one Run tree; `None` where no record states the measure.
@@ -912,6 +913,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     // Children before parents: the value of each Run tree.
     let mut subtree: HashMap<&str, Subtree> = HashMap::new();
     let mut warnings = Vec::new();
+    let mut cost_warnings = Vec::new();
     for &id in order.iter().rev() {
         let records = usage_of(id);
         let children = tree_children.get(id).map_or(&[][..], Vec::as_slice);
@@ -926,7 +928,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         let mut value = weigh(id, tokens.own, tokens.tree, child_tokens, &mut warnings);
 
         let cost = records.describe(COST);
-        let mut cost = weigh(id, cost.own, cost.tree, child_cost, &mut Vec::new());
+        let mut cost = weigh(id, cost.own, cost.tree, child_cost, &mut cost_warnings);
 
         // A Run that declares missing usage records leaves every measure
         // of its tree unknown, whatever its records state.
@@ -941,6 +943,9 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
             .unwrap_or_default();
         if cost.as_mut().is_some_and(withdraw_cost) {
             conflicts.push("estimated_cost_usd");
+            cost_warnings.push(format!(
+                "coverage_bounds_conflict: run `{id}` 的完整值低于已证明的下界（estimated_cost_usd），这些字段的完整值未知"
+            ));
         }
         if !conflicts.is_empty() {
             warnings.push(format!(
@@ -995,6 +1000,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         cost: cost.filter(Cost::is_priced),
         api,
         warnings,
+        cost_warnings,
     }
 }
 
