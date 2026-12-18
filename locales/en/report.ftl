@@ -181,6 +181,7 @@ warning-truncated = Only some API timing alternatives were compared. The observe
 warning-zero = No per-request records were observed. The request count and individual latencies are unknown.
 warning-partial = Run { $id } may overlap descendants. Totals are unknown. The observed value uses the greater lower bound.
 warning-bounds = Run { $id } falls below the proven lower bound ({ $fields }). These totals are unknown.
+warning-counter-conflict = A counter increment conflicts with its component counts. Exact totals are unknown for { $fields }.
 warning-retired = Run { $id } excludes { $count } records from retired source { $source }. Run and tree totals are unknown. Reimport from the original transcript.
 conflict-time = run_id={ $id } reported_ms={ $reported } interval_ms={ $interval }
 compare-gaps = id={ $id } { $gaps }

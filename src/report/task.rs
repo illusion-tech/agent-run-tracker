@@ -137,6 +137,13 @@ impl Text {
             ("partial_subtree_coverage", Some((id, _))) => {
                 msg!(self.lang, "warning-partial", id = field(id))
             }
+            ("usage_field_conflict", _) => {
+                msg!(
+                    self.lang,
+                    "warning-counter-conflict",
+                    fields = field(detail)
+                )
+            }
             ("coverage_bounds_conflict", Some((id, rest))) => {
                 let Some((fields, _)) = rest.split_once('（').and_then(|(_, s)| s.split_once('）'))
                 else {

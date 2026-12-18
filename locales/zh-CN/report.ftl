@@ -148,6 +148,7 @@ warning-truncated = API 耗时的可选计法过多，仅比较了其中一部�
 warning-zero = 未观测到逐请求记录，实际请求数与单次延迟未知。
 warning-partial = Run { $id } 的 run_tree 记录可能与后代记录重叠，完整值未知，观测值取较大的下界。
 warning-bounds = Run { $id } 的完整值低于已证明的下界（{ $fields }），这些字段的完整值未知。
+warning-counter-conflict = 累计计数器的分段增量与子项用量冲突，以下字段的精确值未知（{ $fields }）。
 warning-retired = Run { $id } 已排除退役来源 { $source } 的 { $count } 条记录，Run 及其所在树的完整值未知。可从原始转录重新采集。
 conflict-time = Run { $id } 记录耗时 { $reported } ms，区间耗时 { $interval } ms
 compare-gaps = 方案 { $id }  ·  { $gaps }

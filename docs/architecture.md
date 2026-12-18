@@ -740,11 +740,25 @@ still limits the first increment, and a tie alone cannot resolve a conflict,
 a possible hidden increment or unavailable context.
 
 Task and Breakdown apply this proof to direct snapshots that no ancestor
-summary can cover. They count the other increments of that field separately
-and compare the resulting stream bound with the sum of the projected
-bounds. Taking the larger preserves subset evidence such as reasoning
-without counting it twice. Any unresolved growth still prevents an exact
-sum. A stream counted jointly contributes its tokens once to the Task.
+summary can cover. They keep the cumulative endpoint of each proven
+increment. A snapshot that discloses both output and reasoning separates
+growth through those two values from growth after them. In each interval
+take the larger of the Task's proven output and reasoning amounts, then
+add the disjoint intervals. Without a common boundary the two amounts
+may overlap. The same test applies separately to each input subset, since
+cache reads and writes may overlap.
+
+For example, after a shared reading of 2 output and 0 reasoning tokens,
+a reading of 3 reasoning tokens with no output proves at least 5 output
+tokens in all. If the first reading already included 1 reasoning token,
+the lower bound is 4. If the whole counter grows by 1 while its subset
+provably grows by 2, the Task reports `usage_field_conflict` and withholds
+the affected exact total. Surplus output in another interval cannot
+resolve that conflict.
+
+Keep the stronger of the interval bound and the original projected lower
+bound. Any unresolved growth still prevents an exact sum. A stream counted
+jointly contributes its tokens once to the Task.
 The original Run shares, model observations, link bindings and
 `ambiguous_counter_order` diagnostics stay intact. A snapshot's model
 does not acquire the joint usage.

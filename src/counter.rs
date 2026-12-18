@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::NormalizedUsage;
 pub use crate::usage::FIELDS;
-use crate::usage::{Bounds, OUTPUT, REASONING, usage_of};
+use crate::usage::{
+    Bounds, CACHE_READ, CACHE_WRITE, FIELD_NAMES, INPUT, OUTPUT, REASONING, UNCACHED, usage_of,
+};
 
 /// One cumulative reading of a counter stream.
 #[derive(Clone, Copy, Debug)]
@@ -185,79 +187,177 @@ pub(crate) fn initial_output(
     Some((output, reasoning))
 }
 
+/// The growth a Task can prove for one field. Keep the cumulative endpoints
+/// even for a field with no ties, since it can constrain a shared increment.
+struct FieldGrowth {
+    steps: BTreeMap<u64, u64>,
+    joint: Option<Bound>,
+}
+
+impl FieldGrowth {
+    fn between(&self, from: u64, to: u64) -> u64 {
+        use std::ops::Bound::{Excluded, Included};
+
+        self.steps
+            .range((Excluded(from), Included(to)))
+            .map(|(_, n)| n)
+            .sum()
+    }
+}
+
+fn field_growth(
+    readings: &[Reading<'_>],
+    selected: &[Option<Bounds>],
+    field: usize,
+    shares: &mut [Share],
+) -> FieldGrowth {
+    let mut steps = BTreeMap::new();
+    // Omission flags belong to one field. Hidden input growth says
+    // nothing about the visibility of an output increment.
+    shares.fill(Share::default());
+    let mut ties = Vec::new();
+    attribute_field(readings, field, shares, hidden_growth, |amount, group| {
+        if group.candidates.iter().all(|&i| selected[i].is_some()) {
+            ties.push((group.value, amount, group.candidates.clone()));
+        }
+    });
+
+    let mut sum = 0;
+    let mut counted = vec![false; readings.len()];
+    for (value, amount, ids) in ties {
+        // A Run omitting the field inside the growth window could
+        // also own part of this increment.
+        if ids.iter().any(|&i| shares[i].undisclosed_growth) {
+            continue;
+        }
+        steps.insert(value, amount);
+        sum += amount;
+        for i in ids {
+            counted[i] = true;
+        }
+    }
+    let shared = sum > 0;
+    let mut exact = true;
+    for (i, bounds) in selected.iter().enumerate() {
+        let Some(bounds) = bounds else { continue };
+        if counted[i] {
+            continue;
+        }
+        // Keep the original growth of unambiguous groups too. The
+        // projected lower bound may already include a different field.
+        let Some(raw) = shares[i].fields[field] else {
+            continue;
+        };
+        if raw.lo > 0
+            && let Some(value) = get(readings[i].usage, field)
+        {
+            steps.insert(value, raw.lo);
+        }
+        if let Some(n) = bounds.exact[field] {
+            sum += n;
+            continue;
+        }
+        // An omission outside all growth windows contributes zero
+        // even if a subset was attributed to this record. An actual
+        // reading whose exact value was withdrawn stays uncertain.
+        sum += raw.lo;
+        if get(readings[i].usage, field).is_some() || raw != Bound::exact(0) {
+            exact = false;
+        }
+    }
+    FieldGrowth {
+        steps,
+        joint: shared.then_some(Bound {
+            lo: sum,
+            hi: exact.then_some(sum),
+        }),
+    }
+}
+
+/// A reading that discloses both counters separates earlier growth of
+/// *both* fields from later growth. Between two such readings the subset
+/// may overlap the whole. Across that boundary the contributions add.
+fn subset_bound(
+    readings: &[Reading<'_>],
+    growth: &[FieldGrowth; FIELDS],
+    whole: usize,
+    part: usize,
+) -> (u64, bool) {
+    let boundaries: BTreeSet<_> = readings
+        .iter()
+        .filter_map(|r| Some((get(r.usage, whole)?, get(r.usage, part)?)))
+        .collect();
+    let (mut before, mut subset_before) = (0, 0);
+    let mut lower = 0;
+    let mut conflict = false;
+    for (value, subset) in boundaries {
+        if subset < subset_before {
+            // The two counters cannot both be monotone. Do not split at
+            // incompatible boundaries or count an increment twice.
+            return (0, true);
+        }
+        let own = growth[whole].between(before, value);
+        let included = growth[part].between(subset_before, subset);
+        // Check the stream's actual increments even if the Task cannot
+        // claim the whole subset. Only selected growth raises its bound.
+        if own > 0 || included > 0 {
+            conflict |= subset - subset_before > value - before;
+        }
+        lower += own.max(included);
+        (before, subset_before) = (value, subset);
+    }
+    // A later reading can omit the whole, leaving no upper bound.
+    lower += growth[whole]
+        .between(before, u64::MAX)
+        .max(growth[part].between(subset_before, u64::MAX));
+    (lower, conflict)
+}
+
 /// The selected direct records of a single stream, counted together.
 /// `None` in the selection excludes an observation from the sum, never
 /// from the ordering, growth windows or search for potential owners.
-pub(crate) fn joint_usage(readings: &[Reading<'_>], selected: &[Option<Bounds>]) -> Option<Bounds> {
+pub(crate) fn joint_usage(
+    readings: &[Reading<'_>],
+    selected: &[Option<Bounds>],
+) -> Option<(Bounds, Vec<&'static str>)> {
     let mut total = selected
         .iter()
         .flatten()
         .copied()
         .reduce(|a, b| a.add(&b))?;
-    let mut joined = false;
     let mut shares = vec![Share::default(); readings.len()];
-    for field in 0..FIELDS {
-        // Omission flags belong to one field. Hidden input growth says
-        // nothing about the visibility of an output increment.
-        shares.fill(Share::default());
-        let mut ties = Vec::new();
-        attribute_field(
-            readings,
-            field,
-            &mut shares,
-            hidden_growth,
-            |amount, ids| {
-                if ids.iter().all(|&i| selected[i].is_some()) {
-                    ties.push((amount, ids.to_vec()));
-                }
-            },
-        );
-
-        if ties.is_empty() {
-            continue;
-        }
-        let mut sum = 0;
-        let mut counted = vec![false; readings.len()];
-        for (amount, ids) in ties {
-            // A Run omitting the field inside the growth window could
-            // also own part of this increment.
-            if ids.iter().any(|&i| shares[i].undisclosed_growth) {
-                continue;
-            }
-            sum += amount;
-            for i in ids {
-                counted[i] = true;
-            }
-        }
-        if sum == 0 {
-            continue;
-        }
-        joined = true;
-        // A subset can raise the lower bound of a different record in
-        // this stream. Compare the two proofs over the whole stream.
-        let mut exact = true;
-        for (i, bounds) in selected.iter().enumerate() {
-            let Some(bounds) = bounds else { continue };
-            if counted[i] {
-                continue;
-            }
-            if let Some(n) = bounds.exact[field] {
-                sum += n;
-                continue;
-            }
-            let raw = shares[i].fields[field]?;
-            // An omission outside all growth windows contributes zero
-            // even if a subset was attributed to this record. An actual
-            // reading whose exact value was withdrawn stays uncertain.
-            sum += raw.lo;
-            if get(readings[i].usage, field).is_some() || raw != Bound::exact(0) {
-                exact = false;
-            }
-        }
-        total.lower[field] = total.lower[field].max(Some(sum));
-        total.exact[field] = exact.then_some(sum);
+    let growth: [_; FIELDS] =
+        std::array::from_fn(|field| field_growth(readings, selected, field, &mut shares));
+    if growth.iter().all(|g| g.joint.is_none()) {
+        return None;
     }
-    joined.then(|| total.close(crate::usage::Semantics::ANY).0)
+    for (field, g) in growth.iter().enumerate() {
+        if let Some(bound) = g.joint {
+            total.lower[field] = total.lower[field].max(Some(bound.lo));
+            total.exact[field] = bound.exact_value();
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    for (whole, part) in [
+        (OUTPUT, REASONING),
+        (INPUT, UNCACHED),
+        (INPUT, CACHE_READ),
+        (INPUT, CACHE_WRITE),
+    ] {
+        if growth[whole].joint.is_none() && growth[part].joint.is_none() {
+            continue;
+        }
+        let (lower, conflict) = subset_bound(readings, &growth, whole, part);
+        total.lower[whole] = total.lower[whole].max(Some(lower));
+        if conflict {
+            total.exact[whole] = None;
+            conflicts.push(FIELD_NAMES[whole]);
+        }
+    }
+    let (bounds, withdrawn) = total.close(crate::usage::Semantics::ANY);
+    conflicts.extend(withdrawn);
+    Some((bounds, conflicts))
 }
 
 /// How readings that omit a field are attributed; see [`hidden_growth`].
@@ -294,7 +394,7 @@ fn attribute_field(
     field: usize,
     shares: &mut [Share],
     hidden: Hidden,
-    mut joint: impl FnMut(u64, &[usize]),
+    mut joint: impl FnMut(u64, &Group),
 ) {
     let mut by_value: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (idx, reading) in readings.iter().enumerate() {
@@ -398,7 +498,7 @@ fn attribute_field(
             );
         } else {
             if let Some(amount) = growth(g, g).exact_value().filter(|&n| n > 0) {
-                joint(amount, &group.candidates);
+                joint(amount, group);
             }
             for &idx in &group.candidates {
                 shares[idx].ambiguous_order = true;
