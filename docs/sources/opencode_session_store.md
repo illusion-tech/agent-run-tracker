@@ -205,9 +205,11 @@ nothing.
   calls and publishes none of it at request grain ([Compaction](#compaction)).
   A Run with OpenCode requests therefore has the coverage gap
   `transcript_unrecorded_calls`, as a Run of a session transcript, of
-  MiniMax Code or of ZCode: each request that the store names keeps its
-  exact output usage and latency, while the Run's exact totals stay
-  unknown and the observed usage is their lower bound.
+  MiniMax Code or of ZCode: each request that the store names keeps the
+  exact usage and latency **its own evidence states** — the total output
+  where both components are present ([Usage](#usage)), the latency where
+  `time.streamed` is present ([Timing](#timing)) — while the Run's exact
+  totals stay unknown and the observed usage is their lower bound.
 
 ## Compaction
 
