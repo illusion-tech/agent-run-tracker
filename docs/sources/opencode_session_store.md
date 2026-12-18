@@ -1,4 +1,4 @@
-# `opencode_session_store` (`src/adapters/opencode.rs`, `adapter_version = "opencode-session-store-0.2"`)
+# `opencode_session_store` (`src/adapters/opencode.rs`, `adapter_version = "opencode-session-store-0.1"`)
 The source is `opencode_session_store`: the session store that OpenCode
 keeps on the local machine. It is designed in #78, whose measurement and
 design are revised by the source review of PR #79 against OpenCode v2.5.1.
@@ -16,7 +16,7 @@ the engine split them out:
 | Table | One row is | Columns read |
 | --- | --- | --- |
 | `session_v2` | one session | `id`, `parent_id`, `fork_session_id`, `fork_boundary`, `version` |
-| `session_message` | one message of a session | `id`, `type`, `seq`, `data`, of its `model.id`, `finish`, `status`, `error.type`, `tokens` and `time` |
+| `session_message` | one message of a session | `id`, `type`, `seq`, `data`, of its `model.id`, `finish`, `error.type`, `tokens` and `time` |
 | `session_part` | one part of a message, when the session writes parts in rows | `message_id`, `type`, `data`, of its tool `id`, `name`, `state.status`, `state.error.type` and `time` |
 
 Times are milliseconds since the Unix epoch. Prompts, message text, tool
@@ -98,9 +98,7 @@ nothing.
 | assistant message without `finish` | A request still running, or one the engine never settled: pending while the session may still grow, and under `--finalize` published with status `incomplete`, the gap `missing_request_end` and its start time only (Ranges). |
 | assistant message with `tokens` | The usage below. |
 | assistant message whose `tokens` counts are all zero or absent | Unknown usage (`gap_reason = "missing_usage"`): the engine writes zero for every count a provider left out (`SessionUsage.tokens`), which states nothing. |
-| `compaction` message with `status` `completed` or `failed` | One request, the request of the context compaction itself: the engine sends a model request to write the summary and stores its own `tokens` and `cost` on the message (`CompactionUsage`, OpenCode). Same identity, usage and cost rules as a reply. `status` `completed` is `succeeded`; `failed` with `error.type` `aborted` is `aborted`, any other `failed` is `failed`. A `failed` compaction states no `model`, so its `raw_model_id` is the unknown marker and preview counts it unattributed. Its `time` holds only `created`, so the record states no end and no latency, with the gap `missing_timestamp`. |
-| `compaction` message with `status` `running` | A request still in flight: pending while the session may still grow, and under `--finalize` published with status `incomplete`, the gap `missing_request_end` and its start time only (Ranges). |
-| `compaction` message with a `status` the contract does not name | A request with status `incomplete` and the gap `unknown_request_status`. The engine states `running`, `completed` and `failed`; no measured message is such. |
+| `compaction` message of any `status` | Not read as a request: the message is an operation's evidence, not a call's ([Compaction](#compaction)). |
 | `tool` item, inline or in `session_part` | One tool call, keyed by its call ID, which is also `native_event_id` and `native_item_id`; `request_id` is the entity of the request of its message. `time.created` and `time.completed` are its start and end (`Timing`). `tool_name` as written, `attempt_count = 1`, since the engine writes no retry of a call. |
 | `tool` item with `state.status` `completed` | A call with status `succeeded`. |
 | `tool` item with `state.status` `error` and `state.error.type` `aborted` | A call with status `cancelled`. |
@@ -118,8 +116,7 @@ nothing.
   (`record_owned_by_other_run`). Records with the same identity and the same
   content are one record; different content under one identity fails before
   writes with `conflicting_record`.
-- **Usage**: only the output side of a request is published, of a reply and
-  of a compaction alike. The engine stores
+- **Usage**: only the output side of a reply is published. The engine stores
   `tokens.output` as the **visible** output, the total minus the reasoning,
   and `tokens.reasoning` beside it (`SessionUsage.tokens` of OpenCode v2.5.1
   takes `Usage.visibleOutputTokens`). The two are disjoint components of the
@@ -166,10 +163,7 @@ nothing.
   (Completion). A message without `time.streamed` publishes no end and no
   latency, with the gap `missing_timestamp`. A tool call keeps its own span,
   `time.created` to `time.completed`, which starts when the engine issued
-  the call and includes a wait for a free execution slot. A compaction states
-  no end at all: its `time` holds only `created` (`SessionMessage.Compaction`),
-  so its record keeps the start and publishes no end and no latency, with the
-  gap `missing_timestamp`.
+  the call and includes a wait for a free execution slot.
 - **Tool category**: the built-in tools record by name as for ZCode: `shell`
   is `shell_exec`, `read` is `file_read`, `write`, `edit` and `patch` are
   `file_write`, `grep`, `glob` and `list` are `search`, `webfetch` and
@@ -202,21 +196,75 @@ nothing.
   session rollups alone (`SessionEvent.UsageRecorded`, `source` `title`,
   `generate` and their kin): no row names them, so no request record can,
   and their usage is part of the Run's unrecorded total — one reason the
-  `session_v2` rollups exceed the sums of the message rows. A Run with
-  OpenCode requests therefore has the coverage gap
+  `session_v2` rollups exceed the sums of the message rows. A compaction
+  message holds the cumulative usage of an operation of zero to several
+  calls and publishes none of it at request grain ([Compaction](#compaction)).
+  A Run with OpenCode requests therefore has the coverage gap
   `transcript_unrecorded_calls`, as a Run of a session transcript, of
   MiniMax Code or of ZCode: each request that the store names keeps its
   exact output usage and latency, while the Run's exact totals stay
   unknown and are lower bounds.
+
+## Compaction
+
+A compaction is an operation, and its message is an operation's evidence:
+the cumulative `tokens` and `cost` of the calls it made, the status of the
+operation, the model the summary was applied with and the time the engine
+started the operation. It is not call evidence, and the official flows
+show one operation holding any number of calls:
+
+- a hook can supply the summary with **no call at all**: the official test
+  completes a compaction whose request list is empty;
+- a first summary that misses the template is followed by a **nudge
+  request**, and the message keeps the cumulative usage of both calls;
+- a summary generated on **another model** can be held and applied later:
+  the official cross-model test shows one call made by the old model while
+  the completed message is written with the current `model`.
+
+What the projection does about it:
+
+- **No request record.** A request record claims one model call. Zero, one
+  and several calls are indistinguishable in the store, so a record would
+  raise the request lower bound the Run reports in the case that made none,
+  and `transcript_unrecorded_calls` cannot retract a record already
+  written. Only independent call evidence generates a single model
+  request; the store keeps none.
+- **Call count, per-call status and the split of the usage stay
+  unknown.** The cumulative usage is not published at request grain: it is
+  part of the Run's unrecorded totals. Filtering on whether the message
+  holds `tokens` does not help: it separates the hook case from the rest,
+  not one call from two.
+- **The model and the time are the operation's.** `model` may name a model
+  that generated none of the usage (the held-summary case), and
+  `time.created` is when the engine started the operation, which can
+  follow the generation a held summary already finished. Neither is a
+  request's model or start, and neither is published.
+
+Recording the cumulative usage itself needs a record kind that states an
+operation rather than a call. Until an additive event type or per-call
+evidence arrives — Claude Code transcripts have the latter, which is why
+their compaction import reads each `api-request` — a compaction stays
+unrecorded. A `running` compaction is not pending either: it holds no
+records to publish.
+
+**Adapter version**: a record keeps the adapter version of the rules that
+wrote it, and a record whose shape is unchanged keeps its version with no
+migration. This source writes `opencode-session-store-0.1`; compaction
+writes no records, so the source has no second version. A future
+operation-level record kind would carry its own, and the data repository's
+readers and validator upgrade before such records are shared.
 
 ## Measured coverage
 
 The contract rests on the store of one Windows x64 machine, read on
 2026-12-18 and 2026-12-19 with OpenCode 2.6.4 (sessions written by 2.0.15
 to 2.6.4). The store is live and grows while it is read; the counts are the
-reads. The compaction rules rest on the official message model
-(`SessionMessage.Compaction`), not on a measured compaction: no read has
-caught one yet.
+reads. The compaction rules rest on the official message model and flows
+(`SessionMessage.Compaction`, `SessionCompaction`), not on a measured
+compaction: no read has caught one yet. The 2.6.4 schema adds
+`credentialID` to the assistant and compaction messages and six tables
+beside the three the adapter reads; none is read, and no table holds usage
+beside `session_message`.
 
 | Measure | Count |
 | --- | ---: |
@@ -235,9 +283,6 @@ caught one yet.
 
 The fork rule rests on the official copy implementation
 (`projector.ts`), not on a measured fork: the measured store holds none.
-The 2.6.4 schema adds `credentialID` to the assistant and compaction
-messages and six tables beside the three the adapter reads; none is read,
-and no table holds usage beside `session_message`.
 
 ## Ranges
 
@@ -304,12 +349,12 @@ requires:
   scenarios of the official tests to publish no input field and to declare
   `input_usage_unproven`, with its stored counts in `raw_usage` only;
 - a request without `tokens` to carry `missing_usage` and no usage field;
-- a `compaction` with `status` `completed` (with its own cost and tokens) and
-  one with `status` `failed` to be requests of their own, with the same
-  usage rules as a reply and no end and no latency
-  (`missing_timestamp`), and their usage never counted as an assistant's;
-- a `compaction` with `status` `running` to publish nothing until
-  `--finalize` publishes it as `incomplete` with `missing_request_end`;
+- a `compaction` of every shape the official flows produce — one whose hook
+  supplied the summary with no call, one whose usage is the cumulative
+  total of a nudge retry, one whose summary was generated on another model
+  and one still `running` — to publish no request, no tool call and no
+  part of its usage, and to leave the Run's request counts and lower
+  bounds unchanged;
 - no `cost_usd`, no `cost_basis` and no amount in any record;
 - a call with `completed`, one with `error` and one with `error` and
   `aborted`, each with its own status, and a call without its end to carry

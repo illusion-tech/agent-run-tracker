@@ -19,7 +19,7 @@ command reference is
 | [`antigravity_transcript`](sources/antigravity_transcript.md) | `antigravity-transcript-0.2` | Google Antigravity local transcripts | `art ingest antigravity` | `--from-step` / `--to-step`, or `--since-ms` / `--until-ms` |
 | [`minimax_code_session_jsonl`](sources/minimax_code_session_jsonl.md) | `minimax-code-session-0.3` | MiniMax Code session logs | `art ingest mcode` | `--since-ms` / `--until-ms` by the creation time of each request |
 | [`zcode_session_store`](sources/zcode_session_store.md) | `zcode-session-store-0.1` | The usage tables of the ZCode session store, `db.sqlite` | `art ingest zcode` | `--since-ms` / `--until-ms` by the start of each turn |
-| [`opencode_session_store`](sources/opencode_session_store.md) | `opencode-session-store-0.2` | The sessions, messages and parts of the OpenCode session store, `opencode.db` | `art ingest opencode` | `--from-seq` / `--to-seq` by the `seq` of each message |
+| [`opencode_session_store`](sources/opencode_session_store.md) | `opencode-session-store-0.1` | The sessions, messages and parts of the OpenCode session store, `opencode.db` | `art ingest opencode` | `--from-seq` / `--to-seq` by the `seq` of each message |
 
 `art ingest inspect` takes the same command and options and previews an
 import without writing. `tests/source_pages.rs` checks the table against
