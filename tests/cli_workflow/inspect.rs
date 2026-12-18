@@ -523,12 +523,22 @@ fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(state_files.len(), 1, "one private watcher state");
+    let anchor = agent_run_tracker::identity::PublicAnchor::derive(
+        agent_run_tracker::copilot::COPILOT_SESSION,
+        "session-fixture-a",
+    )
+    .to_string();
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
     assert_eq!(
         state["committed_offset"].as_u64().unwrap(),
         first.len() as u64
     );
-    assert_eq!(state["pending_from_offset"], Value::Null);
+    assert!(
+        state["pending"]
+            .get(anchor.as_str())
+            .is_none_or(Value::is_null),
+        "no pending evidence yet, got {state}"
+    );
 
     let replay = watch(&source, run);
     assert!(replay.status.success(), "{replay:?}");
@@ -543,7 +553,9 @@ fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
     let pending_result: Value = serde_json::from_slice(&pending_run.stdout).unwrap();
     assert_eq!(pending_result["events_written"], 0);
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
-    let watermark = state["pending_from_offset"].as_u64().unwrap();
+    let watermark = state["pending"][anchor.as_str()][0]["offset"]
+        .as_u64()
+        .unwrap();
     assert!(watermark > 0 && watermark < pending.len() as u64);
     let public = fs::read_to_string(
         data_repo
@@ -561,7 +573,12 @@ fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
     let completed_result: Value = serde_json::from_slice(&completed_run.stdout).unwrap();
     assert!(completed_result["events_written"].as_u64().unwrap() > 1);
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
-    assert_eq!(state["pending_from_offset"], Value::Null);
+    assert!(
+        state["pending"]
+            .get(anchor.as_str())
+            .is_none_or(Value::is_null),
+        "the pending evidence is resolved, got {state}"
+    );
     let public = fs::read_to_string(
         data_repo
             .join("data/v1/repos/demo/runs/2026-12")
@@ -644,6 +661,300 @@ fn copilot_watcher_recovers_pending_evidence_across_rotation() {
         requests, 3,
         "the late root must close the old generation's pending chat"
     );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn copilot_watcher_keeps_pending_evidence_across_consecutive_rotations() {
+    let root = temp_dir("rotate-multi-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let dir = root.join("otel");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("otel.jsonl");
+
+    // A span line of one generation. Every span belongs to the same session.
+    let line = |trace: &str,
+                span_id: &str,
+                parent: Option<&str>,
+                name: &str,
+                op: &str,
+                attrs: &str| {
+        let parent = parent
+            .map(|value| format!(r#""parentSpanId":"{value}","#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"span","traceId":"{trace}","spanId":"{span_id}",{parent}"name":"{name}","kind":0,"startTime":[100,0],"endTime":[101,0],"attributes":{{"gen_ai.operation.name":"{op}","gen_ai.conversation.id":"session-rotate-fixture"{attrs}}},"status":{{"code":0}},"resource":{{"attributes":{{"service.name":"github-copilot","service.version":"1.0.126-4"}}}},"instrumentationScope":{{"name":"github.copilot","version":"1.0.126-4"}}}}"#
+        )
+    };
+    let root_span = |trace: &str, span_id: &str| {
+        line(
+            trace,
+            span_id,
+            None,
+            "invoke_agent",
+            "invoke_agent",
+            r#","gen_ai.agent.invocation.root":true"#,
+        )
+    };
+    let chat_span = |trace: &str, span_id: &str, parent: &str, response: &str| {
+        line(
+            trace,
+            span_id,
+            Some(parent),
+            "chat model",
+            "chat",
+            &format!(
+                r#","gen_ai.response.id":"{response}","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":2"#
+            ),
+        )
+    };
+
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+    let watch = |source: &Path, run: &str| {
+        let args = [
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            source.to_str().unwrap(),
+            "--run",
+            run,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ];
+        run_art(&root, &config, &args)
+    };
+
+    // G1: A complete, B's chat exported without its root.
+    let gen1 = format!(
+        "{}\n{}\n{}\n",
+        root_span("trace-a", "span-a-root"),
+        chat_span("trace-a", "span-a-chat", "span-a-root", "call-a"),
+        chat_span("trace-b", "span-b-chat", "span-b-root", "call-b"),
+    );
+    fs::write(&source, &gen1).unwrap();
+    let first = watch(&source, run);
+    assert!(first.status.success(), "{first:?}");
+
+    // G2: C's chat only; B's root has still not been exported, so both B and
+    // C stay pending in two different generations.
+    fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
+    let gen2 = format!(
+        "{}\n",
+        chat_span("trace-c", "span-c-chat", "span-c-root", "call-c"),
+    );
+    fs::write(&source, &gen2).unwrap();
+    let second = watch(&source, run);
+    assert!(second.status.success(), "{second:?}");
+
+    // G3: the roots for B and C, plus one complete request D.
+    fs::rename(&source, dir.join("otel.2.jsonl")).unwrap();
+    let gen3 = format!(
+        "{}\n{}\n{}\n{}\n",
+        root_span("trace-b", "span-b-root"),
+        root_span("trace-c", "span-c-root"),
+        root_span("trace-d", "span-d-root"),
+        chat_span("trace-d", "span-d-chat", "span-d-root", "call-d"),
+    );
+    fs::write(&source, &gen3).unwrap();
+    let third = watch(&source, run);
+    assert!(third.status.success(), "{third:?}");
+
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run}.jsonl")),
+    )
+    .unwrap();
+    let requests = public
+        .lines()
+        .filter(|line| line.contains("\"event_type\":\"request_completed\""))
+        .count();
+    assert_eq!(
+        requests, 4,
+        "B and C must close from roots in a later generation"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn copilot_hook_pending_is_kept_per_session() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = temp_dir("hook-multi-session");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let dir = root.join("otel");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("otel.jsonl");
+
+    let line = |session: &str,
+                trace: &str,
+                span_id: &str,
+                parent: Option<&str>,
+                name: &str,
+                op: &str,
+                attrs: &str| {
+        let parent = parent
+            .map(|value| format!(r#""parentSpanId":"{value}","#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"span","traceId":"{trace}","spanId":"{span_id}",{parent}"name":"{name}","kind":0,"startTime":[100,0],"endTime":[101,0],"attributes":{{"gen_ai.operation.name":"{op}","gen_ai.conversation.id":"{session}"{attrs}}},"status":{{"code":0}},"resource":{{"attributes":{{"service.name":"github-copilot","service.version":"1.0.126-4"}}}},"instrumentationScope":{{"name":"github.copilot","version":"1.0.126-4"}}}}"#
+        )
+    };
+    let root_span = |session: &str, trace: &str, span_id: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            None,
+            "invoke_agent",
+            "invoke_agent",
+            r#","gen_ai.agent.invocation.root":true"#,
+        )
+    };
+    let chat_span = |session: &str, trace: &str, span_id: &str, parent: &str, response: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            Some(parent),
+            "chat model",
+            "chat",
+            &format!(
+                r#","gen_ai.response.id":"{response}","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":2"#
+            ),
+        )
+    };
+
+    let run_a = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+    let run_b = "run_01kbg8m2q4r6t8v9x0z2b4e0a2";
+    let run_hook = |session: &str, run: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_art"))
+            .current_dir(&root)
+            .env("ART_CONFIG", &config)
+            .args([
+                "--json",
+                "--data-repo",
+                data_repo.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "copilot",
+                "watch",
+                "--file",
+                source.to_str().unwrap(),
+                "--run",
+                run,
+                "--year-month",
+                "2026-12",
+                "--hook",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!(r#"{{"sessionId":"{session}"}}"#).as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // G1: session A has one complete request and one chat without a root;
+    // session B has one complete request.
+    let gen1 = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        root_span("session-a", "trace-a1", "span-a1-root"),
+        chat_span(
+            "session-a",
+            "trace-a1",
+            "span-a1-chat",
+            "span-a1-root",
+            "call-a1"
+        ),
+        chat_span(
+            "session-a",
+            "trace-a2",
+            "span-a2-chat",
+            "span-a2-root",
+            "call-a2"
+        ),
+        root_span("session-b", "trace-b1", "span-b1-root"),
+        chat_span(
+            "session-b",
+            "trace-b1",
+            "span-b1-chat",
+            "span-b1-root",
+            "call-b1"
+        ),
+    );
+    fs::write(&source, &gen1).unwrap();
+
+    let hook_a = run_hook("session-a", run_a);
+    assert!(hook_a.status.success(), "{hook_a:?}");
+    let hook_b = run_hook("session-b", run_b);
+    assert!(hook_b.status.success(), "{hook_b:?}");
+
+    let state_files: Vec<_> = fs::read_dir(data_repo.join(".art").join("copilot-watch"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
+    let anchor_a = agent_run_tracker::identity::PublicAnchor::derive(
+        agent_run_tracker::copilot::COPILOT_SESSION,
+        "session-a",
+    )
+    .to_string();
+    assert!(
+        state["pending"][anchor_a.as_str()][0]["offset"]
+            .as_u64()
+            .is_some(),
+        "hook B must not clear session A's pending evidence, got {state}"
+    );
+
+    // Rotate and close A's pending chat with a root in the new generation.
+    fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
+    let gen2 = format!(
+        "{}\n{}\n{}\n",
+        root_span("session-a", "trace-a2", "span-a2-root"),
+        root_span("session-a", "trace-a3", "span-a3-root"),
+        chat_span(
+            "session-a",
+            "trace-a3",
+            "span-a3-chat",
+            "span-a3-root",
+            "call-a3"
+        ),
+    );
+    fs::write(&source, &gen2).unwrap();
+    let hook_a2 = run_hook("session-a", run_a);
+    assert!(hook_a2.status.success(), "{hook_a2:?}");
+
+    let public_a = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run_a}.jsonl")),
+    )
+    .unwrap();
+    let requests_a = public_a
+        .lines()
+        .filter(|line| line.contains("\"event_type\":\"request_completed\""))
+        .count();
+    assert_eq!(requests_a, 3, "A's pending chat must close after rotation");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -808,8 +1119,15 @@ fn copilot_hook_keeps_the_pending_watermark() {
         .map(|entry| entry.unwrap().path())
         .collect();
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
+    let anchor = agent_run_tracker::identity::PublicAnchor::derive(
+        agent_run_tracker::copilot::COPILOT_SESSION,
+        "session-fixture-a",
+    )
+    .to_string();
     assert!(
-        state["pending_from_offset"].as_u64().is_some(),
+        state["pending"][anchor.as_str()][0]["offset"]
+            .as_u64()
+            .is_some(),
         "the hook must keep the pending watermark, got {state}"
     );
     let _ = fs::remove_dir_all(root);

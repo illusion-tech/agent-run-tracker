@@ -3228,54 +3228,70 @@ fn watch_copilot_otel(
             CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
         })?;
         let generation = agent_run_tracker::copilot::watch::generation_fingerprint(&bytes);
-        let mut rotated = None;
-        if state.generation != generation {
-            // A rotation may leave the previous generation on disk with
-            // unfinished evidence. Keep it so a late root in the new
-            // generation can still close those calls instead of dropping
-            // them with the old cursor.
-            if state.pending_from_offset.is_some() {
-                rotated = Some(agent_run_tracker::copilot::watch::PreviousGeneration {
-                    generation: state.generation.clone().unwrap_or_default(),
-                    pending_from_offset: state.pending_from_offset.unwrap_or(0),
-                    rotated_path: None,
-                });
-            }
-            state.generation = generation;
+        let rotated = state.generation.is_some() && state.generation != generation;
+        if rotated {
+            // A rotation keeps every session's pending evidence: each entry
+            // names the generation that holds it, so an older generation is
+            // still re-read instead of being dropped with the old cursor.
+            state.generation = generation.clone();
             state.committed_offset = 0;
-            state.pending_from_offset = None;
         }
         let raw = String::from_utf8(bytes.clone())
             .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
-        // Re-read the rotated generation when it still held unfinished
-        // evidence, and feed the pending tail of the old file together with
-        // the current file to the import. Concatenating the raw text lets the
-        // late root in this generation re-evaluate the old chat's terminal
-        // state, which merging two already-parsed results cannot do.
-        let previous = rotated.as_ref().or(state.previous.as_ref());
-        let mut snapshot = None;
-        if let Some(previous) = previous {
-            match rotated_source(&canonical, previous) {
-                Some(old) => {
-                    let old_raw = fs::read_to_string(&old).map_err(|err| {
-                        CliError::Runtime(format!("读取轮转文件 {} 失败: {err}", old.display()))
-                    })?;
-                    let from = (previous.pending_from_offset as usize).min(old_raw.len());
-                    let mut merged = String::with_capacity(old_raw.len() - from + raw.len());
-                    merged.push_str(&old_raw[from..]);
-                    merged.push_str(&raw);
-                    snapshot = Some(merged);
+
+        // The session this round serves: the hook's session, else the one
+        // the file holds. Pending state is keyed by session, so one
+        // session's hook never clears another's recovery evidence.
+        let current_parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
+        let session_id = match &hook_session {
+            Some(session) => session.clone(),
+            None => current_parsed
+                .unique_source_session()
+                .map_err(CliError::Validation)?,
+        };
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, &session_id).to_string();
+
+        // Recover every generation that still holds unfinished evidence for
+        // this session and feed those tails together with the current file to
+        // the import. Concatenating the raw text lets a late root in a newer
+        // generation re-evaluate an older chat's terminal state, which
+        // merging already-parsed results cannot do.
+        let mut merged = String::new();
+        // (generation, start, len) of each recovered tail inside `merged`.
+        let mut segments: Vec<(String, usize, usize)> = Vec::new();
+        if let Some(entries) = state.pending.get(&anchor) {
+            for pending in entries {
+                if pending.is_in(generation.as_deref().unwrap_or_default()) {
+                    continue;
                 }
-                None => {
-                    // The old file is gone: its pending evidence cannot be
-                    // recovered. Surface the gap instead of silently
-                    // committing the new generation alone.
-                    eprintln!(
-                        "warning: 轮转前的 pending 证据无法恢复 (pending_recovery_unavailable)"
-                    );
+                match rotated_source(&canonical, &pending.generation) {
+                    Some(old) => {
+                        let old_raw = fs::read_to_string(&old).map_err(|err| {
+                            CliError::Runtime(format!("读取轮转文件 {} 失败: {err}", old.display()))
+                        })?;
+                        let from = (pending.offset as usize).min(old_raw.len());
+                        let start = merged.len();
+                        merged.push_str(&old_raw[from..]);
+                        segments.push((pending.generation.clone(), start, merged.len() - start));
+                    }
+                    None => {
+                        // The old file is gone: its pending evidence cannot be
+                        // recovered. Surface the gap instead of silently
+                        // committing the newer generations alone.
+                        eprintln!(
+                            "warning: 轮转前的 pending 证据无法恢复 (pending_recovery_unavailable)"
+                        );
+                    }
                 }
             }
         }
+        let current_start = merged.len();
+        merged.push_str(&raw);
+        let snapshot = if segments.is_empty() {
+            None
+        } else {
+            Some(merged)
+        };
         let import_text = snapshot.as_deref().unwrap_or(&raw);
         let mut parsed = copilot_otel::parse(import_text).map_err(CliError::Validation)?;
         if let Some(session) = &hook_session {
@@ -3299,10 +3315,8 @@ fn watch_copilot_otel(
                     ));
                 }
             }
-            parsed.retain_session(session);
         }
-        let anchor = parsed.source_anchor().map_err(CliError::Validation)?;
-        let anchor = anchor.to_string();
+        parsed.retain_session(&session_id);
         match state.bindings.get(&anchor) {
             Some(owner) if owner != &target.id => {
                 return Err(CliError::Validation(
@@ -3311,7 +3325,7 @@ fn watch_copilot_otel(
                 ));
             }
             None => {
-                state.bindings.insert(anchor, target.id.clone());
+                state.bindings.insert(anchor.clone(), target.id.clone());
             }
             _ => {}
         }
@@ -3343,11 +3357,45 @@ fn watch_copilot_otel(
             )?;
         }
 
-        state.pending_from_offset = parsed.diagnostics.first_pending_offset;
-        state.committed_offset = state.pending_from_offset.unwrap_or(bytes.len() as u64);
-        if let Some(previous) = rotated {
-            state.previous = Some(previous);
+        // Map every still-pending offset back to the generation that holds it
+        // and the physical byte offset inside that generation's own file.
+        let mut new_entries: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
+        for offset in parsed.pending_offsets() {
+            if offset >= current_start as u64 {
+                new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: generation.clone().unwrap_or_default(),
+                    offset: offset - current_start as u64,
+                });
+            } else if let Some((generation_name, start, _)) = segments
+                .iter()
+                .find(|(_, start, len)| offset >= *start as u64 && offset < (*start + *len) as u64)
+            {
+                new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: generation_name.clone(),
+                    offset: offset - *start as u64,
+                });
+            }
         }
+        // One entry per generation, oldest first.
+        let mut unique: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
+        for entry in new_entries {
+            if !unique
+                .iter()
+                .any(|held| held.generation == entry.generation)
+            {
+                unique.push(entry);
+            }
+        }
+        if unique.is_empty() {
+            state.pending.remove(&anchor);
+        } else {
+            state.pending.insert(anchor, unique);
+        }
+        state.committed_offset = current_parsed
+            .pending_offsets_by_session()
+            .get(session_id.as_str())
+            .copied()
+            .unwrap_or(bytes.len() as u64);
         agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
 
         if once {
@@ -3362,17 +3410,7 @@ fn watch_copilot_otel(
 /// The exporter archives a rolled file as `<stem>.<n>.<ext>` next to the
 /// live file. The first line identifies the generation, so a candidate is
 /// accepted only when its fingerprint matches.
-fn rotated_source(
-    canonical: &Path,
-    previous: &agent_run_tracker::copilot::watch::PreviousGeneration,
-) -> Option<PathBuf> {
-    if let Some(path) = &previous.rotated_path
-        && let Ok(bytes) = fs::read(path)
-        && agent_run_tracker::copilot::watch::generation_fingerprint(&bytes).as_ref()
-            == Some(&previous.generation)
-    {
-        return Some(path.clone());
-    }
+fn rotated_source(canonical: &Path, generation: &str) -> Option<PathBuf> {
     let dir = canonical.parent()?;
     let stem = canonical.file_stem()?.to_string_lossy().into_owned();
     let live = canonical.file_name()?.to_string_lossy().into_owned();
@@ -3392,8 +3430,8 @@ fn rotated_source(
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
-        if agent_run_tracker::copilot::watch::generation_fingerprint(&bytes).as_ref()
-            == Some(&previous.generation)
+        if agent_run_tracker::copilot::watch::generation_fingerprint(&bytes).as_deref()
+            == Some(generation)
         {
             return Some(path);
         }
