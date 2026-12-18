@@ -17,15 +17,20 @@ use serde::Deserialize;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod lookup;
+mod pricelist;
 pub use lookup::{Lookup, MatchKind};
+pub use pricelist::{PRICELIST_SCHEMA_VERSION, PriceEntry, PricelistLookup, PricelistRegistry};
 
 const HARNESS_JSON: &str = include_str!("../data/harness-registry.json");
 const MODEL_JSON: &str = include_str!("../data/model-registry.json");
+const PRICELIST_JSON: &str = include_str!("../data/pricelist.json");
 
 static HARNESSES: LazyLock<Result<HarnessRegistry, RegistryError>> =
     LazyLock::new(|| HarnessRegistry::parse(HARNESS_JSON));
 static MODELS: LazyLock<Result<ModelRegistry, RegistryError>> =
     LazyLock::new(|| ModelRegistry::parse(MODEL_JSON));
+static PRICELIST: LazyLock<Result<PricelistRegistry, RegistryError>> =
+    LazyLock::new(|| PricelistRegistry::parse(PRICELIST_JSON));
 
 /// The harness registry, or why it cannot be loaded.
 pub fn harnesses() -> Result<&'static HarnessRegistry, RegistryError> {
@@ -35,6 +40,11 @@ pub fn harnesses() -> Result<&'static HarnessRegistry, RegistryError> {
 /// The model registry, or why it cannot be loaded.
 pub fn models() -> Result<&'static ModelRegistry, RegistryError> {
     MODELS.as_ref().map_err(Clone::clone)
+}
+
+/// The bundled public reference pricelist, or why it cannot be loaded.
+pub fn pricelist() -> Result<&'static PricelistRegistry, RegistryError> {
+    PRICELIST.as_ref().map_err(Clone::clone)
 }
 
 /// A registry that breaks the integrity rules. Every check that needs it
@@ -56,6 +66,13 @@ impl RegistryError {
     fn model(message: impl Into<String>) -> Self {
         Self {
             registry: "model",
+            message: message.into(),
+        }
+    }
+
+    fn pricelist(message: impl Into<String>) -> Self {
+        Self {
+            registry: "pricelist",
             message: message.into(),
         }
     }

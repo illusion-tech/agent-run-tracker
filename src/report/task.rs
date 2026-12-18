@@ -1,5 +1,8 @@
 use super::{BAD, GOOD, Text, WARN, field, select};
-use agent_run_tracker::store::{RunListRow, TaskSummary};
+use agent_run_tracker::{
+    pricing::CostEvidence,
+    store::{RunListRow, TaskSummary},
+};
 
 impl Text {
     pub(crate) fn task(mut self, s: &TaskSummary) -> String {
@@ -307,27 +310,15 @@ impl Text {
                 );
             }
         }
-        if s.estimated_cost_usd.is_some() || s.observed_estimated_cost_usd.is_some() {
-            let cost = |x: Option<f64>| x.map_or_else(|| self.unknown(), |x| x.to_string());
-            let exact = cost(s.estimated_cost_usd);
-            let observed = cost(s.observed_estimated_cost_usd);
-            if self.pretty {
-                self.row(
-                    "Estimated cost",
-                    msg!(
-                        self.lang,
-                        "cost-estimate",
-                        exact = exact,
-                        observed = observed
-                    ),
-                );
-            } else {
-                self.row(
-                    "Estimate",
-                    format!("total_usd={exact} observed_usd={observed}"),
-                );
-            }
-        }
+        let cost_evidence = CostEvidence {
+            estimated_cost_usd: s.estimated_cost_usd,
+            observed_estimated_cost_usd: s.observed_estimated_cost_usd,
+            cost_basis: s.cost_basis,
+            cost_by_basis: s.cost_by_basis.clone(),
+            pricelist_versions: s.pricelist_versions.clone(),
+            pricelist: s.pricelist.clone(),
+        };
+        self.render_cost("Estimate", "Estimated cost", "", &cost_evidence, true);
         if s.cache_read_input_tokens.is_some()
             || s.cache_write_input_tokens.is_some()
             || s.reasoning_output_tokens.is_some()

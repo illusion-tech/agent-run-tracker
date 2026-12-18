@@ -18,7 +18,10 @@ use crate::i18n::padded;
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
 
-use agent_run_tracker::store::{DoctorReport, GlobalSummary, PrReworkSummary};
+use agent_run_tracker::{
+    pricing::{CostEvidence, ReportedCostBasis},
+    store::{DoctorReport, GlobalSummary, PrReworkSummary},
+};
 use select::{DIAGNOSTICS, MODELS};
 
 const BLUE: &str = "1;34";
@@ -133,6 +136,148 @@ impl Text {
 
     fn optional(&self, value: Option<u64>) -> String {
         value.map_or_else(|| self.paint(WARN, self.unknown()), |n| self.number(n))
+    }
+
+    pub(super) fn format_usd(&self, value: f64) -> String {
+        if value == 0.0 {
+            return "0".to_owned();
+        }
+        let rounded = (value * 1e9).round() / 1e9;
+        if rounded > 0.0 && (value - rounded).abs() < 1e-12 {
+            rounded.to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
+    pub(super) fn usd_optional(&self, value: Option<f64>) -> String {
+        value.map_or_else(|| self.unknown(), |v| self.format_usd(v))
+    }
+
+    pub(super) fn render_cost(
+        &mut self,
+        compact_label: &str,
+        pretty_label: &str,
+        indent: &str,
+        c: &CostEvidence,
+        include_pricelist_details: bool,
+    ) {
+        if c.estimated_cost_usd.is_none()
+            && c.observed_estimated_cost_usd.is_none()
+            && c.cost_basis.is_none()
+        {
+            return;
+        }
+        if c.cost_basis == Some(ReportedCostBasis::Mixed) {
+            if self.pretty {
+                self.row(pretty_label, self.paint(WARN, self.lang.text("cost-mixed")));
+            } else {
+                self.row(compact_label, "basis=mixed");
+            }
+            for (basis, bc) in &c.cost_by_basis {
+                let exact = self.usd_optional(bc.estimated_cost_usd);
+                let observed = self.usd_optional(bc.observed_estimated_cost_usd);
+                if self.pretty {
+                    let line = format!(
+                        "{}  ·  {}",
+                        basis.as_str(),
+                        msg!(
+                            self.lang,
+                            "cost-estimate",
+                            exact = exact,
+                            observed = observed
+                        )
+                    );
+                    self.row(&format!("{indent}Cost basis"), line);
+                } else {
+                    self.row(
+                        compact_label,
+                        format!(
+                            "basis={} total_usd={exact} observed_usd={observed}",
+                            basis.as_str()
+                        ),
+                    );
+                }
+            }
+        } else {
+            let exact = self.usd_optional(c.estimated_cost_usd);
+            let observed = self.usd_optional(c.observed_estimated_cost_usd);
+            if self.pretty {
+                self.row(
+                    pretty_label,
+                    msg!(
+                        self.lang,
+                        "cost-estimate",
+                        exact = exact,
+                        observed = observed
+                    ),
+                );
+            } else {
+                self.row(
+                    compact_label,
+                    format!("total_usd={exact} observed_usd={observed}"),
+                );
+            }
+        }
+        if let Some(basis) = c.cost_basis {
+            if self.pretty {
+                let versions = if c.pricelist_versions.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  {}", c.pricelist_versions.join(", "))
+                };
+                self.row(
+                    &format!("{indent}Cost basis"),
+                    msg!(
+                        self.lang,
+                        "cost-basis-line",
+                        basis = basis.as_str(),
+                        versions = versions
+                    ),
+                );
+            } else {
+                let versions = if c.pricelist_versions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" pricelist_versions={}", c.pricelist_versions.join(","))
+                };
+                self.row("Cost basis", format!("basis={}{versions}", basis.as_str()));
+            }
+        }
+        if include_pricelist_details && let Some(pl) = &c.pricelist {
+            for model in &pl.models {
+                if self.pretty {
+                    self.row(
+                        &format!("{indent}Pricelist"),
+                        msg!(
+                            self.lang,
+                            "pricelist-model-line",
+                            model = field(&model.canonical_model),
+                            date = field(&model.effective_date),
+                            tier = field(&model.tier)
+                        ),
+                    );
+                } else {
+                    let notes = model
+                        .notes
+                        .as_deref()
+                        .map(|n| format!(" notes={}", field(n)))
+                        .unwrap_or_default();
+                    self.row(
+                        "Pricelist",
+                        format!(
+                            "version={} currency={} unit={} model={} effective_date={} tier={}{notes}",
+                            field(&pl.version),
+                            field(&pl.currency),
+                            field(&pl.unit),
+                            field(&model.canonical_model),
+                            field(&model.effective_date),
+                            field(&model.tier),
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     fn title(&mut self, name: &str, value: impl Display) {
@@ -360,7 +505,16 @@ impl Text {
         let commits = d.unresolved_commits.len();
         let prs = d.missing_rework_rounds.len();
         let models = d.unregistered_models.len();
-        let total = gaps + commits + prs + models;
+        let unpriced_models = d.unpriced_models.len();
+        let missing_ts = d.unpriced_missing_timestamp_requests;
+        let before_pl = d.unpriced_before_pricelist_requests;
+        let total = gaps
+            + commits
+            + prs
+            + models
+            + unpriced_models
+            + usize::from(missing_ts > 0)
+            + usize::from(before_pl > 0);
         if self.pretty {
             self.title("DOCTOR", self.quantity(total, "item"));
             for (name, n) in [
@@ -368,6 +522,7 @@ impl Text {
                 ("Unresolved commits", commits),
                 ("Missing rework rounds", prs),
                 ("Unregistered models", models),
+                ("Unpriced models", unpriced_models),
             ] {
                 let count = self.number(n);
                 let name = padded(&self.label(name), 26, false);
@@ -377,11 +532,27 @@ impl Text {
                     format!("· {name}0")
                 });
             }
+            if missing_ts > 0 {
+                let count = self.number(missing_ts);
+                let name = padded(&self.label("Missing timestamp"), 26, false);
+                self.lines
+                    .push(self.paint(WARN, format!("! {name}{count}")));
+            }
+            if before_pl > 0 {
+                let count = self.number(before_pl);
+                let name = padded(&self.label("Before pricelist"), 26, false);
+                self.lines
+                    .push(self.paint(WARN, format!("! {name}{count}")));
+            }
+            if let Some(version) = &d.pricelist_version {
+                self.row("Pricelist", field(version));
+            }
         } else {
+            let pl = d.pricelist_version.as_deref().unwrap_or("none");
             self.row(
                 "Doctor",
                 format!(
-                    "items={total} coverage={gaps} unresolved={commits} missing_rework={prs} unregistered={models}"
+                    "items={total} coverage={gaps} unresolved={commits} missing_rework={prs} unregistered={models} unpriced_models={unpriced_models} unpriced_missing_ts={missing_ts} unpriced_before_pricelist={before_pl} pricelist_version={pl}"
                 ),
             );
         }
@@ -470,6 +641,21 @@ impl Text {
             }
         }
         self.unregistered(&d.unregistered_models);
+        if !d.unpriced_models.is_empty() {
+            let shown = self.shown(
+                d.unpriced_models.len().min(DIAGNOSTICS),
+                d.unpriced_models.len(),
+            );
+            self.section("Unpriced models", shown);
+            for model in d.unpriced_models.iter().take(DIAGNOSTICS) {
+                let model = field(model);
+                if self.pretty {
+                    self.row("Unpriced models", self.paint(WARN, model));
+                } else {
+                    self.row("Pricelist", format!("unpriced_model={model}"));
+                }
+            }
+        }
         self.finish()
     }
 }

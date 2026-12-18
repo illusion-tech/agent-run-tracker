@@ -11,6 +11,7 @@ use crate::coverage::{
     ApiReading, Cost, CostShare, Row as CoverageRow, RunNode, RunUsage, Scope, walk_forest,
 };
 use crate::model::{self, ModelId};
+use crate::pricing::{self, CostBasisKey, RecordCostOutcome, UnpricedReason};
 use crate::schema::{NormalizedUsage, has_declared_usage_gap};
 use crate::usage::{self, Bounds};
 
@@ -60,6 +61,7 @@ pub(super) struct Measurement {
     pub kind: RecordKind,
     pub has_latency: bool,
     pub missing_baseline: bool,
+    pub unpriced_reason: Option<UnpricedReason>,
     pub row: CoverageRow,
     pub reported: Option<Box<Bounds>>,
     pub inferred_initial_output: bool,
@@ -306,21 +308,25 @@ impl TelemetryDb {
     }
 
     pub(super) fn measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
-        let mut records = self.binding_measurements(run_id)?;
-        for record in &mut records {
-            record.row.usage = record.row.usage.map(|b| {
-                record
-                    .reported
-                    .take()
-                    .map_or_else(|| b.for_report(None), |r| *r)
-            });
-        }
-        Ok(records)
+        self.read_measurements(run_id, true)
     }
 
     /// Keep the v1 projection separate from deductions used in reports.
     pub(super) fn binding_measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
+        self.read_measurements(run_id, false)
+    }
+
+    fn read_measurements(
+        &self,
+        run_id: &str,
+        report_mode: bool,
+    ) -> Result<Vec<Measurement>, String> {
         let mut reports = self.resumed_outputs(run_id)?;
+        let registry = if report_mode {
+            Some(agent_run_registry::pricelist().map_err(|err| err.to_string())?)
+        } else {
+            None
+        };
         let mut rstmt = self
             .conn
             .prepare_cached(
@@ -334,7 +340,8 @@ impl TelemetryDb {
                         lo_reasoning_output_tokens, source_anchor,
                         request_id, lo_cost_usd, cost_share_nanos,
                         cost_share_after, uncached_input_tokens,
-                        lo_uncached_input_tokens
+                        lo_uncached_input_tokens, cost_basis, started_at_ms,
+                        recorded_at_ms
                  FROM projected_requests WHERE run_id = ?1",
             )
             .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
@@ -383,24 +390,26 @@ impl TelemetryDb {
                     lower: usage::fields(&lower),
                 };
                 let request_id: String = row.get(22)?;
-                let reported = reports
+                let mut reported = reports
                     .remove(&request_id)
                     .map(|r| Box::new(r.apply(usage)));
                 let inferred_initial_output = exact.output_tokens.is_none()
                     && reported
                         .as_ref()
                         .is_some_and(|b| b.exact[usage::OUTPUT].is_some());
+                let usage = if report_mode {
+                    reported
+                        .take()
+                        .map_or_else(|| usage.for_report(None), |r| *r)
+                } else {
+                    usage
+                };
                 let lo_cost_usd: Option<f64> = row.get(23)?;
-                let share = row
-                    .get::<_, Option<i64>>(24)?
-                    .map(|nanos| -> rusqlite::Result<CostShare> {
-                        Ok(CostShare {
-                            id: request_id.clone(),
-                            after: row.get(25)?,
-                            nanos: nanos as u64,
-                        })
-                    })
-                    .transpose()?;
+                let native_cost_basis: Option<String> = row.get(28)?;
+                let started_at_ms: Option<i64> = row.get(29)?;
+                let recorded_at_ms: Option<i64> = row.get(30)?;
+                let share_nanos: Option<i64> = row.get(24)?;
+                let share_after: Option<String> = row.get(25)?;
                 let desktop = source == DESKTOP_SOURCE && scope == "run_self";
                 let tree = scope == "run_tree";
                 // A request need not name a message. Preserve transcript attempts
@@ -421,10 +430,52 @@ impl TelemetryDb {
                     Some(requested) => requested.to_owned(),
                     None => effort,
                 };
-                let cost = match (cost_exact, lo_cost_usd) {
-                    (None, None) => Cost::UNPRICED,
-                    (exact, lo) => Cost::stated(lo.or(exact).unwrap_or(0.0), exact),
+                let (cost, unpriced_reason, share_basis) = if report_mode {
+                    match pricing::price_record(
+                        kind,
+                        &source,
+                        model.as_ref(),
+                        &usage,
+                        recorded_at_ms,
+                        started_at_ms,
+                        cost_exact,
+                        lo_cost_usd,
+                        native_cost_basis.as_deref(),
+                        registry,
+                    ) {
+                        RecordCostOutcome::Native { basis, scalar } => (
+                            Cost::stated(basis, scalar.lo, scalar.exact),
+                            None,
+                            Some(basis),
+                        ),
+                        RecordCostOutcome::Recomputed {
+                            pricelist_version,
+                            model_ref,
+                            scalar,
+                        } => (
+                            Cost::recomputed(pricelist_version, model_ref, scalar.lo, scalar.exact),
+                            None,
+                            Some(CostBasisKey::PricelistRecomputed),
+                        ),
+                        RecordCostOutcome::Unpriced { reason } => (Cost::UNPRICED, reason, None),
+                    }
+                } else {
+                    let basis = native_cost_basis
+                        .as_deref()
+                        .and_then(CostBasisKey::parse)
+                        .unwrap_or(CostBasisKey::SdkEstimated);
+                    let cost = match (cost_exact, lo_cost_usd) {
+                        (None, None) => Cost::UNPRICED,
+                        (exact, lo) => Cost::stated(basis, lo.or(exact).unwrap_or(0.0), exact),
+                    };
+                    (cost, None, Some(basis))
                 };
+                let share = share_nanos.map(|nanos| CostShare {
+                    id: request_id.clone(),
+                    after: share_after,
+                    nanos: nanos as u64,
+                    basis: share_basis,
+                });
                 let api = run_api_duration_ms.map(|ms| ApiReading {
                     stream: anchor.map(|a| format!("{source}\u{1f}{a}")),
                     unit: request_id.clone(),
@@ -447,6 +498,7 @@ impl TelemetryDb {
                     missing_baseline,
                     reported,
                     inferred_initial_output,
+                    unpriced_reason,
                     row: CoverageRow {
                         scope: if !tree {
                             Scope::Direct

@@ -1,3 +1,5 @@
+arg-registry-pricelist-date = 可选 UTC 日期（`YYYY-MM-DD`），解析该日生效的公开参考单价。
+arg-registry-pricelist-model = 可选规范模型 ID，用于筛选或查询单条价格时间线。
 arg-compact = 逐行显示带字段名的简洁摘要，适合 Agent 快速阅读。
 arg-counter-start = 来源流的计数起点。
 arg-data-repo = 公开或本地 JSONL 数据仓根目录（覆盖用户配置与 ART_DATA_REPO）。
@@ -166,6 +168,7 @@ help-publish = 把一个工作项或一个 Run 的记录发布到数据仓的远
 help-registry = 离线查询或校验执行框架与模型 ID，无需配置或数据仓。
 help-registry-check = 只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
 help-registry-lookup = 查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
+help-registry-pricelist = 查看内置公开参考单价表，或按规范模型与 UTC 日期查询有效单价。
 help-report = 查看工作项、用量、耗时和覆盖率。
 help-report-breakdown = 按维度解释单个工作项的 Token 投入、时间轴和已记录的评审返工。
 help-report-compare = 对照同类工作项的验收、投入与交付时间。仅使用声明的截止快照。

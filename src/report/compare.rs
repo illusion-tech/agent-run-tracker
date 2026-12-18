@@ -3,7 +3,7 @@
 use super::{Text, WARN, field};
 use agent_run_tracker::store::{
     breakdown::Amount,
-    compare::{Comparison, Rate, Row, Slice},
+    compare::{Comparison, CostRate, Rate, Row, Slice},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -78,6 +78,12 @@ impl Text {
                         first = r.first_unknown
                     ),
                 );
+                if r.included.cost.cost_basis.is_some() {
+                    self.render_cost("Estimate", "Estimated cost", "", &r.included.cost, false);
+                    if let Some(cr) = &r.per_accepted_cost {
+                        self.row("Per accepted cost", self.cost_rate(Some(cr)));
+                    }
+                }
                 self.row(
                     "",
                     msg!(
@@ -103,9 +109,21 @@ impl Text {
                     ),
                 );
             } else {
+                let cost_basis = r
+                    .included
+                    .cost
+                    .cost_basis
+                    .map_or_else(|| "none".to_owned(), |b| b.as_str().to_owned());
+                let cost_usd = self.usd_optional(
+                    r.included
+                        .cost
+                        .estimated_cost_usd
+                        .or(r.included.cost.observed_estimated_cost_usd),
+                );
                 self.row("Group", format!(
-                    "id={id} accepted={}/{} tokens={} per_accepted={} first_pass_known={} delivery_p50_ms={} p90_ms={} pr_rounds={} known_prs={known} unknown_prs={}",
+                    "id={id} accepted={}/{} tokens={} per_accepted={} cost_basis={cost_basis} cost_usd={cost_usd} per_accepted_cost={} first_pass_known={} delivery_p50_ms={} p90_ms={} pr_rounds={} known_prs={known} unknown_prs={}",
                     r.accepted, r.items, self.compare_tokens(r.included.amount), self.rate(r.per_accepted.as_ref()),
+                    self.cost_rate(r.per_accepted_cost.as_ref()),
                     first(r,"unknown"), self.optional(r.p50_ms), self.optional(r.p90_ms), self.optional(pr.observed_rounds), pr.unknown_prs
                 ));
                 self.row("Evidence", format!(
@@ -263,6 +281,20 @@ impl Text {
             value.push_str(&format!("{}/{}", self.number(r.numerator), n));
         }
         value
+    }
+
+    fn cost_rate(&self, rate: Option<&CostRate>) -> String {
+        let Some(r) = rate else {
+            return self.unknown();
+        };
+        let prefix = if r.lower_bound { "≥" } else { "" };
+        if r.denominator == 0 {
+            return self.unknown();
+        }
+        format!(
+            "{prefix}{}",
+            self.format_usd(r.numerator_usd / r.denominator as f64)
+        )
     }
 }
 

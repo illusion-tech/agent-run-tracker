@@ -372,3 +372,176 @@ mod model {
         assert!(parse(&file).is_err());
     }
 }
+
+mod pricelist {
+    use super::*;
+
+    fn model_fixture() -> ModelRegistry {
+        ModelRegistry::parse(
+            &serde_json::json!({
+                "source": "https://example.com/models.json",
+                "retrieved_at": "2026-12-03T00:00:00Z",
+                "canonical_ids": ["lab/model-a", "lab/model-b"],
+                "local_models": [],
+                "aliases": []
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn pricelist_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "pricelist_version": "2026-12-18",
+            "currency": "USD",
+            "unit": "per_1m_tokens",
+            "note": "Test fixture pricelist",
+            "models": {
+                "lab/model-a": [
+                    {
+                        "effective_date": "2026-12-01",
+                        "input": 3.0,
+                        "cache_read": 0.15,
+                        "cache_write": 3.0,
+                        "output": 15.0,
+                        "tier": "standard",
+                        "source": "https://example.com/pricing",
+                        "notes": "Initial rate"
+                    },
+                    {
+                        "effective_date": "2027-01-12",
+                        "input": 3.0,
+                        "cache_read": 0.15,
+                        "cache_write": 3.75,
+                        "output": 15.0,
+                        "tier": "standard",
+                        "source": "https://example.com/pricing"
+                    }
+                ],
+                "lab/model-b": [
+                    {
+                        "effective_date": "2026-12-05",
+                        "input": 1.0,
+                        "cache_read": 0.0,
+                        "cache_write": null,
+                        "output": 4.0,
+                        "tier": "standard",
+                        "source": "https://example.com/pricing-b"
+                    }
+                ]
+            }
+        })
+    }
+
+    fn parse(file: &serde_json::Value) -> Result<PricelistRegistry, RegistryError> {
+        PricelistRegistry::parse_with_models(&file.to_string(), &model_fixture())
+    }
+
+    #[test]
+    fn bundled_pricelist_loads_and_covers_registered_models() {
+        let pl = pricelist().expect("valid bundled pricelist");
+        let models = models().expect("valid bundled models");
+        assert_eq!(pl.schema_version(), PRICELIST_SCHEMA_VERSION);
+        assert_eq!(pl.currency(), "USD");
+        assert_eq!(pl.unit(), "per_1m_tokens");
+        for model in [
+            "anthropic/claude-fable-5-2",
+            "anthropic/claude-opus-5-5",
+            "google/gemini-4-neon",
+            "minimax/MiniMax-M4",
+        ] {
+            assert!(models.contains(model), "{model}");
+            assert!(pl.timeline(model).is_some(), "{model}");
+        }
+        let before = pl.lookup("google/gemini-4-neon", "2027-01-11").unwrap();
+        assert_eq!(before.entry.effective_date, "2026-12-03");
+        assert_eq!(before.entry.cache_write, Some(3.0));
+        let on_change = pl.lookup("google/gemini-4-neon", "2027-01-12").unwrap();
+        assert_eq!(on_change.entry.effective_date, "2027-01-12");
+        assert_eq!(on_change.entry.cache_write, Some(3.75));
+        assert!(pl.lookup("google/gemini-4-neon", "2026-12-02").is_none());
+        let minimax = pl.lookup("minimax/MiniMax-M4", "2026-12-03").unwrap();
+        assert_eq!(minimax.entry.cache_write, None);
+    }
+
+    #[test]
+    fn lookup_matches_latest_effective_date_or_none_before_first() {
+        let pl = parse(&pricelist_fixture()).unwrap();
+        assert!(pl.lookup("lab/model-a", "2026-11-30").is_none());
+        assert_eq!(
+            pl.lookup("lab/model-a", "2026-12-01")
+                .unwrap()
+                .entry
+                .cache_write,
+            Some(3.0)
+        );
+        assert_eq!(
+            pl.lookup("lab/model-a", "2027-01-11")
+                .unwrap()
+                .entry
+                .cache_write,
+            Some(3.0)
+        );
+        assert_eq!(
+            pl.lookup("lab/model-a", "2027-01-12")
+                .unwrap()
+                .entry
+                .cache_write,
+            Some(3.75)
+        );
+        assert!(pl.lookup("lab/model-a", "not-a-date").is_none());
+        assert!(pl.lookup("lab/missing", "2026-12-10").is_none());
+    }
+
+    #[test]
+    fn invalid_pricelist_fails_closed() {
+        let mut wrong_schema = pricelist_fixture();
+        wrong_schema["schema_version"] = 2.into();
+        assert!(parse(&wrong_schema).is_err());
+
+        let mut wrong_currency = pricelist_fixture();
+        wrong_currency["currency"] = "EUR".into();
+        assert!(parse(&wrong_currency).is_err());
+
+        let mut wrong_unit = pricelist_fixture();
+        wrong_unit["unit"] = "per_1k_tokens".into();
+        assert!(parse(&wrong_unit).is_err());
+
+        let mut empty_models = pricelist_fixture();
+        empty_models["models"] = serde_json::json!({});
+        assert!(parse(&empty_models).is_err());
+
+        let mut unregistered_model = pricelist_fixture();
+        unregistered_model["models"]["lab/unregistered"] =
+            unregistered_model["models"]["lab/model-b"].clone();
+        assert!(parse(&unregistered_model).is_err());
+
+        let mut empty_timeline = pricelist_fixture();
+        empty_timeline["models"]["lab/model-b"] = serde_json::json!([]);
+        assert!(parse(&empty_timeline).is_err());
+
+        let mut unsorted_dates = pricelist_fixture();
+        unsorted_dates["models"]["lab/model-a"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        assert!(parse(&unsorted_dates).is_err());
+
+        let mut duplicate_date = pricelist_fixture();
+        duplicate_date["models"]["lab/model-a"][1]["effective_date"] = "2026-12-01".into();
+        assert!(parse(&duplicate_date).is_err());
+
+        let mut negative_price = pricelist_fixture();
+        negative_price["models"]["lab/model-a"][0]["input"] = (-1.0).into();
+        assert!(parse(&negative_price).is_err());
+
+        let mut bad_url = pricelist_fixture();
+        bad_url["models"]["lab/model-a"][0]["source"] = "http://example.com".into();
+        assert!(parse(&bad_url).is_err());
+
+        let mut unknown_field = pricelist_fixture();
+        unknown_field["extra"] = true.into();
+        assert!(parse(&unknown_field).is_err());
+    }
+}

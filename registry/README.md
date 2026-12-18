@@ -11,6 +11,9 @@ name the harness and model of a change.
 - **Models**: `<lab>/<model>`, such as `anthropic/claude-opus-5-5`: a
   snapshot of the [models.dev](https://models.dev) catalog, local
   registrations with sources, and aliases.
+- **Pricelist**: dated public API reference unit prices (`USD` per 1M tokens)
+  keyed by registered canonical model ID, with strictly increasing
+  `effective_date` entries (`input`, `cache_read`, `cache_write`, `output`).
 
 A declared ID must be registered exactly. `check` accepts only the exact ID
 and otherwise lists candidates (case variants, hint or alias targets) that

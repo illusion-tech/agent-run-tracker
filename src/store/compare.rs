@@ -10,6 +10,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::{PrReworkSummary, TelemetryDb, breakdown::Amount};
+use crate::pricing::{CostEvidence, ReportedCostBasis};
 pub use cohort::{Assignment, Cohort, Plan, Scope};
 use cohort::{First, Member, Outcome};
 use evidence::{Population, Snapshot};
@@ -27,7 +28,7 @@ pub struct Comparison {
     pub repair_tokens: Option<u64>,
     pub retry_tokens: Option<u64>,
     pub rework_retry_evidence: &'static str,
-    pub unavailable: [&'static str; 4],
+    pub unavailable: [&'static str; 3],
 }
 
 #[derive(Debug, Serialize)]
@@ -44,11 +45,20 @@ pub struct Slice {
     pub runs: usize,
     #[serde(flatten)]
     pub amount: Amount,
+    #[serde(flatten)]
+    pub cost: CostEvidence,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Rate {
     pub numerator: u64,
+    pub denominator: usize,
+    pub lower_bound: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CostRate {
+    pub numerator_usd: f64,
     pub denominator: usize,
     pub lower_bound: bool,
 }
@@ -72,6 +82,8 @@ pub struct Row {
     pub linked_runs: usize,
     pub included: Slice,
     pub per_accepted: Option<Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_accepted_cost: Option<CostRate>,
     pub failed_or_cancelled: Slice,
     pub abandoned_only: Slice,
     pub no_commit_reviews: Slice,
@@ -183,6 +195,17 @@ impl Row {
             denominator: self.accepted,
             lower_bound: a.tokens.is_none(),
         });
+        let c = &self.included.cost;
+        if let Some(basis) = c.cost_basis
+            && basis != ReportedCostBasis::Mixed
+            && let Some(usd) = c.estimated_cost_usd.or(c.observed_estimated_cost_usd)
+        {
+            self.per_accepted_cost = Some(CostRate {
+                numerator_usd: usd,
+                denominator: self.accepted,
+                lower_bound: c.estimated_cost_usd.is_none(),
+            });
+        }
     }
 }
 
@@ -282,6 +305,26 @@ impl TelemetryDb {
         if mixed_basis {
             all.warnings.insert("token_basis_mismatch");
         }
+        let basis_set: BTreeSet<_> = rows
+            .iter()
+            .filter_map(|r| r.included.cost.cost_basis)
+            .collect();
+        if basis_set.contains(&ReportedCostBasis::Mixed)
+            || basis_set.len() > 1
+            || all.included.cost.cost_basis == Some(ReportedCostBasis::Mixed)
+        {
+            warnings.insert("cost_basis_mismatch");
+            all.warnings.insert("cost_basis_mismatch");
+        }
+        let version_sets: BTreeSet<&[String]> = rows
+            .iter()
+            .filter(|r| !r.included.cost.pricelist_versions.is_empty())
+            .map(|r| r.included.cost.pricelist_versions.as_slice())
+            .collect();
+        if all.included.cost.pricelist_versions.len() > 1 || version_sets.len() > 1 {
+            warnings.insert("pricelist_version_mismatch");
+            all.warnings.insert("pricelist_version_mismatch");
+        }
         let mut links = self
             .conn
             .prepare("SELECT task_id FROM task_links")
@@ -327,12 +370,7 @@ impl TelemetryDb {
             } else {
                 "no_links_in_run_details"
             },
-            unavailable: [
-                "repair_time",
-                "retry_time",
-                "human_intervention",
-                "price_comparison",
-            ],
+            unavailable: ["repair_time", "retry_time", "human_intervention"],
         })
     }
 }

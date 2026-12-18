@@ -202,6 +202,10 @@ reports `input`, `valid` (exact ID), and `candidates`.
   error on stderr includes the results for both fields. Success writes
   to stdout. Invalid declarations and usage errors exit 2. Failure to
   load a registry exits 1.
+- `art registry pricelist [--model <VALUE>] [--date <YYYY-MM-DD>]` inspects the
+  bundled public reference pricelist (`pricelist_version`, `currency`, `unit`,
+  per-model `effective_date` timelines, and effective rate resolution for a UTC
+  date). Invalid dates or unknown model filters exit 2.
 
 ## 3. Worktree Active Run Pointer
 
@@ -355,7 +359,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 | Reference | Commands and options |
 | --- | --- |
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate` |
-| [`registry`](#registry) | `lookup`, `check` |
+| [`registry`](#registry) | `lookup`, `check`, `pricelist` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `clear-ended`, `restore`, `list` |
 | [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `antigravity`, `mcode`, `zcode`, `opencode` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `rebuild` |
@@ -1002,7 +1006,14 @@ merge, task closure, or PR round count alone supplies no independent verdict.
   acceptances or unknown outcomes the result is null. An incomplete
   numerator can prove a lower bound for a known positive denominator.
   `observed_tokens`, `lower_bound` and ≥ indicate bounds. No evidence
-  gives null. An open cohort describes progress at cutoff. Avoid comparing
+  gives null. `per_accepted_cost` reports accepted-normalized USD when the
+  included slice has a single `cost_basis`; mixed bases (`cost_basis = "mixed"`)
+  isolate per-basis totals under `cost_by_basis` and emit `cost_basis_mismatch`
+  (and `pricelist_version_mismatch` when pricelist versions differ). `unavailable`
+  lists `["repair_time", "retry_time", "human_intervention"]` (`price_comparison`
+  is supported via read-only pricelist recomputation and native cost evidence). An
+  open cohort describes progress at cutoff. Avoid comparing final efficiency
+  while outcomes can still change.
   final efficiency while outcomes can still change.
 - The independent first-pass fraction uses `first_passed / first_known`.
   A failed first decision followed by abandonment stays in the denominator.

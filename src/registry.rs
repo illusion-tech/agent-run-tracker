@@ -2,7 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_run_registry::{
-    Lookup, MatchKind, RegistryError, Unregistered, VERSION, harnesses, models,
+    Lookup, MatchKind, PricelistRegistry, RegistryError, Unregistered, VERSION, harnesses, models,
+    pricelist,
 };
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -22,6 +23,19 @@ pub(super) enum Command {
         after_help = "art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4"
     )]
     Check(Inputs),
+    /// 查看内置公开参考价格表或按模型/日期查询有效单价。
+    #[command(
+        after_help = "art --json registry pricelist\nart --json registry pricelist --model google/gemini-4-neon --date 2027-01-12"
+    )]
+    Pricelist(PricelistArgs),
+}
+
+#[derive(Args)]
+pub(super) struct PricelistArgs {
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    date: Option<String>,
 }
 
 #[derive(Args)]
@@ -119,9 +133,14 @@ impl<'a> Field<'a> {
 }
 
 pub(super) fn execute(command: Command, opts: &GlobalOpts) -> Result<(), CliError> {
+    let unavailable = |err: RegistryError| CliError::Runtime(err.to_string());
     let (inputs, strict) = match command {
         Command::Lookup(inputs) => (inputs, false),
-        Command::Check(inputs) => (inputs, true),
+        Command::Check(inputs) => {
+            pricelist().map_err(unavailable)?;
+            (inputs, true)
+        }
+        Command::Pricelist(args) => return execute_pricelist(args, opts),
     };
     let mut report = json!({"ok": true, "registry_version": VERSION});
     let mut lines = vec![format!("agent-run-registry {VERSION}")];
@@ -134,7 +153,6 @@ pub(super) fn execute(command: Command, opts: &GlobalOpts) -> Result<(), CliErro
             lines.push(field.describe(opts.lang, key));
         }
     };
-    let unavailable = |err: RegistryError| CliError::Runtime(err.to_string());
     if let Some(input) = inputs.harness.as_deref() {
         let registry = harnesses().map_err(unavailable)?;
         add(
@@ -165,6 +183,137 @@ pub(super) fn execute(command: Command, opts: &GlobalOpts) -> Result<(), CliErro
         };
         return Err(CliError::Detailed(WriteError::Validation(reason), report));
     }
+    if opts.json {
+        println!("{report}");
+    } else if !opts.quiet {
+        println!("{}", lines.join("\n"));
+    }
+    Ok(())
+}
+
+fn format_price(value: Option<f64>) -> String {
+    value.map_or_else(|| "null".to_owned(), |v| v.to_string())
+}
+
+fn execute_pricelist(args: PricelistArgs, opts: &GlobalOpts) -> Result<(), CliError> {
+    let unavailable = |err: RegistryError| CliError::Runtime(err.to_string());
+    let pl = pricelist().map_err(unavailable)?;
+    if let Some(date) = args.date.as_deref()
+        && !PricelistRegistry::is_valid_date(date)
+    {
+        return Err(CliError::from(WriteError::Validation(format!(
+            "无效日期 `{date}`，期望 YYYY-MM-DD"
+        ))));
+    }
+    if let Some(model) = args.model.as_deref()
+        && pl.timeline(model).is_none()
+    {
+        return Err(CliError::from(WriteError::Validation(format!(
+            "公开参考价格表中未收录模型 `{model}`"
+        ))));
+    }
+
+    let mut report = json!({
+        "ok": true,
+        "registry_version": VERSION,
+        "schema_version": pl.schema_version(),
+        "pricelist_version": pl.pricelist_version(),
+        "currency": pl.currency(),
+        "unit": pl.unit(),
+        "note": pl.note(),
+    });
+    let mut lines = vec![format!(
+        "agent-run-registry {VERSION} pricelist_version={} currency={} unit={}",
+        pl.pricelist_version(),
+        pl.currency(),
+        pl.unit()
+    )];
+
+    match (args.model.as_deref(), args.date.as_deref()) {
+        (Some(model), Some(date)) => {
+            let entry = pl.lookup(model, date).map(|found| found.entry.clone());
+            report["model"] = json!(model);
+            report["date"] = json!(date);
+            report["entry"] = json!(entry);
+            match entry {
+                Some(entry) => lines.push(format!(
+                    "model={model} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                    entry.effective_date,
+                    format_price(entry.input),
+                    format_price(entry.cache_read),
+                    format_price(entry.cache_write),
+                    format_price(entry.output),
+                    entry.tier,
+                    entry.source
+                )),
+                None => lines.push(format!(
+                    "model={model} date={date} entry=none_before_effective_date"
+                )),
+            }
+        }
+        (Some(model), None) => {
+            let entries = pl.timeline(model).unwrap_or(&[]);
+            report["model"] = json!(model);
+            report["entries"] = json!(entries);
+            for entry in entries {
+                lines.push(format!(
+                    "model={model} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                    entry.effective_date,
+                    format_price(entry.input),
+                    format_price(entry.cache_read),
+                    format_price(entry.cache_write),
+                    format_price(entry.output),
+                    entry.tier,
+                    entry.source
+                ));
+            }
+        }
+        (None, Some(date)) => {
+            let models: BTreeMap<_, _> = pl
+                .models()
+                .keys()
+                .map(|id| {
+                    let entry = pl.lookup(id, date).map(|found| found.entry.clone());
+                    (id.clone(), entry)
+                })
+                .collect();
+            report["date"] = json!(date);
+            report["models"] = json!(models);
+            for (id, entry) in &models {
+                match entry {
+                    Some(entry) => lines.push(format!(
+                        "model={id} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                        entry.effective_date,
+                        format_price(entry.input),
+                        format_price(entry.cache_read),
+                        format_price(entry.cache_write),
+                        format_price(entry.output),
+                        entry.tier,
+                        entry.source
+                    )),
+                    None => lines.push(format!("model={id} date={date} entry=none")),
+                }
+            }
+        }
+        (None, None) => {
+            report["models"] = json!(pl.models());
+            for (id, entries) in pl.models() {
+                for entry in entries {
+                    lines.push(format!(
+                        "model={id} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                        entry.effective_date,
+                        format_price(entry.input),
+                        format_price(entry.cache_read),
+                        format_price(entry.cache_write),
+                        format_price(entry.output),
+                        entry.tier,
+                        entry.source
+                    ));
+                }
+            }
+        }
+    }
+
     if opts.json {
         println!("{report}");
     } else if !opts.quiet {

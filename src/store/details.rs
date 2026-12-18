@@ -6,6 +6,8 @@ use rusqlite::params;
 use serde::Serialize;
 
 use super::{RecordKind, RunListRow, TelemetryDb, measurements, split_task_ids};
+use crate::coverage::{Cost, CostShare};
+use crate::pricing::CostEvidence;
 use crate::schema::NormalizedUsage;
 use crate::usage::{Bounds, Semantics};
 
@@ -68,7 +70,7 @@ impl TokenEvidence {
 
 /// Model and effective effort as named on the evidence. A counter reading
 /// describes a stream, so its label alone cannot price the interval by model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelEvidence {
     pub model_id: Option<String>,
     pub effort: Option<String>,
@@ -76,18 +78,22 @@ pub struct ModelEvidence {
     pub records: usize,
     /// Only individual requests naming a model support this breakdown.
     pub tokens: Option<TokenEvidence>,
+    #[serde(flatten)]
+    pub cost: CostEvidence,
 }
 
 /// One disjoint class of records on this Run, with no descendant rows folded in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunUsageDetail {
     pub tokens: TokenEvidence,
+    #[serde(flatten)]
+    pub cost: CostEvidence,
     pub models: Vec<ModelEvidence>,
     pub missing_initial_baseline: bool,
 }
 
 /// The original Run fields plus the available measurements for that Run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunDetail {
     #[serde(flatten)]
     pub run: RunListRow,
@@ -130,7 +136,9 @@ impl ModelKey {
 #[derive(Default)]
 struct Accumulator {
     bounds: Option<Bounds>,
-    models: BTreeMap<ModelKey, (usize, Bounds)>,
+    cost: Option<Cost>,
+    shares: Vec<CostShare>,
+    models: BTreeMap<ModelKey, (usize, Bounds, Option<Cost>, Vec<CostShare>)>,
     missing_baseline: bool,
 }
 
@@ -140,36 +148,68 @@ impl Accumulator {
             return;
         };
         self.bounds = Some(self.bounds.map_or(bounds, |prior| prior.add(&bounds)));
+        self.cost = Cost::combine(self.cost.take(), record.row.cost.clone());
+        if let Some(share) = record.row.cost_share.clone() {
+            self.shares.push(share);
+        }
         self.missing_baseline |= record.missing_baseline;
         let key = ModelKey::from_record(&record);
         self.models
             .entry(key)
-            .and_modify(|(count, total)| {
+            .and_modify(|(count, total, cost, shares)| {
                 *count += 1;
                 *total = total.add(&bounds);
+                *cost = Cost::combine(cost.take(), record.row.cost.clone());
+                if let Some(share) = record.row.cost_share.clone() {
+                    shares.push(share);
+                }
             })
-            .or_insert((1, bounds));
+            .or_insert_with(|| {
+                (
+                    1,
+                    bounds,
+                    record.row.cost,
+                    record.row.cost_share.into_iter().collect(),
+                )
+            });
     }
 
     fn finish(self, missing: bool) -> RunUsageDetail {
+        let registry = agent_run_registry::pricelist().ok();
+        let finish_cost = |cost: Option<Cost>, shares: &[CostShare]| -> CostEvidence {
+            cost.map(|mut c| {
+                c.apply_shares(shares);
+                if missing {
+                    c = c.into_unknown();
+                }
+                c.to_evidence(registry)
+            })
+            .unwrap_or_default()
+        };
         let models = self
             .models
             .into_iter()
-            .map(|(key, (records, bounds))| {
-                let tokens = key
-                    .attributable()
-                    .then(|| TokenEvidence::new(bounds, missing));
+            .map(|(key, (records, bounds, cost, shares))| {
+                let attributable = key.attributable();
+                let tokens = attributable.then(|| TokenEvidence::new(bounds, missing));
+                let cost = if attributable {
+                    finish_cost(cost, &shares)
+                } else {
+                    CostEvidence::default()
+                };
                 ModelEvidence {
                     model_id: key.model_id,
                     effort: key.effort,
                     kind: key.kind,
                     records,
                     tokens,
+                    cost,
                 }
             })
             .collect();
         RunUsageDetail {
             tokens: TokenEvidence::new(self.bounds.unwrap_or_default(), missing),
+            cost: finish_cost(self.cost, &self.shares),
             models,
             missing_initial_baseline: self.missing_baseline,
         }
@@ -185,7 +225,7 @@ pub struct RunFilter<'a> {
 }
 
 /// The denominator belongs to the work item before applying the predicates.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct RunDetails {
     pub task_id: String,
     pub total_runs: usize,

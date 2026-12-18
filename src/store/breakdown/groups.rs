@@ -4,23 +4,69 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{Amount, By, Distribution, Evidence, Group, RecordKind, timing::Wall};
-use crate::coverage::Scope;
+use crate::coverage::{Cost, CostShare, Scope};
+use crate::pricing::CostEvidence;
 use crate::store::{
     details::{ModelKey, RunInfo},
     measurements::Measurement,
 };
 use crate::usage::{Bounds, FIELDS};
 
-#[derive(Clone, Copy, Default)]
-struct Sum(Option<Bounds>);
+#[derive(Clone, Default)]
+struct Sum {
+    bounds: Option<Bounds>,
+    cost: Option<Cost>,
+    shares: Vec<CostShare>,
+    missing: bool,
+}
 
 impl Sum {
-    fn add(&mut self, bounds: Bounds) {
-        self.0 = Some(self.0.map_or(bounds, |prev| prev.add(&bounds)));
+    fn add_bounds(&mut self, bounds: Bounds) {
+        self.bounds = Some(self.bounds.map_or(bounds, |prev| prev.add(&bounds)));
+    }
+
+    fn add_record(
+        &mut self,
+        bounds: Bounds,
+        cost: Option<Cost>,
+        share: Option<CostShare>,
+        missing: bool,
+    ) {
+        self.add_bounds(bounds);
+        self.cost = Cost::combine(self.cost.take(), cost);
+        if let Some(share) = share {
+            self.shares.push(share);
+        }
+        self.missing |= missing;
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if let Some(bounds) = other.bounds {
+            self.add_bounds(bounds);
+        }
+        self.cost = Cost::combine(self.cost.take(), other.cost.clone());
+        self.shares.extend(other.shares.iter().cloned());
+        self.missing |= other.missing;
     }
 
     fn amount(&self) -> Amount {
-        self.0.map(Amount::from_bounds).unwrap_or_default()
+        self.bounds.map(Amount::from_bounds).unwrap_or_default()
+    }
+
+    fn cost_evidence(
+        &self,
+        registry: Option<&agent_run_registry::PricelistRegistry>,
+    ) -> CostEvidence {
+        self.cost
+            .clone()
+            .map(|mut c| {
+                c.apply_shares(&self.shares);
+                if self.missing {
+                    c = c.into_unknown();
+                }
+                c.to_evidence(registry)
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -52,7 +98,12 @@ impl<'a> Observations<'a> {
         if record.row.scope.is_tree() {
             self.tree = true;
             if record.row.scope == Scope::SubagentRequest {
-                self.subagent.add(bounds);
+                self.subagent.add_record(
+                    bounds,
+                    record.row.cost.clone(),
+                    record.row.cost_share.clone(),
+                    run.missing_usage,
+                );
             }
             return Ok(());
         }
@@ -61,11 +112,21 @@ impl<'a> Observations<'a> {
         } else {
             bounds
         };
+        let cost = if run.missing_usage {
+            record.row.cost.clone().map(Cost::into_unknown)
+        } else {
+            record.row.cost.clone()
+        };
         if by != By::Model {
             self.direct
                 .entry(run.row.run_id.as_str())
                 .or_default()
-                .add(direct);
+                .add_record(
+                    direct,
+                    cost.clone(),
+                    record.row.cost_share.clone(),
+                    run.missing_usage,
+                );
         }
         if matches!(by, By::Model | By::All) {
             let (records, sum) = self
@@ -73,7 +134,12 @@ impl<'a> Observations<'a> {
                 .entry(ModelKey::from_record(record))
                 .or_default();
             *records += 1;
-            sum.add(direct);
+            sum.add_record(
+                direct,
+                cost,
+                record.row.cost_share.clone(),
+                run.missing_usage,
+            );
         }
         Ok(())
     }
@@ -92,7 +158,7 @@ impl<'a> Observations<'a> {
         });
         let mut result = BTreeMap::new();
         let split_with_subagents = || Split {
-            unassigned: self.subagent,
+            unassigned: self.subagent.clone(),
             ..Split::default()
         };
         for (dim, name) in [
@@ -115,11 +181,11 @@ impl<'a> Observations<'a> {
                 let (count, wall, sum) = keys.entry(key).or_default();
                 *count += 1;
                 wall.record(run.wall_time_ms);
-                if let Some(direct) = self.direct.get(run.run_id.as_str()).and_then(|v| v.0) {
-                    sum.add(direct);
+                if let Some(direct) = self.direct.get(run.run_id.as_str()) {
+                    sum.merge(direct);
                 }
                 if info.missing_usage {
-                    sum.add(Bounds::default());
+                    sum.add_record(Bounds::default(), Some(Cost::UNPRICED), None, true);
                 }
             }
             let mut split = split_with_subagents();
@@ -159,11 +225,16 @@ struct Split {
 
 impl Split {
     fn push(&mut self, key: Option<String>, evidence: Evidence, sum: Sum, assign: bool) {
-        if let Some(value) = sum.0 {
+        let cost = if assign {
+            sum.cost_evidence(agent_run_registry::pricelist().ok())
+        } else {
+            CostEvidence::default()
+        };
+        if sum.bounds.is_some() || sum.cost.is_some() {
             if assign {
-                self.assigned.add(value);
+                self.assigned.merge(&sum);
             } else {
-                self.unassigned.add(value);
+                self.unassigned.merge(&sum);
             }
         }
         self.groups.push(Group {
@@ -174,6 +245,7 @@ impl Split {
             } else {
                 Amount::default()
             },
+            cost,
         });
     }
 
@@ -188,7 +260,7 @@ impl Split {
         // Subtract only exact values. With partial evidence, count disjoint
         // unassignable records without taking a difference of lower bounds.
         let exact = total.and_then(|total| {
-            let known = if self.assigned.0.is_some() {
+            let known = if self.assigned.bounds.is_some() {
                 assigned.tokens?
             } else {
                 0
@@ -202,7 +274,7 @@ impl Split {
             tree_reason
         } else if exact.is_none() {
             Some("incomplete_evidence")
-        } else if self.unassigned.0.is_none() {
+        } else if self.unassigned.bounds.is_none() {
             None
         } else if self.groups.iter().all(|g| {
             matches!(
@@ -246,7 +318,10 @@ mod tests {
         b.exact[INPUT] = input;
         b.exact[OUTPUT] = output;
         b.lower = b.exact;
-        Sum(Some(b))
+        Sum {
+            bounds: Some(b),
+            ..Sum::default()
+        }
     }
 
     fn request() -> Evidence {

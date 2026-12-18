@@ -24,6 +24,12 @@ label-requests = Requests
 label-records = Records
 label-run-api = Run API
 label-estimated-cost = Estimated cost
+label-cost-basis = Cost basis
+label-pricelist = Pricelist
+label-unpriced-models = Unpriced models
+label-missing-timestamp = Missing timestamp
+label-before-pricelist = Before pricelist
+label-per-accepted-cost = Cost / pass
 label-token-detail = Token detail
 label-tools = Tools
 label-matches = Matches
@@ -195,3 +201,6 @@ candidate-count = records={ $count }
 candidate-ref = ref={ $value }
 candidate-reason = reason={ $value }
 candidate-record = { $tokens } tokens model={ $model } { $key }
+cost-mixed = mixed bases (never summed directly)
+cost-basis-line = { $basis }{ $versions }
+pricelist-model-line = { $model } @ { $date } ({ $tier })

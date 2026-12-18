@@ -31,6 +31,7 @@ impl Text {
         if self.pretty {
             self.title("BREAKDOWN", &b.task_id);
             self.row("Tokens", tokens);
+            self.render_cost("Estimate", "Estimated cost", "", &b.cost, true);
             self.row(
                 "Runs",
                 msg!(
@@ -44,6 +45,7 @@ impl Text {
             );
         } else {
             self.row("Breakdown", format!("task_id={} {tokens}", b.task_id));
+            self.render_cost("Estimate", "Estimated cost", "", &b.cost, true);
             self.row(
                 "Runs",
                 format!(
@@ -260,10 +262,18 @@ impl Text {
                 } => {
                     let ms = self.optional(*reported_wall_ms);
                     if !self.pretty {
+                        let cost_suffix = g.cost.cost_basis.map_or_else(String::new, |basis| {
+                            format!(
+                                " cost_basis={} total_usd={} observed_usd={}",
+                                basis.as_str(),
+                                self.usd_optional(g.cost.estimated_cost_usd),
+                                self.usd_optional(g.cost.observed_estimated_cost_usd),
+                            )
+                        });
                         self.row(
                             "Group",
                             format!(
-                                "{name}={key} runs={runs} {value} reported_wall_ms={ms} wall_records={wall_records}"
+                                "{name}={key} runs={runs} {value} reported_wall_ms={ms} wall_records={wall_records}{cost_suffix}"
                             ),
                         );
                         continue;
@@ -283,10 +293,18 @@ impl Text {
                     if !self.pretty {
                         let effort = field(effort.as_deref().unwrap_or("unspecified"));
                         let kind = record_kind(*kind);
+                        let cost_suffix = g.cost.cost_basis.map_or_else(String::new, |basis| {
+                            format!(
+                                " cost_basis={} total_usd={} observed_usd={}",
+                                basis.as_str(),
+                                self.usd_optional(g.cost.estimated_cost_usd),
+                                self.usd_optional(g.cost.observed_estimated_cost_usd),
+                            )
+                        });
                         self.row(
                             "Group",
                             format!(
-                                "model={key} effort={effort} kind={kind} records={records} {value}"
+                                "model={key} effort={effort} kind={kind} records={records} {value}{cost_suffix}"
                             ),
                         );
                         continue;

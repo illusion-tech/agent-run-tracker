@@ -145,6 +145,16 @@ impl Text {
                 ),
             );
         }
+        if group.cost.cost_basis.is_some() {
+            let indent = if self.pretty { "  " } else { "" };
+            self.render_cost(
+                "Estimate",
+                &format!("{indent}Estimated cost"),
+                indent,
+                &group.cost,
+                false,
+            );
+        }
         for m in &group.models {
             let id = self.data_field(m.model_id.as_deref(), "unknown");
             let effort = field(m.effort.as_deref().unwrap_or("unspecified"));
@@ -163,6 +173,9 @@ impl Text {
                 } else {
                     self.row("      Tokens", self.lang.text("unknown-model"));
                 }
+                if m.cost.cost_basis.is_some() {
+                    self.render_cost("Estimate", "      Estimated cost", "      ", &m.cost, false);
+                }
             } else {
                 let usage = m
                     .tokens
@@ -172,6 +185,9 @@ impl Text {
                     "scope={scope} model_id={id} effort={effort} kind={kind} records={} {usage}",
                     m.records
                 ));
+                if m.cost.cost_basis.is_some() {
+                    self.render_cost("Estimate", "Estimated cost", "", &m.cost, false);
+                }
             }
         }
     }
