@@ -180,6 +180,8 @@ impl Text {
                 }
                 if id == "all" {
                     self.render_pricelist_and_gaps("", &r.included.cost);
+                } else if !r.included.cost.pricing_gaps.is_empty() {
+                    self.render_pricing_gaps("", &r.included.cost);
                 }
             }
             if !r.warnings.is_empty() {
@@ -219,10 +221,13 @@ impl Text {
                         )
                     },
                 );
-                if pool.cost.has_amounts()
+                if (pool.cost.has_amounts() || !pool.cost.pricing_gaps.is_empty())
                     && (self.pretty || pool.cost.cost_basis == Some(ReportedCostBasis::Mixed))
                 {
                     self.render_slice_cost("unallocated", key, &pool.cost);
+                }
+                if !self.pretty && !pool.cost.pricing_gaps.is_empty() {
+                    self.render_pricing_gaps("", &pool.cost);
                 }
             }
         }

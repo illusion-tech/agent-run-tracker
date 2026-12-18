@@ -2320,3 +2320,318 @@ fn report_runs_text_renders_pricing_gaps_and_pricelist_details() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn compare_warns_partial_subtree_coverage_when_both_parent_and_child_costs_are_lower_bounds() {
+    let root = temp("p2_lower_bound_cost_overlap");
+    let r_parent = run(61);
+    let r_child = run(62);
+    let r_other = run(63);
+    let t_a = task(326);
+    let t_b = task(327);
+
+    // Parent has an SDK `run_tree` summary ($0.10); child uses Claude transcript
+    // (which carries `transcript_unrecorded_calls` -> `missing_usage = true` and a
+    // `pricelist_recomputed` lower bound $0.014). Before our fix, `Cost::at_least`
+    // stripped `exact` before checking `weigh`, silently dropping `partial_subtree_coverage`.
+    let mut tree_ev = reading(&r_parent, "tree", 10, 500, 100);
+    if let EventPayload::RequestCompleted {
+        ref mut cost_usd,
+        ref mut cost_basis,
+        ref mut provenance,
+        ..
+    } = tree_ev.payload
+    {
+        provenance.scope = MetricScope::RunTree;
+        *cost_usd = Some(0.10);
+        *cost_basis = Some(CostBasis::SdkEstimated);
+    }
+
+    append(
+        &root,
+        "demo",
+        &r_parent,
+        &[
+            started(&r_parent),
+            linked(&r_parent, &t_a),
+            ended_event(&r_parent, RunStatus::Succeeded, 100),
+            tree_ev,
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_child,
+        &[
+            started_under(&r_child, Some(&r_parent)),
+            linked(&r_child, &t_a),
+            ended_event(&r_child, RunStatus::Succeeded, 100),
+            req_event(
+                &r_child,
+                1,
+                CLAUDE_TRANSCRIPT,
+                "claude-opus-5-5",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    uncached_input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                None,
+            ),
+        ],
+    )
+    .unwrap();
+    append(
+        &root,
+        "demo",
+        &r_other,
+        &[
+            started(&r_other),
+            linked(&r_other, &t_b),
+            ended_event(&r_other, RunStatus::Succeeded, 100),
+            req_event(
+                &r_other,
+                1,
+                ANTIGRAVITY_TRANSCRIPT,
+                "gemini-4-neon",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    input_tokens: Some(1_000),
+                    cache_read_input_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    output_tokens: Some(500),
+                    ..NormalizedUsage::default()
+                },
+                Some((0.02, CostBasis::SdkEstimated)),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let cohort_json = json!({
+        "schema_version": 1,
+        "scope": {
+            "dataset": "demo",
+            "study": "s",
+            "snapshot": "s1",
+            "task_family": "demo",
+            "difficulty": "standard",
+            "clock": "utc",
+            "start_ms": 0,
+            "end_exclusive_ms": 2_000_000_000_000_i64,
+            "cutoff_ms": 2_000_000_000_000_i64
+        },
+        "groups": [
+            {"id": "g_v1", "token_basis": "tokens-v1", "acceptance_rule": "pr_merged", "strategy": [{"role": "implementation"}]},
+            {"id": "g_v2", "token_basis": "tokens-v2", "acceptance_rule": "pr_merged", "strategy": [{"role": "implementation"}]}
+        ],
+        "members": [
+            {"task_id": t_a, "group": "g_v1", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d1", "first": "pass", "first_at_ms": 100, "first_ref": "f1"},
+            {"task_id": t_b, "group": "g_v2", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d2", "first": "pass", "first_at_ms": 100, "first_ref": "f2"}
+        ]
+    });
+    let cohort = Cohort::parse(
+        cohort_json.to_string().as_bytes(),
+        "demo",
+        "gh:illusion-tech/demo",
+    )
+    .unwrap();
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let cmp = db
+        .compare_repo_dir(&repo_dir(&root, "demo"), cohort)
+        .unwrap();
+
+    assert!(cmp.warnings.contains("token_basis_mismatch"));
+    assert!(
+        cmp.all.warnings.contains("partial_subtree_coverage"),
+        "{:?}",
+        cmp.all.warnings
+    );
+    assert!(
+        cmp.groups[0]
+            .row
+            .warnings
+            .contains("partial_subtree_coverage"),
+        "{:?}",
+        cmp.groups[0].row.warnings
+    );
+    assert_eq!(
+        cmp.all.included.cost.cost_basis,
+        Some(ReportedCostBasis::Mixed)
+    );
+    assert!(!cmp.all.warnings.contains("usage_incomplete"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fully_unpriced_selection_preserves_pricing_gaps_in_breakdown_and_compare() {
+    let root = temp("p2_unpriced_gaps_bd_cmp");
+    let r_unpriced = run(64);
+    let t = task(328);
+
+    append(
+        &root,
+        "demo",
+        &r_unpriced,
+        &[
+            started(&r_unpriced),
+            linked(&r_unpriced, &t),
+            ended_event(&r_unpriced, RunStatus::Succeeded, 100),
+            req_event(
+                &r_unpriced,
+                1,
+                MCODE_SESSION,
+                "MiniMax-M4",
+                Some(JAN_12_2027_MS),
+                NormalizedUsage {
+                    cache_write_input_tokens: Some(80),
+                    ..NormalizedUsage::default()
+                },
+                None,
+            ),
+        ],
+    )
+    .unwrap();
+
+    let cohort_path = root.join("cohort.json");
+    fs::write(
+        &cohort_path,
+        json!({
+            "schema_version": 1,
+            "scope": {
+                "dataset": "demo",
+                "study": "s",
+                "snapshot": "s1",
+                "task_family": "demo",
+                "difficulty": "standard",
+                "clock": "utc",
+                "start_ms": 0,
+                "end_exclusive_ms": 2_000_000_000_000_i64,
+                "cutoff_ms": 2_000_000_000_000_i64
+            },
+            "groups": [
+                {"id": "plan_a", "token_basis": "tokens-v1", "acceptance_rule": "pr_merged", "strategy": [{"role": "implementation"}]}
+            ],
+            "members": [
+                {"task_id": t, "group": "plan_a", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d1", "first": "pass", "first_at_ms": 100, "first_ref": "f1"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let expected_gap = "missing_rate:minimax/MiniMax-M4@2026-12-03:cache_write";
+
+    let bd_json_out = Command::new(art_bin())
+        .args([
+            "--data-repo",
+            root.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--json",
+            "report",
+            "breakdown",
+            &t,
+            "--by",
+            "role",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bd_json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bd_json_out.stderr)
+    );
+    let bd_json: Value = serde_json::from_slice(&bd_json_out.stdout).unwrap();
+    assert_eq!(
+        bd_json["pricing_gaps"],
+        json!(["incomplete_usage", expected_gap])
+    );
+    assert!(bd_json.get("cost_basis").is_none());
+    assert!(bd_json.get("estimated_cost_usd").is_none());
+    assert!(bd_json.get("observed_estimated_cost_usd").is_none());
+
+    let cmp_json_out = Command::new(art_bin())
+        .args([
+            "--data-repo",
+            root.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--json",
+            "report",
+            "compare",
+            "--cohort",
+            cohort_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cmp_json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cmp_json_out.stderr)
+    );
+    let cmp_json: Value = serde_json::from_slice(&cmp_json_out.stdout).unwrap();
+    for slice in [
+        &cmp_json["all"]["included"],
+        &cmp_json["groups"][0]["included"],
+    ] {
+        assert_eq!(
+            slice["pricing_gaps"],
+            json!(["incomplete_usage", expected_gap])
+        );
+        assert!(slice.get("cost_basis").is_none());
+        assert!(slice.get("estimated_cost_usd").is_none());
+        assert!(slice.get("observed_estimated_cost_usd").is_none());
+    }
+
+    for mode_flag in ["--pretty", "--compact"] {
+        let bd_text_out = Command::new(art_bin())
+            .args([
+                "--data-repo",
+                root.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "report",
+                "breakdown",
+                &t,
+                "--by",
+                "role",
+                mode_flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(bd_text_out.status.success());
+        let bd_text = String::from_utf8_lossy(&bd_text_out.stdout);
+        assert!(
+            bd_text.contains(expected_gap),
+            "breakdown {mode_flag}: {bd_text}"
+        );
+
+        let cmp_text_out = Command::new(art_bin())
+            .args([
+                "--data-repo",
+                root.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "report",
+                "compare",
+                "--cohort",
+                cohort_path.to_str().unwrap(),
+                mode_flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(cmp_text_out.status.success());
+        let cmp_text = String::from_utf8_lossy(&cmp_text_out.stdout);
+        assert!(
+            cmp_text.contains(expected_gap),
+            "compare {mode_flag}: {cmp_text}"
+        );
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
