@@ -191,19 +191,23 @@ nothing.
   ended since, and a replay that changes nothing writes nothing.
 - **Coverage**: the store does not prove that it holds everything the
   engine counted, and some model requests leave no message at all. The
-  call that titles a session, the generate helper and a summary the
-  compaction precomputes in the background bill their usage into the
-  session rollups alone (`SessionEvent.UsageRecorded`, `source` `title`,
-  `generate` and their kin): no row names them, so no request record can.
-  Their usage is missing from the observed totals — one reason the
-  `session_v2` rollups exceed the sums of the message rows. A compaction
+  call that titles a session and the generate helper bill their usage into
+  the session rollups alone (`SessionEvent.UsageRecorded`, `source`
+  `title`, `generate` and their kin): no row names them, so no request
+  record can. A summary the compaction precomputes in the background bills
+  its usage into the rollups when it runs; applied later, that same usage
+  joins the cumulative usage of the compaction that reuses it — the same
+  spend, not a new call and not a second bill — and unreused it is seen
+  only in the rollups. All of this usage is missing from the observed
+  totals — one reason the `session_v2` rollups exceed the sums of the
+  message rows. A compaction
   message holds the cumulative usage of an operation of zero to several
   calls and publishes none of it at request grain ([Compaction](#compaction)).
   A Run with OpenCode requests therefore has the coverage gap
   `transcript_unrecorded_calls`, as a Run of a session transcript, of
   MiniMax Code or of ZCode: each request that the store names keeps its
   exact output usage and latency, while the Run's exact totals stay
-  unknown and are lower bounds.
+  unknown and the observed usage is their lower bound.
 
 ## Compaction
 
@@ -239,9 +243,10 @@ What the projection does about it:
   request; the store keeps none.
 - **Call count, per-call status and the split of the usage stay
   unknown.** The cumulative usage is not published at request grain and
-  does not enter the observed totals: it is missing from them, and behind
-  the gap the Run's exact totals are lower bounds of what the engine
-  spent. Nothing in the message proves a call happened: a hook declares
+  does not enter the observed totals: it is missing from them. The Run's
+  exact totals stay unknown, and the observed usage is a lower bound of
+  what the engine spent. Nothing in the message proves a call happened: a
+  hook declares
   usage with its summary, so the presence of `tokens` or `cost` separates
   nothing — not a hook from a call, and not one call from two.
 - **The model and the time are the operation's.** `model` may name a model
