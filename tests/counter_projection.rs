@@ -498,6 +498,100 @@ fn a_persistent_projection_follows_the_current_context_files() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+#[test]
+fn a_context_candidate_blocks_the_joint_total_until_it_is_known_to_be_later() {
+    let (a, b) = runs();
+    let c = encode_run_id(1_800_000_000_002, [3; 10]).unwrap();
+    let data = temp("context-candidates");
+    for (id, exec) in [(&a, "a"), (&b, "b")] {
+        append_events_to_run_file(
+            &data,
+            "demo",
+            "2026-12",
+            id,
+            &[
+                started(id),
+                linked(id, &task(1)),
+                reading(id, exec, Some(10), Some(2), 1),
+            ],
+        )
+        .unwrap();
+    }
+    let local = data.join("data/v1/repos/demo");
+    let db_path = data.join("cache.sqlite");
+    let query = || {
+        let mut db = TelemetryDb::open(&db_path).unwrap();
+        db.load_repo_dir(&local).unwrap();
+        db.task_summary(&task(1)).unwrap()
+    };
+    assert_eq!(query().total_tokens, Some(3));
+    append_events_to_run_file(
+        &data,
+        "other",
+        "2026-12",
+        &c,
+        &[started(&c), reading(&c, "c", None, Some(2), 1)],
+    )
+    .unwrap();
+    let excluded = query();
+    assert_eq!(
+        (
+            excluded.observed_input_tokens,
+            excluded.observed_output_tokens
+        ),
+        (Some(0), Some(0))
+    );
+    assert_eq!(
+        (
+            excluded.input_tokens,
+            excluded.output_tokens,
+            excluded.total_tokens
+        ),
+        (None, None, None)
+    );
+    let file = data.join(format!("data/v1/repos/other/runs/2026-12/{c}.jsonl"));
+    // The visible Runs alone do not suffice when the other file is
+    // unreadable or contains an invalid counter observation.
+    let mut broken = reading(&c, "c", Some(20), Some(2), 1);
+    if let EventPayload::RequestCompleted { counter_stream, .. } = &mut broken.payload {
+        *counter_stream = None;
+    }
+    for (text, reason) in [
+        ("{".to_owned(), "external_baseline_unavailable"),
+        (
+            serde_json::to_string(&broken).unwrap(),
+            "invalid_context_reading",
+        ),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let partial = query();
+        assert!(partial.coverage_warnings.iter().any(|w| w.contains(reason)));
+        assert_eq!(
+            (
+                partial.observed_input_tokens,
+                partial.observed_output_tokens
+            ),
+            (Some(0), Some(0))
+        );
+        assert_eq!(
+            (
+                partial.input_tokens,
+                partial.output_tokens,
+                partial.total_tokens
+            ),
+            (None, None, None)
+        );
+    }
+    let mut later = String::new();
+    for e in [started(&c), reading(&c, "c", Some(20), Some(2), 1)] {
+        later.push_str(&serde_json::to_string(&e).unwrap());
+        later.push('\n');
+    }
+    std::fs::write(file, later).unwrap();
+    assert_eq!(query().total_tokens, Some(3));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_context_keeps_readable_evidence_and_leaves_a_lower_bound() {

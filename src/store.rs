@@ -445,8 +445,8 @@ impl TelemetryDb {
                 );
                 CREATE INDEX IF NOT EXISTS counter_observations_by_stream
                     ON counter_observations (stream_key_json);
-                CREATE INDEX IF NOT EXISTS resumed_counters_by_run
-                    ON counter_observations (run_id) WHERE fresh = 0;
+                CREATE INDEX IF NOT EXISTS counter_observations_by_run
+                    ON counter_observations (run_id, fresh);
                 CREATE TABLE IF NOT EXISTS anchor_evidence (
                     run_id TEXT NOT NULL,
                     record_id TEXT NOT NULL,
@@ -1997,6 +1997,13 @@ impl TelemetryDb {
     ) -> Result<crate::coverage::Coverage<'a>, String> {
         let mut usage = HashMap::<&str, RunUsage>::new();
         let mut nodes = Vec::with_capacity(runs.len());
+        let mut counters = measurements::TaskCounters::default();
+        // Only a tie between at least two selected Runs can be resolved.
+        let ties = runs
+            .iter()
+            .filter(|run| declares_gap(run.row.gap_reason.as_deref(), "ambiguous_counter_order"))
+            .nth(1)
+            .is_some();
         for run in runs {
             let run_id = run.row.run_id.as_str();
             nodes.push(RunNode {
@@ -2004,12 +2011,18 @@ impl TelemetryDb {
                 parent_run_id: run.parent_run_id.as_deref(),
                 missing_usage: run.missing_usage,
             });
-            for record in self.measurements(run_id)? {
+            for mut record in self.measurements(run_id)? {
                 observe(run, &record)?;
+                if ties {
+                    counters.collect(run, &mut record);
+                }
                 usage.entry(run_id).or_default().push(record.row);
             }
         }
-        Ok(cover(&nodes, &usage))
+        let joint = counters.finish(self, &nodes, &mut usage)?;
+        let mut coverage = cover(&nodes, &usage);
+        coverage.totals = coverage.totals.add(&joint);
+        Ok(coverage)
     }
 
     /// 按 Task 汇总质量/投入/耗时与覆盖率（严格执行父子作用域互斥与 null 语义保留）。
