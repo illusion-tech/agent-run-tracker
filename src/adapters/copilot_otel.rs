@@ -312,7 +312,6 @@ impl Parsed {
         self.diagnostics.error_spans = error_spans;
         self.diagnostics.unknown_spans = unknown_spans;
         self.diagnostics.cancelled_spans = cancelled_spans;
-        self.diagnostics.first_pending_offset = None;
     }
 
     /// Whether any span of `session_id` is present in the file.

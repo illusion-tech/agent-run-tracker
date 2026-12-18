@@ -188,7 +188,10 @@ impl Parsed {
             .map_err(|err| err.to_string())?;
 
         let mut primary_calls = BTreeSet::new();
-        let mut aliases = BTreeSet::new();
+        // alias digest -> canonical call digest. The journal names a
+        // response alias; without the mapping the trace/span scheme could
+        // only prove existence and never compare fields.
+        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
         // Known same-semantic fields of each primary request, keyed by call
         // digest. Reconciliation is read-only, but it still compares the
         // fields both channels state and rejects a contradiction.
@@ -207,13 +210,14 @@ impl Parsed {
                 primary_usage.insert(call.clone(), usage.clone());
             }
             if let EventPayload::CopilotCallAlias {
+                call_digest,
                 alias_namespace,
                 alias_digest,
                 ..
             } = &event.payload
                 && alias_namespace == "response_id"
             {
-                aliases.insert(alias_digest.clone());
+                aliases.insert(alias_digest.clone(), call_digest.clone());
             }
         }
 
@@ -231,11 +235,8 @@ impl Parsed {
                 KeyScheme::OtelTraceSpanV1 => {
                     let alias = CallAlias::response_id(&anchor, &usage.usage_id)
                         .map_err(|err| err.to_string())?;
-                    // The alias maps to a call; the journal states the
-                    // fields, so compare against every call that shares the
-                    // alias. The projection rejects a real conflict anyway,
-                    // so an unknown mapping only skips the check.
-                    (aliases.contains(alias.digest().as_str()), None)
+                    let call = aliases.get(alias.digest().as_str()).cloned();
+                    (call.is_some(), call)
                 }
                 KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
                     unreachable!("OTel primary cannot have a non-OTel key scheme")
@@ -615,6 +616,46 @@ mod tests {
         assert_eq!(report.journal_calls, 1);
         assert_eq!(report.matched_primary_calls, 1);
         assert_eq!(report.primary_calls_without_usage, 0);
+    }
+
+    #[test]
+    fn trace_span_scheme_still_compares_known_fields() {
+        // The default scheme is trace/span, so the journal reaches the call
+        // through the response alias. The comparison must run on that path,
+        // not only on the response-ID scheme.
+        let otel = crate::adapters::copilot_otel::parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/otel.jsonl"
+        ))
+        .unwrap();
+        let events = otel
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d6f8", "producer")
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event.payload,
+            EventPayload::CopilotPrimary {
+                key_scheme: KeyScheme::OtelTraceSpanV1,
+                ..
+            }
+        )));
+
+        let journal = parse(include_str!(
+            "../../tests/fixtures/copilot-cli-1.0.125/session-events.jsonl"
+        ))
+        .unwrap();
+        // The journal agrees, so reconciliation succeeds.
+        assert_eq!(journal.reconcile(&events).unwrap().matched_primary_calls, 1);
+
+        // The same journal with a contradictory input token count is rejected.
+        let conflicting = parse(
+            &include_str!("../../tests/fixtures/copilot-cli-1.0.125/session-events.jsonl")
+                .replace("\"inputTokens\":123", "\"inputTokens\":999"),
+        )
+        .unwrap();
+        let error = conflicting.reconcile(&events).unwrap_err();
+        assert!(
+            error.contains("copilot_reconciliation_field_conflict"),
+            "the trace/span path must compare fields, got {error}"
+        );
     }
 
     #[test]
