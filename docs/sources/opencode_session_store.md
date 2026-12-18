@@ -194,8 +194,8 @@ nothing.
   call that titles a session, the generate helper and a summary the
   compaction precomputes in the background bill their usage into the
   session rollups alone (`SessionEvent.UsageRecorded`, `source` `title`,
-  `generate` and their kin): no row names them, so no request record can,
-  and their usage is part of the Run's unrecorded total — one reason the
+  `generate` and their kin): no row names them, so no request record can.
+  Their usage is missing from the observed totals — one reason the
   `session_v2` rollups exceed the sums of the message rows. A compaction
   message holds the cumulative usage of an operation of zero to several
   calls and publishes none of it at request grain ([Compaction](#compaction)).
@@ -211,15 +211,23 @@ A compaction is an operation, and its message is an operation's evidence:
 the cumulative `tokens` and `cost` of the calls it made, the status of the
 operation, the model the summary was applied with and the time the engine
 started the operation. It is not call evidence, and the official flows
-show one operation holding any number of calls:
+show one operation holding any number of calls — and a hook supplying
+usage without a call at all:
 
-- a hook can supply the summary with **no call at all**: the official test
-  completes a compaction whose request list is empty;
+- a hook can supply the summary with **no call at all**, and it may
+  declare usage alongside it: `fromHook` accepts `supplied.tokens` and
+  bills them. The official test completes a compaction whose request list
+  is empty. Even a non-zero `tokens` and `cost` therefore state no engine
+  call;
 - a first summary that misses the template is followed by a **nudge
   request**, and the message keeps the cumulative usage of both calls;
 - a summary generated on **another model** can be held and applied later:
   the official cross-model test shows one call made by the old model while
   the completed message is written with the current `model`.
+
+Four shapes result, and the store cannot tell them apart: a hook with no
+usage (0 calls), a hook with usage (0 calls), a plain summary (1 call) and
+a nudge retry (2 or more).
 
 What the projection does about it:
 
@@ -230,10 +238,12 @@ What the projection does about it:
   written. Only independent call evidence generates a single model
   request; the store keeps none.
 - **Call count, per-call status and the split of the usage stay
-  unknown.** The cumulative usage is not published at request grain: it is
-  part of the Run's unrecorded totals. Filtering on whether the message
-  holds `tokens` does not help: it separates the hook case from the rest,
-  not one call from two.
+  unknown.** The cumulative usage is not published at request grain and
+  does not enter the observed totals: it is missing from them, and behind
+  the gap the Run's exact totals are lower bounds of what the engine
+  spent. Nothing in the message proves a call happened: a hook declares
+  usage with its summary, so the presence of `tokens` or `cost` separates
+  nothing — not a hook from a call, and not one call from two.
 - **The model and the time are the operation's.** `model` may name a model
   that generated none of the usage (the held-summary case), and
   `time.created` is when the engine started the operation, which can
@@ -242,10 +252,13 @@ What the projection does about it:
 
 Recording the cumulative usage itself needs a record kind that states an
 operation rather than a call. Until an additive event type or per-call
-evidence arrives — Claude Code transcripts have the latter, which is why
-their compaction import reads each `api-request` — a compaction stays
-unrecorded. A `running` compaction is not pending either: it holds no
-records to publish.
+evidence arrives — Claude Code transcripts have the latter: the compaction
+calls of a transcript sit in `subagents/model-calls/calls.jsonl.record` as
+`model_call` attachments with `source=compact`, their `sent` and `came`
+paired per call, which is what the
+[Claude Code transcript contract](claude_code_transcript.md) reads — a
+compaction stays unrecorded. A `running` compaction is not pending either:
+it holds no records to publish.
 
 **Adapter version**: a record keeps the adapter version of the rules that
 wrote it, and a record whose shape is unchanged keeps its version with no
@@ -257,29 +270,32 @@ readers and validator upgrade before such records are shared.
 ## Measured coverage
 
 The contract rests on the store of one Windows x64 machine, read on
-2026-12-18 and 2026-12-19 with OpenCode 2.6.4 (sessions written by 2.0.15
-to 2.6.4). The store is live and grows while it is read; the counts are the
-reads. The compaction rules rest on the official message model and flows
+2026-12-19 with OpenCode 2.6.4 (sessions written by 2.0.15 to 2.6.4). The
+compaction rules rest on the official message model and flows
 (`SessionMessage.Compaction`, `SessionCompaction`), not on a measured
 compaction: no read has caught one yet. The 2.6.4 schema adds
 `credentialID` to the assistant and compaction messages and six tables
-beside the three the adapter reads; none is read, and no table holds usage
-beside `session_message`.
+beside the three the adapter reads; none is read, and no table holds
+per-request usage beside `session_message` — `session_v2` keeps the
+session-level rollups, which the adapter does not publish.
+
+Every count below is one read-only transaction taken on 2026-12-19 with
+OpenCode 2.6.4, so the denominators agree.
 
 | Measure | Count |
 | --- | ---: |
 | Sessions; those with a `parent_id`, with `fork_session_id` | 30; 14, 0 |
-| Messages | 3,922 (assistant 3,249, idle 256, user 179, synthetic 174, system 12, `model-switched` 6, `location-switched` 1, compaction 0) |
-| Assistant messages carrying `tokens` | 3,185 |
-| `finish` values: `stop`, `tool-calls`, `error`, `length`, unstamped | 260, 2,966, 63, 1, 1 |
-| Errors by `error.type`: `provider.transport`, `aborted` | 59, 4 |
-| Tool items, in `session_part` rows / inline `content[]` | 1,208 rows, split by session: older sessions inline, 2.4.1+ in rows |
-| Tool `state.status`: `completed`, `error`, `running` | 585, 13, 1 |
-| Tool items carrying a registry `namespace` | 0 |
-| Assistant `time` shapes: `(created, firstToken, streamed, completed)`, without `firstToken`, without `streamed`, in flight | 375, 2,868, 7, 1 |
+| Messages | 4,038 (assistant 3,393, idle 264, user 187, synthetic 174, system 13, `model-switched` 6, `location-switched` 1, compaction 0) |
+| Assistant messages carrying `tokens` | 3,329 of 3,393 |
+| `finish` values: `stop`, `tool-calls`, `error`, `length`, unstamped | 267, 3,061, 63, 1, 1 (sums to 3,393) |
+| Errors by `error.type`: `provider.transport`, `aborted` | 59, 4 (sums to the 63 errored) |
+| Tool items, in `session_part` rows / inline `content[]` | 725 / 3,918 |
+| Tool `state.status`: `completed`, `error`, `running` | 4,554, 88, 1 (sums to the 4,643 tool items) |
+| Tool items carrying a registry `namespace` | 0 of 4,643 |
+| Assistant `time` shapes: `(created, streamed, completed)`, with `firstToken`, without `streamed`, in flight | 2,868, 517, 7, 1 (sums to 3,393) |
 | Messages whose `tokens.input` is below `tokens.cache.read` | every message with a cache read |
 | Messages in both layouts at once | 0 |
-| v2.5.1 reading (2026-12-13): sessions / messages / part rows | 30 / 3,561 / 248 |
+| v2.5.1 reading (2026-12-13, separate reads): sessions / messages / part rows | 30 / 3,561 / 248 |
 
 The fork rule rests on the official copy implementation
 (`projector.ts`), not on a measured fork: the measured store holds none.
@@ -318,8 +334,12 @@ a message.
   and no times. Before then preview and import count the selected messages
   still pending as `pending_messages`, every call they leave unpublished as
   `pending_tools`, and the copied messages of a fork as `copied_history`.
-  Nothing is declared at `art run end` for them: the Run's totals are lower
-  bounds in any case (`transcript_unrecorded_calls`).
+  Nothing is declared at `art run end` for pending records alone: a Run that
+  holds requests of this source carries `transcript_unrecorded_calls` and
+  its totals are lower bounds. A selection that records no request at all —
+  only compactions — adds no gap of its own; declare it at the end (`art run
+  end --status succeeded --completeness partial --gap-reason
+  transcript_unrecorded_calls`).
 - **Collecting a range again**: a later import of the same range publishes
   what was pending: the messages that have settled since and the calls that
   have ended since. A message is pending while it streams, whatever process
@@ -350,7 +370,8 @@ requires:
   `input_usage_unproven`, with its stored counts in `raw_usage` only;
 - a request without `tokens` to carry `missing_usage` and no usage field;
 - a `compaction` of every shape the official flows produce — one whose hook
-  supplied the summary with no call, one whose usage is the cumulative
+  supplied the summary with no call, with and without usage declared beside
+  it, one whose usage is the cumulative
   total of a nudge retry, one whose summary was generated on another model
   and one still `running` — to publish no request, no tool call and no
   part of its usage, and to leave the Run's request counts and lower

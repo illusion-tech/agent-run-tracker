@@ -593,13 +593,16 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     );
 
     // Coverage proof: a compaction of every shape the official flows
-    // produce publishes nothing. The hook shape made no call at all, the
+    // produce publishes nothing. The hook shapes made no call at all — one
+    // with no usage and one that declared usage beside its summary, where
+    // a non-zero `tokens` and `cost` still state no engine call — the
     // completed and failed shapes carry the cumulative usage of one or
     // several calls, and the running one is in flight: a request record
     // would claim one model call and raise the Run's request lower bound,
     // so none is written and no part of the usage is published.
     for native_id in [
         "msg_fix_compact_hook",
+        "msg_fix_compact_hook_usage",
         "msg_fix_compact_done",
         "msg_fix_compact_failed",
         "msg_fix_compact_running",
