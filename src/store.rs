@@ -1915,13 +1915,16 @@ impl TelemetryDb {
 
             // Durable conflict state. A field that an earlier batch proved
             // contradictory stays contradictory: a later batch may not
-            // restore an exact value for it.
+            // restore an exact value for it. The conflict is enforced after
+            // every merge as well, so no arrival order can recover it.
             let durable_conflicts = self.field_conflicts(&run_id, &request_id)?;
             let mut conflict = false;
-            for (constraint, name) in constraints.iter_mut().zip(usage::FIELD_NAMES) {
-                if durable_conflicts.contains(name) {
-                    let bound = constraint.lower_bound.unwrap_or(0);
-                    *constraint = NumericConstraint::lower_bound(bound);
+            let mut conflicted = [false; usage::FIELDS];
+            for (idx, name) in usage::FIELD_NAMES.iter().enumerate() {
+                if durable_conflicts.contains(*name) {
+                    let bound = constraints[idx].lower_bound.unwrap_or(0);
+                    constraints[idx] = NumericConstraint::lower_bound(bound);
+                    conflicted[idx] = true;
                     conflict = true;
                 }
             }
@@ -1934,10 +1937,12 @@ impl TelemetryDb {
                     lower_bound: evidence_lower.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
                     exact: evidence_exact.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
                 };
-                // Every disclosed value is evidence about the lower bound,
-                // including one that contradicts another.
-                let disclosed = constraint.exact.or(constraint.lower_bound).unwrap_or(0);
-                constraints[idx] = constraints[idx].at_least_lower_bound(disclosed);
+                // Only a value the evidence actually states is evidence about
+                // the lower bound. A record that states neither is not zero.
+                let disclosed = constraint.exact.or(constraint.lower_bound);
+                if let Some(value) = disclosed {
+                    constraints[idx] = constraints[idx].at_least_lower_bound(value);
+                }
                 match constraints[idx].merge(constraint) {
                     Ok(merged) => constraints[idx] = merged,
                     Err(_) => {
@@ -1950,8 +1955,14 @@ impl TelemetryDb {
                             .unwrap_or(0);
                         constraints[idx] = NumericConstraint::lower_bound(bound);
                         self.mark_field_conflict(&run_id, &request_id, usage::FIELD_NAMES[idx])?;
+                        conflicted[idx] = true;
                         conflict = true;
                     }
+                }
+                if conflicted[idx] {
+                    // The durable conflict wins over the merge above.
+                    let bound = constraints[idx].lower_bound.unwrap_or(0);
+                    constraints[idx] = NumericConstraint::lower_bound(bound);
                 }
             }
             // Cross-field constraints (`reasoning <= output`,
@@ -3372,6 +3383,163 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (Some(7), Some(7), None, Some(15)));
+    }
+
+    #[test]
+    fn evidence_without_a_stated_value_is_not_zero() {
+        use crate::copilot::{
+            CopilotCallKey, FieldEvidenceId, FieldEvidenceValue, FieldSemantic, NumericConstraint,
+            PrimaryRegistration,
+        };
+        use crate::schema::{EffortTriple, NormalizedUsage, RunStatus};
+
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let registration = PrimaryRegistration::new(
+            anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelResponseIdV1,
+        )
+        .unwrap();
+        let call = CopilotCallKey::otel_response(&registration, "private-call").unwrap();
+        let call_record = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Call {
+                call: call.digest().as_str().to_owned(),
+            },
+        };
+        let provenance = |scope: MetricScope, completeness: Completeness| Provenance {
+            source: COPILOT_SESSION.into(),
+            producer_instance_id: "producer".into(),
+            source_anchor: Some(anchor.to_string()),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness,
+            gap_reason: None,
+            adapter_version: "test".into(),
+        };
+        let envelope = |id: String, payload: EventPayload| EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: id,
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload,
+        };
+        let primary = envelope(
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            }
+            .encode(),
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: provenance(MetricScope::SessionTotal, Completeness::Complete),
+            },
+        );
+        let request = envelope(
+            call_record.encode(),
+            EventPayload::RequestCompleted {
+                request_id: call_record.entity(&run),
+                native_message_id: None,
+                raw_model_id: "model".into(),
+                effort: EffortTriple::default(),
+                status: RunStatus::Succeeded,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                request_latency_ms: Some(1),
+                run_api_duration_ms: None,
+                run_duration_ms: None,
+                usage: NormalizedUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(100),
+                    ..Default::default()
+                },
+                observed_usage: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: provenance(MetricScope::Request, Completeness::Partial),
+            },
+        );
+        // Legal public evidence that states neither an exact value nor a
+        // lower bound. It is not zero.
+        let empty = |id: &str| {
+            let evidence_id =
+                FieldEvidenceId::derive(&call, "journal", id, FieldSemantic::ReasoningTokens);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field: FieldSemantic::ReasoningTokens,
+                    value: FieldEvidenceValue::numeric(NumericConstraint::unknown()),
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary.clone(), request.clone(), empty("empty")])
+            .unwrap();
+        let row: (Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (None, None),
+            "evidence that states no value leaves the field unknown"
+        );
+
+        // An explicit observed zero is a real disclosed value.
+        let zero = {
+            let evidence_id =
+                FieldEvidenceId::derive(&call, "journal", "zero", FieldSemantic::ReasoningTokens);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field: FieldSemantic::ReasoningTokens,
+                    value: FieldEvidenceValue::numeric(NumericConstraint::exact(0)),
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary, request, zero]).unwrap();
+        let row: (Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (Some(0), Some(0)), "an observed zero is disclosed");
     }
 
     #[test]

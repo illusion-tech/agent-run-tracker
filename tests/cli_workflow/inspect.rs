@@ -521,6 +521,7 @@ fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
     let state_files: Vec<_> = fs::read_dir(data_repo.join(".art").join("copilot-watch"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     assert_eq!(state_files.len(), 1, "one private watcher state");
     let anchor = agent_run_tracker::identity::PublicAnchor::derive(
@@ -912,6 +913,7 @@ fn copilot_hook_pending_is_kept_per_session() {
     let state_files: Vec<_> = fs::read_dir(data_repo.join(".art").join("copilot-watch"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
     let anchor_a = agent_run_tracker::identity::PublicAnchor::derive(
@@ -1117,6 +1119,7 @@ fn copilot_hook_keeps_the_pending_watermark() {
     let state_files: Vec<_> = fs::read_dir(data_repo.join(".art").join("copilot-watch"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
     let anchor = agent_run_tracker::identity::PublicAnchor::derive(
