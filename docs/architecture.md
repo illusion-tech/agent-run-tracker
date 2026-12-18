@@ -394,20 +394,28 @@ time (`coverage` / `store::measurements` / report builders):
 
 - **Immutability & binding invariance**: Published Run JSONL files are never
   rewritten, SQLite (`CACHE_SCHEMA_VERSION = 24`) projects only the raw event
-  facts (`cost_basis`, `started_at_ms`, `recorded_at_ms`), and v1 Task link
-  bindings (`TelemetryDb::binding_measurements`) never read the pricelist or
-  include recomputed costs in `breakdown::Amount` hashes.
+  facts (`cost_basis`, `started_at_ms`, `ended_at_ms`, `recorded_at_ms`), and v1
+  Task link bindings (`TelemetryDb::binding_measurements`) never read the
+  pricelist or include recomputed costs in `breakdown::Amount` hashes. Historical
+  v3 JSONL records that carry `cost_usd` with `cost_basis: null` remain readable
+  in SQLite projection (`cost_basis = "unknown"` in report queries without
+  upgrading to `sdk_estimated`), while write/validate rules still require
+  `cost_usd` and `cost_basis` to be paired.
 - **Native cost preservation & record kinds**: Records that already carry a
   native `cost_usd` keep their native value and `cost_basis` (e.g.
-  `sdk_estimated`, `billed_actual`). Only `RecordKind::Request` records without
-  native cost attempt pricelist recomputation; `Snapshot` and `Summary` records
-  without native cost remain unpriced.
+  `sdk_estimated`, `billed_actual`, or legacy `unknown`). Only
+  `RecordKind::Request` records without native cost attempt pricelist
+  recomputation; `Snapshot` and `Summary` records without native cost remain
+  unpriced.
 - **Date matching & canonicalization**: Requests resolve canonical models via
-  `model::canonical`, match `effective_date <= utc_date(recorded_at_ms.or(started_at_ms))`
+  `model::canonical`, match
+  `effective_date <= utc_date(started_at_ms.or(ended_at_ms).or(recorded_at_ms))`
   in `agent_run_registry::pricelist()`, and stay unpriced if the model,
   timestamp, or an effective entry on/before that date is absent (`report doctor`
-  surfaces `unpriced_models`, `unpriced_missing_timestamp_requests`, and
-  `unpriced_before_pricelist_requests`).
+  surfaces `registry_version`, `unpriced_models`,
+  `unpriced_missing_timestamp_requests`, `unpriced_before_pricelist_requests`,
+  `unpriced_missing_rate_requests`/`unpriced_missing_rates`, and
+  `unpriced_incomplete_usage_requests`).
 - **`usage::Bounds` semantics (`Partition` vs `Subsets`)**:
   - `Input::Partition` (Claude, MiniMax Code): prices `uncached`,
     `cache_read`, `cache_write`, and `output` directly from `Bounds`; `0`
@@ -420,13 +428,20 @@ time (`coverage` / `store::measurements` / report builders):
     input rates match; `observed_estimated_cost_usd` computes a conservative,
     non-double-counted lower bound across `input`, `cache_read`, and `output`
     without treating `null` rates as `0.0`.
+  - **Three pricing states & preserved gaps**: A request produces either an exact
+    cost (`Some(exact)`, including exact `$0.0` when all active categories cost
+    `$0.0`), a positive proven lower bound (`lo > 0.0`, `exact = None`), or
+    unpriced (`None`, never fabricating a zero-dollar `pricelist_recomputed`
+    lower bound when only unpriced categories were disclosed). All unresolved
+    reasons (`PricingGap` codes) are preserved alongside partial lower bounds and
+    surfaced via `pricing_gaps`.
 - **Strict `cost_basis` isolation**: Distinct `cost_basis` buckets are never
   silently added together. When an aggregate contains multiple bases, top-level
   `cost_basis` is reported as `"mixed"`, `estimated_cost_usd` and
-  `observed_estimated_cost_usd` are set to `null`, and separated totals appear
-  only in `cost_by_basis`. Subscription-harness runs recomputed from the
-  public pricelist always carry `cost_basis = "pricelist_recomputed"`, never
-  `"billed_actual"`.
+  `observed_estimated_cost_usd` are explicitly emitted as `null` in JSON, and
+  separated totals appear only in `cost_by_basis`. Subscription-harness runs
+  recomputed from the public pricelist always carry
+  `cost_basis = "pricelist_recomputed"`, never `"billed_actual"`.
 
 ## 4. Redaction Gate (`redaction.rs`)
 

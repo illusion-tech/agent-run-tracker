@@ -26,9 +26,20 @@ label-run-api = Run API
 label-estimated-cost = Estimated cost
 label-cost-basis = Cost basis
 label-pricelist = Pricelist
+label-pricelist-mismatch = Pricelist mismatch
+label-pricing-gaps = Pricing gaps
+label-registry = Registry
 label-unpriced-models = Unpriced models
 label-missing-timestamp = Missing timestamp
 label-before-pricelist = Before pricelist
+label-missing-rate = Missing rate
+label-missing-rates = Missing rates
+label-incomplete-usage = Incomplete usage
+label-attributed-cost = Attributed cost
+label-unattributed-cost = Unattributed cost
+label-group-cost = Group cost
+label-cost = Cost
+label-slice-cost = Slice cost
 label-per-accepted-cost = Cost / pass
 label-token-detail = Token detail
 label-tools = Tools
@@ -203,4 +214,4 @@ candidate-reason = reason={ $value }
 candidate-record = { $tokens } tokens model={ $model } { $key }
 cost-mixed = mixed bases (never summed directly)
 cost-basis-line = { $basis }{ $versions }
-pricelist-model-line = { $model } @ { $date } ({ $tier })
+pricelist-model-line = { $model } @ { $date } ({ $tier })  ·  checked { $checked }  ·  registry { $registry }

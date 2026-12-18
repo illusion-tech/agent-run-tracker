@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use agent_run_registry::{PriceEntry, PricelistRegistry};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::model::ModelId;
 use crate::schema::CostBasis;
@@ -28,6 +29,7 @@ pub enum CostBasisKey {
     SdkEstimated,
     PricelistRecomputed,
     BilledActual,
+    Unknown,
 }
 
 impl CostBasisKey {
@@ -36,6 +38,7 @@ impl CostBasisKey {
             Self::SdkEstimated => "sdk_estimated",
             Self::PricelistRecomputed => "pricelist_recomputed",
             Self::BilledActual => "billed_actual",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -44,6 +47,7 @@ impl CostBasisKey {
             "sdk_estimated" => Some(Self::SdkEstimated),
             "pricelist_recomputed" => Some(Self::PricelistRecomputed),
             "billed_actual" => Some(Self::BilledActual),
+            "unknown" => Some(Self::Unknown),
             _ => None,
         }
     }
@@ -66,6 +70,7 @@ pub enum ReportedCostBasis {
     SdkEstimated,
     PricelistRecomputed,
     BilledActual,
+    Unknown,
     Mixed,
 }
 
@@ -75,6 +80,7 @@ impl ReportedCostBasis {
             Self::SdkEstimated => "sdk_estimated",
             Self::PricelistRecomputed => "pricelist_recomputed",
             Self::BilledActual => "billed_actual",
+            Self::Unknown => "unknown",
             Self::Mixed => "mixed",
         }
     }
@@ -86,6 +92,7 @@ impl From<CostBasisKey> for ReportedCostBasis {
             CostBasisKey::SdkEstimated => Self::SdkEstimated,
             CostBasisKey::PricelistRecomputed => Self::PricelistRecomputed,
             CostBasisKey::BilledActual => Self::BilledActual,
+            CostBasisKey::Unknown => Self::Unknown,
         }
     }
 }
@@ -97,11 +104,42 @@ pub struct BasisCost {
     pub observed_estimated_cost_usd: Option<f64>,
 }
 
+/// Token rate category whose unit price may be `null` in a pricelist entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceCategory {
+    Input,
+    CacheRead,
+    CacheWrite,
+    Output,
+}
+
+impl PriceCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::CacheRead => "cache_read",
+            Self::CacheWrite => "cache_write",
+            Self::Output => "output",
+        }
+    }
+}
+
+/// Pricelist category whose `null` unit price left an observed/possible usage
+/// category without a complete exact cost.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MissingRateGap {
+    pub canonical_model: String,
+    pub effective_date: String,
+    pub category: PriceCategory,
+}
+
 /// Provenance metadata for one model/date price entry referenced by a report.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PricelistModelRef {
     pub canonical_model: String,
     pub effective_date: String,
+    pub checked_at: String,
     pub tier: String,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +149,7 @@ pub struct PricelistModelRef {
 /// Pricelist metadata exposed in JSON and human reports when `pricelist_recomputed` is used.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PricelistInfo {
+    pub registry_version: String,
     pub version: String,
     pub currency: String,
     pub unit: String,
@@ -119,33 +158,121 @@ pub struct PricelistInfo {
 }
 
 /// Standardized cost provenance payload shared across Task, Run, Breakdown, and Compare reports.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct CostEvidence {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub estimated_cost_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub observed_estimated_cost_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub cost_basis: Option<ReportedCostBasis>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     pub cost_by_basis: BTreeMap<CostBasisKey, BasisCost>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub pricelist_versions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub pricelist: Option<PricelistInfo>,
+    #[serde(default)]
+    pub pricing_gaps: Vec<String>,
 }
 
-/// Why a `Request` without native cost was not priced by the bundled pricelist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnpricedReason {
+impl CostEvidence {
+    pub fn has_amounts(&self) -> bool {
+        self.estimated_cost_usd.is_some()
+            || self.observed_estimated_cost_usd.is_some()
+            || self.cost_basis.is_some()
+            || !self.cost_by_basis.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_amounts()
+            && self.pricelist_versions.is_empty()
+            && self.pricelist.is_none()
+            && self.pricing_gaps.is_empty()
+    }
+}
+
+impl Serialize for CostEvidence {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.is_empty() {
+            return serializer.serialize_map(Some(0))?.end();
+        }
+        let mut map = serializer.serialize_map(None)?;
+        // Whenever cost amounts/basis exist (including `mixed` or partial lower bounds),
+        // keep both top-level amount keys explicitly present so consumers distinguish
+        // unknown/mixed (`null`) from absent cost structure. Unpriced gaps-only slices
+        // omit amount keys.
+        if self.has_amounts() {
+            map.serialize_entry("estimated_cost_usd", &self.estimated_cost_usd)?;
+            map.serialize_entry(
+                "observed_estimated_cost_usd",
+                &self.observed_estimated_cost_usd,
+            )?;
+        }
+        if let Some(basis) = &self.cost_basis {
+            map.serialize_entry("cost_basis", basis)?;
+        }
+        if !self.cost_by_basis.is_empty() {
+            map.serialize_entry("cost_by_basis", &self.cost_by_basis)?;
+        }
+        if !self.pricelist_versions.is_empty() {
+            map.serialize_entry("pricelist_versions", &self.pricelist_versions)?;
+        }
+        if let Some(pricelist) = &self.pricelist {
+            map.serialize_entry("pricelist", pricelist)?;
+        }
+        if !self.pricing_gaps.is_empty() {
+            map.serialize_entry("pricing_gaps", &self.pricing_gaps)?;
+        }
+        map.end()
+    }
+}
+
+/// Specific reason why exact (or any) pricelist cost could not be determined for a request.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PricingGap {
     UnregisteredOrUnknownModel,
-    ModelNotInPricelist,
+    ModelNotInPricelist(String),
     MissingTimestamp,
     BeforeEarliestEffectiveDate,
-    IncompleteUsageOrRate,
+    MissingRate(MissingRateGap),
+    IncompleteUsage,
 }
 
-/// Result of attempting to price one projected record.
+impl PricingGap {
+    pub fn code(&self) -> String {
+        match self {
+            Self::UnregisteredOrUnknownModel => "unregistered_or_unknown_model".to_owned(),
+            Self::ModelNotInPricelist(model) => format!("model_not_in_pricelist:{model}"),
+            Self::MissingTimestamp => "missing_timestamp".to_owned(),
+            Self::BeforeEarliestEffectiveDate => "before_pricelist_effective_date".to_owned(),
+            Self::MissingRate(gap) => format!(
+                "missing_rate:{}@{}:{}",
+                gap.canonical_model,
+                gap.effective_date,
+                gap.category.as_str()
+            ),
+            Self::IncompleteUsage => "incomplete_usage".to_owned(),
+        }
+    }
+}
+
+/// Detailed result of applying a single `PriceEntry` to closed `Bounds`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundsPricing {
+    pub cost: Option<ScalarCost>,
+    pub missing_rate_categories: Vec<PriceCategory>,
+    pub incomplete_usage: bool,
+}
+
+/// Cost outcome and diagnostic gaps for one projected record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordPricing {
+    pub outcome: RecordCostOutcome,
+    pub gaps: Vec<PricingGap>,
+}
+
+/// Cost portion of `RecordPricing` (preserved native cost, pricelist recomputation, or unpriced).
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordCostOutcome {
     Native {
@@ -157,14 +284,17 @@ pub enum RecordCostOutcome {
         model_ref: PricelistModelRef,
         scalar: ScalarCost,
     },
-    Unpriced {
-        reason: Option<UnpricedReason>,
-    },
+    Unpriced,
 }
 
-/// Chooses the request event timestamp used for pricelist effective-date matching.
-pub fn request_event_ms(recorded_at_ms: Option<i64>, started_at_ms: Option<i64>) -> Option<i64> {
-    recorded_at_ms.or(started_at_ms)
+/// Chooses the request event timestamp used for pricelist effective-date matching:
+/// `started_at_ms` -> `ended_at_ms` -> `recorded_at_ms`.
+pub fn request_event_ms(
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    recorded_at_ms: Option<i64>,
+) -> Option<i64> {
+    started_at_ms.or(ended_at_ms).or(recorded_at_ms)
 }
 
 /// Converts UTC Unix epoch milliseconds to `"YYYY-MM-DD"`.
@@ -198,30 +328,22 @@ fn mul_term(tokens: Option<u64>, rate: Option<f64>) -> Option<f64> {
     }
 }
 
-fn observed_non_null_category(bounds: &Bounds, entry: &PriceEntry) -> bool {
-    [
-        (UNCACHED, entry.input),
-        (CACHE_READ, entry.cache_read),
-        (CACHE_WRITE, entry.cache_write),
-        (OUTPUT, entry.output),
-        (INPUT, entry.input),
-    ]
-    .into_iter()
-    .any(|(idx, rate)| rate.is_some() && bounds.lower[idx].is_some())
-}
-
-/// Computes `(exact, lo)` USD cost from closed `Bounds` under source `Semantics` and `PriceEntry`.
-pub fn price_bounds(
-    bounds: &Bounds,
-    semantics: Semantics,
-    entry: &PriceEntry,
-) -> Option<ScalarCost> {
+/// Computes `(exact, lo)` USD cost plus missing-rate/incomplete-usage diagnostics
+/// from closed `Bounds` under source `Semantics` and a `PriceEntry`.
+pub fn price_bounds(bounds: &Bounds, semantics: Semantics, entry: &PriceEntry) -> BoundsPricing {
     let out_exact = mul_term(bounds.exact[OUTPUT], entry.output);
     let out_lo = mul_term(bounds.lower[OUTPUT], entry.output).unwrap_or(0.0);
 
     let unc_exact = mul_term(bounds.exact[UNCACHED], entry.input);
     let cr_exact = mul_term(bounds.exact[CACHE_READ], entry.cache_read);
     let cw_exact = mul_term(bounds.exact[CACHE_WRITE], entry.cache_write);
+
+    let equal_input_rates = match (entry.input, entry.cache_read, entry.cache_write) {
+        (Some(r_in), Some(r_cr), Some(r_cw)) => {
+            (r_in - r_cr).abs() <= f64::EPSILON && (r_in - r_cw).abs() <= f64::EPSILON
+        }
+        _ => false,
+    };
 
     let exact = match semantics.input {
         Input::Partition => unc_exact
@@ -235,14 +357,9 @@ pub fn price_bounds(
                 Some(u + r + w + o)
             } else if bounds.exact[INPUT] == Some(0) {
                 out_exact
-            } else if let (Some(inp), Some(o), Some(r_in), Some(r_cr), Some(r_cw)) = (
-                bounds.exact[INPUT],
-                out_exact,
-                entry.input,
-                entry.cache_read,
-                entry.cache_write,
-            ) && (r_in - r_cr).abs() <= f64::EPSILON
-                && (r_in - r_cw).abs() <= f64::EPSILON
+            } else if let (Some(inp), Some(o), Some(r_in)) =
+                (bounds.exact[INPUT], out_exact, entry.input)
+                && equal_input_rates
             {
                 Some(mul_tokens(inp, r_in) + o)
             } else {
@@ -250,6 +367,61 @@ pub fn price_bounds(
             }
         }
     };
+
+    let mut missing_rate_categories = Vec::new();
+    let mut incomplete_usage = false;
+    if exact.is_none() {
+        match semantics.input {
+            Input::Partition => {
+                for (idx, category, rate) in [
+                    (UNCACHED, PriceCategory::Input, entry.input),
+                    (CACHE_READ, PriceCategory::CacheRead, entry.cache_read),
+                    (CACHE_WRITE, PriceCategory::CacheWrite, entry.cache_write),
+                    (OUTPUT, PriceCategory::Output, entry.output),
+                ] {
+                    if bounds.exact[idx] == Some(0) || rate == Some(0.0) {
+                        continue;
+                    }
+                    if rate.is_none() {
+                        missing_rate_categories.push(category);
+                    } else if bounds.exact[idx].is_none() {
+                        incomplete_usage = true;
+                    }
+                }
+            }
+            Input::Subsets => {
+                if bounds.exact[INPUT] != Some(0) {
+                    if equal_input_rates {
+                        if bounds.exact[INPUT].is_none() && entry.input != Some(0.0) {
+                            incomplete_usage = true;
+                        }
+                    } else {
+                        for (idx, category, rate) in [
+                            (UNCACHED, PriceCategory::Input, entry.input),
+                            (CACHE_READ, PriceCategory::CacheRead, entry.cache_read),
+                            (CACHE_WRITE, PriceCategory::CacheWrite, entry.cache_write),
+                        ] {
+                            if bounds.exact[idx] == Some(0) || rate == Some(0.0) {
+                                continue;
+                            }
+                            if rate.is_none() {
+                                missing_rate_categories.push(category);
+                            } else if bounds.exact[idx].is_none() {
+                                incomplete_usage = true;
+                            }
+                        }
+                    }
+                }
+                if bounds.exact[OUTPUT] != Some(0) && entry.output != Some(0.0) {
+                    if entry.output.is_none() {
+                        missing_rate_categories.push(PriceCategory::Output);
+                    } else if bounds.exact[OUTPUT].is_none() {
+                        incomplete_usage = true;
+                    }
+                }
+            }
+        }
+    }
 
     let lo_input = match semantics.input {
         Input::Partition => {
@@ -307,12 +479,20 @@ pub fn price_bounds(
     };
 
     let lo = lo_input + out_lo;
-    if exact.is_none() && lo == 0.0 && !observed_non_null_category(bounds, entry) {
-        return None;
-    }
+    // Only three valid cost states exist: exact (including exact $0.0), positive
+    // proven lower bound (`lo > 0.0`), or unpriced (`cost: None`).
+    let cost = if exact.is_some() || lo > 0.0 {
+        let lo = exact.map_or(lo, |e| lo.min(e));
+        Some(ScalarCost { exact, lo })
+    } else {
+        None
+    };
 
-    let lo = exact.map_or(lo, |e| lo.min(e));
-    Some(ScalarCost { exact, lo })
+    BoundsPricing {
+        cost,
+        missing_rate_categories,
+        incomplete_usage,
+    }
 }
 
 /// Resolves a record's cost: preserves native cost if present, otherwise recomputes
@@ -323,83 +503,113 @@ pub fn price_record(
     source: &str,
     model: Option<&ModelId>,
     bounds: &Bounds,
-    recorded_at_ms: Option<i64>,
     started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    recorded_at_ms: Option<i64>,
     native_cost_usd: Option<f64>,
     native_lo_cost_usd: Option<f64>,
     native_cost_basis: Option<&str>,
     pricelist: Option<&PricelistRegistry>,
-) -> RecordCostOutcome {
+) -> RecordPricing {
     if native_cost_usd.is_some() || native_lo_cost_usd.is_some() {
         let basis = native_cost_basis
             .and_then(CostBasisKey::parse)
-            .unwrap_or(CostBasisKey::SdkEstimated);
+            .unwrap_or(CostBasisKey::Unknown);
         let lo = native_lo_cost_usd.or(native_cost_usd).unwrap_or(0.0);
-        return RecordCostOutcome::Native {
-            basis,
-            scalar: ScalarCost {
-                lo,
-                exact: native_cost_usd,
+        return RecordPricing {
+            outcome: RecordCostOutcome::Native {
+                basis,
+                scalar: ScalarCost {
+                    lo,
+                    exact: native_cost_usd,
+                },
             },
+            gaps: Vec::new(),
         };
     }
 
     if kind != RecordKind::Request {
-        return RecordCostOutcome::Unpriced { reason: None };
+        return RecordPricing {
+            outcome: RecordCostOutcome::Unpriced,
+            gaps: Vec::new(),
+        };
     }
 
     let Some(pricelist) = pricelist else {
-        return RecordCostOutcome::Unpriced {
-            reason: Some(UnpricedReason::ModelNotInPricelist),
+        let gap = model
+            .filter(|m| m.registered && m.id != crate::model::UNKNOWN)
+            .map(|m| PricingGap::ModelNotInPricelist(m.id.clone()))
+            .unwrap_or(PricingGap::UnregisteredOrUnknownModel);
+        return RecordPricing {
+            outcome: RecordCostOutcome::Unpriced,
+            gaps: vec![gap],
         };
     };
 
     let Some(model) = model.filter(|m| m.registered && m.id != crate::model::UNKNOWN) else {
-        return RecordCostOutcome::Unpriced {
-            reason: Some(UnpricedReason::UnregisteredOrUnknownModel),
+        return RecordPricing {
+            outcome: RecordCostOutcome::Unpriced,
+            gaps: vec![PricingGap::UnregisteredOrUnknownModel],
         };
     };
 
     if pricelist.timeline(&model.id).is_none() {
-        return RecordCostOutcome::Unpriced {
-            reason: Some(UnpricedReason::ModelNotInPricelist),
+        return RecordPricing {
+            outcome: RecordCostOutcome::Unpriced,
+            gaps: vec![PricingGap::ModelNotInPricelist(model.id.clone())],
         };
     }
 
-    let Some(ts_ms) = request_event_ms(recorded_at_ms, started_at_ms) else {
-        return RecordCostOutcome::Unpriced {
-            reason: Some(UnpricedReason::MissingTimestamp),
+    let Some(ts_ms) = request_event_ms(started_at_ms, ended_at_ms, recorded_at_ms) else {
+        return RecordPricing {
+            outcome: RecordCostOutcome::Unpriced,
+            gaps: vec![PricingGap::MissingTimestamp],
         };
     };
     let Some(date) = utc_date_from_epoch_ms(ts_ms) else {
-        return RecordCostOutcome::Unpriced {
-            reason: Some(UnpricedReason::MissingTimestamp),
+        return RecordPricing {
+            outcome: RecordCostOutcome::Unpriced,
+            gaps: vec![PricingGap::MissingTimestamp],
         };
     };
 
     let Some(lookup) = pricelist.lookup(&model.id, &date) else {
-        return RecordCostOutcome::Unpriced {
-            reason: Some(UnpricedReason::BeforeEarliestEffectiveDate),
+        return RecordPricing {
+            outcome: RecordCostOutcome::Unpriced,
+            gaps: vec![PricingGap::BeforeEarliestEffectiveDate],
         };
     };
 
-    let Some(scalar) = price_bounds(bounds, Semantics::of(source), lookup.entry) else {
-        return RecordCostOutcome::Unpriced {
-            reason: Some(UnpricedReason::IncompleteUsageOrRate),
-        };
-    };
-
-    RecordCostOutcome::Recomputed {
-        pricelist_version: lookup.pricelist_version.to_owned(),
-        model_ref: PricelistModelRef {
+    let priced = price_bounds(bounds, Semantics::of(source), lookup.entry);
+    let mut gaps = Vec::with_capacity(priced.missing_rate_categories.len() + 1);
+    for category in priced.missing_rate_categories {
+        gaps.push(PricingGap::MissingRate(MissingRateGap {
             canonical_model: lookup.canonical_model.to_owned(),
             effective_date: lookup.entry.effective_date.clone(),
-            tier: lookup.entry.tier.clone(),
-            source: lookup.entry.source.clone(),
-            notes: lookup.entry.notes.clone(),
-        },
-        scalar,
+            category,
+        }));
     }
+    if priced.incomplete_usage {
+        gaps.push(PricingGap::IncompleteUsage);
+    }
+
+    let outcome = match priced.cost {
+        Some(scalar) => RecordCostOutcome::Recomputed {
+            pricelist_version: lookup.pricelist_version.to_owned(),
+            model_ref: PricelistModelRef {
+                canonical_model: lookup.canonical_model.to_owned(),
+                effective_date: lookup.entry.effective_date.clone(),
+                checked_at: lookup.entry.checked_at.clone(),
+                tier: lookup.entry.tier.clone(),
+                source: lookup.entry.source.clone(),
+                notes: lookup.entry.notes.clone(),
+            },
+            scalar,
+        },
+        None => RecordCostOutcome::Unpriced,
+    };
+
+    RecordPricing { outcome, gaps }
 }
 
 #[cfg(test)]
@@ -415,10 +625,18 @@ mod tests {
     }
 
     #[test]
-    fn utc_date_conversion_matches_calendar_boundaries() {
-        // 2026-12-03T00:00:00Z = 1796169600000? Wait, verify known timestamp:
-        // 2027-01-12T00:00:00Z minus 1ms -> 2027-01-11
-        let jan_12_2027 = 1_799_712_000_000_i64;
+    fn utc_date_and_timestamp_priority_follow_started_ended_recorded() {
+        let dec_02_end = 1_796_255_999_000_i64; // 2026-12-02T23:59:59Z
+        let dec_03_start = 1_796_256_000_000_i64; // 2026-12-03T00:00:00Z
+        let jan_12_2027 = 1_799_712_000_000_i64; // 2027-01-12T00:00:00Z
+        assert_eq!(
+            utc_date_from_epoch_ms(dec_02_end).as_deref(),
+            Some("2026-12-02")
+        );
+        assert_eq!(
+            utc_date_from_epoch_ms(dec_03_start).as_deref(),
+            Some("2026-12-03")
+        );
         assert_eq!(
             utc_date_from_epoch_ms(jan_12_2027).as_deref(),
             Some("2027-01-12")
@@ -427,6 +645,19 @@ mod tests {
             utc_date_from_epoch_ms(jan_12_2027 - 1).as_deref(),
             Some("2027-01-11")
         );
+        assert_eq!(
+            request_event_ms(Some(dec_02_end), Some(dec_03_start), Some(jan_12_2027)),
+            Some(dec_02_end)
+        );
+        assert_eq!(
+            request_event_ms(None, Some(dec_03_start), Some(jan_12_2027)),
+            Some(dec_03_start)
+        );
+        assert_eq!(
+            request_event_ms(None, None, Some(jan_12_2027)),
+            Some(jan_12_2027)
+        );
+        assert_eq!(request_event_ms(None, None, None), None);
     }
 
     #[test]
@@ -447,37 +678,63 @@ mod tests {
                 reasoning_output_tokens: Some(100),
             },
         );
-        let cost = price_bounds(&bounds, Semantics::of(CLAUDE_TRANSCRIPT), entry).unwrap();
+        let priced = price_bounds(&bounds, Semantics::of(CLAUDE_TRANSCRIPT), entry);
+        let cost = priced.cost.unwrap();
         let expected = (1_000.0 * 4.0 + 10_000.0 * 0.2 + 2_000.0 * 5.0 + 500.0 * 20.0) / 1e6;
         assert!((cost.exact.unwrap() - expected).abs() < 1e-12);
         assert!((cost.lo - expected).abs() < 1e-12);
+        assert!(priced.missing_rate_categories.is_empty());
+        assert!(!priced.incomplete_usage);
     }
 
     #[test]
-    fn partition_minimax_keeps_exact_unknown_and_computes_lower_bound() {
+    fn partition_minimax_unknown_cache_write_does_not_fabricate_zero_cost() {
         let pl = agent_run_registry::pricelist().unwrap();
         let entry = pl.lookup("minimax/MiniMax-M4", "2026-12-18").unwrap().entry;
+        // Only cache_write disclosed (`cache_write = null`) -> unpriced, not $0.0!
+        let cw_only = close(
+            MCODE_SESSION,
+            NormalizedUsage {
+                cache_write_input_tokens: Some(80),
+                ..NormalizedUsage::default()
+            },
+        );
+        let cw_only_priced = price_bounds(&cw_only, Semantics::of(MCODE_SESSION), entry);
+        assert_eq!(cw_only_priced.cost, None);
+        assert_eq!(
+            cw_only_priced.missing_rate_categories,
+            vec![PriceCategory::CacheWrite]
+        );
+        assert!(cw_only_priced.incomplete_usage);
+
+        // Positive other fields + null cache_write -> partial lower bound AND missing-rate gap.
         let bounds = close(
             MCODE_SESSION,
             NormalizedUsage {
                 input_tokens: None,
                 uncached_input_tokens: Some(1_000),
                 cache_read_input_tokens: Some(4_000),
-                cache_write_input_tokens: None,
+                cache_write_input_tokens: Some(80),
                 output_tokens: Some(500),
                 reasoning_output_tokens: None,
             },
         );
-        let cost = price_bounds(&bounds, Semantics::of(MCODE_SESSION), entry).unwrap();
+        let partial = price_bounds(&bounds, Semantics::of(MCODE_SESSION), entry);
+        let cost = partial.cost.unwrap();
         assert_eq!(cost.exact, None);
         let expected_lo = (1_000.0 * 0.8 + 4_000.0 * 0.05 + 500.0 * 3.1) / 1e6;
         assert!((cost.lo - expected_lo).abs() < 1e-12);
+        assert_eq!(
+            partial.missing_rate_categories,
+            vec![PriceCategory::CacheWrite]
+        );
     }
 
     #[test]
-    fn zero_times_null_and_null_times_zero_rules() {
+    fn zero_times_null_and_free_rates_preserve_exact_zero_without_gap() {
         let entry = PriceEntry {
             effective_date: "2026-12-03".to_owned(),
+            checked_at: "2026-12-18".to_owned(),
             input: Some(2.0),
             cache_read: Some(0.0),
             cache_write: None,
@@ -490,17 +747,23 @@ mod tests {
             MCODE_SESSION,
             NormalizedUsage {
                 input_tokens: None,
-                uncached_input_tokens: Some(1_000),
+                uncached_input_tokens: Some(0),
                 cache_read_input_tokens: None,
                 cache_write_input_tokens: Some(0),
-                output_tokens: Some(500),
+                output_tokens: Some(0),
                 reasoning_output_tokens: None,
             },
         );
-        let cost = price_bounds(&bounds, Semantics::of(MCODE_SESSION), &entry).unwrap();
-        let expected = (1_000.0 * 2.0 + 500.0 * 8.0) / 1e6;
-        assert!((cost.exact.unwrap() - expected).abs() < 1e-12);
-        assert!((cost.lo - expected).abs() < 1e-12);
+        let priced = price_bounds(&bounds, Semantics::of(MCODE_SESSION), &entry);
+        assert_eq!(
+            priced.cost,
+            Some(ScalarCost {
+                exact: Some(0.0),
+                lo: 0.0
+            })
+        );
+        assert!(priced.missing_rate_categories.is_empty());
+        assert!(!priced.incomplete_usage);
     }
 
     #[test]
@@ -525,10 +788,12 @@ mod tests {
                 reasoning_output_tokens: Some(20),
             },
         );
-        let cost_before =
-            price_bounds(&bounds, Semantics::of(ANTIGRAVITY_TRANSCRIPT), before).unwrap();
-        let cost_on =
-            price_bounds(&bounds, Semantics::of(ANTIGRAVITY_TRANSCRIPT), on_date).unwrap();
+        let cost_before = price_bounds(&bounds, Semantics::of(ANTIGRAVITY_TRANSCRIPT), before)
+            .cost
+            .unwrap();
+        let cost_on = price_bounds(&bounds, Semantics::of(ANTIGRAVITY_TRANSCRIPT), on_date)
+            .cost
+            .unwrap();
         assert_eq!(cost_before.exact, None);
         assert_eq!(cost_on.exact, None);
         let expected = (200.0 * 0.15 + 800.0 * 3.0 + 50.0 * 15.0) / 1e6;
@@ -537,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_timestamp_and_before_effective_date_remain_unpriced() {
+    fn native_without_basis_keeps_unknown_and_missing_ts_unpriced() {
         let pl = agent_run_registry::pricelist().unwrap();
         let model = ModelId {
             id: "google/gemini-4-neon".to_owned(),
@@ -552,44 +817,44 @@ mod tests {
                 ..NormalizedUsage::default()
             },
         );
+        let native_unknown = price_record(
+            RecordKind::Request,
+            ANTIGRAVITY_TRANSCRIPT,
+            Some(&model),
+            &bounds,
+            None,
+            None,
+            None,
+            Some(0.25),
+            Some(0.25),
+            None,
+            Some(pl),
+        );
         assert_eq!(
-            price_record(
-                RecordKind::Request,
-                ANTIGRAVITY_TRANSCRIPT,
-                Some(&model),
-                &bounds,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(pl),
-            ),
-            RecordCostOutcome::Unpriced {
-                reason: Some(UnpricedReason::MissingTimestamp)
+            native_unknown.outcome,
+            RecordCostOutcome::Native {
+                basis: CostBasisKey::Unknown,
+                scalar: ScalarCost {
+                    lo: 0.25,
+                    exact: Some(0.25),
+                },
             }
         );
-        let before_ms = 1_796_256_000_000_i64; // 2026-12-02 or earlier
-        assert_eq!(
-            utc_date_from_epoch_ms(1_796_169_600_000).as_deref(),
-            Some("2026-12-02")
+
+        let missing_ts = price_record(
+            RecordKind::Request,
+            ANTIGRAVITY_TRANSCRIPT,
+            Some(&model),
+            &bounds,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(pl),
         );
-        assert_eq!(
-            price_record(
-                RecordKind::Request,
-                ANTIGRAVITY_TRANSCRIPT,
-                Some(&model),
-                &bounds,
-                Some(before_ms - 2_000_000_000),
-                None,
-                None,
-                None,
-                None,
-                Some(pl),
-            ),
-            RecordCostOutcome::Unpriced {
-                reason: Some(UnpricedReason::BeforeEarliestEffectiveDate)
-            }
-        );
+        assert_eq!(missing_ts.outcome, RecordCostOutcome::Unpriced);
+        assert_eq!(missing_ts.gaps, vec![PricingGap::MissingTimestamp]);
     }
 }

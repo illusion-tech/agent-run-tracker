@@ -401,6 +401,7 @@ mod pricelist {
                 "lab/model-a": [
                     {
                         "effective_date": "2026-12-01",
+                        "checked_at": "2026-12-18",
                         "input": 3.0,
                         "cache_read": 0.15,
                         "cache_write": 3.0,
@@ -411,6 +412,7 @@ mod pricelist {
                     },
                     {
                         "effective_date": "2027-01-12",
+                        "checked_at": "2026-12-18",
                         "input": 3.0,
                         "cache_read": 0.15,
                         "cache_write": 3.75,
@@ -422,6 +424,7 @@ mod pricelist {
                 "lab/model-b": [
                     {
                         "effective_date": "2026-12-05",
+                        "checked_at": "2026-12-18",
                         "input": 1.0,
                         "cache_read": 0.0,
                         "cache_write": null,
@@ -536,9 +539,29 @@ mod pricelist {
         negative_price["models"]["lab/model-a"][0]["input"] = (-1.0).into();
         assert!(parse(&negative_price).is_err());
 
-        let mut bad_url = pricelist_fixture();
-        bad_url["models"]["lab/model-a"][0]["source"] = "http://example.com".into();
-        assert!(parse(&bad_url).is_err());
+        for url in [
+            "http://example.com",
+            "https://?invalid-no-host",
+            "https://#frag",
+            "https:///path",
+            "https://:443/path",
+            "https://user@example.com/path",
+        ] {
+            let mut bad_url = pricelist_fixture();
+            bad_url["models"]["lab/model-a"][0]["source"] = url.into();
+            assert!(parse(&bad_url).is_err(), "{url}");
+        }
+
+        let mut missing_checked_at = pricelist_fixture();
+        missing_checked_at["models"]["lab/model-a"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("checked_at");
+        assert!(parse(&missing_checked_at).is_err());
+
+        let mut bad_checked_at = pricelist_fixture();
+        bad_checked_at["models"]["lab/model-a"][0]["checked_at"] = "2026-02-30".into();
+        assert!(parse(&bad_checked_at).is_err());
 
         let mut unknown_field = pricelist_fixture();
         unknown_field["extra"] = true.into();

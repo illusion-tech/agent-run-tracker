@@ -1,8 +1,11 @@
 //! All selected groups, with one Task denominator and no inferred repair cost.
 use super::{Text, WARN, field};
-use agent_run_tracker::store::{
-    RecordKind,
-    breakdown::{Breakdown, Distribution, Evidence, Group, Timing},
+use agent_run_tracker::{
+    pricing::{CostEvidence, ReportedCostBasis},
+    store::{
+        RecordKind,
+        breakdown::{Breakdown, Distribution, Evidence, Group, Timing},
+    },
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -227,6 +230,12 @@ impl Text {
                 name,
                 msg!(self.lang, "attributed", a = a, u = u, note = note),
             );
+            if let Some(c) = &d.attributed_cost {
+                self.render_cost("Attributed cost", "Attributed cost", "  ", c, false);
+            }
+            if let Some(c) = &d.unattributed_cost {
+                self.render_cost("Unattributed cost", "Unattributed cost", "  ", c, false);
+            }
             if !d.groups.is_empty() {
                 let (unit, wall) = if name == "model" {
                     ("Records", "")
@@ -236,11 +245,12 @@ impl Text {
                 let pad = |s: &str, w| super::padded(&self.label(s), w, true);
                 self.lines.push(
                     format!(
-                        "  {} {} {} {} {}",
+                        "  {} {} {} {} {} {}",
                         super::padded(&self.label("Group"), width, false),
                         pad(unit, 7),
                         pad("Tokens", 12),
                         pad("of task", 9),
+                        pad("Cost", 12),
                         pad(wall, 12)
                     )
                     .trim_end()
@@ -250,6 +260,12 @@ impl Text {
         } else {
             let note = d.reason.map(|r| format!(" reason={r}")).unwrap_or_default();
             self.row("By", format!("by={name} {a} {u}{note}"));
+            if let Some(c) = &d.attributed_cost {
+                self.render_cost("Attributed cost", "Attributed cost", "", c, false);
+            }
+            if let Some(c) = &d.unattributed_cost {
+                self.render_cost("Unattributed cost", "Unattributed cost", "", c, false);
+            }
         }
         for g in &d.groups {
             let key = self.data_field(g.key.as_deref(), "unknown");
@@ -276,6 +292,9 @@ impl Text {
                                 "{name}={key} runs={runs} {value} reported_wall_ms={ms} wall_records={wall_records}{cost_suffix}"
                             ),
                         );
+                        if g.cost.cost_basis == Some(ReportedCostBasis::Mixed) {
+                            self.render_group_mixed_cost(name, &key, &g.cost);
+                        }
                         continue;
                     }
                     let wall = if runs == wall_records {
@@ -307,6 +326,9 @@ impl Text {
                                 "model={key} effort={effort} kind={kind} records={records} {value}{cost_suffix}"
                             ),
                         );
+                        if g.cost.cost_basis == Some(ReportedCostBasis::Mixed) {
+                            self.render_group_mixed_cost("model", &key, &g.cost);
+                        }
                         continue;
                     }
                     (*records, String::new())
@@ -317,16 +339,60 @@ impl Text {
                 (Some(n), Some(t)) if t > 0 => format!("{:.1}%", 100.0 * n as f64 / t as f64),
                 _ => "—".into(),
             };
+            let cost_cell = self.pretty_cost_cell(&g.cost);
             self.lines.push(
                 format!(
-                    "  {} {count:>7} {} {share:>9} {}",
+                    "  {} {count:>7} {} {share:>9} {} {}",
                     super::padded(&label, width, false),
                     super::padded(&value, 12, true),
+                    super::padded(&cost_cell, 12, true),
                     super::padded(&wall, 12, true)
                 )
                 .trim_end()
                 .to_owned(),
             );
+            if g.cost.cost_basis == Some(ReportedCostBasis::Mixed) {
+                self.render_group_mixed_cost(name, &key, &g.cost);
+            }
+        }
+    }
+
+    fn pretty_cost_cell(&self, c: &CostEvidence) -> String {
+        match c.cost_basis {
+            Some(ReportedCostBasis::Mixed) => "mixed".to_owned(),
+            Some(_) => match (c.estimated_cost_usd, c.observed_estimated_cost_usd) {
+                (Some(exact), _) => self.format_usd(exact),
+                (None, Some(obs)) => format!("≥{}", self.format_usd(obs)),
+                _ => "—".to_owned(),
+            },
+            None => "—".to_owned(),
+        }
+    }
+
+    fn render_group_mixed_cost(&mut self, dim: &str, key: &str, c: &CostEvidence) {
+        for (basis, bc) in &c.cost_by_basis {
+            let exact = self.usd_optional(bc.estimated_cost_usd);
+            let observed = self.usd_optional(bc.observed_estimated_cost_usd);
+            if self.pretty {
+                self.lines.push(format!(
+                    "    {}  ·  {}",
+                    basis.as_str(),
+                    msg!(
+                        self.lang,
+                        "cost-estimate",
+                        exact = exact,
+                        observed = observed
+                    )
+                ));
+            } else {
+                self.row(
+                    "Group cost",
+                    format!(
+                        "{dim}={key} basis={} total_usd={exact} observed_usd={observed}",
+                        basis.as_str()
+                    ),
+                );
+            }
         }
     }
 }

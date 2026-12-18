@@ -207,7 +207,8 @@ truth alongside the harness and model registries.
 - Each model maps to a non-empty array of dated entries with strictly increasing
   UTC `effective_date` (`YYYY-MM-DD`) values:
   `input`, `cache_read`, `cache_write`, `output` (`Option<f64>`), `tier`,
-  `source` (`https://...`), and optional `notes`.
+  `source` (`https://...` with valid host), `checked_at` (`YYYY-MM-DD`), and
+  optional `notes`.
 - **Free vs unknown (`0.0` vs `null`)**: `0.0` explicitly records a category that
   is published as free (`$0.00 / 1M`), whereas `null` records an unknown or
   unpublished per-token rate and never acts as `0.0` when pricing non-zero usage.
@@ -232,7 +233,8 @@ Loading a registry fails, and so does every check that needs it, when:
   or names an unregistered one;
 - the pricelist has an invalid `schema_version`/`currency`/`unit`, empty
   `models`, an unregistered model key, invalid/non-increasing `effective_date`,
-  negative/non-finite unit price, or malformed `tier`/`source`.
+  invalid `checked_at`, negative/non-finite unit price, or malformed
+  `tier`/`source` (including hostless HTTPS URLs).
 
 The registry tests load all bundled registries, so a pull request that breaks
 one fails before release. A consumer that cannot load a registry fails closed.

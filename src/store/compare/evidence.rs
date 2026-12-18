@@ -324,11 +324,11 @@ impl<'a> Population<'a> {
             if partial && let Some(n) = totals.amount.tokens.take() {
                 totals.amount.observed_tokens = Some(n);
             }
-            if partial {
-                totals.cost.estimated_cost_usd = None;
-                for basis_cost in totals.cost.cost_by_basis.values_mut() {
-                    basis_cost.estimated_cost_usd = None;
-                }
+        }
+        if !runs.is_empty() && partial {
+            totals.cost.estimated_cost_usd = None;
+            for basis_cost in totals.cost.cost_by_basis.values_mut() {
+                basis_cost.estimated_cost_usd = None;
             }
         }
         row.included = totals;
@@ -351,34 +351,36 @@ impl<'a> Population<'a> {
             runs: runs.len(),
             ..Slice::default()
         };
-        if mixed || runs.is_empty() {
+        if runs.is_empty() {
             return result;
         }
         let usage = if direct { &self.direct } else { &self.usage };
         let nodes: Vec<_> = runs.iter().copied().map(node).collect();
         let coverage = cover(&nodes, usage);
-        for message in coverage.warnings {
-            if let Some((code, _)) = message.split_once(':') {
-                match code {
-                    "partial_subtree_coverage" => {
-                        result.warnings.insert("partial_subtree_coverage");
-                    }
-                    "coverage_bounds_conflict" => {
-                        result.warnings.insert("coverage_bounds_conflict");
-                    }
-                    _ => {
-                        result.warnings.insert("coverage_gap");
+        if !mixed {
+            for message in coverage.warnings {
+                if let Some((code, _)) = message.split_once(':') {
+                    match code {
+                        "partial_subtree_coverage" => {
+                            result.warnings.insert("partial_subtree_coverage");
+                        }
+                        "coverage_bounds_conflict" => {
+                            result.warnings.insert("coverage_bounds_conflict");
+                        }
+                        _ => {
+                            result.warnings.insert("coverage_gap");
+                        }
                     }
                 }
             }
+            // Absence alone weakens the total only outside tree coverage.
+            // Direct slices pass no tree readings, so require their own evidence.
+            result.amount = Amount::from_bounds(if coverage.has_unmeasured_runs {
+                coverage.totals.unknown()
+            } else {
+                coverage.totals
+            });
         }
-        // Absence alone weakens the total only outside tree coverage.
-        // Direct slices pass no tree readings, so require their own evidence.
-        result.amount = Amount::from_bounds(if coverage.has_unmeasured_runs {
-            coverage.totals.unknown()
-        } else {
-            coverage.totals
-        });
         let registry = agent_run_registry::pricelist().ok();
         result.cost = coverage
             .cost

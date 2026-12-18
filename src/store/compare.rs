@@ -24,11 +24,25 @@ pub struct Comparison {
     pub cross_group: Slice,
     /// Exposure only, excluded even from the all row.
     pub outside: Slice,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pricelist_mismatches: Vec<PricelistMismatch>,
     pub warnings: BTreeSet<&'static str>,
     pub repair_tokens: Option<u64>,
     pub retry_tokens: Option<u64>,
     pub rework_retry_evidence: &'static str,
     pub unavailable: [&'static str; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct PricelistEntryKey {
+    pub effective_date: String,
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PricelistMismatch {
+    pub canonical_model: String,
+    pub group_entries: BTreeMap<String, Vec<PricelistEntryKey>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -325,6 +339,11 @@ impl TelemetryDb {
             warnings.insert("pricelist_version_mismatch");
             all.warnings.insert("pricelist_version_mismatch");
         }
+        let pricelist_mismatches =
+            detect_pricelist_mismatches(&cohort.groups, &mut rows, &all, &mut warnings);
+        if !pricelist_mismatches.is_empty() {
+            all.warnings.insert("pricelist_entry_mismatch");
+        }
         let mut links = self
             .conn
             .prepare("SELECT task_id FROM task_links")
@@ -362,6 +381,7 @@ impl TelemetryDb {
             all,
             cross_group,
             outside,
+            pricelist_mismatches,
             warnings,
             repair_tokens: None,
             retry_tokens: None,
@@ -373,6 +393,82 @@ impl TelemetryDb {
             unavailable: ["repair_time", "retry_time", "human_intervention"],
         })
     }
+}
+
+fn detect_pricelist_mismatches(
+    plans: &[Plan],
+    rows: &mut [Row],
+    all: &Row,
+    warnings: &mut BTreeSet<&'static str>,
+) -> Vec<PricelistMismatch> {
+    let mut union_by_model: BTreeMap<String, BTreeSet<PricelistEntryKey>> = BTreeMap::new();
+    let mut by_model_group: BTreeMap<String, BTreeMap<String, BTreeSet<PricelistEntryKey>>> =
+        BTreeMap::new();
+    for (plan, row) in plans.iter().zip(rows.iter()) {
+        if let Some(pricelist) = &row.included.cost.pricelist {
+            for model in &pricelist.models {
+                let entry = PricelistEntryKey {
+                    effective_date: model.effective_date.clone(),
+                    tier: model.tier.clone(),
+                };
+                union_by_model
+                    .entry(model.canonical_model.clone())
+                    .or_default()
+                    .insert(entry.clone());
+                by_model_group
+                    .entry(model.canonical_model.clone())
+                    .or_default()
+                    .entry(plan.id.clone())
+                    .or_default()
+                    .insert(entry);
+            }
+        }
+    }
+    if let Some(pricelist) = &all.included.cost.pricelist {
+        for model in &pricelist.models {
+            union_by_model
+                .entry(model.canonical_model.clone())
+                .or_default()
+                .insert(PricelistEntryKey {
+                    effective_date: model.effective_date.clone(),
+                    tier: model.tier.clone(),
+                });
+        }
+    }
+    let mismatched_models: BTreeSet<String> = union_by_model
+        .into_iter()
+        .filter(|(_, entries)| entries.len() > 1)
+        .map(|(model, _)| model)
+        .collect();
+    if mismatched_models.is_empty() {
+        return Vec::new();
+    }
+    warnings.insert("pricelist_entry_mismatch");
+    for row in rows.iter_mut() {
+        if let Some(pricelist) = &row.included.cost.pricelist
+            && pricelist
+                .models
+                .iter()
+                .any(|m| mismatched_models.contains(&m.canonical_model))
+        {
+            row.warnings.insert("pricelist_entry_mismatch");
+        }
+    }
+    mismatched_models
+        .into_iter()
+        .map(|canonical_model| {
+            let group_entries = by_model_group
+                .remove(&canonical_model)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(group_id, entries)| (group_id, entries.into_iter().collect()))
+                .collect();
+            PricelistMismatch {
+                canonical_model,
+                group_entries,
+            }
+        })
+        .collect()
 }
 
 impl Observed {

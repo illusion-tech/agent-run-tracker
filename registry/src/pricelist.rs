@@ -16,6 +16,8 @@ const REQUIRED_UNIT: &str = "per_1m_tokens";
 pub struct PriceEntry {
     /// First UTC calendar day (`YYYY-MM-DD`) when this entry takes effect.
     pub effective_date: String,
+    /// UTC calendar day (`YYYY-MM-DD`) when the listed source was checked.
+    pub checked_at: String,
     /// USD per 1M uncached input tokens, or `None` when unknown.
     pub input: Option<f64>,
     /// USD per 1M cache-read input tokens, or `None` when unknown.
@@ -210,6 +212,12 @@ impl PricelistRegistry {
                     }
                 }
 
+                if !valid_date(&entry.checked_at) {
+                    return Err(RegistryError::pricelist(format!(
+                        "model `{model_id}` @ {} has invalid checked_at `{}`",
+                        entry.effective_date, entry.checked_at
+                    )));
+                }
                 if !clean_text(&entry.tier) {
                     return Err(RegistryError::pricelist(format!(
                         "model `{model_id}` @ {} has empty or malformed tier",
@@ -238,8 +246,28 @@ impl PricelistRegistry {
 }
 
 fn valid_https_url(url: &str) -> bool {
-    url.strip_prefix("https://").is_some_and(|rest| {
-        rest.split('/').next().is_some_and(|host| !host.is_empty())
-            && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
-    })
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }

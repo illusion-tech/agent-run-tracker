@@ -82,6 +82,10 @@ pub struct Distribution {
     pub observed_attributed_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_unattributed_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributed_cost: Option<CostEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed_cost: Option<CostEvidence>,
     pub reason: Option<&'static str>,
     pub groups: Vec<Group>,
 }
@@ -166,10 +170,11 @@ impl TelemetryDb {
             }
         }
         let amount = Amount::from_bounds(coverage.totals);
+        let registry = agent_run_registry::pricelist().ok();
         let cost = coverage
             .cost
             .as_ref()
-            .map(|c| c.to_evidence(agent_run_registry::pricelist().ok()))
+            .map(|c| c.to_evidence(registry))
             .unwrap_or_default();
         let timing = timeline.finish(same_clock);
         if let Some(reason) = timing.unavailable_reason
@@ -190,7 +195,9 @@ impl TelemetryDb {
                 by,
                 &runs,
                 amount.tokens,
+                coverage.cost.as_ref(),
                 warnings.contains("partial_subtree_coverage"),
+                registry,
             ),
             // PR rounds alone identify neither the repair Runs nor which
             // part of their usage relates to a repair or retry.

@@ -11,7 +11,7 @@ use crate::coverage::{
     ApiReading, Cost, CostShare, Row as CoverageRow, RunNode, RunUsage, Scope, walk_forest,
 };
 use crate::model::{self, ModelId};
-use crate::pricing::{self, CostBasisKey, RecordCostOutcome, UnpricedReason};
+use crate::pricing::{self, CostBasisKey, PricingGap, RecordCostOutcome};
 use crate::schema::{NormalizedUsage, has_declared_usage_gap};
 use crate::usage::{self, Bounds};
 
@@ -61,7 +61,7 @@ pub(super) struct Measurement {
     pub kind: RecordKind,
     pub has_latency: bool,
     pub missing_baseline: bool,
-    pub unpriced_reason: Option<UnpricedReason>,
+    pub pricing_gaps: Vec<PricingGap>,
     pub row: CoverageRow,
     pub reported: Option<Box<Bounds>>,
     pub inferred_initial_output: bool,
@@ -341,7 +341,7 @@ impl TelemetryDb {
                         request_id, lo_cost_usd, cost_share_nanos,
                         cost_share_after, uncached_input_tokens,
                         lo_uncached_input_tokens, cost_basis, started_at_ms,
-                        recorded_at_ms
+                        recorded_at_ms, ended_at_ms
                  FROM projected_requests WHERE run_id = ?1",
             )
             .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
@@ -408,6 +408,7 @@ impl TelemetryDb {
                 let native_cost_basis: Option<String> = row.get(28)?;
                 let started_at_ms: Option<i64> = row.get(29)?;
                 let recorded_at_ms: Option<i64> = row.get(30)?;
+                let ended_at_ms: Option<i64> = row.get(31)?;
                 let share_nanos: Option<i64> = row.get(24)?;
                 let share_after: Option<String> = row.get(25)?;
                 let desktop = source == DESKTOP_SOURCE && scope == "run_self";
@@ -430,22 +431,25 @@ impl TelemetryDb {
                     Some(requested) => requested.to_owned(),
                     None => effort,
                 };
-                let (cost, unpriced_reason, share_basis) = if report_mode {
-                    match pricing::price_record(
+                let (cost, pricing_gaps, share_basis) = if report_mode {
+                    let priced = pricing::price_record(
                         kind,
                         &source,
                         model.as_ref(),
                         &usage,
-                        recorded_at_ms,
                         started_at_ms,
+                        ended_at_ms,
+                        recorded_at_ms,
                         cost_exact,
                         lo_cost_usd,
                         native_cost_basis.as_deref(),
                         registry,
-                    ) {
+                    );
+                    let gap_codes: Vec<String> = priced.gaps.iter().map(PricingGap::code).collect();
+                    match priced.outcome {
                         RecordCostOutcome::Native { basis, scalar } => (
                             Cost::stated(basis, scalar.lo, scalar.exact),
-                            None,
+                            priced.gaps,
                             Some(basis),
                         ),
                         RecordCostOutcome::Recomputed {
@@ -453,22 +457,25 @@ impl TelemetryDb {
                             model_ref,
                             scalar,
                         } => (
-                            Cost::recomputed(pricelist_version, model_ref, scalar.lo, scalar.exact),
-                            None,
+                            Cost::recomputed(pricelist_version, model_ref, scalar.lo, scalar.exact)
+                                .with_gaps(gap_codes),
+                            priced.gaps,
                             Some(CostBasisKey::PricelistRecomputed),
                         ),
-                        RecordCostOutcome::Unpriced { reason } => (Cost::UNPRICED, reason, None),
+                        RecordCostOutcome::Unpriced => {
+                            (Cost::UNPRICED.with_gaps(gap_codes), priced.gaps, None)
+                        }
                     }
                 } else {
                     let basis = native_cost_basis
                         .as_deref()
                         .and_then(CostBasisKey::parse)
-                        .unwrap_or(CostBasisKey::SdkEstimated);
+                        .unwrap_or(CostBasisKey::Unknown);
                     let cost = match (cost_exact, lo_cost_usd) {
                         (None, None) => Cost::UNPRICED,
                         (exact, lo) => Cost::stated(basis, lo.or(exact).unwrap_or(0.0), exact),
                     };
-                    (cost, None, Some(basis))
+                    (cost, Vec::new(), Some(basis))
                 };
                 let share = share_nanos.map(|nanos| CostShare {
                     id: request_id.clone(),
@@ -498,7 +505,7 @@ impl TelemetryDb {
                     missing_baseline,
                     reported,
                     inferred_initial_output,
-                    unpriced_reason,
+                    pricing_gaps,
                     row: CoverageRow {
                         scope: if !tree {
                             Scope::Direct
