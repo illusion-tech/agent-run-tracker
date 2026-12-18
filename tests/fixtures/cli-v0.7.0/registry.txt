@@ -3,9 +3,10 @@
 Usage: art registry [OPTIONS] <COMMAND>
 
 Commands:
-  lookup  查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
-  check   只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
-  help    Print this message or the help of the given subcommand(s)
+  lookup     查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
+  check      只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
+  pricelist  查看内置公开参考价格表或按模型/日期查询有效单价。
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
       --data-repo <DATA_REPO>  公开或本地 JSONL 数据仓根目录（覆盖用户配置与 ART_DATA_REPO）。

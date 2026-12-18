@@ -192,6 +192,10 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
         unresolved_commits: vec![],
         missing_rework_rounds: vec![],
         unregistered_models: vec![],
+        pricelist_version: None,
+        unpriced_models: vec![],
+        unpriced_missing_timestamp_requests: 0,
+        unpriced_before_pricelist_requests: 0,
     };
     for i in 0..3 {
         d.completeness_gaps.push(CompletenessGap {

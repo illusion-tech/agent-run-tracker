@@ -387,6 +387,47 @@ Registries](registry.md) states how a model is registered and how the
 snapshot is refreshed. A registry change changes reports only, never
 records.
 
+### 3.5 Read-Only Pricelist Cost Recomputation (`pricing.rs`)
+
+Public reference cost recomputation runs strictly read-only at report query
+time (`coverage` / `store::measurements` / report builders):
+
+- **Immutability & binding invariance**: Published Run JSONL files are never
+  rewritten, SQLite (`CACHE_SCHEMA_VERSION = 24`) projects only the raw event
+  facts (`cost_basis`, `started_at_ms`, `recorded_at_ms`), and v1 Task link
+  bindings (`TelemetryDb::binding_measurements`) never read the pricelist or
+  include recomputed costs in `breakdown::Amount` hashes.
+- **Native cost preservation & record kinds**: Records that already carry a
+  native `cost_usd` keep their native value and `cost_basis` (e.g.
+  `sdk_estimated`, `billed_actual`). Only `RecordKind::Request` records without
+  native cost attempt pricelist recomputation; `Snapshot` and `Summary` records
+  without native cost remain unpriced.
+- **Date matching & canonicalization**: Requests resolve canonical models via
+  `model::canonical`, match `effective_date <= utc_date(recorded_at_ms.or(started_at_ms))`
+  in `agent_run_registry::pricelist()`, and stay unpriced if the model,
+  timestamp, or an effective entry on/before that date is absent (`report doctor`
+  surfaces `unpriced_models`, `unpriced_missing_timestamp_requests`, and
+  `unpriced_before_pricelist_requests`).
+- **`usage::Bounds` semantics (`Partition` vs `Subsets`)**:
+  - `Input::Partition` (Claude, MiniMax Code): prices `uncached`,
+    `cache_read`, `cache_write`, and `output` directly from `Bounds`; `0`
+    tokens with a `null` rate yields `0.0` (`0 * null = 0`), `null` tokens with
+    a `0.0` rate yields `0.0`, while non-zero or unknown usage paired with a
+    `null` rate keeps `estimated_cost_usd` unknown and accumulates only proven
+    lower bounds into `observed_estimated_cost_usd`.
+  - `Input::Subsets` (Antigravity, Codex): when `uncached_input_tokens` is
+    omitted, `estimated_cost_usd` stays unknown unless `input == 0` or all three
+    input rates match; `observed_estimated_cost_usd` computes a conservative,
+    non-double-counted lower bound across `input`, `cache_read`, and `output`
+    without treating `null` rates as `0.0`.
+- **Strict `cost_basis` isolation**: Distinct `cost_basis` buckets are never
+  silently added together. When an aggregate contains multiple bases, top-level
+  `cost_basis` is reported as `"mixed"`, `estimated_cost_usd` and
+  `observed_estimated_cost_usd` are set to `null`, and separated totals appear
+  only in `cost_by_basis`. Subscription-harness runs recomputed from the
+  public pricelist always carry `cost_basis = "pricelist_recomputed"`, never
+  `"billed_actual"`.
+
 ## 4. Redaction Gate (`redaction.rs`)
 
 Run events go through `check_public_redaction` before append. `sync pr`

@@ -189,7 +189,36 @@ that resells it.
 
 Data source: [models.dev](https://github.com/anomalyco/models.dev) (MIT).
 
-## 4. Integrity
+## 4. Public Reference Pricelist (`pricelist.json`)
+
+The bundled pricelist in `registry/data/pricelist.json` provides public API
+reference unit prices (`USD` per 1M tokens) as an ecosystem-wide single source of
+truth alongside the harness and model registries.
+
+### 4.1 Schema and Semantics
+
+- Top-level fields (`deny_unknown_fields`): `schema_version` (`1`),
+  `pricelist_version` (unique version identifier string, e.g. `2026-12-18`),
+  `currency` (`"USD"`), `unit` (`"per_1m_tokens"`), `note`, and a non-empty
+  `models` map.
+- Keys in `models` must be registered canonical model IDs from `ModelRegistry`.
+  Tool-specific prefixes, aliases, and effort suffixes (`gemini-4-neon-medium`)
+  are resolved beforehand via `model::canonical`.
+- Each model maps to a non-empty array of dated entries with strictly increasing
+  UTC `effective_date` (`YYYY-MM-DD`) values:
+  `input`, `cache_read`, `cache_write`, `output` (`Option<f64>`), `tier`,
+  `source` (`https://...`), and optional `notes`.
+- **Free vs unknown (`0.0` vs `null`)**: `0.0` explicitly records a category that
+  is published as free (`$0.00 / 1M`), whereas `null` records an unknown or
+  unpublished per-token rate and never acts as `0.0` when pricing non-zero usage.
+
+### 4.2 Consumers and Lookup
+
+Call `agent_run_registry::pricelist()` (`PricelistRegistry::lookup(model, date)`
+or `PricelistRegistry::timeline(model)`), or inspect interactively via
+`art registry pricelist [--model <MODEL>] [--date <YYYY-MM-DD>]`.
+
+## 5. Integrity
 
 Loading a registry fails, and so does every check that needs it, when:
 
@@ -200,12 +229,15 @@ Loading a registry fails, and so does every check that needs it, when:
   date;
 - a local model registration has no source;
 - a hint or an alias is malformed, duplicated, collides with a registered ID
-  or names an unregistered one.
+  or names an unregistered one;
+- the pricelist has an invalid `schema_version`/`currency`/`unit`, empty
+  `models`, an unregistered model key, invalid/non-increasing `effective_date`,
+  negative/non-finite unit price, or malformed `tier`/`source`.
 
-The registry tests load both registries, so a pull request that breaks one
-fails before release. A consumer that cannot load a registry fails closed.
+The registry tests load all bundled registries, so a pull request that breaks
+one fails before release. A consumer that cannot load a registry fails closed.
 
-## 5. Releases and Consumers
+## 6. Releases and Consumers
 
 A registry change ships in an ART release, versioned with `art`; a change
 of the registries alone can be a patch release. A consumer pins the release

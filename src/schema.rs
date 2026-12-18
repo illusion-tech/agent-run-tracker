@@ -119,12 +119,31 @@ pub(crate) fn has_declared_usage_gap(gap_reason: Option<&str>) -> bool {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostBasis {
     SdkEstimated,
     PricelistRecomputed,
     BilledActual,
+}
+
+impl CostBasis {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SdkEstimated => "sdk_estimated",
+            Self::PricelistRecomputed => "pricelist_recomputed",
+            Self::BilledActual => "billed_actual",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sdk_estimated" => Some(Self::SdkEstimated),
+            "pricelist_recomputed" => Some(Self::PricelistRecomputed),
+            "billed_actual" => Some(Self::BilledActual),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

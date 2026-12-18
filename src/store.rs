@@ -20,10 +20,11 @@ use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
 };
+use crate::pricing::{BasisCost, CostBasisKey, PricelistInfo, ReportedCostBasis, UnpricedReason};
 use crate::rules::{Metric, describe, projection_violations};
 use crate::schema::{
-    Completeness, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
-    MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION,
+    Completeness, CostBasis, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload,
+    MetricMode, MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION,
 };
 use crate::usage::{Bounds, Semantics};
 
@@ -152,10 +153,18 @@ pub struct TaskSummary {
     pub observed_output_tokens: Option<u64>,
     pub reasoning_output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
-    /// 完整的 SDK/价目表估算成本（仅纳入未抑制的 Run，绝不含私人实付账单）；证据不能确定完整估算时为空。
+    /// 完整的 SDK/价目表估算成本（仅纳入未抑制的 Run，绝不含私人实付账单）；证据不能确定完整估算或存在混算口径时为空。
     pub estimated_cost_usd: Option<f64>,
-    /// 已观测的估算成本下界；没有任何金额证据时为空，明确披露为零时为 0。
+    /// 已观测的估算成本下界；没有任何金额证据或存在混算口径时为空，明确披露为零时为 0。
     pub observed_estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<ReportedCostBasis>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cost_by_basis: BTreeMap<CostBasisKey, BasisCost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pricelist_versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricelist: Option<PricelistInfo>,
     /// 完整的运行级 API 耗时，与单次请求延迟严格分离；
     /// 同一条流有多个读数而上游未说明其关系时为空。
     pub run_api_duration_ms: Option<u64>,
@@ -212,6 +221,12 @@ pub struct DoctorReport {
     /// Models that requests name and the model registry does not hold, to
     /// register (`docs/registry.md`); in report order.
     pub unregistered_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricelist_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpriced_models: Vec<String>,
+    pub unpriced_missing_timestamp_requests: u64,
+    pub unpriced_before_pricelist_requests: u64,
 }
 
 /// 未采集评审返工轮次的 PR。
@@ -248,7 +263,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 23;
+const CACHE_SCHEMA_VERSION: u32 = 24;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -311,6 +326,7 @@ struct CounterObservation {
     /// The cumulative cost in billionths of a dollar, as the only
     /// field of a usage, so it is attributed like a token field.
     cost: NormalizedUsage,
+    cost_basis: Option<String>,
     share_json: Option<String>,
 }
 
@@ -441,6 +457,7 @@ impl TelemetryDb {
                     -- A cumulative estimated cost, attributed like a token
                     -- field.
                     cost_usd REAL,
+                    cost_basis TEXT,
                     share_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS counter_observations_by_stream
@@ -495,6 +512,7 @@ impl TelemetryDb {
                     -- holds the complete estimate when it is proven.
                     lo_cost_usd REAL,
                     cost_usd REAL,
+                    cost_basis TEXT,
                     -- An exact cost share of a counter in whole billionths,
                     -- and the request whose share ends where this one
                     -- starts: a chain of such shares gives up one billionth
@@ -515,6 +533,8 @@ impl TelemetryDb {
                     -- one message disclosed apart can be merged.
                     uncached_input_tokens INTEGER,
                     lo_uncached_input_tokens INTEGER,
+                    started_at_ms INTEGER,
+                    recorded_at_ms INTEGER,
                     ended_at_ms INTEGER,
                     metadata_revision INTEGER NOT NULL DEFAULT 0
                 );
@@ -576,7 +596,8 @@ impl TelemetryDb {
                            r.lo_cache_write_input_tokens, r.lo_output_tokens,
                            r.lo_reasoning_output_tokens, r.ended_at_ms,
                            r.lo_cost_usd, r.cost_share_nanos, r.cost_share_after,
-                           r.uncached_input_tokens, r.lo_uncached_input_tokens
+                           r.uncached_input_tokens, r.lo_uncached_input_tokens,
+                           r.cost_basis, r.started_at_ms, r.recorded_at_ms
                     FROM requests r
                     WHERE NOT (r.source = 'codex_desktop_jsonl' AND r.scope = 'run_self' AND EXISTS (
                         SELECT 1 FROM desktop_usage d WHERE d.run_id = r.run_id
@@ -590,7 +611,8 @@ impl TelemetryDb {
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens,
                            source_anchor, input_tokens, cache_read_input_tokens,
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens, NULL,
-                           NULL, NULL, NULL, NULL, NULL
+                           NULL, NULL, NULL, NULL, NULL,
+                           NULL, NULL, NULL
                     FROM desktop_usage WHERE has_summary;
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason, request_id
@@ -673,6 +695,7 @@ impl TelemetryDb {
             ended_at_ms,
             provenance,
             cost_usd,
+            cost_basis,
             ..
         } = &event.payload
         else {
@@ -690,8 +713,8 @@ impl TelemetryDb {
                     ingest_event_id, stream_key_json, request_id, run_id, order_ms, fresh,
                     completeness, gap_reason, input_tokens, cache_read_input_tokens,
                     cache_write_input_tokens, output_tokens, reasoning_output_tokens,
-                    uncached_input_tokens, cost_usd
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    uncached_input_tokens, cost_usd, cost_basis
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 ON CONFLICT(ingest_event_id) DO UPDATE SET request_id = excluded.request_id
                 WHERE counter_observations.request_id IS NULL AND excluded.request_id IS NOT NULL",
                 params![
@@ -710,6 +733,7 @@ impl TelemetryDb {
                     usage.reasoning_output_tokens.map(|v| v as i64),
                     usage.uncached_input_tokens.map(|v| v as i64),
                     cost_usd,
+                    cost_basis.map(CostBasis::as_str),
                 ],
             )
             .map_err(|err| format!("记录累计快照失败: {err}"))?;
@@ -738,7 +762,7 @@ impl TelemetryDb {
                 "SELECT ingest_event_id, request_id, run_id, order_ms, fresh, completeness,
                         gap_reason, input_tokens, cache_read_input_tokens,
                         cache_write_input_tokens, output_tokens, reasoning_output_tokens,
-                        share_json, uncached_input_tokens, cost_usd
+                        share_json, uncached_input_tokens, cost_usd, cost_basis
                  FROM counter_observations WHERE stream_key_json = ?1",
             )
             .map_err(read_error)?;
@@ -767,6 +791,7 @@ impl TelemetryDb {
                     output_tokens: row.get::<_, Option<f64>>(14)?.map(to_nanos),
                     ..NormalizedUsage::default()
                 },
+                cost_basis: row.get(15)?,
             })
         })
         .map_err(read_error)?
@@ -794,6 +819,14 @@ impl TelemetryDb {
                 ..row.reading()
             })
             .collect();
+        let distinct_bases: HashSet<&str> = rows
+            .iter()
+            .filter_map(|row| row.cost_basis.as_deref())
+            .collect();
+        let conflicting_bases = distinct_bases.len() > 1;
+        let single_basis = (distinct_bases.len() == 1)
+            .then(|| distinct_bases.iter().next().copied())
+            .flatten();
         let cost_shares = attribute(&cost_readings, unseen);
         // Each reading is rounded to the nearest billionth, so an exact
         // share can exceed what it states by up to one billionth, but the
@@ -837,7 +870,7 @@ impl TelemetryDb {
         let chains: Vec<(Option<u64>, Option<&str>)> = (0..rows.len())
             .map(|idx| (exact_cost(idx), after(idx)))
             .collect();
-        for (((row, share), cost_share), (chain_nanos, chain_after)) in rows
+        for (((row, share), cost_share), (raw_chain_nanos, raw_chain_after)) in rows
             .iter()
             .zip(attribute(&readings, unseen))
             .zip(cost_shares.iter())
@@ -886,9 +919,19 @@ impl TelemetryDb {
             // billionth of its lower bound, so it never exceeds what the
             // readings prove; coverage takes back what a chain need not give
             // up.
-            let cost = cost_share.fields[crate::usage::OUTPUT];
+            let cost = (!conflicting_bases)
+                .then_some(cost_share.fields[crate::usage::OUTPUT])
+                .flatten();
             let cost_exact = cost.and_then(|b| b.exact_value()).map(from_nanos);
             let cost_lo = cost.map(|b| from_nanos(b.lo.saturating_sub(1)));
+            let cost_basis = (cost_exact.is_some() || cost_lo.is_some())
+                .then_some(single_basis)
+                .flatten();
+            let (chain_nanos, chain_after) = if conflicting_bases {
+                (None, None)
+            } else {
+                (raw_chain_nanos, raw_chain_after)
+            };
             let projected = json!([
                 exact.input_tokens,
                 exact.cache_read_input_tokens,
@@ -905,6 +948,7 @@ impl TelemetryDb {
                 (!gaps.is_empty()).then(|| gaps.join(",")),
                 cost_exact,
                 cost_lo,
+                cost_basis,
                 chain_nanos,
                 chain_after,
             ])
@@ -924,7 +968,8 @@ impl TelemetryDb {
                         lo_cache_write_input_tokens = ?12, lo_output_tokens = ?13,
                         lo_reasoning_output_tokens = ?14,
                         cost_usd = ?15, lo_cost_usd = ?16,
-                        cost_share_nanos = ?17, cost_share_after = ?18
+                        cost_share_nanos = ?17, cost_share_after = ?18,
+                        cost_basis = ?19
                      WHERE request_id = ?1",
                     params![
                         request_id,
@@ -945,6 +990,7 @@ impl TelemetryDb {
                         cost_lo,
                         sql(chain_nanos),
                         chain_after,
+                        cost_basis,
                     ],
                 )
                 .map_err(|err| format!("更新累计快照净增量失败: {err}"))?;
@@ -1136,8 +1182,10 @@ impl TelemetryDb {
                 usage,
                 observed_usage,
                 cost_usd,
+                cost_basis,
                 counter_stream,
                 provenance,
+                started_at_ms,
                 ended_at_ms,
                 ..
             } => {
@@ -1174,6 +1222,9 @@ impl TelemetryDb {
                     run_duration_ms: *run_duration_ms,
                     cost_usd: *cost_usd,
                     lo_cost_usd: *cost_usd,
+                    cost_basis: cost_basis.map(|b| b.as_str().to_owned()),
+                    started_at_ms: *started_at_ms,
+                    recorded_at_ms: event.recorded_at_ms,
                     // When the request is known to have ended by: its end,
                     // else when it was written. A start alone bounds the
                     // end from below only, so it leaves the end unknown. A
@@ -1208,6 +1259,7 @@ impl TelemetryDb {
                             bounds: Bounds::default(),
                             cost_usd: None,
                             lo_cost_usd: None,
+                            cost_basis: None,
                             ..fact
                         })?;
                     }
@@ -1356,10 +1408,11 @@ impl TelemetryDb {
                     output_tokens, reasoning_output_tokens,
                     lo_input_tokens, lo_cache_read_input_tokens, lo_cache_write_input_tokens,
                     lo_output_tokens, lo_reasoning_output_tokens, metadata_revision, ended_at_ms,
-                    lo_cost_usd, uncached_input_tokens, lo_uncached_input_tokens
+                    lo_cost_usd, uncached_input_tokens, lo_uncached_input_tokens,
+                    cost_basis, started_at_ms, recorded_at_ms
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                          ?30)
+                          ?30, ?31, ?32, ?33)
                 ON CONFLICT(request_id) DO UPDATE SET
                     raw_model_id = excluded.raw_model_id,
                     effective_effort = excluded.effective_effort,
@@ -1398,6 +1451,9 @@ impl TelemetryDb {
                     fact.lo_cost_usd,
                     sql(usage.uncached_input_tokens),
                     sql(lower.uncached_input_tokens),
+                    fact.cost_basis,
+                    fact.started_at_ms,
+                    fact.recorded_at_ms,
                 ],
             )
             .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
@@ -1979,11 +2035,49 @@ impl TelemetryDb {
             );
         }
 
+        let mut run_id_stmt = self
+            .conn
+            .prepare("SELECT DISTINCT run_id FROM projected_requests ORDER BY run_id ASC")
+            .map_err(|err| format!("查询定价诊断 Run 列表失败: {err}"))?;
+        let diag_run_ids = run_id_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("读取定价诊断 Run 列表失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("解析定价诊断 Run 列表失败: {err}"))?;
+        let mut unpriced_models = BTreeSet::new();
+        let mut unpriced_missing_timestamp_requests = 0_u64;
+        let mut unpriced_before_pricelist_requests = 0_u64;
+        for run_id in diag_run_ids {
+            for record in self.measurements(&run_id)? {
+                match record.unpriced_reason {
+                    Some(UnpricedReason::ModelNotInPricelist) => {
+                        if let Some(model) = &record.model {
+                            unpriced_models.insert(model.id.clone());
+                        }
+                    }
+                    Some(UnpricedReason::MissingTimestamp) => {
+                        unpriced_missing_timestamp_requests += 1;
+                    }
+                    Some(UnpricedReason::BeforeEarliestEffectiveDate) => {
+                        unpriced_before_pricelist_requests += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let pricelist_version = agent_run_registry::pricelist()
+            .ok()
+            .map(|pl| pl.pricelist_version().to_owned());
+
         Ok(DoctorReport {
             completeness_gaps,
             unresolved_commits,
             missing_rework_rounds,
             unregistered_models: unregistered_models.into_iter().collect(),
+            pricelist_version,
+            unpriced_models: unpriced_models.into_iter().collect(),
+            unpriced_missing_timestamp_requests,
+            unpriced_before_pricelist_requests,
         })
     }
 
@@ -2173,8 +2267,11 @@ impl TelemetryDb {
             }
         }
 
-        let estimated_cost_usd = coverage.cost.and_then(|c| c.exact);
-        let observed_estimated_cost_usd = coverage.cost.map(|c| c.lo);
+        let cost_evidence = coverage
+            .cost
+            .as_ref()
+            .map(|c| c.to_evidence(agent_run_registry::pricelist().ok()))
+            .unwrap_or_default();
         let run_api_duration_ms = coverage.api.and_then(|a| a.exact);
         let observed_run_api_duration_ms = coverage.api.map(|a| a.lo);
 
@@ -2205,8 +2302,12 @@ impl TelemetryDb {
             observed_output_tokens,
             reasoning_output_tokens,
             total_tokens,
-            estimated_cost_usd,
-            observed_estimated_cost_usd,
+            estimated_cost_usd: cost_evidence.estimated_cost_usd,
+            observed_estimated_cost_usd: cost_evidence.observed_estimated_cost_usd,
+            cost_basis: cost_evidence.cost_basis,
+            cost_by_basis: cost_evidence.cost_by_basis,
+            pricelist_versions: cost_evidence.pricelist_versions,
+            pricelist: cost_evidence.pricelist,
             run_api_duration_ms,
             observed_run_api_duration_ms,
             single_model_requests,
@@ -2313,6 +2414,12 @@ struct RequestFact {
     /// The proven lower bound of the cost; a delta states its cost exactly.
     #[serde(default)]
     lo_cost_usd: Option<f64>,
+    #[serde(default)]
+    cost_basis: Option<String>,
+    #[serde(default)]
+    started_at_ms: Option<i64>,
+    #[serde(default)]
+    recorded_at_ms: Option<i64>,
     /// Upstream end of the request, when known.
     ended_at_ms: Option<i64>,
     /// The usage it discloses; closed once, when the request is projected.

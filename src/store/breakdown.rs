@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::{PrReworkSummary, RecordKind, RunFilter, TelemetryDb, TokenEvidence};
+use crate::pricing::CostEvidence;
 use crate::usage::Bounds;
 pub use timing::{Timing, WallConflict};
 
@@ -30,6 +31,8 @@ pub struct Breakdown {
     pub failed_or_cancelled_runs: usize,
     #[serde(flatten)]
     pub amount: Amount,
+    #[serde(flatten)]
+    pub cost: CostEvidence,
     pub timing: Timing,
     pub by: BTreeMap<&'static str, Distribution>,
     pub pr_rework: Rework,
@@ -90,6 +93,8 @@ pub struct Group {
     pub evidence: Evidence,
     #[serde(flatten)]
     pub amount: Amount,
+    #[serde(flatten)]
+    pub cost: CostEvidence,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +166,11 @@ impl TelemetryDb {
             }
         }
         let amount = Amount::from_bounds(coverage.totals);
+        let cost = coverage
+            .cost
+            .as_ref()
+            .map(|c| c.to_evidence(agent_run_registry::pricelist().ok()))
+            .unwrap_or_default();
         let timing = timeline.finish(same_clock);
         if let Some(reason) = timing.unavailable_reason
             && !matches!(reason, "no_runs" | "clock_unverified")
@@ -174,6 +184,7 @@ impl TelemetryDb {
             no_commit_runs: no_commit,
             failed_or_cancelled_runs: failed,
             amount,
+            cost,
             timing,
             by: observations.finish(
                 by,

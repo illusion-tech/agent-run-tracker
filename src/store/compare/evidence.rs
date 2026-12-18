@@ -140,8 +140,6 @@ impl<'a> Population<'a> {
                     }
                     let mut row = record.row;
                     row.api = None;
-                    row.cost = None;
-                    row.cost_share = None;
                     if let Some(b) = row.usage {
                         for (i, sum) in limits.iter_mut().enumerate() {
                             *sum = sum
@@ -326,6 +324,12 @@ impl<'a> Population<'a> {
             if partial && let Some(n) = totals.amount.tokens.take() {
                 totals.amount.observed_tokens = Some(n);
             }
+            if partial {
+                totals.cost.estimated_cost_usd = None;
+                for basis_cost in totals.cost.cost_by_basis.values_mut() {
+                    basis_cost.estimated_cost_usd = None;
+                }
+            }
         }
         row.included = totals;
         let subset = |select: &dyn Fn(&RunInfo) -> bool| {
@@ -375,6 +379,18 @@ impl<'a> Population<'a> {
         } else {
             coverage.totals
         });
+        let registry = agent_run_registry::pricelist().ok();
+        result.cost = coverage
+            .cost
+            .map(|c| {
+                let c = if coverage.has_unmeasured_runs {
+                    c.into_unknown()
+                } else {
+                    c
+                };
+                c.to_evidence(registry)
+            })
+            .unwrap_or_default();
         result
     }
 }

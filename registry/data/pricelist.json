@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "pricelist_version": "2026-12-18",
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "note": "Public API reference unit prices in USD per 1M tokens. Subscription harness runs recomputed from this pricelist remain cost_basis=pricelist_recomputed, not billed_actual.",
+  "models": {
+    "anthropic/claude-fable-5-2": [
+      {
+        "effective_date": "2026-12-03",
+        "input": 8.0,
+        "cache_read": 0.2,
+        "cache_write": 10.0,
+        "output": 40.0,
+        "tier": "standard_5m_cache",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes."
+      }
+    ],
+    "anthropic/claude-opus-5-5": [
+      {
+        "effective_date": "2026-12-03",
+        "input": 4.0,
+        "cache_read": 0.2,
+        "cache_write": 5.0,
+        "output": 20.0,
+        "tier": "standard_5m_cache",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes."
+      }
+    ],
+    "google/gemini-4-neon": [
+      {
+        "effective_date": "2026-12-03",
+        "input": 3.0,
+        "cache_read": 0.15,
+        "cache_write": 3.0,
+        "output": 15.0,
+        "tier": "standard",
+        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "notes": "Standard Gemini Developer API pricing (<=200k context); before 2027-01-12 context caching writes are billed at 1.0x standard input ($3.00/1M), output includes thinking tokens."
+      },
+      {
+        "effective_date": "2027-01-12",
+        "input": 3.0,
+        "cache_read": 0.15,
+        "cache_write": 3.75,
+        "output": 15.0,
+        "tier": "standard",
+        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "notes": "Standard Gemini Developer API pricing (<=200k context); from 2027-01-12 context caching writes are billed at 1.25x standard input ($3.75/1M), output includes thinking tokens."
+      }
+    ],
+    "minimax/MiniMax-M4": [
+      {
+        "effective_date": "2026-12-03",
+        "input": 0.8,
+        "cache_read": 0.05,
+        "cache_write": null,
+        "output": 3.1,
+        "tier": "standard",
+        "source": "https://platform.minimax.io/docs/pricing/pay-as-you-go",
+        "notes": "Standard MiniMax M4 pay-as-you-go API pricing; automatic prompt caching has no separate published per-token cache_write rate (null)."
+      }
+    ]
+  }
+}

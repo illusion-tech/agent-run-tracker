@@ -1,3 +1,5 @@
+arg-registry-pricelist-date = Optional UTC calendar date (`YYYY-MM-DD`) to resolve effective prices on that day.
+arg-registry-pricelist-model = Optional canonical model ID to inspect or filter.
 arg-compact = Show a concise summary with named fields for agents.
 arg-counter-start = Starting counter for the source stream.
 arg-data-repo = Data repository root. Overrides ART_DATA_REPO and user settings.
@@ -166,6 +168,7 @@ help-publish = Validate and publish a work item or Run from a temporary worktree
 help-registry = Look up or check harness and model IDs offline without configuration or a data repository.
 help-registry-check = Require exact registered IDs. Report all inputs and exit 2 on any mismatch.
 help-registry-lookup = Find candidate IDs and adapters. Verify the actual harness and model.
+help-registry-pricelist = Inspect bundled public reference unit prices or query effective rates by model and UTC date.
 help-report = Inspect work items, usage, timing and coverage.
 help-report-breakdown = Break down usage, timeline and recorded review rework for one work item.
 help-report-compare = Compare acceptance, usage and delivery time at a declared cutoff.

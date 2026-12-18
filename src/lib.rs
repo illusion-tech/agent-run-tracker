@@ -15,6 +15,7 @@ pub mod git_sync;
 pub mod identity;
 pub mod layout;
 pub mod model;
+pub mod pricing;
 pub mod publish;
 pub mod redaction;
 pub mod rules;

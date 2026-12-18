@@ -526,15 +526,26 @@ fn usage_invariants(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<
 
 /// A cost is an estimate in USD: finite and never negative, so the costs
 /// that the parts of a unit state prove a lower bound of its cost.
+/// `cost_usd` and `cost_basis` must appear together or both be absent.
 fn cost_estimate(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {
-    let cost = match &event.payload {
-        EventPayload::RequestCompleted { cost_usd, .. } => *cost_usd,
-        _ => None,
+    let EventPayload::RequestCompleted {
+        cost_usd,
+        cost_basis,
+        ..
+    } = &event.payload
+    else {
+        return;
     };
-    if cost.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
+    if cost_usd.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
         out.push(Violation::new(
             "invalid_cost",
             "cost_usd 必须是有限的非负估算金额",
+        ));
+    }
+    if cost_usd.is_some() != cost_basis.is_some() {
+        out.push(Violation::new(
+            "invalid_cost",
+            "cost_usd 与 cost_basis 必须同时存在或同时为空",
         ));
     }
 }

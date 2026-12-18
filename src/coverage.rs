@@ -22,41 +22,166 @@
 //! durations are added per upstream stream over the whole Task
 //! ([`api_duration`]). Every field is decided on its own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use agent_run_registry::PricelistRegistry;
+
+use crate::pricing::{
+    BasisCost, CostBasisKey, CostEvidence, PricelistInfo, PricelistModelRef, ReportedCostBasis,
+    ScalarCost,
+};
 use crate::usage::{Bounds, Semantics};
 
-/// An estimated cost in USD: at least `lo`, and `exact` when the evidence
-/// proves the complete estimate. `priced` says whether any record states a
-/// cost at all: usage without a cost makes the estimate incomplete, and a
-/// report without any stated cost has no cost.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Estimated cost in USD, isolated by `CostBasisKey` so distinct bases
+/// (`sdk_estimated`, `pricelist_recomputed`, `billed_actual`) are never
+/// silently summed into a single blended dollar amount.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Cost {
-    pub lo: f64,
-    pub exact: Option<f64>,
-    pub priced: bool,
+    pub bases: BTreeMap<CostBasisKey, ScalarCost>,
+    pub has_unpriced: bool,
+    pub pricelist_versions: BTreeSet<String>,
+    pub pricelist_models: BTreeSet<PricelistModelRef>,
 }
 
 impl Cost {
-    /// A stated cost.
-    pub fn stated(lo: f64, exact: Option<f64>) -> Self {
+    /// A stated cost in one basis.
+    pub fn stated(basis: CostBasisKey, lo: f64, exact: Option<f64>) -> Self {
         Self {
-            lo,
-            exact,
-            priced: true,
+            bases: BTreeMap::from([(basis, ScalarCost { lo, exact })]),
+            has_unpriced: false,
+            pricelist_versions: BTreeSet::new(),
+            pricelist_models: BTreeSet::new(),
+        }
+    }
+
+    /// A pricelist-recomputed cost with its version and model entry provenance.
+    pub fn recomputed(
+        pricelist_version: String,
+        model_ref: PricelistModelRef,
+        lo: f64,
+        exact: Option<f64>,
+    ) -> Self {
+        Self {
+            bases: BTreeMap::from([(CostBasisKey::PricelistRecomputed, ScalarCost { lo, exact })]),
+            has_unpriced: false,
+            pricelist_versions: BTreeSet::from([pricelist_version]),
+            pricelist_models: BTreeSet::from([model_ref]),
         }
     }
 
     /// Usage whose cost no record states: at least zero, never complete.
     pub const UNPRICED: Self = Self {
-        lo: 0.0,
-        exact: None,
-        priced: false,
+        bases: BTreeMap::new(),
+        has_unpriced: true,
+        pricelist_versions: BTreeSet::new(),
+        pricelist_models: BTreeSet::new(),
     };
+
+    pub fn is_priced(&self) -> bool {
+        !self.bases.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn scalar(&self) -> Option<ScalarCost> {
+        (self.bases.len() == 1)
+            .then(|| self.bases.values().next().copied())
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub fn basis(&self) -> Option<ReportedCostBasis> {
+        match self.bases.len() {
+            0 => None,
+            1 => self.bases.keys().next().copied().map(Into::into),
+            _ => Some(ReportedCostBasis::Mixed),
+        }
+    }
+
+    pub fn combine(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        add(a, b)
+    }
+
+    pub fn into_unknown(self) -> Self {
+        Measure::unknown(self)
+    }
+
+    pub fn apply_shares(&mut self, shares: &[CostShare]) {
+        let mut by_basis: BTreeMap<Option<CostBasisKey>, Vec<CostShare>> = BTreeMap::new();
+        for share in shares {
+            by_basis.entry(share.basis).or_default().push(share.clone());
+        }
+        for (basis_opt, group) in by_basis {
+            let target = basis_opt.or_else(|| {
+                (self.bases.len() == 1)
+                    .then(|| self.bases.keys().next().copied())
+                    .flatten()
+            });
+            if let Some(basis) = target
+                && let Some(scalar) = self.bases.get_mut(&basis)
+            {
+                scalar.lo += chained(&group);
+                if let Some(exact) = scalar.exact {
+                    scalar.lo = scalar.lo.min(exact);
+                }
+            }
+        }
+    }
+
+    pub fn to_evidence(&self, registry: Option<&PricelistRegistry>) -> CostEvidence {
+        if self.bases.is_empty() {
+            return CostEvidence::default();
+        }
+        let pricelist_versions: Vec<String> = self.pricelist_versions.iter().cloned().collect();
+        let pricelist = (!self.pricelist_versions.is_empty() || !self.pricelist_models.is_empty())
+            .then(|| PricelistInfo {
+                version: pricelist_versions
+                    .first()
+                    .cloned()
+                    .or_else(|| registry.map(|r| r.pricelist_version().to_owned()))
+                    .unwrap_or_default(),
+                currency: registry.map_or_else(|| "USD".to_owned(), |r| r.currency().to_owned()),
+                unit: registry.map_or_else(|| "per_1m_tokens".to_owned(), |r| r.unit().to_owned()),
+                note: registry.map(|r| r.note().to_owned()).unwrap_or_default(),
+                models: self.pricelist_models.iter().cloned().collect(),
+            });
+        match self.bases.len() {
+            1 => {
+                let (&basis, &scalar) = self.bases.iter().next().unwrap();
+                CostEvidence {
+                    estimated_cost_usd: scalar.exact,
+                    observed_estimated_cost_usd: Some(scalar.lo),
+                    cost_basis: Some(basis.into()),
+                    cost_by_basis: BTreeMap::new(),
+                    pricelist_versions,
+                    pricelist,
+                }
+            }
+            _ => CostEvidence {
+                estimated_cost_usd: None,
+                observed_estimated_cost_usd: None,
+                cost_basis: Some(ReportedCostBasis::Mixed),
+                cost_by_basis: self
+                    .bases
+                    .iter()
+                    .map(|(&k, &v)| {
+                        (
+                            k,
+                            BasisCost {
+                                estimated_cost_usd: v.exact,
+                                observed_estimated_cost_usd: Some(v.lo),
+                            },
+                        )
+                    })
+                    .collect(),
+                pricelist_versions,
+                pricelist,
+            },
+        }
+    }
 }
 
 /// A measure that Runs add up: token bounds or a cost.
-trait Measure: Copy {
+trait Measure: Clone {
     fn plus(&self, other: &Self) -> Self;
     /// Keep the exact value of `self`; raise its lower bound to `other`'s.
     fn at_least(self, other: &Self) -> Self;
@@ -81,41 +206,88 @@ impl Measure for Bounds {
 
 impl Measure for Cost {
     fn plus(&self, other: &Self) -> Self {
+        let has_unpriced = self.has_unpriced || other.has_unpriced;
+        let mut bases = BTreeMap::new();
+        for &basis in self.bases.keys().chain(other.bases.keys()) {
+            let scalar = match (self.bases.get(&basis), other.bases.get(&basis)) {
+                (Some(a), Some(b)) => ScalarCost {
+                    lo: a.lo + b.lo,
+                    exact: if has_unpriced {
+                        None
+                    } else {
+                        a.exact.zip(b.exact).map(|(x, y)| x + y)
+                    },
+                },
+                (Some(a), None) | (None, Some(a)) => ScalarCost {
+                    lo: a.lo,
+                    exact: if has_unpriced { None } else { a.exact },
+                },
+                (None, None) => unreachable!(),
+            };
+            bases.insert(basis, scalar);
+        }
+        let mut pricelist_versions = self.pricelist_versions.clone();
+        pricelist_versions.extend(other.pricelist_versions.iter().cloned());
+        let mut pricelist_models = self.pricelist_models.clone();
+        pricelist_models.extend(other.pricelist_models.iter().cloned());
         Self {
-            lo: self.lo + other.lo,
-            exact: self.exact.zip(other.exact).map(|(a, b)| a + b),
-            priced: self.priced || other.priced,
+            bases,
+            has_unpriced,
+            pricelist_versions,
+            pricelist_models,
         }
     }
     fn at_least(self, other: &Self) -> Self {
+        let has_unpriced = self.has_unpriced || other.has_unpriced;
+        let mut bases = BTreeMap::new();
+        for &basis in self.bases.keys().chain(other.bases.keys()) {
+            let mine = self.bases.get(&basis).copied();
+            let theirs = other.bases.get(&basis).copied();
+            let lo = mine.map_or(0.0, |s| s.lo).max(theirs.map_or(0.0, |s| s.lo));
+            let exact = if has_unpriced {
+                None
+            } else {
+                mine.and_then(|s| s.exact)
+            };
+            bases.insert(basis, ScalarCost { lo, exact });
+        }
+        let mut pricelist_versions = self.pricelist_versions;
+        pricelist_versions.extend(other.pricelist_versions.iter().cloned());
+        let mut pricelist_models = self.pricelist_models;
+        pricelist_models.extend(other.pricelist_models.iter().cloned());
         Self {
-            lo: self.lo.max(other.lo),
-            priced: self.priced || other.priced,
-            ..self
+            bases,
+            has_unpriced,
+            pricelist_versions,
+            pricelist_models,
         }
     }
-    fn unknown(self) -> Self {
-        Self {
-            exact: None,
-            ..self
+    fn unknown(mut self) -> Self {
+        self.has_unpriced = true;
+        for scalar in self.bases.values_mut() {
+            scalar.exact = None;
         }
+        self
     }
     fn has_exact(&self) -> bool {
-        self.exact.is_some()
+        self.bases.values().any(|scalar| scalar.exact.is_some())
     }
 }
 
 /// Withdraw an exact cost below its proven lower bound. Returns whether it
 /// was withdrawn.
 fn withdraw_cost(cost: &mut Cost) -> bool {
-    if cost
-        .exact
-        .is_some_and(|exact| exact < cost.lo - 1e-9 * cost.lo.max(1.0))
-    {
-        cost.exact = None;
-        return true;
+    let mut withdrew = false;
+    for scalar in cost.bases.values_mut() {
+        if scalar
+            .exact
+            .is_some_and(|exact| exact < scalar.lo - 1e-9 * scalar.lo.max(1.0))
+        {
+            scalar.exact = None;
+            withdrew = true;
+        }
     }
-    false
+    withdrew
 }
 
 /// One API duration that a record states: the stream it belongs to (its
@@ -175,6 +347,7 @@ pub(crate) struct CostShare {
     pub id: String,
     pub after: Option<String>,
     pub nanos: u64,
+    pub basis: Option<CostBasisKey>,
 }
 
 /// What the chains among `shares` need not give up of the sum of their own
@@ -244,7 +417,7 @@ struct Records {
 impl Records {
     fn push(&mut self, usage: Option<Bounds>, cost: Option<Cost>) {
         self.usage.extend(usage);
-        self.cost = add(self.cost, cost);
+        self.cost = add(self.cost.take(), cost);
     }
 
     /// The tokens the records state; `None` without token evidence.
@@ -253,11 +426,8 @@ impl Records {
     }
 
     fn cost(&self) -> Option<Cost> {
-        self.cost.map(|mut cost| {
-            cost.lo += chained(&self.shares);
-            if let Some(exact) = cost.exact {
-                cost.lo = cost.lo.min(exact);
-            }
+        self.cost.clone().map(|mut cost| {
+            cost.apply_shares(&self.shares);
             cost
         })
     }
@@ -329,8 +499,8 @@ impl RunUsage {
         let own = add((view.of)(&self.direct), (view.of)(&self.subagent));
         let tree_records = (view.of)(&self.tree);
         Described {
-            own,
-            tree: tree_records.map(|tree| add(own, Some(tree)).unwrap_or(tree)),
+            own: own.clone(),
+            tree: tree_records.map(|tree| add(own.clone(), Some(tree.clone())).unwrap_or(tree)),
         }
     }
 }
@@ -607,11 +777,13 @@ fn weigh<M: Measure>(
     children: Option<M>,
     warnings: &mut Vec<String>,
 ) -> Option<M> {
-    let own_and_children = add(own, children);
+    let own_and_children = add(own, children.clone());
     let Some(tree) = tree else {
         return own_and_children;
     };
-    let value = own_and_children.map_or(tree, |a| tree.at_least(&a));
+    let value = own_and_children
+        .as_ref()
+        .map_or(tree.clone(), |a| tree.at_least(a));
     if children.is_none() {
         return Some(value);
     }
@@ -723,7 +895,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
             .fold(None, |acc, c| add(acc, subtree[c].tokens));
         let child_cost = children
             .iter()
-            .fold(None, |acc, c| add(acc, subtree[c].cost));
+            .fold(None, |acc, c| add(acc, subtree[c].cost.clone()));
 
         let tokens = records.describe(TOKENS);
         let mut value = weigh(id, tokens.own, tokens.tree, child_tokens, &mut warnings);
@@ -781,7 +953,9 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     let tokens = roots
         .iter()
         .fold(None, |acc, r| add(acc, subtree[r].tokens));
-    let cost = roots.iter().fold(None, |acc, r| add(acc, subtree[r].cost));
+    let cost = roots
+        .iter()
+        .fold(None, |acc, r| add(acc, subtree[r].cost.clone()));
 
     let (api, truncated) = api_duration(&order, &tree_children, usage, &missing);
     if truncated {
@@ -793,7 +967,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         totals: tokens.unwrap_or_default(),
         token_runs,
         has_unmeasured_runs,
-        cost: cost.filter(|c| c.priced),
+        cost: cost.filter(Cost::is_priced),
         api,
         warnings,
     }
@@ -818,6 +992,7 @@ mod tests {
                 id: k.to_string(),
                 after: k.checked_sub(1).map(|p| p.to_string()),
                 nanos: 2,
+                basis: None,
             })
             .collect();
         let started = std::time::Instant::now();
@@ -935,11 +1110,11 @@ mod tests {
     fn a_subagent_delta_counts_with_either_side_of_a_subtree_overlap() {
         let mut request = at(true, (2, 1));
         request.scope = Scope::SubagentRequest;
-        request.cost = Some(Cost::stated(0.25, Some(0.25)));
+        request.cost = Some(Cost::stated(CostBasisKey::SdkEstimated, 0.25, Some(0.25)));
         let mut summary = at(true, (5, 1));
-        summary.cost = Some(Cost::stated(0.5, Some(0.5)));
+        summary.cost = Some(Cost::stated(CostBasisKey::SdkEstimated, 0.5, Some(0.5)));
         let mut child = at(false, (1, 2));
-        child.cost = Some(Cost::stated(0.75, Some(0.75)));
+        child.cost = Some(Cost::stated(CostBasisKey::SdkEstimated, 0.75, Some(0.75)));
 
         let empty_child = family(of(vec![request.clone()]), RunUsage::default());
         assert!(empty_child.has_unmeasured_runs);
@@ -947,13 +1122,22 @@ mod tests {
         let independent = family(of(vec![request.clone()]), of(vec![child.clone()]));
         assert_eq!(independent.token_runs, ["p", "c"]);
         assert_eq!(io(&independent), ((Some(3), Some(3)), (Some(3), Some(3))));
-        assert_eq!(independent.cost, Some(Cost::stated(1.0, Some(1.0))));
+        assert_eq!(
+            independent.cost,
+            Some(Cost::stated(CostBasisKey::SdkEstimated, 1.0, Some(1.0)))
+        );
         assert!(independent.warnings.is_empty());
 
         let mixed = family(of(vec![request, summary]), of(vec![child]));
         assert_eq!(mixed.token_runs, ["p"]);
         assert_eq!(io(&mixed), ((Some(7), Some(3)), (None, None)));
-        assert_eq!(mixed.cost, Some(Cost::stated(1.0, None)));
+        assert_eq!(
+            mixed.cost,
+            Some(Cost {
+                has_unpriced: true,
+                ..Cost::stated(CostBasisKey::SdkEstimated, 1.0, None)
+            })
+        );
         assert!(warned(&mixed, "partial_subtree_coverage"));
     }
 
@@ -1131,5 +1315,65 @@ mod tests {
         let usage = api_runs(&ids, &readings);
         let found = api_duration(&order, &wide, &usage, &none).0.unwrap();
         assert_eq!((found.lo, found.exact), (n as u64 - 1, Some(n as u64 - 1)));
+    }
+
+    #[test]
+    fn mixed_cost_bases_stay_strictly_isolated_across_runs() {
+        let mut sdk_row = at(false, (100, 20));
+        sdk_row.cost = Some(Cost::stated(CostBasisKey::SdkEstimated, 0.12, Some(0.12)));
+
+        let mut recomputed_row = at(false, (200, 40));
+        recomputed_row.cost = Some(Cost::recomputed(
+            "2026-12-18".to_owned(),
+            PricelistModelRef {
+                canonical_model: "anthropic/claude-opus-5-5".to_owned(),
+                effective_date: "2026-12-03".to_owned(),
+                tier: "standard_5m_cache".to_owned(),
+                source: "https://platform.claude.com/docs/en/about-claude/pricing".to_owned(),
+                notes: None,
+            },
+            0.05,
+            Some(0.05),
+        ));
+
+        let coverage = family(of(vec![sdk_row]), of(vec![recomputed_row]));
+        let cost = coverage.cost.expect("mixed cost");
+        assert_eq!(cost.basis(), Some(ReportedCostBasis::Mixed));
+        assert_eq!(cost.scalar(), None);
+
+        let evidence = cost.to_evidence(agent_run_registry::pricelist().ok());
+        assert_eq!(evidence.cost_basis, Some(ReportedCostBasis::Mixed));
+        assert_eq!(evidence.estimated_cost_usd, None);
+        assert_eq!(evidence.observed_estimated_cost_usd, None);
+        assert_eq!(
+            evidence.cost_by_basis.get(&CostBasisKey::SdkEstimated),
+            Some(&BasisCost {
+                estimated_cost_usd: Some(0.12),
+                observed_estimated_cost_usd: Some(0.12),
+            })
+        );
+        assert_eq!(
+            evidence
+                .cost_by_basis
+                .get(&CostBasisKey::PricelistRecomputed),
+            Some(&BasisCost {
+                estimated_cost_usd: Some(0.05),
+                observed_estimated_cost_usd: Some(0.05),
+            })
+        );
+    }
+
+    #[test]
+    fn unpriced_row_withdraws_exactness_for_other_rows() {
+        let mut sdk_row = at(false, (100, 20));
+        sdk_row.cost = Some(Cost::stated(CostBasisKey::SdkEstimated, 0.12, Some(0.12)));
+        let mut unpriced_row = at(false, (50, 10));
+        unpriced_row.cost = Some(Cost::UNPRICED);
+
+        let coverage = family(of(vec![sdk_row]), of(vec![unpriced_row]));
+        let evidence = coverage.cost.unwrap().to_evidence(None);
+        assert_eq!(evidence.cost_basis, Some(ReportedCostBasis::SdkEstimated));
+        assert_eq!(evidence.estimated_cost_usd, None);
+        assert_eq!(evidence.observed_estimated_cost_usd, Some(0.12));
     }
 }
