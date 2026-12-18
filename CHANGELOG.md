@@ -5,47 +5,29 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.8.0
 
-- Select English or Simplified Chinese for CLI help, Pretty reports and
-  human-readable diagnostics with `--lang` or `ART_LANG`. Both catalogs ship
-  in the binary. `--lang auto` follows system preferences. Compact and JSON
-  output, including existing diagnostic strings, stay language independent.
-- On Unix, `art run start` and `art run status` now find the correct active
-  Run when the Git metadata directory has a non-UTF-8 name (#22).
-- Count distinct Claude Code subagent and child Run requests once each in
-  observed tokens and estimated cost. Missing calls still leave the full
-  totals unknown (#112).
-- Report zero reasoning tokens when output is known to be zero, including
-  a Run's share of a cumulative counter (#115).
-- Recover a rebased commit whose hunk the new base already contained:
-  `art sync pr` verifies a differing patch-id at the same position by
-  replaying the original commit onto the landed parent, and backfills
-  `main_oid` when the resulting tree equals the landed tree. A replay that
-  cannot be completed keeps the pair unresolved, records only a stable
-  classification with the exit code, and counts in `replay.unavailable`
-  (#117).
-- Recover exact output and total tokens for a resumed Codex counter when
-  the first reading and its proven reasoning count agree (#114).
-- Count a Codex counter increment once when a work item includes every
-  possible owner. Individual Run shares can still be unknown (#113).
-- Import Claude Code compaction calls from `subagents/model-calls/calls.jsonl.record`
-  separately with `art ingest claude-code`. Reimport the same range to pick
-  up pending calls after their responses arrive (#119).
-- Document what an OpenCode compaction message proves and what it cannot
-  (#125). A compaction is an operation of zero to several model calls — a
-  hook can supply the summary with none, a nudge can make two — so it
-  produces no request record, and its cumulative usage stays in the Run's
-  unrecorded totals. The source's measured baseline moves to OpenCode
-  2.6.4, and a record keeps the adapter version that wrote it.
+### Highlights
+
+- **Bundled public reference pricelist and read-only report cost recomputation** (#123, #128). `agent-run-registry` now embeds a schema-validated public reference pricelist (`USD` per 1M tokens, dated `effective_date` timelines, `checked_at` dates, strict HTTPS URL validation, and duplicate-key rejection), inspectable offline via `art registry pricelist [--model <MODEL>] [--date <YYYY-MM-DD>]`.
+  - `art report task`, `runs`, `breakdown`, `compare`, and `doctor` recompute reference costs read-only from `usage::Bounds` (`Partition` vs `Subsets`) using `started_at_ms -> ended_at_ms -> recorded_at_ms` without mutating Run JSONL files or v1 Task link bindings.
+  - Native request costs keep priority, distinct `cost_basis` buckets stay strictly isolated (`sdk_estimated`, `pricelist_recomputed`, `billed_actual`, legacy/unversioned `unknown`, and `mixed` with explicit `null` top-level amounts), `Distribution` exposes `attributed_cost` and `unattributed_cost`, `report compare` decouples USD evidence and cost coverage warnings from `token_basis_mismatch` and detects per-model `pricelist_entry_mismatch`, and reports surface `pricing_gaps` and `registry_version` diagnostics.
+- **Bilingual CLI help, Pretty reports, and diagnostics**. Select English or Simplified Chinese with `--lang` or `ART_LANG`. Both catalogs ship in the binary. `--lang auto` follows system preferences. Compact and JSON output, including existing diagnostic strings, stay language independent.
+- **Claude Code context compaction ingestion** (#119). Import Claude Code compaction calls from `subagents/model-calls/calls.jsonl.record` separately with `art ingest claude-code`. Reimport the same range to pick up pending calls after their responses arrive.
+- **OpenCode compaction accounting** (#125). Document what an OpenCode compaction message proves and what it cannot: a compaction is an operation of zero to several model calls, so it produces no request record and its cumulative usage stays in the Run's unrecorded totals. The source's measured baseline moves to OpenCode 2.6.4, and records retain the adapter version that wrote them.
+- **Deterministic rebase commit replay recovery** (#117). `art sync pr` verifies a differing patch-id at the same position by replaying the original commit onto the landed parent with `git merge-tree --write-tree --merge-base`, backfills `main_oid` when trees match, keeps private Git errors local, and counts runtime replay failures in `replay.unavailable`.
+- **Usage, coverage, and Git directory fixes**.
+  - Count distinct Claude Code subagent and child Run requests once each in observed tokens and estimated cost (#112).
+  - Count a shared Codex counter increment once when a work item includes every possible owner (#113).
+  - Recover exact output and total tokens for a resumed Codex counter when the first reading and its proven reasoning count agree (#114).
+  - Report zero reasoning tokens when output is known to be zero, including a Run's share of a cumulative counter (#115).
+  - On Unix, `art run start` and `art run status` find the correct active Run when the Git metadata directory has a non-UTF-8 name (#22).
 
 ### Upgrading
 
-- Before sharing the first Claude Code compaction records, upgrade the
-  data repository's readers and validator. Older validators reject the
-  new `compact_req` and `compact_attempt` identities. Existing Run files
-  and caches need no migration. To add compactions to an ended Run, use
-  `--run` and the original session bounds (#119).
+- Derived SQLite cache rebuilds automatically from layout 23 to 24. Existing Run JSONL files and v1 Task link bindings need no edits or backfill; historical v3 records with `cost_usd` and missing `cost_basis` or unversioned `pricelist_recomputed` remain readable under `cost_basis = "unknown"` while write and `art validate` pairing checks remain strict.
+- Before sharing the first Claude Code compaction records, upgrade the data repository's readers and validator. Older validators reject the new `compact_req` and `compact_attempt` identities. To add compactions to an ended Run, use `--run` and the original session bounds (#119).
+- Use `art` and `agent-run-registry` 0.8.0 together, and install the [matching Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.8.0/skills/agent-run-tracker) with its entire `references/` directory.
 
 ## 0.7.0
 

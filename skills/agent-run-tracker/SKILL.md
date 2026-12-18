@@ -44,7 +44,7 @@ string values such as `preview`, `guidance`, `refine` and error messages.
 
 ## Check or install the CLI
 
-This Skill targets `art 0.7.0`. Use the CLI and Skill from the same release
+This Skill targets `art 0.8.0`. Use the CLI and Skill from the same release
 or reviewed revision. Check `art --version` and the relevant subcommand's
 `--help`. A development build can share a version string with a published
 binary. Never start a Run to test an ID.
@@ -52,7 +52,7 @@ binary. Never start a Run to test an ID.
 For an authorized install of this release from crates.io, run
 
 ```sh
-cargo install agent-run-tracker --version 0.7.0 --locked
+cargo install agent-run-tracker --version 0.8.0 --locked
 art --version
 ```
 

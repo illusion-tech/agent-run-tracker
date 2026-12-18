@@ -23,7 +23,7 @@ ART leaves missing usage unknown and never scores code quality.
 `gh:example/widget#42`. The review run is missing response records.
 Only one of the two runs has complete coverage.
 
-The default Pretty report in `art 0.7.0` opens with the observed usage
+The default Pretty report in `art 0.8.0` opens with the observed usage
 and the coverage gap.
 
 ```text
@@ -47,7 +47,7 @@ identifies the tool behind the one reported call, `cargo_test`.
 
 Use the [sample directory][sample] from the same revision as this README.
 For a matching copy, download **Source code (zip)** from the
-[v0.7.0 release][release], extract it, and start in the directory
+[v0.8.0 release][release], extract it, and start in the directory
 containing this README.
 
 You need no coding agent, real logs, Git checkout or existing ART settings.
@@ -55,7 +55,7 @@ This example runs locally and publishes nothing.
 
 ### Install the CLI
 
-If `art --version` prints `art 0.7.0`, [run the report](#run-the-report).
+If `art --version` prints `art 0.8.0`, [run the report](#run-the-report).
 For a fresh install, use [rustup][rustup] with the Rust 1.100.0 toolchain
 and Cargo, a native C compiler and a linker. Make sure Cargo's `bin`
 directory is on your `PATH`. To keep another ART version, add `--root`
@@ -63,11 +63,11 @@ with a new directory to the install command and put its `bin` first on
 this shell's `PATH`.
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.7.0 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.8.0 --locked
 art --version
 ```
 
-Confirm `art 0.7.0` before continuing. The [release notes][release] identify
+Confirm `art 0.8.0` before continuing. The [release notes][release] identify
 the source commit. Your project needs no Cargo dependency.
 
 ### Run the report
@@ -170,12 +170,11 @@ before upgrading.
 ## Choose a display language
 
 Check `art --help` for `--lang`. Both English and Simplified Chinese are
-built into the development CLI. The published 0.7.0 used above predates
-this option. To try it directly from this checkout, run
+built into `art 0.8.0`:
 
 ```sh
-cargo run --locked -- --lang zh-CN report task --help
-cargo run --locked -- report task --lang=en --help
+art --lang zh-CN report task --help
+art report task --lang=en --help
 ```
 
 Set `ART_LANG=en` or `ART_LANG=zh-CN` for a persistent preference.
@@ -203,7 +202,7 @@ A successful command can return `null` for unknown usage. Check
 [sample]: examples/first-report/data/
 [implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
 [rustup]: https://rustup.rs/
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.7.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.8.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [adapters]: docs/adapters.md
 [identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline
