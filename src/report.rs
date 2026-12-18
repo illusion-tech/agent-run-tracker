@@ -298,7 +298,7 @@ impl Text {
         }
     }
 
-    fn render_pricing_gaps(&mut self, indent: &str, c: &CostEvidence) {
+    pub(super) fn render_pricing_gaps(&mut self, indent: &str, c: &CostEvidence) {
         if !c.pricing_gaps.is_empty() {
             let reasons = c
                 .pricing_gaps

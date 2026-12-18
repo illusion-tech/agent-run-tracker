@@ -2190,6 +2190,11 @@ impl TelemetryDb {
             Ok(())
         })?;
         let mut coverage_warnings = coverage.warnings;
+        for w in coverage.cost_warnings {
+            if !coverage_warnings.contains(&w) {
+                coverage_warnings.push(w);
+            }
+        }
         let mut uncertain_coverage = !coverage_warnings.is_empty();
         if coverage
             .token_runs

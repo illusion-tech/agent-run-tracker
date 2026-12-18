@@ -164,7 +164,7 @@ impl TelemetryDb {
             .link_totals(task_id, same_clock)
             .map_err(str::to_owned)?;
         tx.commit().map_err(|err| err.to_string())?;
-        for message in coverage.warnings {
+        for message in coverage.warnings.iter().chain(&coverage.cost_warnings) {
             if let Some((code, _)) = message.split_once(':') {
                 warnings.insert(code.to_owned());
             }

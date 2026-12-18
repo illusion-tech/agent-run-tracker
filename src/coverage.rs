@@ -93,6 +93,10 @@ impl Cost {
         !self.bases.is_empty()
     }
 
+    pub fn has_evidence(&self) -> bool {
+        self.is_priced() || !self.pricing_gaps.is_empty()
+    }
+
     #[cfg(test)]
     pub fn scalar(&self) -> Option<ScalarCost> {
         (self.bases.len() == 1)
@@ -206,6 +210,12 @@ trait Measure: Clone {
     fn at_least(self, other: &Self) -> Self;
     fn unknown(self) -> Self;
     fn has_exact(&self) -> bool;
+    fn warns_subtree_overlap(
+        &self,
+        children: &Self,
+        own_and_children: Option<&Self>,
+        combined: &Self,
+    ) -> bool;
 }
 
 impl Measure for Bounds {
@@ -220,6 +230,14 @@ impl Measure for Bounds {
     }
     fn has_exact(&self) -> bool {
         self.exact.iter().any(Option::is_some)
+    }
+    fn warns_subtree_overlap(
+        &self,
+        _children: &Self,
+        own_and_children: Option<&Self>,
+        combined: &Self,
+    ) -> bool {
+        combined.has_exact() || own_and_children.is_some_and(Measure::has_exact)
     }
 }
 
@@ -296,6 +314,17 @@ impl Measure for Cost {
     }
     fn has_exact(&self) -> bool {
         self.bases.values().any(|scalar| scalar.exact.is_some())
+    }
+    fn warns_subtree_overlap(
+        &self,
+        children: &Self,
+        own_and_children: Option<&Self>,
+        combined: &Self,
+    ) -> bool {
+        combined.has_exact()
+            || self.has_exact()
+            || own_and_children.is_some_and(Measure::has_exact)
+            || (self.is_priced() && children.is_priced())
     }
 }
 
@@ -807,13 +836,14 @@ fn weigh<M: Measure>(
     let Some(tree) = tree else {
         return own_and_children;
     };
-    let value = own_and_children
-        .as_ref()
-        .map_or(tree.clone(), |a| tree.at_least(a));
-    if children.is_none() {
+    let value = match own_and_children.as_ref() {
+        Some(a) => tree.clone().at_least(a),
+        None => tree.clone(),
+    };
+    let Some(children) = children else {
         return Some(value);
-    }
-    if value.has_exact() || own_and_children.is_some_and(|a| a.has_exact()) {
+    };
+    if tree.warns_subtree_overlap(&children, own_and_children.as_ref(), &value) {
         warnings.push(format!(
             "partial_subtree_coverage: run `{id}` 的 run_tree 记录可能覆盖后代记录的任意部分，完整值未知，观测值取两者中较大的下界"
         ));
@@ -997,7 +1027,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         totals: tokens.unwrap_or_default(),
         token_runs,
         has_unmeasured_runs,
-        cost: cost.filter(Cost::is_priced),
+        cost: cost.filter(Cost::has_evidence),
         api,
         warnings,
         cost_warnings,
