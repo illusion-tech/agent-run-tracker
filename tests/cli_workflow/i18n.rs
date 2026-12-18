@@ -305,6 +305,26 @@ fn malformed_arguments_and_runtime_failures_preserve_json_and_exit_codes() {
     }
 }
 
+/// Run a command, retrying the transient `ExecutableFileBusy` error.
+///
+/// CI copies the binary to a temporary directory and executes it at once. On
+/// a slow or layered filesystem the write handle of the copy can still be
+/// settling when the exec arrives, which reports `ETXTBSY`. The copy itself
+/// succeeded, so a short retry is enough.
+fn output_retry(command: &mut Command) -> Output {
+    let mut attempt = 0u32;
+    loop {
+        match command.output() {
+            Ok(output) => return output,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 8 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 25));
+            }
+            Err(err) => panic!("launch art: {err}"),
+        }
+    }
+}
+
 #[test]
 fn offline_binary_handles_help_preflight_and_broken_config() {
     let dir = super::temp_dir("i18n");
@@ -314,13 +334,13 @@ fn offline_binary_handles_help_preflight_and_broken_config() {
     std::fs::write(&config, "{").unwrap();
     for (lang, heading) in [("zh-CN", "用法:"), ("en", "Usage:")] {
         let local = |args: &[&str]| {
-            Command::new(&exe)
+            let mut command = Command::new(&exe);
+            command
                 .current_dir(&dir)
                 .env("ART_CONFIG", &config)
                 .env("ART_LANG", lang)
-                .args(args)
-                .output()
-                .unwrap()
+                .args(args);
+            output_retry(&mut command)
         };
         for args in [
             &["-h"][..],
