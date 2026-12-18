@@ -12,12 +12,12 @@ arg-ingest-antigravity-source-anchor = 上游会话 ID。缺省取标准转录�
 arg-ingest-antigravity-to-step = 可选：按 PLANNER_RESPONSE 步号筛选，仅导入 step_index <= to_step 的请求及其关联工具组（关联工具步号可越过上界）。
 arg-ingest-antigravity-until-ms = 可选：按 PLANNER_RESPONSE.created_at_ms 筛选，仅导入 <= until_ms 的请求及其关联工具组（关联工具时间可越过上界）。
 arg-ingest-capabilities-harness = 已登记的完整执行框架 ID，例如 minimax/minimax-code/desktop。
-arg-ingest-claude-code-finalize = 仅用于已停止增长的会话转录：发布所有选中而未发布的消息、工具与无回复的请求尝试。
+arg-ingest-claude-code-finalize = 仅用于已停止增长的会话转录。发布所有选中而未发布的消息、工具与无回复的请求尝试。缺少 came 的压缩请求仍待处理。
 arg-ingest-claude-code-otel-finalize = 仅用于已停止增长的日志：以未知状态发布已接受而无结果的工具。请求未到达的工具仍不发布。
 arg-ingest-claude-code-otel-since-ms = 可选：只导入 event.timestamp >= since_ms 的请求（Unix 毫秒，含边界）。工具随它声明的请求归属。
 arg-ingest-claude-code-otel-source-anchor = 要导入的会话 session.id。文件含多个会话时必填。只发布其摘要。
 arg-ingest-claude-code-otel-until-ms = 可选：只导入 event.timestamp <= until_ms 的请求（Unix 毫秒，含边界）。
-arg-ingest-claude-code-since-ms = 可选：只导入起点 >= since_ms 的请求（Unix 毫秒，含边界）。起点取请求的 api-request 时间，否则取消息最早记录的时间。回复、工具及其结果随起点归属。
+arg-ingest-claude-code-since-ms = 只导入起点 >= since_ms 的请求（Unix 毫秒，含边界）。压缩请求以 sent 为起点，普通请求取 api-request 时间或消息最早记录的时间。回复、工具及其结果随起点归属。
 arg-ingest-claude-code-source-anchor = 上游会话 ID。须与转录中的 sessionId 一致。只发布其摘要。
 arg-ingest-claude-code-until-ms = 可选：只导入起点 <= until_ms 的请求（Unix 毫秒，含边界）。
 arg-ingest-codex-execution-id = Codex CLI 执行实例标识。同一线程的每次 exec / exec resume 输出须各取一个稳定值。只发布其摘要。
@@ -152,7 +152,7 @@ help-help = 显示当前命令或指定子命令的帮助。
 help-ingest = 从 Harness 官方出口导入、归一化、脱敏并落盘事件。
 help-ingest-antigravity = 导入 Antigravity 本地转录 JSONL（transcript_full.jsonl / transcript.jsonl）并幂等追加到对应 Run 文件。
 help-ingest-capabilities = 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
-help-ingest-claude-code = 导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 ~/.claude/projects/<项目>/<会话>.jsonl）并幂等追加到对应 Run 文件。
+help-ingest-claude-code = 导入 Claude Code Desktop 或交互式终端 CLI 的会话转录。主文件、每个子代理文件和压缩文件 subagents/model-calls/calls.jsonl.record 需分别导入。
 help-ingest-claude-code-otel = 导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
 help-ingest-codex = 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
 help-ingest-inspect = 预览所选区间的请求、模型、引擎版本、实际边界与脱敏结果，不落盘（dry-run）。

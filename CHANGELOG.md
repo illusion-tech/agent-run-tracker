@@ -29,6 +29,17 @@ are described on their GitHub Release pages.
   the first reading and its proven reasoning count agree (#114).
 - Count a Codex counter increment once when a work item includes every
   possible owner. Individual Run shares can still be unknown (#113).
+- Import Claude Code compaction calls from `subagents/model-calls/calls.jsonl.record`
+  separately with `art ingest claude-code`. Reimport the same range to pick
+  up pending calls after their responses arrive (#119).
+
+### Upgrading
+
+- Before sharing the first Claude Code compaction records, upgrade the
+  data repository's readers and validator. Older validators reject the
+  new `compact_req` and `compact_attempt` identities. Existing Run files
+  and caches need no migration. To add compactions to an ended Run, use
+  `--run` and the original session bounds (#119).
 
 ## 0.7.0
 

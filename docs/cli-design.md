@@ -441,6 +441,12 @@ candidate search under one absolute local directory. Use the
 for MiniMax Code, Codex Desktop and Claude Code Desktop. The search runs
 only on explicit request. It never selects by recency or infers a Run.
 
+For Claude Code the result covers the main transcript only. Preview and
+import subagent files and the separate
+[compaction log](sources/claude_code_transcript.md#compaction-calls)
+`<session>/subagents/model-calls/calls.jsonl.record` individually with
+`--file`. The earliest observed engine for this log is 2.1.340.
+
 | Exit | `status` | Meaning |
 | --- | --- | --- |
 | 0 | `unique`, `not_found`, `ambiguous` | Completed the layout search. Check `match_count` (1, 0 or more than 1 respectively) and `search_complete`. |
@@ -565,7 +571,7 @@ use the same file, source options and bounds for an authorized import.
 |---|---|---|
 | Codex CLI | Whole execution, null unit and inclusivity | None |
 | Codex Desktop | `first_ordinal`, `last_ordinal` of selected complete log records | Session metadata `payload.cli_version` |
-| Claude Code transcript | `first_request_at_ms`, `last_request_at_ms` from the attempt, or the first message record when there is no attempt | `version` on the selected requests' records |
+| Claude Code transcript | `first_request_at_ms`, `last_request_at_ms` from the attempt or earliest message record, and from `sent` for compactions | `version` on the selected requests' records |
 | Claude Code OTLP | Request bounds from `api_request` event timestamps | Selected events' `app.version` |
 | MiniMax Code | Request bounds from `message.timestamp` | None |
 | Antigravity | `first_step`, `last_step` and request bounds from published planner responses | None |

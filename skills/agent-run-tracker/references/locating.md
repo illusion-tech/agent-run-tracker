@@ -54,9 +54,13 @@ art --json ingest locate --harness "$harness" --source codex_desktop_jsonl \
 For MiniMax and Claude, use the corresponding surface, source and adapter
 (`mcode` or `claude-code`) with `--since-ms "$start" --until-ms "$end"`.
 One session can span several Runs. Verify the bounds separately. For a Claude
-continuation exclude copied history, even if its IDs were rewritten. Check
-forks with several IDs and subagent files individually using the source guide.
-Keep OTel exports separate.
+continuation exclude copied history, even if its IDs were rewritten.
+Claude lookup returns the main transcript only. Follow the
+[source guide](sources/claude_code_transcript.md) for mixed-ID forks and
+separately preview and import authorized subagent files and
+`<session>/subagents/model-calls/calls.jsonl.record` when present. This
+compaction file was first observed on engine 2.1.340. Use the same Run
+bounds and keep OTel exports separate.
 
 Check both commands and the [preview evidence](ingestion.md#inspect-before-writing).
 Preserve the original prefix and bounds. Do not finalize a live log. If the

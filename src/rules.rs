@@ -353,13 +353,18 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
         _ => None,
     };
     let native = event.native_event_id.as_deref();
-    // A transcript message is named by its message ID; an attempt, a tool
-    // and every OTel record by their native event IDs.
+    // Only a transcript message is named by its native message ID.
+    // Attempts, compactions, tools and OTel records use native event IDs.
     let bound = match key {
         RecordKey::ClaudeTranscript(TranscriptRecord::Message(id)) => {
             message_id == Some(id.as_str()) && native.is_none()
         }
-        RecordKey::ClaudeTranscript(TranscriptRecord::Attempt(id) | TranscriptRecord::Tool(id))
+        RecordKey::ClaudeTranscript(
+            TranscriptRecord::Attempt(id)
+            | TranscriptRecord::CompactRequest(id)
+            | TranscriptRecord::CompactAttempt(id)
+            | TranscriptRecord::Tool(id),
+        )
         | RecordKey::ClaudeOtlp(
             OtlpRecord::Request(id)
             | OtlpRecord::ClientRequest(id)

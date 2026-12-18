@@ -163,6 +163,10 @@ pub enum TranscriptRecord {
     Message(String),
     /// A request attempt that no message answered, by its `api-request` ID.
     Attempt(String),
+    /// A compaction call, by its upstream request ID.
+    CompactRequest(String),
+    /// An unanswered compaction without a request ID, by the sent record's UUID.
+    CompactAttempt(String),
     /// A tool call, by its native `tool_use` ID.
     Tool(String),
 }
@@ -469,6 +473,8 @@ impl RecordKey {
             Self::ClaudeTranscript(record) => match record {
                 TranscriptRecord::Message(id) => vec!["msg".into(), escape(id)],
                 TranscriptRecord::Attempt(id) => vec!["attempt".into(), escape(id)],
+                TranscriptRecord::CompactRequest(id) => vec!["compact_req".into(), escape(id)],
+                TranscriptRecord::CompactAttempt(id) => vec!["compact_attempt".into(), escape(id)],
                 TranscriptRecord::Tool(id) => vec!["tool".into(), escape(id)],
             },
             Self::ClaudeOtlp(record) => {
@@ -599,8 +605,15 @@ impl RecordKey {
             CLAUDE_TRANSCRIPT => Self::ClaudeTranscript(match segments.as_slice() {
                 ["msg", id] => TranscriptRecord::Message(unescape(id)?),
                 ["attempt", id] => TranscriptRecord::Attempt(unescape(id)?),
+                ["compact_req", id] => TranscriptRecord::CompactRequest(unescape(id)?),
+                ["compact_attempt", id] => TranscriptRecord::CompactAttempt(unescape(id)?),
                 ["tool", id] => TranscriptRecord::Tool(unescape(id)?),
-                _ => return Err(grammar(value, "msg:<id> | attempt:<id> | tool:<id>")),
+                _ => {
+                    return Err(grammar(
+                        value,
+                        "msg:<id> | attempt:<id> | compact_req:<id> | compact_attempt:<id> | tool:<id>",
+                    ));
+                }
             }),
             CLAUDE_OTLP => Self::ClaudeOtlp(match segments.as_slice() {
                 ["req", id] => OtlpRecord::Request(unescape(id)?),
@@ -851,6 +864,8 @@ mod tests {
             },
             RecordKey::ClaudeTranscript(TranscriptRecord::Message("msg:1%".into())),
             RecordKey::ClaudeTranscript(TranscriptRecord::Attempt("req_1".into())),
+            RecordKey::ClaudeTranscript(TranscriptRecord::CompactRequest("req:1%".into())),
+            RecordKey::ClaudeTranscript(TranscriptRecord::CompactAttempt("req:1%".into())),
             RecordKey::ClaudeTranscript(TranscriptRecord::Tool("toolu_1".into())),
             RecordKey::ClaudeOtlp(OtlpRecord::Request("req_1:%".into())),
             RecordKey::ClaudeOtlp(OtlpRecord::ClientRequest("c-1".into())),

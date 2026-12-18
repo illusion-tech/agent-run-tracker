@@ -1,0 +1,259 @@
+//! Compaction calls have no message. Pair them by the session's UUID chain,
+//! never by adjacency, file name or position within a selected time range.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use super::{Context, Pending, TranscriptFilter, normalize_usage, raw_of, timestamp};
+use crate::adapters::preview::Evidence;
+use crate::identity::{PublicAnchor, RecordKey, TranscriptRecord};
+use crate::schema::{
+    EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricScope, NormalizedUsage,
+    RunStatus,
+};
+
+const ADAPTER_VERSION: &str = "claude-code-transcript-0.2";
+
+fn is_call(record: &Value) -> bool {
+    record["attachment"]["type"] == "model_call"
+        || (record["type"] == "attachment" && record["agentId"] == "model-calls")
+}
+
+fn field(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn invalid(at: usize, name: &'static str) -> String {
+    format!("偏移 `{at}` 的压缩 model_call 字段 `{name}` 缺失或无效 (invalid_model_call)")
+}
+
+fn unpaired(at: usize) -> String {
+    format!(
+        "偏移 `{at}` 的 model_call 无法唯一配对，请检查同一会话的 uuid 和 parentUuid (unpaired_model_call)"
+    )
+}
+
+struct Sent<'a> {
+    position: usize,
+    start: i64,
+    uuid: &'a str,
+    model: &'a str,
+    effort: &'a str,
+}
+
+struct Came<'a> {
+    end: i64,
+    request: Option<&'a str>,
+    status: RunStatus,
+    usage: Option<NormalizedUsage>,
+}
+
+impl<'a> Came<'a> {
+    // Return only static field names. Values and deserialization errors may
+    // contain private text from the transcript.
+    fn parse(body: &'a Value, end: i64) -> Result<Self, &'static str> {
+        let answered = body["isAnswered"].as_bool().ok_or("came.isAnswered")?;
+        let aborted = body["isAborted"].as_bool().ok_or("came.isAborted")?;
+        let status = match (answered, aborted) {
+            (true, false) => RunStatus::Succeeded,
+            (false, true) => RunStatus::Aborted,
+            (false, false) => RunStatus::Incomplete,
+            (true, true) => return Err("came.isAnswered/isAborted"),
+        };
+        let request = match &body["requestId"] {
+            Value::Null if !answered => None,
+            value => Some(field(value).ok_or("came.requestId")?),
+        };
+        if answered || !body["stop_reason"].is_null() {
+            field(&body["stop_reason"]).ok_or("came.stop_reason")?;
+        }
+        let usage = match &body["usage"] {
+            Value::Null if !answered => None,
+            value => Some(call_usage(value, answered)?),
+        };
+        Ok(Self {
+            end,
+            request,
+            status,
+            usage,
+        })
+    }
+}
+
+fn call_usage(value: &Value, answered: bool) -> Result<NormalizedUsage, &'static str> {
+    // An unanswered call can still disclose individual counts.
+    for key in [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ] {
+        if answered || value.get(key).is_some() {
+            value[key].as_u64().ok_or(key)?;
+        }
+    }
+    let usage = normalize_usage(value)
+        .filter(super::states_any)
+        .ok_or("came.usage")?;
+    usage
+        .validate_subset_invariants()
+        .map_err(|_| "came.usage")?;
+    Ok(usage)
+}
+
+pub(super) fn collect(
+    ctx: &Context<'_>,
+    lines: &[(usize, Value)],
+    anchors: &HashMap<String, PublicAnchor>,
+    filter: &TranscriptFilter,
+    preview: &mut Evidence,
+    out: &mut Vec<(usize, EventEnvelope)>,
+    pending: &mut Pending,
+) -> Result<(), String> {
+    if !lines.iter().any(|(_, record)| is_call(record)) {
+        return Ok(());
+    }
+    let mut open = HashMap::new();
+    let mut users = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut requests = HashSet::new();
+    for (position, (at, record)) in lines.iter().enumerate() {
+        let at = *at;
+        let call = is_call(record);
+        if !call && record["type"] != "user" {
+            continue;
+        }
+        let session = field(&record["sessionId"]).ok_or_else(|| invalid(at, "sessionId"))?;
+        let uuid = field(&record["uuid"]).ok_or_else(|| invalid(at, "uuid"))?;
+        if !seen.insert((session, uuid)) {
+            return Err(unpaired(at));
+        }
+        if !call {
+            if let Some(parent) = field(&record["parentUuid"]) {
+                users.insert((session, uuid), parent);
+            }
+            continue;
+        }
+        let body = &record["attachment"];
+        if record["type"] != "attachment" || body["type"] != "model_call" {
+            return Err(invalid(at, "attachment.type"));
+        }
+        if body["source"] != "compact" {
+            return Err(format!(
+                "偏移 `{at}` 的 model_call 仅支持 source=compact (unsupported_model_call_source)"
+            ));
+        }
+        if record["agentId"] != "model-calls" || record["isSidechain"] != true {
+            return Err(invalid(at, "agentId/isSidechain"));
+        }
+        if !matches!(record.get("parentUuid"), Some(Value::Null))
+            && field(&record["parentUuid"]).is_none()
+        {
+            return Err(invalid(at, "parentUuid"));
+        }
+        let time = timestamp(record).ok_or_else(|| invalid(at, "timestamp"))?;
+        let came = match (body.get("sent"), body.get("came")) {
+            (Some(sent), None) => {
+                let model = field(&sent["model"]).ok_or_else(|| invalid(at, "sent.model"))?;
+                let effort = field(&sent["output_config"]["effort"])
+                    .ok_or_else(|| invalid(at, "sent.output_config.effort"))?;
+                open.insert(
+                    (session, uuid),
+                    Sent {
+                        position,
+                        start: time,
+                        uuid,
+                        model,
+                        effort,
+                    },
+                );
+                continue;
+            }
+            (None, Some(came)) => Came::parse(came, time).map_err(|key| invalid(at, key))?,
+            _ => return Err(invalid(at, "sent/came")),
+        };
+
+        let parent = field(&record["parentUuid"]).ok_or_else(|| unpaired(at))?;
+        let sent_id = users.get(&(session, parent)).copied().unwrap_or(parent);
+        let sent = open
+            .remove(&(session, sent_id))
+            .ok_or_else(|| unpaired(at))?;
+        if came
+            .request
+            .is_some_and(|id| !requests.insert((session, id)))
+        {
+            return Err(unpaired(at));
+        }
+        if time < sent.start {
+            return Err(invalid(at, "came.timestamp"));
+        }
+        if filter.selects(Some(sent.start))? {
+            preview.time(Some(sent.start));
+            preview.observe_version(lines[sent.position].1["version"].as_str());
+            preview.observe_version(record["version"].as_str());
+            out.push((sent.position, event(ctx, &anchors[session], sent, came)));
+        }
+    }
+    // Even --finalize cannot turn a growing call into an unanswered attempt.
+    // Only came tells us whether a request ID and usage will be available.
+    for sent in open.values() {
+        if filter.selects(Some(sent.start))? {
+            pending.pending_requests += 1;
+        }
+    }
+    Ok(())
+}
+
+fn event(
+    ctx: &Context<'_>,
+    anchor: &PublicAnchor,
+    sent: Sent<'_>,
+    came: Came<'_>,
+) -> EventEnvelope {
+    let (record, native) = match came.request {
+        Some(id) => (TranscriptRecord::CompactRequest(id.to_owned()), id),
+        None => (
+            TranscriptRecord::CompactAttempt(sent.uuid.to_owned()),
+            sent.uuid,
+        ),
+    };
+    let key = RecordKey::ClaudeTranscript(record);
+    let mut gaps = Vec::new();
+    if came.status != RunStatus::Succeeded {
+        gaps.push("missing_response");
+    }
+    if came.usage.is_none() {
+        gaps.push("missing_usage");
+    }
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: key.encode(),
+        native_event_id: Some(native.to_owned()),
+        run_id: ctx.run_id.to_owned(),
+        recorded_at_ms: Some(came.end),
+        payload: EventPayload::RequestCompleted {
+            request_id: key.entity(ctx.run_id),
+            native_message_id: None,
+            raw_model_id: sent.model.to_owned(),
+            effort: EffortTriple {
+                requested_effort: Some(sent.effort.to_owned()),
+                ..Default::default()
+            },
+            status: came.status,
+            started_at_ms: Some(sent.start),
+            ended_at_ms: Some(came.end),
+            request_latency_ms: Some(came.end.abs_diff(sent.start)),
+            run_duration_ms: None,
+            run_api_duration_ms: None,
+            raw_usage: came.usage.as_ref().map(|usage| Box::new(raw_of(usage))),
+            usage: came.usage.unwrap_or_default(),
+            observed_usage: None,
+            cost_usd: None,
+            cost_basis: None,
+            counter_stream: None,
+            // model-calls stores the session's compactions, not a child agent.
+            provenance: ctx.provenance(ADAPTER_VERSION, Some(anchor), MetricScope::RunSelf, &gaps),
+        },
+    }
+}
