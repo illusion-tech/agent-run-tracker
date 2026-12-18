@@ -16,8 +16,11 @@
 //!   复制历史不发布（它属于来源会话的 Run），只发布 fork 之后的原创消息。复制行由
 //!   fork 复制构造的 ID 形状识别（`<fork 事件 ID>_<原 seq>`）。
 //! - 范围单位是消息，按 `session_message.seq` 选中、含端点。在途的 assistant 消息
-//!   （还没有 `finish`）整条待定，`--finalize` 时才按现状发布；`pending`/`running`
-//!   的工具同样待定。
+//!   （还没有 `finish`）与 `running` 的 compaction 整条待定，`--finalize` 时才按现状
+//!   发布；`pending`/`running` 的工具同样待定。
+//! - 上下文压缩（compaction）是真实的模型请求，其消息携带独立的 `tokens`/`cost`，
+//!   映射为请求记录（`opencode-session-store-0.2` 起）。它的时间只记 `time.created`：
+//!   不发布结束与延迟，声明 `missing_timestamp`。
 //! - 用量只有输出侧可证明：`tokens.output` 是不含推理的可见输出（`SessionUsage.tokens`
 //!   取 `visibleOutputTokens`），与 `tokens.reasoning` 互不重叠，总输出是两者之和。
 //!   输入三量会被 `contextSizedTokens` 按上下文大小调整、不是计量用量，且消息不保留
@@ -41,7 +44,7 @@ use crate::schema::{
 };
 
 pub const SOURCE_NAME: &str = OPENCODE_SESSION;
-pub const ADAPTER_VERSION: &str = "opencode-session-store-0.1";
+pub const ADAPTER_VERSION: &str = "opencode-session-store-0.2";
 /// The oldest OpenCode this source supports: the first with the `session_v2`
 /// message model of the SQLite store.
 pub const MIN_ENGINE: (u64, u64, u64) = (2, 0, 0);
@@ -214,7 +217,10 @@ pub fn parse(
     parsed.diagnostics.subagent_session = session.subagent;
     parsed.diagnostics.forked_session = session.forked;
     for message in &messages {
-        if message.kind != "assistant" {
+        // Only the two usage-bearing kinds become records: an assistant
+        // reply and a context compaction, which is a model request of its
+        // own.
+        if !matches!(message.kind.as_str(), "assistant" | "compaction") {
             continue;
         }
         // Copied fork history belongs to the Run of the session it was copied
@@ -308,10 +314,19 @@ impl ToolItem {
     }
 }
 
-/// Whether an assistant message has ended: the engine stamped the way it
-/// finished, or a completion time. `time.completed` confirms the message
-/// settled; it is not the request's end (`Timing` of the contract page).
+/// Whether an assistant or compaction message has ended. An assistant is
+/// settled when the engine stamped the way it finished, or a completion
+/// time; a compaction states its outcome in `status`. `time.completed`
+/// confirms the message settled; it is not the request's end (`Timing` of
+/// the contract page).
 fn finalized(message: &MessageRow) -> bool {
+    if message.kind == "compaction" {
+        return message
+            .data
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status != "running");
+    }
     message.data.get("finish").is_some() || millis(message.data.get("time"), "completed").is_some()
 }
 
@@ -571,7 +586,7 @@ fn engine(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// The status of a request, by the way the message finished and the type of
-/// its error.
+/// its error. A compaction states its outcome in `status` instead.
 fn map_run_status(message: &MessageRow) -> (RunStatus, Option<&'static str>) {
     let error_type = message
         .data
@@ -580,6 +595,16 @@ fn map_run_status(message: &MessageRow) -> (RunStatus, Option<&'static str>) {
         .and_then(Value::as_str);
     if error_type == Some("aborted") {
         return (RunStatus::Aborted, None);
+    }
+    if message.kind == "compaction" {
+        return match message.data.get("status").and_then(Value::as_str) {
+            Some("completed") => (RunStatus::Succeeded, None),
+            Some("failed") => (RunStatus::Failed, None),
+            // Reached under `--finalize`: the compaction has not ended.
+            Some("running") => (RunStatus::Incomplete, Some("missing_request_end")),
+            _ if finalized(message) => (RunStatus::Incomplete, Some("unknown_request_status")),
+            _ => (RunStatus::Incomplete, Some("missing_request_end")),
+        };
     }
     let finish = message.data.get("finish").and_then(Value::as_str);
     match finish {
@@ -730,12 +755,12 @@ impl Context<'_> {
         }
     }
 
-    /// One model reply, as the message states it. The message ID is the
-    /// identity of the request. The request ends when the provider response
-    /// body ended (`time.streamed`), before the step settled its tools;
-    /// `time.completed` only confirms the message settled. The message's
-    /// `cost` is never published: it may be an actual charge and states no
-    /// source.
+    /// One model reply or context compaction, as the message states it. The
+    /// message ID is the identity of the request. The request ends when the
+    /// provider response body ended (`time.streamed`), before the step
+    /// settled its tools; `time.completed` only confirms the message settled,
+    /// and a compaction states no end at all. The message's `cost` is never
+    /// published: it may be an actual charge and states no source.
     fn request(&self, message: &MessageRow) -> Result<EventEnvelope, String> {
         if message.id.is_empty() {
             return Err("OpenCode 会话库里有一条消息缺少 ID (invalid_opencode_row)".to_owned());
@@ -891,6 +916,57 @@ mod tests {
             created_ms: Some(1_000),
             completed_ms: Some(1_500),
         }
+    }
+
+    fn compaction(status: &str, error: Option<&str>) -> MessageRow {
+        let mut data = serde_json::json!({"status": status, "time": {"created": 10}});
+        if let Some(error) = error {
+            data["error"] = serde_json::json!({"type": error});
+        }
+        MessageRow {
+            id: "msg_compact_1".into(),
+            kind: "compaction".into(),
+            seq: 1,
+            data,
+        }
+    }
+
+    fn compaction_absent_status() -> MessageRow {
+        let mut row = compaction("completed", None);
+        row.data.as_object_mut().unwrap().remove("status");
+        row
+    }
+
+    #[test]
+    fn a_compaction_takes_the_status_it_states() {
+        let (status, gap) = map_run_status(&compaction("completed", None));
+        assert_eq!((status, gap), (RunStatus::Succeeded, None));
+        let (status, gap) = map_run_status(&compaction("failed", Some("provider.transport")));
+        assert_eq!((status, gap), (RunStatus::Failed, None));
+        let (status, gap) = map_run_status(&compaction("failed", Some("aborted")));
+        assert_eq!((status, gap), (RunStatus::Aborted, None));
+        // Reached under `--finalize`: the compaction has not ended.
+        let (status, gap) = map_run_status(&compaction("running", None));
+        assert_eq!(
+            (status, gap),
+            (RunStatus::Incomplete, Some("missing_request_end"))
+        );
+        let (status, gap) = map_run_status(&compaction("paused", None));
+        assert_eq!(
+            (status, gap),
+            (RunStatus::Incomplete, Some("unknown_request_status"))
+        );
+    }
+
+    #[test]
+    fn a_compaction_is_finalized_by_its_status() {
+        assert!(finalized(&compaction("completed", None)));
+        assert!(finalized(&compaction("failed", None)));
+        assert!(!finalized(&compaction("running", None)));
+        // A status the contract does not name states an outcome the store
+        // keeps: it settles like the others and publishes as unknown.
+        assert!(finalized(&compaction("paused", None)));
+        assert!(!finalized(&compaction_absent_status()));
     }
 
     #[test]

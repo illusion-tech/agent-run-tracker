@@ -223,10 +223,11 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     let parsed = selected(&fixture.store, OcFilter::default());
     let events = &parsed.events;
 
-    // Eleven requests and twelve calls of the selected session. The
-    // streaming message holds a request and two calls back, a settled
-    // message holds one call back, and the other sessions are never read.
-    assert_eq!(events.len(), 23);
+    // Eleven assistant replies, two compaction requests and twelve calls of
+    // the selected session. The streaming message holds a request and two
+    // calls back, a settled message holds one call back, a running
+    // compaction holds itself back, and the other sessions are never read.
+    assert_eq!(events.len(), 25);
     assert_eq!(
         ids(events),
         [
@@ -253,12 +254,14 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             "call_fix_custom_plain",
             "call_fix_plugin_shell_like",
             "call_fix_plugin_plain_typed",
+            "msg_fix_compact_done",
+            "msg_fix_compact_failed",
         ]
     );
     assert_eq!(
         parsed.diagnostics,
         Diagnostics {
-            pending_messages: 1,
+            pending_messages: 2,
             pending_tools: 3,
             subagent_session: false,
             forked_session: false,
@@ -583,6 +586,46 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
         "plain_typed"
     );
 
+    // Coverage proof: a context compaction is a request of its own, with the
+    // same usage rules and no end: its time holds only `created`.
+    let compact_done = request_of(events, "msg_fix_compact_done");
+    assert_eq!(compact_done.status, RunStatus::Succeeded);
+    assert_eq!(compact_done.usage.output_tokens, Some(150));
+    assert_eq!(compact_done.usage.reasoning_output_tokens, Some(30));
+    assert_eq!(
+        (
+            compact_done.started_at_ms,
+            compact_done.ended_at_ms,
+            compact_done.request_latency_ms
+        ),
+        (Some(T0 + 2_100_000), None, None)
+    );
+    assert_eq!(
+        gaps_of(compact_done.provenance),
+        Some("input_usage_unproven,missing_timestamp")
+    );
+    let EventPayload::RequestCompleted {
+        raw_model_id,
+        cost_usd,
+        cost_basis,
+        ..
+    } = &event(events, "msg_fix_compact_done").payload
+    else {
+        unreachable!("a request");
+    };
+    assert_eq!(raw_model_id, "mimo-v2.6-pro");
+    assert!(cost_usd.is_none() && cost_basis.is_none());
+    let compact_failed = request_of(events, "msg_fix_compact_failed");
+    assert_eq!(compact_failed.status, RunStatus::Failed);
+    assert_eq!(compact_failed.usage.output_tokens, Some(10));
+    assert_eq!(
+        gaps_of(compact_failed.provenance),
+        Some("input_usage_unproven,missing_timestamp")
+    );
+    // A compaction never states its input: the same context-sizing path
+    // applies to it as to a reply.
+    assert_eq!(compact_done.usage.input_tokens, None);
+
     // The records pass the rule set of the data repository, and a replay of
     // the same range writes nothing.
     let root = temp("opencode-data-repo");
@@ -595,11 +638,11 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     )
     .unwrap();
     let first = append(&root, "demo", &run_id, events).unwrap();
-    assert_eq!((first.written, first.skipped_duplicates), (23, 0));
+    assert_eq!((first.written, first.skipped_duplicates), (25, 0));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let again = append(&root, "demo", &run_id, events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 23));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 25));
     let _ = fs::remove_dir_all(&root);
 
     // The Run's totals are lower bounds: the store does not prove that it
@@ -608,7 +651,7 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
     let mut db = TelemetryDb::open_in_memory().unwrap();
     db.ingest_events(&[started(&run_id), linked(&run_id, work)])
         .unwrap();
-    assert_eq!(db.ingest_events(events).unwrap(), 23);
+    assert_eq!(db.ingest_events(events).unwrap(), 25);
     assert_eq!(db.ingest_events(events).unwrap(), 0);
     let summary = db.task_summary(work).unwrap();
     assert_eq!((summary.input_tokens, summary.output_tokens), (None, None));
@@ -617,7 +660,7 @@ fn opencode_store_publishes_each_record_once_and_reports_what_it_leaves() {
             summary.observed_input_tokens,
             summary.observed_output_tokens
         ),
-        (None, Some(1_165))
+        (None, Some(1_325))
     );
     assert_eq!(summary.tool_logical_calls, 12);
     // Eleven calls state where they ran: 600 + 100 + 500 + 100 + 119,900 + 50 × 6.
@@ -714,7 +757,7 @@ fn opencode_a_fork_publishes_no_copied_history() {
     append(&root, "demo", &run(8), &[started(&run(8))]).unwrap();
     append(&root, "demo", &run(9), &[started(&run(9))]).unwrap();
     let written = append(&root, "demo", &run(8), &parent.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (23, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (25, 0));
     let written = append(&root, "demo", &run(9), &fork.events).unwrap();
     assert_eq!((written.written, written.skipped_duplicates), (2, 0));
     let report = validate_data_repo(&root).unwrap();
@@ -730,13 +773,13 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     let fixture = Fixture::new("pending");
     let run_id = run(3);
     let base = selected_for(&run_id, &fixture.store, OcFilter::default());
-    assert_eq!(base.events.len(), 23);
+    assert_eq!(base.events.len(), 25);
     assert_eq!(
         (
             base.diagnostics.pending_messages,
             base.diagnostics.pending_tools
         ),
-        (1, 3)
+        (2, 3)
     );
 
     // The same range again writes nothing while nothing settled.
@@ -747,13 +790,13 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     // import of the same range publishes them, and a replay writes nothing.
     let settled = fixture.variant("msg-settled", opencode_sql("msg-settled.sql"));
     let grown = selected_for(&run_id, &settled, OcFilter::default());
-    assert_eq!(grown.events.len(), 26);
+    assert_eq!(grown.events.len(), 28);
     assert_eq!(
         (
             grown.diagnostics.pending_messages,
             grown.diagnostics.pending_tools
         ),
-        (0, 1)
+        (1, 1)
     );
     let request = request_of(&grown.events, "msg_fix_req_pending");
     assert_eq!(request.status, RunStatus::Succeeded);
@@ -774,11 +817,11 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     let root = temp("opencode-settle");
     append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
     let written = append(&root, "demo", &run_id, &base.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (23, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (25, 0));
     let more = append(&root, "demo", &run_id, &grown.events).unwrap();
-    assert_eq!((more.written, more.skipped_duplicates), (3, 23));
+    assert_eq!((more.written, more.skipped_duplicates), (3, 25));
     let again = append(&root, "demo", &run_id, &grown.events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 26));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 28));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let _ = fs::remove_dir_all(&root);
@@ -788,7 +831,7 @@ fn opencode_pending_records_wait_for_the_store_to_settle() {
     // it has ended.
     let ended = fixture.variant("call-ended", opencode_sql("call-ended.sql"));
     let complete = selected_for(&run_id, &ended, OcFilter::default());
-    assert_eq!(complete.events.len(), 24);
+    assert_eq!(complete.events.len(), 26);
     assert_eq!(complete.diagnostics.pending_tools, 2);
     let tool = tool_of(&complete.events, "call_fix_tool_pending2");
     assert_eq!(tool.status, ToolStatus::Succeeded);
@@ -813,7 +856,7 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
             ..OcFilter::default()
         },
     );
-    assert_eq!(finalized.events.len(), 27);
+    assert_eq!(finalized.events.len(), 30);
     assert_eq!(
         (
             finalized.diagnostics.pending_messages,
@@ -852,9 +895,9 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
     let root = temp("opencode-finalize");
     append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
     let written = append(&root, "demo", &run_id, &finalized.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (27, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (30, 0));
     let again = append(&root, "demo", &run_id, &finalized.events).unwrap();
-    assert_eq!((again.written, again.skipped_duplicates), (0, 27));
+    assert_eq!((again.written, again.skipped_duplicates), (0, 30));
     let report = validate_data_repo(&root).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 
@@ -930,6 +973,8 @@ fn opencode_bounds_select_whole_messages_by_seq() {
             "call_fix_custom_plain",
             "call_fix_plugin_shell_like",
             "call_fix_plugin_plain_typed",
+            "msg_fix_compact_done",
+            "msg_fix_compact_failed",
         ]
     );
 
@@ -954,7 +999,7 @@ fn opencode_bounds_select_whole_messages_by_seq() {
     let written = append(&root, "demo", &run_early, &early.events).unwrap();
     assert_eq!((written.written, written.skipped_duplicates), (5, 0));
     let written = append(&root, "demo", &run_late, &late.events).unwrap();
-    assert_eq!((written.written, written.skipped_duplicates), (18, 0));
+    assert_eq!((written.written, written.skipped_duplicates), (20, 0));
     let again = append(&root, "demo", &run_early, &early.events).unwrap();
     assert_eq!(again.written, 0);
     let again = append(&root, "demo", &run_late, &late.events).unwrap();
