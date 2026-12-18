@@ -317,6 +317,7 @@ impl Text {
             cost_by_basis: s.cost_by_basis.clone(),
             pricelist_versions: s.pricelist_versions.clone(),
             pricelist: s.pricelist.clone(),
+            pricing_gaps: s.pricing_gaps.clone(),
         };
         self.render_cost("Estimate", "Estimated cost", "", &cost_evidence, true);
         if s.cache_read_input_tokens.is_some()

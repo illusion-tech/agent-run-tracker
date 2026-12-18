@@ -20,7 +20,9 @@ use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
 };
-use crate::pricing::{BasisCost, CostBasisKey, PricelistInfo, ReportedCostBasis, UnpricedReason};
+use crate::pricing::{
+    BasisCost, CostBasisKey, MissingRateGap, PricelistInfo, PricingGap, ReportedCostBasis,
+};
 use crate::rules::{Metric, describe, projection_violations};
 use crate::schema::{
     Completeness, CostBasis, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload,
@@ -165,6 +167,8 @@ pub struct TaskSummary {
     pub pricelist_versions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricelist: Option<PricelistInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pricing_gaps: Vec<String>,
     /// 完整的运行级 API 耗时，与单次请求延迟严格分离；
     /// 同一条流有多个读数而上游未说明其关系时为空。
     pub run_api_duration_ms: Option<u64>,
@@ -221,12 +225,17 @@ pub struct DoctorReport {
     /// Models that requests name and the model registry does not hold, to
     /// register (`docs/registry.md`); in report order.
     pub unregistered_models: Vec<String>,
+    pub registry_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricelist_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpriced_models: Vec<String>,
     pub unpriced_missing_timestamp_requests: u64,
     pub unpriced_before_pricelist_requests: u64,
+    pub unpriced_missing_rate_requests: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpriced_missing_rates: Vec<MissingRateGap>,
+    pub unpriced_incomplete_usage_requests: u64,
 }
 
 /// 未采集评审返工轮次的 PR。
@@ -819,13 +828,14 @@ impl TelemetryDb {
                 ..row.reading()
             })
             .collect();
-        let distinct_bases: HashSet<&str> = rows
+        let distinct_bases: HashSet<Option<&str>> = rows
             .iter()
-            .filter_map(|row| row.cost_basis.as_deref())
+            .filter(|row| row.cost.output_tokens.is_some())
+            .map(|row| row.cost_basis.as_deref())
             .collect();
         let conflicting_bases = distinct_bases.len() > 1;
         let single_basis = (distinct_bases.len() == 1)
-            .then(|| distinct_bases.iter().next().copied())
+            .then(|| distinct_bases.iter().next().copied().flatten())
             .flatten();
         let cost_shares = attribute(&cost_readings, unseen);
         // Each reading is rounded to the nearest billionth, so an exact
@@ -2047,22 +2057,34 @@ impl TelemetryDb {
         let mut unpriced_models = BTreeSet::new();
         let mut unpriced_missing_timestamp_requests = 0_u64;
         let mut unpriced_before_pricelist_requests = 0_u64;
+        let mut unpriced_missing_rate_requests = 0_u64;
+        let mut unpriced_missing_rates = BTreeSet::new();
+        let mut unpriced_incomplete_usage_requests = 0_u64;
         for run_id in diag_run_ids {
             for record in self.measurements(&run_id)? {
-                match record.unpriced_reason {
-                    Some(UnpricedReason::ModelNotInPricelist) => {
-                        if let Some(model) = &record.model {
-                            unpriced_models.insert(model.id.clone());
+                let mut saw_missing_timestamp = false;
+                let mut saw_before_pricelist = false;
+                let mut saw_missing_rate = false;
+                let mut saw_incomplete_usage = false;
+                for gap in record.pricing_gaps {
+                    match gap {
+                        PricingGap::ModelNotInPricelist(model_id) => {
+                            unpriced_models.insert(model_id);
                         }
+                        PricingGap::MissingTimestamp => saw_missing_timestamp = true,
+                        PricingGap::BeforeEarliestEffectiveDate => saw_before_pricelist = true,
+                        PricingGap::MissingRate(missing) => {
+                            saw_missing_rate = true;
+                            unpriced_missing_rates.insert(missing);
+                        }
+                        PricingGap::IncompleteUsage => saw_incomplete_usage = true,
+                        PricingGap::UnregisteredOrUnknownModel => {}
                     }
-                    Some(UnpricedReason::MissingTimestamp) => {
-                        unpriced_missing_timestamp_requests += 1;
-                    }
-                    Some(UnpricedReason::BeforeEarliestEffectiveDate) => {
-                        unpriced_before_pricelist_requests += 1;
-                    }
-                    _ => {}
                 }
+                unpriced_missing_timestamp_requests += u64::from(saw_missing_timestamp);
+                unpriced_before_pricelist_requests += u64::from(saw_before_pricelist);
+                unpriced_missing_rate_requests += u64::from(saw_missing_rate);
+                unpriced_incomplete_usage_requests += u64::from(saw_incomplete_usage);
             }
         }
         let pricelist_version = agent_run_registry::pricelist()
@@ -2074,10 +2096,14 @@ impl TelemetryDb {
             unresolved_commits,
             missing_rework_rounds,
             unregistered_models: unregistered_models.into_iter().collect(),
+            registry_version: agent_run_registry::VERSION.to_owned(),
             pricelist_version,
             unpriced_models: unpriced_models.into_iter().collect(),
             unpriced_missing_timestamp_requests,
             unpriced_before_pricelist_requests,
+            unpriced_missing_rate_requests,
+            unpriced_missing_rates: unpriced_missing_rates.into_iter().collect(),
+            unpriced_incomplete_usage_requests,
         })
     }
 
@@ -2136,8 +2162,12 @@ impl TelemetryDb {
         let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
         let mut inferred_initial_output = false;
+        let mut pricing_gaps: BTreeSet<String> = BTreeSet::new();
 
         let coverage = self.task_coverage(&runs, |run, item| {
+            for gap in &item.pricing_gaps {
+                pricing_gaps.insert(gap.code());
+            }
             match item.kind {
                 RecordKind::Summary => run_level_usage_summaries += 1,
                 RecordKind::Snapshot => cumulative_turn_snapshots += 1,
@@ -2308,6 +2338,10 @@ impl TelemetryDb {
             cost_by_basis: cost_evidence.cost_by_basis,
             pricelist_versions: cost_evidence.pricelist_versions,
             pricelist: cost_evidence.pricelist,
+            pricing_gaps: {
+                pricing_gaps.extend(cost_evidence.pricing_gaps.iter().cloned());
+                pricing_gaps.into_iter().collect()
+            },
             run_api_duration_ms,
             observed_run_api_duration_ms,
             single_model_requests,

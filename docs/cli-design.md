@@ -203,9 +203,10 @@ reports `input`, `valid` (exact ID), and `candidates`.
   to stdout. Invalid declarations and usage errors exit 2. Failure to
   load a registry exits 1.
 - `art registry pricelist [--model <VALUE>] [--date <YYYY-MM-DD>]` inspects the
-  bundled public reference pricelist (`pricelist_version`, `currency`, `unit`,
-  per-model `effective_date` timelines, and effective rate resolution for a UTC
-  date). Invalid dates or unknown model filters exit 2.
+  bundled public reference pricelist (`registry_version`, `pricelist_version`,
+  `currency`, `unit`, per-model `effective_date` / `checked_at` timelines, and
+  effective rate resolution for a UTC date). Invalid dates or unknown model
+  filters exit 2.
 
 ## 3. Worktree Active Run Pointer
 
@@ -755,6 +756,11 @@ return the same object. There is no per-Run list or raw transcript here.
   the exact split is null. Optional `observed_attributed_tokens` and
   `observed_unattributed_tokens` come from disjoint evidence. A difference
   of lower bounds cannot establish a remainder. `reason` explains limits.
+  Optional `attributed_cost` and `unattributed_cost` apply the same rule to
+  USD evidence: exact subtraction runs only when both Task total and assigned
+  sum share one non-mixed exact `cost_basis` with no tree overlap or missing
+  usage; otherwise lower bounds and `mixed` splits come directly from disjoint
+  evidence without subtracting lower bounds.
   Pretty divides an exact group amount by the positive exact Task total,
   including any unattributed share. Other shares display a dash.
 - `groups` are sorted by key. Run groups count Runs and show the sum and
@@ -1008,13 +1014,19 @@ merge, task closure, or PR round count alone supplies no independent verdict.
   `observed_tokens`, `lower_bound` and ≥ indicate bounds. No evidence
   gives null. `per_accepted_cost` reports accepted-normalized USD when the
   included slice has a single `cost_basis`; mixed bases (`cost_basis = "mixed"`)
-  isolate per-basis totals under `cost_by_basis` and emit `cost_basis_mismatch`
-  (and `pricelist_version_mismatch` when pricelist versions differ). `unavailable`
-  lists `["repair_time", "retry_time", "human_intervention"]` (`price_comparison`
-  is supported via read-only pricelist recomputation and native cost evidence). An
-  open cohort describes progress at cutoff. Avoid comparing final efficiency
+  isolate per-basis totals under `cost_by_basis` (keeping top-level
+  `estimated_cost_usd` and `observed_estimated_cost_usd` explicitly `null`) and
+  emit `cost_basis_mismatch`, `pricelist_version_mismatch` (when pricelist
+  versions differ), and `pricelist_entry_mismatch` plus `pricelist_mismatches`
+  (when the same canonical model hits different `(effective_date, tier)` entries).
+  Cost comparisons are decoupled from `token_basis_mismatch` (`mixed` token
+  schemas still aggregate `all.included`, `per_accepted_cost`, `cross_group`,
+  and `outside` USD evidence), and Compact output renders explicit
+  `total_usd=<...> observed_usd=<...>`. `unavailable` lists
+  `["repair_time", "retry_time", "human_intervention"]` (`price_comparison`
+  is supported via read-only pricelist recomputation and native cost evidence).
+  An open cohort describes progress at cutoff. Avoid comparing final efficiency
   while outcomes can still change.
-  final efficiency while outcomes can still change.
 - The independent first-pass fraction uses `first_passed / first_known`.
   A failed first decision followed by abandonment stays in the denominator.
   Check `not_submitted` and `first_unknown` separately. PR rounds count

@@ -1,9 +1,12 @@
 //! One line per plan in both formats. Never merge quality, time and usage
 //! into a score, or substitute a Run duration for a delivery clock.
 use super::{Text, WARN, field};
-use agent_run_tracker::store::{
-    breakdown::Amount,
-    compare::{Comparison, CostRate, Rate, Row, Slice},
+use agent_run_tracker::{
+    pricing::{CostEvidence, ReportedCostBasis},
+    store::{
+        breakdown::Amount,
+        compare::{Comparison, CostRate, Rate, Row, Slice},
+    },
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -40,6 +43,27 @@ impl Text {
                     c.warnings.iter().copied().collect::<Vec<_>>().join(","),
                 ),
             );
+        }
+        for m in &c.pricelist_mismatches {
+            let entries = m
+                .group_entries
+                .iter()
+                .map(|(group, keys)| {
+                    let formatted = keys
+                        .iter()
+                        .map(|k| format!("{}({})", k.effective_date, k.tier))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{}={formatted}", field(group))
+                })
+                .collect::<Vec<_>>()
+                .join(if self.pretty { "  ·  " } else { " " });
+            let detail = format!("model={} {entries}", field(&m.canonical_model));
+            if self.pretty {
+                self.row("Pricelist mismatch", self.paint(WARN, detail));
+            } else {
+                self.row("Pricelist mismatch", detail);
+            }
         }
         let rows = c
             .groups
@@ -78,8 +102,14 @@ impl Text {
                         first = r.first_unknown
                     ),
                 );
-                if r.included.cost.cost_basis.is_some() {
-                    self.render_cost("Estimate", "Estimated cost", "", &r.included.cost, false);
+                if r.included.cost.has_amounts() || !r.included.cost.pricing_gaps.is_empty() {
+                    self.render_cost(
+                        "Estimate",
+                        "Estimated cost",
+                        "",
+                        &r.included.cost,
+                        id == "all",
+                    );
                     if let Some(cr) = &r.per_accepted_cost {
                         self.row("Per accepted cost", self.cost_rate(Some(cr)));
                     }
@@ -114,22 +144,43 @@ impl Text {
                     .cost
                     .cost_basis
                     .map_or_else(|| "none".to_owned(), |b| b.as_str().to_owned());
-                let cost_usd = self.usd_optional(
-                    r.included
-                        .cost
-                        .estimated_cost_usd
-                        .or(r.included.cost.observed_estimated_cost_usd),
-                );
+                let total_usd = self.usd_optional(r.included.cost.estimated_cost_usd);
+                let observed_usd = self.usd_optional(r.included.cost.observed_estimated_cost_usd);
                 self.row("Group", format!(
-                    "id={id} accepted={}/{} tokens={} per_accepted={} cost_basis={cost_basis} cost_usd={cost_usd} per_accepted_cost={} first_pass_known={} delivery_p50_ms={} p90_ms={} pr_rounds={} known_prs={known} unknown_prs={}",
+                    "id={id} accepted={}/{} tokens={} per_accepted={} cost_basis={cost_basis} total_usd={total_usd} observed_usd={observed_usd} per_accepted_cost={} first_pass_known={} delivery_p50_ms={} p90_ms={} pr_rounds={} known_prs={known} unknown_prs={}",
                     r.accepted, r.items, self.compare_tokens(r.included.amount), self.rate(r.per_accepted.as_ref()),
                     self.cost_rate(r.per_accepted_cost.as_ref()),
                     first(r,"unknown"), self.optional(r.p50_ms), self.optional(r.p90_ms), self.optional(pr.observed_rounds), pr.unknown_prs
                 ));
+                if r.included.cost.cost_basis == Some(ReportedCostBasis::Mixed) {
+                    for (basis, bc) in &r.included.cost.cost_by_basis {
+                        self.row(
+                            "Group cost",
+                            format!(
+                                "id={id} basis={} total_usd={} observed_usd={}",
+                                basis.as_str(),
+                                self.usd_optional(bc.estimated_cost_usd),
+                                self.usd_optional(bc.observed_estimated_cost_usd),
+                            ),
+                        );
+                    }
+                }
                 self.row("Evidence", format!(
                     "id={id} abandoned={} open={} unknown={} not_submitted={} first_unknown={} timed={timed} with_runs={} included_runs={} linked_runs={} failed_or_cancelled={failed} abandoned_only={abandoned} no_commit_reviews={review}",
                     r.abandoned, r.open, r.unknown, r.not_submitted, r.first_unknown, r.with_runs, r.included.runs, r.linked_runs
                 ));
+                for (slice_name, slice) in [
+                    ("failed_or_cancelled", &r.failed_or_cancelled),
+                    ("abandoned_only", &r.abandoned_only),
+                    ("no_commit_reviews", &r.no_commit_reviews),
+                ] {
+                    if slice.runs > 0 && slice.cost.has_amounts() {
+                        self.render_slice_cost(id, slice_name, &slice.cost);
+                    }
+                }
+                if id == "all" {
+                    self.render_pricelist_and_gaps("", &r.included.cost);
+                }
             }
             if !r.warnings.is_empty() {
                 self.row(
@@ -159,14 +210,20 @@ impl Text {
                             included = key == "cross_group"
                         )
                     } else {
+                        let cost_suffix = self.slice_cost_compact_suffix(&pool.cost);
                         format!(
-                            "pool={key} runs={} tokens={} included_in_all={}",
+                            "pool={key} runs={} tokens={} included_in_all={}{cost_suffix}",
                             pool.runs,
                             self.compare_tokens(pool.amount),
                             key == "cross_group"
                         )
                     },
                 );
+                if pool.cost.has_amounts()
+                    && (self.pretty || pool.cost.cost_basis == Some(ReportedCostBasis::Mixed))
+                {
+                    self.render_slice_cost("unallocated", key, &pool.cost);
+                }
             }
         }
         if self.pretty {
@@ -259,8 +316,66 @@ impl Text {
             } else {
                 "none".into()
             }
+        } else if self.pretty && s.cost.has_amounts() {
+            format!(
+                "{} ({})",
+                self.compare_tokens(s.amount),
+                self.slice_cost_pretty(&s.cost)
+            )
         } else {
             self.compare_tokens(s.amount)
+        }
+    }
+
+    fn slice_cost_pretty(&self, c: &CostEvidence) -> String {
+        match c.cost_basis {
+            Some(ReportedCostBasis::Mixed) => "mixed USD".to_owned(),
+            Some(_) => match (c.estimated_cost_usd, c.observed_estimated_cost_usd) {
+                (Some(exact), _) => format!("{} USD", self.format_usd(exact)),
+                (None, Some(obs)) => format!("≥{} USD", self.format_usd(obs)),
+                _ => format!("{} USD", self.unknown()),
+            },
+            None => self.unknown(),
+        }
+    }
+
+    fn slice_cost_compact_suffix(&self, c: &CostEvidence) -> String {
+        let Some(basis) = c.cost_basis else {
+            return String::new();
+        };
+        format!(
+            " cost_basis={} total_usd={} observed_usd={}",
+            basis.as_str(),
+            self.usd_optional(c.estimated_cost_usd),
+            self.usd_optional(c.observed_estimated_cost_usd),
+        )
+    }
+
+    fn render_slice_cost(&mut self, scope: &str, slice: &str, c: &CostEvidence) {
+        if self.pretty {
+            self.render_cost("Slice cost", "Slice cost", "  ", c, false);
+        } else if c.cost_basis == Some(ReportedCostBasis::Mixed) {
+            for (basis, bc) in &c.cost_by_basis {
+                self.row(
+                    "Slice cost",
+                    format!(
+                        "id={scope} slice={slice} basis={} total_usd={} observed_usd={}",
+                        basis.as_str(),
+                        self.usd_optional(bc.estimated_cost_usd),
+                        self.usd_optional(bc.observed_estimated_cost_usd),
+                    ),
+                );
+            }
+        } else if let Some(basis) = c.cost_basis {
+            self.row(
+                "Slice cost",
+                format!(
+                    "id={scope} slice={slice} basis={} total_usd={} observed_usd={}",
+                    basis.as_str(),
+                    self.usd_optional(c.estimated_cost_usd),
+                    self.usd_optional(c.observed_estimated_cost_usd),
+                ),
+            );
         }
     }
 

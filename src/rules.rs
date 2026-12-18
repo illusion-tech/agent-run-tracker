@@ -73,6 +73,7 @@ const RECORD_RULES: &[RecordRule] = &[
     record_kind,
     usage_invariants,
     cost_estimate,
+    cost_basis_pairing,
     attempt_count,
     desktop_usage_shape,
     registered_harness,
@@ -93,6 +94,7 @@ pub(crate) fn projection_violations(event: &EventEnvelope) -> Vec<Violation> {
         .filter(|rule| {
             !std::ptr::fn_addr_eq(*rule, redaction as RecordRule)
                 && !std::ptr::fn_addr_eq(*rule, registered_harness as RecordRule)
+                && !std::ptr::fn_addr_eq(*rule, cost_basis_pairing as RecordRule)
         })
         .collect();
     violations_of(event, &rules)
@@ -526,14 +528,8 @@ fn usage_invariants(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<
 
 /// A cost is an estimate in USD: finite and never negative, so the costs
 /// that the parts of a unit state prove a lower bound of its cost.
-/// `cost_usd` and `cost_basis` must appear together or both be absent.
 fn cost_estimate(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {
-    let EventPayload::RequestCompleted {
-        cost_usd,
-        cost_basis,
-        ..
-    } = &event.payload
-    else {
+    let EventPayload::RequestCompleted { cost_usd, .. } = &event.payload else {
         return;
     };
     if cost_usd.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
@@ -542,6 +538,20 @@ fn cost_estimate(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Vio
             "cost_usd 必须是有限的非负估算金额",
         ));
     }
+}
+
+/// Newly written and validated records must pair `cost_usd` and `cost_basis`.
+/// Excluded from `projection_violations` so historical v3 JSONLs with native
+/// `cost_usd` and `cost_basis: null` stay readable via `cost_basis = "unknown"`.
+fn cost_basis_pairing(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {
+    let EventPayload::RequestCompleted {
+        cost_usd,
+        cost_basis,
+        ..
+    } = &event.payload
+    else {
+        return;
+    };
     if cost_usd.is_some() != cost_basis.is_some() {
         out.push(Violation::new(
             "invalid_cost",

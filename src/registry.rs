@@ -237,8 +237,9 @@ fn execute_pricelist(args: PricelistArgs, opts: &GlobalOpts) -> Result<(), CliEr
             report["entry"] = json!(entry);
             match entry {
                 Some(entry) => lines.push(format!(
-                    "model={model} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                    "model={model} effective_date={} checked_at={} input={} cache_read={} cache_write={} output={} tier={} source={}",
                     entry.effective_date,
+                    entry.checked_at,
                     format_price(entry.input),
                     format_price(entry.cache_read),
                     format_price(entry.cache_write),
@@ -257,8 +258,9 @@ fn execute_pricelist(args: PricelistArgs, opts: &GlobalOpts) -> Result<(), CliEr
             report["entries"] = json!(entries);
             for entry in entries {
                 lines.push(format!(
-                    "model={model} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                    "model={model} effective_date={} checked_at={} input={} cache_read={} cache_write={} output={} tier={} source={}",
                     entry.effective_date,
+                    entry.checked_at,
                     format_price(entry.input),
                     format_price(entry.cache_read),
                     format_price(entry.cache_write),
@@ -282,8 +284,9 @@ fn execute_pricelist(args: PricelistArgs, opts: &GlobalOpts) -> Result<(), CliEr
             for (id, entry) in &models {
                 match entry {
                     Some(entry) => lines.push(format!(
-                        "model={id} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                        "model={id} effective_date={} checked_at={} input={} cache_read={} cache_write={} output={} tier={} source={}",
                         entry.effective_date,
+                        entry.checked_at,
                         format_price(entry.input),
                         format_price(entry.cache_read),
                         format_price(entry.cache_write),
@@ -300,8 +303,9 @@ fn execute_pricelist(args: PricelistArgs, opts: &GlobalOpts) -> Result<(), CliEr
             for (id, entries) in pl.models() {
                 for entry in entries {
                     lines.push(format!(
-                        "model={id} effective_date={} input={} cache_read={} cache_write={} output={} tier={} source={}",
+                        "model={id} effective_date={} checked_at={} input={} cache_read={} cache_write={} output={} tier={} source={}",
                         entry.effective_date,
+                        entry.checked_at,
                         format_price(entry.input),
                         format_price(entry.cache_read),
                         format_price(entry.cache_write),

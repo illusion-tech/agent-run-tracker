@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{Amount, By, Distribution, Evidence, Group, RecordKind, timing::Wall};
 use crate::coverage::{Cost, CostShare, Scope};
-use crate::pricing::CostEvidence;
+use crate::pricing::{CostBasisKey, CostEvidence, PricelistInfo, ReportedCostBasis};
 use crate::store::{
     details::{ModelKey, RunInfo},
     measurements::Measurement,
@@ -149,7 +149,9 @@ impl<'a> Observations<'a> {
         by: By,
         runs: &[RunInfo],
         total: Option<u64>,
+        total_cost: Option<&Cost>,
         overlap: bool,
+        registry: Option<&agent_run_registry::PricelistRegistry>,
     ) -> BTreeMap<&'static str, Distribution> {
         let tree_reason = self.tree.then_some(if overlap {
             "tree_overlap"
@@ -197,7 +199,17 @@ impl<'a> Observations<'a> {
                 };
                 split.push(key.map(str::to_owned), evidence, sum, key.is_some());
             }
-            result.insert(name, split.finish(total, runs.is_empty(), tree_reason));
+            result.insert(
+                name,
+                split.finish(
+                    total,
+                    total_cost,
+                    runs.is_empty(),
+                    overlap,
+                    tree_reason,
+                    registry,
+                ),
+            );
         }
         if matches!(by, By::Model | By::All) {
             let mut split = split_with_subagents();
@@ -210,7 +222,17 @@ impl<'a> Observations<'a> {
                 };
                 split.push(key.model_id, evidence, sum, named_request);
             }
-            result.insert("model", split.finish(total, runs.is_empty(), tree_reason));
+            result.insert(
+                "model",
+                split.finish(
+                    total,
+                    total_cost,
+                    runs.is_empty(),
+                    overlap,
+                    tree_reason,
+                    registry,
+                ),
+            );
         }
         result
     }
@@ -252,11 +274,22 @@ impl Split {
     fn finish(
         self,
         total: Option<u64>,
+        total_cost: Option<&Cost>,
         empty: bool,
+        overlap: bool,
         tree_reason: Option<&'static str>,
+        registry: Option<&agent_run_registry::PricelistRegistry>,
     ) -> Distribution {
         let assigned = self.assigned.amount();
         let unassigned = self.unassigned.amount();
+        let (attributed_cost, unattributed_cost) = split_cost_distribution(
+            total_cost,
+            &self.assigned,
+            &self.unassigned,
+            empty,
+            overlap,
+            registry,
+        );
         // Subtract only exact values. With partial evidence, count disjoint
         // unassignable records without taking a difference of lower bounds.
         let exact = total.and_then(|total| {
@@ -302,10 +335,117 @@ impl Split {
             } else {
                 None
             },
+            attributed_cost,
+            unattributed_cost,
             reason,
             groups: self.groups,
         }
     }
+}
+
+fn single_basis_key(basis: ReportedCostBasis) -> Option<CostBasisKey> {
+    match basis {
+        ReportedCostBasis::SdkEstimated => Some(CostBasisKey::SdkEstimated),
+        ReportedCostBasis::PricelistRecomputed => Some(CostBasisKey::PricelistRecomputed),
+        ReportedCostBasis::BilledActual => Some(CostBasisKey::BilledActual),
+        ReportedCostBasis::Unknown => Some(CostBasisKey::Unknown),
+        ReportedCostBasis::Mixed => None,
+    }
+}
+
+fn single_exact_evidence(
+    _key: CostBasisKey,
+    basis: ReportedCostBasis,
+    amount_usd: f64,
+    pricelist_versions: &[String],
+    pricelist: Option<&PricelistInfo>,
+) -> CostEvidence {
+    CostEvidence {
+        estimated_cost_usd: Some(amount_usd),
+        observed_estimated_cost_usd: Some(amount_usd),
+        cost_basis: Some(basis),
+        cost_by_basis: BTreeMap::new(),
+        pricelist_versions: pricelist_versions.to_vec(),
+        pricelist: pricelist.cloned(),
+        pricing_gaps: Vec::new(),
+    }
+}
+
+fn split_cost_distribution(
+    total_cost: Option<&Cost>,
+    assigned: &Sum,
+    unassigned: &Sum,
+    empty: bool,
+    overlap: bool,
+    registry: Option<&agent_run_registry::PricelistRegistry>,
+) -> (Option<CostEvidence>, Option<CostEvidence>) {
+    if empty {
+        return (None, None);
+    }
+    let assigned_ev = assigned.cost_evidence(registry);
+    let unassigned_ev = unassigned.cost_evidence(registry);
+    let total_ev = total_cost.map(|c| {
+        let mut c = c.clone();
+        if overlap || assigned.missing || unassigned.missing {
+            c = c.into_unknown();
+        }
+        c.to_evidence(registry)
+    });
+
+    if !overlap
+        && !assigned.missing
+        && !unassigned.missing
+        && let Some(total_ev) = total_ev.as_ref()
+        && let Some(total_usd) = total_ev.estimated_cost_usd
+        && let Some(total_basis) = total_ev.cost_basis
+        && let Some(basis_key) = single_basis_key(total_basis)
+    {
+        let assigned_exact = if assigned.cost.is_none() {
+            Some(0.0)
+        } else if assigned_ev.cost_basis == Some(total_basis) {
+            assigned_ev.estimated_cost_usd
+        } else {
+            None
+        };
+        if let Some(assigned_usd) = assigned_exact
+            && assigned_usd <= total_usd + 1e-12
+        {
+            let diff = (total_usd - assigned_usd).max(0.0);
+            let attributed = if assigned_ev.has_amounts() {
+                assigned_ev
+            } else {
+                single_exact_evidence(
+                    basis_key,
+                    total_basis,
+                    0.0,
+                    &total_ev.pricelist_versions,
+                    total_ev.pricelist.as_ref(),
+                )
+            };
+            let unattributed = if unassigned_ev.has_amounts()
+                && unassigned_ev.cost_basis == Some(total_basis)
+                && unassigned_ev
+                    .estimated_cost_usd
+                    .is_some_and(|u| (u - diff).abs() <= 1e-12)
+            {
+                unassigned_ev
+            } else {
+                single_exact_evidence(
+                    basis_key,
+                    total_basis,
+                    diff,
+                    &total_ev.pricelist_versions,
+                    total_ev.pricelist.as_ref(),
+                )
+            };
+            return (Some(attributed), Some(unattributed));
+        }
+    }
+
+    (
+        assigned_ev.has_amounts().then_some(assigned_ev),
+        unassigned_ev.has_amounts().then_some(unassigned_ev),
+    )
 }
 
 #[cfg(test)]
@@ -337,7 +477,7 @@ mod tests {
         let mut split = Split::default();
         split.push(Some("a".into()), request(), sample(Some(17), None), true);
         split.push(None, request(), sample(None, Some(5)), false);
-        let d = split.finish(None, false, None);
+        let d = split.finish(None, None, false, false, None, None);
         assert_eq!(d.attributed_tokens, None);
         assert_eq!(d.unattributed_tokens, None);
         assert_eq!(d.observed_attributed_tokens, Some(17));
@@ -366,7 +506,7 @@ mod tests {
             sample(Some(6), Some(2)),
             false,
         );
-        let d = split.finish(Some(25), false, Some("tree_scope"));
+        let d = split.finish(Some(25), None, false, false, Some("tree_scope"), None);
         assert_eq!(d.attributed_tokens, Some(12));
         assert_eq!(d.unattributed_tokens, Some(13));
         assert_eq!(d.groups[1].amount.tokens, None);

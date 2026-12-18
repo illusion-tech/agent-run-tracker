@@ -8,6 +8,7 @@
     "anthropic/claude-fable-5-2": [
       {
         "effective_date": "2026-12-03",
+        "checked_at": "2026-12-18",
         "input": 8.0,
         "cache_read": 0.2,
         "cache_write": 10.0,
@@ -20,6 +21,7 @@
     "anthropic/claude-opus-5-5": [
       {
         "effective_date": "2026-12-03",
+        "checked_at": "2026-12-18",
         "input": 4.0,
         "cache_read": 0.2,
         "cache_write": 5.0,
@@ -32,6 +34,7 @@
     "google/gemini-4-neon": [
       {
         "effective_date": "2026-12-03",
+        "checked_at": "2026-12-18",
         "input": 3.0,
         "cache_read": 0.15,
         "cache_write": 3.0,
@@ -42,6 +45,7 @@
       },
       {
         "effective_date": "2027-01-12",
+        "checked_at": "2026-12-18",
         "input": 3.0,
         "cache_read": 0.15,
         "cache_write": 3.75,
@@ -54,6 +58,7 @@
     "minimax/MiniMax-M4": [
       {
         "effective_date": "2026-12-03",
+        "checked_at": "2026-12-18",
         "input": 0.8,
         "cache_read": 0.05,
         "cache_write": null,

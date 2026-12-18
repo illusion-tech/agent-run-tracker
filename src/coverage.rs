@@ -41,6 +41,7 @@ pub(crate) struct Cost {
     pub has_unpriced: bool,
     pub pricelist_versions: BTreeSet<String>,
     pub pricelist_models: BTreeSet<PricelistModelRef>,
+    pub pricing_gaps: BTreeSet<String>,
 }
 
 impl Cost {
@@ -51,6 +52,7 @@ impl Cost {
             has_unpriced: false,
             pricelist_versions: BTreeSet::new(),
             pricelist_models: BTreeSet::new(),
+            pricing_gaps: BTreeSet::new(),
         }
     }
 
@@ -66,6 +68,7 @@ impl Cost {
             has_unpriced: false,
             pricelist_versions: BTreeSet::from([pricelist_version]),
             pricelist_models: BTreeSet::from([model_ref]),
+            pricing_gaps: BTreeSet::new(),
         }
     }
 
@@ -75,7 +78,16 @@ impl Cost {
         has_unpriced: true,
         pricelist_versions: BTreeSet::new(),
         pricelist_models: BTreeSet::new(),
+        pricing_gaps: BTreeSet::new(),
     };
+
+    pub fn with_gaps<I>(mut self, gaps: I) -> Self
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.pricing_gaps.extend(gaps);
+        self
+    }
 
     pub fn is_priced(&self) -> bool {
         !self.bases.is_empty()
@@ -129,11 +141,16 @@ impl Cost {
 
     pub fn to_evidence(&self, registry: Option<&PricelistRegistry>) -> CostEvidence {
         if self.bases.is_empty() {
-            return CostEvidence::default();
+            return CostEvidence {
+                pricing_gaps: self.pricing_gaps.iter().cloned().collect(),
+                ..CostEvidence::default()
+            };
         }
         let pricelist_versions: Vec<String> = self.pricelist_versions.iter().cloned().collect();
+        let pricing_gaps: Vec<String> = self.pricing_gaps.iter().cloned().collect();
         let pricelist = (!self.pricelist_versions.is_empty() || !self.pricelist_models.is_empty())
             .then(|| PricelistInfo {
+                registry_version: agent_run_registry::VERSION.to_owned(),
                 version: pricelist_versions
                     .first()
                     .cloned()
@@ -154,6 +171,7 @@ impl Cost {
                     cost_by_basis: BTreeMap::new(),
                     pricelist_versions,
                     pricelist,
+                    pricing_gaps,
                 }
             }
             _ => CostEvidence {
@@ -175,6 +193,7 @@ impl Cost {
                     .collect(),
                 pricelist_versions,
                 pricelist,
+                pricing_gaps,
             },
         }
     }
@@ -230,11 +249,14 @@ impl Measure for Cost {
         pricelist_versions.extend(other.pricelist_versions.iter().cloned());
         let mut pricelist_models = self.pricelist_models.clone();
         pricelist_models.extend(other.pricelist_models.iter().cloned());
+        let mut pricing_gaps = self.pricing_gaps.clone();
+        pricing_gaps.extend(other.pricing_gaps.iter().cloned());
         Self {
             bases,
             has_unpriced,
             pricelist_versions,
             pricelist_models,
+            pricing_gaps,
         }
     }
     fn at_least(self, other: &Self) -> Self {
@@ -255,11 +277,14 @@ impl Measure for Cost {
         pricelist_versions.extend(other.pricelist_versions.iter().cloned());
         let mut pricelist_models = self.pricelist_models;
         pricelist_models.extend(other.pricelist_models.iter().cloned());
+        let mut pricing_gaps = self.pricing_gaps;
+        pricing_gaps.extend(other.pricing_gaps.iter().cloned());
         Self {
             bases,
             has_unpriced,
             pricelist_versions,
             pricelist_models,
+            pricing_gaps,
         }
     }
     fn unknown(mut self) -> Self {
@@ -1328,6 +1353,7 @@ mod tests {
             PricelistModelRef {
                 canonical_model: "anthropic/claude-opus-5-5".to_owned(),
                 effective_date: "2026-12-03".to_owned(),
+                checked_at: "2026-12-18".to_owned(),
                 tier: "standard_5m_cache".to_owned(),
                 source: "https://platform.claude.com/docs/en/about-claude/pricing".to_owned(),
                 notes: None,
