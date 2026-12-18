@@ -647,6 +647,53 @@ fn unmetered_items_do_not_change_resumed_output_or_invalidate_old_links() {
 }
 
 #[test]
+fn repeated_output_without_reasoning_preserves_the_first_growth_after_rebuild() {
+    let d = pr_fixture();
+    restore_as(&d, TASK, B, "openai/codex/cli");
+    fs::write(
+        d.join("counter.jsonl"),
+        r#"{"type":"thread.started","thread_id":"S"}
+{"type":"turn.started"}
+{"type":"turn.completed","model":"m","missing_initial_baseline":true,"usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,"output_tokens":1,"reasoning_output_tokens":1}}
+{"type":"turn.started"}
+{"type":"turn.completed","model":"m","missing_initial_baseline":true,"usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,"output_tokens":1}}
+{"type":"turn.started"}
+{"type":"turn.completed","model":"m","missing_initial_baseline":false,"usage":{"input_tokens":6,"cached_input_tokens":3,"cache_write_input_tokens":1,"output_tokens":3,"reasoning_output_tokens":1}}
+"#,
+    ).unwrap();
+    ingest_counter(&d);
+    let task = read(&d, &["report", "task", TASK]);
+    assert_eq!(task["observed_output_tokens"], 3);
+    assert_eq!(task["output_tokens"], 3);
+    assert_eq!(task["total_tokens"], 9);
+    assert_eq!(task["reasoning_output_tokens"], 1);
+    let runs = read(&d, &["report", "runs", TASK, "--run", B]);
+    let exact = &runs["runs"][0]["direct"]["tokens"]["exact"];
+    assert_eq!(exact["output_tokens"], 3);
+    assert_eq!(exact["total_tokens"], 9);
+    assert_eq!(exact["reasoning_output_tokens"], 1);
+    // dd9661d bound the original three readings. This also rebuilds proof.db.
+    check_v1_binding(
+        &d,
+        repair(B),
+        "55705f2de0d7433fee700c857609350ac66c9f12b4c8db7aede805a0b2f0fb35",
+        "tokens",
+        9,
+    );
+    assert_eq!(
+        read(&d, &["report", "task", TASK, "--db", "proof.db"]),
+        task
+    );
+    assert_eq!(
+        read(
+            &d,
+            &["report", "runs", TASK, "--run", B, "--db", "proof.db"]
+        ),
+        runs
+    );
+}
+
+#[test]
 fn v1_binding_keeps_the_projection_when_the_first_counter_share_becomes_exact() {
     let d = pr_fixture();
     restore_as(&d, TASK, B, "openai/codex/cli");
