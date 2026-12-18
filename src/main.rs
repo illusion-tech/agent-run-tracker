@@ -3230,20 +3230,32 @@ fn watch_copilot_otel(
     // update and save so one session's hook cannot overwrite another's
     // pending evidence or binding.
     let lock_path = state_path.with_extension("lock");
-    let mut state =
-        agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
 
     loop {
+        // The whole read-modify-write of one round runs under the lock. Two
+        // polls of the same session therefore cannot interleave, so an older
+        // round cannot overwrite the state a newer one already saved. The
+        // lock is released before the polling sleep, so a hook never waits
+        // behind an idle watcher.
+        let _lock = agent_run_tracker::fs_atomic::IngestLock::acquire(
+            &lock_path,
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(CliError::Runtime)?;
+        let mut state =
+            agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
         let bytes = fs::read(&canonical).map_err(|err| {
             CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
         })?;
         let generation = agent_run_tracker::copilot::watch::generation_fingerprint(&bytes);
+        // The first successful round records the generation it saw, so the
+        // next round can detect a rotation.
         let rotated = state.generation.is_some() && state.generation != generation;
+        state.generation = generation.clone();
         if rotated {
             // A rotation keeps every session's pending evidence: each entry
             // names the generation that holds it, so an older generation is
             // still re-read instead of being dropped with the old cursor.
-            state.generation = generation.clone();
             state.committed_offset = 0;
         }
         let raw = String::from_utf8(bytes.clone())
@@ -3366,8 +3378,9 @@ fn watch_copilot_otel(
         // not yet is a normal mid-session state. Skip the import this round
         // and keep the pending watermark instead of failing the watcher.
         if parsed.has_final_calls() {
-            // The same verified snapshot the session check used is imported,
-            // so the check, the import and the cursor never disagree.
+            // The same verified snapshot and the same verified session the
+            // check used are imported, so the check, the import and the
+            // cursor never disagree.
             ingest_log_inner(
                 log,
                 (
@@ -3375,7 +3388,7 @@ fn watch_copilot_otel(
                     Some(target.month.clone()),
                     producer_id.clone(),
                 ),
-                hook_session.as_deref(),
+                Some(&session_id),
                 Some(&snapshot),
                 cwd,
                 cfg,
@@ -3428,34 +3441,16 @@ fn watch_copilot_otel(
             .get(session_id.as_str())
             .copied()
             .unwrap_or(bytes.len() as u64);
-        // Re-read under the lock and merge only this session's changes, so a
-        // concurrent hook of another session keeps its own pending state.
-        let _lock = agent_run_tracker::fs_atomic::IngestLock::acquire(
-            &lock_path,
-            std::time::Duration::from_secs(30),
-        )
-        .map_err(CliError::Runtime)?;
-        let mut fresh =
-            agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
-        fresh.generation = state.generation.clone();
-        fresh.committed_offset = state.committed_offset;
-        match state.pending.get(&anchor) {
-            Some(entries) => {
-                fresh.pending.insert(anchor.clone(), entries.clone());
-            }
-            None => {
-                fresh.pending.remove(&anchor);
-            }
-        }
-        if let Some(owner) = state.bindings.get(&anchor) {
-            fresh.bindings.insert(anchor.clone(), owner.clone());
-        }
-        agent_run_tracker::copilot::watch::save(&state_path, &fresh).map_err(CliError::Runtime)?;
-        state = fresh;
+        // The lock covers this whole round, so the state read at the top is
+        // still current and no merge is needed.
+        agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
 
         if once {
             return Ok(());
         }
+        // Drop the lock before sleeping: a hook of the same or another
+        // session must not wait behind an idle watcher.
+        drop(_lock);
         std::thread::sleep(std::time::Duration::from_millis(interval_ms));
     }
 }
@@ -3465,15 +3460,20 @@ fn watch_copilot_otel(
 ///
 /// A long invocation exports its chat spans first and its root only at the
 /// end, so a generation that holds only the late root still belongs to the
-/// session the archive is waiting for. The session is read from the archived
-/// span itself; the published anchor is a digest and cannot be reversed.
+/// session the archive is waiting for. A shared App log holds several
+/// sessions, so a candidate is accepted only when one of the archive's own
+/// sessions hashes to the pending entry's anchor; anything else is
+/// ambiguous and is skipped.
 fn pending_session(
     state: &agent_run_tracker::copilot::watch::WatchState,
     canonical: &Path,
     generation: &Option<String>,
 ) -> Option<String> {
     let current = generation.as_deref().unwrap_or_default();
-    for entries in state.pending.values() {
+    for (anchor, entries) in &state.pending {
+        let Ok(anchor) = PublicAnchor::parse(anchor) else {
+            continue;
+        };
         for pending in entries.iter().filter(|entry| !entry.is_in(current)) {
             let Some(path) = rotated_source(canonical, &pending.generation) else {
                 continue;
@@ -3484,8 +3484,13 @@ fn pending_session(
             let Ok(parsed) = copilot_otel::parse(&text) else {
                 continue;
             };
-            if let Ok(session) = parsed.unique_source_session() {
-                return Some(session);
+            let matches: Vec<String> = parsed
+                .source_sessions()
+                .into_iter()
+                .filter(|session| PublicAnchor::derive(COPILOT_SESSION, session) == anchor)
+                .collect();
+            if let [only] = matches.as_slice() {
+                return Some(only.clone());
             }
         }
     }

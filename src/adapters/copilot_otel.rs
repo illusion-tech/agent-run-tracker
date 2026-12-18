@@ -423,11 +423,18 @@ impl Parsed {
     }
 
     pub fn unique_source_sessions(&self) -> usize {
+        self.source_sessions().len()
+    }
+
+    /// Every source session the parsed spans name, sorted.
+    pub fn source_sessions(&self) -> Vec<String> {
         self.calls
             .iter()
             .filter_map(|call| call.conversation.as_deref())
+            .map(str::to_owned)
             .collect::<BTreeSet<_>>()
-            .len()
+            .into_iter()
+            .collect()
     }
 
     fn unique_call_identities(&self) -> BTreeSet<String> {
