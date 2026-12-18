@@ -2617,8 +2617,24 @@ fn read_source(
 /// log through its source, write the batch and report it.
 fn ingest_log(
     log: SourceLog<'_>,
+    target: (Option<String>, Option<String>, Option<String>),
+    session: Option<&str>,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    ingest_log_inner(log, target, session, None, cwd, cfg, cli)
+}
+
+/// Import one log, optionally from a prepared snapshot instead of the file.
+///
+/// The watcher uses this to feed a merged view of a rotated generation and
+/// the current file, so a late root closes evidence the old file held.
+fn ingest_log_inner(
+    log: SourceLog<'_>,
     (run, year_month, producer_id): (Option<String>, Option<String>, Option<String>),
     session: Option<&str>,
+    snapshot: Option<&str>,
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
@@ -2647,7 +2663,7 @@ fn ingest_log(
         run_id,
         &effective_producer_id,
         CodexUsage::Defer,
-        None,
+        snapshot,
         true,
         session,
     )?;
@@ -3231,19 +3247,37 @@ fn watch_copilot_otel(
         }
         let raw = String::from_utf8(bytes.clone())
             .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
-        let mut parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
         // Re-read the rotated generation when it still held unfinished
-        // evidence, so a late root in this generation closes those calls.
+        // evidence, and feed the pending tail of the old file together with
+        // the current file to the import. Concatenating the raw text lets the
+        // late root in this generation re-evaluate the old chat's terminal
+        // state, which merging two already-parsed results cannot do.
         let previous = rotated.as_ref().or(state.previous.as_ref());
-        if let Some(previous) = previous
-            && let Some(old) = rotated_source(&canonical, previous)
-        {
-            let old_raw = fs::read_to_string(&old).map_err(|err| {
-                CliError::Runtime(format!("读取轮转文件 {} 失败: {err}", old.display()))
-            })?;
-            let old_parsed = copilot_otel::parse(&old_raw).map_err(CliError::Validation)?;
-            parsed.merge(old_parsed);
+        let mut snapshot = None;
+        if let Some(previous) = previous {
+            match rotated_source(&canonical, previous) {
+                Some(old) => {
+                    let old_raw = fs::read_to_string(&old).map_err(|err| {
+                        CliError::Runtime(format!("读取轮转文件 {} 失败: {err}", old.display()))
+                    })?;
+                    let from = (previous.pending_from_offset as usize).min(old_raw.len());
+                    let mut merged = String::with_capacity(old_raw.len() - from + raw.len());
+                    merged.push_str(&old_raw[from..]);
+                    merged.push_str(&raw);
+                    snapshot = Some(merged);
+                }
+                None => {
+                    // The old file is gone: its pending evidence cannot be
+                    // recovered. Surface the gap instead of silently
+                    // committing the new generation alone.
+                    eprintln!(
+                        "warning: 轮转前的 pending 证据无法恢复 (pending_recovery_unavailable)"
+                    );
+                }
+            }
         }
+        let import_text = snapshot.as_deref().unwrap_or(&raw);
+        let mut parsed = copilot_otel::parse(import_text).map_err(CliError::Validation)?;
         if let Some(session) = &hook_session {
             // A multi-session file holds the hook's session alongside
             // others, so the whole-file match cannot answer on its own:
@@ -3294,7 +3328,7 @@ fn watch_copilot_otel(
         // not yet is a normal mid-session state. Skip the import this round
         // and keep the pending watermark instead of failing the watcher.
         if parsed.has_final_calls() {
-            ingest_log(
+            ingest_log_inner(
                 log,
                 (
                     Some(target.id.clone()),
@@ -3302,6 +3336,7 @@ fn watch_copilot_otel(
                     producer_id.clone(),
                 ),
                 hook_session.as_deref(),
+                snapshot.as_deref(),
                 cwd,
                 cfg,
                 cli,

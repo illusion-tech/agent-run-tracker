@@ -579,6 +579,75 @@ fn copilot_watcher_uses_explicit_run_and_recovers_pending_evidence() {
 }
 
 #[test]
+fn copilot_watcher_recovers_pending_evidence_across_rotation() {
+    let root = temp_dir("rotate-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let dir = root.join("otel");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("otel.jsonl");
+
+    // Generation A: one complete request plus a chat whose root is missing.
+    const GEN_A_ROOT: &str = r#"{"type":"span","traceId":"trace-gen-a","spanId":"span-gen-a-root","name":"invoke_agent","kind":0,"startTime":[100,0],"endTime":[101,0],"attributes":{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"session-gen-fixture","gen_ai.agent.invocation.root":true},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.126-4"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.126-4"}}"#;
+    const GEN_A_CHAT: &str = r#"{"type":"span","traceId":"trace-gen-a","spanId":"span-gen-a-chat","parentSpanId":"span-gen-a-root","name":"chat model","kind":2,"startTime":[100,500000000],"endTime":[101,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m","gen_ai.response.model":"m","gen_ai.conversation.id":"session-gen-fixture","gen_ai.response.id":"call-gen-a","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":2},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.126-4"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.126-4"}}"#;
+    const GEN_A_PENDING: &str = r#"{"type":"span","traceId":"trace-gen-b","spanId":"span-gen-b-chat","parentSpanId":"span-gen-b-root","name":"chat model","kind":2,"startTime":[101,0],"endTime":[102,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m","gen_ai.response.model":"m","gen_ai.conversation.id":"session-gen-fixture","gen_ai.response.id":"call-gen-b","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":20,"gen_ai.usage.output_tokens":4},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.126-4"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.126-4"}}"#;
+    // Generation B: the late root for trace-gen-b plus one complete request.
+    const GEN_B_ROOT: &str = r#"{"type":"span","traceId":"trace-gen-b","spanId":"span-gen-b-root","name":"invoke_agent","kind":0,"startTime":[100,0],"endTime":[103,0],"attributes":{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"session-gen-fixture","gen_ai.agent.invocation.root":true},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.126-4"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.126-4"}}"#;
+    const GEN_B_CHAT: &str = r#"{"type":"span","traceId":"trace-gen-b","spanId":"span-gen-c-chat","parentSpanId":"span-gen-b-root","name":"chat model","kind":2,"startTime":[102,0],"endTime":[103,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m","gen_ai.response.model":"m","gen_ai.conversation.id":"session-gen-fixture","gen_ai.response.id":"call-gen-c","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":30,"gen_ai.usage.output_tokens":6},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.126-4"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.126-4"}}"#;
+
+    let gen_a = format!("{GEN_A_ROOT}\n{GEN_A_CHAT}\n{GEN_A_PENDING}\n");
+    fs::write(&source, &gen_a).unwrap();
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+    let watch = |source: &Path, run: &str| {
+        let args = [
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            source.to_str().unwrap(),
+            "--run",
+            run,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ];
+        run_art(&root, &config, &args)
+    };
+    let first = watch(&source, run);
+    assert!(first.status.success(), "{first:?}");
+
+    // Rotate: the old generation stays on disk as `otel.1.jsonl`.
+    let rotated = dir.join("otel.1.jsonl");
+    fs::rename(&source, &rotated).unwrap();
+    let gen_b = format!("{GEN_B_ROOT}\n{GEN_B_CHAT}\n");
+    fs::write(&source, &gen_b).unwrap();
+
+    let second = watch(&source, run);
+    assert!(second.status.success(), "{second:?}");
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run}.jsonl")),
+    )
+    .unwrap();
+    let requests = public
+        .lines()
+        .filter(|line| line.contains("\"event_type\":\"request_completed\""))
+        .count();
+    assert_eq!(
+        requests, 3,
+        "the late root must close the old generation's pending chat"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn copilot_cloud_reports_raw_units_and_writes_no_events() {
     let root = temp_dir("cloud-copilot");
     let config = root.join("config.json");
@@ -675,6 +744,74 @@ fn copilot_hook_reads_stdin_and_rejects_a_foreign_session() {
         r#"{"session_id":"session-fixture-a","timestamp":"2026-12-15T10:00:00Z","cwd":"."}"#,
     );
     assert!(claude_style.status.success(), "{claude_style:?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn copilot_hook_keeps_the_pending_watermark() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = temp_dir("hook-watermark-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let fixture_source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/copilot-cli-1.0.125/otel.jsonl");
+    let first = fs::read_to_string(&fixture_source).unwrap();
+    const LOCAL_PENDING_AGENT: &str = r#"{"type":"span","traceId":"trace-pending-fixture","spanId":"span-pending-agent","name":"invoke_agent","kind":0,"startTime":[99,0],"endTime":[103,0],"attributes":{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"session-fixture-a","gen_ai.agent.invocation.root":true},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.125"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.125"}}"#;
+    const LOCAL_PENDING_CHAT: &str = r#"{"type":"span","traceId":"trace-pending-fixture","spanId":"span-pending-chat","parentSpanId":"span-pending-agent","name":"chat model-fixture","kind":2,"startTime":[100,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"auto","gen_ai.response.model":"model-fixture","gen_ai.conversation.id":"session-fixture-a","gen_ai.response.id":"call-pending-fixture","github.copilot.interaction_id":"interaction-fixture-a","gen_ai.usage.input_tokens":1},"status":{"code":0},"resource":{"attributes":{"service.name":"github-copilot","service.version":"1.0.125"}},"instrumentationScope":{"name":"github.copilot","version":"1.0.125"}}"#;
+    // A complete request plus a chat whose root has not been exported yet.
+    let fixture = root.join("otel.jsonl");
+    fs::write(
+        &fixture,
+        format!("{first}\n{LOCAL_PENDING_AGENT}\n{LOCAL_PENDING_CHAT}\n"),
+    )
+    .unwrap();
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4d708";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_art"))
+        .current_dir(&root)
+        .env("ART_CONFIG", &config)
+        .args([
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            fixture.to_str().unwrap(),
+            "--run",
+            run,
+            "--year-month",
+            "2026-12",
+            "--hook",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"sessionId":"session-fixture-a"}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let state_files: Vec<_> = fs::read_dir(data_repo.join(".art").join("copilot-watch"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_files[0]).unwrap()).unwrap();
+    assert!(
+        state["pending_from_offset"].as_u64().is_some(),
+        "the hook must keep the pending watermark, got {state}"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
