@@ -46,7 +46,7 @@ use agent_run_tracker::git_sync::{
     ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported,
     map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
 };
-use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
+use agent_run_tracker::identity::{ArtCliEvent, PublicAnchor, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
 use agent_run_tracker::publish::{
     FileStatus, GhCli, MergeMethod, PublishError, Report as PublishReport,
@@ -2378,6 +2378,9 @@ struct SourceOutput {
     opencode: Option<opencode::Diagnostics>,
     copilot_otel: Option<copilot_otel::Diagnostics>,
     copilot_session: Option<copilot_session::Diagnostics>,
+    /// The parsed Copilot OTel file, kept so a later batch can be rebuilt with
+    /// the key scheme the session already registered.
+    copilot_parsed: Option<copilot_otel::Parsed>,
 }
 
 impl CliAdapterKind {
@@ -2495,7 +2498,8 @@ fn read_source(
             };
             Ok(SourceOutput {
                 events,
-                copilot_otel: Some(parsed.diagnostics),
+                copilot_otel: Some(parsed.diagnostics.clone()),
+                copilot_parsed: Some(parsed),
                 ..SourceOutput::default()
             })
         }
@@ -2636,6 +2640,7 @@ fn ingest_log(
         opencode,
         copilot_otel: _,
         copilot_session: _,
+        copilot_parsed,
         preview: _,
     } = read_source(
         &log,
@@ -2657,6 +2662,18 @@ fn ingest_log(
                     .map(str::to_owned)
             {
                 let existing = txn.records_with_anchor(COPILOT_SESSION, &anchor)?;
+                // A growing session reuses the scheme it already registered:
+                // reselecting per batch would conflict with the registration.
+                if let Some(parsed) = &copilot_parsed
+                    && let Ok(anchor) = PublicAnchor::parse(&anchor)
+                    && let Some(scheme) =
+                        copilot_otel::Parsed::existing_key_scheme(&existing, &anchor)
+                            .map_err(CliError::Validation)?
+                {
+                    events = parsed
+                        .events_with_key_scheme(run_id, &effective_producer_id, Some(scheme))
+                        .map_err(CliError::Validation)?;
+                }
                 copilot_otel::Parsed::reconcile_existing_primary(&mut events, &existing)
                     .map_err(CliError::Validation)?;
             }
@@ -3031,15 +3048,30 @@ fn install_copilot_hooks(
     } else if repo_hook {
         Some(cwd.join(".github").join("hooks").join("art-copilot.json"))
     } else {
-        let home = env::var_os("COPILOT_HOME")
-            .or_else(|| env::var_os("USERPROFILE"))
-            .or_else(|| env::var_os("HOME"))
-            .ok_or_else(|| {
-                CliError::Runtime(
-                    "无法确定 Copilot 主目录：请设置 COPILOT_HOME 或 USERPROFILE/HOME".to_string(),
-                )
-            })?;
-        Some(PathBuf::from(home).join("hooks").join("art-copilot.json"))
+        // The user-level hook directory is `~/.copilot/hooks`. An explicit
+        // COPILOT_HOME already names the Copilot home, so only its `hooks`
+        // subdirectory is appended; the home fallback needs `.copilot` first,
+        // or Copilot never discovers the file.
+        let (base, needs_copilot_dir) = match env::var_os("COPILOT_HOME") {
+            Some(home) => (PathBuf::from(home), false),
+            None => {
+                let home = env::var_os("USERPROFILE")
+                    .or_else(|| env::var_os("HOME"))
+                    .ok_or_else(|| {
+                        CliError::Runtime(
+                            "无法确定 Copilot 主目录：请设置 COPILOT_HOME 或 USERPROFILE/HOME"
+                                .to_string(),
+                        )
+                    })?;
+                (PathBuf::from(home), true)
+            }
+        };
+        let base = if needs_copilot_dir {
+            base.join(".copilot")
+        } else {
+            base
+        };
+        Some(base.join("hooks").join("art-copilot.json"))
     };
 
     let mut hooks = serde_json::Map::new();
@@ -3136,6 +3168,13 @@ fn watch_copilot_otel(
         once,
         hook,
     } = options;
+    // Validate before any public write: a zero interval with a watching run
+    // must fail before the first import, not after it.
+    if interval_ms == 0 && !once && !hook {
+        return Err(CliError::Validation(
+            "--interval-ms 必须大于 0；只执行一次请用 --once".into(),
+        ));
+    }
     // A hook invocation reads one event from stdin and performs exactly one
     // poll; it never watches.
     let hook_session = if hook {
@@ -3173,17 +3212,46 @@ fn watch_copilot_otel(
             CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
         })?;
         let generation = agent_run_tracker::copilot::watch::generation_fingerprint(&bytes);
+        let mut rotated = None;
         if state.generation != generation {
+            // A rotation may leave the previous generation on disk with
+            // unfinished evidence. Keep it so a late root in the new
+            // generation can still close those calls instead of dropping
+            // them with the old cursor.
+            if state.pending_from_offset.is_some() {
+                rotated = Some(agent_run_tracker::copilot::watch::PreviousGeneration {
+                    generation: state.generation.clone().unwrap_or_default(),
+                    pending_from_offset: state.pending_from_offset.unwrap_or(0),
+                    rotated_path: None,
+                });
+            }
             state.generation = generation;
             state.committed_offset = 0;
             state.pending_from_offset = None;
         }
         let raw = String::from_utf8(bytes.clone())
             .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
-        let parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
+        let mut parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
+        // Re-read the rotated generation when it still held unfinished
+        // evidence, so a late root in this generation closes those calls.
+        let previous = rotated.as_ref().or(state.previous.as_ref());
+        if let Some(previous) = previous
+            && let Some(old) = rotated_source(&canonical, previous)
+        {
+            let old_raw = fs::read_to_string(&old).map_err(|err| {
+                CliError::Runtime(format!("读取轮转文件 {} 失败: {err}", old.display()))
+            })?;
+            let old_parsed = copilot_otel::parse(&old_raw).map_err(CliError::Validation)?;
+            parsed.merge(old_parsed);
+        }
         if let Some(session) = &hook_session {
+            // A multi-session file holds the hook's session alongside
+            // others, so the whole-file match cannot answer on its own:
+            // accept the session when it is present, and only reject when
+            // the file holds chat spans of another session alone.
             match parsed.session_matches(session) {
                 Some(true) => {}
+                Some(false) if parsed.contains_session(session) => {}
                 Some(false) => {
                     return Err(CliError::Validation(
                         "hook sessionId 与 OTel 文件的 source session 不一致，拒绝导入错误文件 (copilot_hook_session_mismatch)"
@@ -3197,6 +3265,7 @@ fn watch_copilot_otel(
                     ));
                 }
             }
+            parsed.retain_session(session);
         }
         let anchor = parsed.source_anchor().map_err(CliError::Validation)?;
         let anchor = anchor.to_string();
@@ -3221,33 +3290,80 @@ fn watch_copilot_otel(
             source_anchor: None,
             selection: Selection::default(),
         };
-        ingest_log(
-            log,
-            (
-                Some(target.id.clone()),
-                Some(target.month.clone()),
-                producer_id.clone(),
-            ),
-            hook_session.as_deref(),
-            cwd,
-            cfg,
-            cli,
-        )?;
+        // A file whose chat spans are exported but whose root invocation is
+        // not yet is a normal mid-session state. Skip the import this round
+        // and keep the pending watermark instead of failing the watcher.
+        if parsed.has_final_calls() {
+            ingest_log(
+                log,
+                (
+                    Some(target.id.clone()),
+                    Some(target.month.clone()),
+                    producer_id.clone(),
+                ),
+                hook_session.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )?;
+        }
 
         state.pending_from_offset = parsed.diagnostics.first_pending_offset;
         state.committed_offset = state.pending_from_offset.unwrap_or(bytes.len() as u64);
+        if let Some(previous) = rotated {
+            state.previous = Some(previous);
+        }
         agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
 
         if once {
             return Ok(());
         }
-        if interval_ms == 0 {
-            return Err(CliError::Validation(
-                "--interval-ms 必须大于 0；只执行一次请用 --once".into(),
-            ));
-        }
         std::thread::sleep(std::time::Duration::from_millis(interval_ms));
     }
+}
+
+/// Find the rotated file that held `previous`'s generation.
+///
+/// The exporter archives a rolled file as `<stem>.<n>.<ext>` next to the
+/// live file. The first line identifies the generation, so a candidate is
+/// accepted only when its fingerprint matches.
+fn rotated_source(
+    canonical: &Path,
+    previous: &agent_run_tracker::copilot::watch::PreviousGeneration,
+) -> Option<PathBuf> {
+    if let Some(path) = &previous.rotated_path
+        && let Ok(bytes) = fs::read(path)
+        && agent_run_tracker::copilot::watch::generation_fingerprint(&bytes).as_ref()
+            == Some(&previous.generation)
+    {
+        return Some(path.clone());
+    }
+    let dir = canonical.parent()?;
+    let stem = canonical.file_stem()?.to_string_lossy().into_owned();
+    let live = canonical.file_name()?.to_string_lossy().into_owned();
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    candidates.sort();
+    for path in candidates {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if name == live || !name.starts_with(&stem) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if agent_run_tracker::copilot::watch::generation_fingerprint(&bytes).as_ref()
+            == Some(&previous.generation)
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn handle_ingest(
@@ -3613,6 +3729,7 @@ fn handle_ingest(
                 opencode,
                 copilot_otel,
                 copilot_session,
+                copilot_parsed: _,
             } = read_source(
                 &log,
                 &run,

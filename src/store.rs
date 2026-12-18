@@ -16,7 +16,7 @@ use crate::copilot::NumericConstraint;
 use crate::counter::{Reading, attribute};
 use crate::coverage::{RunNode, RunUsage, cover};
 use crate::dedup::tool_time_stats;
-use crate::identity::{DesktopRecord, RecordKey};
+use crate::identity::{CopilotRecord, DesktopRecord, RecordKey};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
@@ -273,7 +273,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 24;
+const CACHE_SCHEMA_VERSION: u32 = 25;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -294,6 +294,7 @@ const DERIVED_TABLES: &[&str] = &[
     "copilot_unit_ownership",
     "copilot_aliases",
     "copilot_field_evidence",
+    "copilot_request_original",
     "pr_reviews",
     "task_links",
     "commit_links",
@@ -615,6 +616,20 @@ impl TelemetryDb {
                     run_id TEXT NOT NULL,
                     ingest_event_id TEXT NOT NULL UNIQUE,
                     PRIMARY KEY (source_anchor, call_digest, evidence_digest)
+                );
+                -- The usage a request stated when it was first written.
+                -- Refinement recomputes from this immutable row, never from
+                -- the already-refined projection, so an incremental import
+                -- and a rebuild of the same JSONL produce the same result.
+                CREATE TABLE IF NOT EXISTS copilot_request_original (
+                    run_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    input_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_write_input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    reasoning_output_tokens INTEGER,
+                    PRIMARY KEY (run_id, request_id)
                 );
                 CREATE TABLE IF NOT EXISTS task_links (
                     task_id TEXT PRIMARY KEY,
@@ -1114,6 +1129,9 @@ impl TelemetryDb {
 
     fn ingest_batch(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
+        // Only the calls this batch touched need refinement. Scanning every
+        // Copilot request on every batch is what made a rebuild quadratic.
+        let mut affected = BTreeSet::new();
         // Register each Run before applying its ending and coverage fields.
         let starts =
             |event: &&EventEnvelope| matches!(event.payload, EventPayload::RunStarted { .. });
@@ -1133,12 +1151,27 @@ impl TelemetryDb {
                 continue;
             }
             inserted += 1;
+            match &event.payload {
+                EventPayload::CopilotFieldEvidence { call_digest, .. } => {
+                    affected.insert(call_digest.clone());
+                }
+                EventPayload::RequestCompleted { .. } => {
+                    if let Ok(RecordKey::Copilot {
+                        record: CopilotRecord::Call { call },
+                        ..
+                    }) = RecordKey::decode(&event.ingest_event_id)
+                    {
+                        affected.insert(call.clone());
+                    }
+                }
+                _ => {}
+            }
             self.apply_event(event)?;
         }
         if !self.defer_recompute {
             self.recompute_dirty_streams()?;
         }
-        self.apply_copilot_field_refinement()?;
+        self.apply_copilot_field_refinement(&affected)?;
         Ok(inserted)
     }
 
@@ -1628,6 +1661,26 @@ impl TelemetryDb {
                 ],
             )
             .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
+        // Preserve the usage the request stated when it was first written.
+        // Refinement recomputes from this row, so a later batch cannot turn
+        // an already-refined value into the baseline.
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO copilot_request_original
+                    (run_id, request_id, input_tokens, cache_read_input_tokens,
+                     cache_write_input_tokens, output_tokens, reasoning_output_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    fact.run_id,
+                    fact.request_id,
+                    sql(usage.input_tokens),
+                    sql(usage.cache_read_input_tokens),
+                    sql(usage.cache_write_input_tokens),
+                    sql(usage.output_tokens),
+                    sql(usage.reasoning_output_tokens),
+                ],
+            )
+            .map_err(|err| format!("写入 Copilot 原始用量失败: {err}"))?;
         Ok(())
     }
 
@@ -1635,17 +1688,32 @@ impl TelemetryDb {
     ///
     /// A field the request already states never changes; a proven lower bound
     /// only rises. Evidence is read in stable evidence order, so the result
-    /// does not depend on arrival order. A conflicting exact value is skipped.
-    fn apply_copilot_field_refinement(&self) -> Result<(), String> {
+    /// does not depend on arrival order. A conflicting exact value is
+    /// withdrawn and the request is marked, so the result does not depend on
+    /// which batch arrived first.
+    ///
+    /// Only `affected` calls are recomputed: a batch with no Copilot evidence
+    /// and no new Copilot request costs nothing.
+    fn apply_copilot_field_refinement(&self, affected: &BTreeSet<String>) -> Result<(), String> {
+        if affected.is_empty() {
+            return Ok(());
+        }
         let rows = self
             .conn
             .prepare(
-                "SELECT run_id, request_id, source_anchor,
-                        input_tokens, cache_read_input_tokens, cache_write_input_tokens,
-                        output_tokens, reasoning_output_tokens,
-                        lo_input_tokens, lo_cache_read_input_tokens, lo_cache_write_input_tokens,
-                        lo_output_tokens, lo_reasoning_output_tokens
-                 FROM requests WHERE source = 'copilot_session'",
+                "SELECT r.run_id, r.request_id, r.source_anchor,
+                        COALESCE(o.input_tokens, r.input_tokens),
+                        COALESCE(o.cache_read_input_tokens, r.cache_read_input_tokens),
+                        COALESCE(o.cache_write_input_tokens, r.cache_write_input_tokens),
+                        COALESCE(o.output_tokens, r.output_tokens),
+                        COALESCE(o.reasoning_output_tokens, r.reasoning_output_tokens),
+                        r.lo_input_tokens, r.lo_cache_read_input_tokens,
+                        r.lo_cache_write_input_tokens,
+                        r.lo_output_tokens, r.lo_reasoning_output_tokens
+                 FROM requests r
+                 LEFT JOIN copilot_request_original o
+                        ON o.run_id = r.run_id AND o.request_id = r.request_id
+                 WHERE r.source = 'copilot_session'",
             )
             .map_err(|err| format!("读取 Copilot 请求失败: {err}"))?
             .query_map([], |row| {
@@ -1696,6 +1764,9 @@ impl TelemetryDb {
                 continue;
             };
             let call_digest = call.as_str();
+            if !affected.contains(call_digest) {
+                continue;
+            }
             let evidence = self
                 .conn
                 .prepare(
@@ -1746,6 +1817,7 @@ impl TelemetryDb {
             set_field(&mut exact, &mut lower, usage::OUTPUT, lo_output, true);
             set_field(&mut exact, &mut lower, usage::REASONING, lo_reasoning, true);
 
+            let mut conflict = false;
             let mut constraints = [NumericConstraint::unknown(); usage::FIELDS];
             for idx in 0..usage::FIELDS {
                 constraints[idx] = match (exact[idx], lower[idx]) {
@@ -1757,17 +1829,38 @@ impl TelemetryDb {
                     (None, None) => NumericConstraint::unknown(),
                 };
             }
-            for (field, evidence_lower, evidence_exact) in evidence {
-                let Some(idx) = field_index(&field) else {
+            for (field, evidence_lower, evidence_exact) in &evidence {
+                let Some(idx) = field_index(field) else {
                     continue;
                 };
                 let constraint = NumericConstraint {
                     lower_bound: evidence_lower.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
                     exact: evidence_exact.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
                 };
-                if let Ok(merged) = constraints[idx].merge(constraint) {
-                    constraints[idx] = merged;
+                match constraints[idx].merge(constraint) {
+                    Ok(merged) => constraints[idx] = merged,
+                    Err(_) => {
+                        // Incompatible evidence withdraws the exact value
+                        // instead of being skipped, so the result no longer
+                        // depends on which batch arrived first.
+                        constraints[idx] = NumericConstraint::lower_bound(
+                            constraints[idx].lower_bound.unwrap_or(0),
+                        );
+                        conflict = true;
+                    }
                 }
+            }
+            // Cross-field constraints (`reasoning <= output`,
+            // `cacheRead/cacheWrite <= input`) are the same ones the writer
+            // applies, so the refinement cannot admit a state the writer
+            // would reject.
+            let bounds = Bounds {
+                exact: constraints.map(|constraint| constraint.exact),
+                lower: constraints.map(|constraint| constraint.lower_bound),
+            };
+            let (bounds, closed_conflicts) = bounds.close(Semantics::ANY);
+            if !closed_conflicts.is_empty() {
+                conflict = true;
             }
 
             self.conn
@@ -1787,19 +1880,33 @@ impl TelemetryDb {
                     params![
                         run_id,
                         request_id,
-                        sql(constraints[usage::INPUT].exact),
-                        sql(constraints[usage::CACHE_READ].exact),
-                        sql(constraints[usage::CACHE_WRITE].exact),
-                        sql(constraints[usage::OUTPUT].exact),
-                        sql(constraints[usage::REASONING].exact),
-                        sql(constraints[usage::INPUT].lower_bound),
-                        sql(constraints[usage::CACHE_READ].lower_bound),
-                        sql(constraints[usage::CACHE_WRITE].lower_bound),
-                        sql(constraints[usage::OUTPUT].lower_bound),
-                        sql(constraints[usage::REASONING].lower_bound),
+                        sql(bounds.exact[usage::INPUT]),
+                        sql(bounds.exact[usage::CACHE_READ]),
+                        sql(bounds.exact[usage::CACHE_WRITE]),
+                        sql(bounds.exact[usage::OUTPUT]),
+                        sql(bounds.exact[usage::REASONING]),
+                        sql(bounds.lower[usage::INPUT]),
+                        sql(bounds.lower[usage::CACHE_READ]),
+                        sql(bounds.lower[usage::CACHE_WRITE]),
+                        sql(bounds.lower[usage::OUTPUT]),
+                        sql(bounds.lower[usage::REASONING]),
                     ],
                 )
                 .map_err(|err| format!("合并 Copilot field evidence 失败: {err}"))?;
+            if conflict {
+                // The public facts disagree. Keep the request in the report
+                // but mark it, so `art validate` names the conflict instead
+                // of silently reporting one side.
+                self.conn
+                    .execute(
+                        "UPDATE requests
+                         SET gap_reason = 'usage_field_conflict',
+                             completeness = 'partial'
+                         WHERE run_id = ?1 AND request_id = ?2",
+                        params![run_id, request_id],
+                    )
+                    .map_err(|err| format!("标记 Copilot field evidence 冲突失败: {err}"))?;
+            }
         }
         Ok(())
     }
@@ -3122,8 +3229,21 @@ mod tests {
             .unwrap();
         assert_eq!(
             row,
-            (Some(7), Some(7), Some(10), Some(10)),
-            ">=5 plus exact 7 gives exact 7; a conflicting exact input is skipped"
+            (Some(7), Some(7), None, Some(10)),
+            ">=5 plus exact 7 gives exact 7; a conflicting exact input withdraws its exact value"
+        );
+        let gap: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT gap_reason FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            gap.as_deref(),
+            Some("usage_field_conflict"),
+            "an incompatible exact value is marked, not silently dropped"
         );
 
         // The same evidence in another arrival order gives the same projection.
@@ -3140,6 +3260,6 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        assert_eq!(row, (Some(7), Some(7), Some(10), Some(10)));
+        assert_eq!(row, (Some(7), Some(7), None, Some(10)));
     }
 }
