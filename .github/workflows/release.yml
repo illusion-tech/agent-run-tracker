@@ -73,8 +73,7 @@ jobs:
             runner: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
-          - target: x86_64-apple-darwin
-            runner: macos-26-intel
+          # macOS 只构建 Apple 芯片；Intel Mac 从源码安装。
           - target: aarch64-apple-darwin
             runner: macos-26
           - target: x86_64-pc-windows-msvc
@@ -256,7 +255,7 @@ jobs:
 
           ## Installation
 
-          The archives below hold \`art\` for Linux (glibc 2.35 or later), macOS and Windows; \`SHA256SUMS\` lists their SHA-256 digests and those of the executables in them. The release workflow built each one from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to, and GitHub attests this. Verify a downloaded archive, or an extracted or installed executable, before using it:
+          The archives below hold \`art\` for Linux (glibc 2.35 or later), macOS on Apple silicon and Windows; \`SHA256SUMS\` lists their SHA-256 digests and those of the executables in them. The release workflow built each one from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to, and GitHub attests this. Verify a downloaded archive, or an extracted or installed executable, before using it:
 
           \`\`\`bash
           gh attestation verify "\$file" --repo $GITHUB_REPOSITORY \\
@@ -264,7 +263,7 @@ jobs:
             --source-digest $GITHUB_SHA
           \`\`\`
 
-          \`cargo binstall agent-run-tracker@$VERSION\` installs the same executable. To build from source instead:
+          \`cargo binstall agent-run-tracker@$VERSION\` installs the same executable. On other systems, such as Intel Macs, or to build from source instead:
 
           \`\`\`bash
           cargo install agent-run-tracker --version $VERSION --locked
