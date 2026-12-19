@@ -1546,19 +1546,25 @@ fn copilot_watcher_recovers_a_root_read_while_the_archive_was_unreadable() {
     let first = watch(&source, run);
     assert!(first.status.success(), "{first:?}");
 
-    // G2: B's root plus a complete C, while G1's archive is unreadable.
+    // G2: B's root plus a complete C, then a later pending chat E, while
+    // G1's archive is unreadable. The later pending entry is what used to
+    // push the generation's recovery offset past B's root.
     fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
     fs::rename(dir.join("otel.1.jsonl"), dir.join("hidden.1.jsonl")).unwrap();
     let gen2 = format!(
-        "{}\n{}\n",
+        "{}\n{}\n{}\n",
         root_span("trace-u-b", "span-u-b-root"),
         chat_span("trace-u-b", "span-u-c-chat", "span-u-b-root", "call-u-c"),
+        chat_span("trace-u-e", "span-u-e-chat", "span-u-e-root", "call-u-e"),
     );
     fs::write(&source, &gen2).unwrap();
     let second = watch(&source, run);
     assert!(second.status.success(), "{second:?}");
 
     // G3: G1 is readable again, G2 is now an archive, and D is complete.
+    // B's root sits before G2's pending chat, so recovering G2 from its
+    // first pending offset would cut B off; the generation must be recovered
+    // from offset zero.
     fs::rename(dir.join("hidden.1.jsonl"), dir.join("otel.1.jsonl")).unwrap();
     fs::rename(&source, dir.join("otel.2.jsonl")).unwrap();
     let gen3 = format!(
@@ -1582,7 +1588,7 @@ fn copilot_watcher_recovers_a_root_read_while_the_archive_was_unreadable() {
         .count();
     assert_eq!(
         requests, 4,
-        "B's root, read while G1 was unreadable, must still close B"
+        "B's root precedes a later pending chat of the same generation and must still close B"
     );
     let _ = fs::remove_dir_all(root);
 }
