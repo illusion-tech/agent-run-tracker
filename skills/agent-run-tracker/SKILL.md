@@ -50,15 +50,24 @@ or reviewed revision. Check `art --version` and the relevant subcommand's
 
 Releases after 0.8.0 report where a build comes from. `art --version`
 appends the commit and its UTC date, `-dirty` when a build input differs
-from that commit, `crates.io` for a crates.io package, or `source unknown`.
-`art --json version` returns `version`, `commit`, `commit_date`, `dirty`,
-`source` (`git`, `crates_io` or `unknown`), `profile`, `target`, `rustc` and
-`registry_version`. To match a release that a project pins, require
-`version` to equal the pinned version and either `source` to be
-`crates_io`, or `commit` to equal the pinned full commit ID with `dirty`
-false. These values are self-reported: they expose a mistaken local build,
-not a deliberately modified one. `art 0.8.0` prints only its version, which
-a development build can share.
+from that commit, `package` for a build of a Cargo package, or
+`source unknown`. `art --json version` returns `version`, `commit`,
+`commit_date`, `dirty`, `source` (`git`, `package` or `unknown`),
+`profile`, `target`, `rustc` and `registry_version`.
+
+To match a release that a project pins, require `version` to equal the
+pinned version and one of the following:
+
+- `source` is `git`, `commit` equals the pinned full commit ID and `dirty`
+  is false;
+- `source` is `package`, and separate evidence shows that the installed
+  binary came from crates.io, such as `cargo install --list` naming
+  `agent-run-tracker v<VERSION>:` without a local path. A local
+  `cargo package` also produces a `package` build.
+
+These values are self-reported: they expose a mistaken local build, not a
+deliberately modified one. `art 0.8.0` prints only its version, which a
+development build can share.
 
 For an authorized install of this release from crates.io, run
 

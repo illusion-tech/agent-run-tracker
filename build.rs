@@ -5,6 +5,8 @@
 //! SHA-256 object IDs, which libraries such as libgit2 do not read reliably.
 //! A value that cannot be read is left empty and reported as null; it is
 //! never guessed.
+//!
+//! `tests/build_info.rs` includes this file to check what it watches.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use std::process::Command;
 
 /// The tracked paths whose content goes into the binary. `dirty` looks at
 /// these only, and a change to any of them runs this script again.
-const INPUTS: &[&str] = &[
+pub const INPUTS: &[&str] = &[
     "build.rs",
     "Cargo.lock",
     "Cargo.toml",
@@ -34,27 +36,31 @@ const GIT_REDIRECTS: &[&str] = &[
     "GIT_WORK_TREE",
 ];
 
-struct Checkout {
-    commit: String,
-    commit_date: String,
-    dirty: bool,
-    watched: Vec<PathBuf>,
+/// What a Git working tree states about the build.
+pub struct Checkout {
+    pub commit: String,
+    pub commit_date: String,
+    pub dirty: bool,
+    /// The Git files whose change can change the three facts above.
+    pub watched: Vec<PathBuf>,
 }
 
 fn main() {
     let dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by Cargo"));
     println!("cargo:rerun-if-changed=build.rs");
-    // `cargo package` writes `Cargo.toml.orig` into every package it builds,
-    // including the copy that `cargo publish` verifies inside this
-    // repository's `target/`. Never ask git about a package: the directory
-    // that holds it may belong to an unrelated working tree.
+    // `cargo package` writes `Cargo.toml.orig` into every package it builds:
+    // the one crates.io serves, a local `cargo package` and the copy that
+    // `cargo publish` verifies inside this repository's `target/`. Nothing
+    // here tells them apart, so the source is only `package`. Never ask git
+    // about a package: the directory that holds it may belong to an
+    // unrelated working tree.
     let (source, checkout) = if dir.join("Cargo.toml.orig").is_file() {
         // That verification shares this script's output with the checkout's
         // own builds. Cargo resolves a relative path against the package
         // being built, and the checkout has no `Cargo.toml.orig`, so its next
-        // build runs this script again instead of reporting `crates_io`.
+        // build runs this script again instead of reporting `package`.
         println!("cargo:rerun-if-changed=Cargo.toml.orig");
-        ("crates_io", None)
+        ("package", None)
     } else {
         // An edit, checkout or reset of an input changes the input itself.
         // Inputs stay relative to the package being built: a package lacks
@@ -111,7 +117,7 @@ fn set(name: &str, value: &str) {
 
 /// The commit of the working tree that tracks this package, or `None` when
 /// any fact is unavailable: a partial answer is never reported as `git`.
-fn checkout(dir: &Path) -> Option<Checkout> {
+pub fn checkout(dir: &Path) -> Option<Checkout> {
     git(dir, &["ls-files", "--error-unmatch", "--", "Cargo.toml"])?;
     let commit = git(dir, &["rev-parse", "--verify", "HEAD"])?;
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -142,29 +148,44 @@ fn checkout(dir: &Path) -> Option<Checkout> {
     status.extend_from_slice(INPUTS);
     let dirty = !git(dir, &status)?.is_empty();
 
-    // A commit moves HEAD or its branch. Staging changes neither `commit` nor
-    // `dirty`, so the index is not watched: tools that refresh it would
-    // otherwise rebuild the binary for nothing.
+    // A commit moves HEAD, or the branch it names in a loose ref file, in
+    // `packed-refs` or in a reftable. `dirty` also compares the index, which
+    // staging, unstaging and `git rm --cached` change without touching an
+    // input. Paths come from `--git-path`, so a linked worktree watches its
+    // own HEAD and index and the refs it shares. A path that does not exist
+    // would run this script on every build, so it is left out.
     let mut watched = Vec::new();
-    let mut git_paths = vec!["HEAD".to_owned(), "packed-refs".into()];
+    for name in ["HEAD", "index", "packed-refs", "reftable"] {
+        let path = git_path(dir, name)?;
+        if path.exists() {
+            watched.push(path);
+        }
+    }
     if let Some(branch) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
-        git_paths.push(branch);
+        // A branch that only `packed-refs` holds gets a loose file on its
+        // next update, which changes neither HEAD nor `packed-refs`. Watch
+        // the nearest directory that exists instead, so that creating the
+        // file runs this script again.
+        let mut path = git_path(dir, &branch)?;
+        while !path.exists() && path.pop() {}
+        watched.push(path);
     }
-    for name in git_paths {
-        let path = PathBuf::from(git(dir, &["rev-parse", "--git-path", &name])?);
-        watched.push(if path.is_absolute() {
-            path
-        } else {
-            dir.join(path)
-        });
-    }
-    // A missing ref, such as one that only `packed-refs` holds, is skipped.
-    watched.retain(|path: &PathBuf| path.exists());
     Some(Checkout {
         commit: commit.to_ascii_lowercase(),
         commit_date: utc_date(seconds),
         dirty,
         watched,
+    })
+}
+
+/// The path of a file in the Git directory, as `git rev-parse --git-path`
+/// gives it.
+fn git_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(git(dir, &["rev-parse", "--git-path", name])?);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
     })
 }
 

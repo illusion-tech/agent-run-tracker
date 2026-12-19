@@ -389,7 +389,8 @@ or if events were split across files. Never edit the pointer to bypass a check.
   committer time;
 - `88cb9ef-dirty 2026-12-19`: a build of that commit whose build inputs
   differ from it;
-- `crates.io`: a build of a package, such as the one crates.io publishes;
+- `package`: a build of a Cargo package, which crates.io serves and a local
+  `cargo package` also makes;
 - `source unknown`: neither could be established.
 
 `art version` prints that line followed by `key: value` lines, and
@@ -401,8 +402,8 @@ or if events were split across files. Never edit the pointer to bypass a check.
 | `commit` | Full ID of the commit the build comes from, or `null`. |
 | `commit_date` | UTC date (`YYYY-MM-DD`) of that commit's committer time, or `null`. |
 | `dirty` | Whether a tracked build input differs from that commit, or `null`. |
-| `source` | `git`, `crates_io` or `unknown`. |
-| `profile` | Cargo profile of the build, such as `release` or `debug`. |
+| `source` | `git`, `package` or `unknown`. |
+| `profile` | `release` or `debug`: the Cargo profile the build profile inherits from, not its own name. |
 | `target` | Target triple of the build. |
 | `rustc` | `rustc -V` of the compiler, or `null`. |
 | `registry_version` | Version of the embedded registries. |
@@ -410,18 +411,25 @@ or if events were split across files. Never edit the pointer to bypass a check.
 `build.rs` records these values:
 
 - A package root that holds `Cargo.toml.orig`, which `cargo package` writes,
-  is `crates_io`, and Git is not consulted. Otherwise a `Cargo.toml` that a
-  Git working tree tracks is `git` once the commit, its date and the status
-  could all be read; anything else is `unknown`. `commit`, `commit_date`
-  and `dirty` are `null` unless `source` is `git`.
+  is `package`, and Git is not consulted. The build cannot tell a package
+  that crates.io served from one made locally, so `package` never shows
+  that a binary is a published release: that takes separate evidence of
+  how it was installed. Otherwise a `Cargo.toml` that a Git working tree
+  tracks is `git` once the commit, its date and the status could all be
+  read; anything else is `unknown`. `commit`, `commit_date` and `dirty`
+  are `null` unless `source` is `git`.
 - Only the git command line reads the repository, since this repository
   uses SHA-256 object IDs.
 - The build inputs are `build.rs`, `Cargo.toml`, `Cargo.lock`,
   `rust-toolchain.toml`, `src/`, `locales/` and `registry/`. `dirty` counts
   their staged and unstaged changes against the commit and ignores
-  untracked files. A change to an input, or a commit that moves `HEAD`,
-  builds the binary again; other files, such as documentation and tests,
-  neither rebuild it nor make it dirty.
+  untracked files. Other files, such as documentation and tests, neither
+  rebuild the binary nor make it dirty.
+- An incremental build records these values again after a change to an
+  input, to `HEAD`, to the index, to `packed-refs` or a reftable, or to the
+  branch's ref, including its first loose file after it was packed. The Git
+  paths come from `git rev-parse --git-path`, so a linked worktree watches
+  its own `HEAD` and index.
 
 The values are self-reported. They tell a mistaken local build from a
 pinned release; a modified source tree can still report anything. The

@@ -6,8 +6,15 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::thread::sleep;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
+
+// The build script itself, to check what it watches. Its `main` is unused.
+#[allow(dead_code)]
+#[path = "../build.rs"]
+mod build_script;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -177,4 +184,158 @@ fn embedded_files_are_build_inputs() {
     }
     // The locale catalogs and the three registries.
     assert!(embedded >= 7, "{embedded}");
+}
+
+/// Runs git in `dir` and fails the test on an error.
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A new repository on branch `main` that tracks a minimal package in one
+/// commit, or `None` when git rejects `init` (an unsupported ref format).
+fn package_repo(label: &str, init: &[&str]) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("art-build-info-{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let ok = Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .args(init)
+        .arg(&dir)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if !ok {
+        let _ = fs::remove_dir_all(&dir);
+        return None;
+    }
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ] {
+        git_in(&dir, &["config", key, value]);
+    }
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    fs::write(dir.join("src").join("lib.rs"), "pub fn one() {}\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-q", "-m", "one"]);
+    Some(dir)
+}
+
+/// The newest modification time under a path, or `None` when it is gone.
+fn newest(path: &Path) -> Option<SystemTime> {
+    let meta = fs::metadata(path).ok()?;
+    let mut time = meta.modified().ok()?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).ok()? {
+            if let Some(inner) = newest(&entry.ok()?.path()) {
+                time = time.max(inner);
+            }
+        }
+    }
+    Some(time)
+}
+
+/// Whether Cargo would run the build script again, as it decides for
+/// `rerun-if-changed`: a watched path is gone or holds a newer file.
+fn stale(watched: &[PathBuf], since: SystemTime) -> bool {
+    watched
+        .iter()
+        .any(|path| newest(path).is_none_or(|time| time > since))
+}
+
+/// The facts and watched paths now, and a moment after which any change
+/// is newer even on a file system with coarse timestamps.
+fn snapshot(dir: &Path) -> (build_script::Checkout, SystemTime) {
+    let checkout = build_script::checkout(dir).expect("a Git checkout");
+    let since = SystemTime::now();
+    sleep(Duration::from_millis(1_100));
+    (checkout, since)
+}
+
+/// `git pack-refs` leaves the branch only in `packed-refs`. The next commit
+/// writes a loose ref and changes neither HEAD nor `packed-refs`.
+#[test]
+fn a_commit_on_a_packed_branch_runs_the_script_again() {
+    let dir = package_repo("packed", &[]).unwrap();
+    git_in(&dir, &["pack-refs", "--all"]);
+    let (before, since) = snapshot(&dir);
+    let loose = dir.join(".git").join("refs").join("heads").join("main");
+    assert!(!loose.exists());
+
+    git_in(&dir, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    assert!(loose.exists());
+    let head_and_packed = [dir.join(".git/HEAD"), dir.join(".git/packed-refs")];
+    assert!(!stale(&head_and_packed, since), "the case under test");
+    assert!(stale(&before.watched, since), "{:?}", before.watched);
+    let after = build_script::checkout(&dir).unwrap();
+    assert_ne!(after.commit, before.commit);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Unstaging a change whose file already matches the commit changes only
+/// the index, here that of a linked worktree.
+#[test]
+fn unstaging_alone_runs_the_script_again() {
+    let dir = package_repo("index", &[]).unwrap();
+    let tree = dir.with_extension("worktree");
+    let _ = fs::remove_dir_all(&tree);
+    git_in(
+        &dir,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            tree.to_str().unwrap(),
+        ],
+    );
+    let lib = tree.join("src").join("lib.rs");
+    let original = fs::read(&lib).unwrap();
+    fs::write(&lib, "pub fn two() {}\n").unwrap();
+    git_in(&tree, &["add", "src/lib.rs"]);
+    fs::write(&lib, &original).unwrap();
+    let (before, since) = snapshot(&tree);
+    assert!(before.dirty, "the staged change differs from the commit");
+
+    git_in(&tree, &["reset", "-q", "--", "src/lib.rs"]);
+    // As in the build script, only the inputs that exist are watched.
+    let inputs: Vec<PathBuf> = build_script::INPUTS
+        .iter()
+        .map(|input| tree.join(input))
+        .filter(|path| path.exists())
+        .collect();
+    assert!(!stale(&inputs, since), "the case under test");
+    assert!(stale(&before.watched, since), "{:?}", before.watched);
+    assert!(!build_script::checkout(&tree).unwrap().dirty);
+    let _ = fs::remove_dir_all(&tree);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A reftable stores every ref update in its own directory.
+#[test]
+fn a_commit_with_reftable_runs_the_script_again() {
+    let Some(dir) = package_repo("reftable", &["--ref-format=reftable"]) else {
+        eprintln!("skipped: this git cannot create a reftable repository");
+        return;
+    };
+    let (before, since) = snapshot(&dir);
+    git_in(&dir, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    assert!(stale(&before.watched, since), "{:?}", before.watched);
+    let after = build_script::checkout(&dir).unwrap();
+    assert_ne!(after.commit, before.commit);
+    let _ = fs::remove_dir_all(&dir);
 }
