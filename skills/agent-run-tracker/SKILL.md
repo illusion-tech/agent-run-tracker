@@ -46,8 +46,19 @@ string values such as `preview`, `guidance`, `refine` and error messages.
 
 This Skill targets `art 0.8.0`. Use the CLI and Skill from the same release
 or reviewed revision. Check `art --version` and the relevant subcommand's
-`--help`. A development build can share a version string with a published
-binary. Never start a Run to test an ID.
+`--help`. Never start a Run to test an ID.
+
+Releases after 0.8.0 report where a build comes from. `art --version`
+appends the commit and its UTC date, `-dirty` when a build input differs
+from that commit, `crates.io` for a crates.io package, or `source unknown`.
+`art --json version` returns `version`, `commit`, `commit_date`, `dirty`,
+`source` (`git`, `crates_io` or `unknown`), `profile`, `target`, `rustc` and
+`registry_version`. To match a release that a project pins, require
+`version` to equal the pinned version and either `source` to be
+`crates_io`, or `commit` to equal the pinned full commit ID with `dirty`
+false. These values are self-reported: they expose a mistaken local build,
+not a deliberately modified one. `art 0.8.0` prints only its version, which
+a development build can share.
 
 For an authorized install of this release from crates.io, run
 
