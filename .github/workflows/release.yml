@@ -131,9 +131,9 @@ jobs:
         with:
           pattern: art-*
           path: built
-      # 每个目标一个归档，目录 `agent-run-tracker-<版本>-<目标>/` 中有可执行文件
-      # 与 LICENSE；Windows 用 zip，其余用 tar.gz。SHA256SUMS 列出各归档及其中的
-      # 可执行文件，也是构建来源证明的对象清单。
+      # 每个目标两个归档，内容都是目录 `agent-run-tracker-<版本>-<目标>/`，其中有
+      # 可执行文件与 LICENSE：一个 tar.gz（Windows 为 zip），一个 tar.zst。
+      # SHA256SUMS 列出各归档及其中的可执行文件，也是构建来源证明的对象清单。
       - name: Package
         shell: bash
         run: |
@@ -152,14 +152,17 @@ jobs:
               install -m 755 "$dir/art" "dist/$name/art"
               tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
             fi
+            tar -C dist --owner=0 --group=0 --numeric-owner -cf - "$name" \
+              | zstd -19 -q -o "dist/$name.tar.zst"
           done
-          (cd dist && sha256sum -- *.tar.gz *.zip */art */art.exe > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz *.tar.zst *.zip */art */art.exe > SHA256SUMS)
           cat dist/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
           path: |
             dist/*.tar.gz
+            dist/*.tar.zst
             dist/*.zip
             dist/SHA256SUMS
           if-no-files-found: error
@@ -255,7 +258,7 @@ jobs:
 
           ## Installation
 
-          The archives below hold \`art\` for Linux (glibc 2.35 or later), macOS on Apple silicon and Windows; \`SHA256SUMS\` lists their SHA-256 digests and those of the executables in them. The release workflow built each one from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to, and GitHub attests this. Verify a downloaded archive, or an extracted or installed executable, before using it:
+          The archives below hold \`art\` for Linux (glibc 2.35 or later), macOS on Apple silicon and Windows, each as \`.tar.gz\` (\`.zip\` for Windows) and as the smaller \`.tar.zst\`, which holds the same files; \`SHA256SUMS\` lists their SHA-256 digests and those of the executables in them. The release workflow built each one from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to, and GitHub attests this. Verify a downloaded archive, or an extracted or installed executable, before using it:
 
           \`\`\`bash
           gh attestation verify "\$file" --repo $GITHUB_REPOSITORY \\
@@ -329,7 +332,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          assets=(dist/*.tar.gz dist/*.zip dist/SHA256SUMS)
+          assets=(dist/*.tar.gz dist/*.tar.zst dist/*.zip dist/SHA256SUMS)
           if existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft \
             --jq '[.tagName, (.isDraft | tostring)] | join(" ")' 2> /dev/null)"; then
             if [[ "$existing" != "$TAG false" ]]; then
