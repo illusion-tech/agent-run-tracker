@@ -19,6 +19,7 @@ mod run_restore;
 mod version;
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -3264,17 +3265,19 @@ fn watch_copilot_otel(
 
         // The session this round serves. A hook names it; otherwise the
         // current file or, when the current generation carries only a late
-        // root, the session whose archived evidence is still pending.
+        // root, the one session the pending archives can still resolve.
         let session_id = match &hook_session {
             Some(session) => session.clone(),
             None => match current_parsed.unique_source_session() {
                 Ok(session) => session,
-                Err(_) => pending_session(&state, &canonical, &generation).ok_or_else(|| {
-                    CliError::Validation(
-                        "OTel 文件没有可识别的 source session，归档也无待恢复证据 (copilot_missing_chat)"
-                            .into(),
-                    )
-                })?,
+                Err(_) => pending_session(&state, &canonical, &generation)
+                    .map_err(CliError::Validation)?
+                    .ok_or_else(|| {
+                        CliError::Validation(
+                            "OTel 文件没有可识别的 source session，归档也无待恢复证据 (copilot_missing_chat)"
+                                .into(),
+                        )
+                    })?,
             },
         };
         let anchor = PublicAnchor::derive(COPILOT_SESSION, &session_id).to_string();
@@ -3297,10 +3300,8 @@ fn watch_copilot_otel(
                     continue;
                 }
                 match rotated_source(&canonical, &pending.generation) {
-                    Some(old) => {
-                        let old_raw = fs::read_to_string(&old).map_err(|err| {
-                            CliError::Runtime(format!("读取轮转文件 {} 失败: {err}", old.display()))
-                        })?;
+                    Some(archive) => {
+                        let old_raw = archive.text;
                         let from = (pending.offset as usize).min(old_raw.len());
                         let start = merged.len();
                         merged.push_str(&old_raw[from..]);
@@ -3460,49 +3461,66 @@ fn watch_copilot_otel(
 ///
 /// A long invocation exports its chat spans first and its root only at the
 /// end, so a generation that holds only the late root still belongs to the
-/// session the archive is waiting for. A shared App log holds several
-/// sessions, so a candidate is accepted only when one of the archive's own
-/// sessions hashes to the pending entry's anchor; anything else is
-/// ambiguous and is skipped.
+/// session the archive is waiting for.
+///
+/// A candidate is business-unique only when exactly one pending anchor has
+/// exactly one session in exactly one readable archive. Anything else —
+/// several pending sessions, or one anchor spread over several archives —
+/// is ambiguous and is not guessed at.
+///
+/// # Errors
+/// Fails with `copilot_ambiguous_session` when the archives hold more than
+/// one plausible candidate, so the caller reports the ambiguity instead of
+/// picking the first entry.
 fn pending_session(
     state: &agent_run_tracker::copilot::watch::WatchState,
     canonical: &Path,
     generation: &Option<String>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let current = generation.as_deref().unwrap_or_default();
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
     for (anchor, entries) in &state.pending {
         let Ok(anchor) = PublicAnchor::parse(anchor) else {
             continue;
         };
+        let mut found: BTreeSet<String> = BTreeSet::new();
         for pending in entries.iter().filter(|entry| !entry.is_in(current)) {
-            let Some(path) = rotated_source(canonical, &pending.generation) else {
+            let Some(archive) = rotated_source(canonical, &pending.generation) else {
                 continue;
             };
-            let Ok(text) = fs::read_to_string(&path) else {
+            let Ok(parsed) = copilot_otel::parse(&archive.text) else {
                 continue;
             };
-            let Ok(parsed) = copilot_otel::parse(&text) else {
-                continue;
-            };
-            let matches: Vec<String> = parsed
-                .source_sessions()
-                .into_iter()
-                .filter(|session| PublicAnchor::derive(COPILOT_SESSION, session) == anchor)
-                .collect();
-            if let [only] = matches.as_slice() {
-                return Some(only.clone());
+            for session in parsed.source_sessions() {
+                if PublicAnchor::derive(COPILOT_SESSION, &session) == anchor {
+                    found.insert(session);
+                }
             }
         }
+        candidates.extend(found);
     }
-    None
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop_first()),
+        _ => Err(
+            "归档中存在多个可恢复的 source session，无法确定当前迟到 root 属于哪一个 (copilot_ambiguous_session)"
+                .into(),
+        ),
+    }
 }
 
-/// Find the rotated file that held `previous`'s generation.
+/// A rotated generation together with the text already verified against it.
+struct Archive {
+    text: String,
+}
+
+/// Find the rotated file whose content matches `generation`, and return the
+/// text that was verified.
 ///
-/// The exporter archives a rolled file as `<stem>.<n>.<ext>` next to the
-/// live file. The first line identifies the generation, so a candidate is
-/// accepted only when its fingerprint matches.
-fn rotated_source(canonical: &Path, generation: &str) -> Option<PathBuf> {
+/// The text is what the fingerprint was computed from, so the caller uses
+/// one read for the session decision, the concatenation and the offset
+/// write-back instead of re-opening the path.
+fn rotated_source(canonical: &Path, generation: &str) -> Option<Archive> {
     let dir = canonical.parent()?;
     let stem = canonical.file_stem()?.to_string_lossy().into_owned();
     let live = canonical.file_name()?.to_string_lossy().into_owned();
@@ -3519,13 +3537,13 @@ fn rotated_source(canonical: &Path, generation: &str) -> Option<PathBuf> {
         if name == live || !name.starts_with(&stem) {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if agent_run_tracker::copilot::watch::generation_fingerprint(&bytes).as_deref()
+        if agent_run_tracker::copilot::watch::generation_fingerprint(text.as_bytes()).as_deref()
             == Some(generation)
         {
-            return Some(path);
+            return Some(Archive { text });
         }
     }
     None
