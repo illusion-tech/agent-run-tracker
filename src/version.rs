@@ -14,7 +14,8 @@ pub(super) struct BuildInfo {
     commit: Option<&'static str>,
     commit_date: Option<&'static str>,
     dirty: Option<bool>,
-    /// `git`, `crates_io` or `unknown`.
+    /// `git`, `package` or `unknown`. A `package` build used a Cargo
+    /// package: crates.io's, or one that `cargo package` made locally.
     source: &'static str,
     profile: &'static str,
     target: &'static str,
@@ -48,7 +49,7 @@ pub(super) fn build() -> BuildInfo {
 impl BuildInfo {
     /// The version and enough of its origin to tell builds apart:
     /// `0.8.0 (0fc14f4 2026-12-18)`, `0.8.0 (88cb9ef-dirty 2026-12-19)`,
-    /// `0.8.0 (crates.io)` or `0.8.0 (source unknown)`.
+    /// `0.8.0 (package)` or `0.8.0 (source unknown)`.
     pub(super) fn short(&self) -> String {
         let origin = match (self.source, self.commit, self.commit_date, self.dirty) {
             ("git", Some(commit), Some(date), Some(dirty)) => {
@@ -56,7 +57,7 @@ impl BuildInfo {
                 let dirty = if dirty { "-dirty" } else { "" };
                 format!("{prefix}{dirty} {date}")
             }
-            ("crates_io", ..) => "crates.io".to_owned(),
+            ("package", ..) => "package".to_owned(),
             _ => "source unknown".to_owned(),
         };
         format!("{} ({origin})", self.version)
@@ -125,19 +126,30 @@ mod tests {
             info("git", Some(true)).short(),
             "0.8.0 (0fc14f4-dirty 2026-12-18)"
         );
-        assert_eq!(info("crates_io", None).short(), "0.8.0 (crates.io)");
+        assert_eq!(info("package", None).short(), "0.8.0 (package)");
         assert_eq!(info("unknown", None).short(), "0.8.0 (source unknown)");
         // A partial checkout is never presented as a commit.
         assert_eq!(info("git", None).short(), "0.8.0 (source unknown)");
     }
 
+    /// A local `cargo package` yields the same kind of build as crates.io,
+    /// so neither form may claim a published release.
+    #[test]
+    fn a_package_build_never_claims_crates_io() {
+        let package = info("package", None);
+        let json = serde_json::to_value(&package).unwrap();
+        assert_eq!(json["source"], "package");
+        assert!(!package.short().contains("crates"), "{}", package.short());
+        assert!(package.lines().iter().all(|line| !line.contains("crates")));
+    }
+
     #[test]
     fn unknown_values_are_null() {
-        let json = serde_json::to_value(info("crates_io", None)).unwrap();
+        let json = serde_json::to_value(info("package", None)).unwrap();
         assert_eq!(json["commit"], serde_json::Value::Null);
         assert_eq!(json["commit_date"], serde_json::Value::Null);
         assert_eq!(json["dirty"], serde_json::Value::Null);
-        let lines = info("crates_io", None).lines();
+        let lines = info("package", None).lines();
         assert!(lines.contains(&"commit: null".to_owned()), "{lines:?}");
         assert!(lines.contains(&"dirty: null".to_owned()), "{lines:?}");
     }
@@ -145,7 +157,7 @@ mod tests {
     #[test]
     fn this_build_reports_consistent_facts() {
         let info = build();
-        assert!(matches!(info.source, "git" | "crates_io" | "unknown"));
+        assert!(matches!(info.source, "git" | "package" | "unknown"));
         assert_eq!(info.source == "git", info.commit.is_some());
         assert_eq!(info.commit.is_some(), info.commit_date.is_some());
         assert_eq!(info.commit.is_some(), info.dirty.is_some());

@@ -10,7 +10,8 @@ are described on their GitHub Release pages.
 - **Build origin** (#137). `art --version` now tells builds of the same
   version apart. After the version it prints the commit and its UTC date,
   such as `(0fc14f4 2026-12-18)`, adds `-dirty` when a build input differs
-  from that commit, and prints `(crates.io)` for a crates.io package or
+  from that commit, and prints `(package)` for a build of a Cargo package,
+  which crates.io serves and a local `cargo package` also makes, or
   `(source unknown)` otherwise. `art version` lists the details, and
   `art --json version` returns them as `version`, `commit`, `commit_date`,
   `dirty`, `source`, `profile`, `target`, `rustc` and `registry_version`.
