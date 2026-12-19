@@ -1356,7 +1356,6 @@ fn copilot_watcher_refuses_when_no_pending_session_can_be_narrowed() {
     };
 
     let run_a = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
-    let run_b = "run_01kbg8m2q4r6t8v9x0z2b4e0a2";
     let hook = |source: &Path, run: &str, session: &str| {
         use std::io::Write;
         use std::process::{Command, Stdio};
@@ -1427,13 +1426,16 @@ fn copilot_watcher_refuses_when_no_pending_session_can_be_narrowed() {
         ),
     );
     fs::write(&source, &gen1).unwrap();
+    // Both sessions are imported into the same Run, so neither candidate is
+    // excluded by the binding filter and the ambiguity is genuine.
     let first_a = hook(&source, run_a, "session-none-a");
     assert!(first_a.status.success(), "{first_a:?}");
-    let first_b = hook(&source, run_b, "session-none-b");
+    let first_b = hook(&source, run_a, "session-none-b");
     assert!(first_b.status.success(), "{first_b:?}");
 
     // The next generation names no session at all, and two anchors still
-    // hold pending evidence, so the watcher cannot narrow the candidate.
+    // hold pending evidence for the same Run, so the watcher cannot narrow
+    // the candidate.
     fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
     fs::write(&source, "{}\n").unwrap();
     let second = run_art(
@@ -1581,6 +1583,168 @@ fn copilot_watcher_recovers_a_root_read_while_the_archive_was_unreadable() {
     assert_eq!(
         requests, 4,
         "B's root, read while G1 was unreadable, must still close B"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn copilot_watcher_rejects_a_multi_session_generation_instead_of_using_an_archive() {
+    let root = temp_dir("multi-session-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let dir = root.join("otel");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("otel.jsonl");
+
+    let line = |session: &str,
+                trace: &str,
+                span_id: &str,
+                parent: Option<&str>,
+                name: &str,
+                op: &str,
+                attrs: &str| {
+        let parent = parent
+            .map(|value| format!(r#""parentSpanId":"{value}","#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"span","traceId":"{trace}","spanId":"{span_id}",{parent}"name":"{name}","kind":0,"startTime":[100,0],"endTime":[101,0],"attributes":{{"gen_ai.operation.name":"{op}","gen_ai.conversation.id":"{session}"{attrs}}},"status":{{"code":0}},"resource":{{"attributes":{{"service.name":"github-copilot","service.version":"1.0.126-4"}}}},"instrumentationScope":{{"name":"github.copilot","version":"1.0.126-4"}}}}"#
+        )
+    };
+    let root_span = |session: &str, trace: &str, span_id: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            None,
+            "invoke_agent",
+            "invoke_agent",
+            r#","gen_ai.agent.invocation.root":true"#,
+        )
+    };
+    let chat_span = |session: &str, trace: &str, span_id: &str, parent: &str, response: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            Some(parent),
+            "chat model",
+            "chat",
+            &format!(
+                r#","gen_ai.response.id":"{response}","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":2"#
+            ),
+        )
+    };
+
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+    let hook = |source: &Path, run: &str, session: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_art"))
+            .current_dir(&root)
+            .env("ART_CONFIG", &config)
+            .args([
+                "--json",
+                "--data-repo",
+                data_repo.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "copilot",
+                "watch",
+                "--file",
+                source.to_str().unwrap(),
+                "--run",
+                run,
+                "--year-month",
+                "2026-12",
+                "--hook",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!(r#"{{"sessionId":"{session}"}}"#).as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Session A leaves a pending chat, so the archive holds one recoverable
+    // session.
+    let gen1 = format!(
+        "{}\n{}\n{}\n",
+        root_span("session-multi-a", "trace-ma1", "span-ma1-root"),
+        chat_span(
+            "session-multi-a",
+            "trace-ma1",
+            "span-ma1-chat",
+            "span-ma1-root",
+            "call-ma1",
+        ),
+        chat_span(
+            "session-multi-a",
+            "trace-ma2",
+            "span-ma2-chat",
+            "span-ma2-root",
+            "call-ma2",
+        ),
+    );
+    fs::write(&source, &gen1).unwrap();
+    let first = hook(&source, run, "session-multi-a");
+    assert!(first.status.success(), "{first:?}");
+
+    // The next generation names two sessions of its own. The archive still
+    // holds a unique recoverable session, but the watcher must not switch to
+    // it and silently drop the spans that are present.
+    fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
+    let gen2 = format!(
+        "{}\n{}\n",
+        chat_span(
+            "session-multi-b",
+            "trace-mb1",
+            "span-mb1-chat",
+            "span-mb1-root",
+            "call-mb1",
+        ),
+        chat_span(
+            "session-multi-c",
+            "trace-mc1",
+            "span-mc1-chat",
+            "span-mc1-root",
+            "call-mc1",
+        ),
+    );
+    fs::write(&source, &gen2).unwrap();
+    let second = run_art(
+        &root,
+        &config,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            source.to_str().unwrap(),
+            "--run",
+            run,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ],
+    );
+    assert_eq!(second.status.code(), Some(2), "{second:?}");
+    let error = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        error.contains("copilot_multiple_source_sessions"),
+        "a multi-session generation must be an error, not an archive fallback, got {error}"
     );
     let _ = fs::remove_dir_all(root);
 }
