@@ -9,13 +9,17 @@ name: Release
 # 证明记录的是运行的提交，所以版本已从其他提交上传时拒绝继续，须重跑那次提交
 # 的工作流。每一步先查是否已完成，失败后重跑只补未完成的步骤。
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
-# 改动本文件的 PR 也运行构建与打包，不生成证明，也不发布。
+# 改动本文件、build.rs 或工具链（rust-toolchain.toml、setup-rust）的 PR 也
+# 运行构建与打包，不生成证明，也不发布。
 on:
   push:
     branches: [main]
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/actions/setup-rust/**
+      - build.rs
+      - rust-toolchain.toml
   workflow_dispatch:
 
 permissions:
