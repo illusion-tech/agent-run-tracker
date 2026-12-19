@@ -1258,9 +1258,9 @@ fn copilot_watcher_refuses_an_ambiguous_late_root() {
     let first_b = hook(&source, run_b, "session-amb-b");
     assert!(first_b.status.success(), "{first_b:?}");
 
-    // The next generation holds one late root. Two pending anchors remain,
-    // so the session is ambiguous and the watcher must refuse rather than
-    // pick the first entry.
+    // The next generation holds one late root that names session A. A's
+    // pending chat is recoverable, so the watcher must close it even though
+    // session B also has pending evidence.
     fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
     let gen2 = format!(
         "{}\n",
@@ -1287,11 +1287,300 @@ fn copilot_watcher_refuses_an_ambiguous_late_root() {
             "--once",
         ],
     );
+    assert!(second.status.success(), "{second:?}");
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run_a}.jsonl")),
+    )
+    .unwrap();
+    let requests = public
+        .lines()
+        .filter(|line| line.contains("\"event_type\":\"request_completed\""))
+        .count();
+    assert_eq!(
+        requests, 2,
+        "the late root's own session must close its pending chat"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn copilot_watcher_refuses_when_no_pending_session_can_be_narrowed() {
+    let root = temp_dir("rotate-no-candidate-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let dir = root.join("otel");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("otel.jsonl");
+
+    let line = |session: &str,
+                trace: &str,
+                span_id: &str,
+                parent: Option<&str>,
+                name: &str,
+                op: &str,
+                attrs: &str| {
+        let parent = parent
+            .map(|value| format!(r#""parentSpanId":"{value}","#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"span","traceId":"{trace}","spanId":"{span_id}",{parent}"name":"{name}","kind":0,"startTime":[100,0],"endTime":[101,0],"attributes":{{"gen_ai.operation.name":"{op}","gen_ai.conversation.id":"{session}"{attrs}}},"status":{{"code":0}},"resource":{{"attributes":{{"service.name":"github-copilot","service.version":"1.0.126-4"}}}},"instrumentationScope":{{"name":"github.copilot","version":"1.0.126-4"}}}}"#
+        )
+    };
+    let root_span = |session: &str, trace: &str, span_id: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            None,
+            "invoke_agent",
+            "invoke_agent",
+            r#","gen_ai.agent.invocation.root":true"#,
+        )
+    };
+    let chat_span = |session: &str, trace: &str, span_id: &str, parent: &str, response: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            Some(parent),
+            "chat model",
+            "chat",
+            &format!(
+                r#","gen_ai.response.id":"{response}","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":2"#
+            ),
+        )
+    };
+
+    let run_a = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+    let run_b = "run_01kbg8m2q4r6t8v9x0z2b4e0a2";
+    let hook = |source: &Path, run: &str, session: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_art"))
+            .current_dir(&root)
+            .env("ART_CONFIG", &config)
+            .args([
+                "--json",
+                "--data-repo",
+                data_repo.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "copilot",
+                "watch",
+                "--file",
+                source.to_str().unwrap(),
+                "--run",
+                run,
+                "--year-month",
+                "2026-12",
+                "--hook",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!(r#"{{"sessionId":"{session}"}}"#).as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let gen1 = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        root_span("session-none-a", "trace-na1", "span-na1-root"),
+        chat_span(
+            "session-none-a",
+            "trace-na1",
+            "span-na1-chat",
+            "span-na1-root",
+            "call-na1",
+        ),
+        chat_span(
+            "session-none-a",
+            "trace-na2",
+            "span-na2-chat",
+            "span-na2-root",
+            "call-na2",
+        ),
+        root_span("session-none-b", "trace-nb1", "span-nb1-root"),
+        chat_span(
+            "session-none-b",
+            "trace-nb1",
+            "span-nb1-chat",
+            "span-nb1-root",
+            "call-nb1",
+        ),
+        chat_span(
+            "session-none-b",
+            "trace-nb2",
+            "span-nb2-chat",
+            "span-nb2-root",
+            "call-nb2",
+        ),
+    );
+    fs::write(&source, &gen1).unwrap();
+    let first_a = hook(&source, run_a, "session-none-a");
+    assert!(first_a.status.success(), "{first_a:?}");
+    let first_b = hook(&source, run_b, "session-none-b");
+    assert!(first_b.status.success(), "{first_b:?}");
+
+    // The next generation names no session at all, and two anchors still
+    // hold pending evidence, so the watcher cannot narrow the candidate.
+    fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
+    fs::write(&source, "{}\n").unwrap();
+    let second = run_art(
+        &root,
+        &config,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            source.to_str().unwrap(),
+            "--run",
+            run_a,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ],
+    );
     assert_eq!(second.status.code(), Some(2), "{second:?}");
     let error = String::from_utf8_lossy(&second.stderr);
     assert!(
         error.contains("copilot_ambiguous_session"),
-        "two pending sessions must be reported as ambiguous, got {error}"
+        "two pending sessions with no narrowing evidence must be ambiguous, got {error}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn copilot_watcher_recovers_a_root_read_while_the_archive_was_unreadable() {
+    let root = temp_dir("rotate-unreadable-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let dir = root.join("otel");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("otel.jsonl");
+
+    let line = |trace: &str,
+                span_id: &str,
+                parent: Option<&str>,
+                name: &str,
+                op: &str,
+                attrs: &str| {
+        let parent = parent
+            .map(|value| format!(r#""parentSpanId":"{value}","#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"span","traceId":"{trace}","spanId":"{span_id}",{parent}"name":"{name}","kind":0,"startTime":[100,0],"endTime":[101,0],"attributes":{{"gen_ai.operation.name":"{op}","gen_ai.conversation.id":"session-unreadable-fixture"{attrs}}},"status":{{"code":0}},"resource":{{"attributes":{{"service.name":"github-copilot","service.version":"1.0.126-4"}}}},"instrumentationScope":{{"name":"github.copilot","version":"1.0.126-4"}}}}"#
+        )
+    };
+    let root_span = |trace: &str, span_id: &str| {
+        line(
+            trace,
+            span_id,
+            None,
+            "invoke_agent",
+            "invoke_agent",
+            r#","gen_ai.agent.invocation.root":true"#,
+        )
+    };
+    let chat_span = |trace: &str, span_id: &str, parent: &str, response: &str| {
+        line(
+            trace,
+            span_id,
+            Some(parent),
+            "chat model",
+            "chat",
+            &format!(
+                r#","gen_ai.response.id":"{response}","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":2"#
+            ),
+        )
+    };
+
+    let run = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+    let watch = |source: &Path, run: &str| {
+        let args = [
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            source.to_str().unwrap(),
+            "--run",
+            run,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ];
+        run_art(&root, &config, &args)
+    };
+
+    // G1: A complete, B's chat exported without its root.
+    let gen1 = format!(
+        "{}\n{}\n{}\n",
+        root_span("trace-u-a", "span-u-a-root"),
+        chat_span("trace-u-a", "span-u-a-chat", "span-u-a-root", "call-u-a"),
+        chat_span("trace-u-b", "span-u-b-chat", "span-u-b-root", "call-u-b"),
+    );
+    fs::write(&source, &gen1).unwrap();
+    let first = watch(&source, run);
+    assert!(first.status.success(), "{first:?}");
+
+    // G2: B's root plus a complete C, while G1's archive is unreadable.
+    fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
+    fs::rename(dir.join("otel.1.jsonl"), dir.join("hidden.1.jsonl")).unwrap();
+    let gen2 = format!(
+        "{}\n{}\n",
+        root_span("trace-u-b", "span-u-b-root"),
+        chat_span("trace-u-b", "span-u-c-chat", "span-u-b-root", "call-u-c"),
+    );
+    fs::write(&source, &gen2).unwrap();
+    let second = watch(&source, run);
+    assert!(second.status.success(), "{second:?}");
+
+    // G3: G1 is readable again, G2 is now an archive, and D is complete.
+    fs::rename(dir.join("hidden.1.jsonl"), dir.join("otel.1.jsonl")).unwrap();
+    fs::rename(&source, dir.join("otel.2.jsonl")).unwrap();
+    let gen3 = format!(
+        "{}\n{}\n",
+        root_span("trace-u-d", "span-u-d-root"),
+        chat_span("trace-u-d", "span-u-d-chat", "span-u-d-root", "call-u-d"),
+    );
+    fs::write(&source, &gen3).unwrap();
+    let third = watch(&source, run);
+    assert!(third.status.success(), "{third:?}");
+
+    let public = fs::read_to_string(
+        data_repo
+            .join("data/v1/repos/demo/runs/2026-12")
+            .join(format!("{run}.jsonl")),
+    )
+    .unwrap();
+    let requests = public
+        .lines()
+        .filter(|line| line.contains("\"event_type\":\"request_completed\""))
+        .count();
+    assert_eq!(
+        requests, 4,
+        "B's root, read while G1 was unreadable, must still close B"
     );
     let _ = fs::remove_dir_all(root);
 }
