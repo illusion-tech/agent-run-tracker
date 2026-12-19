@@ -4,8 +4,10 @@
 //! null. They identify a build for checks against a pinned release, such as
 //! the telemetry Skill's. They are self-reported and prove nothing against a
 //! modified source tree.
+use agent_run_tracker::pin::{LocalBuild, PinCheck, PinStatus};
 use serde::Serialize;
 
+use crate::i18n::Lang;
 use crate::{CliError, GlobalOpts};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -47,6 +49,16 @@ pub(super) fn build() -> BuildInfo {
 }
 
 impl BuildInfo {
+    /// The facts a pin is compared with.
+    pub(super) fn local(&self) -> LocalBuild {
+        LocalBuild {
+            version: self.version.to_owned(),
+            source: self.source.to_owned(),
+            commit: self.commit.map(str::to_owned),
+            dirty: self.dirty,
+        }
+    }
+
     /// The version and enough of its origin to tell builds apart:
     /// `0.8.0 (0fc14f4 2026-12-18)`, `0.8.0 (88cb9ef-dirty 2026-12-19)`,
     /// `0.8.0 (package)` or `0.8.0 (source unknown)`.
@@ -93,6 +105,56 @@ pub(super) fn execute(opts: &GlobalOpts) -> Result<(), CliError> {
         println!("{}", info.lines().join("\n"));
     }
     Ok(())
+}
+
+/// The first seven characters of a commit ID.
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+/// The result of a pin check in words.
+pub(super) fn pin_message(check: &PinCheck, lang: Lang) -> String {
+    let local = &check.local;
+    let revision = check.revision.as_deref().map(short).unwrap_or_default();
+    let reason = check.reason.as_deref().unwrap_or_default();
+    let install = check.install.as_deref().unwrap_or_default();
+    let Some(pinned) = &check.pinned else {
+        return match check.status {
+            PinStatus::Invalid => msg!(lang, "pin-invalid", revision = revision, reason = reason),
+            _ if reason == "no_file" => msg!(lang, "pin-absent-file", revision = revision),
+            _ => lang.text("pin-absent-revision"),
+        };
+    };
+    match (check.status, reason) {
+        (PinStatus::Matched, _) => msg!(lang, "pin-matched", pinned = pinned.version),
+        (PinStatus::Mismatched, "commit") => msg!(
+            lang,
+            "pin-commit",
+            local = local.version,
+            commit = local.commit.as_deref().map(short).unwrap_or_default(),
+            pinned = short(&pinned.commit),
+            install = install
+        ),
+        (PinStatus::Mismatched, "dirty") => msg!(
+            lang,
+            "pin-dirty",
+            pinned = pinned.version,
+            install = install
+        ),
+        (PinStatus::Mismatched, _) => msg!(
+            lang,
+            "pin-version",
+            local = local.version,
+            pinned = pinned.version,
+            install = install
+        ),
+        _ => msg!(
+            lang,
+            "pin-unconfirmed",
+            local = local.version,
+            install = install
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -162,5 +224,61 @@ mod tests {
         assert_eq!(info.commit.is_some(), info.commit_date.is_some());
         assert_eq!(info.commit.is_some(), info.dirty.is_some());
         assert!(!info.profile.is_empty() && !info.target.is_empty());
+    }
+
+    #[test]
+    fn every_pin_result_has_its_own_message() {
+        use agent_run_tracker::pin::{Pin, compare};
+        let pin = Pin {
+            version: "0.8.0".to_owned(),
+            commit: COMMIT.to_owned(),
+        };
+        let build = |version: &str, source: &str, commit: Option<&str>, dirty| LocalBuild {
+            version: version.to_owned(),
+            source: source.to_owned(),
+            commit: commit.map(str::to_owned),
+            dirty,
+        };
+        let other = "1".repeat(64);
+        let checks = [
+            compare(
+                &pin,
+                &build("0.8.0", "git", Some(COMMIT), Some(false)),
+                None,
+            ),
+            compare(&pin, &build("0.9.0", "package", None, None), None),
+            compare(
+                &pin,
+                &build("0.8.0", "git", Some(&other), Some(false)),
+                None,
+            ),
+            compare(&pin, &build("0.8.0", "git", Some(COMMIT), Some(true)), None),
+            compare(&pin, &build("0.8.0", "unknown", None, None), None),
+        ];
+        let absent = |reason: &str| PinCheck {
+            status: PinStatus::Absent,
+            reason: Some(reason.to_owned()),
+            revision: Some(COMMIT.to_owned()),
+            pinned: None,
+            local: build("0.8.0", "package", None, None),
+            install: None,
+        };
+        let mut invalid = absent("duplicate field `version`");
+        invalid.status = PinStatus::Invalid;
+        let others = [absent("no_file"), absent("no_revision"), invalid];
+        for lang in [Lang::En, Lang::Zh] {
+            let texts: Vec<String> = checks
+                .iter()
+                .chain(&others)
+                .map(|check| pin_message(check, lang))
+                .collect();
+            let mut unique = texts.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), texts.len(), "{texts:#?}");
+            assert!(texts[1].contains("0.9.0") && texts[1].contains("--version 0.8.0"));
+            assert!(texts[2].contains("1111111") && texts[2].contains("0fc14f4"));
+            assert!(texts[5].contains("0fc14f4") && texts[7].contains("duplicate field"));
+        }
     }
 }

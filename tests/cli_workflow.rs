@@ -26,6 +26,8 @@ mod inspect;
 mod locate;
 #[path = "cli_workflow/opencode.rs"]
 mod opencode;
+#[path = "cli_workflow/pin.rs"]
+mod pin;
 #[path = "cli_workflow/pr_rework.rs"]
 mod pr_rework;
 #[path = "cli_workflow/preflight.rs"]

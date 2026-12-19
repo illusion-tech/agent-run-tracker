@@ -24,6 +24,16 @@ rebuild, the release notes of the version that made it state the steps.
 No release is asked to keep reading or writing the format of the release
 before it.
 
+## The pinned release is checked, not enforced
+
+A data repository pins the release that its CI checks with
+([Pinned release](cli-design.md#pinned-release)). `art report doctor`,
+`art run start` and `art publish` report a build that differs from it and
+run anyway. CI checks published files with the pinned release, and
+records cannot be rewritten once written, so a refused publication would
+only keep them on the local disk. Moving the pin to a new release is a
+change to the data repository, reviewed like any other.
+
 ## Harness formats are read at their named generations
 
 An adapter reads the engine range its source page names and refuses what

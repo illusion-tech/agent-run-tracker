@@ -29,6 +29,7 @@ label-pricelist = Pricelist
 label-pricelist-mismatch = Pricelist mismatch
 label-pricing-gaps = Pricing gaps
 label-registry = Registry
+label-art-pin = ART pin
 label-unpriced-models = Unpriced models
 label-missing-timestamp = Missing timestamp
 label-before-pricelist = Before pricelist

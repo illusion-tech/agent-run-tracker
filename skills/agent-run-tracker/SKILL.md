@@ -62,6 +62,11 @@ pinned version and one of the following:
   `agent-run-tracker v<VERSION>:` without a local path. A local
   `cargo package` also produces a `package` build.
 
+Releases after 0.8.0 also compare themselves with the data repository's
+`art-version.json`: `art --json report doctor` reports the result as
+`art_pin`, and `art run start` and `art publish` report a mismatch. A
+`matched` `package` build still needs the evidence above.
+
 These values are self-reported: they expose a mistaken local build, not a
 deliberately modified one. `art 0.8.0` prints only its version, which a
 development build can share, so only the `cargo install --list` evidence

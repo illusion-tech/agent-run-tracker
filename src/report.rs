@@ -544,11 +544,14 @@ impl Text {
         let before_pl = d.unpriced_before_pricelist_requests;
         let missing_rate = d.unpriced_missing_rate_requests;
         let incomplete_usage = d.unpriced_incomplete_usage_requests;
+        let pin = d.art_pin.as_ref();
+        let pin_notice = pin.is_some_and(|check| check.needs_notice());
         let total = gaps
             + commits
             + prs
             + models
             + unpriced_models
+            + usize::from(pin_notice)
             + usize::from(missing_ts > 0)
             + usize::from(before_pl > 0)
             + usize::from(missing_rate > 0)
@@ -587,6 +590,15 @@ impl Text {
             if let Some(version) = &d.pricelist_version {
                 self.row("Pricelist", field(version));
             }
+            if let Some(check) = pin {
+                let text = crate::version::pin_message(check, self.lang);
+                let text = if pin_notice {
+                    self.paint(WARN, text)
+                } else {
+                    text
+                };
+                self.row("ART pin", text);
+            }
         } else {
             let pl = d.pricelist_version.as_deref().unwrap_or("none");
             self.row(
@@ -596,6 +608,24 @@ impl Text {
                     field(&d.registry_version)
                 ),
             );
+            if let Some(check) = pin {
+                let mut value = format!("status={}", check.status.as_str());
+                if let Some(reason) = &check.reason {
+                    value.push_str(&format!(" reason={}", field(reason)));
+                }
+                value.push_str(&format!(" local={}", field(&check.local.version)));
+                if let Some(pinned) = &check.pinned {
+                    value.push_str(&format!(" pinned={}", pinned.version));
+                }
+                if let Some(revision) = &check.revision {
+                    let revision = revision.get(..12).unwrap_or(revision);
+                    value.push_str(&format!(" revision={revision}"));
+                }
+                if let Some(install) = &check.install {
+                    value.push_str(&format!(" install={}", field(install)));
+                }
+                self.row("Pin", value);
+            }
         }
         if gaps > 0 {
             let rows = select::examples(

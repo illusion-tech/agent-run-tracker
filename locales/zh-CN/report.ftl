@@ -29,6 +29,7 @@ label-pricelist = 价格表
 label-pricelist-mismatch = 价格条目不一致
 label-pricing-gaps = 定价缺口
 label-registry = 注册表
+label-art-pin = ART 锁定版本
 label-unpriced-models = 无单价模型
 label-missing-timestamp = 缺时间戳请求
 label-before-pricelist = 早于生效日请求

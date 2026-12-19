@@ -47,6 +47,7 @@ use agent_run_tracker::git_sync::{
 };
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
+use agent_run_tracker::pin::{self, PinCheck};
 use agent_run_tracker::publish::{
     FileStatus, GhCli, MergeMethod, PublishError, Report as PublishReport,
     Request as PublishRequest, Unit, Via, publish,
@@ -1333,12 +1334,18 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
                 dry_run,
             };
             let report = publish(&request, &mut GhCli)?;
+            // CI checks the files with the release pinned where they land.
+            let pin = pin_check(&data_repo, &report.base);
             if opts.json {
                 let mut value = serde_json::to_value(&report)
                     .map_err(|err| format!("序列化发布结果失败: {err}"))?;
                 value["ok"] = json!(true);
+                if pin.needs_notice() {
+                    value["art_pin"] = json!(pin);
+                }
                 println!("{value}");
             } else if !opts.quiet {
+                print_pin_notice(&pin, lang);
                 render_publish(&report, lang);
             }
             Ok(())
@@ -1630,21 +1637,24 @@ fn handle_run(
                 repo,
                 data_repo,
             };
+            let pin = pin_check(&active.data_repo, pin::REMOTE_HEAD);
             let (jsonl_path, ctx_path) = persist_run_start(cli, &worktree, &active, &events)?;
 
             if cli.json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "run_id": run_id,
-                        "task_ids": tasks,
-                        "base_oid": base_oid,
-                        "jsonl_path": jsonl_path,
-                        "trailer": format!("Agent-Run: {run_id}"),
-                    })
-                );
+                let mut value = json!({
+                    "ok": true,
+                    "run_id": run_id,
+                    "task_ids": tasks,
+                    "base_oid": base_oid,
+                    "jsonl_path": jsonl_path,
+                    "trailer": format!("Agent-Run: {run_id}"),
+                });
+                if pin.needs_notice() {
+                    value["art_pin"] = json!(pin);
+                }
+                println!("{value}");
             } else if !cli.quiet {
+                print_pin_notice(&pin, cli.lang);
                 println!("{}", msg!(cli.lang, "started", run = run_id));
                 for task in &tasks {
                     cli.lang.field("task", 9, task);
@@ -3395,9 +3405,24 @@ fn handle_report(
 
         ReportCommand::Doctor { db } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let doctor = store.doctor_report()?;
+            let mut doctor = store.doctor_report()?;
+            doctor.art_pin = Some(pin_check(&data_repo, pin::REMOTE_HEAD));
             output.print(&doctor, report::Text::doctor)
         }
+    }
+}
+
+/// This build compared with the release that the data root `root` pins at
+/// `rev` (#138). It only reports: no command is refused for it.
+fn pin_check(root: &Path, rev: &str) -> PinCheck {
+    pin::check(root, rev, &version::build().local())
+}
+
+/// Tells the user about a pin this build does not match, on stderr.
+fn print_pin_notice(check: &PinCheck, lang: Lang) {
+    if check.needs_notice() {
+        let notice = version::pin_message(check, lang);
+        eprintln!("{}", msg!(lang, "notice", notice = notice));
     }
 }
 
