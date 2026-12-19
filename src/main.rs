@@ -3264,21 +3264,35 @@ fn watch_copilot_otel(
         let current_parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
 
         // The session this round serves. A hook names it; otherwise the
-        // current file or, when the current generation carries only a late
-        // root, the one session the pending archives can still resolve.
+        // current file, or — only when the current generation names no
+        // session at all — the one session the pending archives can resolve.
+        // A current generation that names several sessions is an error, not
+        // a fallback: silently switching to an archived session would drop
+        // the spans that are actually present.
         let session_id = match &hook_session {
             Some(session) => session.clone(),
-            None => match current_parsed.unique_source_session() {
-                Ok(session) => session,
-                Err(_) => pending_session(&state, &canonical, &generation)
-                    .map_err(CliError::Validation)?
-                    .ok_or_else(|| {
-                        CliError::Validation(
-                            "OTel 文件没有可识别的 source session，归档也无待恢复证据 (copilot_missing_chat)"
-                                .into(),
-                        )
-                    })?,
-            },
+            None => {
+                let current = current_parsed.source_sessions();
+                match current.len() {
+                    1 => current
+                        .into_iter()
+                        .next()
+                        .expect("the preceding check proves one session"),
+                    0 => pending_session(&state, &canonical, &generation, &target.id)
+                        .map_err(CliError::Validation)?
+                        .ok_or_else(|| {
+                            CliError::Validation(
+                                "OTel 文件没有可识别的 source session，归档也无待恢复证据 (copilot_missing_chat)"
+                                    .into(),
+                            )
+                        })?,
+                    many => {
+                        return Err(CliError::Validation(format!(
+                            "当前 Copilot OTel 代含 {many} 个 source session，一次只导入一个 (copilot_multiple_source_sessions)"
+                        )));
+                    }
+                }
+            }
         };
         let anchor = PublicAnchor::derive(COPILOT_SESSION, &session_id).to_string();
 
@@ -3424,16 +3438,18 @@ fn watch_copilot_otel(
         new_entries.extend(unreadable.iter().cloned());
         // A generation read while another archive was still unreadable may
         // itself hold a root that pairs with the unreadable chat. Keep that
-        // generation as recovery evidence too, or a later rotation would
-        // strand the pair on disk with no record that it was ever needed.
+        // generation from its very start, so no earlier root is cut off by a
+        // later pending entry of the same generation.
         if !unreadable.is_empty()
             && let Some(current) = generation.as_deref()
-            && !new_entries.iter().any(|entry| entry.is_in(current))
         {
-            new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
-                generation: current.to_owned(),
-                offset: 0,
-            });
+            match new_entries.iter_mut().find(|entry| entry.is_in(current)) {
+                Some(entry) => entry.offset = 0,
+                None => new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: current.to_owned(),
+                    offset: 0,
+                }),
+            }
         }
         // One entry per generation, oldest first.
         let mut unique: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
@@ -3470,11 +3486,16 @@ fn watch_copilot_otel(
 }
 
 /// The session whose archived evidence is still pending, when the current
-/// generation has no chat span of its own.
+/// generation names no session at all.
 ///
 /// A long invocation exports its chat spans first and its root only at the
 /// end, so a generation that holds only the late root still belongs to the
 /// session the archive is waiting for.
+///
+/// A candidate is considered only while it is still bound to `target_run`;
+/// an anchor that another Run already owns is excluded before the ambiguity
+/// check, because importing it here would fail that Run's ownership check
+/// anyway.
 ///
 /// A candidate is business-unique only when exactly one pending anchor has
 /// exactly one session in exactly one readable archive. Anything else —
@@ -3489,6 +3510,7 @@ fn pending_session(
     state: &agent_run_tracker::copilot::watch::WatchState,
     canonical: &Path,
     generation: &Option<String>,
+    target_run: &str,
 ) -> Result<Option<String>, String> {
     let current = generation.as_deref().unwrap_or_default();
     let mut candidates: BTreeSet<String> = BTreeSet::new();
@@ -3496,6 +3518,13 @@ fn pending_session(
         let Ok(anchor) = PublicAnchor::parse(anchor) else {
             continue;
         };
+        if state
+            .bindings
+            .get(anchor.as_str())
+            .is_some_and(|owner| owner != target_run)
+        {
+            continue;
+        }
         let mut found: BTreeSet<String> = BTreeSet::new();
         for pending in entries.iter().filter(|entry| !entry.is_in(current)) {
             let Some(archive) = rotated_source(canonical, &pending.generation) else {
