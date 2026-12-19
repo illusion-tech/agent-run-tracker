@@ -192,6 +192,7 @@ help-sync-pr = 对齐最终入队 PR 提交序列与合入 main 后的提交序�
 help-sync-rebuild = 删除并从 JSONL 全量幂等重建本地 SQLite 索引缓存。
 help-sync-task = 记录无 PR 的纯调研/评审 Task 闭环状态到 tasks/<bucket>/task-<n>.json。
 help-validate = 校验公开 JSONL 数据仓的 Schema、文件名一致性、脱敏红线与幂等键唯一性。
+help-version = 报告本次构建的版本、提交与来源，用于核对是否为锁定的版本。
 inspect-safety = 请先核对日志访问权限和工作项区间。活动日志不要加 --finalize。
 options = 选项
 usage = 用法

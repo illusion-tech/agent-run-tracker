@@ -192,6 +192,7 @@ help-sync-pr = Match the final queued PR commits to main and write prs/<bucket>/
 help-sync-rebuild = Rebuild the local SQLite cache from JSONL.
 help-sync-task = Record closure for a work item without a PR in tasks/<bucket>/task-<n>.json.
 help-validate = Check record formats, paths, redaction and unique event identities.
+help-version = Report the version, commit and source of this build, to check it against a pinned release.
 inspect-safety = Verify log access and work item boundaries first. Never use --finalize on an active log.
 options = Options
 usage = Usage

@@ -16,6 +16,7 @@ mod registry;
 mod report;
 mod run_end;
 mod run_restore;
+mod version;
 
 use std::borrow::Cow;
 use std::env;
@@ -146,7 +147,7 @@ impl From<WriteError> for CliError {
 }
 
 #[derive(Parser)]
-#[command(name = "art", version)]
+#[command(name = "art", version = version::build().short())]
 struct Cli {
     // clap embeds these descriptions, group summaries and leaf descriptions
     // in the JSON error for a missing subcommand. Keep that metadata stable
@@ -270,6 +271,9 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// 报告本次构建的版本、提交与来源，用于核对是否为锁定的版本。
+    Version,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1199,6 +1203,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
     let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
     let cfg = match &cli.command {
         Commands::Registry { .. }
+        | Commands::Version
         | Commands::Ingest {
             action:
                 IngestCommand::Capabilities { .. }
@@ -1261,6 +1266,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         }
 
         Commands::Registry { action } => registry::execute(action, &opts),
+        Commands::Version => version::execute(&opts),
         Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
         Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),

@@ -1,7 +1,8 @@
 # `art` CLI Design
 
-This reference describes the CLI in this checkout. Builds reporting the same
-version may differ, so check the installed revision. For a portable workflow, see the
+This reference describes the CLI in this checkout. Builds of the same version
+may differ: [`art version`](#build-origin) reports the commit a build comes
+from. For a portable workflow, see the
 [Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
 
 > **Contract Boundary**: The normative telemetry data contract (event schema, Run ID format, token normalization, deduplication semantics, and public redaction redlines) is currently maintained upstream in [`illusion-tech/laneflow` `docs/design/agent-run-telemetry.md`](https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md). This document covers the `art` CLI product design and avoids duplicating the upstream contract.
@@ -359,7 +360,7 @@ or if events were split across files. Never edit the pointer to bypass a check.
 
 | Reference | Commands and options |
 | --- | --- |
-| [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate` |
+| [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `clear-ended`, `restore`, `list` |
 | [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `antigravity`, `mcode`, `zcode`, `opencode` |
@@ -378,6 +379,54 @@ or if events were split across files. Never edit the pointer to bypass a check.
   - Work item link files retain every normalized claim, decision and revocation held by the base. Loss or replacement of a fact fails with `link_record_rewritten`. For an in-repository task archive, Git must still track the file at its original path and the task directory must still reach that archive. Removing the file or detaching its entry fails with `record_file_removed`.
   - The working tree is compared through the index, as `git diff-index` does, so a check before committing sees what would be committed: a file left on disk but no longer tracked counts as removed. The baseline content is read as a checkout writes it (`git cat-file --filters`), so content filters apply to both sides. Line ends are compared as records are read: the CR before an LF belongs to no record, so a file that the writer extends with LF after a CRLF checkout, or whose line ends Git converted, still holds its records, while a changed or removed record fails in either line end. Only regular files whose names end in `.jsonl` or `.json` are held, as the full validation reads only those.
   - Violations are listed with the errors of the full validation and fail with exit code `2`; `--json` adds `base`, the full object name of the commit. A revision that names no commit, a data root outside a Git working tree or a Git failure is a runtime error with exit code `1`, never a pass. Data repository CI passes the base commit of the pull request or merge group.
+- `art version` — reports the version, commit and source of this build; see [Build origin](#build-origin).
+
+#### Build origin
+
+`art --version` prints `art <VERSION> (<ORIGIN>)`, where the origin is one of:
+
+- `0fc14f4 2026-12-18`: a build of that commit, with the UTC date of its
+  committer time;
+- `88cb9ef-dirty 2026-12-19`: a build of that commit whose build inputs
+  differ from it;
+- `crates.io`: a build of a package, such as the one crates.io publishes;
+- `source unknown`: neither could be established.
+
+`art version` prints that line followed by `key: value` lines, and
+`art --json version` prints one object with the same fields:
+
+| Field | Value |
+| --- | --- |
+| `version` | Version of the `agent-run-tracker` package. |
+| `commit` | Full ID of the commit the build comes from, or `null`. |
+| `commit_date` | UTC date (`YYYY-MM-DD`) of that commit's committer time, or `null`. |
+| `dirty` | Whether a tracked build input differs from that commit, or `null`. |
+| `source` | `git`, `crates_io` or `unknown`. |
+| `profile` | Cargo profile of the build, such as `release` or `debug`. |
+| `target` | Target triple of the build. |
+| `rustc` | `rustc -V` of the compiler, or `null`. |
+| `registry_version` | Version of the embedded registries. |
+
+`build.rs` records these values:
+
+- A package root that holds `Cargo.toml.orig`, which `cargo package` writes,
+  is `crates_io`, and Git is not consulted. Otherwise a `Cargo.toml` that a
+  Git working tree tracks is `git` once the commit, its date and the status
+  could all be read; anything else is `unknown`. `commit`, `commit_date`
+  and `dirty` are `null` unless `source` is `git`.
+- Only the git command line reads the repository, since this repository
+  uses SHA-256 object IDs.
+- The build inputs are `build.rs`, `Cargo.toml`, `Cargo.lock`,
+  `rust-toolchain.toml`, `src/`, `locales/` and `registry/`. `dirty` counts
+  their staged and unstaged changes against the commit and ignores
+  untracked files. A change to an input, or a commit that moves `HEAD`,
+  builds the binary again; other files, such as documentation and tests,
+  neither rebuild it nor make it dirty.
+
+The values are self-reported. They tell a mistaken local build from a
+pinned release; a modified source tree can still report anything. The
+command needs no configuration, data repository or network, and the display
+language changes neither form.
 
 ### Run Lifecycle (`art run`)
 

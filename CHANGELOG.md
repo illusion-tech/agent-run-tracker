@@ -7,6 +7,16 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Build origin** (#137). `art --version` now tells builds of the same
+  version apart. After the version it prints the commit and its UTC date,
+  such as `(0fc14f4 2026-12-18)`, adds `-dirty` when a build input differs
+  from that commit, and prints `(crates.io)` for a crates.io package or
+  `(source unknown)` otherwise. `art version` lists the details, and
+  `art --json version` returns them as `version`, `commit`, `commit_date`,
+  `dirty`, `source`, `profile`, `target`, `rustc` and `registry_version`.
+  The values are self-reported, and they identify a mistaken local build.
+  They do not prove provenance. Scripts that compare the whole
+  `art --version` line with `art <VERSION>` need to match its prefix instead.
 - **Model registry**. The [models.dev](https://models.dev/models.json?type=all)
   snapshot adds 20 IDs, bringing the total to 736. It includes
   `google/gemini-helium`, which Antigravity reports as `gemini-helium-high`
