@@ -64,8 +64,10 @@ pinned version and one of the following:
 
 Releases after 0.8.0 also compare themselves with the data repository's
 `art-version.json`: `art --json report doctor` reports the result as
-`art_pin`, and `art run start` and `art publish` report a mismatch. A
-`matched` `package` build still needs the evidence above.
+`art_pin`, and `art run start` and `art publish` report a mismatch. For a
+`package` build, `matched` means that Cargo's install record, which
+`cargo install --list` reads, shows the running executable as installed
+from crates.io.
 
 These values are self-reported: they expose a mistaken local build, not a
 deliberately modified one. `art 0.8.0` prints only its version, which a

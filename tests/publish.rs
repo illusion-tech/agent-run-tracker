@@ -9,9 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use agent_run_tracker::pin::{LocalBuild, PinCheck, PinStatus};
 use agent_run_tracker::publish::{
-    FileKind, FileStatus, Forge, MergeMethod, MergeState, PublishError, PullRequest, Report,
-    Request, Unit, Via, publish,
+    FileKind, FileStatus, Forge, MergeMethod, MergeState, PinWatch, PublishError, PullRequest,
+    Report, Request, Unit, Via, publish, publish_watched,
 };
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -936,6 +937,79 @@ fn records_only_on_the_branch_of_the_unit_stop_the_publication() {
         error.contains(&format!("{other}.jsonl")) && error.contains("(unit_branch_ahead)"),
         "{error}"
     );
+}
+
+/// The release that the baseline pins is compared before anything is
+/// pushed, and a failure after the push still reports the result.
+#[test]
+fn the_pinned_release_is_checked_before_the_push() {
+    let repo = Repo::new("publish-pin");
+    let commit = "0fc14f4f08566b9cb2ec466fd1ae0a1020ec7a9541f0098b4c5b471e6783f98f";
+    fs::write(
+        repo.data.join("art-version.json"),
+        format!(r#"{{"schema_version": 1, "version": "0.0.1", "commit": "{commit}"}}"#),
+    )
+    .unwrap();
+    git(&repo.data, &["add", "art-version.json"]);
+    git(&repo.data, &["commit", "--quiet", "-m", "pin"]);
+    git(&repo.data, &["push", "--quiet", "origin", "main"]);
+    let base = git(&repo.data, &["rev-parse", "HEAD"]).trim().to_owned();
+    repo.ended_run(1, &[1]);
+    repo.ended_run(2, &[2]);
+
+    let local = |version: &str| LocalBuild {
+        version: version.to_owned(),
+        source: "git".to_owned(),
+        commit: Some(commit.to_owned()),
+        dirty: Some(false),
+        cargo_install: None,
+    };
+    let seen = std::cell::RefCell::new(Vec::new());
+    let notify = |check: &PinCheck| {
+        let pushed = git(&repo.remote, &["branch", "--list", "art/demo/*"]);
+        seen.borrow_mut()
+            .push((check.status, pushed.trim().to_owned()));
+    };
+
+    // Opening the pull request fails after the push.
+    let other = local("0.8.0");
+    let mut forge = FakeForge {
+        create_failure: Some(CreateFailure::Refused),
+        ..FakeForge::default()
+    };
+    let watch = PinWatch {
+        local: &other,
+        notify: &notify,
+    };
+    let result = publish_watched(
+        &repo.request(Unit::Task(task(1)), Via::Pr),
+        &mut forge,
+        Some(watch),
+    );
+    let (_, report) = failed_after_push(result);
+    assert!(report.published);
+    assert_eq!(seen.take(), [(PinStatus::Mismatched, String::new())]);
+    let pin = report.art_pin.unwrap();
+    assert_eq!(
+        (pin.status, pin.reason.as_deref()),
+        (PinStatus::Mismatched, Some("version"))
+    );
+    assert_eq!(pin.revision.as_deref(), Some(base.as_str()));
+
+    // The pinned release is told to the watcher and left out of the report.
+    let pinned = local("0.0.1");
+    let watch = PinWatch {
+        local: &pinned,
+        notify: &notify,
+    };
+    let report = publish_watched(
+        &repo.request(Unit::Task(task(2)), Via::Push),
+        &mut FakeForge::default(),
+        Some(watch),
+    )
+    .unwrap();
+    assert!(report.published && report.art_pin.is_none());
+    assert_eq!(seen.take().len(), 1);
 }
 
 /// A failure after the push keeps what was done: the branch, the commit

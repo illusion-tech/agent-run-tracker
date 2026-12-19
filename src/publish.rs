@@ -27,6 +27,7 @@ use serde_json::Value;
 
 use crate::baseline::{check_against_base, extends, git, git_text, records};
 use crate::layout::{ReadLayout, is_pr_source, repo_sources, repos_dir};
+use crate::pin::{self, LocalBuild, PinCheck};
 use crate::run_id::validate_run_id;
 use crate::validate::validate_data_repo;
 use crate::work_item::{Datasets, parse_work_item, work_item_violation};
@@ -214,6 +215,18 @@ pub struct Report {
     /// the branch has an open pull request is not known.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pull_request_unknown: bool,
+    /// The build compared with the release pinned at `base`, when the user
+    /// should see the result ([`PinWatch`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub art_pin: Option<PinCheck>,
+}
+
+/// Compares a build with the release that the baseline pins, once the
+/// baseline is fixed and before anything is pushed. It only reports.
+pub struct PinWatch<'a> {
+    pub local: &'a LocalBuild,
+    /// Called with every result, before the publication writes anything.
+    pub notify: &'a dyn Fn(&PinCheck),
 }
 
 impl Report {
@@ -272,6 +285,16 @@ struct Repo {
 /// or of the request; runtime errors come from Git, the forge or the disk.
 /// An error after the push carries the report of what was done.
 pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, PublishError> {
+    publish_watched(request, forge, None)
+}
+
+/// [`publish`], comparing the build in `watch` with the release that the
+/// baseline pins before anything is pushed.
+pub fn publish_watched(
+    request: &Request<'_>,
+    forge: &mut dyn Forge,
+    watch: Option<PinWatch<'_>>,
+) -> Result<Report, PublishError> {
     let runtime = WriteError::Runtime;
     if request.auto_merge && request.via != Via::Pr {
         return Err(WriteError::Validation("--auto-merge 只用于 --via pr".to_owned()).into());
@@ -343,6 +366,14 @@ pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, P
         };
         (base, None, lease)
     };
+    // CI checks the files with the release pinned where they land.
+    let art_pin = watch
+        .map(|watch| {
+            let check = pin::check(request.root, &base, watch.local);
+            (watch.notify)(&check);
+            check
+        })
+        .filter(PinCheck::needs_notice);
 
     let selected = select(request.root, &repo, request.dataset, &request.unit)?;
     let mut files = Vec::with_capacity(selected.len());
@@ -401,6 +432,7 @@ pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, P
         commit: None,
         pull_request: None,
         pull_request_unknown: false,
+        art_pin,
     };
     if request.dry_run || !report.has_changes() {
         return Ok(report);
