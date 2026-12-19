@@ -20,15 +20,18 @@ This repository uses a single source of truth for agent contributor guidance.
 
 ## Telemetry Opt-In Check
 
-Before starting substantive work for an Issue or PR, check the shared local Git switch (stored in `<git-common-dir>/config`, never committed):
+Before starting substantive work for an Issue or PR, read **only** this repository's shared local Git config (never global or system scopes, which must not count as opt-in for this repository):
 
 ```sh
-git config --bool --get art.telemetry.enabled
+git config --local --bool --get art.telemetry.enabled
 ```
+
+(If `extensions.worktreeConfig` is enabled, read and write `<git-common-dir>/config` via `--file` instead of `--local` so linked worktrees share the same consent.)
 
 - `true`: read and follow `.agents/skills/art-telemetry/SKILL.md`.
 - unset (exit code `1`): explain what `art` collects, its privacy boundaries, and persistence, and ask the developer before enabling or initializing.
 - `false`: skip telemetry silently.
+- invalid value or config error (any other non-zero exit code): report the error, do not overwrite the setting, skip telemetry, and continue the primary task.
 
 ## Hard Boundaries
 

@@ -20,7 +20,8 @@ Use this skill when creating Issues, writing commits, opening PRs, addressing re
 Use Conventional Commits (e.g., `feat(pricing): ...`, `fix(store): ...`, `docs(governance): ...`).
 
 - Do **not** use `Co-authored-by` or `Made-with:` for AI tools or models (human co-authors remain allowed above `Refs:`).
-- When an AI agent participates, append a paired `Harness:` and `Model:` trailer using exact registered canonical IDs, verified offline with the installed `art` CLI:
+- `art --json registry check` verifies **only** that two strings are exact registered canonical IDs; it does **not** prove which harness or model actually ran in the session.
+- Append paired `Harness:` and `Model:` trailers **only** when both actual session identities are independently evidenced **and** pass `registry check`:
 
 ```sh
 art --json registry check --harness <publisher/product/surface> --model <lab/model>
@@ -37,7 +38,8 @@ Agent-Run: <optional: run_<26-char lowercase Crockford Base32 ULID>>
 Refs: #<issue>
 ```
 
-- `Agent-Run:` is optional and used only when `art.telemetry.enabled` is `true` (see `.agents/skills/art-telemetry/SKILL.md`).
+- If either actual identity is unavailable/uncertain or an observed model is not yet in the released registry, **omit the entire `Harness:` / `Model:` pair** (and omit `Agent-Run:` from the commit trailer rather than inventing a `Model:`). Never substitute a nearby brand, UI label, family name, or directory name; record which field was unknown or unregistered in the PR description/receipt instead.
+- `Agent-Run:` is optional and used only when the commit genuinely belongs to a Run and local `art.telemetry.enabled` is `true` (see `.agents/skills/art-telemetry/SKILL.md`).
 - Never record volatile aggregates (tokens, latency, cost, or `Effort:`) in commit messages.
 
 ## Compatibility and Synchronization

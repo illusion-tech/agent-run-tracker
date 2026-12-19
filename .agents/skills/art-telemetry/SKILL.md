@@ -16,36 +16,45 @@ Target dataset: `agent-run-tracker` (`gh:illusion-tech/agent-run-tracker`) on `i
 
 ## 1. Local Switch (`art.telemetry.enabled`)
 
-Before starting substantive work for an Issue or PR, read the shared local switch in `<git-common-dir>/config`:
+Before starting substantive work for an Issue or PR, read **only** this repository's shared local config (never global or system scopes—a global `true` must not opt this repository in):
 
 ```sh
-git config --bool --get art.telemetry.enabled
+git config --local --bool --get art.telemetry.enabled
 ```
+
+If `extensions.worktreeConfig` is enabled, read and write `<git-common-dir>/config` via `--file` instead of `--local` so linked worktrees share one setting.
 
 | Result | Action |
 | :--- | :--- |
 | `true` | Verify dogfooding prerequisites (§2), then record the Run (§3). |
 | `false` | Skip telemetry silently; do not prompt, read logs, or write records. |
-| unset (exit `1`) | Explain purpose, privacy boundaries (redacted metadata only, no prompts/paths/actual bills), and persistence (`git config art.telemetry.enabled`), then ask the developer. In unattended mode, skip without setting `false`. |
+| unset (exit `1`) | Explain purpose, privacy boundaries (redacted metadata only, no prompts/paths/actual bills), and persistence (`git config --local art.telemetry.enabled`), then ask the developer. In unattended mode, skip without setting `false`. |
+| invalid / error (other non-zero exit) | Report the config error, leave the config untouched, skip telemetry, and continue the primary task. |
 
-Publishing preference is stored in `git config art.telemetry.publish`:
+Read the publishing preference with the same `--local` (or common-dir `--file`) scope:
+
+```sh
+git config --local --get art.telemetry.publish
+```
 
 | Value | Meaning |
 | :--- | :--- |
-| `pr` | Public data repo: `art publish --via pr --auto-merge` after previewing. |
-| `push` | Private data repo: `art publish --via push` after previewing. |
+| `pr` | Public data repo: preview and publish with `--via pr`. Enabling `--auto-merge` requires separate explicit authorization (§3.6). |
+| `push` | Private data repo: preview and publish with `--via push`. |
 | `local` | Keep records locally; do not call `art publish`. |
+| unset (exit `1`) | Stop before publishing and ask the developer which mode to configure locally. |
+| invalid / error | Do not publish; report the config error and continue the primary task. |
 
 ## 2. Dogfooding Red Lines
 
-1. **Always use the released `art` binary matching the data repository's CI pin** (check `art --version` and compare with `.github/workflows/validate.yml` in the data repository). **Never** write to or validate a shared data repository using an unreleased dev build under `target/` from the branch being developed.
+1. **Verify trusted release provenance before use.** Follow `skills/agent-run-tracker/SKILL.md#check-or-install-the-cli` for installing a reviewed release matching the data repository's CI pin (`.github/workflows/validate.yml`). Confirm the executable actually resolved on `PATH` (e.g., `Get-Command art` or `which art`) points to that trusted release install—`art --version` alone cannot distinguish a published release from a same-version development build, even outside `target/`. If provenance cannot be confirmed, skip recording.
 2. **Always pass `--repo agent-run-tracker --data-repo "$data"` explicitly** on every command that accepts them. Do not rely on global `~/.config/art/config.json` defaults, which may point at another project (such as `laneflow`).
 3. **Inspect `<git-dir>/art/active-run.json` read-only before every `run status` call.** Only run `art --json run status` when no pointer exists or its `data_repo` and `repo` match the approved `$data` and `agent-run-tracker`.
 4. **Never copy local absolute paths** into Issues, PRs, commits, or published records.
 
 ## 3. Run Lifecycle
 
-1. **Start**: Check `art --json ingest capabilities --harness "$harness"` (if `supported: false` and `sources` is empty, see §4.1). Verify `run status` returns `active: null`, then start:
+1. **Start**: Check `art --json ingest capabilities --harness "$harness"` (if the trusted release binary returns `supported: false` and empty `sources`, follow §4.1). Verify `run status` returns `active: null`, then start:
 
    ```sh
    art --json --repo agent-run-tracker --data-repo "$data" run start \
@@ -55,34 +64,41 @@ Publishing preference is stored in `git config art.telemetry.publish`:
    ```
 
    Record the returned `run_id` and save the session's starting position (step/ordinal/timestamp) locally before any log import.
-2. **Commit**: Place `Agent-Run: <run_id>` immediately after `Model:` and before `Refs: #<issue>`, then link the verified commit OID:
+2. **Commit**: Place `Agent-Run: <run_id>` immediately after `Model:` and before `Refs: #<issue>` only when both `Harness:` and `Model:` are independently evidenced and registered (see `.agents/skills/art-governance/SKILL.md`). For **every** commit carrying this Run's trailer, verify the OID and pass `--oid` explicitly—omitting `--oid` falls back to `HEAD` and misses earlier rewritten commits after a multi-commit rebase:
 
    ```sh
-   art --json --repo agent-run-tracker --data-repo "$data" run link-commit
+   art --json --repo agent-run-tracker --data-repo "$data" run link-commit --oid "$oid"
    ```
 
-   Re-link after rebasing if commit OIDs change.
+   Read back `run_id` and `original_oid` from the JSON response. This records the pre-merge `original_oid` link; post-merge `original_oid -> main_oid` mapping is handled separately by `sync pr`.
 3. **Import (with explicit authorization)**: Follow `skills/agent-run-tracker/references/ingestion.md` to preview with `art --json ingest inspect` first, verify bounds, `observed_models`, zero `redaction_violations`, and pending counts, then import the exact same range without `--finalize` while the session is still active.
 4. **End**: End every Run (succeeded, failed, cancelled, or aborted) with truthful `--completeness` and `--gap-reason` (e.g., `missing_usage` if no log was imported). Confirm `run status` shows `active: null`.
 5. **Post-merge sync & doctor**: After merge, inspect any existing `prs/<bucket>/pr-<number>.json` first, sync verified PR commit mappings (with `--rework-rounds` and `--first-review-passed` when evidenced) using `art sync pr --repo agent-run-tracker --data-repo "$data" ...`, then verify with `art --repo agent-run-tracker --data-repo "$data" report doctor --json` (using in-memory cache or a disposable scratch `--db`).
-6. **Preview & publish**: Refresh `origin/main` in the data repo and run:
+6. **Preview & publish**: Branch on `git config --local --get art.telemetry.publish` first (§1). If `local`, unset, or invalid, stop and do not publish. Otherwise refresh `origin/main` in the data repo and use the **same** `$via` (`pr` or `push`), remote, and target branch for both preview and publish (a `--via pr` preview never authorizes `--via push`):
 
    ```sh
    art --json --repo agent-run-tracker --data-repo "$data" publish \
-     --task "gh:illusion-tech/agent-run-tracker#<issue>" --via pr --dry-run
+     --task "gh:illusion-tech/agent-run-tracker#<issue>" --via "$via" --dry-run
    ```
 
-   Verify only the expected `data/v1/repos/agent-run-tracker/` files are selected. After authorization, run with `--auto-merge` (for `pr` mode) and report the resulting data PR URL. Never bypass `art publish` or rewrite published records.
+   Review the full candidate before asking for publish authorization—directory prefix alone is insufficient:
+
+   - Verify the data repo's actual `origin` fetch/push destination and `base_current: true`.
+   - `publish --task` includes **all** Runs linked to the task (including shared Runs) plus PR, task, and link records. Verify every selected Run ID and inspect the actual contents/diff of every selected file (if only a single Run is authorized, use `--run <run_id>`, noting that `--run` omits PR/task/link records).
+   - **Dry-run boundary (`art 0.8.0`)**: `--dry-run` returns before building the publish candidate and running full/baseline validation; real `art publish` re-fetches and re-reads files. If the base or file contents change, re-review. For dataset migrations or the first acceptance PR of a new dataset, verify the exact base, full staged diff, and pinned `art validate . --base <base>` in an isolated checkout, and record the resulting `validate` + `data-scope` double-green CI links rather than treating `--dry-run` as completion.
+   - **Separate `--auto-merge` authorization**: In `pr` mode, opening or updating a PR does not authorize enabling auto-merge; add `--auto-merge` only when explicitly approved. When reusing an existing PR, verify its current `auto_merge` state because omitting `--auto-merge` does **not** turn off an already-enabled flag (see `docs/cli-design.md`, Publication).
+   - Never bypass `art publish` or rewrite published records.
 
 ## 4. Tracking Registry and Adapter Gaps
 
 ### 4.1 Unsupported Harness
 
-When `ingest capabilities` succeeds with `supported: false` and empty `sources` for a registered harness (not due to an outdated CLI, query error, or missing file):
+When the trusted release binary returns `supported: false` and empty `sources` from `ingest capabilities` for a registered harness (not due to an outdated CLI, query error, or missing file):
 
-1. End the Run with `--completeness partial --gap-reason unsupported_harness_adapter`.
-2. Search `illusion-tech/agent-run-tracker` issues for `"<harness_id>"` (`--state all`).
-3. If none exists, ask or file an Issue noting `harness_id`, evidenced `harness_version`, surface, OS, observed log/OTel/CLI format, and missing contract fields (no local paths or log contents).
+1. On an authorized idle worktree (`run status` shows `active: null`), start a Run with `run start` (`--task`, `--role`, `--harness`) and link any real commits with `run link-commit --oid "$oid"`. Skip log import and never fabricate usage metrics. (If no Run is authorized, skip `run start` and **never** call `run end` without an active Run.)
+2. When work finishes, end **that** Run with its actual outcome `--status <succeeded|failed|cancelled|aborted|incomplete>` and `--completeness partial --gap-reason unsupported_harness_adapter`.
+3. Search `illusion-tech/agent-run-tracker` issues for `"<harness_id>"` (`--state all`).
+4. If none exists, ask or file an Issue noting `harness_id`, evidenced `harness_version`, surface, OS, observed log/OTel/CLI format, and missing contract fields (no local paths or log contents).
 
 ### 4.2 Unregistered Observed Models
 
