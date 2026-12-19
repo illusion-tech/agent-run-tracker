@@ -4,7 +4,7 @@
 //! null. They identify a build for checks against a pinned release, such as
 //! the telemetry Skill's. They are self-reported and prove nothing against a
 //! modified source tree.
-use agent_run_tracker::pin::{self, LocalBuild, PinCheck, PinStatus};
+use agent_run_tracker::pin::{LocalBuild, PinCheck, PinStatus};
 use serde::Serialize;
 
 use crate::i18n::Lang;
@@ -16,8 +16,10 @@ pub(super) struct BuildInfo {
     commit: Option<&'static str>,
     commit_date: Option<&'static str>,
     dirty: Option<bool>,
-    /// `git`, `package` or `unknown`. A `package` build used a Cargo
-    /// package: crates.io's, or one that `cargo package` made locally.
+    /// `git`, `registry`, `package` or `unknown`. A `registry` build used a
+    /// Cargo package that Cargo downloaded from a registry, such as
+    /// crates.io; a `package` build another one, such as one that
+    /// `cargo package` made locally.
     source: &'static str,
     profile: &'static str,
     target: &'static str,
@@ -51,25 +53,17 @@ pub(super) fn build() -> BuildInfo {
 impl BuildInfo {
     /// The facts a pin is compared with.
     pub(super) fn local(&self) -> LocalBuild {
-        // Only a package build needs Cargo's word on where it came from.
-        let cargo_install = (self.source == "package")
-            .then(|| {
-                let exe = std::env::current_exe().ok()?;
-                pin::cargo_install(&exe, &pin::cargo_home()?, self.version)
-            })
-            .flatten();
         LocalBuild {
             version: self.version.to_owned(),
             source: self.source.to_owned(),
             commit: self.commit.map(str::to_owned),
             dirty: self.dirty,
-            cargo_install,
         }
     }
 
     /// The version and enough of its origin to tell builds apart:
     /// `0.8.0 (0fc14f4 2026-12-18)`, `0.8.0 (88cb9ef-dirty 2026-12-19)`,
-    /// `0.8.0 (package)` or `0.8.0 (source unknown)`.
+    /// `0.8.0 (registry)`, `0.8.0 (package)` or `0.8.0 (source unknown)`.
     pub(super) fn short(&self) -> String {
         let origin = match (self.source, self.commit, self.commit_date, self.dirty) {
             ("git", Some(commit), Some(date), Some(dirty)) => {
@@ -77,7 +71,7 @@ impl BuildInfo {
                 let dirty = if dirty { "-dirty" } else { "" };
                 format!("{prefix}{dirty} {date}")
             }
-            ("package", ..) => "package".to_owned(),
+            ("registry" | "package", ..) => self.source.to_owned(),
             _ => "source unknown".to_owned(),
         };
         format!("{} ({origin})", self.version)
@@ -131,7 +125,12 @@ pub(super) fn pin_message(check: &PinCheck, lang: Lang) -> String {
             (PinStatus::Invalid, _) => {
                 msg!(lang, "pin-invalid", revision = revision, reason = reason)
             }
-            (_, "no_remote_head") => lang.text("pin-no-remote-head"),
+            (_, "no_remote_head") => msg!(
+                lang,
+                "pin-no-remote-head",
+                remote = check.remote.as_deref().unwrap_or("origin")
+            ),
+            (_, "ambiguous_remote") => lang.text("pin-ambiguous-remote"),
             (_, "no_file") => msg!(lang, "pin-absent-file", revision = revision),
             _ => lang.text("pin-absent-remote"),
         };
@@ -205,6 +204,7 @@ mod tests {
             info("git", Some(true)).short(),
             "0.8.0 (0fc14f4-dirty 2026-12-18)"
         );
+        assert_eq!(info("registry", None).short(), "0.8.0 (registry)");
         assert_eq!(info("package", None).short(), "0.8.0 (package)");
         assert_eq!(info("unknown", None).short(), "0.8.0 (source unknown)");
         // A partial checkout is never presented as a commit.
@@ -255,7 +255,6 @@ mod tests {
             source: source.to_owned(),
             commit: commit.map(str::to_owned),
             dirty,
-            cargo_install: None,
         };
         let other = "1".repeat(64);
         let checks = [
@@ -277,6 +276,7 @@ mod tests {
         let absent = |reason: &str| PinCheck {
             status: PinStatus::Absent,
             reason: Some(reason.to_owned()),
+            remote: None,
             revision: Some(COMMIT.to_owned()),
             pinned: None,
             local: build("0.8.0", "package", None, None),
@@ -286,7 +286,16 @@ mod tests {
         invalid.status = PinStatus::Invalid;
         let mut no_head = absent("no_remote_head");
         no_head.status = PinStatus::Unconfirmed;
-        let others = [absent("no_file"), absent("no_remote"), no_head, invalid];
+        no_head.remote = Some("upstream".to_owned());
+        let mut ambiguous = absent("ambiguous_remote");
+        ambiguous.status = PinStatus::Unconfirmed;
+        let others = [
+            absent("no_file"),
+            absent("no_remote"),
+            no_head,
+            invalid,
+            ambiguous,
+        ];
         for lang in [Lang::En, Lang::Zh] {
             let texts: Vec<String> = checks
                 .iter()
@@ -299,8 +308,9 @@ mod tests {
             assert_eq!(unique.len(), texts.len(), "{texts:#?}");
             assert!(texts[1].contains("0.9.0") && texts[1].contains("--version 0.8.0"));
             assert!(texts[2].contains("1111111") && texts[2].contains("0fc14f4"));
-            assert!(texts[5].contains("Cargo") && texts[5].contains("--version 0.8.0"));
-            assert!(texts[6].contains("0fc14f4") && texts[8].contains("origin/HEAD"));
+            assert!(texts[5].contains("registry") && texts[5].contains("--version 0.8.0"));
+            assert!(texts[6].contains("0fc14f4") && texts[8].contains("upstream/HEAD"));
+            assert!(texts[8].contains("git remote set-head upstream --auto"));
             assert!(texts[9].contains("duplicate field"));
         }
     }
