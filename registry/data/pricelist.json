@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "pricelist_version": "2026-12-18",
+  "pricelist_version": "2026-12-19",
   "currency": "USD",
   "unit": "per_1m_tokens",
   "note": "Public API reference unit prices in USD per 1M tokens. Subscription harness runs recomputed from this pricelist remain cost_basis=pricelist_recomputed, not billed_actual.",
@@ -53,6 +53,30 @@
         "tier": "standard",
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "notes": "Standard Gemini Developer API pricing (<=200k context); from 2027-01-12 context caching writes are billed at 1.25x standard input ($3.75/1M), output includes thinking tokens."
+      }
+    ],
+    "google/gemini-helium": [
+      {
+        "effective_date": "2026-12-18",
+        "checked_at": "2026-12-19",
+        "input": 1.5,
+        "cache_read": 0.075,
+        "cache_write": 1.5,
+        "output": 7.5,
+        "tier": "standard",
+        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "notes": "Standard Gemini Developer API paid-tier pricing from the 2026-12-18 GA release; before 2027-01-12 context caching writes are billed at 1.0x standard input ($1.50/1M), output includes thinking tokens."
+      },
+      {
+        "effective_date": "2027-01-12",
+        "checked_at": "2026-12-19",
+        "input": 1.5,
+        "cache_read": 0.075,
+        "cache_write": 1.875,
+        "output": 7.5,
+        "tier": "standard",
+        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "notes": "Standard Gemini Developer API paid-tier pricing; gemini-helium is listed among the Gemini 4 models, whose context caching writes are billed at 1.25x standard input ($1.875/1M) from 2027-01-12, output includes thinking tokens."
       }
     ],
     "minimax/MiniMax-M4": [

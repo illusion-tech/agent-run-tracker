@@ -452,6 +452,7 @@ mod pricelist {
             "anthropic/claude-fable-5-2",
             "anthropic/claude-opus-5-5",
             "google/gemini-4-neon",
+            "google/gemini-helium",
             "minimax/MiniMax-M4",
         ] {
             assert!(models.contains(model), "{model}");
@@ -464,6 +465,14 @@ mod pricelist {
         assert_eq!(on_change.entry.effective_date, "2027-01-12");
         assert_eq!(on_change.entry.cache_write, Some(3.75));
         assert!(pl.lookup("google/gemini-4-neon", "2026-12-02").is_none());
+        // Gemini Helium is a Gemini 4 model, so the same cache-write change
+        // applies from its release price onward.
+        let helium = pl.lookup("google/gemini-helium", "2027-01-11").unwrap();
+        assert_eq!(helium.entry.effective_date, "2026-12-18");
+        assert_eq!(helium.entry.cache_write, Some(1.5));
+        let helium = pl.lookup("google/gemini-helium", "2027-01-12").unwrap();
+        assert_eq!(helium.entry.cache_write, Some(1.875));
+        assert!(pl.lookup("google/gemini-helium", "2026-12-17").is_none());
         let minimax = pl.lookup("minimax/MiniMax-M4", "2026-12-03").unwrap();
         assert_eq!(minimax.entry.cache_write, None);
     }

@@ -308,6 +308,11 @@ mod tests {
             effort(ANTIGRAVITY, "gemini-4-neon-medium"),
             ("google/gemini-4-neon".into(), true, Some("medium"))
         );
+        // The execution model of an Antigravity Plan+Execute run.
+        assert_eq!(
+            effort(ANTIGRAVITY, "gemini-helium-high"),
+            ("google/gemini-helium".into(), true, Some("high"))
+        );
         // An unregistered model keeps the Antigravity convention.
         assert_eq!(
             effort(ANTIGRAVITY, "gemini-9-low"),
