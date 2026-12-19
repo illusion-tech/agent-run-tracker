@@ -76,6 +76,23 @@ development build can share, so for it only `cargo install --list` naming
 `agent-run-tracker v0.8.0:` without a local path shows a crates.io
 install.
 
+Releases after 0.8.0 attach prebuilt binaries to their GitHub Release. The
+release workflow builds them from the release commit, and GitHub attests
+each archive and the executable in it, which proves where a binary came
+from. To confirm that the executable on `PATH` is the pinned release, verify
+it against the pinned commit `$commit`:
+
+```sh
+gh attestation verify "$(command -v art)" --repo illusion-tech/agent-run-tracker \
+  --signer-workflow illusion-tech/agent-run-tracker/.github/workflows/release.yml \
+  --source-digest "$commit"
+```
+
+In PowerShell, pass `(Get-Command art).Source` as the file. Such an
+executable reports `source` `git` and that commit, so it also matches by the
+rules above. Download or install one only with authorization;
+`cargo binstall agent-run-tracker@<VERSION>` installs the same executable.
+
 For an authorized install of this release from crates.io, run
 
 ```sh

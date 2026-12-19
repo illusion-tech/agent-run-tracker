@@ -1,23 +1,29 @@
 name: Release
 
-# main 上的工作区版本还没有 GitHub Release 时发布该版本。在 `release` 环境中
-# （维护者批准后）依次：经 crates.io 可信发布（OIDC 换取短期令牌）先发布
-# `agent-run-registry`、再发布 `agent-run-tracker`（两包同版本、同一来源提交），
-# 打附注标签 `v<版本>`，以 CHANGELOG.md 中该版本一节创建 GitHub Release。
-# 标签与 Release 指向包的来源提交。每一步先查是否已完成，失败后重跑只补
-# 未完成的步骤；版本已在 crates.io 上而来源提交无法核对时拒绝继续。
+# main 上的工作区版本还没有 GitHub Release 时发布该版本。先在各平台的原生
+# runner 上构建 `art`，打包并计算 SHA-256；全部成功后，在 `release` 环境中
+# （维护者批准后）依次：为产物生成构建来源证明（GitHub Artifact Attestations），
+# 经 crates.io 可信发布（OIDC 换取短期令牌）先发布 `agent-run-registry`、再发布
+# `agent-run-tracker`，打附注标签 `v<版本>`，以 CHANGELOG.md 中该版本一节创建
+# GitHub Release 并附上产物。包、二进制、标签与 Release 都来自本次运行的提交：
+# 证明记录的是运行的提交，所以版本已从其他提交上传时拒绝继续，须重跑那次提交
+# 的工作流。每一步先查是否已完成，失败后重跑只补未完成的步骤。
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
+# 改动本文件的 PR 也运行构建与打包，不生成证明，也不发布。
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('release-{0}', github.ref) || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
@@ -55,31 +61,134 @@ jobs:
           printf 'version=%s\nrelease=%s\n' "$version" "$release" >> "$GITHUB_OUTPUT"
           echo "v$version: release=$release"
 
+  build:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.release == 'true' || github.event_name == 'pull_request'
+    strategy:
+      matrix:
+        include:
+          # Linux 在最旧的可用 runner 上构建：产物要求 glibc 2.35 及以上。
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-26-intel
+          - target: aarch64-apple-darwin
+            runner: macos-26
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            exe: .exe
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      # `TARGET` 就是 runner 的本机目标，不交叉编译。
+      - name: Build
+        shell: bash
+        run: cargo build --locked --release --bin art --target "$TARGET"
+      # 产物须自报为本次提交的无改动构建（#137）：数据仓库锁定这一提交时，
+      # 它与锁定版本一致（#138）。
+      - name: Check the build origin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir out
+          cp "target/$TARGET/release/art$EXE" out/
+          actual="$(
+            "out/art$EXE" --json version \
+              | jq -r '[.version, .source, .commit, (.dirty | tostring), .target] | join(" ")'
+          )"
+          expected="$VERSION git $GITHUB_SHA false $TARGET"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::art --json version 报告 $actual，应为 $expected"
+            exit 1
+          fi
+          echo "$actual"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: art-${{ matrix.target }}
+          path: out/art${{ matrix.exe }}
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: art-*
+          path: built
+      # 每个目标一个归档，目录 `agent-run-tracker-<版本>-<目标>/` 中有可执行文件
+      # 与 LICENSE；Windows 用 zip，其余用 tar.gz。SHA256SUMS 列出各归档及其中的
+      # 可执行文件，也是构建来源证明的对象清单。
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for dir in built/art-*; do
+            target="${dir#built/art-}"
+            name="agent-run-tracker-$VERSION-$target"
+            mkdir "dist/$name"
+            cp LICENSE "dist/$name/"
+            if [[ "$target" == *-windows-* ]]; then
+              cp "$dir/art.exe" "dist/$name/"
+              (cd dist && zip -qrX "$name.zip" "$name")
+            else
+              # 工作流产物不保留执行权限。
+              install -m 755 "$dir/art" "dist/$name/art"
+              tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
+            fi
+          done
+          (cd dist && sha256sum -- *.tar.gz *.zip */art */art.exe > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+
   publish:
     name: Publish v${{ needs.plan.outputs.version }}
-    needs: plan
-    if: needs.plan.outputs.release == 'true'
+    needs: [plan, assemble]
+    if: needs.plan.outputs.release == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: write
       id-token: write
+      attestations: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TAG: v${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
 
-      # 包的来源提交：版本已在 crates.io 上时，以可信发布记录的 `trustpub_data.sha`
-      # 为准，标签与发布说明都指向它；无法核对时拒绝继续。两包必须来自同一
-      # 提交。版本尚未发布时，来源就是本次的提交；上次只发布了
-      # `agent-run-registry` 时，须重跑该提交的工作流补发另一包。
-      - name: Find the source commit
-        id: source
+      # 已上传的包须来自本次运行的提交：版本已在 crates.io 上时，以可信发布记录
+      # 的 `trustpub_data.sha` 核对，无法核对时拒绝继续。上次只发布了
+      # `agent-run-registry` 时，本次补发另一包。
+      - name: Check what is published
+        id: published
         shell: bash
         run: |
           set -euo pipefail
@@ -98,6 +207,10 @@ jobs:
                   echo "::error::crates.io 上的 $crate $VERSION 不是本仓库经可信发布上传的，无法核对来源提交"
                   exit 1
                 fi
+                if [[ "$found" != "$GITHUB_SHA" ]]; then
+                  echo "::error::crates.io 上的 $crate $VERSION 来自提交 $found，不是本次的 $GITHUB_SHA；请重跑那次提交的发布工作流"
+                  exit 1
+                fi
                 ;;
               404) ;;
               *)
@@ -107,60 +220,28 @@ jobs:
             esac
           }
           lookup agent-run-registry
-          registry="$found"
+          registry="${found:+true}"
           lookup agent-run-tracker
-          tracker="$found"
+          tracker="${found:+true}"
           if [[ -n "$tracker" && -z "$registry" ]]; then
             echo "::error::agent-run-tracker $VERSION 已发布而 agent-run-registry 没有，与发布顺序不符"
-            exit 1
-          fi
-          if [[ -n "$tracker" && "$registry" != "$tracker" ]]; then
-            echo "::error::两包的 $VERSION 来自不同提交：$registry 与 $tracker"
-            exit 1
-          fi
-          if [[ -n "$registry" && -z "$tracker" && "$registry" != "$GITHUB_SHA" ]]; then
-            echo "::error::agent-run-registry $VERSION 来自 $registry，请重跑该提交的发布工作流补发 agent-run-tracker"
-            exit 1
-          fi
-          registry_published="${registry:+true}"
-          if [[ -n "$tracker" ]]; then
-            published=true
-            source="$tracker"
-          else
-            published=false
-            source="$GITHUB_SHA"
-          fi
-          if ! git cat-file -e "$source^{commit}" 2> /dev/null \
-            || ! git merge-base --is-ancestor "$source" "$GITHUB_SHA"; then
-            echo "::error::来源提交 $source 不在本次提交 $GITHUB_SHA 的历史中"
-            exit 1
-          fi
-          declared="$(
-            git show "$source:Cargo.toml" | tr -d '\r' \
-              | sed -n '/^\[workspace\.package\]/,/^\[/p' \
-              | sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p'
-          )"
-          if [[ "$declared" != "$VERSION" ]]; then
-            echo "::error::来源提交 $source 的工作区版本是 $declared，不是 $VERSION"
             exit 1
           fi
           tagged="$(git ls-remote origin "refs/tags/$TAG^{}" | cut -f1)"
           if [[ -z "$tagged" ]]; then
             tagged="$(git ls-remote origin "refs/tags/$TAG" | cut -f1)"
           fi
-          if [[ -n "$tagged" && "$tagged" != "$source" ]]; then
-            echo "::error::标签 $TAG 已指向 $tagged，不是来源提交 $source"
+          if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::error::标签 $TAG 已指向 $tagged，不是本次提交 $GITHUB_SHA"
             exit 1
           fi
-          printf 'sha=%s\npublished=%s\nregistry_published=%s\ntagged=%s\n' \
-            "$source" "$published" "${registry_published:-false}" "${tagged:+true}" >> "$GITHUB_OUTPUT"
-          echo "source=$source published=$published registry_published=${registry_published:-false} tagged=${tagged:+true}"
+          printf 'tracker=%s\nregistry=%s\ntagged=%s\n' \
+            "${tracker:-false}" "${registry:-false}" "${tagged:+true}" >> "$GITHUB_OUTPUT"
+          echo "tracker=${tracker:-false} registry=${registry:-false} tagged=${tagged:+true}"
 
       # 发布说明来自 CHANGELOG.md 中 `## <版本>` 一节，与版本号在同一 PR 中审阅。
       - name: Prepare the release notes
         shell: bash
-        env:
-          SOURCE: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/notes.md"
@@ -175,68 +256,99 @@ jobs:
 
           ## Installation
 
+          The archives below hold \`art\` for Linux (glibc 2.35 or later), macOS and Windows; \`SHA256SUMS\` lists their SHA-256 digests and those of the executables in them. The release workflow built each one from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to, and GitHub attests this. Verify a downloaded archive, or an extracted or installed executable, before using it:
+
+          \`\`\`bash
+          gh attestation verify "\$file" --repo $GITHUB_REPOSITORY \\
+            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml \\
+            --source-digest $GITHUB_SHA
+          \`\`\`
+
+          \`cargo binstall agent-run-tracker@$VERSION\` installs the same executable. To build from source instead:
+
           \`\`\`bash
           cargo install agent-run-tracker --version $VERSION --locked
           \`\`\`
 
-          The release workflow published the package, and the registry crate \`agent-run-registry\` $VERSION, from commit \`$SOURCE\`, which the \`$TAG\` tag points to. To build a reviewed commit instead, check out that commit, then install from that directory:
+          The release workflow published that package, and the registry crate \`agent-run-registry\` $VERSION, from the same commit. To build a reviewed commit, check out that commit, then install from that directory:
 
           \`\`\`bash
           cargo install --locked --path "\$src"
           \`\`\`
           NOTES
 
-      # 只在本次上传时检查与测试；版本已发布时，上传的是来源提交，不是本次检出。
+      # 只在本次上传时检查与测试。
       - uses: ./.github/actions/install-cargo-deny
-        if: steps.source.outputs.published == 'false'
-      - if: steps.source.outputs.published == 'false'
+        if: steps.published.outputs.tracker == 'false'
+      - if: steps.published.outputs.tracker == 'false'
         run: cargo-deny --locked check advisories
-      - if: steps.source.outputs.published == 'false'
+      - if: steps.published.outputs.tracker == 'false'
         run: cargo test --locked --workspace
+
+      # 证明在发布任何内容之前生成，对象是 SHA256SUMS 列出的各归档及其中的
+      # 可执行文件。重跑时再次证明相同的摘要，不影响已有的证明。
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
       - name: Get a crates.io token
         id: auth
-        if: steps.source.outputs.published == 'false'
+        if: steps.published.outputs.tracker == 'false'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish agent-run-registry to crates.io
-        if: steps.source.outputs.registry_published != 'true'
+        if: steps.published.outputs.registry == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked -p agent-run-registry
       - name: Publish agent-run-tracker to crates.io
-        if: steps.source.outputs.published == 'false'
+        if: steps.published.outputs.tracker == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked -p agent-run-tracker
 
       - name: Tag the release
-        if: steps.source.outputs.tagged != 'true'
+        if: steps.published.outputs.tagged != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            tag -a "$TAG" -m "$TAG" "$SOURCE"
+            tag -a "$TAG" -m "$TAG" "$GITHUB_SHA"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
 
       # 只重跑失败任务时，`plan` 保留上次的输出，因此本步骤自己检查 Release：
-      # 已存在且属于本标签时视为完成。
+      # 已存在且属于本标签时，只补传缺少的产物，不覆盖已上传的。
       - name: Create the GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          assets=(dist/*.tar.gz dist/*.zip dist/SHA256SUMS)
           if existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft \
             --jq '[.tagName, (.isDraft | tostring)] | join(" ")' 2> /dev/null)"; then
             if [[ "$existing" != "$TAG false" ]]; then
               echo "::error::已有的 Release 与 $TAG 不符：$existing"
               exit 1
             fi
-            echo "$TAG release already exists"
+            uploaded="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            missing=()
+            for asset in "${assets[@]}"; do
+              if ! grep -qxF -- "${asset#dist/}" <<< "$uploaded"; then
+                missing+=("$asset")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+            fi
+            echo "$TAG release already exists; uploaded ${#missing[@]} missing assets"
             exit 0
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest
+            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest "${assets[@]}"

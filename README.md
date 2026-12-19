@@ -68,7 +68,9 @@ art --version
 ```
 
 Confirm `art 0.8.0` before continuing. The [release notes][release] identify
-the source commit. Your project needs no Cargo dependency.
+the source commit. Your project needs no Cargo dependency. Releases after
+0.8.0 also attach prebuilt binaries with build provenance attestations; their
+release notes show how to download and verify one.
 
 ### Run the report
 
