@@ -389,8 +389,10 @@ or if events were split across files. Never edit the pointer to bypass a check.
   committer time;
 - `88cb9ef-dirty 2026-12-19`: a build of that commit whose build inputs
   differ from it;
-- `package`: a build of a Cargo package, which crates.io serves and a local
-  `cargo package` also makes;
+- `registry`: a build of a Cargo package that Cargo downloaded from a
+  registry, such as crates.io;
+- `package`: a build of another Cargo package, such as one a local
+  `cargo package` makes;
 - `source unknown`: neither could be established.
 
 `art version` prints that line followed by `key: value` lines, and
@@ -402,20 +404,21 @@ or if events were split across files. Never edit the pointer to bypass a check.
 | `commit` | Full ID of the commit the build comes from, or `null`. |
 | `commit_date` | UTC date (`YYYY-MM-DD`) of that commit's committer time, or `null`. |
 | `dirty` | Whether a tracked build input differs from that commit, or `null`. |
-| `source` | `git`, `package` or `unknown`. |
+| `source` | `git`, `registry`, `package` or `unknown`. |
 | `profile` | `release` or `debug`: the Cargo profile the build profile inherits from, not its own name. |
 | `target` | Target triple of the build. |
 | `rustc` | `rustc -V` of the compiler, or `null`. |
 | `registry_version` | Version of the embedded registries. |
 
-`source` is `package` when the package root holds `Cargo.toml.orig`, which
-`cargo package` writes. The build cannot tell a package that crates.io
-served from one made locally, so `package` never shows that a binary is a
-published release: that takes separate evidence of how it was installed.
-Otherwise a `Cargo.toml` that a Git working tree tracks is `git` once the
+A package root holds `Cargo.toml.orig`, which `cargo package` writes.
+`source` is `registry` when that root is where Cargo unpacks a package it
+downloaded, `registry/src/<registry>/agent-run-tracker-<VERSION>` in its
+home, which is where `cargo install` builds it, and `package` for any other
+package root, such as `target/package/` after a local `cargo package`. The
+build records this itself, so copying a binary elsewhere does not change
+it. Otherwise a `Cargo.toml` that a Git working tree tracks is `git` once the
 commit, its date and the status could all be read; anything else is
-`unknown`. `commit`, `commit_date` and `dirty` are `null` unless `source` is
-`git`.
+`unknown`. `commit`, `commit_date` and `dirty` are `null` unless `source` is `git`.
 
 The build inputs are `build.rs`, `Cargo.toml`, `Cargo.lock`,
 `rust-toolchain.toml`, `src/`, `locales/` and `registry/`. `dirty` counts
@@ -436,25 +439,26 @@ its data root: exactly one JSON object whose `schema_version` is the integer
 `1`, whose `version` is `MAJOR.MINOR.PATCH` without leading zeros and whose
 `commit` is the full lowercase ID of that release's commit, each field
 appearing once. `art report doctor` and `art run start` read the file from
-the commit that `origin/HEAD` names, the default branch as last fetched,
-never from the working tree or another branch; `art publish` reads it from
-its baseline commit, once that is fixed and before anything is pushed.
-Each compares this build with it:
+the default branch of the data repository's shared remote as last fetched,
+`<REMOTE>/HEAD`, where the remote is `origin`, or the only remote when none
+is named `origin`. They never read the working tree or guess a branch.
+`art publish` reads the file from its baseline commit, once that is fixed
+and before anything is pushed. Each compares this build with it:
 
 | `status` | Meaning |
 | --- | --- |
-| `matched` | The pinned version, built from the pinned commit without changes (`source` `git`), or a Cargo package whose executable Cargo's install record shows as installed from crates.io (`package`). |
+| `matched` | The pinned version, built from the pinned commit without changes (`source` `git`) or from a package that Cargo downloaded from a registry (`registry`). |
 | `mismatched` | Another version, another commit or changed build inputs: `reason` is `version`, `commit` or `dirty`. |
-| `unconfirmed` | The match cannot be confirmed. `reason` is `source_unknown` for a build of unknown origin, `package_unverified` for another Cargo package of the pinned version, such as one a local `cargo package` made, and `no_remote_head` when the data repository has `origin` but no `origin/HEAD`, which `git remote set-head origin --auto` sets. |
+| `unconfirmed` | The match cannot be confirmed. `reason` is `source_unknown` for a build of unknown origin, `package_unverified` for a `package` build of the pinned version, `no_remote_head` when the remote has no `<REMOTE>/HEAD`, which `git remote set-head <REMOTE> --auto` sets, and `ambiguous_remote` when there are several remotes and none is `origin`. |
 | `invalid` | The file breaks the rules; `reason` says how. |
-| `absent` | Nothing to compare with: no `origin` (`no_remote`) or no file (`no_file`). |
+| `absent` | Nothing to compare with: no remote (`no_remote`) or no file (`no_file`). |
 
-The result, `art_pin`, also holds `revision`, the data repository commit
-read, `pinned` (`version`, `commit`), `local` (`version`, `source`,
-`commit` and `dirty`, as [Build origin](#build-origin) defines them, and
-for a Cargo package `cargo_install`: `crates_io` or `other`, as Cargo's
-install record names the running executable) and `install`, a command
-that installs the pinned release when this build is not it.
+The result, `art_pin`, also holds `remote`, the remote read by
+`art report doctor` and `art run start`, `revision`, the data repository
+commit read, `pinned` (`version`, `commit`), `local` (`version`, `source`,
+`commit`, `dirty`, as [Build origin](#build-origin) defines them) and
+`install`, a command that installs the pinned release when this build is
+not it.
 `art report doctor` always reports it. `art run start` and `art publish`
 print a note on stderr, unless `--quiet`, before they write or push
 anything, and add `art_pin` to their JSON, when it is `mismatched`,

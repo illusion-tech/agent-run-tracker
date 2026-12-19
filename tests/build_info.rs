@@ -186,6 +186,28 @@ fn embedded_files_are_build_inputs() {
     assert!(embedded >= 7, "{embedded}");
 }
 
+/// Only a package that Cargo unpacked from a registry download is a
+/// `registry` build. A local `cargo package` is not, wherever its binary is
+/// copied to later: the build itself records where it was made.
+#[test]
+fn only_a_package_cargo_downloaded_is_a_registry_build() {
+    let package = "agent-run-tracker-0.8.0";
+    let from = |path: &str| build_script::unpacked_from_registry(Path::new(path), package);
+    assert!(from(
+        "cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-run-tracker-0.8.0"
+    ));
+    assert!(from(
+        "cargo/registry/src/mirrors.example.org-0123456789abcdef/agent-run-tracker-0.8.0"
+    ));
+    // A local `cargo package`, and the copy that `cargo publish` verifies.
+    assert!(!from("work/art/target/package/agent-run-tracker-0.8.0"));
+    // Another version unpacked there, and a vendored copy.
+    assert!(!from(
+        "cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-run-tracker-0.7.0"
+    ));
+    assert!(!from("work/vendor/agent-run-tracker-0.8.0"));
+}
+
 /// Runs git in `dir` and fails the test on an error.
 fn git_in(dir: &Path, args: &[&str]) {
     let out = Command::new("git")

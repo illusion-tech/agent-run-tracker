@@ -8,20 +8,14 @@
 //! check only reports: it never refuses a command, downloads or replaces an
 //! executable.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::baseline::{git, git_text};
 
 /// The declaration, in the data root.
 pub const PIN_FILE: &str = "art-version.json";
-
-/// The commit that `art report doctor` and `art run start` read the
-/// declaration from: the default branch of `origin` as last fetched.
-pub const REMOTE_HEAD: &str = "refs/remotes/origin/HEAD";
 
 /// A valid declaration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -88,54 +82,10 @@ fn is_commit_id(commit: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LocalBuild {
     pub version: String,
-    /// `git`, `package` or `unknown`.
+    /// `git`, `registry`, `package` or `unknown`.
     pub source: String,
     pub commit: Option<String>,
     pub dirty: Option<bool>,
-    /// A `package` build: where Cargo's install record says the running
-    /// executable comes from ([`cargo_install`]), `crates_io` or `other`;
-    /// `None` without a record of it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cargo_install: Option<String>,
-}
-
-/// How Cargo names crates.io in its install record.
-const CRATES_IO: [&str; 2] = [
-    "registry+https://github.com/rust-lang/crates.io-index",
-    "sparse+https://index.crates.io/",
-];
-
-/// Where Cargo installed `exe` from, by the install record in `cargo_home`:
-/// `crates_io` when it records this executable as `version` of this crate
-/// from crates.io, `other` when it records another source or version, and
-/// `None` when `exe` is not one of its installs.
-pub fn cargo_install(exe: &Path, cargo_home: &Path, version: &str) -> Option<String> {
-    let exe = fs::canonicalize(exe).ok()?;
-    if exe.parent()? != fs::canonicalize(cargo_home.join("bin")).ok()? {
-        return None;
-    }
-    let name = exe.file_name()?.to_str()?;
-    let bytes = fs::read(cargo_home.join(".crates2.json")).ok()?;
-    let record: Value = serde_json::from_slice(&bytes).ok()?;
-    let installs = record.get("installs")?.as_object()?;
-    let (key, _) = installs.iter().find(|(_, entry)| {
-        entry
-            .get("bins")
-            .and_then(Value::as_array)
-            .is_some_and(|bins| bins.iter().any(|bin| bin.as_str() == Some(name)))
-    })?;
-    let crates_io = CRATES_IO
-        .iter()
-        .any(|source| *key == format!("agent-run-tracker {version} ({source})"));
-    Some(if crates_io { "crates_io" } else { "other" }.to_owned())
-}
-
-/// The directory that Cargo installs into: `CARGO_HOME`, else `~/.cargo`.
-pub fn cargo_home() -> Option<PathBuf> {
-    match std::env::var_os("CARGO_HOME").filter(|home| !home.is_empty()) {
-        Some(home) => Some(PathBuf::from(home)),
-        None => std::env::home_dir().map(|home| home.join(".cargo")),
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -173,11 +123,15 @@ impl PinStatus {
 pub struct PinCheck {
     pub status: PinStatus,
     /// `mismatched`: `version`, `commit` or `dirty`. `unconfirmed`:
-    /// `source_unknown`, `package_unverified` or `no_remote_head`.
-    /// `invalid`: what breaks the rules. `absent`: `no_remote`,
-    /// `no_revision` or `no_file`.
+    /// `source_unknown`, `package_unverified`, `no_remote_head` or
+    /// `ambiguous_remote`. `invalid`: what breaks the rules. `absent`:
+    /// `no_remote`, `no_revision` or `no_file`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The remote whose default branch the declaration was read from, for
+    /// `art report doctor` and `art run start`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
     /// The commit of the data repository the declaration was read from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
@@ -200,10 +154,10 @@ impl PinCheck {
     }
 }
 
-/// Compares `local` with `pin`. A `package` build of the pinned version
-/// matches only when Cargo's install record shows that the running
-/// executable came from crates.io: a local `cargo package` makes the same
-/// kind of build.
+/// Compares `local` with `pin`. A build of the pinned version that Cargo
+/// made from a package it downloaded from a registry matches; one from
+/// another package, such as a local `cargo package`, cannot be told from
+/// another build of that version.
 pub fn compare(pin: &Pin, local: &LocalBuild, revision: Option<String>) -> PinCheck {
     let (status, reason) = if local.version != pin.version {
         (PinStatus::Mismatched, Some("version"))
@@ -214,9 +168,7 @@ pub fn compare(pin: &Pin, local: &LocalBuild, revision: Option<String>) -> PinCh
             }
             ("git", Some(_), Some(false)) => (PinStatus::Matched, None),
             ("git", Some(_), _) => (PinStatus::Mismatched, Some("dirty")),
-            ("package", ..) if local.cargo_install.as_deref() == Some("crates_io") => {
-                (PinStatus::Matched, None)
-            }
+            ("registry", ..) => (PinStatus::Matched, None),
             ("package", ..) => (PinStatus::Unconfirmed, Some("package_unverified")),
             _ => (PinStatus::Unconfirmed, Some("source_unknown")),
         }
@@ -230,6 +182,7 @@ pub fn compare(pin: &Pin, local: &LocalBuild, revision: Option<String>) -> PinCh
     PinCheck {
         status,
         reason: reason.map(str::to_owned),
+        remote: None,
         revision,
         pinned: Some(pin.clone()),
         local: local.clone(),
@@ -237,27 +190,43 @@ pub fn compare(pin: &Pin, local: &LocalBuild, revision: Option<String>) -> PinCh
     }
 }
 
-/// Reads the declaration from the default branch of `origin` as last
-/// fetched ([`REMOTE_HEAD`]). Without `origin/HEAD`, a data repository with
-/// an `origin` cannot be checked, which the user should hear about; one
-/// without it has nothing to check.
+/// Reads the declaration from the default branch of the shared remote as
+/// last fetched: `<remote>/HEAD`, where the remote is `origin`, or the only
+/// remote when there is no `origin`. A data repository without any remote
+/// has nothing to check. One whose remote cannot be told, or whose
+/// `<remote>/HEAD` is not set, cannot be checked, which the user should hear
+/// about; no other branch stands in.
 pub fn check_remote_head(root: &Path, local: &LocalBuild) -> PinCheck {
-    if resolve(root, REMOTE_HEAD).is_some() {
-        return check(root, REMOTE_HEAD, local);
-    }
-    let has_origin = git_text(root, &["remote", "get-url", "origin"]).is_ok();
-    let (status, reason) = if has_origin {
-        (PinStatus::Unconfirmed, "no_remote_head")
-    } else {
-        (PinStatus::Absent, "no_remote")
+    let remotes: Vec<String> = git_text(root, &["remote"])
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let remote = match remotes.as_slice() {
+        [] => Err("no_remote"),
+        [only] => Ok(only.clone()),
+        _ if remotes.iter().any(|name| name == "origin") => Ok("origin".to_owned()),
+        _ => Err("ambiguous_remote"),
     };
-    PinCheck {
+    let unchecked = |status, reason: &str, remote| PinCheck {
         status,
         reason: Some(reason.to_owned()),
+        remote,
         revision: None,
         pinned: None,
         local: local.clone(),
         install: None,
+    };
+    let remote = match remote {
+        Ok(remote) => remote,
+        Err("no_remote") => return unchecked(PinStatus::Absent, "no_remote", None),
+        Err(reason) => return unchecked(PinStatus::Unconfirmed, reason, None),
+    };
+    let head = format!("refs/remotes/{remote}/HEAD");
+    if resolve(root, &head).is_none() {
+        return unchecked(PinStatus::Unconfirmed, "no_remote_head", Some(remote));
+    }
+    PinCheck {
+        remote: Some(remote),
+        ..check(root, &head, local)
     }
 }
 
@@ -275,6 +244,7 @@ fn resolve(root: &Path, rev: &str) -> Option<String> {
 pub fn check(root: &Path, rev: &str, local: &LocalBuild) -> PinCheck {
     let unknown = |status, reason: String, revision| PinCheck {
         status,
+        remote: None,
         // The reason may quote the file or Git: keep it on one line.
         reason: Some(
             reason
@@ -427,14 +397,6 @@ mod tests {
             source: source.to_owned(),
             commit: commit.map(str::to_owned),
             dirty,
-            cargo_install: None,
-        }
-    }
-
-    fn package(cargo_install: Option<&str>) -> LocalBuild {
-        LocalBuild {
-            cargo_install: cargo_install.map(str::to_owned),
-            ..local("0.8.0", "package", None, None)
         }
     }
 
@@ -448,15 +410,15 @@ mod tests {
                 PinStatus::Matched,
                 None,
             ),
-            (package(Some("crates_io")), PinStatus::Matched, None),
-            // A local `cargo package` builds the same kind of binary.
             (
-                package(None),
-                PinStatus::Unconfirmed,
-                Some("package_unverified"),
+                local("0.8.0", "registry", None, None),
+                PinStatus::Matched,
+                None,
             ),
+            // A local `cargo package` of the same version, wherever it is
+            // copied to.
             (
-                package(Some("other")),
+                local("0.8.0", "package", None, None),
                 PinStatus::Unconfirmed,
                 Some("package_unverified"),
             ),
@@ -511,58 +473,5 @@ mod tests {
             check.install.as_deref(),
             Some("cargo install agent-run-tracker --version 0.8.0 --locked")
         );
-    }
-
-    #[test]
-    fn cargo_tells_a_crates_io_install_from_others() {
-        let home = std::env::temp_dir().join(format!("art-pin-cargo-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        let bin = home.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let exe = bin.join("art.exe");
-        fs::write(&exe, b"").unwrap();
-        let elsewhere = home.join("art.exe");
-        fs::write(&elsewhere, b"").unwrap();
-        let record = |key: &str, bins: &[&str]| {
-            let value = serde_json::json!({"installs": {key: {"bins": bins}}});
-            fs::write(home.join(".crates2.json"), value.to_string()).unwrap();
-        };
-        let crates_io =
-            "agent-run-tracker 0.8.0 (registry+https://github.com/rust-lang/crates.io-index)";
-
-        assert_eq!(cargo_install(&exe, &home, "0.8.0"), None, "no record");
-        record(crates_io, &["art.exe"]);
-        assert_eq!(
-            cargo_install(&exe, &home, "0.8.0").as_deref(),
-            Some("crates_io")
-        );
-        assert_eq!(
-            cargo_install(&exe, &home, "0.9.0").as_deref(),
-            Some("other")
-        );
-        assert_eq!(
-            cargo_install(&elsewhere, &home, "0.8.0"),
-            None,
-            "not in bin"
-        );
-        record(
-            "agent-run-tracker 0.8.0 (sparse+https://index.crates.io/)",
-            &["art.exe"],
-        );
-        assert_eq!(
-            cargo_install(&exe, &home, "0.8.0").as_deref(),
-            Some("crates_io")
-        );
-        record(
-            "agent-run-tracker 0.8.0 (path+file:///work/art)",
-            &["art.exe"],
-        );
-        assert_eq!(
-            cargo_install(&exe, &home, "0.8.0").as_deref(),
-            Some("other")
-        );
-        record(crates_io, &["other.exe"]);
-        assert_eq!(cargo_install(&exe, &home, "0.8.0"), None, "another binary");
-        let _ = fs::remove_dir_all(&home);
     }
 }

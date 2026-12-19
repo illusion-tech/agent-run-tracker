@@ -161,6 +161,54 @@ fn the_pin_comes_from_origin_head_not_from_the_working_tree() {
     assert_eq!(doctor_pin(&data)["pinned"]["version"], "0.0.1");
 }
 
+/// The shared remote need not be named `origin`: the only remote stands
+/// for it. Several remotes without `origin` cannot be told apart, which is
+/// reported; no branch is guessed.
+#[test]
+fn the_only_remote_is_read_whatever_its_name() {
+    let (data, _) = data_repo("pin-upstream", Some(&pin("0.0.1", COMMIT)));
+    let bare = run_git(&data, &["remote", "get-url", "origin"]);
+    run_git(&data, &["remote", "rename", "origin", "upstream"]);
+    let check = doctor_pin(&data);
+    assert_eq!(check["remote"], "upstream", "{check}");
+    assert_eq!(check["pinned"]["version"], "0.0.1", "{check}");
+
+    // Its upstream/HEAD missing: told, with the command for this remote.
+    run_git(&data, &["remote", "set-head", "upstream", "--delete"]);
+    let check = doctor_pin(&data);
+    assert_eq!(
+        (check["status"].as_str(), check["reason"].as_str()),
+        (Some("unconfirmed"), Some("no_remote_head"))
+    );
+    assert_eq!(check["remote"], "upstream");
+    let out = art(&data, &["report", "doctor"]);
+    let pretty = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        pretty.contains("git remote set-head upstream --auto"),
+        "{pretty}"
+    );
+    run_git(&data, &["remote", "set-head", "upstream", "main"]);
+
+    // A second remote, and neither is origin: not known which to read.
+    run_git(&data, &["remote", "add", "mirror", bare.trim()]);
+    let check = doctor_pin(&data);
+    assert_eq!(
+        (check["status"].as_str(), check["reason"].as_str()),
+        (Some("unconfirmed"), Some("ambiguous_remote"))
+    );
+    assert!(check.get("remote").is_none() && check.get("pinned").is_none());
+    let start = json(&data, &["run", "start", "--harness", "openai/codex/cli"]);
+    assert_eq!(start["art_pin"]["reason"], "ambiguous_remote", "{start}");
+
+    // With origin among them, origin is read.
+    run_git(&data, &["remote", "rename", "mirror", "origin"]);
+    run_git(&data, &["fetch", "--quiet", "origin"]);
+    run_git(&data, &["remote", "set-head", "origin", "main"]);
+    let check = doctor_pin(&data);
+    assert_eq!(check["remote"], "origin", "{check}");
+    assert_eq!(check["pinned"]["version"], "0.0.1", "{check}");
+}
+
 #[test]
 fn a_missing_or_broken_pin_is_reported_without_failing() {
     // origin without origin/HEAD: the pin cannot be found, which is told,

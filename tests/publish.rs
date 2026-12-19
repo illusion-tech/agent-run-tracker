@@ -962,7 +962,6 @@ fn the_pinned_release_is_checked_before_the_push() {
         source: "git".to_owned(),
         commit: Some(commit.to_owned()),
         dirty: Some(false),
-        cargo_install: None,
     };
     let seen = std::cell::RefCell::new(Vec::new());
     let notify = |check: &PinCheck| {

@@ -50,17 +50,27 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // `cargo package` writes `Cargo.toml.orig` into every package it builds:
     // the one crates.io serves, a local `cargo package` and the copy that
-    // `cargo publish` verifies inside this repository's `target/`. Nothing
-    // here tells them apart, so the source is only `package`. Never ask git
-    // about a package: the directory that holds it may belong to an
-    // unrelated working tree.
+    // `cargo publish` verifies inside this repository's `target/`. Only where
+    // the package is tells them apart: Cargo builds a package it downloaded
+    // from a registry where it unpacked it ([`unpacked_from_registry`]), and
+    // any other is `package`. Never ask git about a package: the directory
+    // that holds it may belong to an unrelated working tree.
     let (source, checkout) = if dir.join("Cargo.toml.orig").is_file() {
         // That verification shares this script's output with the checkout's
         // own builds. Cargo resolves a relative path against the package
         // being built, and the checkout has no `Cargo.toml.orig`, so its next
         // build runs this script again instead of reporting `package`.
         println!("cargo:rerun-if-changed=Cargo.toml.orig");
-        ("package", None)
+        let package = format!(
+            "{}-{}",
+            env::var("CARGO_PKG_NAME").expect("set by Cargo"),
+            env::var("CARGO_PKG_VERSION").expect("set by Cargo")
+        );
+        if unpacked_from_registry(&dir, &package) {
+            ("registry", None)
+        } else {
+            ("package", None)
+        }
     } else {
         // An edit, checkout or reset of an input changes the input itself.
         // Inputs stay relative to the package being built: a package lacks
@@ -109,6 +119,18 @@ fn main() {
         .unwrap_or_default();
     set("ART_BUILD_RUSTC", rustc.trim());
     set("ART_BUILD_INPUTS", &INPUTS.join(","));
+}
+
+/// Whether `dir` is where Cargo unpacks `package` (`<name>-<version>`)
+/// downloaded from a registry, such as crates.io or a mirror of it:
+/// `registry/src/<registry>/<package>` in Cargo's home. A local
+/// `cargo package` builds under `target/package/` instead.
+pub fn unpacked_from_registry(dir: &Path, package: &str) -> bool {
+    let mut names = dir.components().rev().map(|part| part.as_os_str());
+    names.next().is_some_and(|name| name == package)
+        && names.next().is_some()
+        && names.next().is_some_and(|name| name == "src")
+        && names.next().is_some_and(|name| name == "registry")
 }
 
 fn set(name: &str, value: &str) {
