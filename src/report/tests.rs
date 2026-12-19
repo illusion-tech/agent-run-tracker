@@ -200,6 +200,7 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
         unpriced_missing_rate_requests: 0,
         unpriced_missing_rates: vec![],
         unpriced_incomplete_usage_requests: 0,
+        art_pin: None,
     };
     for i in 0..3 {
         d.completeness_gaps.push(CompletenessGap {

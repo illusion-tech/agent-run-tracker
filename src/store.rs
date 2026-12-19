@@ -237,6 +237,10 @@ pub struct DoctorReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpriced_missing_rates: Vec<MissingRateGap>,
     pub unpriced_incomplete_usage_requests: u64,
+    /// This build compared with the data repository's pinned release
+    /// (`crate::pin`); the CLI fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_pin: Option<crate::pin::PinCheck>,
 }
 
 /// 未采集评审返工轮次的 PR。
@@ -2668,6 +2672,7 @@ impl TelemetryDb {
             unpriced_missing_rate_requests,
             unpriced_missing_rates: unpriced_missing_rates.into_iter().collect(),
             unpriced_incomplete_usage_requests,
+            art_pin: None,
         })
     }
 

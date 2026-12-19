@@ -117,3 +117,12 @@ version-source = version source
 location = locate
 explicit-file = Specify a file explicitly for this source.
 pending = check
+
+pin-version = This art is { $local }, but the data repository pins { $pinned }. To install the pinned release: { $install }
+pin-commit = This art { $local } was built from commit { $commit }, not from the pinned release commit { $pinned }. To install the pinned release: { $install }
+pin-dirty = This art was built from a modified checkout of the pinned release { $pinned }. To install the pinned release: { $install }
+pin-unconfirmed = Where this art { $local } comes from is unknown, so it cannot be matched with the pinned release. To install the pinned release: { $install }
+pin-invalid = The data repository's art-version.json at { $revision } breaks its rules: { $reason }
+pin-matched = Matches the pinned release { $pinned }.
+pin-absent-file = No pinned release: { $revision } of the data repository has no art-version.json.
+pin-absent-revision = No pinned release: the data repository has no origin/HEAD.

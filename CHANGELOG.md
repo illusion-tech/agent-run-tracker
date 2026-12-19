@@ -7,6 +7,14 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Pinned release** (#138). `art report doctor`, `art run start` and
+  `art publish` compare this build with the release that the data
+  repository pins in `art-version.json`, read from `origin/HEAD` or, for a
+  publication, from its baseline commit. A build of another version or
+  commit, or one with changed inputs, gets a note with the command that
+  installs the pinned release, and `art_pin` in the JSON; no command is
+  refused. `art report doctor` always reports `art_pin`, and counts it as
+  an item when the build does not match.
 - **Build origin** (#137). `art --version` now tells builds of the same
   version apart. After the version it prints the commit and its UTC date,
   such as `(0fc14f4 2026-12-18)`, adds `-dirty` when a build input differs

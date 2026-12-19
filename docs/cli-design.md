@@ -429,6 +429,35 @@ pinned release; a modified source tree can still report anything. The
 command needs no configuration, data repository or network, and the display
 language changes neither form.
 
+#### Pinned release
+
+A data repository pins the release that checks it in `art-version.json` at
+its data root: exactly one JSON object whose `schema_version` is the integer
+`1`, whose `version` is `MAJOR.MINOR.PATCH` without leading zeros and whose
+`commit` is the full lowercase ID of that release's commit, each field
+appearing once. `art report doctor` and `art run start` read the file from
+the commit that `origin/HEAD` names, the default branch as last fetched,
+never from the working tree; `art publish` reads it from its baseline
+commit. Each compares this build with it:
+
+| `status` | Meaning |
+| --- | --- |
+| `matched` | The pinned version, built from the pinned commit without changes (`source` `git`) or from a Cargo package (`package`). |
+| `mismatched` | Another version, another commit or changed build inputs: `reason` is `version`, `commit` or `dirty`. |
+| `unconfirmed` | The pinned version, but `source` is `unknown` (`reason` `source_unknown`). |
+| `invalid` | The file breaks the rules; `reason` says how. |
+| `absent` | Nothing to compare with: no `origin/HEAD` (`no_revision`) or no file (`no_file`). |
+
+The result, `art_pin`, also holds `revision`, the data repository commit
+read, `pinned` (`version`, `commit`), `local` (`version`, `source`,
+`commit`, `dirty`, as [Build origin](#build-origin) defines them) and
+`install`, a command that installs the pinned release when this build is
+not it. `art report doctor` always reports it. `art run start` and
+`art publish` add it to their JSON only when it is `mismatched`,
+`unconfirmed` or `invalid`, and otherwise print it as a note on stderr
+unless `--quiet`. The check refuses no command and never downloads or
+replaces an executable.
+
 ### Run Lifecycle (`art run`)
 
 - `art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>] [--task <TASK_ID>]... [--parent <RUN_ID>] [--year-month <YYYY-MM>]`
@@ -436,6 +465,7 @@ language changes neither form.
   - Requires an idle Git worktree. Records `run_started` with the current `HEAD` as `base_oid` when available, then one `task_linked` record for each distinct `--task`. Work items not known at the start are linked later with `run link-task`; the Run needs at least one before it ends.
   - Each `--task` is checked as in [Work items](#work-items) before anything is created; a malformed or foreign work item, or a dataset without a declaration, fails with exit code `2`.
   - `--harness` must be an ID that the harness registry holds exactly ([Harness and Model Registries](registry.md)). Anything else fails with exit code `2` and `unregistered_harness` before any write; case variants and hint targets are named as candidates, never accepted.
+  - Reports a build that does not match the data repository's [pinned release](#pinned-release); `--json` adds `art_pin`.
 - `art run status` — displays the current worktree active run (or `{"active": null}` with `--json`). `task_ids` lists the work items its file links, or is `null` when the file cannot be read.
 - `art run link-task --task <TASK_ID>... [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Links work items to the active Run, or to the Run that `--run` names. Links are only added, never removed. A work item the Run already links is the same record and is skipped (`skipped_duplicates`); `task_ids` lists every work item of the Run afterwards.
@@ -696,7 +726,7 @@ because the public facts and claims are the authority.
   - `--auto-merge` (with `--via pr` only) turns on auto-merge for the pull request while its head is still the commit of this publication (`gh pr merge --auto --match-head-commit`). The check applies when auto-merge is turned on. Once on, auto-merge stays on for later pushes of anyone with write access, so a later publication of the unit merges as well once its checks pass. Without `--auto-merge`, the auto-merge of a reused pull request stays as it is; turn it off with `gh pr merge --disable-auto` before publishing records that need a look first. A data repository with a merge queue needs no `--merge-method`; without one, give it, or the pull request stays open without auto-merge and the command fails with exit code `1`. Whether and when the pull request merges is for the rules of the data repository.
   - `git` and `gh` use the login the user already has; ART reads no token. `--via pr` needs `gh` installed and logged in to the host of the remote, which is checked before anything is pushed, and supports GitHub remotes only. Every `gh` call names that host, so `GH_HOST` cannot send it to another one. Publishing from a fork is not supported: without push access to the data repository, the push fails and records are submitted from a fork by hand.
   - `--dry-run` lists the files and how each differs from the baseline, without fetching, creating a worktree or branch, or pushing. It compares with the local remote-tracking branch and reports in `base_current` whether that is still what the remote names. It does not compare with the branch of the unit.
-  - `--json` reports `dataset`, `task` or `run`, `via`, `dry_run`, `remote`, `base_branch`, `base` (the baseline commit), `files` (each with `path` relative to the data root, `git_path` as Git tracks it, `kind` of `run`, `pr` or `task`, and `status`), `published` (whether a commit was pushed), `branch`, `commit` (the commit pushed, or the head of the branch that already held the files) and `pull_request`. The pull request has `number`, `url`, `created` (`true` when this publication opened it, `false` when it reused one, `null` when it was found open after a failed attempt to open it), and `auto_merge` and `in_merge_queue` as the forge reports them afterwards.
+  - `--json` reports `dataset`, `task` or `run`, `via`, `dry_run`, `remote`, `base_branch`, `base` (the baseline commit), `files` (each with `path` relative to the data root, `git_path` as Git tracks it, `kind` of `run`, `pr` or `task`, and `status`), `published` (whether a commit was pushed), `branch`, `commit` (the commit pushed, or the head of the branch that already held the files) and `pull_request`. The pull request has `number`, `url`, `created` (`true` when this publication opened it, `false` when it reused one, `null` when it was found open after a failed attempt to open it), and `auto_merge` and `in_merge_queue` as the forge reports them afterwards. It adds `art_pin` when this build does not match the [pinned release](#pinned-release) at `base`.
   - An error after the push still exits `1`, and with `--json` its object on stderr also holds the fields above as far as they are known: `published`, `branch`, `commit` and `pull_request`. `pull_request_unknown: true` means that a lookup or an attempt to open the pull request failed without an answer, so whether the branch has an open pull request is not known. Publishing again is safe in every case: it pushes nothing when the branch already holds the files, and reuses an open pull request.
 
 ### Reporting & Diagnostics (`art report`)
@@ -783,7 +813,9 @@ expectations even on exit 0.
   examples per category. Check all four arrays even on success
   (`completeness_gaps`, `unresolved_commits`, `missing_rework_rounds`,
   `unregistered_models`). An unresolved commit with no recorded reason
-  has an unknown cause. Use JSON for full original OIDs.
+  has an unknown cause. Use JSON for full original OIDs. `art_pin`
+  compares this build with the [pinned release](#pinned-release), and
+  counts as an item unless it is `matched` or `absent`.
 
 A partial request or logical tool call makes the Run's effective coverage
 partial in all reports and `run list`, even after `run end` declares

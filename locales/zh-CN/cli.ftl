@@ -117,3 +117,12 @@ version-source = 版本来源
 location = 定位
 explicit-file = 本入口须显式指定文件
 pending = 注意
+
+pin-version = 当前 art 为 { $local }，但数据仓库锁定的是 { $pinned }。安装锁定版本：{ $install }
+pin-commit = 当前 art { $local } 由提交 { $commit } 构建，不是锁定版本的发布提交 { $pinned }。安装锁定版本：{ $install }
+pin-dirty = 当前 art 由锁定版本 { $pinned } 的检出构建，但检出中有修改。安装锁定版本：{ $install }
+pin-unconfirmed = 无法确定当前 art { $local } 的来源，不能与锁定版本核对。安装锁定版本：{ $install }
+pin-invalid = 数据仓库 { $revision } 中的 art-version.json 不符合规则：{ $reason }
+pin-matched = 与锁定版本 { $pinned } 一致。
+pin-absent-file = 没有锁定版本：数据仓库的 { $revision } 中没有 art-version.json。
+pin-absent-revision = 没有锁定版本：数据仓库没有 origin/HEAD。
