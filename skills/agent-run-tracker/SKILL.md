@@ -49,17 +49,21 @@ or reviewed revision. Check `art --version` and the relevant subcommand's
 `--help`. Never start a Run to test an ID.
 
 Releases after 0.8.0 report where a build comes from. `art --version`
-appends the commit and its UTC date, `-dirty`, `registry`, `package` or
-`source unknown`, and `art --json version` returns the fields used below.
+appends the commit and its UTC date, `-dirty`, `crates.io`, `registry`,
+`package` or `source unknown`, and `art --json version` returns the fields used below.
 
 To match a release that a project pins, require `version` to equal the
 pinned version and one of the following:
 
 - `source` is `git`, `commit` equals the pinned full commit ID and `dirty`
   is false;
-- `source` is `registry`: Cargo built it from the package it downloaded
-  from a registry such as crates.io, as `cargo install` does. A `package`
-  build, such as one from a local `cargo package`, does not match.
+- `source` is `crates_io`: Cargo built it from the package it downloaded
+  from crates.io, as `cargo install` does.
+
+A `registry` build came from another registry, such as a mirror or an
+alternate registry, which may serve other files under the same version. It
+does not match, and neither does a `package` build, such as one from a
+local `cargo package`.
 
 Releases after 0.8.0 also compare themselves with the data repository's
 `art-version.json`: `art --json report doctor` reports the result as

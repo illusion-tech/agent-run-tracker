@@ -122,6 +122,7 @@ pin-version = 当前 art 为 { $local }，但数据仓库锁定的是 { $pinned 
 pin-commit = 当前 art { $local } 由提交 { $commit } 构建，不是锁定版本的发布提交 { $pinned }。安装锁定版本：{ $install }
 pin-dirty = 当前 art 由锁定版本 { $pinned } 的检出构建，但检出中有修改。安装锁定版本：{ $install }
 pin-unconfirmed = 无法确定当前 art { $local } 的来源，不能与锁定版本核对。安装锁定版本：{ $install }
+pin-registry = 当前 art { $local } 由 Cargo 从 crates.io 以外的 registry（例如镜像或独立 registry）下载的包构建，不能与锁定版本核对。从 crates.io 安装锁定版本：{ $install }
 pin-package = 当前 art { $local } 由一个并非 Cargo 从 registry 下载的 Cargo 包构建（例如本地 cargo package 打出的包），不能与锁定版本核对。安装锁定版本：{ $install }
 pin-invalid = 数据仓库 { $revision } 中的 art-version.json 不符合规则：{ $reason }
 pin-matched = 与锁定版本 { $pinned } 一致。
