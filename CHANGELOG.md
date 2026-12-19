@@ -5,6 +5,43 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+- **Model registry**. The [models.dev](https://models.dev/models.json?type=all)
+  snapshot adds 20 IDs, bringing the total to 736. It includes
+  `google/gemini-helium`, which Antigravity reports as `gemini-helium-high`
+  for the execution turns of Plan+Execute runs (#130). All existing IDs and
+  aliases remain available. Projects that check model IDs must upgrade their
+  registry dependency to recognize the new IDs.
+
+  - `abacusai/smaug-flash`
+  - `affine/affine-i-9b`
+  - `anthropic/claude-mythos-5-2`
+  - `ath-maas/ovisocr3`
+  - `bytedance-seed/coze-2.2-turbo`
+  - `bytedance-seed/seed-character-251128`
+  - `google/gemini-helium`
+  - `literal-labs/whittle-9b`
+  - `meituan/longcat-2.6-flash-preview`
+  - `meta/muse-glimmer-1.5`
+  - `mistral/mistral-5-flash`
+  - `mistral/mistral-5-nano`
+  - `paddlepaddle/paddleocr-vl-1.6`
+  - `sensenova/sensenova-6.9-flash`
+  - `stepfun/stepaudio-3-chat`
+  - `substrate-ai/orion-plus-27.1`
+  - `tether/visionpsy2-850m`
+  - `typesafe/jev-1.16.0`
+  - `xiaomi/mimo-v2.6-pro-mopd`
+  - `xiaomi/xiaomi-ocr-0`
+- **Public reference pricelist** `2026-12-19`. Price `google/gemini-helium`
+  from 2026-12-18 at the Gemini API standard paid-tier rates: $1.50 input,
+  $0.075 cache read and $7.50 output per 1M tokens. Like other Gemini 4
+  models, its cache writes cost 1.0x input until 2027-01-12 and 1.25x
+  ($1.875) from then on. Reports now recompute these requests read-only
+  instead of listing the model under `unregistered_models` and
+  `pricing_gaps` (#130).
+
 ## 0.8.0
 
 ### Highlights

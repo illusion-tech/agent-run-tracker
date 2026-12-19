@@ -24,6 +24,13 @@ const JAN_11_2027_MS: i64 = 1_799_711_999_999; // 2027-01-11T23:59:59.999Z
 const JAN_12_2027_MS: i64 = 1_799_712_000_000; // 2027-01-12T00:00:00.000Z
 const DEC_02_2026_MS: i64 = 1_796_169_600_000; // 2026-12-02T00:00:00.000Z
 
+/// The version of the bundled pricelist that reports recompute from.
+fn pricelist_version() -> &'static str {
+    agent_run_registry::pricelist()
+        .expect("the bundled pricelist loads")
+        .pricelist_version()
+}
+
 fn req_event(
     run_id: &str,
     seq: u32,
@@ -187,7 +194,7 @@ fn partition_claude_and_minimax_recompute_with_exact_and_lower_bound() {
         s_claude.cost_basis,
         Some(ReportedCostBasis::PricelistRecomputed)
     );
-    assert_eq!(s_claude.pricelist_versions, vec!["2026-12-18"]);
+    assert_eq!(s_claude.pricelist_versions, vec![pricelist_version()]);
     // claude_code_transcript declares unrecorded-calls Run coverage gaps, so task-level exact is None
     // while observed_estimated_cost_usd preserves the proven request sum lower bound.
     assert_eq!(s_claude.estimated_cost_usd, None);
@@ -341,7 +348,7 @@ fn native_cost_preserved_snapshot_ignored_and_mixed_bases_isolated() {
     // Strict isolation: top-level exact and observed MUST be None when bases mix.
     assert_eq!(summary.estimated_cost_usd, None);
     assert_eq!(summary.observed_estimated_cost_usd, None);
-    assert_eq!(summary.pricelist_versions, vec!["2026-12-18"]);
+    assert_eq!(summary.pricelist_versions, vec![pricelist_version()]);
     let sdk = summary
         .cost_by_basis
         .get(&CostBasisKey::SdkEstimated)
@@ -415,7 +422,10 @@ fn doctor_reports_unpriced_diagnostics() {
     .unwrap();
 
     let doctor = db.doctor_report().unwrap();
-    assert_eq!(doctor.pricelist_version.as_deref(), Some("2026-12-18"));
+    assert_eq!(
+        doctor.pricelist_version.as_deref(),
+        Some(pricelist_version())
+    );
     assert_eq!(doctor.unpriced_models, vec!["openai/gpt-5.4"]);
     assert_eq!(doctor.unpriced_missing_timestamp_requests, 1);
     assert_eq!(doctor.unpriced_before_pricelist_requests, 1);
@@ -490,7 +500,7 @@ fn cli_pricelist_reports_compare_and_binding_invariance() {
         .unwrap();
     assert!(pl_out.status.success());
     let pl_json: Value = serde_json::from_slice(&pl_out.stdout).unwrap();
-    assert_eq!(pl_json["pricelist_version"], "2026-12-18");
+    assert_eq!(pl_json["pricelist_version"], pricelist_version());
     assert_eq!(pl_json["entry"]["cache_write"], 3.75);
 
     // Invalid date exits with validation code 2
@@ -555,10 +565,10 @@ fn cli_pricelist_reports_compare_and_binding_invariance() {
         let val: Value = serde_json::from_slice(&out.stdout).unwrap();
         if args.contains(&"task") || args.contains(&"breakdown") {
             assert_eq!(val["cost_basis"], "pricelist_recomputed");
-            assert_eq!(val["pricelist_versions"], json!(["2026-12-18"]));
+            assert_eq!(val["pricelist_versions"], json!([pricelist_version()]));
             assert!(val["observed_estimated_cost_usd"].as_f64().is_some());
         } else if args.contains(&"doctor") {
-            assert_eq!(val["pricelist_version"], "2026-12-18");
+            assert_eq!(val["pricelist_version"], pricelist_version());
         }
     }
 
@@ -2032,7 +2042,7 @@ fn historical_unversioned_pricelist_recomputed_isolates_from_current_pricelist()
 
     let sum = db.task_summary(&t_same).unwrap();
     assert_eq!(sum.cost_basis, Some(ReportedCostBasis::Mixed));
-    assert_eq!(sum.pricelist_versions, vec!["2026-12-18"]);
+    assert_eq!(sum.pricelist_versions, vec![pricelist_version()]);
     assert!(
         sum.pricing_gaps
             .contains(&"historical_pricelist_version_unknown".to_owned()),
@@ -2312,7 +2322,7 @@ fn report_runs_text_renders_pricing_gaps_and_pricelist_details() {
         let pl_text = String::from_utf8_lossy(&pl_out.stdout);
         assert!(
             pl_text.contains("2026-12-03")
-                && pl_text.contains("2026-12-18")
+                && pl_text.contains(pricelist_version())
                 && pl_text.contains(agent_run_registry::VERSION),
             "{mode_flag}: {pl_text}"
         );
