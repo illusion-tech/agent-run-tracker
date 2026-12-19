@@ -408,28 +408,21 @@ or if events were split across files. Never edit the pointer to bypass a check.
 | `rustc` | `rustc -V` of the compiler, or `null`. |
 | `registry_version` | Version of the embedded registries. |
 
-`build.rs` records these values:
+`source` is `package` when the package root holds `Cargo.toml.orig`, which
+`cargo package` writes. The build cannot tell a package that crates.io
+served from one made locally, so `package` never shows that a binary is a
+published release: that takes separate evidence of how it was installed.
+Otherwise a `Cargo.toml` that a Git working tree tracks is `git` once the
+commit, its date and the status could all be read; anything else is
+`unknown`. `commit`, `commit_date` and `dirty` are `null` unless `source` is
+`git`.
 
-- A package root that holds `Cargo.toml.orig`, which `cargo package` writes,
-  is `package`, and Git is not consulted. The build cannot tell a package
-  that crates.io served from one made locally, so `package` never shows
-  that a binary is a published release: that takes separate evidence of
-  how it was installed. Otherwise a `Cargo.toml` that a Git working tree
-  tracks is `git` once the commit, its date and the status could all be
-  read; anything else is `unknown`. `commit`, `commit_date` and `dirty`
-  are `null` unless `source` is `git`.
-- Only the git command line reads the repository, since this repository
-  uses SHA-256 object IDs.
-- The build inputs are `build.rs`, `Cargo.toml`, `Cargo.lock`,
-  `rust-toolchain.toml`, `src/`, `locales/` and `registry/`. `dirty` counts
-  their staged and unstaged changes against the commit and ignores
-  untracked files. Other files, such as documentation and tests, neither
-  rebuild the binary nor make it dirty.
-- An incremental build records these values again after a change to an
-  input, to `HEAD`, to the index, to `packed-refs` or a reftable, or to the
-  branch's ref, including its first loose file after it was packed. The Git
-  paths come from `git rev-parse --git-path`, so a linked worktree watches
-  its own `HEAD` and index.
+The build inputs are `build.rs`, `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml`, `src/`, `locales/` and `registry/`. `dirty` counts
+their staged and unstaged changes against the commit and ignores untracked
+files. Other files, such as documentation and tests, neither rebuild the
+binary nor make it dirty. An incremental build records the values again
+after an input, the index or the checked-out commit changes.
 
 The values are self-reported. They tell a mistaken local build from a
 pinned release; a modified source tree can still report anything. The
