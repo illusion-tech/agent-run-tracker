@@ -22,6 +22,9 @@ pub const INPUTS: &[&str] = &[
     "registry",
     "rust-toolchain.toml",
     "src",
+    // The adapters embed sanitized fixtures from `tests/fixtures` in their
+    // unit tests, so a change there must rerun the build script.
+    "tests",
 ];
 
 /// Variables that would point git at another repository than the one that
