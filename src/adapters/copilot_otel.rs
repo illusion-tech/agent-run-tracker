@@ -427,10 +427,23 @@ impl Parsed {
     }
 
     /// Every source session the parsed spans name, sorted.
+    ///
+    /// A generation that holds only a late `invoke_agent` root still names
+    /// its session, even though it holds no chat call.
     pub fn source_sessions(&self) -> Vec<String> {
         self.calls
             .iter()
             .filter_map(|call| call.conversation.as_deref())
+            .chain(
+                self.invocations
+                    .iter()
+                    .filter_map(|invocation| invocation.conversation.as_deref()),
+            )
+            .chain(
+                self.tools
+                    .iter()
+                    .filter_map(|tool| tool.conversation.as_deref()),
+            )
             .map(str::to_owned)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -506,17 +519,12 @@ impl Parsed {
     /// none or several.
     ///
     /// # Errors
-    /// Rejects a file with no chat call or more than one source session.
+    /// Rejects a file with no session or more than one source session.
     pub fn unique_source_session(&self) -> Result<String, String> {
-        let sessions: BTreeSet<&str> = self
-            .calls
-            .iter()
-            .filter_map(|call| call.conversation.as_deref())
-            .collect();
+        let sessions = self.source_sessions();
         if sessions.is_empty() {
             return Err(
-                "Copilot OTel 文件没有受支持的 chat span，未生成计量事实 (copilot_missing_chat)"
-                    .into(),
+                "Copilot OTel 文件没有受支持的 span，未生成计量事实 (copilot_missing_chat)".into(),
             );
         }
         if sessions.len() != 1 {
@@ -526,10 +534,9 @@ impl Parsed {
             ));
         }
         Ok(sessions
-            .first()
-            .copied()
-            .expect("the preceding check proves one source session")
-            .to_owned())
+            .into_iter()
+            .next()
+            .expect("the preceding check proves one source session"))
     }
 
     /// The one source session of an explicit import.
