@@ -16,10 +16,9 @@ pub(super) struct BuildInfo {
     commit: Option<&'static str>,
     commit_date: Option<&'static str>,
     dirty: Option<bool>,
-    /// `git`, `registry`, `package` or `unknown`. A `registry` build used a
-    /// Cargo package that Cargo downloaded from a registry, such as
-    /// crates.io; a `package` build another one, such as one that
-    /// `cargo package` made locally.
+    /// `git`, `crates_io`, `registry`, `package` or `unknown`: a Cargo
+    /// package that Cargo downloaded from crates.io, one from another
+    /// registry, or another one, such as one that `cargo package` made.
     source: &'static str,
     profile: &'static str,
     target: &'static str,
@@ -63,7 +62,8 @@ impl BuildInfo {
 
     /// The version and enough of its origin to tell builds apart:
     /// `0.8.0 (0fc14f4 2026-12-18)`, `0.8.0 (88cb9ef-dirty 2026-12-19)`,
-    /// `0.8.0 (registry)`, `0.8.0 (package)` or `0.8.0 (source unknown)`.
+    /// `0.8.0 (crates.io)`, `0.8.0 (registry)`, `0.8.0 (package)` or
+    /// `0.8.0 (source unknown)`.
     pub(super) fn short(&self) -> String {
         let origin = match (self.source, self.commit, self.commit_date, self.dirty) {
             ("git", Some(commit), Some(date), Some(dirty)) => {
@@ -71,6 +71,7 @@ impl BuildInfo {
                 let dirty = if dirty { "-dirty" } else { "" };
                 format!("{prefix}{dirty} {date}")
             }
+            ("crates_io", ..) => "crates.io".to_owned(),
             ("registry" | "package", ..) => self.source.to_owned(),
             _ => "source unknown".to_owned(),
         };
@@ -158,6 +159,12 @@ pub(super) fn pin_message(check: &PinCheck, lang: Lang) -> String {
             pinned = pinned.version,
             install = install
         ),
+        (_, "registry_unverified") => msg!(
+            lang,
+            "pin-registry",
+            local = local.version,
+            install = install
+        ),
         (_, "package_unverified") => msg!(
             lang,
             "pin-package",
@@ -204,6 +211,7 @@ mod tests {
             info("git", Some(true)).short(),
             "0.8.0 (0fc14f4-dirty 2026-12-18)"
         );
+        assert_eq!(info("crates_io", None).short(), "0.8.0 (crates.io)");
         assert_eq!(info("registry", None).short(), "0.8.0 (registry)");
         assert_eq!(info("package", None).short(), "0.8.0 (package)");
         assert_eq!(info("unknown", None).short(), "0.8.0 (source unknown)");
@@ -211,15 +219,17 @@ mod tests {
         assert_eq!(info("git", None).short(), "0.8.0 (source unknown)");
     }
 
-    /// A local `cargo package` yields the same kind of build as crates.io,
-    /// so neither form may claim a published release.
+    /// Neither another registry nor a local `cargo package` may claim the
+    /// crates.io release of the same name and version.
     #[test]
-    fn a_package_build_never_claims_crates_io() {
-        let package = info("package", None);
-        let json = serde_json::to_value(&package).unwrap();
-        assert_eq!(json["source"], "package");
-        assert!(!package.short().contains("crates"), "{}", package.short());
-        assert!(package.lines().iter().all(|line| !line.contains("crates")));
+    fn only_a_crates_io_build_claims_crates_io() {
+        for source in ["registry", "package"] {
+            let build = info(source, None);
+            let json = serde_json::to_value(&build).unwrap();
+            assert_eq!(json["source"], source);
+            assert!(!build.short().contains("crates"), "{}", build.short());
+            assert!(build.lines().iter().all(|line| !line.contains("crates")));
+        }
     }
 
     #[test]
@@ -272,6 +282,7 @@ mod tests {
             compare(&pin, &build("0.8.0", "git", Some(COMMIT), Some(true)), None),
             compare(&pin, &build("0.8.0", "unknown", None, None), None),
             compare(&pin, &build("0.8.0", "package", None, None), None),
+            compare(&pin, &build("0.8.0", "registry", None, None), None),
         ];
         let absent = |reason: &str| PinCheck {
             status: PinStatus::Absent,
@@ -309,9 +320,10 @@ mod tests {
             assert!(texts[1].contains("0.9.0") && texts[1].contains("--version 0.8.0"));
             assert!(texts[2].contains("1111111") && texts[2].contains("0fc14f4"));
             assert!(texts[5].contains("registry") && texts[5].contains("--version 0.8.0"));
-            assert!(texts[6].contains("0fc14f4") && texts[8].contains("upstream/HEAD"));
-            assert!(texts[8].contains("git remote set-head upstream --auto"));
-            assert!(texts[9].contains("duplicate field"));
+            assert!(texts[6].contains("crates.io") && texts[6].contains("--version 0.8.0"));
+            assert!(texts[7].contains("0fc14f4") && texts[9].contains("upstream/HEAD"));
+            assert!(texts[9].contains("git remote set-head upstream --auto"));
+            assert!(texts[10].contains("duplicate field"));
         }
     }
 }

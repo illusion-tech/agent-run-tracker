@@ -389,8 +389,11 @@ or if events were split across files. Never edit the pointer to bypass a check.
   committer time;
 - `88cb9ef-dirty 2026-12-19`: a build of that commit whose build inputs
   differ from it;
-- `registry`: a build of a Cargo package that Cargo downloaded from a
-  registry, such as crates.io;
+- `crates.io`: a build of the Cargo package that Cargo downloaded from
+  crates.io;
+- `registry`: a build of a Cargo package that Cargo downloaded from another
+  registry, such as a mirror that replaces crates.io or an alternate
+  registry;
 - `package`: a build of another Cargo package, such as one a local
   `cargo package` makes;
 - `source unknown`: neither could be established.
@@ -404,19 +407,22 @@ or if events were split across files. Never edit the pointer to bypass a check.
 | `commit` | Full ID of the commit the build comes from, or `null`. |
 | `commit_date` | UTC date (`YYYY-MM-DD`) of that commit's committer time, or `null`. |
 | `dirty` | Whether a tracked build input differs from that commit, or `null`. |
-| `source` | `git`, `registry`, `package` or `unknown`. |
+| `source` | `git`, `crates_io`, `registry`, `package` or `unknown`. |
 | `profile` | `release` or `debug`: the Cargo profile the build profile inherits from, not its own name. |
 | `target` | Target triple of the build. |
 | `rustc` | `rustc -V` of the compiler, or `null`. |
 | `registry_version` | Version of the embedded registries. |
 
 A package root holds `Cargo.toml.orig`, which `cargo package` writes.
-`source` is `registry` when that root is where Cargo unpacks a package it
-downloaded, `registry/src/<registry>/agent-run-tracker-<VERSION>` in its
-home, which is where `cargo install` builds it, and `package` for any other
-package root, such as `target/package/` after a local `cargo package`. The
-build records this itself, so copying a binary elsewhere does not change
-it. Otherwise a `Cargo.toml` that a Git working tree tracks is `git` once the
+Cargo unpacks a package it downloaded, and builds it, in
+`registry/src/<INDEX>/agent-run-tracker-<VERSION>` in its home, where
+`<INDEX>` names the host of the index it downloaded from. `source` is
+`crates_io` for crates.io's own index (`index.crates.io-<HASH>`), `registry`
+for any other index, and `package` for any other package root, such as
+`target/package/` after a local `cargo package`. Another registry may serve
+other files under the same name and version, and a mirror cannot be told
+from one. The build records this itself, so copying a binary elsewhere does
+not change it. Otherwise a `Cargo.toml` that a Git working tree tracks is `git` once the
 commit, its date and the status could all be read; anything else is
 `unknown`. `commit`, `commit_date` and `dirty` are `null` unless `source` is `git`.
 
@@ -447,9 +453,9 @@ and before anything is pushed. Each compares this build with it:
 
 | `status` | Meaning |
 | --- | --- |
-| `matched` | The pinned version, built from the pinned commit without changes (`source` `git`) or from a package that Cargo downloaded from a registry (`registry`). |
+| `matched` | The pinned version, built from the pinned commit without changes (`source` `git`) or from the package that Cargo downloaded from crates.io (`crates_io`). |
 | `mismatched` | Another version, another commit or changed build inputs: `reason` is `version`, `commit` or `dirty`. |
-| `unconfirmed` | The match cannot be confirmed. `reason` is `source_unknown` for a build of unknown origin, `package_unverified` for a `package` build of the pinned version, `no_remote_head` when the remote has no `<REMOTE>/HEAD`, which `git remote set-head <REMOTE> --auto` sets, and `ambiguous_remote` when there are several remotes and none is `origin`. |
+| `unconfirmed` | The match cannot be confirmed. `reason` is `source_unknown` for a build of unknown origin, `registry_unverified` for a `registry` build and `package_unverified` for a `package` build of the pinned version, `no_remote_head` when the remote has no `<REMOTE>/HEAD`, which `git remote set-head <REMOTE> --auto` sets, and `ambiguous_remote` when there are several remotes and none is `origin`. |
 | `invalid` | The file breaks the rules; `reason` says how. |
 | `absent` | Nothing to compare with: no remote (`no_remote`) or no file (`no_file`). |
 

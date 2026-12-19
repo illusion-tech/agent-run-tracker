@@ -13,7 +13,7 @@ are described on their GitHub Release pages.
   its remote (`origin`, or its only remote) or, for a publication, from its
   baseline commit before anything is pushed. A build of another version or
   commit, one with changed inputs, or one from a Cargo package that Cargo
-  did not download from a registry gets a note with the command that
+  did not download from crates.io gets a note with the command that
   installs the pinned release, and `art_pin` in the JSON; so does a data
   repository whose remote's default branch cannot be read. No command is
   refused. `art report doctor`
@@ -22,10 +22,10 @@ are described on their GitHub Release pages.
 - **Build origin** (#137). `art --version` now tells builds of the same
   version apart. After the version it prints the commit and its UTC date,
   such as `(0fc14f4 2026-12-18)`, adds `-dirty` when a build input differs
-  from that commit, and prints `(registry)` for a build of a package that
-  Cargo downloaded from a registry such as crates.io, `(package)` for a
-  build of another package, such as a local `cargo package`, or
-  `(source unknown)` otherwise. `art version` and `art --json version` list
+  from that commit, and prints `(crates.io)` for a build of the package
+  that Cargo downloaded from crates.io, `(registry)` for one from another
+  registry, such as a mirror, `(package)` for a build of another package,
+  such as a local `cargo package`, or `(source unknown)` otherwise. `art version` and `art --json version` list
   the details. The values are self-reported and do not prove provenance.
   Scripts that compare the whole `art --version` line with `art <VERSION>`
   need to match its prefix instead.

@@ -82,7 +82,7 @@ fn is_commit_id(commit: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LocalBuild {
     pub version: String,
-    /// `git`, `registry`, `package` or `unknown`.
+    /// `git`, `crates_io`, `registry`, `package` or `unknown`.
     pub source: String,
     pub commit: Option<String>,
     pub dirty: Option<bool>,
@@ -123,7 +123,8 @@ impl PinStatus {
 pub struct PinCheck {
     pub status: PinStatus,
     /// `mismatched`: `version`, `commit` or `dirty`. `unconfirmed`:
-    /// `source_unknown`, `package_unverified`, `no_remote_head` or
+    /// `source_unknown`, `registry_unverified`, `package_unverified`,
+    /// `no_remote_head` or
     /// `ambiguous_remote`. `invalid`: what breaks the rules. `absent`:
     /// `no_remote`, `no_revision` or `no_file`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,9 +156,10 @@ impl PinCheck {
 }
 
 /// Compares `local` with `pin`. A build of the pinned version that Cargo
-/// made from a package it downloaded from a registry matches; one from
-/// another package, such as a local `cargo package`, cannot be told from
-/// another build of that version.
+/// made from the package it downloaded from crates.io matches. One from
+/// another registry, which may serve other files under the same name and
+/// version, or from another package, such as a local `cargo package`,
+/// cannot be told from another build of that version.
 pub fn compare(pin: &Pin, local: &LocalBuild, revision: Option<String>) -> PinCheck {
     let (status, reason) = if local.version != pin.version {
         (PinStatus::Mismatched, Some("version"))
@@ -168,7 +170,8 @@ pub fn compare(pin: &Pin, local: &LocalBuild, revision: Option<String>) -> PinCh
             }
             ("git", Some(_), Some(false)) => (PinStatus::Matched, None),
             ("git", Some(_), _) => (PinStatus::Mismatched, Some("dirty")),
-            ("registry", ..) => (PinStatus::Matched, None),
+            ("crates_io", ..) => (PinStatus::Matched, None),
+            ("registry", ..) => (PinStatus::Unconfirmed, Some("registry_unverified")),
             ("package", ..) => (PinStatus::Unconfirmed, Some("package_unverified")),
             _ => (PinStatus::Unconfirmed, Some("source_unknown")),
         }
@@ -411,9 +414,15 @@ mod tests {
                 None,
             ),
             (
-                local("0.8.0", "registry", None, None),
+                local("0.8.0", "crates_io", None, None),
                 PinStatus::Matched,
                 None,
+            ),
+            // A mirror or an alternate registry.
+            (
+                local("0.8.0", "registry", None, None),
+                PinStatus::Unconfirmed,
+                Some("registry_unverified"),
             ),
             // A local `cargo package` of the same version, wherever it is
             // copied to.

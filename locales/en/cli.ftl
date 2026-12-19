@@ -122,6 +122,7 @@ pin-version = This art is { $local }, but the data repository pins { $pinned }. 
 pin-commit = This art { $local } was built from commit { $commit }, not from the pinned release commit { $pinned }. To install the pinned release: { $install }
 pin-dirty = This art was built from a modified checkout of the pinned release { $pinned }. To install the pinned release: { $install }
 pin-unconfirmed = Where this art { $local } comes from is unknown, so it cannot be matched with the pinned release. To install the pinned release: { $install }
+pin-registry = This art { $local } was built from a package that Cargo downloaded from a registry other than crates.io, such as a mirror or an alternate registry, so it cannot be matched with the pinned release. To install the pinned release from crates.io: { $install }
 pin-package = This art { $local } was built from a Cargo package that Cargo did not download from a registry, such as one a local cargo package made, so it cannot be matched with the pinned release. To install the pinned release: { $install }
 pin-invalid = The data repository's art-version.json at { $revision } breaks its rules: { $reason }
 pin-matched = Matches the pinned release { $pinned }.

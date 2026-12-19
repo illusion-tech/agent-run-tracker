@@ -186,26 +186,42 @@ fn embedded_files_are_build_inputs() {
     assert!(embedded >= 7, "{embedded}");
 }
 
-/// Only a package that Cargo unpacked from a registry download is a
-/// `registry` build. A local `cargo package` is not, wherever its binary is
-/// copied to later: the build itself records where it was made.
+/// Only a package that Cargo unpacked from crates.io's own index is a
+/// `crates_io` build; one from another registry is `registry`, and any
+/// other package, such as a local `cargo package`, is `package` wherever its
+/// binary is copied to later: the build itself records where it was made.
 #[test]
-fn only_a_package_cargo_downloaded_is_a_registry_build() {
-    let package = "agent-run-tracker-0.8.0";
-    let from = |path: &str| build_script::unpacked_from_registry(Path::new(path), package);
-    assert!(from(
-        "cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-run-tracker-0.8.0"
-    ));
-    assert!(from(
-        "cargo/registry/src/mirrors.example.org-0123456789abcdef/agent-run-tracker-0.8.0"
-    ));
-    // A local `cargo package`, and the copy that `cargo publish` verifies.
-    assert!(!from("work/art/target/package/agent-run-tracker-0.8.0"));
-    // Another version unpacked there, and a vendored copy.
-    assert!(!from(
-        "cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-run-tracker-0.7.0"
-    ));
-    assert!(!from("work/vendor/agent-run-tracker-0.8.0"));
+fn a_package_build_names_the_index_it_came_from() {
+    let source =
+        |path: &str| build_script::package_source(Path::new(path), "agent-run-tracker-0.8.0");
+    let cache = "cargo/registry/src";
+    assert_eq!(
+        source(&format!(
+            "{cache}/index.crates.io-1949cf8c6b5b557f/agent-run-tracker-0.8.0"
+        )),
+        "crates_io"
+    );
+    // A mirror that replaces crates.io, an alternate registry and crates.io
+    // through its Git index cannot be told from one another.
+    for index in [
+        "mirrors.example.org-0123456789abcdef",
+        "registry.example.com-0123456789abcdef",
+        "github.com-1ecc6299db9ec823",
+    ] {
+        assert_eq!(
+            source(&format!("{cache}/{index}/agent-run-tracker-0.8.0")),
+            "registry"
+        );
+    }
+    // A local `cargo package`, the copy that `cargo publish` verifies,
+    // another version in the cache and a vendored copy.
+    for path in [
+        "work/art/target/package/agent-run-tracker-0.8.0".to_owned(),
+        format!("{cache}/index.crates.io-1949cf8c6b5b557f/agent-run-tracker-0.7.0"),
+        "work/vendor/agent-run-tracker-0.8.0".to_owned(),
+    ] {
+        assert_eq!(source(&path), "package", "{path}");
+    }
 }
 
 /// Runs git in `dir` and fails the test on an error.
