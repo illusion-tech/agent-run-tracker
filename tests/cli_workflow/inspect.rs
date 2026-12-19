@@ -1130,6 +1130,173 @@ fn copilot_watcher_resolves_the_session_from_a_shared_archive() {
 }
 
 #[test]
+fn copilot_watcher_refuses_an_ambiguous_late_root() {
+    let root = temp_dir("rotate-ambiguous-copilot");
+    let data_repo = root.join("data");
+    fs::create_dir_all(&data_repo).unwrap();
+    declare_datasets(&data_repo);
+    let config = root.join("config.json");
+    let dir = root.join("otel");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("otel.jsonl");
+
+    let line = |session: &str,
+                trace: &str,
+                span_id: &str,
+                parent: Option<&str>,
+                name: &str,
+                op: &str,
+                attrs: &str| {
+        let parent = parent
+            .map(|value| format!(r#""parentSpanId":"{value}","#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"span","traceId":"{trace}","spanId":"{span_id}",{parent}"name":"{name}","kind":0,"startTime":[100,0],"endTime":[101,0],"attributes":{{"gen_ai.operation.name":"{op}","gen_ai.conversation.id":"{session}"{attrs}}},"status":{{"code":0}},"resource":{{"attributes":{{"service.name":"github-copilot","service.version":"1.0.126-4"}}}},"instrumentationScope":{{"name":"github.copilot","version":"1.0.126-4"}}}}"#
+        )
+    };
+    let root_span = |session: &str, trace: &str, span_id: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            None,
+            "invoke_agent",
+            "invoke_agent",
+            r#","gen_ai.agent.invocation.root":true"#,
+        )
+    };
+    let chat_span = |session: &str, trace: &str, span_id: &str, parent: &str, response: &str| {
+        line(
+            session,
+            trace,
+            span_id,
+            Some(parent),
+            "chat model",
+            "chat",
+            &format!(
+                r#","gen_ai.response.id":"{response}","gen_ai.response.finish_reasons":["stop"],"gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":2"#
+            ),
+        )
+    };
+
+    let run_a = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+    let run_b = "run_01kbg8m2q4r6t8v9x0z2b4e0a2";
+    let hook = |source: &Path, run: &str, session: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_art"))
+            .current_dir(&root)
+            .env("ART_CONFIG", &config)
+            .args([
+                "--json",
+                "--data-repo",
+                data_repo.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "copilot",
+                "watch",
+                "--file",
+                source.to_str().unwrap(),
+                "--run",
+                run,
+                "--year-month",
+                "2026-12",
+                "--hook",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!(r#"{{"sessionId":"{session}"}}"#).as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Both sessions leave a pending chat in the same archive, so two anchors
+    // hold recoverable evidence.
+    let gen1 = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        root_span("session-amb-a", "trace-aa1", "span-aa1-root"),
+        chat_span(
+            "session-amb-a",
+            "trace-aa1",
+            "span-aa1-chat",
+            "span-aa1-root",
+            "call-aa1",
+        ),
+        chat_span(
+            "session-amb-a",
+            "trace-aa2",
+            "span-aa2-chat",
+            "span-aa2-root",
+            "call-aa2",
+        ),
+        root_span("session-amb-b", "trace-ab1", "span-ab1-root"),
+        chat_span(
+            "session-amb-b",
+            "trace-ab1",
+            "span-ab1-chat",
+            "span-ab1-root",
+            "call-ab1",
+        ),
+        chat_span(
+            "session-amb-b",
+            "trace-ab2",
+            "span-ab2-chat",
+            "span-ab2-root",
+            "call-ab2",
+        ),
+    );
+    fs::write(&source, &gen1).unwrap();
+    let first_a = hook(&source, run_a, "session-amb-a");
+    assert!(first_a.status.success(), "{first_a:?}");
+    let first_b = hook(&source, run_b, "session-amb-b");
+    assert!(first_b.status.success(), "{first_b:?}");
+
+    // The next generation holds one late root. Two pending anchors remain,
+    // so the session is ambiguous and the watcher must refuse rather than
+    // pick the first entry.
+    fs::rename(&source, dir.join("otel.1.jsonl")).unwrap();
+    let gen2 = format!(
+        "{}\n",
+        root_span("session-amb-a", "trace-aa2", "span-aa2-root"),
+    );
+    fs::write(&source, &gen2).unwrap();
+    let second = run_art(
+        &root,
+        &config,
+        &[
+            "--json",
+            "--data-repo",
+            data_repo.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            source.to_str().unwrap(),
+            "--run",
+            run_a,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ],
+    );
+    assert_eq!(second.status.code(), Some(2), "{second:?}");
+    let error = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        error.contains("copilot_ambiguous_session"),
+        "two pending sessions must be reported as ambiguous, got {error}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn copilot_watcher_records_the_generation_of_the_first_round() {
     let root = temp_dir("first-generation-copilot");
     let data_repo = root.join("data");
