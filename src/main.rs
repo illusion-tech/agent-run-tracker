@@ -49,8 +49,8 @@ use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
 use agent_run_tracker::pin::{self, PinCheck};
 use agent_run_tracker::publish::{
-    FileStatus, GhCli, MergeMethod, PublishError, Report as PublishReport,
-    Request as PublishRequest, Unit, Via, publish,
+    FileStatus, GhCli, MergeMethod, PinWatch, PublishError, Report as PublishReport,
+    Request as PublishRequest, Unit, Via, publish_watched,
 };
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::rules::harness_violation;
@@ -1333,19 +1333,25 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
                 base_branch: base_branch.as_deref(),
                 dry_run,
             };
-            let report = publish(&request, &mut GhCli)?;
-            // CI checks the files with the release pinned where they land.
-            let pin = pin_check(&data_repo, &report.base);
+            // The note comes before anything is pushed; JSON carries the
+            // result in the report, also in the one of a failure.
+            let local = version::build().local();
+            let notify = |check: &PinCheck| {
+                if !opts.json && !opts.quiet {
+                    print_pin_notice(check, lang);
+                }
+            };
+            let watch = PinWatch {
+                local: &local,
+                notify: &notify,
+            };
+            let report = publish_watched(&request, &mut GhCli, Some(watch))?;
             if opts.json {
                 let mut value = serde_json::to_value(&report)
                     .map_err(|err| format!("序列化发布结果失败: {err}"))?;
                 value["ok"] = json!(true);
-                if pin.needs_notice() {
-                    value["art_pin"] = json!(pin);
-                }
                 println!("{value}");
             } else if !opts.quiet {
-                print_pin_notice(&pin, lang);
                 render_publish(&report, lang);
             }
             Ok(())
@@ -1637,7 +1643,11 @@ fn handle_run(
                 repo,
                 data_repo,
             };
-            let pin = pin_check(&active.data_repo, pin::REMOTE_HEAD);
+            // Told before the Run is written; it never stops the start.
+            let pin = pin::check_remote_head(&active.data_repo, &version::build().local());
+            if !cli.json && !cli.quiet {
+                print_pin_notice(&pin, cli.lang);
+            }
             let (jsonl_path, ctx_path) = persist_run_start(cli, &worktree, &active, &events)?;
 
             if cli.json {
@@ -1654,7 +1664,6 @@ fn handle_run(
                 }
                 println!("{value}");
             } else if !cli.quiet {
-                print_pin_notice(&pin, cli.lang);
                 println!("{}", msg!(cli.lang, "started", run = run_id));
                 for task in &tasks {
                     cli.lang.field("task", 9, task);
@@ -3406,16 +3415,13 @@ fn handle_report(
         ReportCommand::Doctor { db } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             let mut doctor = store.doctor_report()?;
-            doctor.art_pin = Some(pin_check(&data_repo, pin::REMOTE_HEAD));
+            doctor.art_pin = Some(pin::check_remote_head(
+                &data_repo,
+                &version::build().local(),
+            ));
             output.print(&doctor, report::Text::doctor)
         }
     }
-}
-
-/// This build compared with the release that the data root `root` pins at
-/// `rev` (#138). It only reports: no command is refused for it.
-fn pin_check(root: &Path, rev: &str) -> PinCheck {
-    pin::check(root, rev, &version::build().local())
 }
 
 /// Tells the user about a pin this build does not match, on stderr.

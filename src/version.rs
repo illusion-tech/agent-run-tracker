@@ -4,7 +4,7 @@
 //! null. They identify a build for checks against a pinned release, such as
 //! the telemetry Skill's. They are self-reported and prove nothing against a
 //! modified source tree.
-use agent_run_tracker::pin::{LocalBuild, PinCheck, PinStatus};
+use agent_run_tracker::pin::{self, LocalBuild, PinCheck, PinStatus};
 use serde::Serialize;
 
 use crate::i18n::Lang;
@@ -51,11 +51,19 @@ pub(super) fn build() -> BuildInfo {
 impl BuildInfo {
     /// The facts a pin is compared with.
     pub(super) fn local(&self) -> LocalBuild {
+        // Only a package build needs Cargo's word on where it came from.
+        let cargo_install = (self.source == "package")
+            .then(|| {
+                let exe = std::env::current_exe().ok()?;
+                pin::cargo_install(&exe, &pin::cargo_home()?, self.version)
+            })
+            .flatten();
         LocalBuild {
             version: self.version.to_owned(),
             source: self.source.to_owned(),
             commit: self.commit.map(str::to_owned),
             dirty: self.dirty,
+            cargo_install,
         }
     }
 
@@ -119,10 +127,13 @@ pub(super) fn pin_message(check: &PinCheck, lang: Lang) -> String {
     let reason = check.reason.as_deref().unwrap_or_default();
     let install = check.install.as_deref().unwrap_or_default();
     let Some(pinned) = &check.pinned else {
-        return match check.status {
-            PinStatus::Invalid => msg!(lang, "pin-invalid", revision = revision, reason = reason),
-            _ if reason == "no_file" => msg!(lang, "pin-absent-file", revision = revision),
-            _ => lang.text("pin-absent-revision"),
+        return match (check.status, reason) {
+            (PinStatus::Invalid, _) => {
+                msg!(lang, "pin-invalid", revision = revision, reason = reason)
+            }
+            (_, "no_remote_head") => lang.text("pin-no-remote-head"),
+            (_, "no_file") => msg!(lang, "pin-absent-file", revision = revision),
+            _ => lang.text("pin-absent-remote"),
         };
     };
     match (check.status, reason) {
@@ -146,6 +157,12 @@ pub(super) fn pin_message(check: &PinCheck, lang: Lang) -> String {
             "pin-version",
             local = local.version,
             pinned = pinned.version,
+            install = install
+        ),
+        (_, "package_unverified") => msg!(
+            lang,
+            "pin-package",
+            local = local.version,
             install = install
         ),
         _ => msg!(
@@ -238,6 +255,7 @@ mod tests {
             source: source.to_owned(),
             commit: commit.map(str::to_owned),
             dirty,
+            cargo_install: None,
         };
         let other = "1".repeat(64);
         let checks = [
@@ -254,6 +272,7 @@ mod tests {
             ),
             compare(&pin, &build("0.8.0", "git", Some(COMMIT), Some(true)), None),
             compare(&pin, &build("0.8.0", "unknown", None, None), None),
+            compare(&pin, &build("0.8.0", "package", None, None), None),
         ];
         let absent = |reason: &str| PinCheck {
             status: PinStatus::Absent,
@@ -265,7 +284,9 @@ mod tests {
         };
         let mut invalid = absent("duplicate field `version`");
         invalid.status = PinStatus::Invalid;
-        let others = [absent("no_file"), absent("no_revision"), invalid];
+        let mut no_head = absent("no_remote_head");
+        no_head.status = PinStatus::Unconfirmed;
+        let others = [absent("no_file"), absent("no_remote"), no_head, invalid];
         for lang in [Lang::En, Lang::Zh] {
             let texts: Vec<String> = checks
                 .iter()
@@ -278,7 +299,9 @@ mod tests {
             assert_eq!(unique.len(), texts.len(), "{texts:#?}");
             assert!(texts[1].contains("0.9.0") && texts[1].contains("--version 0.8.0"));
             assert!(texts[2].contains("1111111") && texts[2].contains("0fc14f4"));
-            assert!(texts[5].contains("0fc14f4") && texts[7].contains("duplicate field"));
+            assert!(texts[5].contains("Cargo") && texts[5].contains("--version 0.8.0"));
+            assert!(texts[6].contains("0fc14f4") && texts[8].contains("origin/HEAD"));
+            assert!(texts[9].contains("duplicate field"));
         }
     }
 }

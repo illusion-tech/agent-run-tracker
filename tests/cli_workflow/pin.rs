@@ -140,6 +140,11 @@ fn start_publish_and_doctor_report_a_pin_this_build_does_not_match() {
             && row.contains(&format!("revision={}", &head[..12])),
         "{row}"
     );
+
+    // A real publication checks before its push and reports the result too.
+    let pushed = json(&data, &["publish", "--task", task, "--via", "push"]);
+    assert_eq!(pushed["published"], true);
+    expected(&pushed["art_pin"]);
 }
 
 #[test]
@@ -158,12 +163,31 @@ fn the_pin_comes_from_origin_head_not_from_the_working_tree() {
 
 #[test]
 fn a_missing_or_broken_pin_is_reported_without_failing() {
-    // No origin/HEAD: nothing to compare with, and nothing to tell.
+    // origin without origin/HEAD: the pin cannot be found, which is told,
+    // with the fix; a guessed branch or the working tree never stands in.
     let (data, _) = data_repo("pin-no-head", Some(&pin("0.0.1", COMMIT)));
     run_git(&data, &["remote", "set-head", "origin", "--delete"]);
     let check = doctor_pin(&data);
-    assert_eq!(check["status"], "absent");
-    assert_eq!(check["reason"], "no_revision");
+    assert_eq!(check["status"], "unconfirmed");
+    assert_eq!(check["reason"], "no_remote_head");
+    assert!(check.get("revision").is_none() && check.get("pinned").is_none());
+    let start = json(&data, &["run", "start", "--harness", "openai/codex/cli"]);
+    assert_eq!(start["art_pin"]["reason"], "no_remote_head", "{start}");
+    let out = art(&data, &["report", "doctor", "--compact"]);
+    let compact = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        compact.contains("status=unconfirmed reason=no_remote_head"),
+        "{compact}"
+    );
+
+    // No origin at all: a local data directory has nothing to check.
+    let (data, _) = data_repo("pin-no-remote", Some(&pin("0.0.1", COMMIT)));
+    run_git(&data, &["remote", "remove", "origin"]);
+    let check = doctor_pin(&data);
+    assert_eq!(
+        (check["status"].as_str(), check["reason"].as_str()),
+        (Some("absent"), Some("no_remote"))
+    );
     let start = json(&data, &["run", "start", "--harness", "openai/codex/cli"]);
     assert!(start.get("art_pin").is_none(), "{start}");
 
