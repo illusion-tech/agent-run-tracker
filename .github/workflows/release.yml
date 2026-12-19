@@ -53,7 +53,9 @@ jobs:
             echo "::error::Cargo.toml 的 [workspace.package] 必须恰好声明一个 version"
             exit 1
           fi
-          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          # 草稿 Release 是上次中断的发布，仍须完成。
+          draft="$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null || true)"
+          if [[ "$draft" == false ]]; then
             release=false
           else
             release=true
@@ -324,8 +326,10 @@ jobs:
             tag -a "$TAG" -m "$TAG" "$GITHUB_SHA"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
 
-      # 只重跑失败任务时，`plan` 保留上次的输出，因此本步骤自己检查 Release：
-      # 已存在且属于本标签时，只补传缺少的产物，不覆盖已上传的。
+      # Release 先建成草稿，产物全部上传后才公开，所以公开的 Release 总是完整的。
+      # 上次中断留下的草稿还没公开，重跑时用本次的产物整体覆盖，归档与
+      # SHA256SUMS 来自同一次运行。只重跑失败任务时，`plan` 保留上次的输出，
+      # 因此本步骤自己检查：已公开的 Release 视为完成。
       - name: Create the GitHub Release
         shell: bash
         env:
@@ -333,24 +337,14 @@ jobs:
         run: |
           set -euo pipefail
           assets=(dist/*.tar.gz dist/*.tar.zst dist/*.zip dist/SHA256SUMS)
-          if existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft \
-            --jq '[.tagName, (.isDraft | tostring)] | join(" ")' 2> /dev/null)"; then
-            if [[ "$existing" != "$TAG false" ]]; then
-              echo "::error::已有的 Release 与 $TAG 不符：$existing"
-              exit 1
+          if draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null)"; then
+            if [[ "$draft" == false ]]; then
+              echo "$TAG release already exists"
+              exit 0
             fi
-            uploaded="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-            missing=()
-            for asset in "${assets[@]}"; do
-              if ! grep -qxF -- "${asset#dist/}" <<< "$uploaded"; then
-                missing+=("$asset")
-              fi
-            done
-            if (( ${#missing[@]} )); then
-              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
-            fi
-            echo "$TAG release already exists; uploaded ${#missing[@]} missing assets"
-            exit 0
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest "${assets[@]}"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
