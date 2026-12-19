@@ -88,10 +88,13 @@ gh attestation verify "$(command -v art)" --repo illusion-tech/agent-run-tracker
   --source-digest "$commit"
 ```
 
-In PowerShell, pass `(Get-Command art).Source` as the file. Such an
-executable reports `source` `git` and that commit, so it also matches by the
-rules above. Download or install one only with authorization;
-`cargo binstall agent-run-tracker@<VERSION>` installs the same executable.
+In PowerShell, pass `(Get-Command art).Source` as the file. The command
+reads the attestation from GitHub, so `gh` must be installed and logged in;
+if it cannot run, the match is not confirmed. Such an executable reports
+`source` `git` and that commit, so it also matches by the rules above.
+Download or install one only with authorization.
+`cargo binstall agent-run-tracker@<VERSION>` installs the same executable
+but checks no attestation, so verify the installed file afterwards.
 
 For an authorized install of this release from crates.io, run
 

@@ -10,12 +10,12 @@ are described on their GitHub Release pages.
 - **Prebuilt binaries** (#139). Each GitHub Release attaches `art` for
   Linux on `x86_64` and `aarch64` (glibc 2.35 or later), macOS on Apple
   silicon and Windows on `x86_64`, each as `.tar.gz` (`.zip` for Windows)
-  and as `.tar.zst`, with their SHA-256 digests in `SHA256SUMS`. The release workflow builds them from the release commit
-  before it publishes anything, and GitHub attests each archive and the
-  executable in it, which `gh attestation verify` checks. The release notes
-  show how. `cargo binstall agent-run-tracker` installs the same
-  executable. Other systems, such as Intel Macs, install from source with
-  `cargo install`.
+  and as `.tar.zst`, with their SHA-256 digests in `SHA256SUMS`. The
+  release workflow builds them from the release commit before it publishes
+  anything, and GitHub attests each archive and the executable in it, which
+  `gh attestation verify` checks. The release notes show how.
+  `cargo binstall agent-run-tracker` installs the same executable. Other
+  systems, such as Intel Macs, install from source with `cargo install`.
 - **Pinned release** (#138). `art report doctor`, `art run start` and
   `art publish` compare this build with the release that the data
   repository pins in `art-version.json`, read from the default branch of
