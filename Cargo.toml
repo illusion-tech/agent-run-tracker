@@ -32,16 +32,12 @@ exclude = ["/tests/"]
 name = "art"
 path = "src/main.rs"
 
-# `cargo binstall` installs the executable from the archive that the release
-# workflow attaches to the GitHub Release of each version.
+# `cargo binstall` installs the executable from the `.tar.zst` archive that
+# the release workflow attaches to the GitHub Release of each version.
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.zst"
 bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.zip"
-pkg-fmt = "zip"
+pkg-fmt = "tzstd"
 
 [dependencies]
 agent-run-registry.workspace = true
