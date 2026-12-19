@@ -14,6 +14,9 @@ marked "new" and the summary and revision kinds are still targets.
 | `minimax_code_session_jsonl` | None published; the session ID in `manifest.json` only checks `--source-anchor` | Requests by `responseId`; tools by `toolCallId`; child calls by `child_tool_call_id`, else the parent call ID and index | None (delta records) | `--since-ms` / `--until-ms` by request creation time |
 | `zcode_session_store` | `session.id`, named by `--source-anchor` | Requests by `logical_request_id` and `attempt_index`; tools by `tool_call_id` | None (delta records) | `--since-ms` / `--until-ms` by turn start |
 | `opencode_session_store` | Session ID (`ses_…`), named by `--source-anchor` | Requests by message ID; tools by call ID | None (delta records) | `--from-seq` / `--to-seq` by message `seq` |
+| `copilot_otel` | `gen_ai.conversation.id`, hashed | Requests by `gen_ai.response.id`, else `traceId + spanId`; tools by `gen_ai.tool.call.id`; one root `invoke_agent` unit per trace | Anchor; OTel primary meter and key scheme | full file, one source session, explicit `--run` |
+| `copilot_session_journal` | `usage.accounting.sourceSessionId` | Requests by `usage.accounting.usageId`; reconciliation only | None (reconciliation) | full journal, explicit `--run` |
+| `copilot_cloud_task` | Task ID | No record identity; aggregate report only | None | full response; no ART events |
 
 - Codex Desktop metadata refinements become revisions of the response record.
 - Without an anchor in the log, `--source-anchor` is required.
@@ -43,3 +46,12 @@ marked "new" and the summary and revision kinds are still targets.
 - `claude_code_stream_json` and `claude_code_otel` are retired sources
   ([Claude Code session transcript](claude_code_transcript.md), retired
   sources): their records are no usage and mark their Run's usage as missing.
+- A Copilot OTel record is keyed by `gen_ai.response.id` alone and falls back
+  to `traceId + spanId` only while OTel is that session's primary; a later
+  strong ID becomes an alias and never rekeys the call
+  ([`copilot_otel`](copilot_otel.md)).
+- The Copilot journal and cloud readers publish no request fact: the journal
+  reconciles an existing OTel primary, and the cloud reader reports raw billing
+  units without writing ART events
+  ([`copilot_session_journal`](copilot_session_journal.md),
+  [`copilot_cloud_task`](copilot_cloud_task.md)).

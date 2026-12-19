@@ -1,6 +1,7 @@
 //! Which sources this CLI can inspect, independently of the local machine.
 use std::collections::BTreeSet;
 
+use agent_run_tracker::copilot::{COPILOT_OTEL, COPILOT_SESSION_JOURNAL};
 use agent_run_tracker::identity::{
     ANTIGRAVITY, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_CLI, CODEX_DESKTOP, MCODE_SESSION,
     OPENCODE_SESSION, ZCODE_SESSION,
@@ -45,6 +46,7 @@ struct Source {
     version_source: Option<&'static str>,
     guidance: &'static str,
     pending_fields: &'static [&'static str],
+    inspect_only: bool,
 }
 
 const CLAUDE: &[&str] = &["anthropic/claude-code/cli", "anthropic/claude-code/desktop"];
@@ -60,6 +62,7 @@ const SOURCES: &[Source] = &[
         version_source: None,
         guidance: "每次 exec 输出使用独立且稳定的 --execution-id，缺 thread.started 时给 --source-anchor。只读整份专用输出。",
         pending_fields: &[],
+        inspect_only: false,
     },
     Source {
         harnesses: &["openai/codex/desktop"],
@@ -77,6 +80,7 @@ const SOURCES: &[Source] = &[
         version_source: Some("session_meta.payload.cli_version"),
         guidance: "保留区间前缀作为累计基线。缺原生会话身份时给 --source-anchor。区分请求与用量汇总。",
         pending_fields: &["pending_tools", "incomplete_tail"],
+        inspect_only: false,
     },
     Source {
         harnesses: CLAUDE,
@@ -91,6 +95,7 @@ const SOURCES: &[Source] = &[
         version_source: Some("version"),
         guidance: "同一会话只选转录或 OTel 之一。转录按请求起点选择，主文件、子代理和压缩文件 calls.jsonl.record 需分别预览并导入。",
         pending_fields: &["pending_requests", "pending_tools"],
+        inspect_only: false,
     },
     Source {
         harnesses: CLAUDE,
@@ -102,6 +107,31 @@ const SOURCES: &[Source] = &[
         version_source: Some("app.version"),
         guidance: "使用从会话开始采集的 OTel 日志。多会话文件须给 --source-anchor。勿与同会话转录混用。",
         pending_fields: &["pending_requests", "pending_tools", "orphan_tools"],
+        inspect_only: false,
+    },
+    Source {
+        harnesses: &["github/copilot/cli", "github/copilot/desktop"],
+        adapter: CliAdapterKind::CopilotOtel.name(),
+        source: COPILOT_OTEL,
+        format: "GitHub Copilot local OTel file exporter JSONL",
+        required_args: &["--file"],
+        ranges: &[],
+        version_source: Some("resource.attributes.service.version"),
+        guidance: "显式 ingest 仅接受一个完整 session；要求 --run，primary 固定为 OTel，journal 只能随后 reconciliation。",
+        pending_fields: &[],
+        inspect_only: false,
+    },
+    Source {
+        harnesses: &["github/copilot/cli", "github/copilot/desktop"],
+        adapter: CliAdapterKind::CopilotSession.name(),
+        source: COPILOT_SESSION_JOURNAL,
+        format: "GitHub Copilot persisted events.jsonl",
+        required_args: &["--file"],
+        ranges: &[],
+        version_source: Some("session.start.data.copilotVersion"),
+        guidance: "ingest 仅作既有 OTel primary 的 reconciliation；要求 --run，不写 request/usage，也不切换 primary。",
+        pending_fields: &[],
+        inspect_only: false,
     },
     Source {
         harnesses: &["google/antigravity/desktop"],
@@ -122,6 +152,7 @@ const SOURCES: &[Source] = &[
         version_source: None,
         guidance: "原生目录之外的副本须给 --source-anchor。缺工具结果的末尾请求组可能推迟到下一次预览。",
         pending_fields: &[],
+        inspect_only: false,
     },
     Source {
         harnesses: &["minimax/minimax-code/desktop"],
@@ -133,6 +164,7 @@ const SOURCES: &[Source] = &[
         version_source: None,
         guidance: "用相邻 manifest.json 的 sessionId 核对会话。按请求创建时间选择，工具随请求归属。",
         pending_fields: &["pending_tools", "incomplete_tail"],
+        inspect_only: false,
     },
     Source {
         harnesses: &["z-ai/zcode/desktop"],
@@ -144,6 +176,7 @@ const SOURCES: &[Source] = &[
         version_source: Some("session.version"),
         guidance: "用 --source-anchor 选择会话。按用户提示时间选择整轮，留意尚未结束的轮次。",
         pending_fields: &["open_turns", "pending_tools"],
+        inspect_only: false,
     },
     Source {
         harnesses: &[
@@ -166,6 +199,7 @@ const SOURCES: &[Source] = &[
         version_source: Some("session_v2.version"),
         guidance: "仅适用于可访问的本地会话库。用 --source-anchor 选择会话，工具随消息归属。",
         pending_fields: &["pending_messages", "pending_tools"],
+        inspect_only: false,
     },
 ];
 
@@ -335,14 +369,19 @@ mod tests {
             assert!(sources.insert(s.source));
             assert!(!s.harnesses.is_empty());
             assert!(s.harnesses.iter().all(|id| registry.contains(id)));
-            let import = ingest.find_subcommand(s.adapter).unwrap();
             for flag in s
                 .required_args
                 .iter()
                 .copied()
                 .chain(s.ranges.iter().flat_map(|r| [r.start, r.end]))
             {
-                for command in [import, inspect] {
+                let commands = if s.inspect_only {
+                    vec![inspect]
+                } else {
+                    let import = ingest.find_subcommand(s.adapter).unwrap();
+                    vec![import, inspect]
+                };
+                for command in commands {
                     assert!(
                         command
                             .get_arguments()

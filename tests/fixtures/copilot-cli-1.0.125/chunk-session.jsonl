@@ -1,0 +1,5 @@
+{"type":"session.start","data":{"sessionId":"session-chunk-fixture","version":1,"producer":"copilot-agent","copilotVersion":"1.0.125"},"id":"event-chunk-start"}
+{"type":"assistant.message","data":{"messageId":"message-chunk-a","interactionId":"interaction-chunk-fixture","turnId":"0","phase":"final_answer","outputTokens":2,"chunkIndex":0,"chunkCount":2,"apiCallId":"call-chunk-fixture"},"id":"event-chunk-a"}
+{"type":"assistant.message","data":{"messageId":"message-chunk-b","interactionId":"interaction-chunk-fixture","turnId":"0","phase":"final_answer","outputTokens":3,"chunkIndex":1,"chunkCount":2,"apiCallId":"call-chunk-fixture"},"id":"event-chunk-b"}
+{"type":"session.usage_record","data":{"apiCallIdFromUsageId":true,"usage":{"accounting":{"sourceSessionId":"session-chunk-fixture","sequence":1,"usageId":"call-chunk-fixture"},"model":"model-fixture","inputTokens":40,"outputTokens":5,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0,"finishReason":"stop"}},"id":"event-chunk-usage"}
+{"type":"session.shutdown","data":{"shutdownType":"routine","usageAccountingWatermarks":{"session-chunk-fixture":1}},"id":"event-chunk-shutdown"}

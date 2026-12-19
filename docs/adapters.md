@@ -20,12 +20,19 @@ command reference is
 | [`minimax_code_session_jsonl`](sources/minimax_code_session_jsonl.md) | `minimax-code-session-0.3` | MiniMax Code session logs | `art ingest mcode` | `--since-ms` / `--until-ms` by the creation time of each request |
 | [`zcode_session_store`](sources/zcode_session_store.md) | `zcode-session-store-0.1` | The usage tables of the ZCode session store, `db.sqlite` | `art ingest zcode` | `--since-ms` / `--until-ms` by the start of each turn |
 | [`opencode_session_store`](sources/opencode_session_store.md) | `opencode-session-store-0.1` | The sessions, messages and parts of the OpenCode session store, `opencode.db` | `art ingest opencode` | `--from-seq` / `--to-seq` by the `seq` of each message |
+| [`copilot_otel`](sources/copilot_otel.md) | `copilot-otel-0.1` | Copilot local OTel file-exporter calls and invocation ownership, for the CLI 1.0.125 and App 1.0.126-4 generations | `art ingest copilot-otel` | full file, one source session, explicit `--run` |
+| [`copilot_session_journal`](sources/copilot_session_journal.md) | `copilot-session-0.1` | Copilot persisted usage/accounting reconciliation | `art ingest copilot-session --run <RUN>` | full journal, OTel-primary reconciliation only |
+| [`copilot_cloud_task`](sources/copilot_cloud_task.md) | `copilot-cloud-0.1` | Agent Tasks API per-session raw billing units | `art copilot cloud --file <json>` (report-only) | full response; no ART events |
 
 `art ingest inspect` takes the same command and options and previews an
 import without writing. `tests/source_pages.rs` checks the table against
 the code: every source under `src/adapters` has its page, the title of the
 page states the adapter version of the code, and the table names the
 source with that version.
+
+`copilot-otel` emits canonical accounting records only during explicit ingest
+with `--run`; its inspect command remains read-only. The session journal reader
+is still a Phase 0 probe and never produces accounting records by itself.
 
 ## Rules that hold for every source
 

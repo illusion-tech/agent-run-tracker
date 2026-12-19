@@ -121,6 +121,16 @@
       ]
     },
     {
+      "id": "github/copilot/cli",
+      "display_name": "GitHub Copilot CLI",
+      "sources": [
+        {
+          "url": "https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli",
+          "checked_at": "2026-12-14"
+        }
+      ]
+    },
+    {
       "id": "github/copilot/desktop",
       "display_name": "GitHub Copilot App",
       "sources": [

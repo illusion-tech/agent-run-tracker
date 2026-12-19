@@ -12,10 +12,11 @@ use crate::adapters::codex::{DESKTOP_SOURCE, desktop_request_identity};
 use crate::adapters::mcode::MISSING_REQUEST_END_GAP;
 use crate::cache_file;
 use crate::catalog::{StreamView, is_damaged};
+use crate::copilot::NumericConstraint;
 use crate::counter::{Reading, attribute};
 use crate::coverage::{RunNode, RunUsage, cover};
 use crate::dedup::tool_time_stats;
-use crate::identity::{DesktopRecord, RecordKey};
+use crate::identity::{CopilotRecord, DesktopRecord, RecordKey};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
@@ -28,7 +29,7 @@ use crate::schema::{
     Completeness, CostBasis, CounterStreamKey, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload,
     MetricMode, MetricScope, NormalizedUsage, PrSyncRecord, RunStatus, SCHEMA_VERSION,
 };
-use crate::usage::{Bounds, Semantics};
+use crate::usage::{self, Bounds, Semantics};
 
 pub mod breakdown;
 pub mod compare;
@@ -272,7 +273,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 24;
+const CACHE_SCHEMA_VERSION: u32 = 27;
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -289,6 +290,12 @@ const DERIVED_TABLES: &[&str] = &[
     "requests",
     "tool_calls",
     "desktop_usage",
+    "copilot_primary",
+    "copilot_unit_ownership",
+    "copilot_aliases",
+    "copilot_field_evidence",
+    "copilot_request_original",
+    "copilot_request_field_conflict",
     "pr_reviews",
     "task_links",
     "commit_links",
@@ -505,6 +512,10 @@ impl TelemetryDb {
                     native_message_id TEXT,
                     source TEXT NOT NULL DEFAULT '',
                     source_anchor TEXT,
+                    -- The canonical Copilot call digest when the request is
+                    -- one. Indexed so field refinement reads only the calls
+                    -- a batch touched instead of scanning every request.
+                    call_digest TEXT,
                     -- The model name as upstream wrote it: reports derive
                     -- the canonical ID (`model::canonical`), so a change of
                     -- those rules needs no rebuild.
@@ -547,6 +558,8 @@ impl TelemetryDb {
                     ended_at_ms INTEGER,
                     metadata_revision INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE INDEX IF NOT EXISTS requests_by_call_digest
+                    ON requests (call_digest);
                 CREATE TABLE IF NOT EXISTS tool_calls (
                     tool_call_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
@@ -574,6 +587,73 @@ impl TelemetryDb {
                     output_tokens INTEGER,
                     reasoning_output_tokens INTEGER,
                     PRIMARY KEY (run_id, source_anchor)
+                );
+                CREATE TABLE IF NOT EXISTS copilot_primary (
+                    source_anchor TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    primary_meter TEXT NOT NULL,
+                    key_scheme TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE
+                );
+                CREATE TABLE IF NOT EXISTS copilot_unit_ownership (
+                    source_anchor TEXT NOT NULL,
+                    unit_digest TEXT NOT NULL,
+                    unit_kind TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (source_anchor, unit_digest)
+                );
+                CREATE TABLE IF NOT EXISTS copilot_aliases (
+                    source_anchor TEXT NOT NULL,
+                    alias_digest TEXT NOT NULL,
+                    alias_namespace TEXT NOT NULL,
+                    call_digest TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (source_anchor, alias_digest)
+                );
+                CREATE TABLE IF NOT EXISTS copilot_field_evidence (
+                    source_anchor TEXT NOT NULL,
+                    call_digest TEXT NOT NULL,
+                    evidence_digest TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    lower_bound INTEGER,
+                    exact INTEGER,
+                    text_value TEXT,
+                    run_id TEXT NOT NULL,
+                    ingest_event_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (source_anchor, call_digest, evidence_digest)
+                );
+                -- The usage a request stated when it was first written.
+                -- Refinement recomputes from this immutable row, never from
+                -- the already-refined projection, so an incremental import
+                -- and a rebuild of the same JSONL produce the same result.
+                -- Both the disclosed exact values and the observed lower
+                -- bounds are kept: an observed lower bound is evidence about
+                -- a field the record did not state exactly.
+                CREATE TABLE IF NOT EXISTS copilot_request_original (
+                    run_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    input_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_write_input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    reasoning_output_tokens INTEGER,
+                    lo_input_tokens INTEGER,
+                    lo_cache_read_input_tokens INTEGER,
+                    lo_cache_write_input_tokens INTEGER,
+                    lo_output_tokens INTEGER,
+                    lo_reasoning_output_tokens INTEGER,
+                    PRIMARY KEY (run_id, request_id)
+                );
+                -- A field whose disclosed evidence is irreconcilable. The
+                -- state is durable: a later batch must not restore an exact
+                -- value that an earlier batch proved contradictory.
+                CREATE TABLE IF NOT EXISTS copilot_request_field_conflict (
+                    run_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    PRIMARY KEY (run_id, request_id, field)
                 );
                 CREATE TABLE IF NOT EXISTS task_links (
                     task_id TEXT PRIMARY KEY,
@@ -1073,6 +1153,9 @@ impl TelemetryDb {
 
     fn ingest_batch(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
+        // Only the calls this batch touched need refinement. Scanning every
+        // Copilot request on every batch is what made a rebuild quadratic.
+        let mut affected = BTreeSet::new();
         // Register each Run before applying its ending and coverage fields.
         let starts =
             |event: &&EventEnvelope| matches!(event.payload, EventPayload::RunStarted { .. });
@@ -1092,11 +1175,27 @@ impl TelemetryDb {
                 continue;
             }
             inserted += 1;
+            match &event.payload {
+                EventPayload::CopilotFieldEvidence { call_digest, .. } => {
+                    affected.insert(call_digest.clone());
+                }
+                EventPayload::RequestCompleted { .. } => {
+                    if let Ok(RecordKey::Copilot {
+                        record: CopilotRecord::Call { call },
+                        ..
+                    }) = RecordKey::decode(&event.ingest_event_id)
+                    {
+                        affected.insert(call.clone());
+                    }
+                }
+                _ => {}
+            }
             self.apply_event(event)?;
         }
         if !self.defer_recompute {
             self.recompute_dirty_streams()?;
         }
+        self.apply_copilot_field_refinement(&affected)?;
         Ok(inserted)
     }
 
@@ -1364,6 +1463,125 @@ impl TelemetryDb {
                     self.apply_anchor_evidence(&event.run_id, record_id, anchor)?;
                 }
             }
+            EventPayload::CopilotPrimary {
+                primary_meter,
+                key_scheme,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot primary 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_primary (
+                            source_anchor, run_id, primary_meter, key_scheme, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            anchor,
+                            event.run_id,
+                            primary_meter.as_str(),
+                            key_scheme.as_str(),
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot primary 失败: {err}"))?;
+            }
+            EventPayload::CopilotUnitOwnership {
+                unit_digest,
+                unit_kind,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot ownership 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_unit_ownership (
+                            source_anchor, unit_digest, unit_kind, run_id, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            anchor,
+                            unit_digest,
+                            unit_kind.as_str(),
+                            event.run_id,
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot unit ownership 失败: {err}"))?;
+            }
+            EventPayload::CopilotCallAlias {
+                call_digest,
+                alias_namespace,
+                alias_digest,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot alias 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_aliases (
+                            source_anchor, alias_digest, alias_namespace,
+                            call_digest, run_id, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            anchor,
+                            alias_digest,
+                            alias_namespace,
+                            call_digest,
+                            event.run_id,
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot alias 失败: {err}"))?;
+            }
+            EventPayload::CopilotFieldEvidence {
+                call_digest,
+                evidence_digest,
+                field,
+                value,
+                provenance,
+            } => {
+                let anchor = provenance
+                    .source_anchor
+                    .as_deref()
+                    .ok_or("Copilot field evidence 缺少 source_anchor")?;
+                self.conn
+                    .execute(
+                        "INSERT INTO copilot_field_evidence (
+                            source_anchor, call_digest, evidence_digest, field,
+                            lower_bound, exact, text_value, run_id, ingest_event_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            anchor,
+                            call_digest,
+                            evidence_digest,
+                            field.as_str(),
+                            match value {
+                                crate::copilot::FieldEvidenceValue::Numeric {
+                                    lower_bound, ..
+                                } => sql(*lower_bound),
+                                crate::copilot::FieldEvidenceValue::Text { .. } => None,
+                            },
+                            match value {
+                                crate::copilot::FieldEvidenceValue::Numeric { exact, .. } => {
+                                    sql(*exact)
+                                }
+                                crate::copilot::FieldEvidenceValue::Text { .. } => None,
+                            },
+                            match value {
+                                crate::copilot::FieldEvidenceValue::Numeric { .. } => None,
+                                crate::copilot::FieldEvidenceValue::Text { value } => Some(value),
+                            },
+                            event.run_id,
+                            event.ingest_event_id,
+                        ],
+                    )
+                    .map_err(|err| format!("索引 Copilot field evidence 失败: {err}"))?;
+            }
             EventPayload::CommitLinked {
                 original_oid,
                 main_oid,
@@ -1408,10 +1626,22 @@ impl TelemetryDb {
         let missing_initial_baseline = fact.gap_reason.as_deref().is_some_and(lacks_baseline);
         let usage = &fact.bounds.exact_usage();
         let lower = &fact.bounds.lower_usage();
+        let call_digest = fact
+            .request_id
+            .strip_prefix(&format!("{}:", fact.run_id))
+            .and_then(|record| RecordKey::decode(record).ok())
+            .and_then(|key| match key {
+                RecordKey::Copilot {
+                    record: CopilotRecord::Call { call },
+                    ..
+                } => Some(call),
+                _ => None,
+            });
         self.conn
             .execute(
                 "INSERT INTO requests (
-                    request_id, run_id, native_message_id, source, source_anchor, raw_model_id,
+                    request_id, run_id, native_message_id, source, source_anchor, call_digest,
+                    raw_model_id,
                     effective_effort, scope, metric_mode, completeness, gap_reason,
                     missing_initial_baseline, request_latency_ms, run_api_duration_ms, cost_usd,
                     input_tokens, cache_read_input_tokens, cache_write_input_tokens,
@@ -1422,12 +1652,13 @@ impl TelemetryDb {
                     cost_basis, started_at_ms, recorded_at_ms
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                          ?30, ?31, ?32, ?33)
+                          ?30, ?31, ?32, ?33, ?34)
                 ON CONFLICT(request_id) DO UPDATE SET
                     raw_model_id = excluded.raw_model_id,
                     effective_effort = excluded.effective_effort,
                     completeness = excluded.completeness,
                     gap_reason = excluded.gap_reason,
+                    call_digest = excluded.call_digest,
                     metadata_revision = excluded.metadata_revision
                 WHERE excluded.metadata_revision > requests.metadata_revision",
                 params![
@@ -1436,6 +1667,7 @@ impl TelemetryDb {
                     fact.native_message_id,
                     fact.source,
                     fact.source_anchor,
+                    call_digest,
                     fact.raw_model_id,
                     fact.effort,
                     fact.scope,
@@ -1467,6 +1699,337 @@ impl TelemetryDb {
                 ],
             )
             .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
+        // Preserve the usage the request stated when it was first written,
+        // both the disclosed exact values and the observed lower bounds.
+        // Refinement recomputes from this row, so a later batch cannot turn
+        // an already-refined value into the baseline.
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO copilot_request_original
+                    (run_id, request_id, input_tokens, cache_read_input_tokens,
+                     cache_write_input_tokens, output_tokens, reasoning_output_tokens,
+                     lo_input_tokens, lo_cache_read_input_tokens,
+                     lo_cache_write_input_tokens, lo_output_tokens,
+                     lo_reasoning_output_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    fact.run_id,
+                    fact.request_id,
+                    sql(usage.input_tokens),
+                    sql(usage.cache_read_input_tokens),
+                    sql(usage.cache_write_input_tokens),
+                    sql(usage.output_tokens),
+                    sql(usage.reasoning_output_tokens),
+                    sql(lower.input_tokens),
+                    sql(lower.cache_read_input_tokens),
+                    sql(lower.cache_write_input_tokens),
+                    sql(lower.output_tokens),
+                    sql(lower.reasoning_output_tokens),
+                ],
+            )
+            .map_err(|err| format!("写入 Copilot 原始用量失败: {err}"))?;
+        Ok(())
+    }
+
+    /// The fields of one request that carry a durable conflict.
+    fn field_conflicts(&self, run_id: &str, request_id: &str) -> Result<BTreeSet<String>, String> {
+        self.conn
+            .prepare(
+                "SELECT field FROM copilot_request_field_conflict
+                 WHERE run_id = ?1 AND request_id = ?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![run_id, request_id], |row| row.get(0))
+                    .and_then(|rows| rows.collect::<Result<BTreeSet<_>, _>>())
+            })
+            .map_err(|err| format!("读取 Copilot 字段冲突失败: {err}"))
+    }
+
+    /// Record that the disclosed evidence for one field is irreconcilable.
+    fn mark_field_conflict(
+        &self,
+        run_id: &str,
+        request_id: &str,
+        field: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO copilot_request_field_conflict
+                    (run_id, request_id, field)
+                 VALUES (?1, ?2, ?3)",
+                params![run_id, request_id, field],
+            )
+            .map_err(|err| format!("写入 Copilot 字段冲突失败: {err}"))?;
+        Ok(())
+    }
+
+    /// Fill unknown Copilot usage fields from public field evidence.
+    ///
+    /// A field the request already states never changes; a proven lower bound
+    /// only rises. Evidence is read in stable evidence order, so the result
+    /// does not depend on arrival order.
+    ///
+    /// A field whose disclosed evidence is irreconcilable stays conflicting
+    /// for good: the conflict is durable state, not a per-batch decision, so
+    /// a later batch cannot restore an exact value that an earlier batch
+    /// proved contradictory. All disclosed lower bounds are kept, including
+    /// the ones a conflict withdrew.
+    ///
+    /// Only `affected` calls are recomputed: a batch with no Copilot evidence
+    /// and no new Copilot request costs nothing.
+    fn apply_copilot_field_refinement(&self, affected: &BTreeSet<String>) -> Result<(), String> {
+        if affected.is_empty() {
+            return Ok(());
+        }
+        let affected_json = serde_json::to_string(affected)
+            .map_err(|err| format!("序列化受影响 call 失败: {err}"))?;
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT r.run_id, r.request_id, r.source_anchor,
+                        o.input_tokens, o.cache_read_input_tokens,
+                        o.cache_write_input_tokens, o.output_tokens,
+                        o.reasoning_output_tokens,
+                        o.lo_input_tokens, o.lo_cache_read_input_tokens,
+                        o.lo_cache_write_input_tokens, o.lo_output_tokens,
+                        o.lo_reasoning_output_tokens
+                 FROM requests r
+                 LEFT JOIN copilot_request_original o
+                        ON o.run_id = r.run_id AND o.request_id = r.request_id
+                 WHERE r.source = 'copilot_session'
+                   AND r.call_digest IN (SELECT value FROM json_each(?1))",
+            )
+            .map_err(|err| format!("读取 Copilot 请求失败: {err}"))?
+            .query_map(params![affected_json], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                ))
+            })
+            .map_err(|err| format!("读取 Copilot 请求失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取 Copilot 请求失败: {err}"))?;
+
+        for (
+            run_id,
+            request_id,
+            anchor,
+            input,
+            cache_read,
+            cache_write,
+            output,
+            reasoning,
+            lo_input,
+            lo_cache_read,
+            lo_cache_write,
+            lo_output,
+            lo_reasoning,
+        ) in rows
+        {
+            let Some(record) = request_id.strip_prefix(&format!("{run_id}:")) else {
+                continue;
+            };
+            let Ok(RecordKey::Copilot {
+                record: crate::identity::CopilotRecord::Call { call },
+                ..
+            }) = RecordKey::decode(record)
+            else {
+                continue;
+            };
+            let call_digest = call.as_str();
+            if !affected.contains(call_digest) {
+                continue;
+            }
+            let evidence = self
+                .conn
+                .prepare(
+                    "SELECT field, lower_bound, exact FROM copilot_field_evidence
+                     WHERE source_anchor = ?1 AND call_digest = ?2
+                     ORDER BY evidence_digest",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![anchor, call_digest], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    })
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                })
+                .map_err(|err| format!("读取 Copilot field evidence 失败: {err}"))?;
+
+            let mut exact = [None; usage::FIELDS];
+            let mut lower = [None; usage::FIELDS];
+            set_field(&mut exact, &mut lower, usage::INPUT, input, false);
+            set_field(&mut exact, &mut lower, usage::CACHE_READ, cache_read, false);
+            set_field(
+                &mut exact,
+                &mut lower,
+                usage::CACHE_WRITE,
+                cache_write,
+                false,
+            );
+            set_field(&mut exact, &mut lower, usage::OUTPUT, output, false);
+            set_field(&mut exact, &mut lower, usage::REASONING, reasoning, false);
+            set_field(&mut exact, &mut lower, usage::INPUT, lo_input, true);
+            set_field(
+                &mut exact,
+                &mut lower,
+                usage::CACHE_READ,
+                lo_cache_read,
+                true,
+            );
+            set_field(
+                &mut exact,
+                &mut lower,
+                usage::CACHE_WRITE,
+                lo_cache_write,
+                true,
+            );
+            set_field(&mut exact, &mut lower, usage::OUTPUT, lo_output, true);
+            set_field(&mut exact, &mut lower, usage::REASONING, lo_reasoning, true);
+
+            let mut constraints = [NumericConstraint::unknown(); usage::FIELDS];
+            for idx in 0..usage::FIELDS {
+                constraints[idx] = match (exact[idx], lower[idx]) {
+                    (Some(value), bound) => NumericConstraint {
+                        lower_bound: Some(bound.unwrap_or(value).max(value)),
+                        exact: Some(value),
+                    },
+                    (None, Some(bound)) => NumericConstraint::lower_bound(bound),
+                    (None, None) => NumericConstraint::unknown(),
+                };
+            }
+
+            // Durable conflict state. A field that an earlier batch proved
+            // contradictory stays contradictory: a later batch may not
+            // restore an exact value for it. The conflict is enforced after
+            // every merge as well, so no arrival order can recover it.
+            let durable_conflicts = self.field_conflicts(&run_id, &request_id)?;
+            let mut conflict = false;
+            let mut conflicted = [false; usage::FIELDS];
+            for (idx, name) in usage::FIELD_NAMES.iter().enumerate() {
+                if durable_conflicts.contains(*name) {
+                    let bound = constraints[idx].lower_bound.unwrap_or(0);
+                    constraints[idx] = NumericConstraint::lower_bound(bound);
+                    conflicted[idx] = true;
+                    conflict = true;
+                }
+            }
+
+            for (field, evidence_lower, evidence_exact) in &evidence {
+                let Some(idx) = field_index(field) else {
+                    continue;
+                };
+                let constraint = NumericConstraint {
+                    lower_bound: evidence_lower.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
+                    exact: evidence_exact.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
+                };
+                // Only a value the evidence actually states is evidence about
+                // the lower bound. A record that states neither is not zero.
+                let disclosed = constraint.exact.or(constraint.lower_bound);
+                if let Some(value) = disclosed {
+                    constraints[idx] = constraints[idx].at_least_lower_bound(value);
+                }
+                match constraints[idx].merge(constraint) {
+                    Ok(merged) => constraints[idx] = merged,
+                    Err(_) => {
+                        // Incompatible exact values withdraw the exact value
+                        // and keep the larger disclosed lower bound, so the
+                        // result no longer depends on arrival order.
+                        let bound = constraints[idx]
+                            .lower_bound
+                            .max(constraint.lower_bound)
+                            .unwrap_or(0);
+                        constraints[idx] = NumericConstraint::lower_bound(bound);
+                        self.mark_field_conflict(&run_id, &request_id, usage::FIELD_NAMES[idx])?;
+                        conflicted[idx] = true;
+                        conflict = true;
+                    }
+                }
+                if conflicted[idx] {
+                    // The durable conflict wins over the merge above.
+                    let bound = constraints[idx].lower_bound.unwrap_or(0);
+                    constraints[idx] = NumericConstraint::lower_bound(bound);
+                }
+            }
+            // Cross-field constraints (`reasoning <= output`,
+            // `cacheRead/cacheWrite <= input`) are the same ones the writer
+            // applies, so the refinement cannot admit a state the writer
+            // would reject.
+            let bounds = Bounds {
+                exact: constraints.map(|constraint| constraint.exact),
+                lower: constraints.map(|constraint| constraint.lower_bound),
+            };
+            let (bounds, closed_conflicts) = bounds.close(Semantics::ANY);
+            if !closed_conflicts.is_empty() {
+                conflict = true;
+            }
+
+            self.conn
+                .execute(
+                    "UPDATE requests SET
+                        input_tokens = ?3,
+                        cache_read_input_tokens = ?4,
+                        cache_write_input_tokens = ?5,
+                        output_tokens = ?6,
+                        reasoning_output_tokens = ?7,
+                        lo_input_tokens = ?8,
+                        lo_cache_read_input_tokens = ?9,
+                        lo_cache_write_input_tokens = ?10,
+                        lo_output_tokens = ?11,
+                        lo_reasoning_output_tokens = ?12
+                     WHERE run_id = ?1 AND request_id = ?2",
+                    params![
+                        run_id,
+                        request_id,
+                        sql(bounds.exact[usage::INPUT]),
+                        sql(bounds.exact[usage::CACHE_READ]),
+                        sql(bounds.exact[usage::CACHE_WRITE]),
+                        sql(bounds.exact[usage::OUTPUT]),
+                        sql(bounds.exact[usage::REASONING]),
+                        sql(bounds.lower[usage::INPUT]),
+                        sql(bounds.lower[usage::CACHE_READ]),
+                        sql(bounds.lower[usage::CACHE_WRITE]),
+                        sql(bounds.lower[usage::OUTPUT]),
+                        sql(bounds.lower[usage::REASONING]),
+                    ],
+                )
+                .map_err(|err| format!("合并 Copilot field evidence 失败: {err}"))?;
+            if conflict {
+                // The public facts disagree. Keep the request in the report
+                // but mark it, so `art validate` names the conflict instead
+                // of silently reporting one side. The existing coverage gaps
+                // stay: a delivery gap still means the total is unknown.
+                self.conn
+                    .execute(
+                        "UPDATE requests
+                         SET gap_reason = CASE
+                                WHEN gap_reason IS NULL OR gap_reason = ''
+                                    THEN 'usage_field_conflict'
+                                WHEN instr(gap_reason, 'usage_field_conflict') > 0
+                                    THEN gap_reason
+                                ELSE gap_reason || ',usage_field_conflict'
+                             END,
+                             completeness = 'partial'
+                         WHERE run_id = ?1 AND request_id = ?2",
+                        params![run_id, request_id],
+                    )
+                    .map_err(|err| format!("标记 Copilot field evidence 冲突失败: {err}"))?;
+            }
+        }
         Ok(())
     }
 
@@ -2431,6 +2994,35 @@ fn sql(value: Option<u64>) -> Option<i64> {
     value.map(|v| i64::try_from(v).unwrap_or(i64::MAX))
 }
 
+/// Record one field of one Copilot request, as exact or as a lower bound.
+fn set_field(
+    exact: &mut [Option<u64>; usage::FIELDS],
+    lower: &mut [Option<u64>; usage::FIELDS],
+    idx: usize,
+    value: Option<i64>,
+    lower_bound: bool,
+) {
+    let Some(value) = value else { return };
+    let value = u64::try_from(value).unwrap_or(u64::MAX);
+    if lower_bound {
+        lower[idx] = Some(value);
+    } else {
+        exact[idx] = Some(value);
+    }
+}
+
+/// The usage field a Copilot field-evidence row names.
+fn field_index(field: &str) -> Option<usize> {
+    match field {
+        "input_tokens" => Some(usage::INPUT),
+        "cache_read_tokens" => Some(usage::CACHE_READ),
+        "cache_write_tokens" => Some(usage::CACHE_WRITE),
+        "output_tokens" => Some(usage::OUTPUT),
+        "reasoning_tokens" => Some(usage::REASONING),
+        _ => None,
+    }
+}
+
 /// What one request record states, as stored for merging.
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 struct RequestFact {
@@ -2552,6 +3144,12 @@ fn run_status_str(s: RunStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{DERIVED_TABLES, TelemetryDb};
+    use crate::copilot::{COPILOT_SESSION, KeyScheme, PrimaryMeter};
+    use crate::identity::{CopilotRecord, PublicAnchor, RecordKey};
+    use crate::schema::{
+        Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
+        Provenance,
+    };
 
     /// Every table of the projection is derived and cleared when a business
     /// repo is loaded, so nothing of an earlier load remains.
@@ -2572,5 +3170,803 @@ mod tests {
         tables.sort();
         derived.sort();
         assert_eq!(tables, derived);
+    }
+
+    #[test]
+    fn copilot_primary_is_rebuilt_from_public_facts() {
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let key = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Primary,
+        };
+        let event = EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload: EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: Provenance {
+                    source: COPILOT_SESSION.into(),
+                    producer_instance_id: "producer".into(),
+                    source_anchor: Some(anchor.to_string()),
+                    metric_mode: MetricMode::Delta,
+                    scope: MetricScope::SessionTotal,
+                    completeness: Completeness::Complete,
+                    gap_reason: None,
+                    adapter_version: "test".into(),
+                },
+            },
+        };
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        assert_eq!(db.ingest_events(&[event]).unwrap(), 1);
+        let row: (String, String, String) = db
+            .conn
+            .query_row(
+                "SELECT run_id, primary_meter, key_scheme FROM copilot_primary
+                 WHERE source_anchor = ?1",
+                [anchor.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (run, "otel".into(), "otel_response_id_v1".into()));
+    }
+
+    #[test]
+    fn copilot_field_evidence_fills_unknown_fields_in_stable_order() {
+        use crate::copilot::{
+            CopilotCallKey, FieldEvidenceId, FieldEvidenceValue, FieldSemantic, NumericConstraint,
+            PrimaryRegistration,
+        };
+        use crate::schema::{EffortTriple, NormalizedUsage, RunStatus};
+
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let registration = PrimaryRegistration::new(
+            anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelResponseIdV1,
+        )
+        .unwrap();
+        let call = CopilotCallKey::otel_response(&registration, "private-call").unwrap();
+        let call_record = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Call {
+                call: call.digest().as_str().to_owned(),
+            },
+        };
+        let provenance = |scope: MetricScope, completeness: Completeness| Provenance {
+            source: COPILOT_SESSION.into(),
+            producer_instance_id: "producer".into(),
+            source_anchor: Some(anchor.to_string()),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness,
+            gap_reason: None,
+            adapter_version: "test".into(),
+        };
+        let envelope = |id: String, payload: EventPayload| EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: id,
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload,
+        };
+        let primary = envelope(
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            }
+            .encode(),
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: provenance(MetricScope::SessionTotal, Completeness::Complete),
+            },
+        );
+        let request = envelope(
+            call_record.encode(),
+            EventPayload::RequestCompleted {
+                request_id: call_record.entity(&run),
+                native_message_id: None,
+                raw_model_id: "model".into(),
+                effort: EffortTriple::default(),
+                status: RunStatus::Succeeded,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                request_latency_ms: Some(1),
+                run_api_duration_ms: None,
+                run_duration_ms: None,
+                usage: NormalizedUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                },
+                observed_usage: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: provenance(MetricScope::Request, Completeness::Partial),
+            },
+        );
+        let evidence = |id: &str, field: FieldSemantic, value: FieldEvidenceValue| {
+            let evidence_id = FieldEvidenceId::derive(&call, "journal", id, field);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field,
+                    value,
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+        let lower = evidence(
+            "lower",
+            FieldSemantic::ReasoningTokens,
+            FieldEvidenceValue::numeric(NumericConstraint::lower_bound(5)),
+        );
+        let exact = evidence(
+            "exact",
+            FieldSemantic::ReasoningTokens,
+            FieldEvidenceValue::numeric(NumericConstraint::exact(7)),
+        );
+        let conflict = evidence(
+            "conflict",
+            FieldSemantic::InputTokens,
+            FieldEvidenceValue::numeric(NumericConstraint::exact(15)),
+        );
+
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[
+            primary.clone(),
+            request.clone(),
+            lower.clone(),
+            exact.clone(),
+            conflict.clone(),
+        ])
+        .unwrap();
+        let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens,
+                        input_tokens, lo_input_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (Some(7), Some(7), None, Some(15)),
+            ">=5 plus exact 7 gives exact 7; a conflicting exact input withdraws its exact value but keeps the larger disclosed lower bound"
+        );
+        let gap: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT gap_reason FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            gap.as_deref(),
+            Some("usage_field_conflict"),
+            "an incompatible exact value is marked, not silently dropped"
+        );
+
+        // The same evidence in another arrival order gives the same projection.
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary, request, exact, conflict, lower])
+            .unwrap();
+        let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens,
+                        input_tokens, lo_input_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (Some(7), Some(7), None, Some(15)));
+    }
+
+    #[test]
+    fn evidence_without_a_stated_value_is_not_zero() {
+        use crate::copilot::{
+            CopilotCallKey, FieldEvidenceId, FieldEvidenceValue, FieldSemantic, NumericConstraint,
+            PrimaryRegistration,
+        };
+        use crate::schema::{EffortTriple, NormalizedUsage, RunStatus};
+
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let registration = PrimaryRegistration::new(
+            anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelResponseIdV1,
+        )
+        .unwrap();
+        let call = CopilotCallKey::otel_response(&registration, "private-call").unwrap();
+        let call_record = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Call {
+                call: call.digest().as_str().to_owned(),
+            },
+        };
+        let provenance = |scope: MetricScope, completeness: Completeness| Provenance {
+            source: COPILOT_SESSION.into(),
+            producer_instance_id: "producer".into(),
+            source_anchor: Some(anchor.to_string()),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness,
+            gap_reason: None,
+            adapter_version: "test".into(),
+        };
+        let envelope = |id: String, payload: EventPayload| EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: id,
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload,
+        };
+        let primary = envelope(
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            }
+            .encode(),
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: provenance(MetricScope::SessionTotal, Completeness::Complete),
+            },
+        );
+        let request = envelope(
+            call_record.encode(),
+            EventPayload::RequestCompleted {
+                request_id: call_record.entity(&run),
+                native_message_id: None,
+                raw_model_id: "model".into(),
+                effort: EffortTriple::default(),
+                status: RunStatus::Succeeded,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                request_latency_ms: Some(1),
+                run_api_duration_ms: None,
+                run_duration_ms: None,
+                usage: NormalizedUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(100),
+                    ..Default::default()
+                },
+                observed_usage: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: provenance(MetricScope::Request, Completeness::Partial),
+            },
+        );
+        // Legal public evidence that states neither an exact value nor a
+        // lower bound. It is not zero.
+        let empty = |id: &str| {
+            let evidence_id =
+                FieldEvidenceId::derive(&call, "journal", id, FieldSemantic::ReasoningTokens);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field: FieldSemantic::ReasoningTokens,
+                    value: FieldEvidenceValue::numeric(NumericConstraint::unknown()),
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary.clone(), request.clone(), empty("empty")])
+            .unwrap();
+        let row: (Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (None, None),
+            "evidence that states no value leaves the field unknown"
+        );
+
+        // An explicit observed zero is a real disclosed value.
+        let zero = {
+            let evidence_id =
+                FieldEvidenceId::derive(&call, "journal", "zero", FieldSemantic::ReasoningTokens);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field: FieldSemantic::ReasoningTokens,
+                    value: FieldEvidenceValue::numeric(NumericConstraint::exact(0)),
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary, request, zero]).unwrap();
+        let row: (Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (Some(0), Some(0)), "an observed zero is disclosed");
+    }
+
+    #[test]
+    fn conflicting_exact_values_never_restore_an_exact_value() {
+        use crate::copilot::{
+            CopilotCallKey, FieldEvidenceId, FieldEvidenceValue, FieldSemantic, NumericConstraint,
+            PrimaryRegistration,
+        };
+        use crate::schema::{EffortTriple, NormalizedUsage, RunStatus};
+
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let registration = PrimaryRegistration::new(
+            anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelResponseIdV1,
+        )
+        .unwrap();
+        let call = CopilotCallKey::otel_response(&registration, "private-call").unwrap();
+        let call_record = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Call {
+                call: call.digest().as_str().to_owned(),
+            },
+        };
+        let provenance = |scope: MetricScope, completeness: Completeness| Provenance {
+            source: COPILOT_SESSION.into(),
+            producer_instance_id: "producer".into(),
+            source_anchor: Some(anchor.to_string()),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness,
+            gap_reason: None,
+            adapter_version: "test".into(),
+        };
+        let envelope = |id: String, payload: EventPayload| EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: id,
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload,
+        };
+        let primary = envelope(
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            }
+            .encode(),
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: provenance(MetricScope::SessionTotal, Completeness::Complete),
+            },
+        );
+        let request = envelope(
+            call_record.encode(),
+            EventPayload::RequestCompleted {
+                request_id: call_record.entity(&run),
+                native_message_id: None,
+                raw_model_id: "model".into(),
+                effort: EffortTriple::default(),
+                status: RunStatus::Succeeded,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                request_latency_ms: Some(1),
+                run_api_duration_ms: None,
+                run_duration_ms: None,
+                usage: NormalizedUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(100),
+                    ..Default::default()
+                },
+                observed_usage: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: provenance(MetricScope::Request, Completeness::Partial),
+            },
+        );
+        let evidence = |id: &str, value: NumericConstraint| {
+            let evidence_id =
+                FieldEvidenceId::derive(&call, "journal", id, FieldSemantic::ReasoningTokens);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field: FieldSemantic::ReasoningTokens,
+                    value: FieldEvidenceValue::numeric(value),
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+
+        // Two batches that disagree: the second must not restore an exact
+        // value that the first batch proved contradictory, and it must keep
+        // the larger disclosed lower bound.
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[
+            primary.clone(),
+            request.clone(),
+            evidence("five", NumericConstraint::exact(5)),
+        ])
+        .unwrap();
+        db.ingest_events(std::slice::from_ref(&evidence(
+            "seven",
+            NumericConstraint::exact(7),
+        )))
+        .unwrap();
+        let row: (Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (None, Some(7)),
+            "a conflict keeps the larger disclosed lower bound and no exact value"
+        );
+
+        // A third batch still may not restore an exact value.
+        db.ingest_events(std::slice::from_ref(&evidence(
+            "nine",
+            NumericConstraint::exact(9),
+        )))
+        .unwrap();
+        let row: (Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (None, Some(9)),
+            "the durable conflict state survives later evidence"
+        );
+    }
+
+    #[test]
+    fn refinement_keeps_the_observed_lower_bound_from_the_original_record() {
+        use crate::copilot::{CopilotCallKey, PrimaryRegistration};
+        use crate::schema::{EffortTriple, NormalizedUsage, RunStatus};
+
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let registration = PrimaryRegistration::new(
+            anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelResponseIdV1,
+        )
+        .unwrap();
+        let call = CopilotCallKey::otel_response(&registration, "private-call").unwrap();
+        let call_record = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Call {
+                call: call.digest().as_str().to_owned(),
+            },
+        };
+        let provenance = |scope: MetricScope, completeness: Completeness| Provenance {
+            source: COPILOT_SESSION.into(),
+            producer_instance_id: "producer".into(),
+            source_anchor: Some(anchor.to_string()),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness,
+            gap_reason: None,
+            adapter_version: "test".into(),
+        };
+        let envelope = |id: String, payload: EventPayload| EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: id,
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload,
+        };
+        let primary = envelope(
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            }
+            .encode(),
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: provenance(MetricScope::SessionTotal, Completeness::Complete),
+            },
+        );
+        // The record states input and output exactly, leaves reasoning
+        // unstated, and discloses reasoning as an observed lower bound.
+        let request = envelope(
+            call_record.encode(),
+            EventPayload::RequestCompleted {
+                request_id: call_record.entity(&run),
+                native_message_id: None,
+                raw_model_id: "model".into(),
+                effort: EffortTriple::default(),
+                status: RunStatus::Succeeded,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                request_latency_ms: Some(1),
+                run_api_duration_ms: None,
+                run_duration_ms: None,
+                usage: NormalizedUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(100),
+                    ..Default::default()
+                },
+                observed_usage: Some(Box::new(NormalizedUsage {
+                    reasoning_output_tokens: Some(9),
+                    ..Default::default()
+                })),
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: provenance(MetricScope::Request, Completeness::Partial),
+            },
+        );
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary, request]).unwrap();
+        let row: (Option<i64>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (None, Some(9)),
+            "the observed lower bound of the original record must survive the first projection"
+        );
+    }
+
+    #[test]
+    fn refinement_query_uses_the_call_digest_index() {
+        let db = TelemetryDb::open_in_memory().unwrap();
+        let mut stmt = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT r.run_id, r.request_id, r.source_anchor
+                 FROM requests r
+                 LEFT JOIN copilot_request_original o
+                        ON o.run_id = r.run_id AND o.request_id = r.request_id
+                 WHERE r.source = 'copilot_session'
+                   AND r.call_digest IN (SELECT value FROM json_each('[]'))",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let text = plan.join(" | ");
+        assert!(
+            text.contains("requests_by_call_digest") || text.contains("SEARCH r"),
+            "the refinement must not full-scan requests: {text}"
+        );
+    }
+
+    #[test]
+    fn refinement_is_history_independent_and_keeps_the_delivery_gap() {
+        use crate::copilot::{
+            CopilotCallKey, FieldEvidenceId, FieldEvidenceValue, FieldSemantic, NumericConstraint,
+            PrimaryRegistration,
+        };
+        use crate::schema::{EffortTriple, NormalizedUsage, RunStatus};
+
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, "private-session");
+        let run = crate::run_id::generate_run_id().unwrap();
+        let registration = PrimaryRegistration::new(
+            anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelResponseIdV1,
+        )
+        .unwrap();
+        let call = CopilotCallKey::otel_response(&registration, "private-call").unwrap();
+        let call_record = RecordKey::Copilot {
+            anchor: anchor.clone(),
+            record: CopilotRecord::Call {
+                call: call.digest().as_str().to_owned(),
+            },
+        };
+        let provenance = |scope: MetricScope, completeness: Completeness| Provenance {
+            source: COPILOT_SESSION.into(),
+            producer_instance_id: "producer".into(),
+            source_anchor: Some(anchor.to_string()),
+            metric_mode: MetricMode::Delta,
+            scope,
+            completeness,
+            // A delivery gap means the complete total is still unknown.
+            gap_reason: Some("otel_delivery_unconfirmed".into()),
+            adapter_version: "test".into(),
+        };
+        let envelope = |id: String, payload: EventPayload| EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: id,
+            native_event_id: None,
+            run_id: run.clone(),
+            recorded_at_ms: Some(1),
+            payload,
+        };
+        let primary = envelope(
+            RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record: CopilotRecord::Primary,
+            }
+            .encode(),
+            EventPayload::CopilotPrimary {
+                primary_meter: PrimaryMeter::Otel,
+                key_scheme: KeyScheme::OtelResponseIdV1,
+                provenance: provenance(MetricScope::SessionTotal, Completeness::Complete),
+            },
+        );
+        let request = envelope(
+            call_record.encode(),
+            EventPayload::RequestCompleted {
+                request_id: call_record.entity(&run),
+                native_message_id: None,
+                raw_model_id: "model".into(),
+                effort: EffortTriple::default(),
+                status: RunStatus::Succeeded,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                request_latency_ms: Some(1),
+                run_api_duration_ms: None,
+                run_duration_ms: None,
+                usage: NormalizedUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(100),
+                    ..Default::default()
+                },
+                observed_usage: None,
+                raw_usage: None,
+                cost_usd: None,
+                cost_basis: None,
+                counter_stream: None,
+                provenance: provenance(MetricScope::Request, Completeness::Partial),
+            },
+        );
+        let evidence = |id: &str, value: NumericConstraint| {
+            let evidence_id =
+                FieldEvidenceId::derive(&call, "journal", id, FieldSemantic::ReasoningTokens);
+            envelope(
+                RecordKey::Copilot {
+                    anchor: anchor.clone(),
+                    record: CopilotRecord::FieldEvidence {
+                        call: call.digest().as_str().to_owned(),
+                        evidence: evidence_id.as_str().to_owned(),
+                    },
+                }
+                .encode(),
+                EventPayload::CopilotFieldEvidence {
+                    call_digest: call.digest().as_str().to_owned(),
+                    evidence_digest: evidence_id.as_str().to_owned(),
+                    field: FieldSemantic::ReasoningTokens,
+                    value: FieldEvidenceValue::numeric(value),
+                    provenance: provenance(MetricScope::Request, Completeness::Complete),
+                },
+            )
+        };
+        let five = evidence("five", NumericConstraint::exact(5));
+        let seven = evidence("seven", NumericConstraint::exact(7));
+
+        // Two batches: the second must not treat the first's projection as
+        // the original, and the delivery gap must survive the conflict mark.
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary.clone(), request.clone(), five.clone()])
+            .unwrap();
+        db.ingest_events(std::slice::from_ref(&seven)).unwrap();
+        let row: (Option<i64>, Option<i64>, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens, gap_reason
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row.0, None,
+            "two conflicting exact values withdraw the exact"
+        );
+        let gap = row.2.unwrap_or_default();
+        assert!(
+            gap.contains("otel_delivery_unconfirmed"),
+            "the delivery gap survives the conflict mark, got {gap}"
+        );
+        assert!(
+            gap.contains("usage_field_conflict"),
+            "the conflict is also marked, got {gap}"
+        );
+
+        // One batch with the same facts gives the same projection.
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[primary, request, five, seven]).unwrap();
+        let single: (Option<i64>, Option<i64>, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT reasoning_output_tokens, lo_reasoning_output_tokens, gap_reason
+                 FROM requests WHERE run_id = ?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(single.0, row.0, "one batch and two batches must agree");
+        assert_eq!(single.2.unwrap_or_default(), gap, "the gap set must agree");
     }
 }

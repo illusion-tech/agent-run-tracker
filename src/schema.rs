@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::copilot::{FieldEvidenceValue, FieldSemantic, KeyScheme, PrimaryMeter, UnitKind};
+
 /// PR and Task record contract version.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -113,7 +115,11 @@ pub(crate) fn has_declared_usage_gap(gap_reason: Option<&str>) -> bool {
         reasons.split(',').map(str::trim).any(|reason| {
             matches!(
                 reason,
-                "missing_usage" | "missing_response_records" | "unsupported_harness_adapter"
+                "missing_usage"
+                    | "missing_response_records"
+                    | "unsupported_harness_adapter"
+                    | "otel_delivery_unconfirmed"
+                    | "interrupted_usage"
             )
         })
     })
@@ -494,6 +500,33 @@ pub enum EventPayload {
         record_id: String,
         provenance: Provenance,
     },
+    /// The one immutable primary meter and key grammar of a Copilot session.
+    CopilotPrimary {
+        primary_meter: PrimaryMeter,
+        key_scheme: KeyScheme,
+        provenance: Provenance,
+    },
+    /// One canonical start unit claimed by exactly one ART Run.
+    CopilotUnitOwnership {
+        unit_digest: String,
+        unit_kind: UnitKind,
+        provenance: Provenance,
+    },
+    /// One strong, one-to-one alias of an immutable canonical call.
+    CopilotCallAlias {
+        call_digest: String,
+        alias_namespace: String,
+        alias_digest: String,
+        provenance: Provenance,
+    },
+    /// One immutable semantic field observation of a canonical call.
+    CopilotFieldEvidence {
+        call_digest: String,
+        evidence_digest: String,
+        field: FieldSemantic,
+        value: FieldEvidenceValue,
+        provenance: Provenance,
+    },
     /// A work item that the Run works on. A Run links each of its work items
     /// once, declared at the start or added before its end, and never
     /// removes one.
@@ -518,6 +551,10 @@ impl EventPayload {
             | Self::RequestCompleted { provenance, .. }
             | Self::DesktopUsage { provenance, .. }
             | Self::SourceAnchorEvidence { provenance, .. }
+            | Self::CopilotPrimary { provenance, .. }
+            | Self::CopilotUnitOwnership { provenance, .. }
+            | Self::CopilotCallAlias { provenance, .. }
+            | Self::CopilotFieldEvidence { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
             Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
         }
@@ -532,6 +569,10 @@ impl EventPayload {
             | Self::RequestCompleted { provenance, .. }
             | Self::DesktopUsage { provenance, .. }
             | Self::SourceAnchorEvidence { provenance, .. }
+            | Self::CopilotPrimary { provenance, .. }
+            | Self::CopilotUnitOwnership { provenance, .. }
+            | Self::CopilotCallAlias { provenance, .. }
+            | Self::CopilotFieldEvidence { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
             Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
         }

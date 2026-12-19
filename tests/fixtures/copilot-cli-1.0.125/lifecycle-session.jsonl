@@ -1,0 +1,6 @@
+{"type":"session.start","data":{"sessionId":"session-lifecycle-fixture","version":1,"producer":"copilot-agent","copilotVersion":"1.0.125"},"id":"event-lifecycle-start"}
+{"type":"session.compaction","data":{"reason":"context_limit"},"id":"event-lifecycle-compaction"}
+{"type":"session.abort","data":{"reason":"user_cancel"},"id":"event-lifecycle-abort"}
+{"type":"session.resume","data":{"reason":"process_restart"},"id":"event-lifecycle-resume"}
+{"type":"session.fork","data":{"reason":"rewind"},"id":"event-lifecycle-fork"}
+{"type":"session.usage_record","data":{"apiCallIdFromUsageId":true,"usage":{"accounting":{"sourceSessionId":"session-lifecycle-fixture","sequence":1,"usageId":"call-lifecycle-fixture"},"model":"model-fixture","inputTokens":7,"outputTokens":1,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0,"finishReason":"stop"}},"id":"event-lifecycle-usage"}

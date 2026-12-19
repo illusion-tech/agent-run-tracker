@@ -18,6 +18,7 @@ mod run_end;
 mod run_restore;
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,8 @@ use agent_run_tracker::adapters::claude_transcript::{
     Pending as TranscriptPending, TranscriptFilter,
 };
 use agent_run_tracker::adapters::{
-    antigravity, claude_code, claude_otlp, codex, mcode, opencode, zcode,
+    antigravity, claude_code, claude_otlp, codex, copilot_cloud, copilot_otel, copilot_session,
+    mcode, opencode, zcode,
 };
 use agent_run_tracker::baseline::check_against_base;
 use agent_run_tracker::config::{
@@ -40,11 +42,12 @@ use agent_run_tracker::config::{
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
     resolve_repo_name, save_user_config,
 };
+use agent_run_tracker::copilot::COPILOT_SESSION;
 use agent_run_tracker::git_sync::{
     ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported,
     map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
 };
-use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
+use agent_run_tracker::identity::{ArtCliEvent, PublicAnchor, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
 use agent_run_tracker::publish::{
     FileStatus, GhCli, MergeMethod, PublishError, Report as PublishReport,
@@ -211,6 +214,12 @@ enum Commands {
         action: IngestCommand,
     },
 
+    /// 自动跟踪 Copilot OTel 文件并复用已冻结的公开契约。
+    Copilot {
+        #[command(subcommand)]
+        action: CopilotCommand,
+    },
+
     /// 与 Git / PR / 本地 SQLite 缓存同步。
     Sync {
         #[command(subcommand)]
@@ -364,6 +373,8 @@ enum CliAdapterKind {
     Codex,
     ClaudeCode,
     ClaudeCodeOtel,
+    CopilotOtel,
+    CopilotSession,
     Antigravity,
     Mcode,
     Zcode,
@@ -556,6 +567,33 @@ enum IngestCommand {
         year_month: Option<String>,
     },
 
+    /// 显式导入 GitHub Copilot 本地 OTel file exporter 的一个完整 session 文件。
+    CopilotOtel {
+        #[arg(long)]
+        file: PathBuf,
+        /// Copilot ownership 不从当前 active Run 推断；显式指定目标 Run。
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        producer_id: Option<String>,
+        #[arg(long)]
+        year_month: Option<String>,
+        /// 只导入该 source session；App 的 OTel 文件跨会话累积时使用。
+        #[arg(long)]
+        session: Option<String>,
+    },
+
+    /// 用既有 OTel primary 校验一个 Copilot session journal；不写计量 fact。
+    CopilotSession {
+        #[arg(long)]
+        file: PathBuf,
+        /// 必须显式指定包含或共享该 session 公共 primary/facts 的 Run。
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
     /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
     Antigravity {
         #[arg(long)]
@@ -683,6 +721,76 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CopilotCommand {
+    /// 跟踪一个 Copilot OTel file exporter 文件，并显式绑定到给定 Run。
+    Watch {
+        /// 要跟踪的 Copilot OTel JSONL 文件。
+        #[arg(long)]
+        file: PathBuf,
+        /// 显式目标 Run；watcher 从不根据当前 active Run 推断历史归属。
+        #[arg(long)]
+        run: String,
+        /// 生产者实例标识；省略时按源文件沿用或新建。
+        #[arg(long)]
+        producer_id: Option<String>,
+        /// 目标年月分桶（`YYYY-MM`）。
+        #[arg(long)]
+        year_month: Option<String>,
+        /// 轮询间隔（毫秒）。
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// 只执行一次采集，不进入轮询。
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// 作为 Copilot/Claude Code hook 运行：从 stdin 读取事件 JSON，校验
+        /// sessionId 后只执行一次采集。
+        #[arg(long, default_value_t = false)]
+        hook: bool,
+    },
+
+    /// 只读解析 Agent Tasks API 响应：保留原始计费单位并报告 partial。
+    Cloud {
+        /// `GET /agents/tasks/{task_id}` 或列表响应的 JSON 文件。
+        #[arg(long)]
+        file: PathBuf,
+    },
+
+    /// 生成 Copilot hook 配置文件，让 sessionEnd 触发单次采集。
+    InstallHooks {
+        /// Copilot OTel file exporter 输出路径（写入 hook 命令）。
+        #[arg(long)]
+        otel_file: PathBuf,
+        /// hook 触发的目标 Run。
+        #[arg(long)]
+        run: String,
+        /// 目标年月分桶（`YYYY-MM`）。
+        #[arg(long)]
+        year_month: Option<String>,
+        /// 数据仓路径（省略时由 art 配置解析）。
+        #[arg(long)]
+        data_repo: Option<PathBuf>,
+        /// 目标业务仓库名（省略时由 art 配置解析）。
+        #[arg(long)]
+        repo: Option<String>,
+        /// 触发事件，可重复；默认 `sessionEnd`。
+        #[arg(long = "event", default_value = "sessionEnd")]
+        events: Vec<String>,
+        /// 写入仓库级 `.github/hooks/`（机器相关，默认写用户级）。
+        #[arg(long, default_value_t = false)]
+        repo_hook: bool,
+        /// 显式写入路径（优先于 --repo-hook 与用户级默认）。
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// 覆盖已有 hook 文件。
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// 只打印 hook JSON，不写文件。
+        #[arg(long, default_value_t = false)]
+        print: bool,
     },
 }
 
@@ -942,7 +1050,22 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
     Ok(cli)
 }
 
+/// The process entry point. The clap-derived dispatch tree needs more stack
+/// than the default main thread reserves on Windows, so the real work runs on
+/// a dedicated thread with an explicit stack.
 fn main() -> ExitCode {
+    const STACK_BYTES: usize = 16 * 1024 * 1024;
+    let Ok(handle) = std::thread::Builder::new()
+        .name("art".to_owned())
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+    else {
+        return ExitCode::FAILURE;
+    };
+    handle.join().unwrap_or(ExitCode::FAILURE)
+}
+
+fn run() -> ExitCode {
     let requested = i18n::requested(env::args_os().skip(1));
     let flag = requested.as_ref().ok().and_then(Option::as_ref);
     let lang = Lang::resolve(flag.map(|f| f.value.as_str()));
@@ -1263,6 +1386,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         Commands::Registry { action } => registry::execute(action, &opts),
         Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
         Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
+        Commands::Copilot { action } => handle_copilot(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
         Commands::Report {
             action,
@@ -2253,6 +2377,11 @@ struct SourceOutput {
     mcode: Option<mcode::Pending>,
     zcode: Option<zcode::Diagnostics>,
     opencode: Option<opencode::Diagnostics>,
+    copilot_otel: Option<copilot_otel::Diagnostics>,
+    copilot_session: Option<copilot_session::Diagnostics>,
+    /// The parsed Copilot OTel file, kept so a later batch can be rebuilt with
+    /// the key scheme the session already registered.
+    copilot_parsed: Option<copilot_otel::Parsed>,
 }
 
 impl CliAdapterKind {
@@ -2261,6 +2390,8 @@ impl CliAdapterKind {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude-code",
             Self::ClaudeCodeOtel => "claude-code-otel",
+            Self::CopilotOtel => "copilot-otel",
+            Self::CopilotSession => "copilot-session",
             Self::Antigravity => "antigravity",
             Self::Mcode => "mcode",
             Self::Zcode => "zcode",
@@ -2276,6 +2407,8 @@ fn read_source(
     producer_id: &str,
     codex_usage: CodexUsage,
     snapshot: Option<&str>,
+    publishing: bool,
+    session: Option<&str>,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
         if let Some(text) = snapshot {
@@ -2349,6 +2482,32 @@ fn read_source(
                 events: parsed.events,
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
+                ..SourceOutput::default()
+            })
+        }
+        CliAdapterKind::CopilotOtel => {
+            let mut parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
+            if let Some(session) = session {
+                parsed.retain_session(session);
+            }
+            let events = if publishing {
+                parsed
+                    .events(run_id, producer_id)
+                    .map_err(CliError::Validation)?
+            } else {
+                Vec::new()
+            };
+            Ok(SourceOutput {
+                events,
+                copilot_otel: Some(parsed.diagnostics.clone()),
+                copilot_parsed: Some(parsed),
+                ..SourceOutput::default()
+            })
+        }
+        CliAdapterKind::CopilotSession => {
+            let parsed = copilot_session::parse(&read()?).map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                copilot_session: Some(parsed.diagnostics),
                 ..SourceOutput::default()
             })
         }
@@ -2459,7 +2618,24 @@ fn read_source(
 /// log through its source, write the batch and report it.
 fn ingest_log(
     log: SourceLog<'_>,
+    target: (Option<String>, Option<String>, Option<String>),
+    session: Option<&str>,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    ingest_log_inner(log, target, session, None, cwd, cfg, cli)
+}
+
+/// Import one log, optionally from a prepared snapshot instead of the file.
+///
+/// The watcher uses this to feed a merged view of a rotated generation and
+/// the current file, so a late root closes evidence the old file held.
+fn ingest_log_inner(
+    log: SourceLog<'_>,
     (run, year_month, producer_id): (Option<String>, Option<String>, Option<String>),
+    session: Option<&str>,
+    snapshot: Option<&str>,
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
@@ -2479,17 +2655,45 @@ fn ingest_log(
         mcode,
         zcode,
         opencode,
+        copilot_otel: _,
+        copilot_session: _,
+        copilot_parsed,
         preview: _,
     } = read_source(
         &log,
         run_id,
         &effective_producer_id,
         CodexUsage::Defer,
-        None,
+        snapshot,
+        true,
+        session,
     )?;
     let filter = log.selection.desktop();
     let stats = target.append_with(
         |txn| {
+            if log.adapter == CliAdapterKind::CopilotOtel
+                && let Some(anchor) = events
+                    .iter()
+                    .find(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
+                    .and_then(EventEnvelope::source_anchor)
+                    .map(str::to_owned)
+            {
+                let existing = txn.records_with_anchor(COPILOT_SESSION, &anchor)?;
+                // A growing session reuses the scheme it already registered:
+                // reselecting per batch would conflict with the registration.
+                if let Some(parsed) = &copilot_parsed
+                    && let Ok(anchor) = PublicAnchor::parse(&anchor)
+                    && let Some(scheme) =
+                        copilot_otel::Parsed::existing_key_scheme(&existing, &anchor)
+                            .map_err(CliError::Validation)?
+                {
+                    events = parsed
+                        .events_with_key_scheme(run_id, &effective_producer_id, Some(scheme))
+                        .map_err(CliError::Validation)?;
+                }
+                copilot_otel::Parsed::reconcile_existing_primary(&mut events, &existing)
+                    .map_err(CliError::Validation)?;
+            }
             if let Some(diagnostics) = codex.as_mut()
                 && diagnostics.source == Some(codex::DESKTOP_SOURCE)
             {
@@ -2585,6 +2789,802 @@ fn ingest_log(
     Ok(())
 }
 
+fn reconcile_copilot_session(
+    file: &Path,
+    run: String,
+    year_month: Option<String>,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let raw =
+        fs::read_to_string(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+    let parsed = copilot_session::parse(&raw).map_err(CliError::Validation)?;
+    let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+    let anchor = parsed.source_anchor().map_err(CliError::Validation)?;
+    let repo = DataRepo::new(&target.root);
+    let txn = repo.begin(
+        RunRef {
+            repo: &target.repo,
+            month: &target.month,
+            run_id: &target.id,
+        },
+        RunOpen::Existing,
+    )?;
+    let mut contents = vec![txn.contents().to_owned()];
+    contents.extend(txn.records_with_anchor(COPILOT_SESSION, anchor.as_str())?);
+    drop(txn);
+
+    let mut existing_events = Vec::new();
+    for contents in &contents {
+        for (index, line) in contents.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event = serde_json::from_str::<EventEnvelope>(line).map_err(|err| {
+                CliError::Validation(format!(
+                    "解析已有 Copilot Run 第 {} 行失败: {err}",
+                    index + 1
+                ))
+            })?;
+            existing_events.push(event);
+        }
+    }
+    let report = parsed
+        .reconcile(&existing_events)
+        .map_err(CliError::Validation)?;
+    if cli.json {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "dry_run": true,
+                "adapter": "copilot-session",
+                "run_id": target.id,
+                "events_written": 0,
+                "reconciliation": report,
+            })
+        );
+    } else if !cli.quiet {
+        println!(
+            "Copilot session reconciliation: {} journal calls, {} matched OTel calls, {} OTel calls without usage",
+            report.journal_calls, report.matched_primary_calls, report.primary_calls_without_usage
+        );
+    }
+    Ok(())
+}
+
+fn handle_copilot(
+    action: CopilotCommand,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    match action {
+        CopilotCommand::Watch {
+            file,
+            run,
+            producer_id,
+            year_month,
+            interval_ms,
+            once,
+            hook,
+        } => watch_copilot_otel(
+            &file,
+            CopilotWatchOptions {
+                run,
+                producer_id,
+                year_month,
+                interval_ms,
+                once,
+                hook,
+            },
+            cwd,
+            cfg,
+            cli,
+        ),
+        CopilotCommand::Cloud { file } => {
+            let raw = fs::read_to_string(&file)
+                .map_err(|err| CliError::Runtime(format!("读取 {} 失败: {err}", file.display())))?;
+            let parsed = copilot_cloud::parse(&raw).map_err(CliError::Validation)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "adapter": "copilot-cloud",
+                        "events_written": 0,
+                        "diagnostics": parsed.diagnostics,
+                    })
+                );
+            } else if !cli.quiet {
+                let d = &parsed.diagnostics;
+                println!(
+                    "Copilot cloud aggregate (read-only): {} tasks, {} sessions, coverage={}",
+                    d.tasks, d.sessions, d.coverage
+                );
+                println!(
+                    "  ai_credits_nano={} premium_requests_milli={} usage_rows={}",
+                    d.ai_credits_nano, d.premium_requests_milli, d.usage_rows
+                );
+                println!(
+                    "  terminal={} non_terminal={} without_usage={} unknown_types={}",
+                    d.terminal_sessions,
+                    d.non_terminal_sessions,
+                    d.sessions_without_usage,
+                    d.unknown_usage_types
+                );
+                println!("  no ART events written; cloud usage is not per-call evidence");
+            }
+            Ok(())
+        }
+        CopilotCommand::InstallHooks {
+            otel_file,
+            run,
+            year_month,
+            data_repo,
+            repo,
+            events,
+            repo_hook,
+            output,
+            force,
+            print,
+        } => install_copilot_hooks(
+            &otel_file,
+            InstallHooksOptions {
+                run,
+                year_month,
+                data_repo,
+                repo,
+                events,
+                repo_hook,
+                output,
+                force,
+                print,
+            },
+            cwd,
+            cli,
+        ),
+    }
+}
+
+/// The events a Copilot hook file may name. Claude Code spellings are accepted
+/// by the runtime, so they are valid here too.
+const HOOK_EVENTS: &[&str] = &[
+    "sessionStart",
+    "sessionEnd",
+    "userPromptSubmitted",
+    "preToolUse",
+    "postToolUse",
+    "agentStop",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "ErrorOccurred",
+    "Stop",
+    "SubagentStop",
+    "PreCompact",
+];
+
+/// Quote a value for a POSIX shell.
+fn quote_bash(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Quote a value for PowerShell.
+fn quote_powershell(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Build the hook command that performs one validated poll.
+fn hook_command(
+    otel_file: &Path,
+    run: &str,
+    year_month: Option<&str>,
+    data_repo: Option<&Path>,
+    repo: Option<&str>,
+    quote: fn(&str) -> String,
+) -> String {
+    let mut parts = vec![
+        "art".to_owned(),
+        "copilot".to_owned(),
+        "watch".to_owned(),
+        "--file".to_owned(),
+        quote(&otel_file.to_string_lossy()),
+        "--run".to_owned(),
+        quote(run),
+        "--hook".to_owned(),
+    ];
+    if let Some(month) = year_month {
+        parts.extend(["--year-month".to_owned(), quote(month)]);
+    }
+    if let Some(root) = data_repo {
+        parts.extend(["--data-repo".to_owned(), quote(&root.to_string_lossy())]);
+    }
+    if let Some(name) = repo {
+        parts.extend(["--repo".to_owned(), quote(name)]);
+    }
+    parts.join(" ")
+}
+
+/// The explicit choices of one hook install.
+struct InstallHooksOptions {
+    run: String,
+    year_month: Option<String>,
+    data_repo: Option<PathBuf>,
+    repo: Option<String>,
+    events: Vec<String>,
+    repo_hook: bool,
+    output: Option<PathBuf>,
+    force: bool,
+    print: bool,
+}
+
+/// Where the hook file goes and what it contains.
+fn install_copilot_hooks(
+    otel_file: &Path,
+    options: InstallHooksOptions,
+    cwd: &Path,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let InstallHooksOptions {
+        run,
+        year_month,
+        data_repo,
+        repo,
+        events,
+        repo_hook,
+        output,
+        force,
+        print,
+    } = options;
+    for event in &events {
+        if !HOOK_EVENTS.contains(&event.as_str()) {
+            return Err(CliError::Validation(format!(
+                "未知 hook 事件 `{event}`；可用事件见 `copilot help hooks`"
+            )));
+        }
+    }
+    let events = if events.is_empty() {
+        vec!["sessionEnd".to_owned()]
+    } else {
+        events
+    };
+    let path = if print {
+        None
+    } else if let Some(explicit) = output {
+        Some(if explicit.is_absolute() {
+            explicit
+        } else {
+            cwd.join(explicit)
+        })
+    } else if repo_hook {
+        Some(cwd.join(".github").join("hooks").join("art-copilot.json"))
+    } else {
+        // The user-level hook directory is `~/.copilot/hooks`. An explicit
+        // COPILOT_HOME already names the Copilot home, so only its `hooks`
+        // subdirectory is appended; the home fallback needs `.copilot` first,
+        // or Copilot never discovers the file.
+        let (base, needs_copilot_dir) = match env::var_os("COPILOT_HOME") {
+            Some(home) => (PathBuf::from(home), false),
+            None => {
+                let home = env::var_os("USERPROFILE")
+                    .or_else(|| env::var_os("HOME"))
+                    .ok_or_else(|| {
+                        CliError::Runtime(
+                            "无法确定 Copilot 主目录：请设置 COPILOT_HOME 或 USERPROFILE/HOME"
+                                .to_string(),
+                        )
+                    })?;
+                (PathBuf::from(home), true)
+            }
+        };
+        let base = if needs_copilot_dir {
+            base.join(".copilot")
+        } else {
+            base
+        };
+        Some(base.join("hooks").join("art-copilot.json"))
+    };
+
+    let mut hooks = serde_json::Map::new();
+    for event in &events {
+        hooks.insert(
+            event.clone(),
+            json!([{
+                "type": "command",
+                "bash": hook_command(otel_file, &run, year_month.as_deref(), data_repo.as_deref(), repo.as_deref(), quote_bash),
+                "powershell": hook_command(otel_file, &run, year_month.as_deref(), data_repo.as_deref(), repo.as_deref(), quote_powershell),
+                "timeoutSec": 60,
+            }]),
+        );
+    }
+    let document = json!({ "version": 1, "hooks": hooks });
+
+    match path {
+        Some(path) => {
+            if path.exists() && !force {
+                return Err(CliError::Validation(format!(
+                    "{} 已存在；拒绝覆盖（需要时加 --force）",
+                    path.display()
+                )));
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    CliError::Runtime(format!("创建 {} 失败: {err}", parent.display()))
+                })?;
+            }
+            fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&document).expect("hook JSON")
+                ),
+            )
+            .map_err(|err| CliError::Runtime(format!("写入 {} 失败: {err}", path.display())))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "hook_file": path,
+                        "events": events,
+                        "run_id": run,
+                    })
+                );
+            } else if !cli.quiet {
+                println!("Wrote Copilot hook file: {}", path.display());
+                println!("  events: {}", events.join(", "));
+                println!("  run   : {run}");
+                if repo_hook {
+                    println!("  note  : repository hook runs only after the folder is trusted");
+                }
+            }
+        }
+        None => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&document).expect("hook JSON")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The explicit choices of one watcher invocation.
+struct CopilotWatchOptions {
+    run: String,
+    producer_id: Option<String>,
+    year_month: Option<String>,
+    interval_ms: u64,
+    once: bool,
+    hook: bool,
+}
+
+/// Watch one Copilot OTel file and import its canonical facts into `run`.
+///
+/// Ownership is the explicit `--run`; the current active Run is never
+/// consulted. The private state records the file generation and the earliest
+/// pending evidence, and is advanced only after the public facts commit.
+fn watch_copilot_otel(
+    file: &Path,
+    options: CopilotWatchOptions,
+    cwd: &Path,
+    cfg: &UserConfig,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let CopilotWatchOptions {
+        run,
+        producer_id,
+        year_month,
+        interval_ms,
+        once,
+        hook,
+    } = options;
+    // Validate before any public write: a zero interval with a watching run
+    // must fail before the first import, not after it.
+    if interval_ms == 0 && !once && !hook {
+        return Err(CliError::Validation(
+            "--interval-ms 必须大于 0；只执行一次请用 --once".into(),
+        ));
+    }
+    // A hook invocation reads one event from stdin and performs exactly one
+    // poll; it never watches.
+    let hook_session = if hook {
+        let input = std::io::read_to_string(std::io::stdin())
+            .map_err(|err| CliError::Runtime(format!("读取 hook stdin 失败: {err}")))?;
+        let payload: serde_json::Value = serde_json::from_str(&input)
+            .map_err(|err| CliError::Validation(format!("hook 事件不是 JSON: {err}")))?;
+        payload
+            .get("sessionId")
+            .or_else(|| payload.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let once = once || hook;
+    let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+    let canonical = fs::canonicalize(file)
+        .or_else(|_| {
+            if file.is_absolute() {
+                Ok(file.to_path_buf())
+            } else {
+                env::current_dir().map(|cwd| cwd.join(file))
+            }
+        })
+        .map_err(|err| CliError::Runtime(format!("无法解析源文件 {}: {err}", file.display())))?;
+    let state_path = agent_run_tracker::copilot::watch::state_path(&target.root, &canonical)
+        .map_err(CliError::Runtime)?;
+    // Hooks of several sessions share one state file. Serialize the read,
+    // update and save so one session's hook cannot overwrite another's
+    // pending evidence or binding.
+    let lock_path = state_path.with_extension("lock");
+
+    loop {
+        // The whole read-modify-write of one round runs under the lock. Two
+        // polls of the same session therefore cannot interleave, so an older
+        // round cannot overwrite the state a newer one already saved. The
+        // lock is released before the polling sleep, so a hook never waits
+        // behind an idle watcher.
+        let _lock = agent_run_tracker::fs_atomic::IngestLock::acquire(
+            &lock_path,
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(CliError::Runtime)?;
+        let mut state =
+            agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
+        let bytes = fs::read(&canonical).map_err(|err| {
+            CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
+        })?;
+        let generation = agent_run_tracker::copilot::watch::generation_fingerprint(&bytes);
+        // The first successful round records the generation it saw, so the
+        // next round can detect a rotation.
+        let rotated = state.generation.is_some() && state.generation != generation;
+        state.generation = generation.clone();
+        if rotated {
+            // A rotation keeps every session's pending evidence: each entry
+            // names the generation that holds it, so an older generation is
+            // still re-read instead of being dropped with the old cursor.
+            state.committed_offset = 0;
+        }
+        let raw = String::from_utf8(bytes.clone())
+            .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
+        let current_parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
+
+        // The session this round serves. A hook names it; otherwise the
+        // current file, or — only when the current generation names no
+        // session at all — the one session the pending archives can resolve.
+        // A current generation that names several sessions is an error, not
+        // a fallback: silently switching to an archived session would drop
+        // the spans that are actually present.
+        let session_id = match &hook_session {
+            Some(session) => session.clone(),
+            None => {
+                let current = current_parsed.source_sessions();
+                match current.len() {
+                    1 => current
+                        .into_iter()
+                        .next()
+                        .expect("the preceding check proves one session"),
+                    0 => pending_session(&state, &canonical, &generation, &target.id)
+                        .map_err(CliError::Validation)?
+                        .ok_or_else(|| {
+                            CliError::Validation(
+                                "OTel 文件没有可识别的 source session，归档也无待恢复证据 (copilot_missing_chat)"
+                                    .into(),
+                            )
+                        })?,
+                    many => {
+                        return Err(CliError::Validation(format!(
+                            "当前 Copilot OTel 代含 {many} 个 source session，一次只导入一个 (copilot_multiple_source_sessions)"
+                        )));
+                    }
+                }
+            }
+        };
+        let anchor = PublicAnchor::derive(COPILOT_SESSION, &session_id).to_string();
+
+        // Recover every generation that still holds unfinished evidence for
+        // this session and feed those tails together with the current file to
+        // the import. Concatenating the raw text lets a late root in a newer
+        // generation re-evaluate an older chat's terminal state, which
+        // merging already-parsed results cannot do.
+        let mut merged = String::new();
+        // (generation, from, start, len): `from` is the offset inside that
+        // generation's own file, `start` its position in `merged`.
+        let mut segments: Vec<(String, usize, usize, usize)> = Vec::new();
+        // Generations whose archive could not be read now. They keep their
+        // pending entry so a later round retries instead of dropping them.
+        let mut unreadable: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
+        if let Some(entries) = state.pending.get(&anchor) {
+            for pending in entries {
+                if pending.is_in(generation.as_deref().unwrap_or_default()) {
+                    continue;
+                }
+                match rotated_source(&canonical, &pending.generation) {
+                    Some(archive) => {
+                        let old_raw = archive.text;
+                        let from = (pending.offset as usize).min(old_raw.len());
+                        let start = merged.len();
+                        merged.push_str(&old_raw[from..]);
+                        segments.push((
+                            pending.generation.clone(),
+                            from,
+                            start,
+                            merged.len() - start,
+                        ));
+                    }
+                    None => {
+                        // The archive is not readable yet. Keep the entry so
+                        // the next round retries; only a successful recovery
+                        // retires it.
+                        eprintln!(
+                            "warning: 轮转前的 pending 证据暂时不可读，保留待重试 (pending_recovery_unavailable)"
+                        );
+                        unreadable.push(pending.clone());
+                    }
+                }
+            }
+        }
+        let current_start = merged.len();
+        merged.push_str(&raw);
+        // The verified immutable snapshot is what the session check, the
+        // import and the cursor all use, so none of them re-reads the file
+        // after the check.
+        let snapshot = merged;
+        let mut parsed = copilot_otel::parse(&snapshot).map_err(CliError::Validation)?;
+        if let Some(session) = &hook_session {
+            // A multi-session file holds the hook's session alongside
+            // others, so the whole-file match cannot answer on its own:
+            // accept the session when it is present, and only reject when
+            // the file holds chat spans of another session alone.
+            match parsed.session_matches(session) {
+                Some(true) => {}
+                Some(false) if parsed.contains_session(session) => {}
+                Some(false) => {
+                    return Err(CliError::Validation(
+                        "hook sessionId 与 OTel 文件的 source session 不一致，拒绝导入错误文件 (copilot_hook_session_mismatch)"
+                            .to_string(),
+                    ));
+                }
+                None => {
+                    return Err(CliError::Runtime(
+                        "OTel 文件尚无 chat span，hook 无法校验 session，稍后重试 (copilot_hook_no_calls)"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        parsed.retain_session(&session_id);
+        match state.bindings.get(&anchor) {
+            Some(owner) if owner != &target.id => {
+                return Err(CliError::Validation(
+                    "Copilot session 已绑定到其他 Run，拒绝隐式切换 (copilot_session_owner_conflict)"
+                        .to_string(),
+                ));
+            }
+            None => {
+                state.bindings.insert(anchor.clone(), target.id.clone());
+            }
+            _ => {}
+        }
+
+        let log = SourceLog {
+            adapter: CliAdapterKind::CopilotOtel,
+            file: &canonical,
+            execution_id: None,
+            counter_start: "0",
+            source_anchor: None,
+            selection: Selection::default(),
+        };
+        // A file whose chat spans are exported but whose root invocation is
+        // not yet is a normal mid-session state. Skip the import this round
+        // and keep the pending watermark instead of failing the watcher.
+        if parsed.has_final_calls() {
+            // The same verified snapshot and the same verified session the
+            // check used are imported, so the check, the import and the
+            // cursor never disagree.
+            ingest_log_inner(
+                log,
+                (
+                    Some(target.id.clone()),
+                    Some(target.month.clone()),
+                    producer_id.clone(),
+                ),
+                Some(&session_id),
+                Some(&snapshot),
+                cwd,
+                cfg,
+                cli,
+            )?;
+        }
+
+        // Map every still-pending offset back to the generation that holds it
+        // and the physical byte offset inside that generation's own file.
+        // A recovered tail starts at `from` in that file, so the original
+        // offset is `from` plus the offset inside the tail.
+        let mut new_entries: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
+        for offset in parsed.pending_offsets() {
+            if offset >= current_start as u64 {
+                new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: generation.clone().unwrap_or_default(),
+                    offset: offset - current_start as u64,
+                });
+            } else if let Some((generation_name, from, start, _)) =
+                segments.iter().find(|(_, _, start, len)| {
+                    offset >= *start as u64 && offset < (*start + *len) as u64
+                })
+            {
+                new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: generation_name.clone(),
+                    offset: *from as u64 + (offset - *start as u64),
+                });
+            }
+        }
+        // An archive that could not be read now keeps its entry, so a later
+        // round retries instead of retiring the evidence.
+        new_entries.extend(unreadable.iter().cloned());
+        // A generation read while another archive was still unreadable may
+        // itself hold a root that pairs with the unreadable chat. Keep that
+        // generation from its very start, so no earlier root is cut off by a
+        // later pending entry of the same generation.
+        if !unreadable.is_empty()
+            && let Some(current) = generation.as_deref()
+        {
+            match new_entries.iter_mut().find(|entry| entry.is_in(current)) {
+                Some(entry) => entry.offset = 0,
+                None => new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: current.to_owned(),
+                    offset: 0,
+                }),
+            }
+        }
+        // One entry per generation, oldest first.
+        let mut unique: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
+        for entry in new_entries {
+            if !unique
+                .iter()
+                .any(|held| held.generation == entry.generation)
+            {
+                unique.push(entry);
+            }
+        }
+        if unique.is_empty() {
+            state.pending.remove(&anchor);
+        } else {
+            state.pending.insert(anchor.clone(), unique);
+        }
+        state.committed_offset = current_parsed
+            .pending_offsets_by_session()
+            .get(session_id.as_str())
+            .copied()
+            .unwrap_or(bytes.len() as u64);
+        // The lock covers this whole round, so the state read at the top is
+        // still current and no merge is needed.
+        agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
+
+        if once {
+            return Ok(());
+        }
+        // Drop the lock before sleeping: a hook of the same or another
+        // session must not wait behind an idle watcher.
+        drop(_lock);
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+    }
+}
+
+/// The session whose archived evidence is still pending, when the current
+/// generation names no session at all.
+///
+/// A long invocation exports its chat spans first and its root only at the
+/// end, so a generation that holds only the late root still belongs to the
+/// session the archive is waiting for.
+///
+/// A candidate is considered only while it is still bound to `target_run`;
+/// an anchor that another Run already owns is excluded before the ambiguity
+/// check, because importing it here would fail that Run's ownership check
+/// anyway.
+///
+/// A candidate is business-unique only when exactly one pending anchor has
+/// exactly one session in exactly one readable archive. Anything else —
+/// several pending sessions, or one anchor spread over several archives —
+/// is ambiguous and is not guessed at.
+///
+/// # Errors
+/// Fails with `copilot_ambiguous_session` when the archives hold more than
+/// one plausible candidate, so the caller reports the ambiguity instead of
+/// picking the first entry.
+fn pending_session(
+    state: &agent_run_tracker::copilot::watch::WatchState,
+    canonical: &Path,
+    generation: &Option<String>,
+    target_run: &str,
+) -> Result<Option<String>, String> {
+    let current = generation.as_deref().unwrap_or_default();
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for (anchor, entries) in &state.pending {
+        let Ok(anchor) = PublicAnchor::parse(anchor) else {
+            continue;
+        };
+        if state
+            .bindings
+            .get(anchor.as_str())
+            .is_some_and(|owner| owner != target_run)
+        {
+            continue;
+        }
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        for pending in entries.iter().filter(|entry| !entry.is_in(current)) {
+            let Some(archive) = rotated_source(canonical, &pending.generation) else {
+                continue;
+            };
+            let Ok(parsed) = copilot_otel::parse(&archive.text) else {
+                continue;
+            };
+            for session in parsed.source_sessions() {
+                if PublicAnchor::derive(COPILOT_SESSION, &session) == anchor {
+                    found.insert(session);
+                }
+            }
+        }
+        candidates.extend(found);
+    }
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop_first()),
+        _ => Err(
+            "归档中存在多个可恢复的 source session，无法确定当前迟到 root 属于哪一个 (copilot_ambiguous_session)"
+                .into(),
+        ),
+    }
+}
+
+/// A rotated generation together with the text already verified against it.
+struct Archive {
+    text: String,
+}
+
+/// Find the rotated file whose content matches `generation`, and return the
+/// text that was verified.
+///
+/// The text is what the fingerprint was computed from, so the caller uses
+/// one read for the session decision, the concatenation and the offset
+/// write-back instead of re-opening the path.
+fn rotated_source(canonical: &Path, generation: &str) -> Option<Archive> {
+    let dir = canonical.parent()?;
+    let stem = canonical.file_stem()?.to_string_lossy().into_owned();
+    let live = canonical.file_name()?.to_string_lossy().into_owned();
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    candidates.sort();
+    for path in candidates {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if name == live || !name.starts_with(&stem) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if agent_run_tracker::copilot::watch::generation_fingerprint(text.as_bytes()).as_deref()
+            == Some(generation)
+        {
+            return Some(Archive { text });
+        }
+    }
+    None
+}
+
 fn handle_ingest(
     action: IngestCommand,
     cwd: &Path,
@@ -2619,7 +3619,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCode {
@@ -2645,7 +3645,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCodeOtel {
@@ -2671,8 +3671,39 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
+
+        IngestCommand::CopilotOtel {
+            file,
+            run,
+            producer_id,
+            year_month,
+            session,
+        } => {
+            let log = SourceLog {
+                adapter: CliAdapterKind::CopilotOtel,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: None,
+                selection: Selection::default(),
+            };
+            ingest_log(
+                log,
+                (Some(run), year_month, producer_id),
+                session.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
+        }
+
+        IngestCommand::CopilotSession {
+            file,
+            run,
+            year_month,
+        } => reconcile_copilot_session(&file, run, year_month, cwd, cfg, cli),
 
         IngestCommand::Antigravity {
             file,
@@ -2701,7 +3732,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Mcode {
@@ -2727,7 +3758,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Zcode {
@@ -2753,7 +3784,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Opencode {
@@ -2779,7 +3810,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), cwd, cfg, cli)
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Inspect {
@@ -2870,6 +3901,21 @@ fn handle_ingest(
                         "--to-seq",
                     )));
                 }
+                CliAdapterKind::CopilotOtel | CliAdapterKind::CopilotSession
+                    if from_ordinal.is_some()
+                        || to_ordinal.is_some()
+                        || from_step.is_some()
+                        || to_step.is_some()
+                        || from_seq.is_some()
+                        || to_seq.is_some()
+                        || since_ms.is_some()
+                        || until_ms.is_some()
+                        || finalize =>
+                {
+                    return Err(CliError::Validation(
+                        "Copilot Phase 0 probe 只检查完整文件，不支持区间或 --finalize".into(),
+                    ));
+                }
                 _ => {}
             }
             let snapshot = located.recheck(adapter, source_anchor.as_deref())?;
@@ -2900,12 +3946,17 @@ fn handle_ingest(
                 mcode,
                 zcode,
                 opencode,
+                copilot_otel,
+                copilot_session,
+                copilot_parsed: _,
             } = read_source(
                 &log,
                 &run,
                 &producer_id,
                 CodexUsage::Project,
                 snapshot.as_deref(),
+                false,
+                None,
             )
             .map_err(|e| {
                 if snapshot.is_some() {
@@ -2951,6 +4002,12 @@ fn handle_ingest(
                     fields["pending_tools"] = json!(mcode_pending.pending_tools);
                     fields["incomplete_tail"] = json!(mcode_pending.incomplete_tail);
                 }
+                if let Some(probe) = &copilot_otel {
+                    fields["phase0_copilot_otel"] = json!(probe);
+                }
+                if let Some(probe) = &copilot_session {
+                    fields["phase0_copilot_session"] = json!(probe);
+                }
                 println!(
                     "{}",
                     json!(IngestResult {
@@ -2973,6 +4030,20 @@ fn handle_ingest(
                 }
                 if let Some(pending) = &pending {
                     print_pending(cli.lang, pending);
+                }
+                if let Some(probe) = &copilot_otel {
+                    println!(
+                        "Phase 0 Copilot OTel probe (inspect-only): {}",
+                        serde_json::to_string_pretty(probe)
+                            .expect("serializing Copilot OTel diagnostics cannot fail")
+                    );
+                }
+                if let Some(probe) = &copilot_session {
+                    println!(
+                        "Phase 0 Copilot session probe (inspect-only): {}",
+                        serde_json::to_string_pretty(probe)
+                            .expect("serializing Copilot session diagnostics cannot fail")
+                    );
                 }
                 if let Some(diag) = &otel {
                     print_otel_diagnostics(cli.lang, diag);
