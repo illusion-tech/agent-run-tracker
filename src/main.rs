@@ -3415,7 +3415,20 @@ fn watch_copilot_otel(
         }
         // An archive that could not be read now keeps its entry, so a later
         // round retries instead of retiring the evidence.
-        new_entries.extend(unreadable);
+        new_entries.extend(unreadable.iter().cloned());
+        // A generation read while another archive was still unreadable may
+        // itself hold a root that pairs with the unreadable chat. Keep that
+        // generation as recovery evidence too, or a later rotation would
+        // strand the pair on disk with no record that it was ever needed.
+        if !unreadable.is_empty()
+            && let Some(current) = generation.as_deref()
+            && !new_entries.iter().any(|entry| entry.is_in(current))
+        {
+            new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
+                generation: current.to_owned(),
+                offset: 0,
+            });
+        }
         // One entry per generation, oldest first.
         let mut unique: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
         for entry in new_entries {
