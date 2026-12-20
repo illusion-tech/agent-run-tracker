@@ -60,6 +60,12 @@ impl Lang {
             "deferred_without_imports" => {
                 msg!(self, "deferred-without-imports", run = fields.next()?)
             }
+            "inverted_range" => msg!(
+                self,
+                "inverted-range",
+                since = fields.next()?,
+                until = fields.next()?
+            ),
             "deferred_until_before_since" => msg!(
                 self,
                 "deferred-until-before-since",

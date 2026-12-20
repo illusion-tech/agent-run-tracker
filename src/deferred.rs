@@ -126,6 +126,23 @@ fn parse(path: &Path, run_id: &str, text: &str) -> Result<Deferred, String> {
     if record.imports.is_empty() {
         return Err(format!("{} 没有记录任何文件与区间", path.display()));
     }
+    // `defer` closes every range at the cutoff or earlier.
+    for import in &record.imports {
+        let selection = &import.selection;
+        let closed = selection.until_ms.is_some_and(|until| {
+            until <= record.until_ms && selection.since_ms.is_none_or(|since| since <= until)
+        });
+        if !closed {
+            return Err(format!(
+                "{} 中 {} 的区间 {:?}..{:?} 没有在截点 {} 内闭合",
+                path.display(),
+                selection.file,
+                selection.since_ms,
+                selection.until_ms,
+                record.until_ms
+            ));
+        }
+    }
     Ok(record)
 }
 
@@ -289,6 +306,28 @@ mod tests {
         fs::write(&path, serde_json::to_string(&future).unwrap()).unwrap();
         assert!(load(&dir, RUN).unwrap_err().contains("schema_version"));
         assert!(matches!(&list(&dir).unwrap()[..], [Entry::Damaged { .. }]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_range_not_closed_at_the_cutoff_is_refused() {
+        let dir = common("unclosed");
+        let path = path(&dir, RUN).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (since, until) in [(Some(1), None), (Some(1), Some(11)), (Some(9), Some(8))] {
+            let mut open = record();
+            open.imports[0].selection.since_ms = since;
+            open.imports[0].selection.until_ms = until;
+            fs::write(&path, serde_json::to_string(&open).unwrap()).unwrap();
+            assert!(
+                load(&dir, RUN).unwrap_err().contains("没有在截点"),
+                "{since:?}..{until:?}"
+            );
+        }
+        let mut whole = record();
+        whole.imports[0].selection.since_ms = None;
+        fs::write(&path, serde_json::to_string(&whole).unwrap()).unwrap();
+        assert_eq!(load(&dir, RUN).unwrap(), Some(whole));
         let _ = fs::remove_dir_all(&dir);
     }
 }

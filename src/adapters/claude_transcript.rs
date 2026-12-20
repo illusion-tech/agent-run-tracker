@@ -44,6 +44,20 @@ pub struct TranscriptFilter {
     pub finalize: bool,
 }
 
+/// Reject a range that ends before it starts: it selects nothing, so an
+/// import with it would record a range no later import can extend.
+///
+/// # Errors
+/// Returns `inverted_range` when `since_ms` is after `until_ms`.
+pub fn check_range(since_ms: Option<i64>, until_ms: Option<i64>) -> Result<(), String> {
+    match (since_ms, until_ms) {
+        (Some(since), Some(until)) if since > until => Err(format!(
+            "--since-ms `{since}` 晚于 --until-ms `{until}`，范围为空 (inverted_range)"
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl TranscriptFilter {
     fn bounded(&self) -> bool {
         self.since_ms.is_some() || self.until_ms.is_some()

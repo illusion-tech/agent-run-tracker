@@ -58,6 +58,7 @@ deferred-uncollected-tail = A deferred Run declares no uncollected_tail: art run
 deferred-run-ended = Run { $run } has already ended and cannot be deferred. Verify it, then clear the pointer with art run clear-ended.
 deferred-unsupported-source = Run { $run } holds records of { $source }, which cannot be deferred yet. End the Run in the session with art run end.
 deferred-without-imports = This worktree recorded no import into Run { $run }, so it cannot be deferred. Import first, or end the Run with art run end.
+inverted-range = --since-ms { $since } is after --until-ms { $until }: the range is empty.
 deferred-until-before-since = --until-ms { $until } precedes the start { $since } of an imported range.
 deferred-record-invalid = The deferred record of Run { $run } cannot be used: { $reason }
 deferred-record-missing = This repository holds no deferred record of Run { $run }.

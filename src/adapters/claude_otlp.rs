@@ -324,8 +324,9 @@ fn suspected_losses(events: &[Event]) -> u64 {
 /// # Errors
 /// Fails before writes when the file holds a foreign record, an event
 /// without `session.id` or `app.version`, an engine older than
-/// [`MIN_ENGINE`], several sessions and no `--source-anchor`, or two
-/// different records under one identity.
+/// [`MIN_ENGINE`], several sessions and no `--source-anchor`, two
+/// different records under one identity, or a range that ends before it
+/// starts.
 pub fn parse(
     run_id: &str,
     producer_instance_id: &str,
@@ -333,6 +334,7 @@ pub fn parse(
     raw: &str,
     filter: &OtlpFilter,
 ) -> Result<Parsed, String> {
+    super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let mut diagnostics = Diagnostics::default();
     let mut events = read_events(raw, &mut diagnostics)?;
     // A resent batch repeats its events as they were: one event each.

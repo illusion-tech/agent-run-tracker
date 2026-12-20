@@ -67,6 +67,10 @@ are described on their GitHub Release pages.
   and source anchor and the length of the content read, and their locks,
   like the deferred records', are operating-system file locks that a crash
   does not leave held.
+- **Inverted time range** (#135). Imports and previews of Claude Code
+  transcripts and OTel logs now reject `--since-ms` after `--until-ms`
+  (`inverted_range`) instead of selecting nothing. Published records are
+  not affected.
 - **Runs without an end in doctor** (#135). `art report doctor` lists in
   `open_runs` the Runs that started more than a day before the report and
   have no end, each counted as an item; `--compact` adds `open=<N>` to the
