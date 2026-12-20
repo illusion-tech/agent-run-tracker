@@ -21,8 +21,8 @@ use crate::identity::{
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
-    CounterStreamKey, DesktopCreditKind, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload,
-    MetricMode, MetricScope, Provenance, upgrade_hint,
+    CounterStreamKey, CoverageProof, DesktopCreditKind, EVENT_SCHEMA_VERSION, EventEnvelope,
+    EventPayload, MetricMode, MetricScope, Provenance, upgrade_hint,
 };
 
 /// One broken invariant, with a stable code for tooling and tests.
@@ -77,6 +77,7 @@ const RECORD_RULES: &[RecordRule] = &[
     cost_basis_pairing,
     attempt_count,
     desktop_usage_shape,
+    transcript_coverage_shape,
     registered_harness,
 ];
 
@@ -362,6 +363,10 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
         RecordKey::ClaudeTranscript(TranscriptRecord::Message(id)) => {
             message_id == Some(id.as_str()) && native.is_none()
         }
+        // A coverage proof names no upstream record.
+        RecordKey::ClaudeTranscript(TranscriptRecord::Coverage { .. }) => {
+            native.is_none() && message_id.is_none()
+        }
         RecordKey::ClaudeTranscript(
             TranscriptRecord::Attempt(id)
             | TranscriptRecord::CompactRequest(id)
@@ -466,6 +471,16 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
         RecordKey::ClaudeTranscript(TranscriptRecord::Tool(_)) => {
             matches!(payload, EventPayload::ToolCallCompleted { .. })
         }
+        // A proof belongs to the Run its identity names, describes one
+        // session and states no usage.
+        RecordKey::ClaudeTranscript(TranscriptRecord::Coverage { run: owner, .. }) => {
+            owner == run
+                && matches!(payload, EventPayload::TranscriptCoverage { provenance, .. }
+                    if provenance.source_anchor.is_some()
+                        && provenance.scope == MetricScope::RunSelf
+                        && provenance.metric_mode == MetricMode::Delta
+                        && provenance.gap_reason.is_none())
+        }
         RecordKey::ClaudeTranscript(_) => {
             matches!(payload, EventPayload::RequestCompleted { .. })
         }
@@ -533,6 +548,85 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             format!("记录身份 `{}` 与记录类别不符", event.ingest_event_id),
         ));
     }
+}
+
+/// A transcript coverage proof holds counts and digests only, in one
+/// serialization, and its identity carries the digest of what it states
+/// (`docs/sources/claude_code_transcript.md`, coverage proof).
+fn transcript_coverage_shape(
+    event: &EventEnvelope,
+    key: Option<&RecordKey>,
+    out: &mut Vec<Violation>,
+) {
+    let EventPayload::TranscriptCoverage { proof, provenance } = &event.payload else {
+        return;
+    };
+    let mut broken = Vec::new();
+    let digests = |list: &[String], prefix: &str| {
+        list.iter().all(|d| is_coverage_digest(prefix, d))
+            && list.windows(2).all(|pair| pair[0] < pair[1])
+    };
+    match proof {
+        CoverageProof::Main {
+            sdk_requests,
+            answered_requests,
+            launched_agents,
+            boundary_segments,
+            engine_min,
+            engine_max,
+            ..
+        } => {
+            if answered_requests > sdk_requests {
+                broken.push("answered_requests 不得大于 sdk_requests");
+            }
+            if !digests(launched_agents, "agt_") {
+                broken.push("launched_agents 必须是升序且不重复的 agt_ 摘要");
+            }
+            if !digests(boundary_segments, "seg_") {
+                broken.push("boundary_segments 必须是升序且不重复的 seg_ 摘要");
+            }
+            let min = engine_min.as_deref().map(crate::schema::engine_version);
+            let max = engine_max.as_deref().map(crate::schema::engine_version);
+            match (min, max) {
+                (None, None) => {}
+                (Some(Some(min)), Some(Some(max))) if min <= max => {}
+                _ => broken
+                    .push("engine_min 与 engine_max 必须同时缺省，或是 x.y.z 且前者不大于后者"),
+            }
+        }
+        CoverageProof::Subagent { agent } => {
+            if !is_coverage_digest("agt_", agent) {
+                broken.push("agent 必须是 agt_ 摘要");
+            }
+        }
+        CoverageProof::Compaction {
+            compaction_segments,
+        } => {
+            if !digests(compaction_segments, "seg_") {
+                broken.push("compaction_segments 必须是升序且不重复的 seg_ 摘要");
+            }
+        }
+    }
+    if let (
+        Some(RecordKey::ClaudeTranscript(TranscriptRecord::Coverage { digest, .. })),
+        Some(anchor),
+    ) = (key, provenance.source_anchor.as_deref())
+        && *digest != crate::schema::coverage_proof_digest(&event.run_id, anchor, proof)
+    {
+        broken.push("记录身份中的 cov_ 摘要与 Run、源锚点和证明内容不一致");
+    }
+    out.extend(
+        broken
+            .into_iter()
+            .map(|message| Violation::new("transcript_coverage_shape", message)),
+    );
+}
+
+/// A published coverage digest: a prefix and 32 lowercase hex digits.
+fn is_coverage_digest(prefix: &str, value: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn usage_invariants(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {

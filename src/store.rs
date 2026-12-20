@@ -1683,6 +1683,9 @@ impl TelemetryDb {
                     )
                     .map_err(|err| format!("索引 Copilot field evidence 失败: {err}"))?;
             }
+            // Evidence about an import, not usage: read when a report
+            // decides a transcript Run's coverage.
+            EventPayload::TranscriptCoverage { .. } => {}
             EventPayload::CommitLinked {
                 original_oid,
                 main_oid,

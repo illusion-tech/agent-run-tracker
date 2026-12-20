@@ -34,6 +34,10 @@ marked "new" and the summary and revision kinds are still targets.
   request ID (`compact_req`) or fallback UUID (`compact_attempt`) in
   `native_event_id`. A tool binds its `tool_use` ID there. A record is located by
   logical ordinal only when the upstream log gives it no native event ID.
+- A transcript coverage proof binds no native ID. Its identity is
+  `claude_code_transcript:coverage:<run_id>:cov_<digest>`, the digest of
+  its Run, its anchor and the proof as published, which `art validate`
+  recomputes ([Claude Code session transcript](claude_code_transcript.md#coverage-proof)).
 - A cumulative counter's `owner_id` is its source anchor.
 - A MiniMax Code session log records the model replies of one session, not
   every API call of the process, and a ZCode or OpenCode session store does

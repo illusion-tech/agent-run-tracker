@@ -447,6 +447,54 @@ time (`coverage` / `store::measurements` / report builders):
   recomputed from the public pricelist always carry
   `cost_basis = "pricelist_recomputed"`, never `"billed_actual"`.
 
+### 3.6 What a Run's Usage Counts
+
+A Run's usage is the usage of its Agent work calls. A model call is Agent
+work when its output enters the agent's working context: the main loop, a
+subagent, whose result returns to its parent, and a compaction, whose
+summary replaces the context. A compaction counts whether or not the
+harness applies its summary, so a precomputed summary that the harness
+computed again counts too. Calls that serve only the harness's interface
+or its flow control are no part of a Run, whichever source records them:
+titles, prompt suggestions and the classifiers of an automatic permission
+mode, among others; the list is open. A side chat (`/btw`) is no part of
+the Run either. A fork that continues the work item counts under the range
+rules of its source ([Range import](sources/ranges.md)), as any other
+session. Reports state the cost of these calls as the estimated cost of
+the Agent's work, never as the bill of the account that ran them.
+
+A Run is `complete` when its records prove that they hold every Agent work
+call of the Run; its totals and request count are then exact. The
+definition is the same for every source. What each source's records prove:
+
+- **Codex.** A Desktop thread writes a `token_usage_record` for each of its
+  responses, the response of a compaction included, and that record's
+  `thread_token_usage` counts it. ART reads these per-response records
+  beside the thread's cumulative readings
+  ([`codex_desktop_jsonl`](sources/codex_desktop_jsonl.md)). Local
+  rollouts of Desktop 0.171 and 0.177 show one difference: the
+  `token_count` reading (`total_token_usage`) does not grow at a
+  compaction, though the compaction response has its own record. Whether
+  the cumulative usage of Codex CLI (`turn.completed`) includes
+  compactions is not verified.
+- **Claude Code session transcript.** A measurement found every main-loop,
+  subagent and compaction request that OTel reports in the transcript
+  files, with the same usage, and only auxiliary calls outside them. Each
+  import writes a coverage proof of what it read
+  ([coverage proof](sources/claude_code_transcript.md#coverage-proof)), for
+  reports to decide whether a Run's transcript holds every Agent work call.
+- **Claude Code OTel logs.** Every `api_request` is imported, auxiliary
+  calls included, since `query_source` is not mapped, and nothing proves
+  that every event arrived (`otel_delivery_unconfirmed`): no Run of the
+  source is complete, and its observed totals may include calls outside
+  its usage ([`claude_code_otlp`](sources/claude_code_otlp.md)).
+- **MiniMax Code, ZCode and OpenCode.** Their logs and stores do not prove
+  that they hold every request, for reasons of their own, so their Runs
+  keep `transcript_unrecorded_calls`
+  ([`minimax_code_session_jsonl`](sources/minimax_code_session_jsonl.md),
+  [`zcode_session_store`](sources/zcode_session_store.md),
+  [`opencode_session_store`](sources/opencode_session_store.md)).
+
 ## 4. Redaction Gate (`redaction.rs`)
 
 Run events go through `check_public_redaction` before append. `sync pr`
@@ -917,6 +965,14 @@ The event model separates three kinds of usage record.
   highest revision. Equal revisions with different content are conflicts.
 
 These kinds replace exemptions keyed by source name.
+
+**Coverage proofs.** A `transcript_coverage` record is no usage record: it
+states what one import of a Claude Code transcript file read in the range
+it selected, in counts and digests only
+([coverage proof](sources/claude_code_transcript.md#coverage-proof)). It
+claims only its own identity, which names its Run and the digest of what
+it states, so importing the same content again writes nothing, while a
+file that has grown gets a new proof beside the earlier ones.
 
 **Work item links.** A Run names the work items it works on in
 `task_linked` records, one per work item, never in `run_started`. A work

@@ -1,7 +1,7 @@
 //! Compaction calls have no message. Pair them by the session's UUID chain,
 //! never by adjacency, file name or position within a selected time range.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -15,7 +15,7 @@ use crate::schema::{
 
 const ADAPTER_VERSION: &str = "claude-code-transcript-0.2";
 
-fn is_call(record: &Value) -> bool {
+pub(super) fn is_call(record: &Value) -> bool {
     record["attachment"]["type"] == "model_call"
         || (record["type"] == "attachment" && record["agentId"] == "model-calls")
 }
@@ -40,6 +40,20 @@ struct Sent<'a> {
     uuid: &'a str,
     model: &'a str,
     effort: &'a str,
+    /// The root of the main-chain segment the call summarized: the first
+    /// record of `from.runs` that names no agent.
+    first: Option<&'a str>,
+}
+
+/// The root of the segment a compaction call summarized, if `sent.from`
+/// names one. It is the first prompt of the session or the boundary before
+/// the one this call closes.
+fn segment_root(sent: &Value) -> Option<&str> {
+    sent["from"]["runs"]
+        .as_array()?
+        .iter()
+        .find(|run| run.get("agentId").is_none())
+        .and_then(|run| field(&run["first"]))
 }
 
 struct Came<'a> {
@@ -102,6 +116,10 @@ fn call_usage(value: &Value, answered: bool) -> Result<NormalizedUsage, &'static
     Ok(usage)
 }
 
+/// Publish the compaction calls the range selects. For each session, the
+/// segment roots of the answered calls in the range go to `segments`, for
+/// the file's coverage proof.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect(
     ctx: &Context<'_>,
     lines: &[(usize, Value)],
@@ -110,6 +128,7 @@ pub(super) fn collect(
     preview: &mut Evidence,
     out: &mut Vec<(usize, EventEnvelope)>,
     (pending, units): (&mut Pending, &mut Units),
+    segments: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), String> {
     if !lines.iter().any(|(_, record)| is_call(record)) {
         return Ok(());
@@ -167,6 +186,7 @@ pub(super) fn collect(
                         uuid,
                         model,
                         effort,
+                        first: segment_root(sent),
                     },
                 );
                 continue;
@@ -190,6 +210,14 @@ pub(super) fn collect(
             return Err(invalid(at, "came.timestamp"));
         }
         if filter.selects(Some(sent.start))? {
+            if came.status == RunStatus::Succeeded
+                && let Some(root) = sent.first
+            {
+                segments
+                    .entry(session.to_owned())
+                    .or_default()
+                    .insert(crate::schema::public_coverage_digest("seg_", root));
+            }
             preview.time(Some(sent.start));
             preview.observe_version(lines[sent.position].1["version"].as_str());
             preview.observe_version(record["version"].as_str());

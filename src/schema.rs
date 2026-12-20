@@ -38,6 +38,47 @@ pub fn public_execution_id(source: &str, execution: &str) -> String {
     public_digest("exe_", b"art-execution-v2", source, execution)
 }
 
+/// Public form of a value that a transcript coverage proof names, such as
+/// a subagent ID (`agt_`) or the root of a compacted segment (`seg_`): a
+/// digest, so the native ID stays private.
+pub fn public_coverage_digest(prefix: &str, value: &str) -> String {
+    public_digest(
+        prefix,
+        b"art-transcript-coverage-v1",
+        "claude_code_transcript",
+        value,
+    )
+}
+
+/// An engine version as a coverage proof states it: three canonical decimal
+/// numbers joined by dots, such as `2.1.353`.
+pub fn engine_version(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.split('.').map(|part| {
+        let value: u64 = part.parse().ok()?;
+        (value.to_string() == part).then_some(value)
+    });
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
+/// The text form of an engine version in a coverage proof.
+pub fn format_engine_version((major, minor, patch): (u64, u64, u64)) -> String {
+    format!("{major}.{minor}.{patch}")
+}
+
+/// The `cov_` digest that a transcript coverage proof's identity carries:
+/// the Run, the anchor and the proof as published, so every machine that
+/// reads the record derives the same identity from it.
+pub fn coverage_proof_digest(run_id: &str, anchor: &str, proof: &CoverageProof) -> String {
+    let body = serde_json::to_string(proof).unwrap_or_default();
+    public_digest(
+        "cov_",
+        b"art-transcript-coverage-proof-v1",
+        "claude_code_transcript",
+        &format!("{run_id}\0{anchor}\0{body}"),
+    )
+}
+
 fn public_digest(prefix: &str, domain: &[u8], source: &str, value: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -275,6 +316,48 @@ pub struct Provenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_reason: Option<String>,
     pub adapter_version: String,
+}
+
+/// What one import of a Claude Code transcript file proves about the range
+/// it selected, by file: counts and digests only
+/// (`docs/sources/claude_code_transcript.md`, coverage proof). Lists are
+/// sorted and hold each digest once, so a proof has one serialization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "file", rename_all = "snake_case")]
+pub enum CoverageProof {
+    /// The main transcript of a session.
+    Main {
+        /// `api-request` records with `querySource = sdk` in the range.
+        sdk_requests: u64,
+        /// Those of them that a message answers.
+        answered_requests: u64,
+        /// Unanswered attempts that the import published in the range.
+        unanswered_attempts: u64,
+        /// The subagents that requests in the range launched (`agt_`).
+        launched_agents: Vec<String>,
+        /// For each `compact_boundary` in the range, the root of the
+        /// segment it closes (`seg_`): the first prompt or the boundary
+        /// before it.
+        boundary_segments: Vec<String>,
+        /// Boundaries in the range whose segment root the file does not
+        /// hold, so no compaction call can be matched to them.
+        unrooted_boundaries: u64,
+        /// The lowest and highest engine version named by the records of
+        /// the range, as three numbers joined by dots.
+        engine_min: Option<String>,
+        engine_max: Option<String>,
+    },
+    /// The file of one subagent.
+    Subagent {
+        /// The subagent's own ID (`agt_`).
+        agent: String,
+    },
+    /// The compaction log of a session.
+    Compaction {
+        /// For each answered compaction call in the range, the root of the
+        /// segment it summarized (`seg_`).
+        compaction_segments: Vec<String>,
+    },
 }
 
 /// 独立累计计数流键，用于 `metric_mode == CumulativeSnapshot` 的基线求差。
@@ -528,6 +611,13 @@ pub enum EventPayload {
         value: FieldEvidenceValue,
         provenance: Provenance,
     },
+    /// What one import of a Claude Code transcript file proves about the
+    /// range it selected: counts and digests only, never usage.
+    TranscriptCoverage {
+        #[serde(flatten)]
+        proof: CoverageProof,
+        provenance: Provenance,
+    },
     /// A work item that the Run works on. A Run links each of its work items
     /// once, declared at the start or added before its end, and never
     /// removes one.
@@ -556,6 +646,7 @@ impl EventPayload {
             | Self::CopilotUnitOwnership { provenance, .. }
             | Self::CopilotCallAlias { provenance, .. }
             | Self::CopilotFieldEvidence { provenance, .. }
+            | Self::TranscriptCoverage { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
             Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
         }
@@ -574,6 +665,7 @@ impl EventPayload {
             | Self::CopilotUnitOwnership { provenance, .. }
             | Self::CopilotCallAlias { provenance, .. }
             | Self::CopilotFieldEvidence { provenance, .. }
+            | Self::TranscriptCoverage { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
             Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
         }
