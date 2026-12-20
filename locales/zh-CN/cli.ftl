@@ -21,6 +21,7 @@ active-run = 当前 Run
 no-active = 当前工作树没有活动的 Run。
 linked-task = 已关联工作项 { $tasks } → { $run }
 linked-commit = 已关联提交 { $oid } → { $run }
+pending-moved = 提示：本次导入读取文件后，文件已有变化，因此本次导入的未完成项不作为 art run end 的证据。请在结束 Run 前重新导入该区间。
 pending-unrecorded = 警告：导入已写入，但未能为 art run end 记下本次导入的未完成项：{ $error }
 restored = 已恢复 { $run }（{ $status }）
 ended = 已结束 { $run }（{ $status }，耗时 { $wall }）

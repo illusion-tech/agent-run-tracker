@@ -14,8 +14,11 @@ are described on their GitHub Release pages.
   Run that has not ended records what it left pending for each file and
   range in the Git directory of its worktree (`<git-dir>/art/pending/`,
   never published, removed when the Run ends or its pointer is cleared),
-  confirmed only after the import commits and bound to the content it read.
-  A record that cannot be marked before the commit stops the import. Such a
+  confirmed only after the import commits, for the mark that import made,
+  and bound to the content it read; both steps run under the Run's write
+  lock, and an import whose file changed after it read it records nothing
+  for itself. A record that cannot be marked before the commit stops the
+  import. Such a
   Run ends with `--completeness partial --gap-reason uncollected_tail`,
   which `art run end` checks against those records while the Run's file is
   locked: it refuses the reason without `partial`, without a recorded

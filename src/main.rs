@@ -2043,14 +2043,17 @@ impl RunTarget {
         events: &[EventEnvelope],
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<CommitReport, CliError> {
-        self.append_with(|_| Ok(Cow::Borrowed(events)), before_commit)
+        self.append_with(|_| Ok(Cow::Borrowed(events)), before_commit, || {})
     }
 
     /// `prepare` 在事务内读取目标 Run 与同一来源的其他 Run，再决定待写批次。
+    /// `after_commit` runs once the records are written, before the Run's
+    /// write lock is released.
     fn append_with<'a>(
         &self,
         prepare: impl FnOnce(&RunTxn<'_>) -> Result<Cow<'a, [EventEnvelope]>, CliError>,
         before_commit: impl FnOnce() -> Result<(), String>,
+        after_commit: impl FnOnce(),
     ) -> Result<CommitReport, CliError> {
         let repo = DataRepo::new(&self.root);
         let target = RunRef {
@@ -2071,7 +2074,9 @@ impl RunTarget {
         let events = prepare(&txn)?;
         txn.stage(&events)?;
         before_commit()?;
-        Ok(txn.commit()?.into_report())
+        let committed = txn.commit()?;
+        after_commit();
+        Ok(committed.into_report())
     }
 }
 
@@ -2477,8 +2482,12 @@ fn pending_selection(adapter: &str, log: &SourceLog<'_>) -> pending_state::Selec
 
 /// SHA-256 of the content an import read, in hex.
 fn content_digest(text: &str) -> String {
+    bytes_digest(text.as_bytes())
+}
+
+fn bytes_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Whether a Run file already holds its end.
@@ -2800,15 +2809,20 @@ fn ingest_log_inner(
     )?;
     let filter = log.selection.desktop();
     // What this import leaves pending is recorded for `art run end` in two
-    // steps around the commit (`pending_state`), and only for a Run that has
-    // not ended: a later collection of an ended Run keeps no local record.
-    let evidence = match (&pending, &content_digest) {
-        (Some(_), Some(digest)) => agent_run_tracker::config::current_git_dir(cwd)
+    // steps around the commit, both under the Run's write lock
+    // (`pending_state`), and only for a Run that has not ended: a later
+    // collection of an ended Run keeps no local record. Content prepared by
+    // the caller cannot be checked against the file again, so it records
+    // nothing.
+    let evidence = match (&pending, &content_digest, snapshot) {
+        (Some(_), Some(digest), None) => agent_run_tracker::config::current_git_dir(cwd)
             .ok()
             .map(|dir| (dir, pending_selection(name, &log), digest.clone())),
         _ => None,
     };
     let ended = std::cell::Cell::new(false);
+    let mark = std::cell::Cell::new(None);
+    let moved = std::cell::Cell::new(false);
     let stats = target.append_with(
         |txn| {
             ended.set(run_has_ended(txn.contents()));
@@ -2863,26 +2877,48 @@ fn ingest_log_inner(
             if let Some((dir, selection, digest)) = &evidence
                 && !ended.get()
             {
-                pending_state::begin(dir, run_id, selection, digest)?;
+                // The file was read before the lock: an import that read
+                // earlier content may commit after one that read later
+                // content, so the content is checked again here.
+                let current = fs::read(log.file)
+                    .map(|bytes| bytes_digest(&bytes))
+                    .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))?;
+                if current == *digest {
+                    mark.set(Some(pending_state::begin(dir, run_id, selection, digest)?));
+                } else {
+                    pending_state::supersede(
+                        dir,
+                        run_id,
+                        &selection.adapter,
+                        &selection.file,
+                        &current,
+                    )?;
+                    moved.set(true);
+                }
             }
             Ok(())
         },
+        || {
+            if let (Some((dir, selection, _)), Some(pending), Some(generation)) =
+                (&evidence, &pending, mark.get())
+                && let Err(err) = pending_state::confirm(
+                    dir,
+                    run_id,
+                    selection,
+                    generation,
+                    (
+                        pending.pending_requests,
+                        pending.pending_tools,
+                        pending.tail_only,
+                    ),
+                )
+            {
+                eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
+            }
+        },
     )?;
-    if let (Some((dir, selection, digest)), Some(pending)) = (&evidence, &pending)
-        && !ended.get()
-        && let Err(err) = pending_state::confirm(
-            dir,
-            run_id,
-            selection,
-            digest,
-            (
-                pending.pending_requests,
-                pending.pending_tools,
-                pending.tail_only,
-            ),
-        )
-    {
-        eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
+    if moved.get() {
+        eprintln!("{}", cli.lang.text("pending-moved"));
     }
     if cli.json {
         let mut fields = json!({
