@@ -9,14 +9,15 @@ name: Release
 # 证明记录的是运行的提交，所以版本已从其他提交上传时拒绝继续，须重跑那次提交
 # 的工作流。每一步先查是否已完成，失败后重跑只补未完成的步骤。
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
-# 改动本文件、build.rs 或工具链（rust-toolchain.toml、setup-rust）的 PR 也
-# 运行构建与打包，不生成证明，也不发布。
+# 改动本文件、.github/scripts/release.sh、build.rs 或工具链（rust-toolchain.toml、
+# setup-rust）的 PR 也运行构建与打包，不生成证明，也不发布。
 on:
   push:
     branches: [main]
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/scripts/release.sh
       - .github/actions/setup-rust/**
       - build.rs
       - rust-toolchain.toml
@@ -36,6 +37,7 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       release: ${{ steps.plan.outputs.release }}
+      targets: ${{ steps.plan.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,15 +59,29 @@ jobs:
             echo "::error::Cargo.toml 的 [workspace.package] 必须恰好声明一个 version"
             exit 1
           fi
-          # 草稿 Release 是上次中断的发布，仍须完成。
-          draft="$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null || true)"
-          if [[ "$draft" == false ]]; then
+          # 只有已公开的 Release 算已发布；草稿是上次中断的发布，仍须完成，
+          # 而且只读令牌看不见它。查询失败时本步骤失败，不做任何发布。
+          source .github/scripts/release.sh
+          state="$(release_state "v$version")"
+          if [[ "$state" == public* ]]; then
             release=false
           else
             release=true
           fi
-          printf 'version=%s\nrelease=%s\n' "$version" "$release" >> "$GITHUB_OUTPUT"
-          echo "v$version: release=$release"
+          # 发布的目标与各自的原生 runner：构建矩阵、打包与发布前的核对都从这里取。
+          # Linux 在最旧的可用 runner 上构建，产物要求 glibc 2.35 及以上；macOS 只
+          # 构建 Apple 芯片，Intel Mac 从源码安装。
+          targets="$(jq -c . <<'JSON'
+          [
+            {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-22.04"},
+            {"target": "aarch64-unknown-linux-gnu", "runner": "ubuntu-22.04-arm"},
+            {"target": "aarch64-apple-darwin", "runner": "macos-26"},
+            {"target": "x86_64-pc-windows-msvc", "runner": "windows-2025", "exe": ".exe"}
+          ]
+          JSON
+          )"
+          printf 'version=%s\nrelease=%s\ntargets=%s\n' "$version" "$release" "$targets" >> "$GITHUB_OUTPUT"
+          echo "v$version: release=$release targets=$targets"
 
   build:
     name: Build ${{ matrix.target }}
@@ -73,18 +89,7 @@ jobs:
     if: needs.plan.outputs.release == 'true' || github.event_name == 'pull_request'
     strategy:
       matrix:
-        include:
-          # Linux 在最旧的可用 runner 上构建：产物要求 glibc 2.35 及以上。
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-22.04-arm
-          # macOS 只构建 Apple 芯片；Intel Mac 从源码安装。
-          - target: aarch64-apple-darwin
-            runner: macos-26
-          - target: x86_64-pc-windows-msvc
-            runner: windows-2025
-            exe: .exe
+        include: ${{ fromJSON(needs.plan.outputs.targets) }}
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
@@ -129,6 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.plan.outputs.version }}
+      TARGETS: ${{ needs.plan.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,24 +150,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          source .github/scripts/release.sh
+          # 下载到的产物须恰好对应计划的目标，不能由下载结果自证完整。
+          expected="$(jq -r '.[] | "art-\(.target)"' <<< "$TARGETS" | sort)"
+          actual="$(ls built | sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::构建产物与计划的目标不符：$(tr '\n' ' ' <<< "$actual")"
+            exit 1
+          fi
           mkdir dist
-          for dir in built/art-*; do
-            target="${dir#built/art-}"
-            name="agent-run-tracker-$VERSION-$target"
+          executables=()
+          while read -r target name exe; do
             mkdir "dist/$name"
             cp LICENSE "dist/$name/"
-            if [[ "$target" == *-windows-* ]]; then
-              cp "$dir/art.exe" "dist/$name/"
+            # 工作流产物不保留执行权限。
+            install -m 755 "built/art-$target/$exe" "dist/$name/$exe"
+            if [[ "$exe" == *.exe ]]; then
               (cd dist && zip -qrX "$name.zip" "$name")
             else
-              # 工作流产物不保留执行权限。
-              install -m 755 "$dir/art" "dist/$name/art"
               tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
             fi
             tar -C dist --owner=0 --group=0 --numeric-owner -cf - "$name" \
               | zstd -19 -q -o "dist/$name.tar.zst"
-          done
-          (cd dist && sha256sum -- *.tar.gz *.tar.zst *.zip */art */art.exe > SHA256SUMS)
+            executables+=("$name/$exe")
+          done < <(release_targets)
+          mapfile -t archives < <(release_archives)
+          (cd dist && sha256sum -- "${archives[@]}" "${executables[@]}" > SHA256SUMS)
           cat dist/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -186,11 +200,33 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TAG: v${{ needs.plan.outputs.version }}
+      TARGETS: ${{ needs.plan.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+
+      # 在任何外部写入之前，用可写的令牌重新查清 Release，不只依赖 plan：查询
+      # 失败就停止；已公开的 Release 须与本次运行的文件完全一致，否则停止，由
+      # 维护者核对，不自动改动公开的 Release。草稿留到最后一步处理。
+      - name: Check the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/release.sh
+          info="$(release_state "$TAG")"
+          read -r state id <<< "$info"
+          if [[ "$state" == public ]]; then
+            release_verify "$id"
+          fi
+          echo "$TAG release: $state"
 
       # 已上传的包须来自本次运行的提交：版本已在 crates.io 上时，以可信发布记录
       # 的 `trustpub_data.sha` 核对，无法核对时拒绝继续。上次只发布了
@@ -272,7 +308,7 @@ jobs:
             --source-digest $GITHUB_SHA
           \`\`\`
 
-          \`cargo binstall agent-run-tracker@$VERSION\` installs the same executable. On other systems, such as Intel Macs, or to build from source instead:
+          \`cargo binstall --strategies crate-meta-data agent-run-tracker@$VERSION\` installs the executable from these archives and nothing else: on another target, or before this release is public, it fails. It checks no attestation, so verify the installed file as above. On other systems, such as Intel Macs, or to build from source instead:
 
           \`\`\`bash
           cargo install agent-run-tracker --version $VERSION --locked
@@ -295,10 +331,6 @@ jobs:
 
       # 证明在发布任何内容之前生成，对象是 SHA256SUMS 列出的各归档及其中的
       # 可执行文件。重跑时再次证明相同的摘要，不影响已有的证明。
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-assets
-          path: dist
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
@@ -330,25 +362,38 @@ jobs:
             tag -a "$TAG" -m "$TAG" "$GITHUB_SHA"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
 
-      # Release 先建成草稿，产物全部上传后才公开，所以公开的 Release 总是完整的。
-      # 上次中断留下的草稿还没公开，重跑时用本次的产物整体覆盖，归档与
-      # SHA256SUMS 来自同一次运行。只重跑失败任务时，`plan` 保留上次的输出，
-      # 因此本步骤自己检查：已公开的 Release 视为完成。
+      # Release 先建成草稿，附件全部上传并核对后才公开，所以公开的 Release 总是
+      # 完整的。上次中断留下的草稿还没公开：重跑时用本次的文件覆盖同名附件、
+      # 更新说明，再核对；草稿里有不属于本次发布的附件时停止，由维护者删除后
+      # 重跑。只重跑失败任务时 `plan` 保留上次的输出，已公开且核对一致的
+      # Release 视为完成。
       - name: Create the GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          assets=(dist/*.tar.gz dist/*.tar.zst dist/*.zip dist/SHA256SUMS)
-          if draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null)"; then
-            if [[ "$draft" == false ]]; then
+          source .github/scripts/release.sh
+          mapfile -t assets < <({ release_archives; echo SHA256SUMS; } | sed 's|^|dist/|')
+          info="$(release_state "$TAG")"
+          read -r state id <<< "$info"
+          case "$state" in
+            public)
+              release_verify "$id"
               echo "$TAG release already exists"
               exit 0
-            fi
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
-          else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
-          fi
+              ;;
+            draft)
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+                --notes-file "$RUNNER_TEMP/notes.md"
+              ;;
+            absent)
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+                --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${assets[@]}"
+              info="$(release_state "$TAG")"
+              read -r state id <<< "$info"
+              ;;
+          esac
+          release_verify "$id"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

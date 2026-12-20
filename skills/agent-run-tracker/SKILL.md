@@ -93,8 +93,11 @@ reads the attestation from GitHub, so `gh` must be installed and logged in;
 if it cannot run, the match is not confirmed. Such an executable reports
 `source` `git` and that commit, so it also matches by the rules above.
 Download or install one only with authorization.
-`cargo binstall agent-run-tracker@<VERSION>` installs the same executable
-but checks no attestation, so verify the installed file afterwards.
+`cargo binstall --strategies crate-meta-data agent-run-tracker@<VERSION>`
+installs only the attached executable, and fails where there is none, such
+as on another target or before the release is public. Without
+`--strategies` it may build from source instead. It checks no attestation,
+so verify the installed file afterwards.
 
 For an authorized install of this release from crates.io, run
 
