@@ -246,7 +246,8 @@ one `transcript_coverage` record for each session the file names: what
 the import proved about its selection, in counts and digests only. A
 proof states no usage. It carries `adapter_version =
 "claude-code-transcript-0.3"`, the session's anchor, `scope = run_self`
-and no gap. A preview writes none.
+and no gap. A preview writes none. `art run finalize` writes the proofs of
+each range it imports again, closed at the cutoff, with its records.
 
 Every proof states its selection and what the import did with it:
 
