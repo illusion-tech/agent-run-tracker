@@ -116,6 +116,12 @@ impl Lang {
                 run = fields.next()?,
                 file = fields.next()?
             ),
+            "deferred_source_unidentified" => msg!(
+                self,
+                "deferred-source-unidentified",
+                run = fields.next()?,
+                file = fields.next()?
+            ),
             "deferred_source_changed" => msg!(
                 self,
                 "deferred-source-changed",

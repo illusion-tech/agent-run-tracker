@@ -70,6 +70,7 @@ deferred-run-import = Run { $run } 已推迟收尾，只能由 art run finalize 
 deferred-record-conflict = Run { $run } 已有待收尾记录，本次参数与之不符；按原参数重试以完成推迟，或用 art run finalize --run { $run } 收尾。
 deferred-until-before-written = --until-ms { $until } 早于 Run 已写入的用量，截点不能把已写入的记录移出 Run。
 deferred-import-unbound = Run { $run } 的导入记录 { $file } 没有记下 producer 与读取内容，请用当前版本重新导入后再推迟。
+deferred-source-unidentified = Run { $run } 的导入记录 { $file } 读取时还没有会话身份，无法确认后来的内容属于同一会话；请在会话写入记录后重新导入，再推迟。
 deferred-source-changed = { $file } 已不是导入时的来源：其前 { $len } 字节与记录不符，可能已被替换或截短。
 deferred-run-needs-finalize = Run { $run } 已推迟收尾，只有 art run finalize 能以 complete 结束它；请用 art run finalize --run { $run }，或以 partial 或 unknown 结束。
 uncollected-tail-not-tail = Run { $run } 有 { $n } 个文件或区间的未完成项不只属于其末条请求，请改为声明 missing_response_records。

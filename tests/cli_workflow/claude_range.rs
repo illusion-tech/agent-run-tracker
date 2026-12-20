@@ -1253,6 +1253,39 @@ fn defer_binds_the_content_the_import_read() {
     assert!(deferred.status.success(), "{deferred:?}");
 }
 
+/// What an import read binds the source only once it names its session:
+/// an empty read, or file history alone, begins any transcript, so another
+/// session taking the path would pass for growth.
+#[test]
+fn defer_needs_the_session_the_import_read() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let file = cli.write(&unanswered());
+    cli.ingest(&file, None);
+    let second = cli.root.join("second.jsonl");
+    let other = second.to_str().unwrap();
+    let history = r#"{"type":"file-history-snapshot","messageId":"m1","snapshot":{"messageId":"m1","trackedFileBackups":{},"timestamp":"2026-12-08T09:59:57.000Z"},"isSnapshotUpdate":false}"#;
+    let session = [
+        api("D-req", "2026-12-08T10:00:01.000Z"),
+        reply("D", "D-req", "2026-12-08T10:00:01.500Z"),
+        progress("2026-12-08T10:00:01.800Z"),
+    ]
+    .map(|line| line.replace(r#""sessionId":"S""#, r#""sessionId":"S2""#));
+    for read in ["", &format!("{history}\n")] {
+        fs::write(&second, read).unwrap();
+        cli.ingest(other, None);
+        // A session then writes to the path: growth, as far as bytes go.
+        fs::write(&second, format!("{read}{}\n", session.join("\n"))).unwrap();
+        refused(&cli.defer(&[]), "deferred_source_unidentified");
+        assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], json!(run));
+        assert!(!cli.deferred_record(&run).exists());
+    }
+    // Imported once the session has written to it, the source is bound.
+    cli.ingest(other, None);
+    let deferred = cli.defer(&[]);
+    assert!(deferred.status.success(), "{deferred:?}");
+}
+
 /// After the deferral only finalize imports into the Run: an explicit
 /// import is refused, so nothing past the cutoff enters it this way, and
 /// finalize still takes the late answer of a request started before it.

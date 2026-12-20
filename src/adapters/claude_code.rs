@@ -36,6 +36,19 @@ pub fn parse_claude_code_jsonl(
     .map(|parsed| parsed.events)
 }
 
+/// Whether a transcript names its session in any record. One that is empty
+/// or holds file history entries only does not yet, so nothing in it tells
+/// its session from another.
+pub fn names_a_session(jsonl_content: &str) -> bool {
+    jsonl_content.lines().any(|raw| {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        serde_json::from_str::<Value>(trimmed).is_ok_and(|record| {
+            super::claude_transcript::is_transcript_record(&record)
+                && super::claude_transcript::names_session(&record)
+        })
+    })
+}
+
 /// Parse a Claude Code session transcript, publishing the requests that
 /// `filter` selects and counting those still pending.
 ///
