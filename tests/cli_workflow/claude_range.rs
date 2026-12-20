@@ -550,6 +550,10 @@ fn known_pending_units_rule_out_complete() {
     );
     refused(&cli.end("complete", None), "pending_units_at_end");
     refused(
+        &cli.end("unknown", Some("missing_response_records")),
+        "pending_units_at_end",
+    );
+    refused(
         &cli.end("partial", Some("uncertain_run_boundary")),
         "pending_units_at_end",
     );

@@ -2407,7 +2407,7 @@ struct SourceLog<'a> {
 /// Check a new end of a Run against what the imports of this worktree left
 /// pending (`pending_state`), under the Run's file lock and the lock of its
 /// record. Units known to be pending, or selections whose counts were never
-/// confirmed, rule out `complete` and need `missing_response_records`;
+/// confirmed, need `partial` with `missing_response_records`;
 /// `uncollected_tail` needs everything pending to be the tail of its file,
 /// and brings `missing_response_records` with it, which releases that do not
 /// know the tail read as missing usage.
@@ -2455,7 +2455,7 @@ fn check_pending_at_end(
         return Ok(outcome);
     }
     let open = imports.iter().filter(|import| import.open()).count();
-    if open > 0 && (outcome.completeness == Completeness::Complete || !missing) {
+    if open > 0 && (outcome.completeness != Completeness::Partial || !missing) {
         return Err(CliError::Validation(format!(
             "Run `{run_id}` 最近一次导入在 `{open}` 个文件或区间留有未完成项或未经确认的记录：请在这些单位写完后重新导入，或以 --completeness partial --gap-reason missing_response_records 结束；只剩会话末段时用 uncollected_tail (pending_units_at_end)"
         )));
