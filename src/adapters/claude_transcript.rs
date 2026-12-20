@@ -41,9 +41,16 @@ pub const COVERAGE_ADAPTER_VERSION: &str = "claude-code-transcript-0.3";
 /// every Agent work call, each with the engine it was measured on
 /// (`docs/sources/claude_code_transcript.md`, measured coverage). A Run's
 /// coverage proofs count only for these entry points, from these engines
-/// on; the interactive terminal CLI (`cli`) is not measured.
-pub const VERIFIED_ENTRIES: &[(&str, (u64, u64, u64))] =
-    &[("sdk-cli", (2, 1, 352)), ("claude-desktop", (2, 1, 353))];
+/// on. The interactive CLI writes `cli` whatever terminal starts it, the
+/// Desktop app's own included.
+pub const VERIFIED_ENTRIES: &[(&str, (u64, u64, u64))] = &[
+    ("sdk-cli", (2, 1, 352)),
+    ("claude-desktop", (2, 1, 353)),
+    ("cli", (2, 1, 353)),
+];
+/// The first engine that writes a session's compaction log: before it, a
+/// session that compacted has no log, so a missing log tells nothing.
+pub const COMPACTION_LOG_SINCE: (u64, u64, u64) = (2, 1, 340);
 
 /// Which requests an import selects, and whether the file has stopped
 /// growing.

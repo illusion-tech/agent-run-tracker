@@ -477,12 +477,12 @@ definition is the same for every source. What each source's records prove:
   compaction, though the compaction response has its own record. Whether
   the cumulative usage of Codex CLI (`turn.completed`) includes
   compactions is not verified.
-- **Claude Code session transcript.** A measurement on `sdk-cli` 2.1.352
-  and `claude-desktop` 2.1.353 found every main-loop, subagent and
-  compaction request that OTel reports in the transcript files and only
-  auxiliary calls outside them. The matched requests had the same usage,
-  except two precomputed compactions whose usage was not compared; the
-  interactive terminal CLI is not measured. Each import writes a coverage
+- **Claude Code session transcript.** Measurements on `sdk-cli` 2.1.352
+  and on `claude-desktop` and the interactive CLI (`cli`) 2.1.353 found
+  every main-loop, subagent and compaction request that OTel reports in
+  the transcript files and only auxiliary calls outside them. The matched
+  requests had the same usage, except two precomputed compactions whose
+  usage was not compared. Each import writes a coverage
   proof of its selection and of what it published
   ([coverage proof](sources/claude_code_transcript.md#coverage-proof)), for
   reports to decide whether a Run's transcript holds every Agent work call.
