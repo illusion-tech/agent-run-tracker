@@ -136,17 +136,23 @@ pub fn parse_claude_code_file(
     // named after it, next to its transcript. Only a session ID of hex
     // digits and dashes names a path. A missing log shows that the session
     // made no compaction call only where the harness writes the session:
-    // the directory named after a working directory of the session. A copy
-    // elsewhere, or a log that cannot be read, tells nothing.
+    // the directory named after a working directory of the session, by an
+    // engine that writes the log. A copy elsewhere, an earlier engine, or a
+    // log that cannot be read, tells nothing.
     let mut cwds: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut engines: HashMap<&str, (u64, u64, u64)> = HashMap::new();
     for (_, record) in &lines {
-        if let (Some(session), Some(cwd)) = (
-            record.get("sessionId").and_then(Value::as_str),
-            record.get("cwd").and_then(Value::as_str),
-        ) {
+        let Some(session) = record.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(cwd) = record.get("cwd").and_then(Value::as_str) {
             cwds.entry(session)
                 .or_default()
                 .insert(project_dir_name(cwd));
+        }
+        if let Some(version) = super::claude_transcript::engine(record) {
+            let earliest = engines.entry(session).or_insert(version);
+            *earliest = (*earliest).min(version);
         }
     }
     let here = transcript_dir.and_then(dir_name);
@@ -172,7 +178,14 @@ pub fn parse_claude_code_file(
                 .map(serde_json::from_str::<Value>)
                 .collect::<Result<Vec<_>, _>>()
                 .map_or(CompactionLog::Unknown, CompactionLog::Read),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => CompactionLog::Absent,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && engines.get(session).is_some_and(|earliest| {
+                        *earliest >= super::claude_transcript::COMPACTION_LOG_SINCE
+                    }) =>
+            {
+                CompactionLog::Absent
+            }
             Err(_) => CompactionLog::Unknown,
         }
     };

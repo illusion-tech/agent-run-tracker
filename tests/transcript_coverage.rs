@@ -622,6 +622,20 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
     assert_eq!(read(Some(&elsewhere), &all), None);
     // Where the harness writes the session, a missing log shows no call.
     assert_eq!(read(Some(&home), &all), Some(vec![]));
+    // Unless an engine before the log existed wrote the session.
+    let mut older = main_session();
+    for record in &mut older {
+        record["version"] = json!("2.1.337");
+    }
+    let parsed =
+        parse_claude_code_file(&run(1), "prod", None, &all, &log(&older), Some(&home)).unwrap();
+    let CoverageProof::Main {
+        compaction_calls, ..
+    } = proof(&parsed.coverage[0])
+    else {
+        panic!("expected a main proof")
+    };
+    assert_eq!(compaction_calls, &None);
     // A log there: the calls that start in the selection, answered or not.
     let calls = home.join(SESSION).join("subagents").join("model-calls");
     std::fs::create_dir_all(&calls).unwrap();

@@ -93,10 +93,11 @@ transcript that names a version, since the task's first request is already
 written then. An import never fills or corrects it from the records, so a
 rebuild reads the same value. An engine that updates during the Run shows
 in the records' own `version`, never in `harness_version`.
-`entrypoint` follows the environment that launched the engine: a CLI run
-started from a Desktop terminal also writes `claude-desktop`. It therefore
-never decides the harness; `harness_id` is the one `art run start`
-declares.
+`entrypoint` names how the engine was started, not the harness: on engine
+2.1.353 the interactive CLI writes `cli` whether an ordinary terminal or
+the Desktop app's terminal panel starts it (two sessions from the panel,
+every record), and no transcript field tells those two apart. It never
+decides the harness; `harness_id` is the one `art run start` declares.
 
 | Native evidence | Stored data |
 | --- | --- |
@@ -337,13 +338,21 @@ The import judges from the records which file it read, and adds:
     not, as the import read that file next to the transcript. The harness
     writes the file with the first compaction call, before any boundary,
     so a precomputed call sent before the first boundary still shows here.
-    It is empty when the file is missing and the transcript sits where the
-    harness writes the session: a directory named after a working
-    directory that the session's records name (`cwd`), each character other
-    than an ASCII letter or digit replaced by `-` (82 of 83 transcripts
-    observed; the other states `null`). It is `null` when the import cannot
-    tell: a transcript read from elsewhere, such as a copy, a session ID
-    other than hex digits and dashes, or a log it cannot read;
+    It is empty when the file is missing, the transcript sits where the
+    harness writes the session (a directory named after a working
+    directory that the session's records name, `cwd`, each character other
+    than an ASCII letter or digit replaced by `-`; 82 of 83 transcripts
+    observed, the other states `null`), and every record of the session
+    that names an engine names 2.1.340 or later. The earliest `sent` in any
+    compaction log of 83 local sessions is from 2.1.340: earlier engines
+    wrote boundaries without the file. From 2.1.340 on, no session wrote a
+    boundary of its own without the file, while one wrote the file for a
+    precomputed call that never became a boundary. A derived session's
+    boundary carried over from its parent has its call in the parent's
+    log, so it pairs with nothing in its own. It is `null` when the import
+    cannot tell: a transcript read from elsewhere, such as a copy, a
+    session ID other than hex digits and dashes, an earlier engine or none,
+    or a log it cannot read;
   - `engines`: each entry point and engine version that the selected
     messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as
     `claude-desktop@2.1.353`; a record without a valid entry point names
@@ -386,7 +395,7 @@ that holds one.
 
 ## Measured coverage
 
-Two measurements for
+Three measurements for
 [#145](https://github.com/illusion-tech/agent-run-tracker/issues/145)
 captured OTel log events through a local receiver, with every content
 gate off, beside the transcript files, and matched each OTel
@@ -397,14 +406,18 @@ as its main model. The per-request data stays outside the repository.
 | --- | --- | --- |
 | `-p` (`sdk-cli`) | 2.1.352 | One session with the main loop and a built-in subagent, resumed twice and compacted by hand; two sessions that ran shell commands in automatic mode |
 | Desktop (`claude-desktop`) | 2.1.353 | One session in automatic mode with shell commands and a built-in subagent, compacted by hand; one session that compacted automatically twice, both precomputed |
+| Interactive CLI (`cli`) | 2.1.353 | One session in an ordinary terminal with a built-in subagent that compacted automatically twice; two sessions started from the Desktop app's terminal panel, compared by their records only |
 
 | `query_source` | OTel requests | In the transcript files | Where |
 | --- | ---: | ---: | --- |
 | `sdk` | 52 | 52 | Main transcript |
-| `agent:builtin:general-purpose` | 4 | 4 | Subagent files |
-| `compact` | 4 | 4 | Compaction log |
+| `repl_main_thread` | 5 | 5 | Main transcript |
+| `agent:builtin:general-purpose` | 6 | 6 | Subagent files |
+| `compact` | 6 | 6 | Compaction log |
 | `agent_classifier` | 4 | 0 | None |
 | `prompt_suggestion` | 3 | 0 | None |
+| `generate_session_title` | 1 | 0 | None |
+| `quota_check` | 1 | 0 | None |
 
 - Every matched request carries the same `request_id` and the same four
   usage counts in both, except the two precomputed compactions: two OTel
@@ -413,20 +426,31 @@ as its main model. The per-request data stays outside the repository.
   missing from OTel.
 - The transcript files hold the Agent work calls (architecture
   section 3.6); what they leave out are auxiliary calls, about 2 to 4% of
-  the cost of a Desktop session. `-p` sent none.
-- Both compaction boundaries of the automatic session paired with their
-  calls by segment root (Coverage proof above).
+  the cost of a Desktop session and about 1% of the CLI session. `-p` sent
+  none.
+- Every compaction boundary of the automatic sessions paired with its
+  call by segment root (Coverage proof above). The CLI compacts while it
+  waits: its boundaries state no `precomputed` and follow their calls by 9
+  and 13 seconds, and both calls' usage matched OTel.
+- A CLI started from the Desktop app's terminal panel writes `cli` in
+  every record, like one in any other terminal, and no transcript field
+  tells the two apart; only OTel's `terminal.type` differs. Against the
+  Desktop app's own session it differs in `entrypoint` and in some record
+  types and keys, each seen in one or two sessions. `claude-desktop`
+  therefore names the Desktop app's own sessions, and `cli` covers the
+  interactive CLI wherever it runs.
 - No `api_error` and no unanswered attempt occurred, so whether an
   unanswered attempt is billed is unknown. No precomputed compaction was
   computed again during the measurement; recomputed calls of earlier
   sessions are in their compaction logs.
-- Not measured: the interactive terminal CLI (entry `cli`), and sessions
-  whose main model is larger, where the auxiliary share may differ. A
-  measurement covers its entry point from the engine it ran on; that a
-  later engine of the same entry point writes the same records is an
-  extrapolation that ART accepts (`VERIFIED_ENTRIES` in the adapter:
-  `sdk-cli` from 2.1.352, `claude-desktop` from 2.1.353) until a
-  measurement shows otherwise.
+- Not measured: sessions whose main model is larger, where the auxiliary
+  share may differ, and a precomputed compaction sent long before its
+  boundary or computed again. A measurement covers its entry point from
+  the engine it ran on; that a later engine of the same entry point writes
+  the same records is an extrapolation that ART accepts
+  (`VERIFIED_ENTRIES` in the adapter: `sdk-cli` from 2.1.352,
+  `claude-desktop` and `cli` from 2.1.353) until a measurement shows
+  otherwise.
 
 ## Range import
 
