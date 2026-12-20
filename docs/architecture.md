@@ -1111,10 +1111,10 @@ checks the whole data repo without the catalog.
 ### 6.9 Multi-source Merge
 
 Some harnesses expose the same session through several readers: an OTel trace
-stream, a persisted event journal, an SDK live stream or a cloud task API. Each
-is an **observation channel**, never an accounting source of its own. A channel
-produces whitelisted evidence; one canonical merge turns that evidence into at
-most one counted request, one counted tool and one Run ownership.
+stream and a persisted event journal. Each is an **observation channel**, never
+an accounting source of its own. A channel produces whitelisted evidence; one
+canonical merge turns that evidence into at most one counted request, one
+counted tool and one Run ownership.
 
 A **primary meter** is the channel whose records become the counted facts of a
 session. A **key scheme** is how that meter derives a call identity, such as a
@@ -1171,8 +1171,7 @@ generation that changes it needs a new registration.
 
 The per-source identity grammar, record keys and the evidence each reader
 contributes are on the source pages ([`copilot_otel`](sources/copilot_otel.md),
-[`copilot_session_journal`](sources/copilot_session_journal.md),
-[`copilot_cloud_task`](sources/copilot_cloud_task.md)).
+[`copilot_session_journal`](sources/copilot_session_journal.md)).
 
 ### 6.10 Acceptance
 

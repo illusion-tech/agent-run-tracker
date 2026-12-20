@@ -1,7 +1,6 @@
 arg-registry-pricelist-date = Optional UTC calendar date (`YYYY-MM-DD`) to resolve effective prices on that day.
 arg-registry-pricelist-model = Optional canonical model ID to inspect or filter.
 arg-compact = Show a concise summary with named fields for agents.
-arg-copilot-cloud-file = Agent Tasks API response JSON file.
 arg-copilot-install-hooks-data-repo = Data repository path written into the hook command.
 arg-copilot-install-hooks-events = Hook event to register; repeatable.
 arg-copilot-install-hooks-force = Replace an existing hook file.
@@ -177,7 +176,6 @@ commands = Commands
 default = Default
 help-art = Agent Run Tracker — collect, redact and inspect agent runs by work item.
 help-copilot = Automatic Copilot collection: watch an OTel file or install hook configuration.
-help-copilot-cloud = Read an Agent Tasks API response and report raw billing units and coverage without writing ART events.
 help-copilot-install-hooks = Write a Copilot hook file that triggers one validated poll when a session ends.
 help-copilot-watch = Poll a Copilot OTel file and import its canonical facts into the given Run.
 help-help = Show help for this command or a subcommand.

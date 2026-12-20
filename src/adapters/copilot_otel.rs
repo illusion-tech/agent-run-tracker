@@ -848,7 +848,7 @@ impl Parsed {
                 KeyScheme::OtelTraceSpanV1 => {
                     CopilotCallKey::otel_trace_span(&registration, &call.trace, &call.span)
                 }
-                KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
+                KeyScheme::JournalAccountingV1 => {
                     unreachable!("OTel import cannot select a non-OTel key scheme")
                 }
             }
@@ -963,7 +963,7 @@ impl Parsed {
                         continue;
                     }
                 }
-                KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
+                KeyScheme::JournalAccountingV1 => {
                     unreachable!("OTel import cannot select a non-OTel alias")
                 }
             }

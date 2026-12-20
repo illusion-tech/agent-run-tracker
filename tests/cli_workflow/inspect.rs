@@ -1805,38 +1805,6 @@ fn copilot_watcher_records_the_generation_of_the_first_round() {
 }
 
 #[test]
-fn copilot_cloud_reports_raw_units_and_writes_no_events() {
-    let root = temp_dir("cloud-copilot");
-    let config = root.join("config.json");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/copilot-cli-1.0.125/cloud-task.json");
-    let out = run_art(
-        &root,
-        &config,
-        &[
-            "--json",
-            "copilot",
-            "cloud",
-            "--file",
-            fixture.to_str().unwrap(),
-        ],
-    );
-    assert!(out.status.success(), "{out:?}");
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["events_written"], 0);
-    assert_eq!(report["diagnostics"]["sessions"], 2);
-    assert_eq!(report["diagnostics"]["usage_rows"], 2);
-    assert_eq!(report["diagnostics"]["ai_credits_nano"], 45_196_200_u64);
-    assert_eq!(report["diagnostics"]["premium_requests_milli"], 1_500);
-    assert_eq!(report["diagnostics"]["coverage"], "complete");
-    let text = report.to_string();
-    assert!(!text.contains("task-fixture"));
-    assert!(!text.contains("session-fixture"));
-    assert!(!text.contains("do not retain"));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
 fn copilot_hook_reads_stdin_and_rejects_a_foreign_session() {
     use std::io::Write;
     use std::process::{Command, Stdio};
