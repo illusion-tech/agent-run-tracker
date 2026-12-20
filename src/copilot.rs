@@ -20,8 +20,6 @@ pub mod watch;
 pub const COPILOT_OTEL: &str = "copilot_otel";
 /// The persisted session journal reader channel.
 pub const COPILOT_SESSION_JOURNAL: &str = "copilot_session_journal";
-/// The SDK-controlled live event reader channel.
-pub const COPILOT_SDK: &str = "copilot_sdk";
 
 /// A primary meter that may establish canonical accounting facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -29,7 +27,6 @@ pub const COPILOT_SDK: &str = "copilot_sdk";
 pub enum PrimaryMeter {
     Otel,
     SessionJournal,
-    Sdk,
 }
 
 impl PrimaryMeter {
@@ -37,7 +34,6 @@ impl PrimaryMeter {
         match self {
             Self::Otel => "otel",
             Self::SessionJournal => "session_journal",
-            Self::Sdk => "sdk",
         }
     }
 }
@@ -49,7 +45,6 @@ pub enum KeyScheme {
     OtelResponseIdV1,
     OtelTraceSpanV1,
     JournalAccountingV1,
-    SdkApiCallV1,
 }
 
 impl KeyScheme {
@@ -57,7 +52,6 @@ impl KeyScheme {
         match self {
             Self::OtelResponseIdV1 | Self::OtelTraceSpanV1 => PrimaryMeter::Otel,
             Self::JournalAccountingV1 => PrimaryMeter::SessionJournal,
-            Self::SdkApiCallV1 => PrimaryMeter::Sdk,
         }
     }
 
@@ -280,19 +274,6 @@ impl CopilotCallKey {
         )
     }
 
-    /// Creates an SDK API-call key for a registered primary.
-    pub fn sdk_api_call(
-        registration: &PrimaryRegistration,
-        api_call_id: &str,
-    ) -> Result<Self, CopilotContractError> {
-        Self::strong(
-            registration,
-            KeyScheme::SdkApiCallV1,
-            IdentityNamespace::ApiCall,
-            &[api_call_id],
-        )
-    }
-
     fn strong(
         registration: &PrimaryRegistration,
         key_scheme: KeyScheme,
@@ -344,7 +325,6 @@ const fn key_scheme_name(scheme: KeyScheme) -> &'static str {
         KeyScheme::OtelResponseIdV1 => "otel_response_id_v1",
         KeyScheme::OtelTraceSpanV1 => "otel_trace_span_v1",
         KeyScheme::JournalAccountingV1 => "journal_accounting_v1",
-        KeyScheme::SdkApiCallV1 => "sdk_api_call_v1",
     }
 }
 

@@ -238,7 +238,7 @@ impl Parsed {
                     let call = aliases.get(alias.digest().as_str()).cloned();
                     (call.is_some(), call)
                 }
-                KeyScheme::JournalAccountingV1 | KeyScheme::SdkApiCallV1 => {
+                KeyScheme::JournalAccountingV1 => {
                     unreachable!("OTel primary cannot have a non-OTel key scheme")
                 }
             };

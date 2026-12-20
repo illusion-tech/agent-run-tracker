@@ -684,10 +684,8 @@ use the same file, source options and bounds for an authorized import.
 
 #### Copilot sources
 
-Copilot has three readers and one report-only command. The OTel reader is the
-only one that writes accounting facts; the journal reader reconciles an
-existing OTel primary; the cloud reader reports raw billing units and writes
-nothing.
+Copilot has two readers. The OTel reader is the only one that writes
+accounting facts; the journal reader reconciles an existing OTel primary.
 
 - `art ingest copilot-otel --file <otel.jsonl> --run <RUN> [--session <ID>]`
   imports one complete source session. It requires an explicit `--run`, claims
@@ -709,8 +707,6 @@ nothing.
   invocation whose root span has not been exported yet is not skipped.
 - `art copilot install-hooks --otel-file <path> --run <RUN>` writes the hook
   configuration that triggers one collection at `sessionEnd`.
-- `art copilot cloud --file <agent-tasks.json>` reports the Agent Tasks
-  aggregate in raw billing units. It writes no ART event.
 
 The watcher keeps private state only: the session anchor, the source file, the
 unit-to-Run binding, the source cursor, the last imported native IDs and the

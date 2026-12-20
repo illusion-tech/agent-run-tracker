@@ -160,12 +160,12 @@ gen_ai.tool.call.result
 
 ## Billing fields
 
-`github.copilot.cost`, `github.copilot.nano_aiu`, premium request counts and
-the SDK `totalNanoAiu` are never mapped to `cost_usd`. `github.copilot.cost` is
-a model multiplier, `nano_aiu` is a GitHub AI unit, and the root
-`invoke_agent` and a child `chat` can both carry `nano_aiu`, so summing both
-double-bills. The first release ignores billing values; when reconciliation
-needs them, a whitelisted number may enter `raw_usage` with `cost_usd = null`.
+`github.copilot.cost`, `github.copilot.nano_aiu` and premium request counts are
+never mapped to `cost_usd`. `github.copilot.cost` is a model multiplier,
+`nano_aiu` is a GitHub AI unit, and the root `invoke_agent` and a child `chat`
+can both carry `nano_aiu`, so summing both double-bills. The first release
+ignores billing values; when reconciliation needs them, a whitelisted number
+may enter `raw_usage` with `cost_usd = null`.
 
 ## Terminal state
 
@@ -211,7 +211,7 @@ A non-OK status is any `status.code` other than `1`.
 
 Agent definition, agent instance, agent invocation, model call and tool
 execution are separate identities. `gen_ai.agent.id` describes a definition;
-an SDK envelope `agentId` describes an instance. One definition can be
+an agent instance is a concrete instantiation of one. One definition can be
 instantiated many times in parallel, so the two never merge.
 
 Without instance evidence no instance digest is produced; the record keeps an
@@ -272,17 +272,6 @@ and follows file rotation by source batch rather than file name.
 For `copilot -p` and an interactive CLI, enable OTel before the session starts.
 The `--output-format json` terminal `result.usage` is not a complete token
 source, because OTel and the session journal carry more fields.
-
-ACP drives a session but is not a telemetry contract of its own; its lifecycle,
-indexing, hook timing and OTel coverage need separate verification and are not
-assumed to match plain `copilot -p`.
-
-The SDK path applies only to a session ART or an integration creates and
-controls: subscribe before start, collect `assistant.usage`,
-`assistant.message` and tool events, persist a private checkpoint, reconcile
-with OTel, and query metrics only at final reconciliation. The SDK cannot
-attach safely to an already running App session, which uses the OTel or
-journal reader instead.
 
 ## Hooks
 

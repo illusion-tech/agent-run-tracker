@@ -1,7 +1,6 @@
 arg-registry-pricelist-date = 可选 UTC 日期（`YYYY-MM-DD`），解析该日生效的公开参考单价。
 arg-registry-pricelist-model = 可选规范模型 ID，用于筛选或查询单条价格时间线。
 arg-compact = 逐行显示带字段名的简洁摘要，适合 Agent 快速阅读。
-arg-copilot-cloud-file = Agent Tasks API 响应 JSON 文件。
 arg-copilot-install-hooks-data-repo = 写入 hook 命令的数据仓路径。
 arg-copilot-install-hooks-events = 要注册的 hook 事件，可重复。
 arg-copilot-install-hooks-force = 覆盖已有 hook 文件。
@@ -177,7 +176,6 @@ commands = 命令
 default = 默认值
 help-art = Agent Run Tracker — 采集、脱敏并按工作项核对 Agent 运行。
 help-copilot = 自动采集 Copilot：跟踪 OTel 文件或安装 hook 配置。
-help-copilot-cloud = 读取 Agent Tasks API 响应，保留原始计费单位与覆盖率，不写入 ART 事件。
 help-copilot-install-hooks = 生成 Copilot hook 配置，在会话结束时触发一次校验过的采集。
 help-copilot-watch = 轮询 Copilot OTel 文件并把 canonical 事实导入指定 Run。
 help-help = 显示当前命令或指定子命令的帮助。

@@ -16,7 +16,6 @@ marked "new" and the summary and revision kinds are still targets.
 | `opencode_session_store` | Session ID (`ses_…`), named by `--source-anchor` | Requests by message ID; tools by call ID | None (delta records) | `--from-seq` / `--to-seq` by message `seq` |
 | `copilot_otel` | `gen_ai.conversation.id`, hashed | Requests by `gen_ai.response.id`, else `traceId + spanId`; tools by `gen_ai.tool.call.id`; one root `invoke_agent` unit per trace | Anchor; OTel primary meter and key scheme | full file, one source session, explicit `--run` |
 | `copilot_session_journal` | `usage.accounting.sourceSessionId` | Requests by `usage.accounting.usageId`; reconciliation only | None (reconciliation) | full journal, explicit `--run` |
-| `copilot_cloud_task` | Task ID | No record identity; aggregate report only | None | full response; no ART events |
 
 - Codex Desktop metadata refinements become revisions of the response record.
 - Without an anchor in the log, `--source-anchor` is required.
@@ -50,8 +49,5 @@ marked "new" and the summary and revision kinds are still targets.
   to `traceId + spanId` only while OTel is that session's primary; a later
   strong ID becomes an alias and never rekeys the call
   ([`copilot_otel`](copilot_otel.md)).
-- The Copilot journal and cloud readers publish no request fact: the journal
-  reconciles an existing OTel primary, and the cloud reader reports raw billing
-  units without writing ART events
-  ([`copilot_session_journal`](copilot_session_journal.md),
-  [`copilot_cloud_task`](copilot_cloud_task.md)).
+- The Copilot journal reader publishes no request fact: it reconciles an
+  existing OTel primary ([`copilot_session_journal`](copilot_session_journal.md)).
