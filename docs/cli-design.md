@@ -486,6 +486,8 @@ downloads or replaces an executable.
   - An ended Run takes no new work item (`work_item_after_end`, exit code `2`).
 - `art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Defaults `--oid` to current `HEAD` and `--role` to `primary-author`.
+  - Records the full OID of the commit, which `art sync pr` maps and the cache matches exactly. Inside a Git repository, `--oid` is resolved with `git rev-parse --verify <OID>^{commit}`, full or abbreviated, in either object format: a SHA-256 repository reads 40 digits as an abbreviation. It fails with exit code `2` when no commit of the repository has that name (`unknown_commit`) and when an abbreviation names more than one commit (`ambiguous_oid`). A ref spelled like the abbreviation takes precedence in Git; a commit that does not start with the given digits counts as no commit. Run it in a clone that holds the commit.
+  - Outside a Git repository, or where `git` cannot run, nothing can expand an abbreviation: only a full SHA-1 (40) or SHA-256 (64) hexadecimal OID is accepted, recorded in lowercase, and an abbreviation fails with exit code `2` (`abbreviated_oid_outside_repository`). Anything other than 4 to 64 hexadecimal digits fails with `invalid_oid`. A refused `--oid` writes nothing.
 - `art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>] [--run <RUN_ID>] [--year-month <YYYY-MM>]`
   - Status can be `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
   - A Run that links no work item cannot end (`run_without_work_item`, exit code `2`); link one with `run link-task` and end again.

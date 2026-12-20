@@ -252,8 +252,11 @@ stop and reconcile the returned record before retrying.
   added; a repeated link changes nothing. `art run end` refuses a Run
   without a work item, and an ended Run takes no new one.
 - Recheck the active run before writing. For each real commit, link its
-  verified original OID with `art --json run link-commit --oid "$oid"`.
-  Add `--role contributing` for a supporting run. Use the returned
+  verified original OID with `art --json run link-commit --oid "$oid"`
+  from a clone that holds the commit: there an abbreviation is expanded,
+  and the returned `original_oid` is the full OID recorded. Outside a Git
+  repository pass the full OID. Add `--role contributing` for a supporting
+  run. Use the returned
   `Agent-Run:` trailer only where project policy permits it.
 - [Inspect, import and end the run](references/ingestion.md), including
   failed or cancelled attempts. Never end a run without its matching

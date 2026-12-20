@@ -183,6 +183,20 @@ impl Lang {
                 offset = fields.next()?
             ),
             "unpaired_model_call" => msg!(self, "unpaired-model-call", offset = fields.next()?),
+            "invalid_oid" => msg!(self, "invalid-oid", oid = fields.next()?),
+            "unknown_commit" => msg!(self, "unknown-commit", oid = fields.next()?),
+            "ambiguous_oid" => msg!(self, "ambiguous-oid", oid = fields.next()?),
+            "abbreviated_oid_outside_repository" => msg!(
+                self,
+                "abbreviated-oid-outside-repository",
+                oid = fields.next()?
+            ),
+            "oid_resolution_failed" => msg!(
+                self,
+                "oid-resolution-failed",
+                oid = fields.next()?,
+                reason = fields.next()?
+            ),
             _ => return None,
         };
         Some(format!("{detail} ({code})"))

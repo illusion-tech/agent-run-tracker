@@ -22,6 +22,8 @@ mod codex_desktop;
 mod i18n;
 #[path = "cli_workflow/inspect.rs"]
 mod inspect;
+#[path = "cli_workflow/link_commit.rs"]
+mod link_commit;
 #[path = "cli_workflow/locate.rs"]
 mod locate;
 #[path = "cli_workflow/opencode.rs"]

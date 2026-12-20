@@ -88,6 +88,26 @@ impl Workspace {
         self.tree.join(".git/art/active-run.json")
     }
 
+    /// The OID of a new commit of the worktree, for a link that must name a
+    /// commit the repository holds.
+    fn commit(&self) -> String {
+        run_git(
+            &self.tree,
+            &[
+                "-c",
+                "user.name=Test Agent",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "work",
+            ],
+        );
+        run_git(&self.tree, &["rev-parse", "HEAD"])
+    }
+
     fn runs(&self) -> PathBuf {
         self.data.join("data/v1/repos/demo/runs").join(MONTH)
     }
@@ -922,9 +942,10 @@ fn equivalent_data_roots_work_for_implicit_end_and_clear_ended() {
     let first = success(w.start(&w.tree, "one"));
     let sub = w.tree.join("sub");
     fs::create_dir(&sub).unwrap();
+    let oid = w.commit();
     let link = success(
         w.command(&sub)
-            .args(["run", "link-commit", "--oid", &"a".repeat(40)])
+            .args(["run", "link-commit", "--oid", &oid])
             .output()
             .unwrap(),
     );
@@ -1019,7 +1040,7 @@ fn retargeting_a_symlink_cannot_redirect_implicit_writes() {
     fs::remove_file(&alias).unwrap();
     symlink(&b, &alias).unwrap();
     fs::create_dir(b.join("new")).unwrap();
-    let oid = "a".repeat(40);
+    let oid = w.commit();
     let link = ["link-commit", "--oid", &oid];
     let implicit = success(w.command(&w.tree).arg("run").args(link).output().unwrap());
     assert_eq!(implicit["path"], run["jsonl_path"]);
@@ -1226,15 +1247,16 @@ fn implicit_links_reject_empty_records_and_mismatched_starts() {
     let (first, links) = original.split_once('\n').unwrap();
     let mut other: Value = serde_json::from_str(first).unwrap();
     other["role"] = "review".into();
+    let oid = w.commit();
     for text in [String::new(), format!("{other}\n{links}")] {
         fs::write(file, &text).unwrap();
-        let output = w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]);
+        let output = w.run(&w.tree, &["link-commit", "--oid", &oid]);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert_eq!(fs::read_to_string(file).unwrap(), text);
         assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
     }
     fs::write(file, &original).unwrap();
-    success(w.run(&w.tree, &["link-commit", "--oid", &"a".repeat(40)]));
+    success(w.run(&w.tree, &["link-commit", "--oid", &oid]));
 }
 
 #[cfg(unix)]
