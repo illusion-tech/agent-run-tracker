@@ -351,6 +351,49 @@ mod tests {
     }
 }
 
+/// A lock taken without waiting and held through an operating-system file
+/// lock, so the operating system releases it when its holder exits, even
+/// after a crash. The lock file stays in place; only the lock on it matters.
+/// A second guard on the same file fails while the first is held, in this
+/// process as in another.
+#[derive(Debug)]
+pub struct ProcessLock {
+    _file: fs::File,
+}
+
+impl ProcessLock {
+    /// Take the lock at `lock_path`, or fail at once with `busy` when
+    /// another guard holds it.
+    ///
+    /// # Errors
+    /// Returns `busy` with the lock path, or a lock file that cannot be
+    /// created or locked.
+    pub fn try_acquire(lock_path: &Path, busy: &str) -> Result<Self, String> {
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("创建锁目录 {} 失败: {err}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|err| format!("打开锁文件 {} 失败: {err}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                Err(format!("{busy}（锁文件: {}）", lock_path.display()))
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                Err(format!("锁定 {} 失败: {err}", lock_path.display()))
+            }
+        }
+    }
+}
+
 /// Data-repo ingest lock held through an operating-system file lock, so the
 /// operating system releases it when the holder exits, even after a crash.
 /// The lock file stays in place; only the lock on it matters.

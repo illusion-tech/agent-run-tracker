@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_atomic::{SingleWriterLock, write_bytes_atomic};
+use crate::fs_atomic::{ProcessLock, write_bytes_atomic};
 use crate::run_id::validate_run_id;
 
 /// The gap reason of a Run whose only uncollected units are the tail of its
@@ -195,9 +195,12 @@ fn path(git_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
 ///
 /// # Errors
 /// Returns an invalid Run ID, or a lock that another writer holds.
-pub fn lock(git_dir: &Path, run_id: &str) -> Result<SingleWriterLock, String> {
+pub fn lock(git_dir: &Path, run_id: &str) -> Result<ProcessLock, String> {
     validate_run_id(run_id)?;
-    SingleWriterLock::acquire(&dir(git_dir).join(format!("{run_id}.lock")))
+    ProcessLock::try_acquire(
+        &dir(git_dir).join(format!("{run_id}.lock")),
+        &format!("另一进程正在写 Run {run_id} 的未完成记录"),
+    )
 }
 
 fn read(path: &Path) -> Result<Option<State>, String> {

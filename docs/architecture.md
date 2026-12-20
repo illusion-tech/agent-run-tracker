@@ -1123,7 +1123,10 @@ is published, and each file holds local paths.
   in the common directory, so every worktree of the repository reads it
   and it outlives the worktree that wrote it; `art run finalize` imports
   the recorded ranges again and ends the Run. Each record has its own lock,
-  so one Run is closed by one process at a time.
+  an operating-system file lock that every end of the Run in the
+  repository takes, so one process at a time defers, closes or ends it, and
+  a crash leaves no lock behind. The pending records' locks work the same
+  way.
 
 ### 6.9 Multi-source Merge
 

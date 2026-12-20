@@ -581,11 +581,16 @@ fn unconfirmed_records_are_no_evidence() {
         .join(".git/art/pending")
         .join(format!("{run}.lock"));
     fs::create_dir_all(lock.parent().unwrap()).unwrap();
-    fs::write(&lock, "").unwrap();
+    // Another process holds the lock of the record.
+    let holder = fs::File::create(&lock).unwrap();
+    holder.lock().unwrap();
     let held = cli.art(&["ingest", "claude-code", "--file", &file]);
     assert!(!held.status.success(), "{held:?}");
     assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
-    fs::remove_file(&lock).unwrap();
+    // A lock file that its holder left behind, as after a crash, holds
+    // nothing.
+    drop(holder);
+    assert!(lock.exists());
     // The import commits but its counts are lost, as after a failed write.
     cli.ingest(&file, None);
     let record = cli.pending_record(&run);
@@ -980,4 +985,249 @@ fn an_ended_run_waits_for_no_finalize() {
     );
     assert!(ended.status.success(), "{ended:?}");
     assert!(!cli.deferred_record(&second).exists());
+}
+
+/// The lines of a session whose last request has no answer yet.
+fn unanswered() -> Vec<String> {
+    vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ]
+}
+
+/// The JSON error a refused command printed.
+fn error_of(out: &std::process::Output) -> Value {
+    serde_json::from_slice(&out.stderr).unwrap()
+}
+
+/// A Run deferred in a linked worktree is closed from another worktree of
+/// the repository once the first is gone, and its end leaves the pointer of
+/// that other worktree alone.
+#[test]
+fn a_deferred_run_outlives_its_worktree() {
+    let cli = Cli::new();
+    let wt = cli.root.join("wt");
+    let linked = cli.root.join(".git/worktrees/wt");
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(linked.join("commondir"), "../..\n").unwrap();
+    fs::write(linked.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+    let data = cli.root.join("data");
+    let config = cli.root.join("config.json");
+    let in_wt = |args: &[&str]| {
+        let mut all = vec![
+            "--data-repo",
+            data.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--json",
+        ];
+        all.extend_from_slice(args);
+        let out = run_art(&wt, &config, &all);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let started = in_wt(&[
+        "run",
+        "start",
+        "--task",
+        "gh:illusion-tech/demo#1",
+        "--harness",
+        "anthropic/claude-code/desktop",
+    ]);
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    let mut lines = unanswered();
+    let file = cli.write(&lines);
+    in_wt(&["ingest", "claude-code", "--file", &file]);
+    in_wt(&["run", "defer", "--status", "succeeded"]);
+    // The record lives in the common directory, not in the worktree's.
+    assert!(cli.deferred_record(&run).exists());
+    let (other, _) = cli.start();
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    cli.write(&lines);
+    fs::remove_dir_all(&wt).unwrap();
+    fs::remove_dir_all(&linked).unwrap();
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    assert_eq!(
+        cli.json(&["run", "status"])["active"]["run_id"],
+        json!(other)
+    );
+}
+
+/// The cutoff closes ranges where a unit starts. A request that started
+/// before it stays in the Run when its result comes later (as B does in
+/// `a_deferred_run_is_closed_once_its_session_stops`), but a cutoff before
+/// a unit already written is refused: a shorter range cannot take it back.
+#[test]
+fn a_cutoff_cannot_take_back_written_usage() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+        reply("B", "B-req", "2026-12-08T10:00:03.000Z"),
+        progress("2026-12-08T10:00:04.000Z"),
+    ]);
+    cli.ingest(&file, None);
+    assert_eq!(Cli::requests_in(&run_file), 2);
+    let before_b = (T + 1_000).to_string();
+    refused(
+        &cli.defer(&["--until-ms", &before_b]),
+        "deferred_until_before_written",
+    );
+    assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], json!(run));
+    assert!(!cli.deferred_record(&run).exists());
+}
+
+/// Only finalize ends a deferred Run as complete. Another end takes the
+/// lock of its record, fails while finalize holds it, and ends the Run only
+/// as partial or unknown.
+#[test]
+fn run_end_yields_to_finalize() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&unanswered());
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    let end = |extra: &[&str]| {
+        let mut args = vec![
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+            "--run",
+            &run,
+            "--year-month",
+            "2026-12",
+        ];
+        args.extend_from_slice(extra);
+        cli.art(&args)
+    };
+    refused(&end(&[]), "deferred_run_needs_finalize");
+    let partial = [
+        "--completeness",
+        "partial",
+        "--gap-reason",
+        "missing_response_records",
+    ];
+    let lock = cli
+        .root
+        .join(".git/art/deferred")
+        .join(format!("{run}.lock"));
+    let holder = fs::File::create(&lock).unwrap();
+    holder.lock().unwrap();
+    let busy = end(&partial);
+    assert!(!busy.status.success(), "{busy:?}");
+    assert!(!fs::read_to_string(&run_file).unwrap().contains("run_ended"));
+    drop(holder);
+    let ended = end(&partial);
+    assert!(ended.status.success(), "{ended:?}");
+    assert!(!cli.deferred_record(&run).exists());
+}
+
+/// A unit that only `--finalize` would publish, without a terminal record,
+/// proves no complete Run: finalize writes nothing for its range and leaves
+/// the Run open unless told to end it as partial.
+#[test]
+fn finalize_writes_no_unterminated_unit_by_default() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&unanswered());
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    let before = fs::read_to_string(&run_file).unwrap();
+    // The session stops without answering B.
+    let held = cli.art(&["run", "finalize", "--run", &run]);
+    refused(&held, "finalize_incomplete");
+    let error = error_of(&held);
+    assert_eq!(
+        (
+            &error["imports"][0]["unterminated"],
+            &error["imports"][0]["held"]
+        ),
+        (&json!(1), &json!(true))
+    );
+    assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
+    let closed = cli.json(&["run", "finalize", "--run", &run, "--allow-partial"]);
+    assert_eq!(
+        (&closed["completeness"], &closed["gap_reason"]),
+        (&json!("partial"), &json!("missing_response_records"))
+    );
+    assert_eq!(closed["imports"][0]["held"], json!(false));
+}
+
+/// finalize imports only the source the Run was deferred with, grown or
+/// not: another file at the same path is refused.
+#[test]
+fn finalize_refuses_another_source_at_the_same_path() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&unanswered());
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    let before = fs::read_to_string(&run_file).unwrap();
+    cli.write(&[
+        api("X-req", "2026-12-08T09:59:58.000Z"),
+        reply("X", "X-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+    ]);
+    let out = cli.art(&["run", "finalize", "--run", &run]);
+    refused(&out, "finalize_incomplete");
+    let error = error_of(&out);
+    assert!(
+        error["imports"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("deferred_source_changed"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
+    assert!(cli.deferred_record(&run).exists());
+}
+
+/// A deferral stopped after its record was saved is completed by running it
+/// again: the record keeps its cutoff, other options are refused, and a lock
+/// file its holder left behind blocks nothing.
+#[test]
+fn an_interrupted_deferral_is_completed_not_replaced() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let file = cli.write(&unanswered());
+    cli.ingest(&file, None);
+    let pointer = cli.root.join(".git/art/active-run.json");
+    let pending = cli.pending_record(&run);
+    let (saved_pointer, saved_pending) = (fs::read(&pointer).unwrap(), fs::read(&pending).unwrap());
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    let first = fs::read_to_string(cli.deferred_record(&run)).unwrap();
+    // As if the process had stopped after saving the record.
+    fs::write(&pointer, saved_pointer).unwrap();
+    fs::write(&pending, saved_pending).unwrap();
+    fs::write(
+        cli.root
+            .join(".git/art/deferred")
+            .join(format!("{run}.lock")),
+        "pid=1\n",
+    )
+    .unwrap();
+    refused(
+        &cli.art(&["run", "defer", "--status", "failed"]),
+        "deferred_record_conflict",
+    );
+    let again = cli.defer(&[]);
+    assert!(again.status.success(), "{again:?}");
+    let out: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(out["until_ms"], json!(T + 2_500));
+    assert_eq!(
+        fs::read_to_string(cli.deferred_record(&run)).unwrap(),
+        first
+    );
+    assert_eq!(cli.json(&["run", "status"])["active"], Value::Null);
+    assert!(!pending.exists());
 }

@@ -1980,7 +1980,7 @@ fn handle_run(
                 ));
             }
             if let Some(id) = run {
-                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)
+                run_end::explicit(cwd, cfg, cli, id, year_month, outcome, false)
             } else {
                 run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
             }
@@ -2431,6 +2431,13 @@ struct Selection {
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     finalize: bool,
+    /// Write nothing when the file changes after the import read it
+    /// (`art run finalize`).
+    stable_only: bool,
+    /// Write nothing when the reader leaves units pending, or publishes some
+    /// only because of `finalize`, without a terminal record
+    /// (`art run finalize` without `--allow-partial`).
+    clean_only: bool,
 }
 
 impl Selection {
@@ -2818,8 +2825,13 @@ struct ImportSummary {
     skipped: usize,
     /// The pending requests and tools of a reader that reports them.
     pending: Option<(usize, usize)>,
+    /// Units that only `finalize` published, without a terminal record.
+    forced: usize,
     /// Whether the file changed after the import read it.
     moved: bool,
+    /// Whether the import wrote nothing because it was not clean
+    /// (`Selection::clean_only`).
+    held: bool,
 }
 
 /// Import one log, optionally from a prepared snapshot instead of the file.
@@ -2877,10 +2889,26 @@ fn ingest_log_inner(
             .map(|dir| (dir, pending_selection(name, &log), digest.clone())),
         _ => None,
     };
+    let counts = pending
+        .as_ref()
+        .map(|pending| (pending.pending_requests, pending.pending_tools));
+    let forced = pending.as_ref().map_or(0, |pending| pending.forced);
+    if log.selection.clean_only
+        && (forced > 0 || counts.is_some_and(|(requests, tools)| requests + tools > 0))
+    {
+        return Ok(ImportSummary {
+            written: 0,
+            skipped: 0,
+            pending: counts,
+            forced,
+            moved: false,
+            held: true,
+        });
+    }
     let ended = std::cell::Cell::new(false);
     let mark = std::cell::Cell::new(None);
     let moved = std::cell::Cell::new(false);
-    let stats = target.append_with(
+    let committed = target.append_with(
         |txn| {
             ended.set(run_has_ended(txn.contents()));
             if log.adapter == CliAdapterKind::CopilotOtel
@@ -2928,6 +2956,18 @@ fn ingest_log_inner(
             Ok(Cow::Owned(events))
         },
         || {
+            if log.selection.stable_only {
+                let current = fs::read(log.file)
+                    .map(|bytes| bytes_digest(&bytes))
+                    .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))?;
+                if content_digest.as_deref() != Some(current.as_str()) {
+                    moved.set(true);
+                    return Err(format!(
+                        "{} 在读取后有变化，本批次未写入",
+                        log.file.display()
+                    ));
+                }
+            }
             if should_persist_producer {
                 persist_producer_id(run_id, name, log.file, &effective_producer_id)?;
             }
@@ -2980,7 +3020,21 @@ fn ingest_log_inner(
                 eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
             }
         },
-    )?;
+    );
+    let stats = match committed {
+        Ok(stats) => stats,
+        Err(_) if moved.get() && log.selection.stable_only => {
+            return Ok(ImportSummary {
+                written: 0,
+                skipped: 0,
+                pending: counts,
+                forced,
+                moved: true,
+                held: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     if moved.get() && cli.notices {
         eprintln!("{}", cli.lang.text("pending-moved"));
     }
@@ -3051,10 +3105,10 @@ fn ingest_log_inner(
     Ok(ImportSummary {
         written: stats.written,
         skipped: stats.skipped_duplicates,
-        pending: pending
-            .as_ref()
-            .map(|pending| (pending.pending_requests, pending.pending_tools)),
+        pending: counts,
+        forced,
         moved: moved.get(),
+        held: false,
     })
 }
 
@@ -4169,6 +4223,7 @@ fn handle_ingest(
                     since_ms,
                     until_ms,
                     finalize,
+                    ..Selection::default()
                 },
             };
             let SourceOutput {

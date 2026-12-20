@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_atomic::{SingleWriterLock, write_bytes_atomic};
-use crate::pending_state::ImportPending;
+use crate::fs_atomic::{ProcessLock, write_bytes_atomic};
+use crate::pending_state::Selection;
 use crate::run_id::validate_run_id;
 use crate::schema::RunStatus;
 
@@ -48,8 +48,26 @@ pub struct Deferred {
     pub gap_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_wait_ms: Option<u64>,
+    /// Where the Run's work ends: no recorded range reaches past it.
+    pub until_ms: i64,
     /// Every file and range to import again, each with its upper bound.
-    pub imports: Vec<ImportPending>,
+    pub imports: Vec<DeferredImport>,
+}
+
+/// One file and range of a deferred Run, with what binds it to the source
+/// the Run imported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredImport {
+    pub selection: Selection,
+    /// The producer of the original import, so the import again writes the
+    /// same records.
+    pub producer_id: String,
+    /// The length and SHA-256 of the file when the Run was deferred. The
+    /// file may only grow after it: `finalize` refuses one whose first
+    /// `source_len` bytes differ, such as a replaced or truncated file.
+    pub source_len: u64,
+    pub source_sha256: String,
 }
 
 fn dir(common_dir: &Path) -> PathBuf {
@@ -65,14 +83,26 @@ pub fn path(common_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
     Ok(dir(common_dir).join(format!("{run_id}.json")))
 }
 
-/// The lock of a Run's record, held while the Run is deferred or closed. It
-/// fails at once when another writer holds it.
+/// The lock of a Run's record, held while the Run is deferred, closed or
+/// ended. It fails at once when another process holds it, and the operating
+/// system releases it when its holder exits, even after a crash.
 ///
 /// # Errors
-/// Returns an invalid Run ID, or a lock that another writer holds.
-pub fn lock(common_dir: &Path, run_id: &str) -> Result<SingleWriterLock, String> {
+/// Returns an invalid Run ID, or a lock that another process holds.
+pub fn lock(common_dir: &Path, run_id: &str) -> Result<ProcessLock, String> {
     validate_run_id(run_id)?;
-    SingleWriterLock::acquire(&dir(common_dir).join(format!("{run_id}.lock")))
+    ProcessLock::try_acquire(
+        &dir(common_dir).join(format!("{run_id}.lock")),
+        &format!("另一进程正在推迟、收尾或结束 Run {run_id}"),
+    )
+}
+
+/// Whether a Run has a record, damaged or not.
+///
+/// # Errors
+/// Returns an invalid Run ID.
+pub fn exists(common_dir: &Path, run_id: &str) -> Result<bool, String> {
+    Ok(path(common_dir, run_id)?.exists())
 }
 
 fn parse(path: &Path, run_id: &str, text: &str) -> Result<Deferred, String> {
@@ -189,7 +219,6 @@ pub fn list(common_dir: &Path) -> Result<Vec<Entry>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pending_state::{Evidence, Selection};
 
     const RUN: &str = "run_01ma8ffy0asf7nsv8z70f0tjcz";
 
@@ -204,7 +233,8 @@ mod tests {
             status: RunStatus::Succeeded,
             gap_reason: None,
             known_wait_ms: None,
-            imports: vec![ImportPending {
+            until_ms: 10,
+            imports: vec![DeferredImport {
                 selection: Selection {
                     adapter: "claude-code".into(),
                     file: "a".into(),
@@ -212,13 +242,9 @@ mod tests {
                     since_ms: Some(1),
                     until_ms: Some(10),
                 },
-                snapshot: "s".into(),
-                producer_id: Some("prod_x".into()),
-                generation: 0,
-                evidence: Evidence::Confirmed,
-                pending_requests: 1,
-                pending_tools: 0,
-                tail_only: true,
+                producer_id: "prod_x".into(),
+                source_len: 3,
+                source_sha256: "s".into(),
             }],
         }
     }

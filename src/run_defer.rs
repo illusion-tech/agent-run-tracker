@@ -3,21 +3,22 @@
 //! imports every recorded file and range again with `--finalize` and ends
 //! the Run, and `art run deferred` lists the records of the repository.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_run_tracker::config::{ActiveRunLock, UserConfig, current_git_dir};
-use agent_run_tracker::deferred::{self, Deferred, Entry};
+use agent_run_tracker::deferred::{self, Deferred, DeferredImport, Entry};
 use agent_run_tracker::git_dir::common_git_dir;
-use agent_run_tracker::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT};
-use agent_run_tracker::pending_state::{self, ImportPending};
+use agent_run_tracker::identity::CLAUDE_TRANSCRIPT;
+use agent_run_tracker::pending_state;
 use agent_run_tracker::run_id::validate_run_id;
-use agent_run_tracker::schema::{Completeness, EventEnvelope, EventPayload, RunStatus};
+use agent_run_tracker::schema::{Completeness, RunStatus};
 use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, WriteError};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     ActiveWrite, CliAdapterKind, CliError, GlobalOpts, Selection, SourceLog, active_data_root,
-    format_ms, ingest_log_inner, now_ms, run_end, run_has_ended,
+    bytes_digest, format_ms, ingest_log_inner, now_ms, run_end, run_has_ended,
 };
 
 /// How a deferred Run is to end, as `art run defer` takes it.
@@ -28,17 +29,16 @@ pub(super) struct Plan {
     pub until_ms: Option<i64>,
 }
 
-/// The sources a deferred Run may hold usage from: those whose readers
-/// record what an import left pending, so that `finalize` can tell whether
-/// the imports it repeats left anything.
-const SOURCES: [&str; 2] = [CLAUDE_TRANSCRIPT, CLAUDE_OTLP];
+/// The reader a deferred Run may hold usage from: the Claude Code session
+/// transcript, which selects a range by where each unit starts, so that a
+/// request started before the cutoff stays in the Run when its result comes
+/// later. The OTel log selects by completion and is not supported yet.
+const READER: &str = "claude-code";
 
-fn reader(name: &str) -> Option<CliAdapterKind> {
-    match name {
-        "claude-code" => Some(CliAdapterKind::ClaudeCode),
-        "claude-code-otel" => Some(CliAdapterKind::ClaudeCodeOtel),
-        _ => None,
-    }
+fn unsupported(id: &str, source: &str) -> CliError {
+    CliError::Validation(format!(
+        "Run `{id}` 含来源 `{source}` 的记录，该来源尚不支持推迟收尾；请在会话内用 art run end 结束 (deferred_unsupported_source)"
+    ))
 }
 
 /// The Git directory of this worktree and the common directory of its
@@ -65,7 +65,7 @@ fn status_name(status: RunStatus) -> String {
 /// A path as the file system resolves it, or as given when it cannot.
 fn resolved(cwd: &Path, path: &Path) -> PathBuf {
     let path = cwd.join(path);
-    std::fs::canonicalize(&path).unwrap_or(path)
+    fs::canonicalize(&path).unwrap_or(path)
 }
 
 fn error_text(err: &CliError) -> String {
@@ -76,10 +76,43 @@ fn error_text(err: &CliError) -> String {
     }
 }
 
-/// Defer the end of this worktree's active Run: under the pointer lock and
-/// the Run's file lock, move what its imports left pending
-/// (`pending_state`) into the deferred record, each range closed at the
-/// moment of deferring, and release the pointer.
+fn invalid_record(run_id: &str, reason: &str) -> CliError {
+    CliError::Validation(format!(
+        "Run `{run_id}` 的待收尾记录无法使用：`{reason}` (deferred_record_invalid)"
+    ))
+}
+
+/// Where a written unit starts, as far as its record tells: its start, else
+/// its end or the time it was recorded, which come no earlier.
+fn unit_time(record: &Value) -> Option<i64> {
+    ["started_at_ms", "ended_at_ms", "recorded_at_ms"]
+        .iter()
+        .find_map(|field| record.get(*field).and_then(Value::as_i64))
+}
+
+/// The file as it is now, if its first `source_len` bytes are still those
+/// the Run was deferred with: the source may only have grown since.
+fn read_bound(file: &Path, import: &DeferredImport) -> Result<String, String> {
+    let bytes = fs::read(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+    let len = usize::try_from(import.source_len).unwrap_or(usize::MAX);
+    if bytes.len() < len || bytes_digest(&bytes[..len]) != import.source_sha256 {
+        return Err(format!(
+            "`{}` 已不是推迟时的来源：其前 `{}` 字节与记录不符，可能已被替换或截短 (deferred_source_changed)",
+            file.display(),
+            import.source_len
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} 不是 UTF-8 文本", file.display()))
+}
+
+/// Defer the end of this worktree's active Run: under the pointer lock, the
+/// Run's file lock and the lock of its deferred record, move what its
+/// imports left pending (`pending_state`) into the deferred record, each
+/// range closed at the cutoff and bound to its file as it is, and release
+/// the pointer.
+///
+/// A record left by an interrupted deferral of the same Run is completed,
+/// never replaced: its cutoff stays.
 pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), CliError> {
     // An empty list declares no gap, so `finalize` can still end complete.
     plan.gap_reason = declared(plan.gap_reason.as_deref()).map(str::to_owned);
@@ -100,7 +133,7 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
     validate_run_id(&id).map_err(CliError::Validation)?;
     let root = active_data_root(cwd, cli, &active, ActiveWrite::Finish)?;
     let (git_dir, common) = git_dirs(cwd)?;
-    // No import of the Run commits while its records move.
+    // No import or end of the Run commits while its records move.
     let data = DataRepo::new(&root);
     let txn = data.begin(
         RunRef {
@@ -116,24 +149,28 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
             "Run `{id}` 已结束，不能推迟收尾；核对后用 art run clear-ended 清理指针 (deferred_run_ended)"
         )));
     }
+    let _deferred = deferred::lock(&common, &id).map_err(CliError::Runtime)?;
+    let existing = deferred::load(&common, &id).map_err(|err| invalid_record(&id, &err))?;
     let mut linked = false;
+    let mut latest: Option<i64> = None;
+    let mut unplaced = false;
     for line in txn
         .contents()
         .lines()
         .filter(|line| !line.trim().is_empty())
     {
-        let event: EventEnvelope = serde_json::from_str(line)
+        let record: Value = serde_json::from_str(line)
             .map_err(|err| CliError::Validation(format!("解析 Run `{id}` 的记录失败: {err}")))?;
-        if matches!(event.payload, EventPayload::TaskLinked { .. }) {
+        if record["event_type"] == "task_linked" {
             linked = true;
         }
-        if let Some(source) = event.source()
-            && source != "art_cli"
-            && !SOURCES.contains(&source)
-        {
-            return Err(CliError::Validation(format!(
-                "Run `{id}` 含来源 `{source}` 的记录，该来源尚不支持推迟收尾；请在会话内用 art run end 结束 (deferred_unsupported_source)"
-            )));
+        match record.pointer("/provenance/source").and_then(Value::as_str) {
+            None | Some("art_cli") => {}
+            Some(CLAUDE_TRANSCRIPT) => match unit_time(&record) {
+                Some(at) => latest = latest.max(Some(at)),
+                None => unplaced = true,
+            },
+            Some(source) => return Err(unsupported(&id, source)),
         }
     }
     if !linked {
@@ -144,22 +181,48 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
     }
     let _records = pending_state::lock(&git_dir, &id).map_err(CliError::Runtime)?;
     let recorded = pending_state::load(&git_dir, &id).map_err(CliError::Runtime)?;
-    if recorded.is_empty() {
+    if recorded.is_empty() && existing.is_none() {
         return Err(CliError::Validation(format!(
             "本工作树没有导入 Run `{id}` 的记录，无法推迟收尾；请先导入，或用 art run end 结束 (deferred_without_imports)"
         )));
     }
-    let deferred_at_ms = now_ms();
-    let until = plan.until_ms.unwrap_or(deferred_at_ms);
-    let mut imports: Vec<ImportPending> = Vec::new();
-    for mut import in recorded {
-        if reader(&import.selection.adapter).is_none() {
-            return Err(CliError::Validation(format!(
-                "Run `{id}` 含来源 `{}` 的记录，该来源尚不支持推迟收尾；请在会话内用 art run end 结束 (deferred_unsupported_source)",
-                import.selection.adapter
-            )));
+    let (deferred_at_ms, until, mut imports) = match existing {
+        Some(record) => {
+            if plan.until_ms.is_some_and(|until| until != record.until_ms)
+                || plan.status != record.status
+                || plan.gap_reason != record.gap_reason
+                || plan.known_wait_ms != record.known_wait_ms
+            {
+                return Err(CliError::Validation(format!(
+                    "Run `{id}` 已有待收尾记录，本次参数与之不符；按原参数重试以完成推迟，或用 art run finalize --run {id} 收尾 (deferred_record_conflict)"
+                )));
+            }
+            (record.deferred_at_ms, record.until_ms, record.imports)
         }
-        if let Some(since) = import.selection.since_ms
+        None => {
+            let now = now_ms();
+            (now, plan.until_ms.unwrap_or(now), Vec::new())
+        }
+    };
+    // A shorter range cannot take back what the Run already holds: the
+    // cutoff may not precede a unit already written.
+    if latest.is_some_and(|at| at > until) || (unplaced && plan.until_ms.is_some()) {
+        return Err(CliError::Validation(format!(
+            "--until-ms `{until}` 早于 Run 已写入的用量，截点不能把已写入的记录移出 Run (deferred_until_before_written)"
+        )));
+    }
+    for import in recorded {
+        if import.selection.adapter != READER {
+            return Err(unsupported(&id, &import.selection.adapter));
+        }
+        let Some(producer_id) = import.producer_id else {
+            return Err(CliError::Validation(format!(
+                "Run `{id}` 的导入记录 `{}` 没有记下 producer，请用当前版本重新导入后再推迟 (deferred_import_unbound)",
+                import.selection.file
+            )));
+        };
+        let mut selection = import.selection;
+        if let Some(since) = selection.since_ms
             && since > until
         {
             return Err(CliError::Validation(format!(
@@ -168,13 +231,18 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
         }
         // The range ends where the Run's work ends, so `finalize` never
         // infers it again and a resumed session stays outside the Run.
-        import.selection.until_ms = Some(import.selection.until_ms.map_or(until, |u| u.min(until)));
-        if !imports
-            .iter()
-            .any(|known| known.selection == import.selection)
-        {
-            imports.push(import);
+        selection.until_ms = Some(selection.until_ms.map_or(until, |u| u.min(until)));
+        if imports.iter().any(|known| known.selection == selection) {
+            continue;
         }
+        let bytes = fs::read(&selection.file)
+            .map_err(|err| CliError::Runtime(format!("读取 {} 失败: {err}", selection.file)))?;
+        imports.push(DeferredImport {
+            selection,
+            producer_id,
+            source_len: bytes.len() as u64,
+            source_sha256: bytes_digest(&bytes),
+        });
     }
     let record = Deferred {
         schema_version: deferred::SCHEMA_VERSION,
@@ -186,9 +254,9 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
         status: plan.status,
         gap_reason: plan.gap_reason,
         known_wait_ms: plan.known_wait_ms,
+        until_ms: until,
         imports,
     };
-    let _deferred = deferred::lock(&common, &id).map_err(CliError::Runtime)?;
     let path = deferred::save(&common, &record).map_err(CliError::Runtime)?;
     tree.clear(&active).map_err(CliError::Runtime)?;
     if let Err(err) = pending_state::remove(&git_dir, &id) {
@@ -216,9 +284,15 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
 }
 
 /// Close a deferred Run: under its record's lock, import every recorded
-/// file and range again with `--finalize`, then end the Run as complete when
-/// nothing is left pending and no file changed, or as partial with
-/// `--allow-partial`.
+/// file and range again with `--finalize`, each from the file it was bound
+/// to and only from a read the file has not moved past, then end the Run.
+///
+/// It ends as complete only when every import is clean: nothing pending and
+/// nothing published only because of `--finalize`, without a terminal
+/// record. An import that is not clean writes nothing and the Run stays
+/// open, unless `--allow-partial` ends it as partial. A file that changed
+/// while it was read always leaves the Run open: its session is still
+/// writing.
 pub(super) fn finalize(
     cwd: &Path,
     cfg: &UserConfig,
@@ -230,11 +304,7 @@ pub(super) fn finalize(
     let (git_dir, common) = git_dirs(cwd)?;
     let _lock = deferred::lock(&common, run_id).map_err(CliError::Runtime)?;
     let record = deferred::load(&common, run_id)
-        .map_err(|err| {
-            CliError::Validation(format!(
-                "Run `{run_id}` 的待收尾记录无法使用：`{err}` (deferred_record_invalid)"
-            ))
-        })?
+        .map_err(|err| invalid_record(run_id, &err))?
         .ok_or_else(|| {
             CliError::Validation(format!(
                 "本仓库没有 Run `{run_id}` 的待收尾记录 (deferred_record_missing)"
@@ -256,6 +326,13 @@ pub(super) fn finalize(
             data_repo.display(),
             record.data_repo.display()
         )));
+    }
+    if let Some(import) = record
+        .imports
+        .iter()
+        .find(|import| import.selection.adapter != READER)
+    {
+        return Err(invalid_record(run_id, &import.selection.adapter));
     }
     let data = DataRepo::new(&record.data_repo);
     let txn = data.begin(
@@ -295,53 +372,62 @@ pub(super) fn finalize(
     };
     let mut rows = Vec::new();
     let mut open = 0_usize;
+    let mut moving = 0_usize;
     for import in &record.imports {
         let selection = &import.selection;
-        let adapter = reader(&selection.adapter).ok_or_else(|| {
-            CliError::Validation(format!(
-                "Run `{run_id}` 的待收尾记录无法使用：`{}` (deferred_record_invalid)",
-                selection.adapter
-            ))
-        })?;
         let file = PathBuf::from(&selection.file);
-        let log = SourceLog {
-            adapter,
-            file: &file,
-            execution_id: None,
-            counter_start: "0",
-            source_anchor: selection.source_anchor.as_deref(),
-            selection: Selection {
-                since_ms: selection.since_ms,
-                until_ms: selection.until_ms,
-                finalize: true,
-                ..Selection::default()
-            },
-        };
-        let target = (
-            Some(run_id.to_owned()),
-            Some(record.year_month.clone()),
-            import.producer_id.clone(),
-        );
         let mut row = json!({
             "adapter": selection.adapter,
             "file": selection.file,
             "since_ms": selection.since_ms,
             "until_ms": selection.until_ms,
         });
-        match ingest_log_inner(log, target, None, None, cwd, cfg, &quiet) {
+        // The import parses exactly the bytes checked against the source.
+        let imported = read_bound(&file, import)
+            .map_err(CliError::Validation)
+            .and_then(|text| {
+                let log = SourceLog {
+                    adapter: CliAdapterKind::ClaudeCode,
+                    file: &file,
+                    execution_id: None,
+                    counter_start: "0",
+                    source_anchor: selection.source_anchor.as_deref(),
+                    selection: Selection {
+                        since_ms: selection.since_ms,
+                        until_ms: selection.until_ms,
+                        finalize: true,
+                        stable_only: true,
+                        clean_only: !allow_partial,
+                        ..Selection::default()
+                    },
+                };
+                let target = (
+                    Some(run_id.to_owned()),
+                    Some(record.year_month.clone()),
+                    Some(import.producer_id.clone()),
+                );
+                ingest_log_inner(log, target, None, Some(&text), cwd, cfg, &quiet)
+            });
+        match imported {
             Ok(summary) => {
                 let (requests, tools) = summary.pending.unwrap_or((0, 0));
-                if requests > 0 || tools > 0 || summary.moved {
+                if summary.moved {
+                    moving += 1;
+                } else if summary.held || requests + tools + summary.forced > 0 {
                     open += 1;
                 }
                 row["events_written"] = json!(summary.written);
                 row["events_skipped_duplicate"] = json!(summary.skipped);
                 row["pending_requests"] = json!(requests);
                 row["pending_tools"] = json!(tools);
+                row["unterminated"] = json!(summary.forced);
+                row["held"] = json!(summary.held);
                 row["changed"] = json!(summary.moved);
                 if !cli.json && !cli.quiet {
                     let key = if summary.moved {
                         "finalize-import-changed"
+                    } else if summary.held {
+                        "finalize-import-held"
                     } else {
                         "finalize-import"
                     };
@@ -354,7 +440,8 @@ pub(super) fn finalize(
                             file = selection.file,
                             written = summary.written,
                             requests = requests,
-                            tools = tools
+                            tools = tools,
+                            unterminated = summary.forced
                         )
                     );
                 }
@@ -379,6 +466,16 @@ pub(super) fn finalize(
         }
         rows.push(row);
     }
+    // One error object carries what each import found, so `--json` keeps a
+    // single error line.
+    if moving > 0 {
+        return Err(CliError::Detailed(
+            WriteError::Validation(format!(
+                "Run `{run_id}` 有 `{moving}` 个文件在读取期间仍有变化，这些区间未写入，Run 保持未结束；请在会话停止写入后重试 (finalize_unstable)"
+            )),
+            json!({"run_id": run_id, "imports": rows}),
+        ));
+    }
     let declared_reason = declared(record.gap_reason.as_deref());
     let (completeness, gap_reason) = if open == 0 {
         match declared_reason {
@@ -394,11 +491,9 @@ pub(super) fn finalize(
         };
         (Completeness::Partial, Some(reason))
     } else {
-        // One error object carries what each import found, so `--json`
-        // keeps a single error line.
         return Err(CliError::Detailed(
             WriteError::Validation(format!(
-                "Run `{run_id}` 有 `{open}` 个文件或区间补导后仍有未完成项、读取失败或文件仍在变化，Run 保持未结束；请在会话停止写入后重试，或加 --allow-partial 以 partial 结束 (finalize_incomplete)"
+                "Run `{run_id}` 有 `{open}` 个文件或区间补导后仍有未完成项、没有终态的记录或读取失败，这些区间未写入，Run 保持未结束；请在会话停止写入后重试，或加 --allow-partial 以 partial 结束 (finalize_incomplete)"
             )),
             json!({"run_id": run_id, "imports": rows}),
         ));
@@ -416,6 +511,7 @@ pub(super) fn finalize(
         run_id.to_owned(),
         Some(record.year_month.clone()),
         outcome,
+        true,
     )?;
     deferred::remove(&common, run_id).map_err(CliError::Runtime)?;
     let completeness = match completeness {

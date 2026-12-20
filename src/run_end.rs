@@ -152,6 +152,7 @@ impl Outcome {
 }
 
 /// 显式操作只使用目标记录的起点，绝不清理当前工作树的指针。
+/// `finalizing` 表示调用方（`art run finalize`）已持有该 Run 待收尾记录的锁。
 pub(super) fn explicit(
     cwd: &Path,
     cfg: &UserConfig,
@@ -159,6 +160,7 @@ pub(super) fn explicit(
     id: String,
     month: Option<String>,
     outcome: Outcome,
+    finalizing: bool,
 ) -> Result<(), CliError> {
     let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
     let active = load_active_run(cwd)
@@ -172,6 +174,7 @@ pub(super) fn explicit(
         Some(outcome),
         Pointer::Keep(active.as_ref()),
         current_git_dir(cwd).ok().as_deref(),
+        finalizing,
     )
 }
 
@@ -214,6 +217,7 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
         outcome,
         Pointer::Clear(&tree, &active),
         current_git_dir(cwd).ok().as_deref(),
+        false,
     )
 }
 
@@ -221,6 +225,11 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
 /// worktree whose pending records (`pending_state`) a new end is checked
 /// against; the records of the Run are removed once it has ended, and so is
 /// its deferred record (`deferred`) in the repository of that worktree.
+///
+/// A deferred Run is closed by `art run finalize`, which holds the lock of
+/// its record (`finalizing`). Any other end takes that lock, failing at once
+/// while `finalize` holds it, and writes no new `complete` end: only
+/// `finalize` can show that nothing is missing.
 fn finish(
     cli: &GlobalOpts,
     (root, repo, month): (&Path, &str, &str),
@@ -228,6 +237,7 @@ fn finish(
     outcome: Option<Outcome>,
     pointer: Pointer<'_>,
     git_dir: Option<&Path>,
+    finalizing: bool,
 ) -> Result<(), CliError> {
     let data = DataRepo::new(root);
     let mut txn = data.begin(
@@ -244,6 +254,18 @@ fn finish(
     }
     let (started_at_ms, saved) = recorded_lifecycle(&txn, id, &pointer)?;
     let already_ended = saved.is_some();
+    // Taken under the Run file lock, so a deferral that committed before it
+    // is seen; never waited for, so the order against `finalize`, which
+    // takes it before the Run file lock, cannot deadlock.
+    let common = git_dir.and_then(|dir| common_git_dir(dir).ok());
+    let deferred_lock = match common.as_deref() {
+        Some(common)
+            if !finalizing && deferred::exists(common, id).map_err(CliError::Validation)? =>
+        {
+            Some(deferred::lock(common, id).map_err(CliError::Runtime)?)
+        }
+        _ => None,
+    };
     // The Run file lock keeps imports of this Run out until the end is
     // written; the record lock keeps out a late confirmation of an import
     // that committed before it.
@@ -277,6 +299,11 @@ fn finish(
                     |lang| msg!(lang, "missing-end", id = id),
                 )
             })?;
+            if deferred_lock.is_some() && outcome.completeness == Completeness::Complete {
+                return Err(CliError::Validation(format!(
+                    "Run `{id}` 已推迟收尾，只有 art run finalize 能以 complete 结束它；请用 art run finalize --run {id}，或以 partial 或 unknown 结束 (deferred_run_needs_finalize)"
+                )));
+            }
             let outcome = super::check_pending_at_end(git_dir, id, outcome)?;
             let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
             txn.stage(&[event])?;
@@ -337,8 +364,8 @@ fn finish(
     }
     // An ended Run waits for no `art run finalize`; one that holds its
     // record's lock removes the record itself as well.
-    if let Some(dir) = git_dir
-        && let Err(err) = common_git_dir(dir).and_then(|common| deferred::remove(&common, id))
+    if let Some(common) = &common
+        && let Err(err) = deferred::remove(common, id)
     {
         eprintln!("{}", msg!(cli.lang, "notice", notice = err));
     }
