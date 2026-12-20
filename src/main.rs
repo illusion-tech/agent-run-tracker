@@ -2886,13 +2886,7 @@ fn ingest_log_inner(
                 if current == *digest {
                     mark.set(Some(pending_state::begin(dir, run_id, selection, digest)?));
                 } else {
-                    pending_state::supersede(
-                        dir,
-                        run_id,
-                        &selection.adapter,
-                        &selection.file,
-                        &current,
-                    )?;
+                    pending_state::supersede(dir, run_id, selection, digest, &current)?;
                     moved.set(true);
                 }
             }

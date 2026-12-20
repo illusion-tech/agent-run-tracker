@@ -16,8 +16,10 @@
 //! was read from: reading the file at another content marks every other
 //! selection of that file stale until it is imported again, since what was
 //! the tail may no longer be. An import that finds, under the lock, that the
-//! file changed after it read it records nothing for itself and calls
-//! [`supersede`] instead, so an earlier read never replaces later evidence.
+//! file changed after it read it calls [`supersede`] instead, which leaves
+//! its selection stale unless the selection already holds the current
+//! content, so an earlier read never replaces later evidence and never goes
+//! unchecked.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -264,9 +266,11 @@ pub fn begin(
 }
 
 /// Before an import commits, with the Run's write lock held, when the file
-/// no longer holds the content the import read: record nothing for the
-/// import, and mark stale every selection of the same reader and file read
-/// at a content other than `current`, the content under the lock.
+/// no longer holds the content `read` that the import read: mark stale every
+/// selection of the same reader and file read at a content other than
+/// `current`, the content under the lock, and record the import's own
+/// selection as stale when it has no entry yet. An entry of the selection
+/// that already holds `current` stays as it is: it is newer than this read.
 ///
 /// # Errors
 /// Returns an invalid Run ID, a held lock or a failed write; the import must
@@ -274,16 +278,31 @@ pub fn begin(
 pub fn supersede(
     git_dir: &Path,
     run_id: &str,
-    adapter: &str,
-    file: &str,
+    selection: &Selection,
+    read_snapshot: &str,
     current: &str,
 ) -> Result<(), String> {
     let target = path(git_dir, run_id)?;
     let _lock = lock(git_dir, run_id)?;
-    let Some(mut state) = read(&target)? else {
-        return Ok(());
-    };
-    state.stale_except(adapter, file, current, None);
+    let mut state = read(&target)?.unwrap_or_default();
+    state.stale_except(&selection.adapter, &selection.file, current, None);
+    if !state
+        .imports
+        .iter()
+        .any(|known| known.selection == *selection)
+    {
+        let generation = state.next_generation;
+        state.next_generation += 1;
+        state.imports.push(ImportPending {
+            selection: selection.clone(),
+            snapshot: read_snapshot.to_owned(),
+            generation,
+            evidence: Evidence::Stale,
+            pending_requests: 0,
+            pending_tools: 0,
+            tail_only: false,
+        });
+    }
     write(&target, &state)
 }
 
@@ -480,9 +499,9 @@ mod tests {
         confirm(&dir, RUN, &early, generation, (0, 0, false)).unwrap();
         let entries = || load(&dir, RUN).unwrap();
         // An import of the whole range that read s1 commits after the file
-        // moved on to s2: it records nothing for itself and leaves the s2
-        // evidence as it was, while the s1 entry stays stale.
-        supersede(&dir, RUN, "claude-code", "a", "s2").unwrap();
+        // moved on to s2: it leaves the s2 evidence as it was, while the s1
+        // entry stays stale.
+        supersede(&dir, RUN, &whole, "s1", "s2").unwrap();
         let after = entries();
         let whole_entry = after.iter().find(|known| known.selection == whole).unwrap();
         assert_eq!(
@@ -491,9 +510,53 @@ mod tests {
         );
         let early_entry = after.iter().find(|known| known.selection == early).unwrap();
         assert_eq!(early_entry.evidence, Evidence::Confirmed);
+        // An import of the early range that read s1 finds its own entry at
+        // s2, newer than its read, and leaves it.
+        supersede(&dir, RUN, &early, "s1", "s2").unwrap();
+        let early_entry = entries()
+            .into_iter()
+            .find(|known| known.selection == early)
+            .unwrap();
+        assert_eq!(
+            (early_entry.snapshot.as_str(), early_entry.evidence),
+            ("s2", Evidence::Confirmed)
+        );
         // Content seen under the lock that is newer still makes s2 stale.
-        supersede(&dir, RUN, "claude-code", "a", "s3").unwrap();
+        supersede(&dir, RUN, &early, "s2", "s3").unwrap();
         assert_eq!(TailCheck::of(&entries()), TailCheck::Unconfirmed(2));
+        remove(&dir, RUN).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_moved_read_of_a_new_selection_is_left_for_recheck() {
+        let dir = git_dir("moved");
+        let whole = selection("a", None);
+        let other = selection("b", None);
+        // No record yet: the first import of the Run finds its file moved on.
+        supersede(&dir, RUN, &whole, "s1", "s2").unwrap();
+        let entries = load(&dir, RUN).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (&entries[0].selection, entries[0].evidence),
+            (&whole, Evidence::Stale)
+        );
+        assert_eq!(TailCheck::of(&entries), TailCheck::Unconfirmed(1));
+        assert!(entries[0].open());
+        remove(&dir, RUN).unwrap();
+        // Another file holds tail evidence; a range not recorded yet moves.
+        let generation = begin(&dir, RUN, &other, "t1").unwrap();
+        confirm(&dir, RUN, &other, generation, (1, 0, true)).unwrap();
+        assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
+        supersede(&dir, RUN, &whole, "s1", "s2").unwrap();
+        assert_eq!(
+            TailCheck::of(&load(&dir, RUN).unwrap()),
+            TailCheck::Unconfirmed(1)
+        );
+        // Importing it again at the current content clears the way.
+        let generation = begin(&dir, RUN, &whole, "s2").unwrap();
+        confirm(&dir, RUN, &whole, generation, (0, 0, false)).unwrap();
+        assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
         remove(&dir, RUN).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
