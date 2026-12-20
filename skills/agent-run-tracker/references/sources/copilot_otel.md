@@ -26,10 +26,18 @@ art --json ingest inspect copilot-otel --file "$log"
 art --json ingest copilot-otel --file "$log" --run "$run" --session "$session"
 ```
 
-The probe reports the observed request and tool counts, pending spans and
-redaction violations. Check `pending` before importing: a root `invoke_agent`
-span is exported only when the invocation ends, so a file captured
-mid-session holds calls whose trace has no root yet, and those stay pending.
+The probe writes no candidate events, so the top-level request and tool
+counts and an empty `redaction_violations` do not show that the file is
+complete or free of capture. Read the `phase0_copilot_otel` object instead:
+`pending_calls` and `pending_tools` for units whose evidence has not all
+arrived, `content_attributes` for content a capture-enabled file carries,
+`canonical_call_candidates` for distinct call identities, and `tool_spans`
+for observed tool executions.
+
+A root `invoke_agent` span is exported only when the invocation ends, so a
+file captured mid-session holds calls whose trace has no root yet, and those
+stay pending. This probe is still a whole-file observation; it cannot prove
+that one session is complete.
 
 A journal file is not a substitute: `ingest copilot-session` reconciles an
 existing OTel primary and never accounts a call on its own. Choose the OTel
