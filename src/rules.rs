@@ -566,44 +566,84 @@ fn transcript_coverage_shape(
         list.iter().all(|d| is_coverage_digest(prefix, d))
             && list.windows(2).all(|pair| pair[0] < pair[1])
     };
+    let selection = |since: &Option<i64>, until: &Option<i64>, broken: &mut Vec<&str>| {
+        if let (Some(since), Some(until)) = (since, until)
+            && since > until
+        {
+            broken.push("since_ms 不得大于 until_ms");
+        }
+    };
     match proof {
         CoverageProof::Main {
-            sdk_requests,
-            answered_requests,
+            since_ms,
+            until_ms,
+            published_requests,
+            unanswered_attempts,
             launched_agents,
+            finished_agents,
             boundary_segments,
-            engine_min,
-            engine_max,
+            engines,
             ..
         } => {
-            if answered_requests > sdk_requests {
-                broken.push("answered_requests 不得大于 sdk_requests");
+            selection(since_ms, until_ms, &mut broken);
+            if unanswered_attempts > published_requests {
+                broken.push("unanswered_attempts 不得大于 published_requests");
             }
             if !digests(launched_agents, "agt_") {
                 broken.push("launched_agents 必须是升序且不重复的 agt_ 摘要");
             }
+            if !digests(finished_agents, "fin_") || finished_agents.len() > launched_agents.len() {
+                broken.push(
+                    "finished_agents 必须是升序且不重复的 fin_ 摘要，且不多于 launched_agents",
+                );
+            }
             if !digests(boundary_segments, "seg_") {
                 broken.push("boundary_segments 必须是升序且不重复的 seg_ 摘要");
             }
-            let min = engine_min.as_deref().map(crate::schema::engine_version);
-            let max = engine_max.as_deref().map(crate::schema::engine_version);
-            match (min, max) {
-                (None, None) => {}
-                (Some(Some(min)), Some(Some(max))) if min <= max => {}
-                _ => broken
-                    .push("engine_min 与 engine_max 必须同时缺省，或是 x.y.z 且前者不大于后者"),
+            let entries = engines
+                .iter()
+                .all(|entry| crate::schema::engine_entry(entry).is_some());
+            if !entries || !engines.windows(2).all(|pair| pair[0] < pair[1]) {
+                broken.push("engines 必须是升序且不重复的 <entrypoint>@x.y.z");
             }
         }
-        CoverageProof::Subagent { agent } => {
+        CoverageProof::Subagent {
+            since_ms,
+            until_ms,
+            agent,
+            final_reply,
+            ..
+        } => {
+            selection(since_ms, until_ms, &mut broken);
             if !is_coverage_digest("agt_", agent) {
                 broken.push("agent 必须是 agt_ 摘要");
             }
+            if final_reply
+                .as_deref()
+                .is_some_and(|reply| !is_coverage_digest("fin_", reply))
+            {
+                broken.push("final_reply 必须是 fin_ 摘要");
+            }
         }
         CoverageProof::Compaction {
+            since_ms,
+            until_ms,
+            published_requests,
             compaction_segments,
+            ..
         } => {
-            if !digests(compaction_segments, "seg_") {
-                broken.push("compaction_segments 必须是升序且不重复的 seg_ 摘要");
+            selection(since_ms, until_ms, &mut broken);
+            let sorted = compaction_segments
+                .iter()
+                .all(|d| is_coverage_digest("seg_", d))
+                && compaction_segments
+                    .windows(2)
+                    .all(|pair| pair[0] <= pair[1]);
+            if !sorted {
+                broken.push("compaction_segments 必须是升序的 seg_ 摘要，每次调用一条");
+            }
+            if u64::try_from(compaction_segments.len()).unwrap_or(u64::MAX) > *published_requests {
+                broken.push("compaction_segments 不得多于 published_requests");
             }
         }
     }

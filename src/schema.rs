@@ -66,6 +66,19 @@ pub fn format_engine_version((major, minor, patch): (u64, u64, u64)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
+/// An entry point and engine version as a coverage proof states it,
+/// `<entrypoint>@<x.y.z>`: the entry point is 1 to 32 lowercase letters,
+/// digits or hyphens.
+pub fn engine_entry(text: &str) -> Option<(&str, (u64, u64, u64))> {
+    let (entry, version) = text.split_once('@')?;
+    let valid = (1..=32).contains(&entry.len())
+        && entry
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    valid.then_some(())?;
+    Some((entry, engine_version(version)?))
+}
+
 /// The `cov_` digest that a transcript coverage proof's identity carries:
 /// the Run, the anchor and the proof as published, so every machine that
 /// reads the record derives the same identity from it.
@@ -320,42 +333,69 @@ pub struct Provenance {
 
 /// What one import of a Claude Code transcript file proves about the range
 /// it selected, by file: counts and digests only
-/// (`docs/sources/claude_code_transcript.md`, coverage proof). Lists are
-/// sorted and hold each digest once, so a proof has one serialization.
+/// (`docs/sources/claude_code_transcript.md`, coverage proof). Each states
+/// its selection, the request records the import published for the session
+/// and the requests it left pending, so a report can tell a selection that
+/// is proven whole from one that is not. Lists are sorted, so a proof has
+/// one serialization; only `compaction_segments` repeats a digest, once for
+/// each call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "file", rename_all = "snake_case")]
 pub enum CoverageProof {
     /// The main transcript of a session.
     Main {
-        /// `api-request` records with `querySource = sdk` in the range.
-        sdk_requests: u64,
-        /// Those of them that a message answers.
-        answered_requests: u64,
-        /// Unanswered attempts that the import published in the range.
+        /// The selection: the inclusive bounds and whether the import
+        /// finalized the file.
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        finalize: bool,
+        /// Request records the import published for the session, the
+        /// unanswered attempts among them.
+        published_requests: u64,
+        /// Requests of the selection that the import left pending, in the
+        /// whole file.
+        pending_requests: u64,
+        /// The unanswered attempts among the published requests.
         unanswered_attempts: u64,
-        /// The subagents that requests in the range launched (`agt_`).
+        /// The subagents that selected requests launched (`agt_`).
         launched_agents: Vec<String>,
-        /// For each `compact_boundary` in the range, the root of the
-        /// segment it closes (`seg_`): the first prompt or the boundary
-        /// before it.
+        /// For each of them that finished, its ID and the usage of its
+        /// final reply as the launch reports it (`fin_`).
+        finished_agents: Vec<String>,
+        /// For each selected `compact_boundary`, the root of the segment it
+        /// closes (`seg_`): the first prompt or the boundary before it.
         boundary_segments: Vec<String>,
-        /// Boundaries in the range whose segment root the file does not
-        /// hold, so no compaction call can be matched to them.
+        /// Selected boundaries whose segment root the file does not hold.
         unrooted_boundaries: u64,
-        /// The lowest and highest engine version named by the records of
-        /// the range, as three numbers joined by dots.
-        engine_min: Option<String>,
-        engine_max: Option<String>,
+        /// Whether the file holds a compaction boundary of the session, in
+        /// the selection or not: its compaction log exists.
+        session_compacted: bool,
+        /// The entry points and engine versions that the selected messages
+        /// and boundaries name, as `<entrypoint>@<x.y.z>`.
+        engines: Vec<String>,
     },
     /// The file of one subagent.
     Subagent {
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        finalize: bool,
         /// The subagent's own ID (`agt_`).
         agent: String,
+        published_requests: u64,
+        pending_requests: u64,
+        /// The subagent's ID and the usage of its last message, when the
+        /// import published that message (`fin_`).
+        final_reply: Option<String>,
     },
     /// The compaction log of a session.
     Compaction {
-        /// For each answered compaction call in the range, the root of the
-        /// segment it summarized (`seg_`).
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        finalize: bool,
+        published_requests: u64,
+        pending_requests: u64,
+        /// For each answered compaction call that the import published, the
+        /// root of the segment it summarized (`seg_`), once per call.
         compaction_segments: Vec<String>,
     },
 }

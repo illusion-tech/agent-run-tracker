@@ -182,14 +182,13 @@ fn an_ended_run_is_collected_again_by_run_while_another_is_active() {
         "--until-ms",
         &early,
     ]);
-    // The request alone is new: its attempt names no query source, so the
-    // proof states what the first import's proof stated and is skipped.
+    // The request, and a proof that states it published, not pending.
     assert_eq!(
         (
             again["events_written"].clone(),
             again["pending_requests"].clone()
         ),
-        (json!(1), json!(0))
+        (json!(2), json!(0))
     );
     assert_eq!(fs::read(&b_file).unwrap(), before);
     assert_eq!((requests(&a_file), requests(&b_file)), (1, 1));
@@ -243,6 +242,9 @@ fn preview_and_import_agree_on_a_range() {
         (none["requests"].clone(), none["pending_requests"].clone()),
         (json!(0), json!(0))
     );
+    // The preview reports the records it would publish, never a proof.
+    assert_eq!(none["events"], 0);
+    assert_eq!(preview["events"], 0);
     let steps = cli.art(&[
         "ingest",
         "inspect",
@@ -319,20 +321,29 @@ fn compact_calls_follow_sent_across_end_of_run_replay_and_rebuild() {
     assert_eq!(later["requests"], 0);
     assert_eq!(later["pending_requests"], 0);
     let write = [&ingest[..], &bounds].concat();
-    assert_eq!(cli.json(&write)["events_written"], 1);
+    // The call, and a proof that it is published rather than pending.
+    assert_eq!(cli.json(&write)["events_written"], 2);
     assert_eq!(requests(&log), 1);
     let before = fs::read(&log).unwrap();
     assert_eq!(cli.json(&write)["events_written"], 0);
+    // A copy under another name, imported with the same bounds, is the same
+    // import: no record is new.
     let copy = cli.root.join("renamed.jsonl");
     fs::copy(&file, &copy).unwrap();
-    let replay = cli.json(&[
-        "ingest",
-        "claude-code",
-        "--file",
-        copy.to_str().unwrap(),
-        "--run",
-        &id,
-    ]);
+    let replay = cli.json(
+        &[
+            &[
+                "ingest",
+                "claude-code",
+                "--file",
+                copy.to_str().unwrap(),
+                "--run",
+                &id,
+            ][..],
+            &bounds,
+        ]
+        .concat(),
+    );
     assert_eq!(replay["events_written"], 0);
     cli.json(&["validate"]);
     cli.json(&["sync", "rebuild"]);

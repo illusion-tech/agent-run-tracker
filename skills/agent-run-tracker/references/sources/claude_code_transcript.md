@@ -18,7 +18,8 @@ Before sharing compaction records, upgrade the data repository's readers
 and validator to a version that supports them. The same holds for the
 coverage proof (`transcript_coverage`) that every import of these files
 writes beside its records: an import that only leaves units pending still
-writes one and reports it in `events_written`.
+writes one and reports it in `events_written`, and importing the same
+file with other bounds writes another.
 
 Choose either these files or OTel for a session. Keep inclusive millisecond
 bounds when a session spans Runs. Even with the compaction log, transcript
