@@ -25,8 +25,9 @@ pub(super) fn call_digest(sent: &str) -> String {
 }
 
 /// The `cal_` digests of the calls of `session` in a compaction log that
-/// start in the selection, sorted; `None` when a call's `sent` record names
-/// no ID or start.
+/// start in the selection, answered or not, sorted; `None` when the import
+/// would not read the log as it is: a record that is no valid call, or a
+/// call that does not pair, such as a `came` whose `sent` is missing.
 ///
 /// # Errors
 /// As the selection.
@@ -35,19 +36,18 @@ pub(super) fn calls_of(
     session: &str,
     filter: &TranscriptFilter,
 ) -> Result<Option<Vec<String>>, String> {
+    let Ok(paired) = pair(
+        records
+            .iter()
+            .enumerate()
+            .map(|(at, record)| (at, at, record)),
+    ) else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
-    for record in records {
-        if !is_call(record)
-            || record["attachment"].get("sent").is_none()
-            || field(&record["sessionId"]) != Some(session)
-        {
-            continue;
-        }
-        let (Some(uuid), Some(start)) = (field(&record["uuid"]), timestamp(record)) else {
-            return Ok(None);
-        };
-        if filter.selects(Some(start))? {
-            out.push(call_digest(uuid));
+    for call in paired.iter().filter(|call| call.session == session) {
+        if filter.selects(Some(call.sent.start))? {
+            out.push(call_digest(call.sent.uuid));
         }
     }
     out.sort();
@@ -156,34 +156,31 @@ fn call_usage(value: &Value, answered: bool) -> Result<NormalizedUsage, &'static
     Ok(usage)
 }
 
-/// Publish the compaction calls the range selects. For each session, the
-/// segment root of each answered call published goes to `segments`, once
-/// per call, and the `cal_` digest of each call published to `calls`, for
-/// the file's coverage proof.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn collect(
-    ctx: &Context<'_>,
-    lines: &[(usize, Value)],
-    anchors: &HashMap<String, PublicAnchor>,
-    filter: &TranscriptFilter,
-    preview: &mut Evidence,
-    out: &mut Vec<(usize, EventEnvelope)>,
-    (pending, units, pending_by): (
-        &mut Pending,
-        &mut Units,
-        &mut BTreeMap<Option<PublicAnchor>, u64>,
-    ),
-    (segments, calls): (&mut BySession, &mut BySession),
-) -> Result<(), String> {
-    if !lines.iter().any(|(_, record)| is_call(record)) {
-        return Ok(());
-    }
+/// A compaction call of a log, paired as the import pairs it.
+struct Call<'a> {
+    session: &'a str,
+    sent: Sent<'a>,
+    /// Its `came` record and what that says; `None` while the call runs.
+    came: Option<(&'a Value, Came<'a>)>,
+}
+
+/// Pair the compaction calls of `lines`, each a position, an offset and a
+/// record, by the UUID chain of their session, and check each call as the
+/// import reads it. Answered and ended calls come in the order of their
+/// `came`, then the calls still running in the order of their `sent`.
+///
+/// # Errors
+/// A record that is no valid compaction call, or a call that does not pair
+/// uniquely.
+fn pair<'a>(
+    lines: impl IntoIterator<Item = (usize, usize, &'a Value)>,
+) -> Result<Vec<Call<'a>>, String> {
     let mut open = HashMap::new();
     let mut users = HashMap::new();
     let mut seen = HashSet::new();
     let mut requests = HashSet::new();
-    for (position, (at, record)) in lines.iter().enumerate() {
-        let at = *at;
+    let mut paired = Vec::new();
+    for (position, at, record) in lines {
         let call = is_call(record);
         if !call && record["type"] != "user" {
             continue;
@@ -222,7 +219,6 @@ pub(super) fn collect(
                 let model = field(&sent["model"]).ok_or_else(|| invalid(at, "sent.model"))?;
                 let effort = field(&sent["output_config"]["effort"])
                     .ok_or_else(|| invalid(at, "sent.output_config.effort"))?;
-                units.start(position);
                 open.insert(
                     (session, uuid),
                     Sent {
@@ -239,7 +235,6 @@ pub(super) fn collect(
             (None, Some(came)) => Came::parse(came, time).map_err(|key| invalid(at, key))?,
             _ => return Err(invalid(at, "sent/came")),
         };
-
         let parent = field(&record["parentUuid"]).ok_or_else(|| unpaired(at))?;
         let sent_id = users.get(&(session, parent)).copied().unwrap_or(parent);
         let sent = open
@@ -254,35 +249,88 @@ pub(super) fn collect(
         if time < sent.start {
             return Err(invalid(at, "came.timestamp"));
         }
-        if filter.selects(Some(sent.start))? {
-            calls
+        paired.push(Call {
+            session,
+            sent,
+            came: Some((record, came)),
+        });
+    }
+    let mut running: Vec<_> = open
+        .into_iter()
+        .map(|((session, _), sent)| Call {
+            session,
+            sent,
+            came: None,
+        })
+        .collect();
+    running.sort_by_key(|call| call.sent.position);
+    paired.extend(running);
+    Ok(paired)
+}
+
+/// Publish the compaction calls the range selects. For each session, the
+/// segment root of each answered call published goes to `segments`, once
+/// per call, and the `cal_` digest of each call published to `calls`, for
+/// the file's coverage proof.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect(
+    ctx: &Context<'_>,
+    lines: &[(usize, Value)],
+    anchors: &HashMap<String, PublicAnchor>,
+    filter: &TranscriptFilter,
+    preview: &mut Evidence,
+    out: &mut Vec<(usize, EventEnvelope)>,
+    (pending, units, pending_by): (
+        &mut Pending,
+        &mut Units,
+        &mut BTreeMap<Option<PublicAnchor>, u64>,
+    ),
+    (segments, calls): (&mut BySession, &mut BySession),
+) -> Result<(), String> {
+    if !lines.iter().any(|(_, record)| is_call(record)) {
+        return Ok(());
+    }
+    let paired = pair(
+        lines
+            .iter()
+            .enumerate()
+            .map(|(position, (at, record))| (position, *at, record)),
+    )?;
+    for Call {
+        session,
+        sent,
+        came,
+    } in paired
+    {
+        units.start(sent.position);
+        if !filter.selects(Some(sent.start))? {
+            continue;
+        }
+        let Some((record, came)) = came else {
+            // Even --finalize cannot turn a growing call into an unanswered
+            // attempt. Only came tells us whether a request ID and usage
+            // will be available.
+            pending.pending_requests += 1;
+            *pending_by.entry(anchors.get(session).cloned()).or_default() += 1;
+            units.pending(sent.position);
+            continue;
+        };
+        calls
+            .entry(session.to_owned())
+            .or_default()
+            .push(call_digest(sent.uuid));
+        if came.status == RunStatus::Succeeded
+            && let Some(root) = sent.first
+        {
+            segments
                 .entry(session.to_owned())
                 .or_default()
-                .push(call_digest(sent.uuid));
-            if came.status == RunStatus::Succeeded
-                && let Some(root) = sent.first
-            {
-                segments
-                    .entry(session.to_owned())
-                    .or_default()
-                    .push(crate::schema::public_coverage_digest("seg_", root));
-            }
-            preview.time(Some(sent.start));
-            preview.observe_version(lines[sent.position].1["version"].as_str());
-            preview.observe_version(record["version"].as_str());
-            out.push((sent.position, event(ctx, &anchors[session], sent, came)));
+                .push(crate::schema::public_coverage_digest("seg_", root));
         }
-    }
-    // Even --finalize cannot turn a growing call into an unanswered attempt.
-    // Only came tells us whether a request ID and usage will be available.
-    for ((session, _), sent) in &open {
-        if filter.selects(Some(sent.start))? {
-            pending.pending_requests += 1;
-            *pending_by
-                .entry(anchors.get(*session).cloned())
-                .or_default() += 1;
-            units.pending(sent.position);
-        }
+        preview.time(Some(sent.start));
+        preview.observe_version(lines[sent.position].1["version"].as_str());
+        preview.observe_version(record["version"].as_str());
+        out.push((sent.position, event(ctx, &anchors[session], sent, came)));
     }
     Ok(())
 }

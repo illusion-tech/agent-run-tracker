@@ -3,7 +3,9 @@
 //! records only: no prompt or response text is needed.
 mod support;
 
-use agent_run_tracker::adapters::claude_code::{parse_claude_code_file, parse_claude_code_range};
+use agent_run_tracker::adapters::claude_code::{
+    native_dir_in, parse_claude_code_file, parse_claude_code_range,
+};
 use agent_run_tracker::adapters::claude_transcript::{Parsed, TranscriptFilter};
 use agent_run_tracker::identity::{RecordKey, TranscriptRecord};
 use agent_run_tracker::redaction::check_raw_public_event_json;
@@ -657,12 +659,50 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
         ..TranscriptFilter::default()
     };
     assert_eq!(read(Some(&home), &late), Some(vec![cal("s2")]));
+    // A log the import would refuse tells nothing: a `came` whose `sent` is
+    // missing, alone or beside calls that pair.
+    std::fs::write(&file, log(&[came("c1", "s1", Some("req_1"), 2)])).unwrap();
+    assert_eq!(read(Some(&home), &all), None);
+    std::fs::write(
+        &file,
+        log(&[
+            sent("s1", "R", 1),
+            came("c1", "s1", Some("req_1"), 2),
+            came("c2", "s2", Some("req_2"), 6),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(read(Some(&home), &all), None);
     // A log it cannot read tells nothing.
     std::fs::write(&file, "{not json\n").unwrap();
     assert_eq!(read(Some(&home), &all), None);
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir_all(&file).unwrap();
     assert_eq!(read(Some(&home), &all), None);
+}
+
+#[test]
+fn only_the_harness_projects_directory_holds_a_session_where_it_wrote_it() {
+    let root = temp("coverage-native-dir");
+    let projects = root.join(".claude").join("projects");
+    let native = projects.join(PROJECT_DIR);
+    let backup = root.join("backup").join(PROJECT_DIR);
+    let deeper = native.join(SESSION).join("subagents");
+    for dir in [&native, &backup, &deeper] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{SESSION}.jsonl")), "").unwrap();
+    }
+    let file = format!("{SESSION}.jsonl");
+    let roots = [projects];
+    assert_eq!(
+        native_dir_in(&native.join(&file), &roots),
+        Some(std::fs::canonicalize(&native).unwrap())
+    );
+    // A backup in a directory of the same name, a file below the session's
+    // own directory, or a file that is not there, is in none.
+    assert_eq!(native_dir_in(&backup.join(&file), &roots), None);
+    assert_eq!(native_dir_in(&deeper.join(&file), &roots), None);
+    assert_eq!(native_dir_in(&native.join("missing.jsonl"), &roots), None);
 }
 
 #[test]

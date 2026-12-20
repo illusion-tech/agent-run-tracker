@@ -458,6 +458,36 @@ impl Cli {
     }
 }
 
+/// The coverage proofs of main transcripts in a Run file.
+fn main_proofs(run_file: &Path) -> Vec<Value> {
+    fs::read_to_string(run_file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event_type"] == "transcript_coverage" && event["file"] == "main")
+        .collect()
+}
+
+/// A session ID that names a path.
+const SESSION: &str = "00000000-0000-4000-8000-0000000000aa";
+
+/// Records of a session as the harness writes it: a session ID of hex
+/// digits, records that name the working directory, and an engine that
+/// writes the compaction log.
+fn at_home(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            value["sessionId"] = json!(SESSION);
+            if value.get("uuid").is_some() {
+                value["cwd"] = json!("/work/repo");
+            }
+            value.to_string().replace("2.1.335", "2.1.353")
+        })
+        .collect()
+}
+
 fn refused(out: &std::process::Output, code: &str) {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(
@@ -728,6 +758,42 @@ fn clearing_an_ended_pointer_removes_the_record() {
     assert_eq!(cleared["ok"], json!(true));
     assert!(!cli.pending_record(&run).exists());
     let _ = fs::remove_dir_all(&other);
+}
+
+/// A main transcript states that its session made no compaction call only
+/// where the harness wrote it. A backup in a directory of the same name,
+/// without the compaction log, cannot tell.
+#[test]
+fn a_backup_in_a_directory_of_the_same_name_tells_nothing_of_compaction() {
+    let cli = Cli::new();
+    let (_, run_file) = cli.start();
+    let lines = at_home(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+    ]);
+    let content: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let file = format!("{SESSION}.jsonl");
+    let backup = cli.root.join("backup").join("-work-repo");
+    let native = cli
+        .root
+        .join(".claude-config")
+        .join("projects")
+        .join("-work-repo");
+    for dir in [&backup, &native] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(&file), &content).unwrap();
+    }
+    let calls = || -> Vec<Value> {
+        main_proofs(&run_file)
+            .iter()
+            .map(|proof| proof["compaction_calls"].clone())
+            .collect()
+    };
+    cli.ingest(backup.join(&file).to_str().unwrap(), None);
+    assert_eq!(calls(), vec![Value::Null]);
+    cli.ingest(native.join(&file).to_str().unwrap(), None);
+    assert_eq!(calls(), vec![Value::Null, json!([])]);
 }
 
 impl Cli {

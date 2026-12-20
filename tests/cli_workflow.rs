@@ -84,6 +84,9 @@ fn art_bin() -> &'static str {
 fn run_art(cwd: &Path, config_path: &Path, args: &[&str]) -> std::process::Output {
     Command::new(art_bin())
         .env("ART_LANG", "en")
+        // Where the harness writes sessions: inside the test's own directory,
+        // never the developer's.
+        .env("CLAUDE_CONFIG_DIR", cwd.join(".claude-config"))
         .current_dir(cwd)
         .env("ART_CONFIG", config_path)
         .args(args)
