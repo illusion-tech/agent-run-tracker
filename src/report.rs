@@ -691,6 +691,44 @@ impl Text {
                 }
             }
         }
+        // Why a Claude Code transcript Run keeps its lower bound: the checks
+        // its coverage proofs do not pass. No item: the doctor counts the
+        // Run under coverage or lower bounds already.
+        let checked: Vec<_> = d
+            .completeness_gaps
+            .iter()
+            .chain(&d.lower_bound_runs)
+            .filter(|g| !g.coverage_checks.is_empty())
+            .collect();
+        if !checked.is_empty() {
+            let rows = select::examples(
+                &checked,
+                DIAGNOSTICS,
+                |g| (0, &g.coverage_checks),
+                |g| &g.run_id,
+            );
+            let shown = self.shown(rows.len(), checked.len());
+            self.section("Transcript checks", shown);
+            for g in rows {
+                let checks = field(&g.coverage_checks.join(","));
+                let group = checked
+                    .iter()
+                    .filter(|r| r.coverage_checks == g.coverage_checks)
+                    .count();
+                if self.pretty {
+                    self.lines.push(format!(
+                        "· {}\n  └─ {checks}  × {}",
+                        g.run_id,
+                        self.number(group)
+                    ));
+                } else {
+                    self.row(
+                        "Checks",
+                        format!("id={} missing={checks} group={group}", g.run_id),
+                    );
+                }
+            }
+        }
         if open > 0 {
             let rows = select::examples(&d.open_runs, DIAGNOSTICS, |_| (0, ()), |r| &r.run_id);
             let shown = self.shown(rows.len(), open);

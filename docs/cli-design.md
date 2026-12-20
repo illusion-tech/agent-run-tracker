@@ -864,7 +864,12 @@ expectations even on exit 0.
   but it needs no action, so it counts as no item; the text views show
   its count beside the coverage gaps, and `--compact` as `lower_bound`. A
   Run ended as `unknown`, or as `partial` without a reason, stays among the
-  gaps. `open_runs` lists the Runs that started more than a day before the
+  gaps. A Run of either array whose Claude Code transcript requests keep
+  `transcript_unrecorded_calls` lists in `coverage_checks` the checks its
+  [coverage proofs](sources/claude_code_transcript.md#report-rule) miss,
+  in order, omitted when empty; the text views show up to two examples
+  under `Transcript checks`, grouped by the checks they miss, which count
+  as no item. `open_runs` lists the Runs that started more than a day before the
   report and have no end, with their `started_at_ms`, such as a deferred
   Run nobody closed (`art run finalize`); each counts as an item, and
   `--compact` shows their count as `open`. An unresolved commit with no recorded reason

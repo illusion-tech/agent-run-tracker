@@ -7,17 +7,20 @@ use agent_run_tracker::adapters::claude_code::{
     native_transcript_in, parse_claude_code_at_cutoff, parse_claude_code_file,
     parse_claude_code_range,
 };
-use agent_run_tracker::adapters::claude_transcript::{Cutoff, Parsed, TranscriptFilter};
-use agent_run_tracker::identity::{RecordKey, TranscriptRecord};
+use agent_run_tracker::adapters::claude_transcript::{
+    CompactionLog, Cutoff, Parsed, TranscriptFilter, parse_with_logs,
+};
+use agent_run_tracker::identity::{ArtCliEvent, RecordKey, TranscriptRecord};
 use agent_run_tracker::redaction::check_raw_public_event_json;
 use agent_run_tracker::rules::record_violations;
 use agent_run_tracker::schema::{
-    CoverageProof, EventEnvelope, EventPayload, MetricScope, coverage_proof_digest,
-    public_coverage_digest,
+    Completeness, CoverageProof, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
+    MetricScope, Provenance, RunStatus, coverage_proof_digest, public_coverage_digest,
 };
+use agent_run_tracker::store::TelemetryDb;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
-use support::{run, temp};
+use support::{linked, run, started, task, temp};
 
 const SESSION: &str = "00000000-0000-4000-8000-0000000000aa";
 /// The working directory the records name, and the name the harness gives
@@ -159,6 +162,18 @@ fn subagent_reply(agent: &str, id: &str, seconds: u32) -> Value {
 fn handback(agent: &str, id: &str, seconds: u32) -> Value {
     let mut record = subagent_reply(agent, id, seconds);
     record["message"]["content"] = json!([{"type": "tool_use", "id": format!("{id}-hb"), "name": "SubagentHandback", "input": {}}]);
+    record
+}
+
+/// The result of the handback in reply `id`, which the harness writes
+/// after it.
+fn handed_back(agent: &str, id: &str, seconds: u32) -> Value {
+    let mut record = base("user", &format!("{id}-hr"), None, seconds, "2.1.353");
+    record["isSidechain"] = json!(true);
+    record["agentId"] = json!(agent);
+    record["message"] = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": format!("{id}-hb"), "content": "x"},
+    ]});
     record
 }
 
@@ -1393,4 +1408,867 @@ fn a_proof_round_trips_through_json() {
     assert!(text.contains("\"file\":\"main\""));
     let back: EventEnvelope = serde_json::from_str(&text).unwrap();
     assert_eq!(back, event);
+}
+
+// The report rule: a Run with transcript requests drops
+// `transcript_unrecorded_calls` only when its proofs pass every check.
+
+/// The `run_ended` record of `run`, ended as complete.
+fn ended(run_id: &str) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: RecordKey::ArtCli {
+            run: run_id.to_owned(),
+            event: ArtCliEvent::RunEnded,
+        }
+        .encode(),
+        native_event_id: None,
+        run_id: run_id.to_owned(),
+        recorded_at_ms: Some(ms(100)),
+        payload: EventPayload::RunEnded {
+            status: RunStatus::Succeeded,
+            ended_at_ms: ms(100),
+            run_wall_time_ms: 1000,
+            known_wait_time_ms: None,
+            removed: Default::default(),
+            provenance: Provenance {
+                source: "art_cli".to_owned(),
+                producer_instance_id: run_id.to_owned(),
+                source_anchor: None,
+                metric_mode: MetricMode::Delta,
+                scope: MetricScope::RunSelf,
+                completeness: Completeness::Complete,
+                gap_reason: None,
+                adapter_version: "test".to_owned(),
+            },
+        },
+    }
+}
+
+/// A store with Runs 1 and 2 started, linked to work items 1 and 2 and
+/// ended as complete, and what an import of a main transcript finds of the
+/// session's compaction log where the harness writes it: `None` when it
+/// cannot tell, as for a copy. Every record it ingests is kept, so the
+/// store can be rebuilt from them.
+struct Store {
+    db: TelemetryDb,
+    log: Option<Vec<Value>>,
+    events: Vec<EventEnvelope>,
+}
+
+impl std::ops::Deref for Store {
+    type Target = TelemetryDb;
+    fn deref(&self) -> &TelemetryDb {
+        &self.db
+    }
+}
+
+/// A store whose session has the compaction log of the clean session.
+fn store() -> Store {
+    store_with(Some(compaction_log("R")))
+}
+
+fn store_with(log: Option<Vec<Value>>) -> Store {
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    for n in [1, 2] {
+        let id = run(n);
+        db.ingest_events(&[started(&id), linked(&id, &task(u32::from(n))), ended(&id)])
+            .unwrap();
+    }
+    Store {
+        db,
+        log,
+        events: Vec::new(),
+    }
+}
+
+impl Store {
+    fn ingest(&mut self, events: Vec<EventEnvelope>) {
+        self.db.ingest_events(&events).unwrap();
+        self.events.extend(events);
+    }
+
+    /// The same records ingested at once into a new store.
+    fn rebuilt(&self) -> Store {
+        let mut fresh = store_with(self.log.clone());
+        fresh.ingest(self.events.clone());
+        fresh
+    }
+}
+
+/// A selection: the bounds of an import, in `at` seconds.
+type Bounds = (Option<u32>, Option<u32>);
+const WHOLE: Bounds = (None, None);
+
+/// Import `records` into Run `n` as `art ingest claude-code` does, the
+/// records with their proofs, finalized.
+fn import(db: &mut Store, n: u8, records: &[Value], (since, until): Bounds) {
+    import_with(db, n, records, (since, until), true);
+}
+
+fn import_with(db: &mut Store, n: u8, records: &[Value], bounds: Bounds, finalize: bool) {
+    let filter = TranscriptFilter {
+        since_ms: bounds.0.map(ms),
+        until_ms: bounds.1.map(ms),
+        finalize,
+        cutoff: None,
+    };
+    let lines: Vec<(usize, Value)> = records.iter().cloned().enumerate().collect();
+    let log = db.log.clone();
+    let found = |_: &str| match &log {
+        Some(records) => CompactionLog::Read(records.clone()),
+        None => CompactionLog::Unknown,
+    };
+    let parsed = parse_with_logs(&run(n), "prod", None, &filter, &lines, &found).unwrap();
+    let mut events = parsed.events;
+    events.extend(parsed.coverage);
+    db.ingest(events);
+}
+
+/// Import only the records, as releases before the proof did.
+fn import_old(db: &mut Store, n: u8, records: &[Value]) {
+    let parsed = parse_with(&run(n), records, None, None, true);
+    db.ingest(parsed.events);
+}
+
+/// `None` when Run `n` is complete, else the transcript checks it misses.
+fn verdict(db: &TelemetryDb, n: u8) -> Option<Vec<String>> {
+    let doctor = db.doctor_report().unwrap();
+    doctor
+        .completeness_gaps
+        .iter()
+        .chain(&doctor.lower_bound_runs)
+        .find(|gap| gap.run_id == run(n))
+        .map(|gap| gap.coverage_checks.clone())
+}
+
+fn checks(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| (*name).to_owned()).collect())
+}
+
+/// Request A launches subagent X, which finishes; C follows, boundary K
+/// closes the segment that prompt R starts, and D comes after it. Nothing
+/// is left unanswered.
+fn clean_session() -> Vec<Value> {
+    vec![
+        prompt("R", None, 1),
+        api("A-req", None, 2, "2.1.353"),
+        reply("A", "A-req", 3, Some("T")),
+        launched("T", "agent-x", 4),
+        api("C-req", None, 6, "2.1.353"),
+        reply("C", "C-req", 7, None),
+        progress(8),
+        boundary("K", 9, "2.1.353"),
+        api("D-req", None, 10, "2.1.353"),
+        reply("D", "D-req", 11, None),
+        progress(12),
+    ]
+}
+
+/// A request of subagent X, sent at `seconds`.
+fn subagent_request(id: &str, seconds: u32) -> Value {
+    let mut request = api(id, None, seconds, "2.1.353");
+    request["isSidechain"] = json!(true);
+    request["agentId"] = json!("agent-x");
+    request["querySource"] = json!("agent:builtin:general-purpose");
+    request
+}
+
+/// Subagent X's file: a prompt, the request and the reply that hands its
+/// result back, whose usage its launch reports.
+fn subagent_file() -> Vec<Value> {
+    chained(vec![
+        subagent("agent-x", "s1", 3),
+        subagent_request("X1-req", 3),
+        handback("agent-x", "X1", 4),
+        handed_back("agent-x", "X1", 4),
+    ])
+}
+
+/// A reply with the four usage counts `usage`.
+fn with_usage(mut record: Value, [input, write, read, output]: [u64; 4]) -> Value {
+    record["message"]["usage"] = json!({
+        "input_tokens": input, "cache_creation_input_tokens": write,
+        "cache_read_input_tokens": read, "output_tokens": output,
+    });
+    record
+}
+
+/// The compaction call for the segment rooted at `root`, sent at 8.
+fn compaction_log(root: &str) -> Vec<Value> {
+    vec![sent("s1", root, 8), came("c1", "s1", Some("req_1"), 9)]
+}
+
+/// Every file of the clean session, imported into Run 1 with `bounds`.
+fn import_all(db: &mut Store, bounds: Bounds) {
+    import(db, 1, &clean_session(), bounds);
+    import(db, 1, &subagent_file(), bounds);
+    import(db, 1, &compaction_log("R"), bounds);
+}
+
+#[test]
+fn a_run_whose_proofs_pass_every_check_is_complete() {
+    let mut db = store();
+    import_all(&mut db, WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+    let summary = db.task_summary(&task(1)).unwrap();
+    assert!(summary.request_count_known);
+    // A, C, D, the subagent's reply and the compaction call.
+    assert_eq!(summary.single_model_requests, 5);
+    assert!(
+        !summary
+            .coverage_warnings
+            .iter()
+            .any(|w| w.contains("transcript_unrecorded_calls")),
+        "{:?}",
+        summary.coverage_warnings
+    );
+    // Importing again, or a later import that adds nothing, changes nothing.
+    import_all(&mut db, WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_run_without_proofs_keeps_its_lower_bound() {
+    // Runs imported before proofs existed, or whose import wrote none.
+    let mut db = store();
+    import_old(&mut db, 1, &clean_session());
+    import_old(&mut db, 1, &subagent_file());
+    import_old(&mut db, 1, &compaction_log("R"));
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&["coverage_proof_missing", "requests_unproven"])
+    );
+    let doctor = db.doctor_report().unwrap();
+    assert!(doctor.completeness_gaps.is_empty());
+    assert_eq!(
+        doctor.lower_bound_runs[0].gap_reason.as_deref(),
+        Some("transcript_unrecorded_calls")
+    );
+}
+
+#[test]
+fn records_imported_without_a_proof_are_unproven() {
+    // The subagent's reply came from an import that wrote no proof.
+    let mut db = store();
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    import_old(&mut db, 1, &subagent_file());
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&["requests_unproven", "subagent_unproven"])
+    );
+}
+
+#[test]
+fn overlapping_selections_cover_each_request_once() {
+    // The whole session and a part of it, imported into one Run: every
+    // request is listed, the part's twice, which proves nothing more.
+    let mut db = store();
+    import_all(&mut db, WHOLE);
+    import_all(&mut db, (Some(5), None));
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn an_overlap_does_not_cover_a_request_without_a_proof() {
+    // A came from an import without a proof; C, then C and D, from imports
+    // with one. The proofs list three requests, as many as the Run holds,
+    // but not A.
+    let session = clean_session();
+    let only_c = (Some(5), Some(7));
+    let from_c = (Some(5), None);
+    let mut db = store();
+    import_old(&mut db, 1, &session[..4]);
+    for bounds in [only_c, from_c] {
+        import(&mut db, 1, &session, bounds);
+        import(&mut db, 1, &compaction_log("R"), bounds);
+    }
+    assert_eq!(verdict(&db, 1), checks(&["requests_unproven"]));
+    // Without A, the same imports cover the Run.
+    let mut db = store();
+    for bounds in [only_c, from_c] {
+        import(&mut db, 1, &session, bounds);
+        import(&mut db, 1, &compaction_log("R"), bounds);
+    }
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_session_selected_but_still_in_flight_keeps_the_lower_bound() {
+    // F of this session is answered and followed; P of another session in
+    // the same file, selected too, still waits for what follows its reply.
+    let other = |mut record: Value| {
+        record["sessionId"] = json!("00000000-0000-4000-8000-0000000000bb");
+        record
+    };
+    let records = vec![
+        prompt("F", None, 1),
+        api("F-req", None, 2, "2.1.353"),
+        reply("F1", "F-req", 3, None),
+        other(prompt("P", None, 11)),
+        other(api("P-req", None, 12, "2.1.353")),
+        other(reply("P1", "P-req", 13, None)),
+    ];
+    let mut db = store_with(Some(vec![]));
+    import_with(&mut db, 1, &records, WHOLE, false);
+    assert_eq!(verdict(&db, 1), checks(&["selection_pending"]));
+    // A selection that leaves P out holds nothing of the other session.
+    let mut db = store_with(Some(vec![]));
+    import_with(&mut db, 1, &records, (None, Some(10)), false);
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn every_main_proof_with_requests_needs_a_verified_engine() {
+    // C and D name no version: the second selection's engine is unknown,
+    // which the first one's verified engine does not make up for.
+    let mut session = clean_session();
+    for index in [5, 9] {
+        session[index].as_object_mut().unwrap().remove("version");
+    }
+    let mut db = store();
+    for bounds in [(None, Some(5)), (Some(6), None)] {
+        import(&mut db, 1, &session, bounds);
+        import(&mut db, 1, &subagent_file(), bounds);
+        import(&mut db, 1, &compaction_log("R"), bounds);
+    }
+    assert_eq!(verdict(&db, 1), checks(&["engine_unverified"]));
+    // An empty selection names no engine and needs none.
+    let mut db = store();
+    let empty = (Some(100), None);
+    for bounds in [WHOLE, empty] {
+        import(&mut db, 1, &clean_session(), bounds);
+        import(&mut db, 1, &subagent_file(), bounds);
+        import(&mut db, 1, &compaction_log("R"), bounds);
+    }
+    assert_eq!(verdict(&db, 1), None);
+}
+
+/// A session that never compacted: prompt R and request A.
+fn uncompacted() -> Vec<Value> {
+    vec![
+        prompt("R", None, 1),
+        api("A-req", None, 2, "2.1.353"),
+        reply("A", "A-req", 3, None),
+        progress(4),
+    ]
+}
+
+#[test]
+fn a_transcript_read_elsewhere_cannot_show_that_its_session_never_compacted() {
+    // Read from a copy, the import cannot tell whether the session has a
+    // compaction log, even though this one never compacted.
+    let mut copy = store_with(None);
+    import(&mut copy, 1, &uncompacted(), WHOLE);
+    assert_eq!(verdict(&copy, 1), checks(&["compaction_unproven"]));
+    // Read where the harness writes the session, it shows no log. Whichever
+    // of the two imports of the selection comes first, the one that could
+    // tell decides.
+    let mut home = store_with(Some(vec![]));
+    import(&mut home, 1, &uncompacted(), WHOLE);
+    assert_eq!(verdict(&home, 1), None);
+    let mut both = store_with(Some(vec![]));
+    both.ingest(copy.events.clone());
+    import(&mut both, 1, &uncompacted(), WHOLE);
+    assert_eq!(verdict(&both, 1), None);
+    let mut both = store_with(None);
+    both.ingest(home.events.clone());
+    import(&mut both, 1, &uncompacted(), WHOLE);
+    assert_eq!(verdict(&both, 1), None);
+}
+
+#[test]
+fn proofs_of_one_selection_keep_what_any_of_them_showed() {
+    // The first import of the selection saw call s0 of the log; the second,
+    // reading the log again, saw s1 too. Whichever proof sorts first, the
+    // Run needs both calls.
+    let mut db = store_with(Some(twice_compacted()[..2].to_vec()));
+    import(&mut db, 1, &clean_session(), WHOLE);
+    let first = db.events.clone();
+    db.log = Some(twice_compacted());
+    import(&mut db, 1, &clean_session(), WHOLE);
+    let second = db.events[first.len()..].to_vec();
+    for order in [[&first, &second], [&second, &first]] {
+        let mut db = store_with(Some(twice_compacted()));
+        for events in order {
+            db.ingest(events.clone());
+        }
+        import(&mut db, 1, &subagent_file(), WHOLE);
+        import(&mut db, 1, &twice_compacted()[..2], WHOLE);
+        assert_eq!(verdict(&db, 1), checks(&["compaction_unproven"]));
+        import(&mut db, 1, &twice_compacted(), WHOLE);
+        assert_eq!(verdict(&db, 1), None);
+    }
+}
+
+#[test]
+fn a_reply_still_in_flight_keeps_the_lower_bound() {
+    let mut db = store();
+    let mut session = clean_session();
+    session.pop();
+    import_with(&mut db, 1, &session, WHOLE, false);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["selection_pending"]));
+    // Once the reply is followed, the same selection imported again is
+    // proven whole.
+    import_with(&mut db, 1, &clean_session(), WHOLE, false);
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn an_unanswered_attempt_keeps_the_lower_bound() {
+    let mut db = store();
+    import(&mut db, 1, &main_session(), WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["unanswered_attempt"]));
+}
+
+#[test]
+fn a_launched_subagent_is_proven_only_up_to_its_final_reply() {
+    let mut db = store();
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // Another Run's import of the subagent file does not count.
+    import(&mut db, 2, &subagent_file(), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // Nor does a selection other than the main transcript's.
+    let mut db = store();
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    import(&mut db, 1, &subagent_file(), (Some(100), None));
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // Nor a file still growing before the final reply.
+    let mut db = store();
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    import_with(&mut db, 1, &subagent_file()[..2], WHOLE, false);
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&["selection_pending", "subagent_unproven"])
+    );
+    // Nor a reply with the usage the launch reports that hands nothing
+    // back.
+    let mut db = store();
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    let mut plain = subagent_file();
+    plain[2] = subagent_reply("agent-x", "X1", 4);
+    import(&mut db, 1, &chained(plain), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // The same selection imported once the subagent handed back decides.
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_subagent_launched_in_the_background_keeps_the_lower_bound() {
+    let mut db = store();
+    let mut session = clean_session();
+    session[3] = launched_async("T", "agent-x", 4);
+    import(&mut db, 1, &session, WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    import(&mut db, 1, &compaction_log("R"), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+}
+
+#[test]
+fn a_launch_still_running_keeps_the_lower_bound() {
+    // A launched X, which still runs: the file holds no result for the
+    // call, so it cannot name the subagent.
+    let running = vec![
+        prompt("R", None, 1),
+        api("A-req", None, 2, "2.1.353"),
+        reply("A", "A-req", 3, Some("T")),
+        progress(3),
+    ];
+    let mut db = store();
+    import_with(&mut db, 1, &running, (None, Some(7)), false);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // Once the result is written and C follows, the same selection
+    // imported again, with the subagent's file, is proven whole.
+    import(&mut db, 1, &clean_session(), (None, Some(7)));
+    import(&mut db, 1, &subagent_file(), (None, Some(7)));
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_compacted_session_needs_its_log_with_each_selection() {
+    let mut db = store();
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&["compaction_unmatched", "compaction_unproven"])
+    );
+    // A call that summarized another segment does not pair.
+    import(&mut db, 1, &compaction_log("elsewhere"), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["compaction_unmatched"]));
+    let mut db = store();
+    import_all(&mut db, WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn an_unanswered_compaction_call_pairs_with_no_boundary() {
+    let log = vec![sent("s9", "R", 8), came("c9", "s9", None, 9)];
+    let mut db = store_with(Some(log.clone()));
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    import(&mut db, 1, &log, WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["compaction_unmatched"]));
+}
+
+/// The clean session with a second, precomputed call for R sent at 2,
+/// before the call at 8 that its boundary at 9 closes.
+fn twice_compacted() -> Vec<Value> {
+    vec![
+        sent("s0", "R", 2),
+        came("c0", "s0", Some("req_0"), 3),
+        sent("s1", "R", 8),
+        came("c1", "s1", Some("req_1"), 9),
+    ]
+}
+
+#[test]
+fn a_segment_summarized_twice_counts_both_calls() {
+    let mut db = store_with(Some(twice_compacted()));
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    import(&mut db, 1, &twice_compacted(), WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(db.task_summary(&task(1)).unwrap().single_model_requests, 6);
+}
+
+#[test]
+fn an_earlier_copy_of_the_log_does_not_prove_a_later_call() {
+    // The log was imported with the selection while it held only the call
+    // at 2. That call summarized R too, so boundary K pairs with it, but
+    // the call at 8, which the main transcript's import saw, is missing.
+    let mut db = store_with(Some(twice_compacted()));
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    import(&mut db, 1, &twice_compacted()[..2], WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["compaction_unproven"]));
+    import(&mut db, 1, &twice_compacted(), WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_run_that_misses_the_second_call_of_a_segment_keeps_the_lower_bound() {
+    // Run 1 holds the requests up to 5 and the first call; Run 2 holds the
+    // rest, the boundary and the second call. Run 2 imports the log with a
+    // selection that leaves the second call out: its boundary pairs with
+    // the first call in Run 1, but the call its selection saw is missing.
+    let mut db = store_with(Some(twice_compacted()));
+    let early = (None, Some(5));
+    let late = (Some(6), None);
+    import(&mut db, 1, &clean_session(), early);
+    import(&mut db, 1, &subagent_file(), early);
+    import(&mut db, 1, &twice_compacted(), early);
+    import(&mut db, 2, &clean_session(), late);
+    import(&mut db, 2, &twice_compacted(), (Some(9), None));
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db, 2), checks(&["compaction_unproven"]));
+    import(&mut db, 2, &twice_compacted(), late);
+    assert_eq!(verdict(&db, 2), None);
+}
+
+#[test]
+fn a_boundary_written_after_its_call_pairs_across_runs() {
+    // Run 1 holds A, its subagent, C and the call sent at 8; Run 2 holds the
+    // boundary at 9 and D.
+    let mut db = store();
+    let early = (None, Some(8));
+    let late = (Some(9), None);
+    import(&mut db, 1, &clean_session(), early);
+    import(&mut db, 1, &subagent_file(), early);
+    import(&mut db, 2, &clean_session(), late);
+    import(&mut db, 2, &compaction_log("R"), late);
+    // Run 1 never imported the log: its call is unproven, and Run 2's
+    // boundary has no call.
+    assert_eq!(verdict(&db, 1), checks(&["compaction_unproven"]));
+    assert_eq!(verdict(&db, 2), checks(&["compaction_unmatched"]));
+    import(&mut db, 1, &compaction_log("R"), early);
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db, 2), None);
+}
+
+#[test]
+fn a_boundary_whose_root_is_not_named_keeps_the_lower_bound() {
+    let mut db = store_with(Some(compaction_log("K0")));
+    let mut records = vec![boundary("K0", 1, "2.1.353")];
+    records.extend(clean_session().into_iter().skip(1));
+    import(&mut db, 1, &records, WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    import(&mut db, 1, &compaction_log("K0"), WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["compaction_unmatched"]));
+}
+
+fn on_engine(entry: &str, version: &str) -> Vec<Value> {
+    let mut session = clean_session();
+    for record in &mut session {
+        record["version"] = json!(version);
+        if record.get("entrypoint").is_some() {
+            record["entrypoint"] = json!(entry);
+        }
+    }
+    session
+}
+
+#[test]
+fn only_a_measured_entry_point_from_its_engine_is_verified() {
+    for (entry, version, verified) in [
+        ("claude-desktop", "2.1.353", true),
+        ("claude-desktop", "2.1.400", true),
+        ("claude-desktop", "2.1.352", false),
+        ("sdk-cli", "2.1.352", true),
+        ("sdk-cli", "2.1.351", false),
+        ("cli", "2.1.353", true),
+        ("cli", "2.1.352", false),
+    ] {
+        let mut db = store();
+        import(&mut db, 1, &on_engine(entry, version), WHOLE);
+        import(&mut db, 1, &subagent_file(), WHOLE);
+        import(&mut db, 1, &compaction_log("R"), WHOLE);
+        let expected = if verified {
+            None
+        } else {
+            checks(&["engine_unverified"])
+        };
+        assert_eq!(verdict(&db, 1), expected, "{entry}@{version}");
+    }
+}
+
+#[test]
+fn every_missing_check_is_reported() {
+    let mut db = store();
+    let mut session = main_session();
+    for record in &mut session {
+        record["version"] = json!("2.1.351");
+    }
+    session.pop();
+    import_with(&mut db, 1, &session, WHOLE, false);
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&[
+            "compaction_unmatched",
+            "compaction_unproven",
+            "engine_unverified",
+            "selection_pending",
+            "subagent_unproven",
+            "unanswered_attempt",
+        ])
+    );
+}
+
+/// Subagent X's file after two launches: the first hands back X1 with the
+/// usage `[1, 0, 0, 1]`, the second X2 with the usage `reply` states.
+fn resumed_file() -> Vec<Value> {
+    chained(vec![
+        subagent("agent-x", "s1", 2),
+        subagent_request("X1-req", 3),
+        with_usage(handback("agent-x", "X1", 3), [1, 0, 0, 1]),
+        handed_back("agent-x", "X1", 3),
+        subagent("agent-x", "s2", 5),
+        subagent_request("X2-req", 6),
+        handback("agent-x", "X2", 6),
+        handed_back("agent-x", "X2", 6),
+    ])
+}
+
+#[test]
+fn a_resumed_subagent_is_proven_by_the_end_of_each_launch() {
+    let mut db = store_with(Some(vec![]));
+    let session = resumed(Some([1, 0, 0, 1]), Some([7, 0, 0, 5]));
+    import(&mut db, 1, &session, WHOLE);
+    import(&mut db, 1, &resumed_file(), WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+    // A file that hands back only once proves the first launch alone.
+    let mut db = store_with(Some(vec![]));
+    import(&mut db, 1, &session, WHOLE);
+    import(&mut db, 1, &resumed_file()[..4], WHOLE);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+}
+
+#[test]
+fn two_launches_in_two_runs_each_find_their_own_end() {
+    // Run 1 selects the first launch and X1, Run 2 the second and X2. Both
+    // import the subagent's file once it is whole.
+    let mut db = store_with(Some(vec![]));
+    let session = resumed(Some([1, 0, 0, 1]), Some([7, 0, 0, 5]));
+    let early = (None, Some(4));
+    let late = (Some(5), None);
+    import(&mut db, 1, &session, early);
+    import(&mut db, 1, &resumed_file(), early);
+    import(&mut db, 2, &session, late);
+    import(&mut db, 2, &resumed_file(), late);
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db, 2), None);
+}
+
+#[test]
+fn a_relaunch_keeps_the_lower_bound_until_its_own_end_is_imported() {
+    // One selection, imported in three states: X finished; then the parent
+    // went on and relaunched X, without its file imported again; then X's
+    // second launch finished and its file was imported again. After each,
+    // a store rebuilt from the same records agrees.
+    let first = vec![
+        prompt("R", None, 1),
+        api("A-req", None, 2, "2.1.353"),
+        reply("A", "A-req", 3, Some("T1")),
+        launch_with("T1", "agent-x", 4, Some([1, 0, 0, 1])),
+        progress(4),
+    ];
+    let mut relaunched = first.clone();
+    relaunched.pop();
+    relaunched.extend([
+        api("B-req", None, 5, "2.1.353"),
+        reply("B", "B-req", 5, Some("T2")),
+        launch_with("T2", "agent-x", 7, None),
+        progress(7),
+    ]);
+    let mut finished = relaunched.clone();
+    finished.pop();
+    finished.pop();
+    finished.extend([
+        launch_with("T2", "agent-x", 7, Some([7, 0, 0, 5])),
+        api("C-req", None, 8, "2.1.353"),
+        reply("C", "C-req", 8, None),
+        progress(9),
+    ]);
+    let mut db = store_with(Some(vec![]));
+    let agree = |db: &Store, expected: Option<Vec<String>>| {
+        assert_eq!(verdict(db, 1), expected);
+        assert_eq!(verdict(&db.rebuilt(), 1), expected);
+    };
+    import(&mut db, 1, &first, WHOLE);
+    import(&mut db, 1, &resumed_file()[..4], WHOLE);
+    agree(&db, None);
+    import(&mut db, 1, &relaunched, WHOLE);
+    agree(&db, checks(&["subagent_unproven"]));
+    // The parent now reports the second end, the subagent's file is not
+    // yet imported again: the first end does not stand for it.
+    import(&mut db, 1, &finished, WHOLE);
+    agree(&db, checks(&["subagent_unproven"]));
+    import(&mut db, 1, &resumed_file(), WHOLE);
+    agree(&db, None);
+}
+
+#[test]
+fn a_subagent_that_runs_past_the_upper_bound_is_proven_up_to_it() {
+    // A starts at 2 and launches X, whose second request starts at 6, after
+    // Run 1's bound at 5; the launch reports X's final reply at 8.
+    let main = vec![
+        prompt("R", None, 1),
+        api("A-req", None, 2, "2.1.353"),
+        reply("A", "A-req", 3, Some("T")),
+        api("C-req", None, 6, "2.1.353"),
+        reply("C", "C-req", 7, None),
+        launched("T", "agent-x", 8),
+        progress(9),
+    ];
+    // X's first reply states another usage than the final one.
+    let file = chained(vec![
+        subagent("agent-x", "s1", 3),
+        subagent_request("X1-req", 3),
+        with_usage(subagent_reply("agent-x", "X1", 4), [7, 0, 0, 1]),
+        subagent_request("X2-req", 6),
+        handback("agent-x", "X2", 7),
+        handed_back("agent-x", "X2", 7),
+    ]);
+    let mut db = store_with(Some(vec![]));
+    let early = (None, Some(5));
+    let late = (Some(6), None);
+    import(&mut db, 1, &main, early);
+    import(&mut db, 1, &file, early);
+    // Until the rest of X's file reaches the final reply, Run 1 cannot
+    // tell that the subagent went on to the reply its launch reports.
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    import(&mut db, 2, &main, late);
+    import(&mut db, 2, &file, late);
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db, 2), None);
+    // A file that only has a prompt after the bound does not continue: its
+    // last reply within the bound is not the one the launch reports.
+    let mut db = store_with(Some(vec![]));
+    let mut cut = file[..3].to_vec();
+    cut.push(subagent("agent-x", "s2", 6));
+    import(&mut db, 1, &main, early);
+    import(&mut db, 1, &chained(cut), early);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // A bound past the file's end shows no continuation: the final reply
+    // must match.
+    let mut db = store_with(Some(vec![]));
+    import(&mut db, 1, &main, (None, Some(100)));
+    import(&mut db, 1, &file[..3], (None, Some(100)));
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+}
+
+#[test]
+fn a_copy_of_a_subagent_file_without_its_start_proves_nothing_of_it() {
+    // Run 1 reads a copy of X's file that holds only what follows its
+    // bound: no request in the selection, but a continuation. Run 2 reads
+    // the whole file and reaches the end the launch reports. X1, in Run 1's
+    // selection, was never imported.
+    let main = vec![
+        prompt("R", None, 1),
+        api("A-req", None, 2, "2.1.353"),
+        reply("A", "A-req", 3, Some("T")),
+        api("C-req", None, 6, "2.1.353"),
+        reply("C", "C-req", 7, None),
+        launched("T", "agent-x", 8),
+        progress(9),
+    ];
+    let file = chained(vec![
+        subagent("agent-x", "s1", 3),
+        subagent_request("X1-req", 3),
+        with_usage(subagent_reply("agent-x", "X1", 4), [7, 0, 0, 1]),
+        subagent_request("X2-req", 6),
+        handback("agent-x", "X2", 7),
+        handed_back("agent-x", "X2", 7),
+    ]);
+    let mut db = store_with(Some(vec![]));
+    let early = (None, Some(5));
+    let late = (Some(6), None);
+    import(&mut db, 1, &main, early);
+    import(&mut db, 1, &file[3..], early);
+    import(&mut db, 2, &main, late);
+    import(&mut db, 2, &file, late);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // Its end does not count either, nor does its continuation.
+    import(&mut db, 1, &file[3..], late);
+    assert_eq!(verdict(&db, 1), checks(&["subagent_unproven"]));
+    // The whole file, imported with Run 1's selection, proves it.
+    import(&mut db, 1, &file, early);
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_fork_proves_nothing_of_its_parent_session() {
+    // The fork's file carries the parent session's records, compacted
+    // before the fork, with their original times; the Run selects only the
+    // fork's own requests.
+    let parent = |mut record: Value| {
+        record["sessionId"] = json!("00000000-0000-4000-8000-0000000000bb");
+        record
+    };
+    let mut records = vec![
+        parent(prompt("P", None, 1)),
+        parent(api("P-req", None, 2, "2.1.353")),
+        parent(reply("P1", "P-req", 3, None)),
+        parent(boundary("PK", 4, "2.1.353")),
+    ];
+    records.extend([
+        prompt("F", None, 10),
+        api("F-req", None, 11, "2.1.353"),
+        reply("F1", "F-req", 12, None),
+        progress(13),
+    ]);
+    let mut db = store();
+    import(&mut db, 1, &records, (Some(10), None));
+    assert_eq!(verdict(&db, 1), None);
 }

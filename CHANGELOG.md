@@ -49,6 +49,40 @@ are described on their GitHub Release pages.
   OIDs in lowercase; records keep the case they were written in. Until
   the pinned release of a data repository moves past this one, its
   `link-commit` still records `--oid` as given.
+- **Complete Claude Code transcript Runs** (#145). Reports now drop
+  `transcript_unrecorded_calls` from a Run whose Claude Code transcript
+  coverage proofs pass every check: nothing pending in any selection,
+  every transcript request of the Run listed by a proof of the Run, no
+  unanswered attempt, no launch still running, every subagent its
+  requests launched imported whole into the Run with the same bounds and
+  every launch of it ended at the reply that hands its result back, with
+  the usage and tool-call count the launch reports, or past the Run's
+  upper bound with the rest imported up to that reply in any Run, the
+  compaction log read where the harness writes the session and each of
+  its calls in a selection imported into the Run, every compaction
+  boundary matched by an answered call of the same session in any Run,
+  and only measured entry points on every main proof with
+  requests: `sdk-cli` from 2.1.352, and `claude-desktop` and the
+  interactive CLI (`cli`, also when the Desktop app's terminal panel
+  starts it) from 2.1.353, not an unknown one. The proofs of one file and
+  selection count together, and a later launch never withdraws an
+  earlier one's end, so the order of imports never matters. Such
+  a Run ended as `complete` is a complete Run: its totals and request
+  count are exact, and it leaves `lower_bound_runs` for `complete_runs`.
+  A subagent launched in the background reports no final reply, a copy
+  of a transcript cannot show its session's compaction log, and a copy
+  that lacks part of a subagent's file proves nothing of it, so such Runs
+  stay lower bounds. Report results change for existing Runs only
+  once their files are imported again with this release; Runs without
+  proofs, including every Run imported before it, keep the lower bound as
+  before, and nothing published is rewritten. `art report doctor` adds
+  `coverage_checks` to a Run that keeps the gap
+  (`coverage_proof_missing`, `selection_pending`, `requests_unproven`,
+  `unanswered_attempt`, `subagent_unproven`, `compaction_unproven`,
+  `compaction_unmatched`, `engine_unverified`) and shows examples under
+  `Transcript checks`, which count as no item. Other sources keep their
+  gaps. The derived SQLite cache rebuilds automatically from layout 27 to
+  28.
 - **Transcript coverage proofs** (#145). Each `art ingest claude-code`
   import now writes, beside the records it publishes, one
   `transcript_coverage` record for each session of the file: counts and

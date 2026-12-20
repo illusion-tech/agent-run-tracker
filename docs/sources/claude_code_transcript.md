@@ -177,12 +177,12 @@ decides the harness; `harness_id` is the one `art run start` declares.
 - **Coverage**: the transcript does not record every API call of the
   process. What it leaves out are the harness's auxiliary calls, which are
   no part of a Run's usage (architecture section 3.6,
-  [Measured coverage](#measured-coverage)), but a Run's records do not show
-  by themselves that nothing else is missing. A Run with transcript
-  requests has the coverage gap `transcript_unrecorded_calls`: each
-  request keeps its exact usage and latency, while the Run's exact totals
-  and its request count stay unknown. Each import writes a
-  [coverage proof](#coverage-proof) for reports to decide this.
+  [Measured coverage](#measured-coverage)). A Run with transcript requests
+  has the coverage gap `transcript_unrecorded_calls` unless its
+  [coverage proofs](#coverage-proof) pass every check
+  ([Report rule](#report-rule)): each request keeps its exact usage and
+  latency, while the Run's exact totals and its request count stay
+  unknown.
 - **Ranges**: see [Range import](#range-import) below.
 
 ## Compaction calls
@@ -413,6 +413,88 @@ fall in an earlier range than its boundary, and one segment can be
 summarized more than once. Nothing in the main transcript marks a
 precomputed call in flight: until its boundary is written, only the
 compaction log shows it.
+
+### Report rule
+
+A report derives `transcript_unrecorded_calls` for a Run with transcript
+requests unless its proofs pass every check below; `art report doctor`
+lists the checks a Run misses in `coverage_checks`, in order. The proofs
+of one file and selection in a Run are read together: a file only grows,
+so what any import of it showed holds, and every digest any of them lists
+counts. A launch keeps its number and its end, so a later launch adds to
+what an earlier one showed and never withdraws it. What can still change,
+the pending requests, the launches still running and whether the
+compaction log could be read, comes from the latest import: the one that
+saw the most units and published the most of them; of two such, one that
+could read the log, then one that saw a launch running. A subagent proof
+whose file misses part of its chain (`broken_links`) proves its requests
+and nothing more: no end, no continuation, no selection. The checks read
+only the proofs of a session whose requests the Run holds, apart from
+`selection_pending`: a fork's file names its parent session too, whose
+proof adds nothing to the Run.
+
+- `coverage_proof_missing`: a session of the Run's requests has no proof
+  of its main transcript in the Run. Runs imported before proofs existed
+  stay lower bounds, as before.
+- `selection_pending`: a proof of any session left requests of that
+  session pending, such as a reply that had nothing after it yet or a
+  compaction call without its `came`; a session whose selected requests
+  are all pending has no request in the Run yet. Import the same file
+  with the same selection once it is written.
+- `requests_unproven`: a transcript request of the Run is in no proof of
+  the Run for its session, such as one an import without a proof wrote.
+  Each request is checked by its digest, so selections that overlap
+  prove nothing twice and cover nothing they do not list.
+- `unanswered_attempt`: a main proof counts an unanswered attempt. No
+  measurement has shown whether an unanswered attempt is billed.
+- `subagent_unproven`: a main proof counts a launch still running
+  (`open_launches`); a subagent that a main proof names as launched has no
+  proof of its whole file, without a broken link, in the Run with the same
+  selection; a launch of the selection has no end, such as one in the
+  background or one relaunched since; or the end of a launch is in no
+  `final_replies` of a whole-file proof of that subagent in the Run with
+  the same selection. A subagent still working past the Run's upper bound
+  passes instead when its whole-file proof in the Run continues after the
+  selection and an import of its file, in any Run, reached that end: its
+  later requests belong to the range that holds their start. Each launch
+  is matched by its own end, so a resumed subagent whose launches fall
+  into two Runs is proven in each. A file imported before the subagent
+  handed back, with other bounds or into another Run, a copy that lacks
+  the start or middle of its chain, and one that only has a prompt or
+  other record after the bound all fail it.
+- `compaction_unproven`: a main proof could not tell the calls of its
+  session's compaction log (`compaction_calls` is `null`), as for a
+  transcript read from a copy; or a call that a main proof saw in the log
+  is in no compaction proof of the same session in the Run, such as one
+  the log held only after an earlier import of it.
+- `compaction_unmatched`: a boundary segment of a main proof is in no
+  compaction proof of the same session, imported into any Run, since a
+  precomputed call can fall in an earlier range than its boundary; or a
+  main proof counts a boundary without a named root.
+- `engine_unverified`: a main proof with requests names an entry point
+  and engine that no measurement verified (`sdk-cli` from 2.1.352,
+  `claude-desktop` and `cli` from 2.1.353; Measured coverage below), names
+  an unknown one or none, or no main proof of the Run names a verified
+  one. A CLI that the Desktop app's terminal panel starts writes `cli`, so
+  `claude-desktop` stands for the Desktop app's own sessions only.
+
+Importing a missing file, or the same file again once it is complete,
+passes the check it fails; nothing published is ever undone. Every other
+source keeps its gaps.
+
+What the checks rest on: a precomputed compaction call that a session
+sends before it writes its first boundary leaves no trace in the main
+transcript, so the main proof lists the calls that the log held in its
+selection, and the Run needs each of them. A main transcript read from
+elsewhere cannot tell, and fails. The pairing of boundaries and calls, the
+end of a launch at the reply that hands its result back with the usage
+and tool count that the launch reports, the single chain of a subagent's
+file, the records written between a launch and its result, the directory
+the harness names after a session's working directory, and the
+compaction log written with the first call rest on the observations
+above, not on identifiers that the engine writes. How a resumed launch
+counts its tool calls is not measured; if it differs, the launch stays a
+lower bound.
 
 Releases before the one that writes proofs reject `transcript_coverage`
 records. Release ART and move the data repository's
