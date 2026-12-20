@@ -8,6 +8,12 @@ name: Release
 # GitHub Release 并附上产物。包、二进制、标签与 Release 都来自本次运行的提交：
 # 证明记录的是运行的提交，所以版本已从其他提交上传时拒绝继续，须重跑那次提交
 # 的工作流。每一步先查是否已完成，失败后重跑只补未完成的步骤。
+# Release 只在发布任务读回并核对全部附件后才公开，此后视为完成：plan 跳过已
+# 公开的 Release，不再核对它的附件，包括本流程之前没有附件的历史 Release；
+# 工作流也从不改动公开的 Release。需要复核时只读核对：
+# `gh release download v<版本> -D <目录>`，在该目录中运行
+# `sha256sum -c --ignore-missing SHA256SUMS`，并对每个归档运行发布说明中的
+# `gh attestation verify`；发现问题由维护者处理。
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
 # 改动本文件、.github/scripts/release.sh、build.rs 或工具链（rust-toolchain.toml、
 # setup-rust）的 PR 也运行构建与打包，不生成证明，也不发布。
@@ -59,12 +65,14 @@ jobs:
             echo "::error::Cargo.toml 的 [workspace.package] 必须恰好声明一个 version"
             exit 1
           fi
-          # 只有已公开的 Release 算已发布；草稿是上次中断的发布，仍须完成，
-          # 而且只读令牌看不见它。查询失败时本步骤失败，不做任何发布。
+          # 只有已公开的 Release 算已发布，跳过且不核对附件（见文件开头）；草稿是
+          # 上次中断的发布，仍须完成，而且只读令牌看不见它。查询失败时本步骤失败，
+          # 不做任何发布。
           source .github/scripts/release.sh
           state="$(release_state "v$version")"
           if [[ "$state" == public* ]]; then
             release=false
+            echo "::notice::v$version 已公开，跳过发布；本次运行没有核对它的附件"
           else
             release=true
           fi
