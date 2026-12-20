@@ -70,6 +70,7 @@ deferred-run-import = Run { $run } is deferred: only art run finalize imports in
 deferred-record-conflict = Run { $run } already has a deferred record that these options do not match. Retry with its options to complete the deferral, or close it with art run finalize --run { $run }.
 deferred-until-before-written = --until-ms { $until } precedes usage the Run already holds; a cutoff cannot take written records out of the Run.
 deferred-import-unbound = The import record { $file } of Run { $run } holds no producer or content read. Import it again with this version, then defer.
+deferred-source-unidentified = The import record { $file } of Run { $run } names no session in what it read, so later content cannot be shown to belong to the same session. Import it again once the session has written to it, then defer.
 deferred-source-changed = { $file } is no longer the source that was imported: its first { $len } bytes differ, so it was replaced or truncated.
 deferred-run-needs-finalize = Run { $run } is deferred: only art run finalize can end it as complete. Run art run finalize --run { $run }, or end it as partial or unknown.
 uncollected-tail-not-tail = In { $n } files or ranges of Run { $run }, what the last import left pending is not only its last request. Declare missing_response_records instead.

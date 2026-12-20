@@ -52,7 +52,7 @@ are described on their GitHub Release pages.
   in the Git common directory of the repository
   (`<git-common-dir>/art/deferred/`, never published), closes every
   recorded range at a cutoff, checks that each file still begins with the
-  content its import read and binds it to the file's length and SHA-256,
+  content its import read, which must name its session, and binds it to the file's length and SHA-256,
   and releases the worktree's pointer. `art run finalize --run <RUN_ID>`,
   from any worktree of the repository, imports every recorded range again
   with `--finalize` from the bound file and writes them with the end in one

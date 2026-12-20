@@ -151,7 +151,8 @@ fn place(id: &str, contents: &str) -> Result<(Placed, bool), CliError> {
 }
 
 /// Check that a pending record's file still begins with the content its
-/// import read, and bind its range, closed at `until`, to the file as it is.
+/// import read, which names its session, and bind its range, closed at
+/// `until`, to the file as it is.
 fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, CliError> {
     if import.selection.adapter != READER {
         return Err(unsupported(id, &import.selection.adapter));
@@ -177,6 +178,15 @@ fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, C
         return Err(CliError::Validation(source_changed(
             &selection.file,
             read_len,
+        )));
+    }
+    // Growth proves the same session only from content that names it: an
+    // empty read, or file history alone, is a prefix of any transcript.
+    let read = usize::try_from(read_len).map_or(&bytes[..], |len| &bytes[..len]);
+    if !claude_code::names_a_session(&String::from_utf8_lossy(read)) {
+        return Err(CliError::Validation(format!(
+            "Run `{id}` 的导入记录 `{}` 读取时还没有会话身份，无法确认后来的内容属于同一会话；请在会话写入记录后重新导入，再推迟 (deferred_source_unidentified)",
+            selection.file
         )));
     }
     // The range ends where the Run's work ends, so `finalize` never infers
@@ -369,6 +379,17 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
     })
 }
 
+/// The files of `reads` that no longer hold the bytes that were read.
+fn changed_since_read<'a>(reads: &[(&'a DeferredImport, Read)]) -> Vec<&'a str> {
+    reads
+        .iter()
+        .filter(|(import, read)| {
+            fs::read(&import.selection.file).map_or(true, |now| now != read.bytes)
+        })
+        .map(|(import, _)| import.selection.file.as_str())
+        .collect()
+}
+
 /// Close a deferred Run: under its record's lock and the Run's file lock,
 /// read and parse every recorded range from the file it is bound to, then
 /// write all of them and the end in one transaction of the Run.
@@ -525,17 +546,11 @@ pub(super) fn finalize(
             &rows,
         ));
     }
-    let mut written = 0;
-    let mut skipped = 0;
-    for ((_, read), row) in reads
-        .iter()
-        .zip(rows.iter_mut().filter(|row| row.get("error").is_none()))
-    {
+    // Counts reach the output only once they are committed.
+    let mut counts = Vec::with_capacity(reads.len());
+    for (_, read) in &reads {
         let staged = txn.stage(&read.events)?;
-        written += staged.written;
-        skipped += staged.skipped_duplicates;
-        row["events_written"] = json!(staged.written);
-        row["events_skipped_duplicate"] = json!(staged.skipped_duplicates);
+        counts.push((staged.written, staged.skipped_duplicates));
     }
     let outcome = run_end::Outcome {
         status: record.status,
@@ -546,13 +561,7 @@ pub(super) fn finalize(
     run_end::stage_end(&mut txn, cli, run_id, outcome)?;
     // A file that changed since it was read, or can no longer be read, says
     // its session is still writing: nothing is written then.
-    let moving: Vec<&str> = reads
-        .iter()
-        .filter(|(import, read)| {
-            fs::read(&import.selection.file).map_or(true, |now| now != read.bytes)
-        })
-        .map(|(import, _)| import.selection.file.as_str())
-        .collect();
+    let moving = changed_since_read(&reads);
     if !moving.is_empty() {
         let n = moving.len();
         return Err(refuse(
@@ -564,6 +573,17 @@ pub(super) fn finalize(
     }
     txn.commit()?;
     deferred::remove(&common, run_id).map_err(CliError::Runtime)?;
+    let (mut written, mut skipped) = (0, 0);
+    for (row, (w, s)) in rows
+        .iter_mut()
+        .filter(|row| row.get("error").is_none())
+        .zip(counts)
+    {
+        written += w;
+        skipped += s;
+        row["events_written"] = json!(w);
+        row["events_skipped_duplicate"] = json!(s);
+    }
     let completeness = match completeness {
         Completeness::Complete => "complete",
         Completeness::Partial => "partial",
@@ -662,4 +682,51 @@ pub(super) fn list(cwd: &Path, cli: &GlobalOpts) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_run_tracker::pending_state::Selection;
+
+    fn import(file: &Path) -> DeferredImport {
+        DeferredImport {
+            selection: Selection {
+                adapter: READER.into(),
+                file: file.display().to_string(),
+                source_anchor: None,
+                since_ms: None,
+                until_ms: Some(10),
+            },
+            producer_id: "prod_x".into(),
+            source_len: 0,
+            source_sha256: String::new(),
+        }
+    }
+
+    fn read(bytes: &[u8]) -> Read {
+        Read {
+            bytes: bytes.to_vec(),
+            events: Vec::new(),
+            row: Value::Null,
+            clean: true,
+        }
+    }
+
+    #[test]
+    fn a_file_that_changed_or_went_away_since_it_was_read_is_named() {
+        let dir = std::env::temp_dir().join(format!("art-run-defer-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (same, grown, gone) = (dir.join("same"), dir.join("grown"), dir.join("gone"));
+        fs::write(&same, "a\n").unwrap();
+        fs::write(&grown, "a\nb\n").unwrap();
+        let (a, b, c) = (import(&same), import(&grown), import(&gone));
+        let reads = [(&a, read(b"a\n")), (&b, read(b"a\n")), (&c, read(b"a\n"))];
+        let named = changed_since_read(&reads);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            named,
+            [b.selection.file.as_str(), c.selection.file.as_str()]
+        );
+    }
 }
