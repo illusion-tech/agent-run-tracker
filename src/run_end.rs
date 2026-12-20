@@ -152,7 +152,6 @@ impl Outcome {
 }
 
 /// 显式操作只使用目标记录的起点，绝不清理当前工作树的指针。
-/// `finalizing` 表示调用方（`art run finalize`）已持有该 Run 待收尾记录的锁。
 pub(super) fn explicit(
     cwd: &Path,
     cfg: &UserConfig,
@@ -160,7 +159,6 @@ pub(super) fn explicit(
     id: String,
     month: Option<String>,
     outcome: Outcome,
-    finalizing: bool,
 ) -> Result<(), CliError> {
     let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
     let active = load_active_run(cwd)
@@ -174,7 +172,6 @@ pub(super) fn explicit(
         Some(outcome),
         Pointer::Keep(active.as_ref()),
         current_git_dir(cwd).ok().as_deref(),
-        finalizing,
     )
 }
 
@@ -217,7 +214,6 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
         outcome,
         Pointer::Clear(&tree, &active),
         current_git_dir(cwd).ok().as_deref(),
-        false,
     )
 }
 
@@ -227,9 +223,9 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
 /// its deferred record (`deferred`) in the repository of that worktree.
 ///
 /// A deferred Run is closed by `art run finalize`, which holds the lock of
-/// its record (`finalizing`). Any other end takes that lock, failing at once
-/// while `finalize` holds it, and writes no new `complete` end: only
-/// `finalize` can show that nothing is missing.
+/// its record and writes the end itself ([`stage_end`]). This end takes that
+/// lock, failing at once while `finalize` holds it, and writes no new
+/// `complete` end: only `finalize` can show that nothing is missing.
 fn finish(
     cli: &GlobalOpts,
     (root, repo, month): (&Path, &str, &str),
@@ -237,7 +233,6 @@ fn finish(
     outcome: Option<Outcome>,
     pointer: Pointer<'_>,
     git_dir: Option<&Path>,
-    finalizing: bool,
 ) -> Result<(), CliError> {
     let data = DataRepo::new(root);
     let mut txn = data.begin(
@@ -259,9 +254,7 @@ fn finish(
     // takes it before the Run file lock, cannot deadlock.
     let common = git_dir.and_then(|dir| common_git_dir(dir).ok());
     let deferred_lock = match common.as_deref() {
-        Some(common)
-            if !finalizing && deferred::exists(common, id).map_err(CliError::Validation)? =>
-        {
+        Some(common) if deferred::exists(common, id).map_err(CliError::Validation)? => {
             Some(deferred::lock(common, id).map_err(CliError::Runtime)?)
         }
         _ => None,
@@ -380,6 +373,28 @@ pub(super) fn check_active_record(txn: &RunTxn<'_>, active: &ActiveRun) -> Resul
 }
 
 /// 核对整份原始记录。归属不明、起点缺失或有多个终态时，保留指针和 JSONL。
+/// Stage the end of a Run without one in an open transaction, for a caller
+/// that commits it together with other records (`art run finalize`).
+pub(super) fn stage_end(
+    txn: &mut RunTxn<'_>,
+    cli: &GlobalOpts,
+    id: &str,
+    outcome: Outcome,
+) -> Result<Terminal, CliError> {
+    let (started_at_ms, saved) = recorded_lifecycle(txn, id, &Pointer::Keep(None))?;
+    if saved.is_some() {
+        return Err(CliError::Validation(cli.error_message(
+            format!(
+                "{id} 已有 run_ended。如原工作树仍有匹配指针，请核对后用 art run clear-ended {id}"
+            ),
+            |lang| msg!(lang, "exists-end", id = id),
+        )));
+    }
+    let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
+    txn.stage(&[event])?;
+    Ok(terminal)
+}
+
 fn recorded_lifecycle(
     txn: &RunTxn<'_>,
     id: &str,

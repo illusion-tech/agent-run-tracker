@@ -1122,7 +1122,9 @@ is published, and each file holds local paths.
   Run whose end waits until its session stops (`art run defer`). It lives
   in the common directory, so every worktree of the repository reads it
   and it outlives the worktree that wrote it; `art run finalize` imports
-  the recorded ranges again and ends the Run. Each record has its own lock,
+  the recorded ranges again and ends the Run in one transaction, and no
+  other import of the repository writes into the Run meanwhile. Each
+  record has its own lock,
   an operating-system file lock that every end of the Run in the
   repository takes, so one process at a time defers, closes or ends it, and
   a crash leaves no lock behind. The pending records' locks work the same
