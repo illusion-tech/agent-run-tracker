@@ -1,5 +1,6 @@
 //! `art run link-commit --oid` records the full OID of the commit it names,
-//! and the cache resolves links recorded with an abbreviated OID before.
+//! and the cache resolves links recorded with an abbreviated OID before
+//! only where PR evidence ties a commit to them.
 
 use std::fs;
 use std::io::Write;
@@ -346,37 +347,49 @@ fn refusals_are_localized() {
 }
 
 /// Links recorded before `link-commit` expanded `--oid` keep their
-/// abbreviation; the cache resolves one by the single commit of all PR
-/// records that starts with it.
+/// abbreviation. The cache resolves one only to the single commit of all
+/// PR records that starts with it, when PR evidence ties that commit to the
+/// link: its `Agent-Run:` trailer names the Run, or the link names its PR.
 #[test]
-fn recorded_abbreviations_resolve_by_a_unique_prefix_across_pr_records() {
+fn recorded_abbreviations_resolve_only_to_an_attributed_unique_commit() {
     let w = Workspace::new("link-recorded", "sha1");
     let (run, file) = w.start();
     let oid =
         |head: &str, fill: char| format!("{head}{}", fill.to_string().repeat(40 - head.len()));
-    let mapping = |original: &str, main: Option<&str>, reason: Option<&str>| {
+    let mapping = |original: &str, by: Option<&str>, main: Option<&str>, reason: Option<&str>| {
         json!({
             "original_oid": original, "main_oid": main,
-            "primary_run_id": null, "unresolved_reason": reason
+            "primary_run_id": by, "unresolved_reason": reason
         })
     };
+    let mine = Some(run.as_str());
+    let other_run = "run_01m909mq86pspgg5e6rbqfn55g";
     let mismatch = "patch_id_mismatch: same position/message has different diff";
     let prs = [
         (
             1,
             vec![
-                mapping(&oid("1111111", 'a'), Some(&"e".repeat(40)), None),
-                mapping(&oid("4444444", '0'), Some(&"c".repeat(40)), None),
-                mapping(&oid("5555555", 'a'), Some(&"b".repeat(40)), None),
+                mapping(&oid("1111111", 'a'), mine, Some(&"e".repeat(40)), None),
+                mapping(&oid("4444444", '0'), mine, Some(&"c".repeat(40)), None),
+                mapping(&oid("5555555", 'a'), mine, Some(&"b".repeat(40)), None),
+                mapping(&oid("8888888", 'a'), None, Some(&"8".repeat(40)), None),
+                mapping(
+                    &oid("9999999", 'a'),
+                    Some(other_run),
+                    Some(&"9".repeat(40)),
+                    None,
+                ),
+                // Not a full OID, so no commit.
+                mapping("aaaaaaab12", mine, Some(&"a".repeat(40)), None),
             ],
         ),
         (
             2,
             vec![
-                mapping(&oid("2222222", 'b'), Some(&"f".repeat(40)), None),
-                mapping(&oid("333333", 'c'), Some(&"d".repeat(40)), None),
-                mapping(&oid("4444444", '1'), Some(&"9".repeat(40)), None),
-                mapping(&oid("6666666", 'a'), None, Some(mismatch)),
+                mapping(&oid("2222222", 'b'), None, Some(&"f".repeat(40)), None),
+                mapping(&oid("333333", 'c'), mine, Some(&"d".repeat(40)), None),
+                mapping(&oid("4444444", '1'), None, Some(&"1".repeat(40)), None),
+                mapping(&oid("6666666", 'a'), mine, None, Some(mismatch)),
             ],
         ),
     ];
@@ -391,15 +404,21 @@ fn recorded_abbreviations_resolve_by_a_unique_prefix_across_pr_records() {
         fs::write(bucket.join(format!("pr-{pr}.json")), record.to_string()).unwrap();
     }
     let full = "7".repeat(40);
+    let one = oid("1111111", 'a');
     let mut text = fs::read_to_string(&file).unwrap();
     for (original, pr) in [
+        // Linked short, then again in full, as #155 found.
         ("1111111", None),
-        ("2222222BB", None),
+        (one.as_str(), None),
+        ("2222222BB", Some(2)),
         ("333333", None),
         ("4444444", None),
         ("5555555", Some(2)),
         ("6666666", None),
         (full.as_str(), None),
+        ("8888888", None),
+        ("9999999", None),
+        ("aaaaaaa", None),
     ] {
         let event = json!({
             "schema_version": 3, "ingest_event_id": format!("art_cli:{run}:commit:{original}"),
@@ -409,8 +428,9 @@ fn recorded_abbreviations_resolve_by_a_unique_prefix_across_pr_records() {
         });
         text.push_str(&format!("{event}\n"));
     }
-    fs::write(&file, text).unwrap();
+    fs::write(&file, &text).unwrap();
     w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let recorded = fs::read(&file).unwrap();
 
     let doctor = w.json(&w.work, &["report", "doctor"]);
     let unresolved: Vec<_> = doctor["unresolved_commits"]
@@ -426,28 +446,35 @@ fn recorded_abbreviations_resolve_by_a_unique_prefix_across_pr_records() {
             )
         })
         .collect();
-    let abbreviated = json!("abbreviated_oid: no single commit of the synced PRs starts with it");
+    let abbreviated = json!(
+        "abbreviated_oid: no single PR commit attributed to this Run or to the linked PR starts with it"
+    );
     assert_eq!(
         unresolved,
         [
-            // Too short to resolve, although one commit starts with it.
+            // Too short, although one commit of the Run starts with it.
             (json!("333333"), Value::Null, abbreviated.clone()),
             // Two commits of two PRs start with it.
             (json!("4444444"), Value::Null, abbreviated.clone()),
-            // The one commit belongs to another PR than the link names.
-            (json!("5555555"), json!(2), abbreviated),
-            // Resolved to a commit whose own mapping is unresolved.
-            (json!("6666666"), json!(2), json!(mismatch)),
+            // The commit belongs to another PR than the link names.
+            (json!("5555555"), json!(2), abbreviated.clone()),
+            // Resolved to its full OID, whose own mapping is unresolved.
+            (json!(oid("6666666", 'a')), json!(2), json!(mismatch)),
             // A full OID that no PR maps is no abbreviation.
             (json!(full), Value::Null, Value::Null),
+            // Nothing ties the only commit to this Run.
+            (json!("8888888"), Value::Null, abbreviated.clone()),
+            // The commit's trailer names another Run.
+            (json!("9999999"), Value::Null, abbreviated.clone()),
+            // Only an abbreviated mapping starts with it.
+            (json!("aaaaaaa"), Value::Null, abbreviated),
         ]
     );
-    // The Run file keeps what was recorded.
-    assert!(
-        fs::read_to_string(&file)
-            .unwrap()
-            .contains("\"original_oid\":\"2222222BB\"")
-    );
+    // The short and the full link of one commit count once; the Run file
+    // keeps both as recorded.
+    let runs = w.json(&w.work, &["run", "list"]);
+    assert_eq!(runs[0]["commit_count"], 10, "{runs}");
+    assert_eq!(fs::read(&file).unwrap(), recorded);
 }
 
 /// A four-digit prefix that two commits of `repo` share, from commits made

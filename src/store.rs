@@ -361,10 +361,9 @@ const CACHE_SCHEMA_VERSION: u32 = 27;
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
 pub const ABBREVIATED_LINK_MIN: usize = 7;
-/// The reason the cache gives an abbreviated commit link that no single
-/// commit of the PR records resolves.
-pub const ABBREVIATED_LINK_UNRESOLVED: &str =
-    "abbreviated_oid: no single commit of the synced PRs starts with it";
+/// The reason the cache gives an abbreviated commit link that no commit of
+/// the PR records resolves.
+pub const ABBREVIATED_LINK_UNRESOLVED: &str = "abbreviated_oid: no single PR commit attributed to this Run or to the linked PR starts with it";
 
 /// Whether a recorded `original_oid` may abbreviate a longer one:
 /// hexadecimal and shorter than a full SHA-256 name. Forty digits are a full
@@ -2279,12 +2278,20 @@ impl TelemetryDb {
 
     /// Resolve commit links recorded with an abbreviated OID, as `run
     /// link-commit` wrote them before it expanded `--oid`, from the PR
-    /// records of the repository. Records are never rewritten: the cache
-    /// reads such a link as the one commit of all PR records whose longer
-    /// OID starts with it, when the abbreviation has at least
-    /// [`ABBREVIATED_LINK_MIN`] hexadecimal digits and the link names no
-    /// other PR. Any other abbreviated link stays unresolved, with
+    /// records of the repository. The old writer checked nothing, so a
+    /// prefix alone proves nothing: a link resolves only to a commit that
+    /// PR evidence ties to it, either its `Agent-Run:` trailer naming the
+    /// link's Run (`primary_run_id`) or its PR being the one the link
+    /// names. That commit must have a full OID, be the only one across all
+    /// PR records that starts with the abbreviation, and the abbreviation
+    /// must have at least [`ABBREVIATED_LINK_MIN`] hexadecimal digits. Any
+    /// other abbreviated link stays unresolved, with
     /// [`ABBREVIATED_LINK_UNRESOLVED`] unless it already holds a reason.
+    ///
+    /// Records are never rewritten. In the cache a resolved link takes the
+    /// full OID it abbreviates, so it counts once with a full link of the
+    /// same commit in the same Run, which it joins. Different commits are
+    /// never joined, even when they landed as one.
     ///
     /// It needs every PR record at once, so it runs when the repository is
     /// loaded, after them; [`Self::apply_pr_sync`] matches full OIDs only.
@@ -2311,51 +2318,74 @@ impl TelemetryDb {
         let mappings: Vec<_> = records
             .iter()
             .flat_map(|record| {
-                record.commit_mappings.iter().map(|m| {
-                    (
-                        m.original_oid.to_ascii_lowercase(),
-                        record.pr_number as i64,
-                        m,
-                    )
-                })
+                record
+                    .commit_mappings
+                    .iter()
+                    .filter(|m| crate::commit_oid::is_full_oid(&m.original_oid))
+                    .map(|m| (record.pr_number as i64, m))
             })
             .collect();
+        let fail = |err: rusqlite::Error| format!("回填缩写提交关联失败: {err}");
         for (run_id, original_oid, linked_pr) in links {
             if !may_abbreviate(&original_oid) {
                 continue;
             }
             let prefix = original_oid.to_ascii_lowercase();
-            let mut found = mappings
-                .iter()
-                .filter(|(oid, ..)| oid.len() > prefix.len() && oid.starts_with(&prefix))
-                .map(|&(_, pr, m)| (pr, m));
-            let unique = match (found.next(), found.next()) {
-                (Some(only), None) if prefix.len() >= ABBREVIATED_LINK_MIN => Some(only),
+            let mut found = mappings.iter().filter(|(_, m)| {
+                m.original_oid.len() > prefix.len() && m.original_oid.starts_with(&prefix)
+            });
+            let resolved = match (found.next(), found.next()) {
+                (Some(&(pr, mapping)), None) if prefix.len() >= ABBREVIATED_LINK_MIN => {
+                    let attributed = mapping.primary_run_id.as_deref() == Some(run_id.as_str());
+                    let named = linked_pr == Some(pr);
+                    ((attributed || named) && linked_pr.is_none_or(|linked| linked == pr))
+                        .then_some((pr, mapping))
+                }
                 _ => None,
-            }
-            .filter(|(pr, _)| linked_pr.is_none_or(|linked| linked == *pr));
-            let updated = match unique {
-                Some((pr, mapping)) => conn.execute(
+            };
+            let Some((pr, mapping)) = resolved else {
+                // Forty digits that abbreviate nothing are a full SHA-1 OID.
+                if prefix.len() != crate::commit_oid::SHA1_HEX {
+                    conn.execute(
+                        "UPDATE commit_links SET unresolved_reason = ?3
+                         WHERE run_id = ?1 AND original_oid = ?2 AND unresolved_reason IS NULL",
+                        params![run_id, original_oid, ABBREVIATED_LINK_UNRESOLVED],
+                    )
+                    .map_err(fail)?;
+                }
+                continue;
+            };
+            let joined = conn
+                .query_row(
+                    "SELECT 1 FROM commit_links WHERE run_id = ?1 AND original_oid = ?2",
+                    params![run_id, mapping.original_oid],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(fail)?
+                .is_some();
+            if joined {
+                // The full link of the same commit already stands for it.
+                conn.execute(
+                    "DELETE FROM commit_links WHERE run_id = ?1 AND original_oid = ?2",
+                    params![run_id, original_oid],
+                )
+            } else {
+                conn.execute(
                     "UPDATE commit_links
-                     SET main_oid = ?3, pr_number = ?4, unresolved_reason = ?5
+                     SET original_oid = ?3, main_oid = ?4, pr_number = ?5, unresolved_reason = ?6
                      WHERE run_id = ?1 AND original_oid = ?2",
                     params![
                         run_id,
                         original_oid,
+                        mapping.original_oid,
                         mapping.main_oid,
                         pr,
                         mapping.unresolved_reason
                     ],
-                ),
-                // Forty digits that abbreviate nothing are a full SHA-1 OID.
-                None if prefix.len() == crate::commit_oid::SHA1_HEX => continue,
-                None => conn.execute(
-                    "UPDATE commit_links SET unresolved_reason = ?3
-                     WHERE run_id = ?1 AND original_oid = ?2 AND unresolved_reason IS NULL",
-                    params![run_id, original_oid, ABBREVIATED_LINK_UNRESOLVED],
-                ),
-            };
-            updated.map_err(|err| format!("回填缩写提交关联失败: {err}"))?;
+                )
+            }
+            .map_err(fail)?;
         }
         Ok(())
     }
