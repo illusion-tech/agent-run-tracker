@@ -48,6 +48,23 @@ impl Lang {
                 hint
             }
             "run_without_work_item" => self.text("missing-work-item"),
+            "uncollected_tail_not_partial" => self.text("uncollected-tail-not-partial"),
+            "uncollected_tail_unrecorded" => {
+                msg!(self, "uncollected-tail-unrecorded", run = fields.next()?)
+            }
+            "uncollected_tail_nothing_pending" => {
+                msg!(
+                    self,
+                    "uncollected-tail-nothing-pending",
+                    run = fields.next()?
+                )
+            }
+            "uncollected_tail_not_tail" => msg!(
+                self,
+                "uncollected-tail-not-tail",
+                run = fields.next()?,
+                n = fields.next()?
+            ),
             "invalid_model_call" => msg!(
                 self,
                 "invalid-model-call",

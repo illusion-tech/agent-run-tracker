@@ -378,7 +378,13 @@ impl Text {
         self.lines.join("\n")
     }
 
-    fn coverage(&mut self, complete: usize, total: usize, failed: usize, uncertain: Option<bool>) {
+    fn coverage(
+        &mut self,
+        (complete, lower_bound): (usize, Option<usize>),
+        total: usize,
+        failed: usize,
+        uncertain: Option<bool>,
+    ) {
         if total == 0 {
             self.row(
                 "Coverage",
@@ -395,24 +401,35 @@ impl Text {
             } else {
                 count
             };
-            self.row(
-                "Coverage",
-                msg!(
+            let text = match lower_bound {
+                Some(bound) if bound > 0 => msg!(
+                    self.lang,
+                    "complete-lower-bound",
+                    n = self.number(complete),
+                    total = self.quantity(total, "run"),
+                    bound = self.number(bound),
+                    failures = count
+                ),
+                _ => msg!(
                     self.lang,
                     "complete",
                     n = self.number(complete),
                     total = self.quantity(total, "run"),
                     failures = count
                 ),
-            );
+            };
+            self.row("Coverage", text);
         } else {
             let extra = match uncertain {
                 Some(flag) => format!("uncertain={flag}"),
                 None => format!("failed_or_cancelled={failed}"),
             };
+            let bound = lower_bound
+                .map(|bound| format!(" lower_bound_runs={bound}"))
+                .unwrap_or_default();
             self.row(
                 "Coverage",
-                format!("complete_runs={complete}/{total} {extra}"),
+                format!("complete_runs={complete}/{total}{bound} {extra}"),
             );
         }
     }
@@ -503,7 +520,7 @@ impl Text {
             );
         }
         self.coverage(
-            s.complete_runs,
+            (s.complete_runs, Some(s.lower_bound_runs)),
             s.total_runs,
             s.failed_or_cancelled_runs,
             None,
@@ -536,6 +553,7 @@ impl Text {
 
     pub(super) fn doctor(mut self, d: &DoctorReport) -> String {
         let gaps = d.completeness_gaps.len();
+        let lower_bound = d.lower_bound_runs.len();
         let commits = d.unresolved_commits.len();
         let prs = d.missing_rework_rounds.len();
         let models = d.unregistered_models.len();
@@ -558,7 +576,7 @@ impl Text {
             + usize::from(incomplete_usage > 0);
         if self.pretty {
             self.title("DOCTOR", self.quantity(total, "item"));
-            for (name, n) in [
+            for (key, n) in [
                 ("Coverage gaps", gaps),
                 ("Unresolved commits", commits),
                 ("Missing rework rounds", prs),
@@ -566,12 +584,19 @@ impl Text {
                 ("Unpriced models", unpriced_models),
             ] {
                 let count = self.number(n);
-                let name = padded(&self.label(name), 26, false);
+                let name = padded(&self.label(key), 26, false);
                 self.lines.push(if n > 0 {
                     self.paint(WARN, format!("! {name}{count}"))
                 } else {
                     format!("· {name}0")
                 });
+                if key == "Coverage gaps" {
+                    // Lower bounds alone need no action: counted apart, never
+                    // as an item.
+                    let name = padded(&self.label("Lower bound only"), 26, false);
+                    self.lines
+                        .push(format!("· {name}{}", self.number(lower_bound)));
+                }
             }
             for (name, n) in [
                 ("Missing timestamp", missing_ts),
@@ -604,7 +629,7 @@ impl Text {
             self.row(
                 "Doctor",
                 format!(
-                    "items={total} coverage={gaps} unresolved={commits} missing_rework={prs} unregistered={models} unpriced_models={unpriced_models} unpriced_missing_ts={missing_ts} unpriced_before_pricelist={before_pl} unpriced_missing_rate={missing_rate} unpriced_incomplete_usage={incomplete_usage} registry_version={} pricelist_version={pl}",
+                    "items={total} coverage={gaps} lower_bound={lower_bound} unresolved={commits} missing_rework={prs} unregistered={models} unpriced_models={unpriced_models} unpriced_missing_ts={missing_ts} unpriced_before_pricelist={before_pl} unpriced_missing_rate={missing_rate} unpriced_incomplete_usage={incomplete_usage} registry_version={} pricelist_version={pl}",
                     field(&d.registry_version)
                 ),
             );

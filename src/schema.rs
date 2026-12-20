@@ -120,6 +120,7 @@ pub(crate) fn has_declared_usage_gap(gap_reason: Option<&str>) -> bool {
                     | "unsupported_harness_adapter"
                     | "otel_delivery_unconfirmed"
                     | "interrupted_usage"
+                    | crate::pending_state::UNCOLLECTED_TAIL
             )
         })
     })

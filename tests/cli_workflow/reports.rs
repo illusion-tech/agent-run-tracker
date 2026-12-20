@@ -238,7 +238,7 @@ fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
     }
     let (j, c, p) = views(&d, "doctor");
     assert_eq!(j["completeness_gaps"].as_array().unwrap().len(), 99);
-    assert!(c.contains("items=100 coverage=99 unresolved=1"));
+    assert!(c.contains("items=100 coverage=99 lower_bound=0 unresolved=1"));
     for text in [&c, &p] {
         assert!(text.contains(rare) && text.contains(IMPL));
         assert!(text.contains("2/99") && text.contains("--json"));

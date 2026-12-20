@@ -189,6 +189,7 @@ fn one_run_level_reading_never_turns_into_one_request_or_a_latency() {
 fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
     let mut d = DoctorReport {
         completeness_gaps: vec![],
+        lower_bound_runs: vec![],
         unresolved_commits: vec![],
         missing_rework_rounds: vec![],
         unregistered_models: vec![],

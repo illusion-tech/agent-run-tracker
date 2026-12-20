@@ -95,4 +95,9 @@ coverage only if every file and range has reported zero since its last
 nonzero count. If any still reports pending records, for example because the
 session has moved on to the next task before a reply was written, end the
 run with the `missing_response_records` gap shown there and collect the
-range later.
+range later. When the only pending records are the request that runs the
+import in this session, every such report shows `pending_tail_only: true`:
+end with `uncollected_tail` instead, as shown there. Set `--until-ms` to
+when the Run's work stops, never to the moment of the import: a bound before
+the import leaves out the requests after it with no pending count to show
+it.

@@ -387,3 +387,131 @@ fn a_bad_compaction_fails_before_writes_and_localizes_only_safe_details() {
     assert!(errors.windows(2).all(|pair| pair[0] == pair[1]));
     assert_eq!(fs::read(log).unwrap(), before);
 }
+
+/// A Run that imports its own session leaves the request that runs the import
+/// pending. `run end` accepts `uncollected_tail` only while everything the
+/// last imports left pending is the tail of its file, and doctor counts such
+/// a Run apart from the gaps.
+#[test]
+fn uncollected_tail_is_checked_against_the_recorded_imports() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let done = [
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+    ];
+    let mut lines = done.to_vec();
+    lines.push(api("B-req", "2026-12-08T10:00:02.000Z"));
+    let file = cli.write(&lines);
+    let tail = cli.json(&["ingest", "claude-code", "--file", &file]);
+    assert_eq!(
+        (&tail["pending_requests"], &tail["pending_tail_only"]),
+        (&json!(1), &json!(true))
+    );
+    let end = |completeness: &str, reason: &str| {
+        cli.art(&[
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+            "--completeness",
+            completeness,
+            "--gap-reason",
+            reason,
+        ])
+    };
+    // Only with partial.
+    let refused = end("complete", "uncollected_tail");
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("uncollected_tail_not_partial"));
+    // A range that leaves B's tool pending while C follows it is no tail.
+    let mut with_tool: Value =
+        serde_json::from_str(&reply("B", "B-req", "2026-12-08T10:00:03.000Z")).unwrap();
+    with_tool["message"]["content"] = json!([{"type": "tool_use", "id": "U", "name": "Read",
+                                             "input": {}}]);
+    let mut grown = lines.clone();
+    grown.push(with_tool.to_string());
+    grown.push(progress("2026-12-08T10:00:03.500Z"));
+    grown.push(api("C-req", "2026-12-08T10:00:04.000Z"));
+    grown.push(reply("C", "C-req", "2026-12-08T10:00:05.000Z"));
+    grown.push(progress("2026-12-08T10:00:06.000Z"));
+    let middle = cli.write(&grown);
+    let early = cli.json(&[
+        "ingest",
+        "claude-code",
+        "--file",
+        &middle,
+        "--until-ms",
+        &(T + 3_000).to_string(),
+    ]);
+    assert_eq!(
+        (&early["pending_tools"], &early["pending_tail_only"]),
+        (&json!(1), &json!(false))
+    );
+    let refused = end("partial", "uncollected_tail");
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("uncollected_tail_not_tail"));
+    // Importing that range again once B's tool has its result clears it;
+    // the whole file still holds the tail.
+    let mut result = record("user", "U-r", "2026-12-08T10:00:06.500Z");
+    result["message"] =
+        json!({"content": [{"type": "tool_result", "tool_use_id": "U", "content": "x"}]});
+    grown.push(result.to_string());
+    let later = cli.write(&grown);
+    let again = cli.json(&[
+        "ingest",
+        "claude-code",
+        "--file",
+        &later,
+        "--until-ms",
+        &(T + 3_000).to_string(),
+    ]);
+    assert_eq!(again["pending_requests"], json!(0));
+    let ended = end("partial", "uncollected_tail");
+    assert!(ended.status.success(), "{ended:?}");
+    // The record is gone with the Run, and doctor counts the Run apart.
+    let doctor = cli.json(&["report", "doctor"]);
+    let ids = |key: &str| -> Vec<String> {
+        doctor[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|gap| gap["run_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids("lower_bound_runs"), vec![run.clone()]);
+    assert!(ids("completeness_gaps").is_empty());
+    let summary = cli.json(&["report", "summary"]);
+    assert_eq!(summary["lower_bound_runs"], json!(1));
+}
+
+/// Without a recorded import, or when nothing is pending, the reason is
+/// refused.
+#[test]
+fn uncollected_tail_needs_a_pending_tail() {
+    let cli = Cli::new();
+    cli.start();
+    let end = || {
+        cli.art(&[
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+            "--completeness",
+            "partial",
+            "--gap-reason",
+            "uncollected_tail",
+        ])
+    };
+    let unrecorded = end();
+    assert!(String::from_utf8_lossy(&unrecorded.stderr).contains("uncollected_tail_unrecorded"));
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+    ]);
+    cli.json(&["ingest", "claude-code", "--file", &file]);
+    let nothing = end();
+    assert!(String::from_utf8_lossy(&nothing.stderr).contains("uncollected_tail_nothing_pending"));
+}
