@@ -21,6 +21,16 @@ are described on their GitHub Release pages.
   lowercase (`abbreviated_oid_outside_repository`), and anything other than
   4 to 64 hexadecimal digits fails with `invalid_oid`. A refused `--oid`
   writes nothing; the default, `HEAD`, is unchanged.
+- **Recorded abbreviations resolve through PR records** (#155). Links that
+  an earlier release recorded with an abbreviated OID are not rewritten.
+  When the cache loads the repository, such a link takes the `main_oid`,
+  PR and unresolved reason of the one commit of all PR records whose
+  longer OID starts with it, when the abbreviation has at least 7
+  hexadecimal digits and the link names no other PR. Doctor lists any
+  other abbreviated link with the reason `abbreviated_oid: no single commit
+  of the synced PRs starts with it`, where it used to give none. Until the
+  pinned release of a data repository moves past this one, its
+  `link-commit` still records `--oid` as given.
 - **Uncollected tail** (#134). A Run that imports its own Claude Code
   session ends while the request that runs the import is still in flight.
   Preview and import now report `pending_tail_only`, true when everything

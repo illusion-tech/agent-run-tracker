@@ -357,6 +357,24 @@ pub struct TelemetryDb {
 
 /// SQLite cache layout version, tied to the run event schema.
 const CACHE_SCHEMA_VERSION: u32 = 27;
+
+/// The fewest hexadecimal digits by which the cache resolves an abbreviated
+/// commit link: Git's shortest default abbreviation.
+pub const ABBREVIATED_LINK_MIN: usize = 7;
+/// The reason the cache gives an abbreviated commit link that no single
+/// commit of the PR records resolves.
+pub const ABBREVIATED_LINK_UNRESOLVED: &str =
+    "abbreviated_oid: no single commit of the synced PRs starts with it";
+
+/// Whether a recorded `original_oid` may abbreviate a longer one:
+/// hexadecimal and shorter than a full SHA-256 name. Forty digits are a full
+/// SHA-1 name or an abbreviated SHA-256 one; only a longer OID that starts
+/// with them tells which.
+fn may_abbreviate(oid: &str) -> bool {
+    (1..crate::commit_oid::SHA256_HEX).contains(&oid.len())
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -2259,6 +2277,89 @@ impl TelemetryDb {
         Ok(())
     }
 
+    /// Resolve commit links recorded with an abbreviated OID, as `run
+    /// link-commit` wrote them before it expanded `--oid`, from the PR
+    /// records of the repository. Records are never rewritten: the cache
+    /// reads such a link as the one commit of all PR records whose longer
+    /// OID starts with it, when the abbreviation has at least
+    /// [`ABBREVIATED_LINK_MIN`] hexadecimal digits and the link names no
+    /// other PR. Any other abbreviated link stays unresolved, with
+    /// [`ABBREVIATED_LINK_UNRESOLVED`] unless it already holds a reason.
+    ///
+    /// It needs every PR record at once, so it runs when the repository is
+    /// loaded, after them; [`Self::apply_pr_sync`] matches full OIDs only.
+    fn resolve_abbreviated_links(
+        conn: &Connection,
+        records: &[PrSyncRecord],
+    ) -> Result<(), String> {
+        let links = conn
+            .prepare(
+                "SELECT run_id, original_oid, pr_number FROM commit_links
+                 WHERE main_oid IS NULL ORDER BY run_id, original_oid",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|err| format!("查询缩写提交关联失败: {err}"))?;
+        let mappings: Vec<_> = records
+            .iter()
+            .flat_map(|record| {
+                record.commit_mappings.iter().map(|m| {
+                    (
+                        m.original_oid.to_ascii_lowercase(),
+                        record.pr_number as i64,
+                        m,
+                    )
+                })
+            })
+            .collect();
+        for (run_id, original_oid, linked_pr) in links {
+            if !may_abbreviate(&original_oid) {
+                continue;
+            }
+            let prefix = original_oid.to_ascii_lowercase();
+            let mut found = mappings
+                .iter()
+                .filter(|(oid, ..)| oid.len() > prefix.len() && oid.starts_with(&prefix))
+                .map(|&(_, pr, m)| (pr, m));
+            let unique = match (found.next(), found.next()) {
+                (Some(only), None) if prefix.len() >= ABBREVIATED_LINK_MIN => Some(only),
+                _ => None,
+            }
+            .filter(|(pr, _)| linked_pr.is_none_or(|linked| linked == *pr));
+            let updated = match unique {
+                Some((pr, mapping)) => conn.execute(
+                    "UPDATE commit_links
+                     SET main_oid = ?3, pr_number = ?4, unresolved_reason = ?5
+                     WHERE run_id = ?1 AND original_oid = ?2",
+                    params![
+                        run_id,
+                        original_oid,
+                        mapping.main_oid,
+                        pr,
+                        mapping.unresolved_reason
+                    ],
+                ),
+                // Forty digits that abbreviate nothing are a full SHA-1 OID.
+                None if prefix.len() == crate::commit_oid::SHA1_HEX => continue,
+                None => conn.execute(
+                    "UPDATE commit_links SET unresolved_reason = ?3
+                     WHERE run_id = ?1 AND original_oid = ?2 AND unresolved_reason IS NULL",
+                    params![run_id, original_oid, ABBREVIATED_LINK_UNRESOLVED],
+                ),
+            };
+            updated.map_err(|err| format!("回填缩写提交关联失败: {err}"))?;
+        }
+        Ok(())
+    }
+
     pub fn commit_link_main_oid(
         &self,
         run_id: &str,
@@ -2452,6 +2553,7 @@ impl TelemetryDb {
 
         let mut errors = Vec::new();
         let mut linked = Vec::new();
+        let mut prs = Vec::new();
         for file in sources.records {
             let text = fs::read_to_string(&file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -2465,7 +2567,10 @@ impl TelemetryDb {
                 continue;
             }
             match parse_pr_source(&mut layout, &file, &text) {
-                Ok(rec) if rec.repo == key => Self::index_pr(&self.conn, &rec)?,
+                Ok(rec) if rec.repo == key => {
+                    Self::index_pr(&self.conn, &rec)?;
+                    prs.push(rec);
+                }
                 // 仓库根目录也可能是上层仓库的编号区间。
                 Ok(_) => {}
                 Err(err) => errors.push(err),
@@ -2478,6 +2583,7 @@ impl TelemetryDb {
 ",
             ));
         }
+        Self::resolve_abbreviated_links(&self.conn, &prs)?;
         for (file, text) in linked {
             self.index_links(&mut layout, repos, &key, &file, text.as_bytes())
                 .map_err(str::to_owned)?;
