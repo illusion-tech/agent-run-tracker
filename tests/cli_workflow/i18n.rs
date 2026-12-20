@@ -316,11 +316,21 @@ fn malformed_arguments_and_runtime_failures_preserve_json_and_exit_codes() {
 /// descriptor refers to the same file. A hard link opens no descriptor, so no
 /// child can inherit one. Linking fails across filesystems; there the binary
 /// is copied, and [`output_retry`] covers the race.
+///
+/// A file already at the destination fails the test instead of being copied
+/// over: it may be a leftover link to the binary itself, which the copy would
+/// truncate.
 fn place_binary(dir: &Path) -> PathBuf {
     let art = Path::new(super::art_bin());
     let exe = dir.join(art.file_name().unwrap());
-    if std::fs::hard_link(art, &exe).is_err() {
-        std::fs::copy(art, &exe).unwrap();
+    match std::fs::hard_link(art, &exe) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            panic!("{} already exists: {err}", exe.display())
+        }
+        Err(_) => {
+            std::fs::copy(art, &exe).unwrap();
+        }
     }
     exe
 }
