@@ -1948,32 +1948,20 @@ fn handle_run(
                 gap_reason,
                 known_wait_ms,
             };
-            let target = match &run {
-                Some(id) => Some(id.clone()),
-                None => load_active_run(cwd)
-                    .map_err(CliError::Runtime)?
-                    .map(|active| active.run_id),
-            };
-            let git_dir = agent_run_tracker::config::current_git_dir(cwd).ok();
-            if let (Some(id), Some(git_dir)) = (&target, &git_dir) {
-                check_pending_at_end(git_dir, id, &outcome, cli)?;
-            } else if pending_state::names_uncollected_tail(outcome.gap_reason.as_deref()) {
-                return Err(CliError::Validation(format!(
-                    "本工作树没有导入 Run `{}` 的记录，无法核对 uncollected_tail (uncollected_tail_unrecorded)",
-                    target.as_deref().unwrap_or("-")
-                )));
+            // The arguments alone decide this, before any Run is resolved.
+            if pending_state::names_uncollected_tail(outcome.gap_reason.as_deref())
+                && outcome.completeness != Completeness::Partial
+            {
+                return Err(CliError::Validation(
+                    "uncollected_tail 只能与 --completeness partial 一起声明 (uncollected_tail_not_partial)"
+                        .to_owned(),
+                ));
             }
             if let Some(id) = run {
-                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)?;
+                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)
             } else {
-                run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))?;
+                run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
             }
-            if let (Some(id), Some(git_dir)) = (&target, &git_dir)
-                && let Err(err) = pending_state::remove(git_dir, id)
-            {
-                eprintln!("{}", msg!(cli.lang, "notice", notice = err));
-            }
-            Ok(())
         }
 
         RunCommand::Restore {
@@ -2328,6 +2316,9 @@ fn print_mcode_pending(lang: Lang, pending: &mcode::Pending) {
 fn print_pending(lang: Lang, pending: &TranscriptPending) {
     lang.field("pending-requests", 17, pending.pending_requests);
     lang.field("pending-tools", 17, pending.pending_tools);
+    if pending.tail_only {
+        lang.field("pending-tail-only", 17, lang.text("pending-tail-yes"));
+    }
 }
 
 fn print_otel_diagnostics(lang: Lang, diag: &claude_otlp::Diagnostics) {
@@ -2413,74 +2404,89 @@ struct SourceLog<'a> {
     selection: Selection,
 }
 
-/// Check a Run's declared outcome against what the imports of this worktree
-/// left pending (`pending_state`): `uncollected_tail` needs everything
-/// pending to be the tail of its file, and a Run ended as complete while
-/// something is still pending gets a warning.
+/// Check a new end of a Run against what the imports of this worktree left
+/// pending (`pending_state`), under the Run's file lock and the lock of its
+/// record. Units known to be pending, or selections whose counts were never
+/// confirmed, rule out `complete` and need `missing_response_records`;
+/// `uncollected_tail` needs everything pending to be the tail of its file,
+/// and brings `missing_response_records` with it, which releases that do not
+/// know the tail read as missing usage.
 fn check_pending_at_end(
-    git_dir: &Path,
+    git_dir: Option<&Path>,
     run_id: &str,
-    outcome: &run_end::Outcome,
-    cli: &GlobalOpts,
-) -> Result<(), CliError> {
-    let imports = pending_state::load(git_dir, run_id).map_err(CliError::Runtime)?;
-    if !pending_state::names_uncollected_tail(outcome.gap_reason.as_deref()) {
-        let pending = imports.iter().filter(|import| import.has_pending()).count();
-        if outcome.completeness == Completeness::Complete && pending > 0 && !cli.quiet {
-            eprintln!(
-                "{}",
-                msg!(cli.lang, "pending-at-end", run = run_id, n = pending)
-            );
+    mut outcome: run_end::Outcome,
+) -> Result<run_end::Outcome, CliError> {
+    let imports = match git_dir {
+        Some(dir) => pending_state::load(dir, run_id).map_err(CliError::Runtime)?,
+        None => Vec::new(),
+    };
+    let reasons = outcome.gap_reason.as_deref();
+    let missing = pending_state::names(reasons, pending_state::MISSING_RESPONSE_RECORDS);
+    if pending_state::names_uncollected_tail(reasons) {
+        match pending_state::TailCheck::of(&imports) {
+            pending_state::TailCheck::Tail => {}
+            pending_state::TailCheck::Unrecorded => {
+                return Err(CliError::Validation(format!(
+                    "本工作树没有导入 Run `{run_id}` 的记录，无法核对 uncollected_tail (uncollected_tail_unrecorded)"
+                )));
+            }
+            pending_state::TailCheck::Unconfirmed(n) => {
+                return Err(CliError::Validation(format!(
+                    "Run `{run_id}` 有 `{n}` 个文件或区间的未完成记录未经确认或已过时，请重新导入这些区间后再核对 uncollected_tail (uncollected_tail_unconfirmed)"
+                )));
+            }
+            pending_state::TailCheck::NothingPending => {
+                return Err(CliError::Validation(format!(
+                    "Run `{run_id}` 最近一次导入的各文件与区间都没有未完成项，不必声明 uncollected_tail (uncollected_tail_nothing_pending)"
+                )));
+            }
+            pending_state::TailCheck::NotTail(n) => {
+                return Err(CliError::Validation(format!(
+                    "Run `{run_id}` 有 `{n}` 个文件或区间的未完成项不只属于其末条请求，请改为声明 missing_response_records (uncollected_tail_not_tail)"
+                )));
+            }
         }
-        return Ok(());
+        if !missing {
+            outcome.gap_reason = Some(match reasons {
+                Some(declared) => format!("{},{declared}", pending_state::MISSING_RESPONSE_RECORDS),
+                None => pending_state::MISSING_RESPONSE_RECORDS.to_owned(),
+            });
+        }
+        return Ok(outcome);
     }
-    if outcome.completeness != Completeness::Partial {
-        return Err(CliError::Validation(
-            "uncollected_tail 只能与 --completeness partial 一起声明 (uncollected_tail_not_partial)"
-                .to_owned(),
-        ));
+    let open = imports.iter().filter(|import| import.open()).count();
+    if open > 0 && (outcome.completeness == Completeness::Complete || !missing) {
+        return Err(CliError::Validation(format!(
+            "Run `{run_id}` 最近一次导入在 `{open}` 个文件或区间留有未完成项或未经确认的记录：请在这些单位写完后重新导入，或以 --completeness partial --gap-reason missing_response_records 结束；只剩会话末段时用 uncollected_tail (pending_units_at_end)"
+        )));
     }
-    match pending_state::TailCheck::of(&imports) {
-        pending_state::TailCheck::Tail => Ok(()),
-        pending_state::TailCheck::Unrecorded => Err(CliError::Validation(format!(
-            "本工作树没有导入 Run `{run_id}` 的记录，无法核对 uncollected_tail (uncollected_tail_unrecorded)"
-        ))),
-        pending_state::TailCheck::NothingPending => Err(CliError::Validation(format!(
-            "Run `{run_id}` 最近一次导入的各文件与区间都没有未完成项，不必声明 uncollected_tail (uncollected_tail_nothing_pending)"
-        ))),
-        pending_state::TailCheck::NotTail(n) => Err(CliError::Validation(format!(
-            "Run `{run_id}` 有 `{n}` 个文件或区间的未完成项不只属于其末条请求，请改为声明 missing_response_records (uncollected_tail_not_tail)"
-        ))),
+    Ok(outcome)
+}
+
+/// The file and range of an import, as its pending record names them
+/// (`pending_state`).
+fn pending_selection(adapter: &str, log: &SourceLog<'_>) -> pending_state::Selection {
+    let file = fs::canonicalize(log.file).unwrap_or_else(|_| log.file.to_path_buf());
+    pending_state::Selection {
+        adapter: adapter.to_owned(),
+        file: file.to_string_lossy().into_owned(),
+        since_ms: log.selection.since_ms,
+        until_ms: log.selection.until_ms,
     }
 }
 
-/// Record what this import left pending, so that `art run end` can check a
-/// declared `uncollected_tail` (`pending_state`). Outside a Git working tree
-/// there is nowhere to keep it.
-fn record_pending(
-    cwd: &Path,
-    run_id: &str,
-    adapter: &str,
-    log: &SourceLog<'_>,
-    pending: &TranscriptPending,
-) -> Result<(), String> {
-    let Ok(git_dir) = agent_run_tracker::config::current_git_dir(cwd) else {
-        return Ok(());
-    };
-    let file = fs::canonicalize(log.file).unwrap_or_else(|_| log.file.to_path_buf());
-    pending_state::record(
-        &git_dir,
-        run_id,
-        pending_state::ImportPending {
-            adapter: adapter.to_owned(),
-            file: file.to_string_lossy().into_owned(),
-            since_ms: log.selection.since_ms,
-            until_ms: log.selection.until_ms,
-            pending_requests: pending.pending_requests,
-            pending_tools: pending.pending_tools,
-            tail_only: pending.tail_only,
-        },
-    )
+/// SHA-256 of the content an import read, in hex.
+fn content_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// Whether a Run file already holds its end.
+fn run_has_ended(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|record| record["event_type"] == "run_ended")
+    })
 }
 
 /// What a source read from a log: its events and what it reports beside them.
@@ -2499,6 +2505,8 @@ struct SourceOutput {
     /// The parsed Copilot OTel file, kept so a later batch can be rebuilt with
     /// the key scheme the session already registered.
     copilot_parsed: Option<copilot_otel::Parsed>,
+    /// SHA-256 of the content read, for a reader that reports pending units.
+    content_digest: Option<String>,
 }
 
 impl CliAdapterKind {
@@ -2562,6 +2570,7 @@ fn read_source(
             })
         }
         CliAdapterKind::ClaudeCode => {
+            let text = read()?;
             let parsed = claude_code::parse_claude_code_range(
                 run_id,
                 producer_id,
@@ -2571,22 +2580,24 @@ fn read_source(
                     until_ms: selection.until_ms,
                     finalize: selection.finalize,
                 },
-                &read()?,
+                &text,
             )
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
                 preview: parsed.preview,
                 events: parsed.events,
                 pending: Some(parsed.pending),
+                content_digest: Some(content_digest(&text)),
                 ..SourceOutput::default()
             })
         }
         CliAdapterKind::ClaudeCodeOtel => {
+            let text = read()?;
             let parsed = claude_otlp::parse(
                 run_id,
                 producer_id,
                 log.source_anchor,
-                &read()?,
+                &text,
                 &claude_otlp::OtlpFilter {
                     since_ms: selection.since_ms,
                     until_ms: selection.until_ms,
@@ -2599,6 +2610,7 @@ fn read_source(
                 events: parsed.events,
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
+                content_digest: Some(content_digest(&text)),
                 ..SourceOutput::default()
             })
         }
@@ -2776,6 +2788,7 @@ fn ingest_log_inner(
         copilot_session: _,
         copilot_parsed,
         preview: _,
+        content_digest,
     } = read_source(
         &log,
         run_id,
@@ -2786,8 +2799,19 @@ fn ingest_log_inner(
         session,
     )?;
     let filter = log.selection.desktop();
+    // What this import leaves pending is recorded for `art run end` in two
+    // steps around the commit (`pending_state`), and only for a Run that has
+    // not ended: a later collection of an ended Run keeps no local record.
+    let evidence = match (&pending, &content_digest) {
+        (Some(_), Some(digest)) => agent_run_tracker::config::current_git_dir(cwd)
+            .ok()
+            .map(|dir| (dir, pending_selection(name, &log), digest.clone())),
+        _ => None,
+    };
+    let ended = std::cell::Cell::new(false);
     let stats = target.append_with(
         |txn| {
+            ended.set(run_has_ended(txn.contents()));
             if log.adapter == CliAdapterKind::CopilotOtel
                 && let Some(anchor) = events
                     .iter()
@@ -2836,11 +2860,27 @@ fn ingest_log_inner(
             if should_persist_producer {
                 persist_producer_id(run_id, name, log.file, &effective_producer_id)?;
             }
+            if let Some((dir, selection, digest)) = &evidence
+                && !ended.get()
+            {
+                pending_state::begin(dir, run_id, selection, digest)?;
+            }
             Ok(())
         },
     )?;
-    if let Some(pending) = &pending
-        && let Err(err) = record_pending(cwd, run_id, name, &log, pending)
+    if let (Some((dir, selection, digest)), Some(pending)) = (&evidence, &pending)
+        && !ended.get()
+        && let Err(err) = pending_state::confirm(
+            dir,
+            run_id,
+            selection,
+            digest,
+            (
+                pending.pending_requests,
+                pending.pending_tools,
+                pending.tail_only,
+            ),
+        )
     {
         eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
     }
@@ -4071,6 +4111,7 @@ fn handle_ingest(
                 copilot_otel,
                 copilot_session,
                 copilot_parsed: _,
+                content_digest: _,
             } = read_source(
                 &log,
                 &run,

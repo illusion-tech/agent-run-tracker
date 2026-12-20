@@ -59,6 +59,18 @@ impl Lang {
                     run = fields.next()?
                 )
             }
+            "uncollected_tail_unconfirmed" => msg!(
+                self,
+                "uncollected-tail-unconfirmed",
+                run = fields.next()?,
+                n = fields.next()?
+            ),
+            "pending_units_at_end" => msg!(
+                self,
+                "pending-units-at-end",
+                run = fields.next()?,
+                n = fields.next()?
+            ),
             "uncollected_tail_not_tail" => msg!(
                 self,
                 "uncollected-tail-not-tail",

@@ -11,22 +11,33 @@ are described on their GitHub Release pages.
   session ends while the request that runs the import is still in flight.
   Preview and import now report `pending_tail_only`, true when everything
   pending belongs to the last request of the file, and an import into a
-  Run records what it left pending for each file and range in the Git
-  directory of its worktree (`<git-dir>/art/pending/`, never published,
-  removed when the Run ends). Such a Run ends with
-  `--completeness partial --gap-reason uncollected_tail`, which
-  `art run end` checks against those records: it refuses the reason
-  without `partial`, without a recorded import, when nothing is pending, or
-  when anything pending is not the tail of its file. Ending a Run as
-  `complete` while a record still holds pending units prints a warning.
-  The reason leaves the exact totals unknown, as `missing_response_records`
-  does. No record format changes: the reason is an ordinary gap reason.
+  Run that has not ended records what it left pending for each file and
+  range in the Git directory of its worktree (`<git-dir>/art/pending/`,
+  never published, removed when the Run ends or its pointer is cleared),
+  confirmed only after the import commits and bound to the content it read.
+  A record that cannot be marked before the commit stops the import. Such a
+  Run ends with `--completeness partial --gap-reason uncollected_tail`,
+  which `art run end` checks against those records while the Run's file is
+  locked: it refuses the reason without `partial`, without a recorded
+  import, while a record is unconfirmed or was read at an earlier content
+  of its file, when nothing is pending, or when anything pending is not the
+  tail of its file. `run_ended` records it as
+  `missing_response_records,uncollected_tail`, so a release that does not
+  know the tail, such as 0.8.0, still leaves the exact totals unknown.
+- **Pending units refuse a complete end** (#134). `art run end` now refuses,
+  with exit code `2`, to end a Run while the records of its worktree hold
+  pending units or an unconfirmed record, unless it ends as `partial` with
+  `missing_response_records` (`pending_units_at_end`). It used to end the
+  Run with no warning. A gap reason of `uncollected_tail` without
+  `partial` is refused before any Run is resolved.
 - **Lower bounds apart from gaps** (#134). `art report doctor` lists in
   `lower_bound_runs`, apart from `completeness_gaps`, the Runs that miss
   nothing but lower bounds: ended as `complete`, or as `partial` with a
   reason, and with no reason in their effective coverage other than
   `transcript_unrecorded_calls`, `otel_delivery_unconfirmed` or
-  `uncollected_tail`. Every Claude Code transcript Run without another gap
+  `uncollected_tail` with its `missing_response_records`, read as recorded:
+  `art run restore` copies a declared reason unchecked. Every Claude Code
+  transcript Run without another gap
   moves there. They count as no doctor item; `--compact` adds
   `lower_bound=<N>` to the doctor row, and `art report summary` adds
   `lower_bound_runs`. Scripts that read every partial Run from

@@ -4,9 +4,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use agent_run_tracker::config::{ActiveRun, ActiveRunLock, UserConfig, load_active_run};
+use agent_run_tracker::config::{
+    ActiveRun, ActiveRunLock, UserConfig, current_git_dir, load_active_run,
+};
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::validate_year_month;
+use agent_run_tracker::pending_state;
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -162,12 +165,11 @@ pub(super) fn explicit(
         .filter(|a| a.run_id == target.id);
     finish(
         cli,
-        &target.root,
-        &target.repo,
-        &target.month,
+        (&target.root, &target.repo, &target.month),
         &target.id,
         Some(outcome),
         Pointer::Keep(active.as_ref()),
+        current_git_dir(cwd).ok().as_deref(),
     )
 }
 
@@ -205,23 +207,24 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
     let root = active_data_root(cwd, cli, &active, ActiveWrite::Finish)?;
     finish(
         cli,
-        &root,
-        &active.repo,
-        &month,
+        (&root, &active.repo, &month),
         id,
         outcome,
         Pointer::Clear(&tree, &active),
+        current_git_dir(cwd).ok().as_deref(),
     )
 }
 
+/// Write or verify the end of a Run under its file lock. `git_dir` is the
+/// worktree whose pending records (`pending_state`) a new end is checked
+/// against; the records of the Run are removed once it has ended.
 fn finish(
     cli: &GlobalOpts,
-    root: &Path,
-    repo: &str,
-    month: &str,
+    (root, repo, month): (&Path, &str, &str),
     id: &str,
     outcome: Option<Outcome>,
     pointer: Pointer<'_>,
+    git_dir: Option<&Path>,
 ) -> Result<(), CliError> {
     let data = DataRepo::new(root);
     let mut txn = data.begin(
@@ -238,6 +241,16 @@ fn finish(
     }
     let (started_at_ms, saved) = recorded_lifecycle(&txn, id, &pointer)?;
     let already_ended = saved.is_some();
+    // The Run file lock keeps imports of this Run out until the end is
+    // written; the record lock keeps out a late confirmation of an import
+    // that committed before it.
+    let records = match git_dir {
+        Some(dir) if pending_state::exists(dir, id).map_err(CliError::Validation)? => Some((
+            dir,
+            pending_state::lock(dir, id).map_err(CliError::Runtime)?,
+        )),
+        _ => None,
+    };
     let terminal = match saved {
         Some(saved) => {
             if matches!(pointer, Pointer::Keep(_)) {
@@ -261,6 +274,7 @@ fn finish(
                     |lang| msg!(lang, "missing-end", id = id),
                 )
             })?;
+            let outcome = super::check_pending_at_end(git_dir, id, outcome)?;
             let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
             txn.stage(&[event])?;
             terminal
@@ -312,6 +326,11 @@ fn finish(
         tree.clear(active).map_err(|err| cli.error_message(format!(
             "{id} 已有 run_ended，但{err}。核对 art run status 并修复后，用 art run clear-ended {id} 清理"
         ),|lang|msg!(lang,"failed-clear",id=id,reason=lang.diagnostic(&err))))?;
+    }
+    if let Some((dir, _lock)) = &records
+        && let Err(err) = pending_state::remove(dir, id)
+    {
+        eprintln!("{}", msg!(cli.lang, "notice", notice = err));
     }
     terminal.report(cli, id, &path, already_ended);
     Ok(())

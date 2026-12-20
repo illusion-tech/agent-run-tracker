@@ -1,11 +1,19 @@
 //! What the last import of each file and range left pending, per Run.
 //!
-//! An import that reports pending units records them in the Git directory of
-//! the worktree that ran it (`<git-dir>/art/pending/<run_id>.json`), keyed by
-//! reader, file and range, so that `art run end` can check a declared
-//! [`UNCOLLECTED_TAIL`] against what ART saw instead of what the caller
-//! states. The file holds a local path and is never published; ending the
-//! Run removes it.
+//! An import into a Run that has not ended records, in the Git directory of
+//! the worktree that ran it (`<git-dir>/art/pending/<run_id>.json`), what it
+//! left pending for its reader, file and range, so that `art run end` checks
+//! the declared outcome against what ART saw instead of what the caller
+//! states. The record holds a local path and is never published; ending the
+//! Run, or clearing its pointer, removes it.
+//!
+//! The record follows the Run's data in two steps. Before the import commits,
+//! [`begin`] marks its selection unconfirmed; after the commit, [`confirm`]
+//! stores the counts. A failure in between leaves the selection unconfirmed,
+//! which `art run end` never takes as evidence. Each selection also keeps the
+//! digest of the file content it was read from: reading the file at another
+//! content marks every other selection of that file stale until it is
+//! imported again, since what was the tail may no longer be.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -19,18 +27,44 @@ use crate::run_id::validate_run_id;
 /// The gap reason of a Run whose only uncollected units are the tail of its
 /// session: in every file and range imported into it, everything the last
 /// import left pending belongs to the last request of the file, such as the
-/// request that ran the import in its own session.
+/// request that ran the import in its own session. It qualifies
+/// [`MISSING_RESPONSE_RECORDS`], which is always recorded with it.
 pub const UNCOLLECTED_TAIL: &str = "uncollected_tail";
 
-/// What one import of one file and range left pending.
+/// The gap reason of a Run that ended with pending units.
+pub const MISSING_RESPONSE_RECORDS: &str = "missing_response_records";
+
+/// One file and range of one reader.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportPending {
+pub struct Selection {
     /// The reader, as `art ingest` names it.
     pub adapter: String,
     /// The file, as the import resolved it on this machine.
     pub file: String,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
+}
+
+/// Whether a recorded selection is evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    /// The import committed and its counts are stored.
+    Confirmed,
+    /// The import began and its counts were never stored.
+    Unconfirmed,
+    /// A later import read the same file at another content.
+    Stale,
+}
+
+/// What one import of one selection left pending.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportPending {
+    #[serde(flatten)]
+    pub selection: Selection,
+    /// SHA-256 of the file content the import read.
+    pub snapshot: String,
+    pub evidence: Evidence,
     pub pending_requests: usize,
     pub pending_tools: usize,
     /// Whether everything pending belongs to the last request of the file.
@@ -38,16 +72,16 @@ pub struct ImportPending {
 }
 
 impl ImportPending {
-    fn same_selection(&self, other: &Self) -> bool {
-        self.adapter == other.adapter
-            && self.file == other.file
-            && self.since_ms == other.since_ms
-            && self.until_ms == other.until_ms
-    }
-
     #[must_use]
     pub const fn has_pending(&self) -> bool {
         self.pending_requests > 0 || self.pending_tools > 0
+    }
+
+    /// Whether the selection may hold uncollected units: it has pending
+    /// units, or no confirmed counts.
+    #[must_use]
+    pub fn open(&self) -> bool {
+        self.evidence != Evidence::Confirmed || self.has_pending()
     }
 }
 
@@ -56,16 +90,18 @@ struct State {
     imports: Vec<ImportPending>,
 }
 
-/// What the recorded imports of a Run say about [`UNCOLLECTED_TAIL`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the recorded imports of a Run say about its pending units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TailCheck {
     /// This worktree recorded no import into the Run.
     Unrecorded,
-    /// No recorded import left anything pending.
+    /// This many selections are unconfirmed or stale.
+    Unconfirmed(usize),
+    /// No selection left anything pending.
     NothingPending,
     /// Everything pending is the tail of its file.
     Tail,
-    /// This many files or ranges left pending units outside the tail.
+    /// This many selections left pending units outside the tail.
     NotTail(usize),
 }
 
@@ -74,6 +110,13 @@ impl TailCheck {
     pub fn of(imports: &[ImportPending]) -> Self {
         if imports.is_empty() {
             return Self::Unrecorded;
+        }
+        let unconfirmed = imports
+            .iter()
+            .filter(|import| import.evidence != Evidence::Confirmed)
+            .count();
+        if unconfirmed > 0 {
+            return Self::Unconfirmed(unconfirmed);
         }
         let pending = imports.iter().filter(|import| import.has_pending());
         let outside = pending.clone().filter(|import| !import.tail_only).count();
@@ -87,68 +130,140 @@ impl TailCheck {
     }
 }
 
+/// Whether a gap reason list names `reason`.
+#[must_use]
+pub fn names(gap_reason: Option<&str>, reason: &str) -> bool {
+    gap_reason.is_some_and(|reasons| reasons.split(',').any(|known| known.trim() == reason))
+}
+
 /// Whether a gap reason list names [`UNCOLLECTED_TAIL`].
 #[must_use]
 pub fn names_uncollected_tail(gap_reason: Option<&str>) -> bool {
-    gap_reason.is_some_and(|reasons| {
-        reasons
-            .split(',')
-            .any(|reason| reason.trim() == UNCOLLECTED_TAIL)
-    })
+    names(gap_reason, UNCOLLECTED_TAIL)
+}
+
+fn dir(git_dir: &Path) -> PathBuf {
+    git_dir.join("art").join("pending")
 }
 
 fn path(git_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
     validate_run_id(run_id)?;
-    Ok(git_dir
-        .join("art")
-        .join("pending")
-        .join(format!("{run_id}.json")))
+    Ok(dir(git_dir).join(format!("{run_id}.json")))
 }
 
-fn lock_path(git_dir: &Path) -> PathBuf {
-    git_dir.join("art").join("pending").join(".lock")
+/// The lock of a Run's record, held while the record is read and changed.
+///
+/// # Errors
+/// Returns an invalid Run ID, or a lock that another writer holds.
+pub fn lock(git_dir: &Path, run_id: &str) -> Result<SingleWriterLock, String> {
+    validate_run_id(run_id)?;
+    SingleWriterLock::acquire(&dir(git_dir).join(format!("{run_id}.lock")))
 }
 
-fn read(path: &Path) -> Result<State, String> {
+fn read(path: &Path) -> Result<Option<State>, String> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
+            .map(Some)
             .map_err(|err| format!("读取未完成记录 {} 失败: {err}", path.display())),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(State::default()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("读取未完成记录 {} 失败: {err}", path.display())),
     }
 }
 
+fn write(path: &Path, state: &State) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(state)
+        .map_err(|err| format!("序列化未完成记录失败: {err}"))?;
+    write_bytes_atomic(path, format!("{text}\n").as_bytes())
+}
+
 /// The recorded imports of a Run, in the order they were first recorded.
+/// Take [`lock`] first when the answer decides a write.
 ///
 /// # Errors
 /// Returns an invalid Run ID, or a record that cannot be read.
 pub fn load(git_dir: &Path, run_id: &str) -> Result<Vec<ImportPending>, String> {
-    Ok(read(&path(git_dir, run_id)?)?.imports)
+    Ok(read(&path(git_dir, run_id)?)?.unwrap_or_default().imports)
 }
 
-/// Record what an import left pending, replacing the earlier record of the
-/// same reader, file and range.
+/// Before an import commits: mark its selection unconfirmed at `snapshot`,
+/// and every other selection of the same reader and file read at another
+/// content stale.
 ///
 /// # Errors
-/// Returns an invalid Run ID, a held lock or a failed write.
-pub fn record(git_dir: &Path, run_id: &str, import: ImportPending) -> Result<(), String> {
+/// Returns an invalid Run ID, a held lock or a failed write; the import must
+/// not commit then.
+pub fn begin(
+    git_dir: &Path,
+    run_id: &str,
+    selection: &Selection,
+    snapshot: &str,
+) -> Result<(), String> {
     let target = path(git_dir, run_id)?;
-    let _lock = SingleWriterLock::acquire(&lock_path(git_dir))?;
-    let mut state = read(&target)?;
+    let _lock = lock(git_dir, run_id)?;
+    let mut state = read(&target)?.unwrap_or_default();
+    for known in &mut state.imports {
+        if known.selection.adapter == selection.adapter
+            && known.selection.file == selection.file
+            && known.selection != *selection
+            && known.snapshot != snapshot
+        {
+            known.evidence = Evidence::Stale;
+        }
+    }
+    let marker = ImportPending {
+        selection: selection.clone(),
+        snapshot: snapshot.to_owned(),
+        evidence: Evidence::Unconfirmed,
+        pending_requests: 0,
+        pending_tools: 0,
+        tail_only: false,
+    };
     match state
         .imports
         .iter_mut()
-        .find(|known| known.same_selection(&import))
+        .find(|known| known.selection == *selection)
     {
-        Some(known) => *known = import,
-        None => state.imports.push(import),
+        Some(known) => *known = marker,
+        None => state.imports.push(marker),
     }
-    let text = serde_json::to_string_pretty(&state)
-        .map_err(|err| format!("序列化未完成记录失败: {err}"))?;
-    write_bytes_atomic(&target, format!("{text}\n").as_bytes())
+    write(&target, &state)
 }
 
-/// Remove the records of a Run that has ended.
+/// After an import commits: store its counts, when [`begin`] marked its
+/// selection at the same `snapshot` and nothing has removed the record
+/// since, such as the end of the Run. Returns whether it stored them.
+///
+/// # Errors
+/// Returns an invalid Run ID, a held lock or a failed write; the selection
+/// stays unconfirmed then.
+pub fn confirm(
+    git_dir: &Path,
+    run_id: &str,
+    selection: &Selection,
+    snapshot: &str,
+    (pending_requests, pending_tools, tail_only): (usize, usize, bool),
+) -> Result<bool, String> {
+    let target = path(git_dir, run_id)?;
+    let _lock = lock(git_dir, run_id)?;
+    let Some(mut state) = read(&target)? else {
+        return Ok(false);
+    };
+    let Some(known) = state.imports.iter_mut().find(|known| {
+        known.selection == *selection
+            && known.snapshot == snapshot
+            && known.evidence == Evidence::Unconfirmed
+    }) else {
+        return Ok(false);
+    };
+    known.evidence = Evidence::Confirmed;
+    known.pending_requests = pending_requests;
+    known.pending_tools = pending_tools;
+    known.tail_only = tail_only;
+    write(&target, &state)?;
+    Ok(true)
+}
+
+/// Remove the record of a Run. Take [`lock`] first.
 ///
 /// # Errors
 /// Returns an invalid Run ID or a file that cannot be removed.
@@ -161,9 +276,28 @@ pub fn remove(git_dir: &Path, run_id: &str) -> Result<(), String> {
     }
 }
 
+/// Whether this worktree holds a record of the Run, without taking its lock.
+///
+/// # Errors
+/// Returns an invalid Run ID.
+pub fn exists(git_dir: &Path, run_id: &str) -> Result<bool, String> {
+    Ok(path(git_dir, run_id)?.exists())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RUN: &str = "run_01ma8ffy0asf7nsv8z70f0tjcz";
+
+    fn selection(file: &str, until: Option<i64>) -> Selection {
+        Selection {
+            adapter: "claude-code".into(),
+            file: file.into(),
+            since_ms: Some(1),
+            until_ms: until,
+        }
+    }
 
     fn import(
         file: &str,
@@ -172,14 +306,17 @@ mod tests {
         tail: bool,
     ) -> ImportPending {
         ImportPending {
-            adapter: "claude-code".into(),
-            file: file.into(),
-            since_ms: Some(1),
-            until_ms: until,
+            selection: selection(file, until),
+            snapshot: "s".into(),
+            evidence: Evidence::Confirmed,
             pending_requests: pending.0,
             pending_tools: pending.1,
             tail_only: tail,
         }
+    }
+
+    fn git_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("art-pending-{name}-{}", std::process::id()))
     }
 
     #[test]
@@ -194,37 +331,85 @@ mod tests {
         let side = import("b", None, (0, 0), false);
         assert_eq!(TailCheck::of(&[tail.clone(), side]), TailCheck::Tail);
         let middle = import("a", Some(5), (0, 1), false);
-        assert_eq!(TailCheck::of(&[tail, middle]), TailCheck::NotTail(1));
-    }
-
-    #[test]
-    fn a_later_import_of_the_same_selection_replaces_the_record() {
-        let git_dir = std::env::temp_dir().join(format!("art-pending-{}", std::process::id()));
-        let run = "run_01ma8ffy0asf7nsv8z70f0tjcz";
-        record(&git_dir, run, import("a", None, (1, 0), false)).unwrap();
-        record(&git_dir, run, import("a", Some(9), (0, 1), true)).unwrap();
-        record(&git_dir, run, import("a", None, (0, 0), false)).unwrap();
-        let saved = load(&git_dir, run).unwrap();
         assert_eq!(
-            saved,
-            vec![
-                import("a", None, (0, 0), false),
-                import("a", Some(9), (0, 1), true)
-            ]
+            TailCheck::of(&[tail.clone(), middle]),
+            TailCheck::NotTail(1)
         );
-        remove(&git_dir, run).unwrap();
-        assert!(load(&git_dir, run).unwrap().is_empty());
-        remove(&git_dir, run).unwrap();
-        let _ = fs::remove_dir_all(&git_dir);
+        let mut stale = done;
+        stale.evidence = Evidence::Stale;
+        assert_eq!(TailCheck::of(&[tail, stale]), TailCheck::Unconfirmed(1));
     }
 
     #[test]
-    fn only_the_reason_itself_names_the_tail() {
+    fn only_a_confirmed_selection_is_evidence() {
+        let dir = git_dir("confirm");
+        let whole = selection("a", None);
+        begin(&dir, RUN, &whole, "s1").unwrap();
+        // A failure after the commit leaves the selection unconfirmed.
+        assert_eq!(
+            TailCheck::of(&load(&dir, RUN).unwrap()),
+            TailCheck::Unconfirmed(1)
+        );
+        // The counts of another snapshot do not confirm it.
+        assert!(!confirm(&dir, RUN, &whole, "s0", (1, 0, true)).unwrap());
+        assert!(confirm(&dir, RUN, &whole, "s1", (1, 0, true)).unwrap());
+        assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
+        // Once the record is removed, a late confirmation writes nothing.
+        remove(&dir, RUN).unwrap();
+        assert!(!confirm(&dir, RUN, &whole, "s1", (1, 0, true)).unwrap());
+        assert!(!exists(&dir, RUN).unwrap());
+        remove(&dir, RUN).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_content_of_the_file_makes_other_ranges_stale() {
+        let dir = git_dir("stale");
+        let whole = selection("a", None);
+        let early = selection("a", Some(9));
+        let other = selection("b", None);
+        for (sel, snapshot) in [(&whole, "s1"), (&other, "t1")] {
+            begin(&dir, RUN, sel, snapshot).unwrap();
+            confirm(&dir, RUN, sel, snapshot, (1, 0, true)).unwrap();
+        }
+        // The file grew: the early range reads it at s2.
+        begin(&dir, RUN, &early, "s2").unwrap();
+        confirm(&dir, RUN, &early, "s2", (0, 0, false)).unwrap();
+        let evidence = |sel: &Selection| {
+            load(&dir, RUN)
+                .unwrap()
+                .into_iter()
+                .find(|known| known.selection == *sel)
+                .unwrap()
+                .evidence
+        };
+        assert_eq!(evidence(&whole), Evidence::Stale);
+        assert_eq!(evidence(&other), Evidence::Confirmed);
+        assert_eq!(
+            TailCheck::of(&load(&dir, RUN).unwrap()),
+            TailCheck::Unconfirmed(1)
+        );
+        // Importing the whole range again at s2 confirms it; the early range
+        // read the same content and stays.
+        begin(&dir, RUN, &whole, "s2").unwrap();
+        confirm(&dir, RUN, &whole, "s2", (1, 0, true)).unwrap();
+        assert_eq!(evidence(&early), Evidence::Confirmed);
+        assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
+        remove(&dir, RUN).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_reason_itself_is_named() {
         assert!(names_uncollected_tail(Some("uncollected_tail")));
         assert!(names_uncollected_tail(Some(
-            "missing_usage, uncollected_tail"
+            "missing_response_records, uncollected_tail"
         )));
         assert!(!names_uncollected_tail(Some("uncollected_tail_x")));
         assert!(!names_uncollected_tail(None));
+        assert!(names(
+            Some("uncollected_tail,missing_response_records"),
+            MISSING_RESPONSE_RECORDS
+        ));
     }
 }

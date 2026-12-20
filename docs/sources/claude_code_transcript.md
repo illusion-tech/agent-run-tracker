@@ -281,19 +281,25 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   state. The declaration stays after the units are published: a transcript
   Run's totals are lower bounds in any case (`transcript_unrecorded_calls`).
   A Run that ends with no pending unit needs no declaration, even when its
-  range selected nothing.
+  range selected nothing. `art run end` refuses any other end while the
+  records of the worktree hold pending units
+  ([`art run end`](../cli-design.md)).
 - **The tail of the session**: a Run that imports its own session ends
   while the request that runs the import is still in flight. Preview and
   import report `pending_tail_only: true` when everything pending in the
   selection belongs to the last unit of the file, the one whose start no
   other unit of the file follows; a compaction call's unit starts at its
   `sent` record. The import records its counts and this flag for the file
-  and range in the worktree that ran it. When the last import of every
-  file and range of the Run reports either nothing pending or only the
+  and range in the worktree that ran it, with the digest of the content it
+  read. When the last import of every file and range of the Run, each at
+  the file's current content, reports either nothing pending or only the
   tail, and at least one reports the tail, the Run ends with
   `--completeness partial --gap-reason uncollected_tail` instead of
   `missing_response_records`, and `art run end` refuses the reason
-  otherwise ([`art run end`](../cli-design.md)). The requests the Run
+  otherwise ([`art run end`](../cli-design.md)). What was the tail of an
+  earlier content may sit in the middle of a later one, so a range read at
+  an earlier content counts only once it is imported again. `run_ended`
+  records the reason beside `missing_response_records`. The requests the Run
   makes after the import, up to its end, are not collected either; the
   reason covers them, which is why it names the tail and not one request.
   Like `missing_response_records` it leaves the exact totals unknown, but
@@ -364,10 +370,13 @@ Acceptance for range import:
 - A is complete and B, the last unit of the file, is in flight: preview
   and import report one pending request with `pending_tail_only: true`, and
   the Run ends as `uncollected_tail`; `art report doctor` lists it in
-  `lower_bound_runs`. A range that stops before C leaves B's tool pending
-  with `pending_tail_only: false`, and the reason is refused until that
-  range is imported again with nothing pending. Pending units in two
-  requests are no tail.
+  `lower_bound_runs`. After the file grows with C, a range that stops
+  before C leaves B's tool pending with `pending_tail_only: false`; the
+  reason is refused while the whole-file record holds the earlier content,
+  and again once the whole file, imported again, shows B's tool in the
+  middle, until both ranges are imported again with only the tail pending.
+  Pending units in two requests are no tail, and pending units in the
+  middle refuse `complete`.
 - A continued session's file whose carried block states zero output
   beside its reasoning: a whole import fails with `contradicted_usage`,
   and a range that starts at the file's own first prompt imports its own
