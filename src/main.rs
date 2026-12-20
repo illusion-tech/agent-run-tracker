@@ -2750,9 +2750,12 @@ fn read_source(
                 &text,
             )
             .map_err(CliError::Validation)?;
+            // The coverage proofs go with the records the import publishes.
+            let mut events = parsed.events;
+            events.extend(parsed.coverage);
             Ok(SourceOutput {
                 preview: parsed.preview,
-                events: parsed.events,
+                events,
                 pending: Some(parsed.pending),
                 content_digest: Some(content_digest(&text)),
                 content_len: Some(text.len() as u64),

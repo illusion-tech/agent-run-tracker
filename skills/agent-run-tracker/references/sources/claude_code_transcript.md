@@ -15,7 +15,10 @@ For `art ingest claude-code`, check these files under the authorized
   only on 2.1.337 or earlier had no such file. Check for it explicitly.
 
 Before sharing compaction records, upgrade the data repository's readers
-and validator to a version that supports them.
+and validator to a version that supports them. The same holds for the
+coverage proof (`transcript_coverage`) that every import of these files
+writes beside its records: an import that only leaves units pending still
+writes one and reports it in `events_written`.
 
 Choose either these files or OTel for a session. Keep inclusive millisecond
 bounds when a session spans Runs. Even with the compaction log, transcript

@@ -126,6 +126,22 @@ const COPILOT_FIELD_EVIDENCE_KEYS: &[&str] = &[
 
 const COPILOT_FIELD_EVIDENCE_VALUE_KEYS: &[&str] = &["kind", "lower_bound", "exact", "value"];
 
+/// A transcript coverage proof: counts and digests only.
+const TRANSCRIPT_COVERAGE_KEYS: &[&str] = &[
+    "file",
+    "sdk_requests",
+    "answered_requests",
+    "unanswered_attempts",
+    "launched_agents",
+    "boundary_segments",
+    "unrooted_boundaries",
+    "engine_min",
+    "engine_max",
+    "agent",
+    "compaction_segments",
+    "provenance",
+];
+
 const TASK_LINKED_KEYS: &[&str] = &["task_id"];
 
 const COMMIT_LINKED_KEYS: &[&str] = &[
@@ -246,6 +262,7 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         Some("copilot_unit_ownership") => COPILOT_UNIT_OWNERSHIP_KEYS,
         Some("copilot_call_alias") => COPILOT_CALL_ALIAS_KEYS,
         Some("copilot_field_evidence") => COPILOT_FIELD_EVIDENCE_KEYS,
+        Some("transcript_coverage") => TRANSCRIPT_COVERAGE_KEYS,
         Some(other) => {
             violations.push(format!("未知的 event_type `{other}`"));
             &[]

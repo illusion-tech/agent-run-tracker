@@ -190,6 +190,9 @@ pub enum TranscriptRecord {
     CompactAttempt(String),
     /// A tool call, by its native `tool_use` ID.
     Tool(String),
+    /// What one import into `run` proves about the range of one transcript
+    /// file, by the digest of its content (`cov_`).
+    Coverage { run: String, digest: String },
 }
 
 /// A record of Claude Code OTel log events, by native ID.
@@ -457,7 +460,10 @@ impl RecordKey {
     /// Run tree (`docs/architecture.md` section 6.5).
     pub fn names_request(&self) -> bool {
         match self {
-            Self::ClaudeTranscript(record) => !matches!(record, TranscriptRecord::Tool(_)),
+            Self::ClaudeTranscript(record) => !matches!(
+                record,
+                TranscriptRecord::Tool(_) | TranscriptRecord::Coverage { .. }
+            ),
             Self::ClaudeOtlp(record) => !matches!(record, OtlpRecord::Tool(_)),
             Self::CodexDesktop { record, .. } => matches!(
                 record,
@@ -526,6 +532,9 @@ impl RecordKey {
                 TranscriptRecord::CompactRequest(id) => vec!["compact_req".into(), escape(id)],
                 TranscriptRecord::CompactAttempt(id) => vec!["compact_attempt".into(), escape(id)],
                 TranscriptRecord::Tool(id) => vec!["tool".into(), escape(id)],
+                TranscriptRecord::Coverage { run, digest } => {
+                    vec!["coverage".into(), run.clone(), digest.clone()]
+                }
             },
             Self::ClaudeOtlp(record) => {
                 let (kind, id) = match record {
@@ -685,10 +694,16 @@ impl RecordKey {
                 ["compact_req", id] => TranscriptRecord::CompactRequest(unescape(id)?),
                 ["compact_attempt", id] => TranscriptRecord::CompactAttempt(unescape(id)?),
                 ["tool", id] => TranscriptRecord::Tool(unescape(id)?),
+                ["coverage", run, digest] if is_digest("cov_", digest) => {
+                    TranscriptRecord::Coverage {
+                        run: run_segment(run)?,
+                        digest: (*digest).to_owned(),
+                    }
+                }
                 _ => {
                     return Err(grammar(
                         value,
-                        "msg:<id> | attempt:<id> | compact_req:<id> | compact_attempt:<id> | tool:<id>",
+                        "msg:<id> | attempt:<id> | compact_req:<id> | compact_attempt:<id> | tool:<id> | coverage:<run>:<cov_>",
                     ));
                 }
             }),
@@ -992,6 +1007,10 @@ mod tests {
             RecordKey::ClaudeTranscript(TranscriptRecord::CompactRequest("req:1%".into())),
             RecordKey::ClaudeTranscript(TranscriptRecord::CompactAttempt("req:1%".into())),
             RecordKey::ClaudeTranscript(TranscriptRecord::Tool("toolu_1".into())),
+            RecordKey::ClaudeTranscript(TranscriptRecord::Coverage {
+                run: run.clone(),
+                digest: format!("cov_{}", "a".repeat(32)),
+            }),
             RecordKey::ClaudeOtlp(OtlpRecord::Request("req_1:%".into())),
             RecordKey::ClaudeOtlp(OtlpRecord::ClientRequest("c-1".into())),
             RecordKey::ClaudeOtlp(OtlpRecord::Error("c-2".into())),

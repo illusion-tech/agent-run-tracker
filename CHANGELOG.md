@@ -49,6 +49,23 @@ are described on their GitHub Release pages.
   OIDs in lowercase; records keep the case they were written in. Until
   the pinned release of a data repository moves past this one, its
   `link-commit` still records `--oid` as given.
+- **Transcript coverage proofs** (#145). Each `art ingest claude-code`
+  import now writes, beside the records it publishes, one
+  `transcript_coverage` record for each session of the file: counts and
+  digests only, never usage, prompts or native IDs. For the main
+  transcript it states the range's `sdk` requests, how many a message
+  answers, the unanswered attempts it published, digests of the subagents
+  that requests in the range launched, the segment root of each
+  compaction boundary in the range, and the engine versions it saw; for a
+  subagent file, the digest of its ID; for the compaction log, the
+  segment roots of its answered calls. Its identity names the Run and the
+  digest of its content, so importing the same content again writes
+  nothing, and `events_written` counts it, so an import that only leaves
+  units pending now reports one record written. This is a schema change:
+  `art validate` of earlier releases rejects the new event type, so a
+  data repository moves its pinned release to this one before it
+  publishes a Run that holds one. The definition of a Run's usage, Agent
+  work calls only, is in `docs/architecture.md` section 3.6.
 - **Uncollected tail** (#134). A Run that imports its own Claude Code
   session ends while the request that runs the import is still in flight.
   Preview and import now report `pending_tail_only`, true when everything

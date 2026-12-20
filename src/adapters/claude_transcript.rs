@@ -16,6 +16,7 @@
 //!   并报告选中而尚未发布的请求与工具。
 
 mod compact;
+mod coverage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -24,14 +25,22 @@ use serde_json::Value;
 use super::{AnchorResolver, parse_rfc3339_to_epoch_ms};
 use crate::identity::{CLAUDE_TRANSCRIPT, PublicAnchor, RecordKey, TranscriptRecord};
 use crate::schema::{
-    Completeness, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload, MetricMode,
-    MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
+    Completeness, CoverageProof, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload,
+    MetricMode, MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
+    coverage_proof_digest,
 };
 
 pub const SOURCE_NAME: &str = CLAUDE_TRANSCRIPT;
 pub const ADAPTER_VERSION: &str = "claude-code-transcript-0.1";
 /// The oldest Claude Code engine this source supports.
 pub const MIN_ENGINE: (u64, u64, u64) = (2, 1, 335);
+/// Coverage proofs carry their own adapter version: a record kind that
+/// readers before it do not know.
+pub const COVERAGE_ADAPTER_VERSION: &str = "claude-code-transcript-0.3";
+/// The oldest engine on which a measurement showed the transcript to hold
+/// every Agent work call (`docs/sources/claude_code_transcript.md`,
+/// coverage). A Run's coverage proofs count only from it.
+pub const VERIFIED_ENGINE: (u64, u64, u64) = (2, 1, 352);
 
 /// Which requests an import selects, and whether the file has stopped
 /// growing.
@@ -134,6 +143,10 @@ pub struct Parsed {
     /// message. A request without an `api-request` record has no
     /// `started_at_ms`, so this is the only place its start is kept.
     pub starts: HashMap<String, i64>,
+    /// One coverage proof for each session the file names: what the import
+    /// read, written with the records it publishes. Kept apart from
+    /// `events`, which are the usage records.
+    pub coverage: Vec<EventEnvelope>,
 }
 
 /// Whether a record has the transcript envelope: a `user` or `assistant`
@@ -668,6 +681,7 @@ pub fn parse_with_filter(
             units.pending(messages.get(&tool.message).map_or(tool.position, unit_of));
         }
     }
+    let mut segments = BTreeMap::new();
     compact::collect(
         &ctx,
         lines,
@@ -676,7 +690,25 @@ pub fn parse_with_filter(
         &mut preview,
         &mut out,
         (&mut pending, &mut units),
+        &mut segments,
     )?;
+    let compaction = lines.iter().any(|(_, record)| compact::is_call(record));
+    let selected_messages: HashSet<&str> = selected.keys().copied().collect();
+    let coverage = coverage::proofs(&coverage::Input {
+        records: &records,
+        anchors: &anchors,
+        filter,
+        messages: &messages,
+        attempts: &attempts,
+        tools: &tools,
+        selected: &selected_messages,
+        answered: &answered,
+        passed: &passed,
+        compactions: compaction.then_some(&segments),
+    })?
+    .into_iter()
+    .map(|(anchor, proof)| ctx.coverage(&anchor, proof))
+    .collect();
     pending.tail_only = units.tail_only();
     out.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -694,6 +726,7 @@ pub fn parse_with_filter(
         events: out.into_iter().map(|(_, event)| event).collect(),
         pending,
         starts,
+        coverage,
     })
 }
 
@@ -755,6 +788,31 @@ impl Context<'_> {
             },
             gap_reason: (!gaps.is_empty()).then(|| gaps.join(",")),
             adapter_version: version.to_owned(),
+        }
+    }
+
+    /// The coverage proof of one session of the file.
+    fn coverage(&self, anchor: &PublicAnchor, proof: CoverageProof) -> EventEnvelope {
+        let digest = coverage_proof_digest(self.run_id, anchor.as_str(), &proof);
+        let key = RecordKey::ClaudeTranscript(TranscriptRecord::Coverage {
+            run: self.run_id.to_owned(),
+            digest,
+        });
+        EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: key.encode(),
+            native_event_id: None,
+            run_id: self.run_id.to_owned(),
+            recorded_at_ms: None,
+            payload: EventPayload::TranscriptCoverage {
+                proof,
+                provenance: self.provenance(
+                    COVERAGE_ADAPTER_VERSION,
+                    Some(anchor),
+                    MetricScope::RunSelf,
+                    &[],
+                ),
+            },
         }
     }
 

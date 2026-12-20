@@ -136,12 +136,13 @@ fn an_ended_run_is_collected_again_by_run_while_another_is_active() {
         "--until-ms",
         &early,
     ]);
+    // Each import writes its coverage proof beside the records it publishes.
     assert_eq!(
         (
             first["events_written"].clone(),
             first["pending_requests"].clone()
         ),
-        (json!(0), json!(1))
+        (json!(1), json!(1))
     );
     cli.json(&[
         "run",
@@ -169,7 +170,7 @@ fn an_ended_run_is_collected_again_by_run_while_another_is_active() {
         "--since-ms",
         &late,
     ]);
-    assert_eq!(b["events_written"], 1);
+    assert_eq!(b["events_written"], 2);
     let before = fs::read(&b_file).unwrap();
     let again = cli.json(&[
         "ingest",
@@ -181,6 +182,8 @@ fn an_ended_run_is_collected_again_by_run_while_another_is_active() {
         "--until-ms",
         &early,
     ]);
+    // The request alone is new: its attempt names no query source, so the
+    // proof states what the first import's proof stated and is skipped.
     assert_eq!(
         (
             again["events_written"].clone(),
@@ -217,12 +220,13 @@ fn preview_and_import_agree_on_a_range() {
         (json!(0), json!(1), json!(0))
     );
     let import = cli.json(&[&["ingest", "claude-code"][..], &range].concat());
+    // Only the coverage proof: the request is pending.
     assert_eq!(
         (
             import["events_written"].clone(),
             import["pending_requests"].clone()
         ),
-        (json!(0), json!(1))
+        (json!(1), json!(1))
     );
     // A bound after every record selects nothing.
     let after = (T + 3_600_000).to_string();

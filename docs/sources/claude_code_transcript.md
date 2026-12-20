@@ -1,6 +1,7 @@
 # `claude_code_transcript` (`src/adapters/claude_transcript.rs`, `adapter_version = "claude-code-transcript-0.1"`)
 
-The [compaction log](#compaction-calls) uses `claude-code-transcript-0.2`.
+The [compaction log](#compaction-calls) uses `claude-code-transcript-0.2`,
+and [coverage proofs](#coverage-proof) use `claude-code-transcript-0.3`.
 
 Claude Code is imported from its session transcript, described below. The OTel
 logs that Claude Code exports are a source of their own
@@ -173,10 +174,14 @@ declares.
   (architecture section 6.2). Records that an earlier version wrote from the
   same file as stream-json are retired (the start of this page), never merged.
 - **Coverage**: the transcript does not record every API call of the
-  process, so the usage it yields for a Run is a lower bound. A Run with
-  transcript requests has the coverage gap `transcript_unrecorded_calls`:
-  each request keeps its exact usage and latency, while the Run's exact
-  totals and its request count stay unknown.
+  process. What it leaves out are the harness's auxiliary calls, which are
+  no part of a Run's usage (architecture section 3.6,
+  [Measured coverage](#measured-coverage)), but a Run's records do not show
+  by themselves that nothing else is missing. A Run with transcript
+  requests has the coverage gap `transcript_unrecorded_calls`: each
+  request keeps its exact usage and latency, while the Run's exact totals
+  and its request count stay unknown. Each import writes a
+  [coverage proof](#coverage-proof) for reports to decide this.
 - **Ranges**: see [Range import](#range-import) below.
 
 ## Compaction calls
@@ -232,6 +237,109 @@ unverified. The transcript reader still supports engines from 2.1.335.
   (`invalid_model_call`) and missing or ambiguous parent links
   (`unpaired_model_call`) fail before any write. The diagnostic gives a
   byte offset without echoing the payload.
+
+## Coverage proof
+
+Each import of a transcript file writes, beside the records it publishes,
+one `transcript_coverage` record for each session the file names: what
+the import read in the range it selected, in counts and digests only. A
+proof states no usage. It carries `adapter_version =
+"claude-code-transcript-0.3"`, the session's anchor, `scope = run_self`
+and no gap. The import judges from the records which file it read:
+
+- **Compaction log**: a file with [compaction calls](#compaction-calls),
+  `file = compaction`. `compaction_segments` holds, for each answered call
+  that the range selects by its `sent` time, the root of the segment it
+  summarized: the `first` of the first entry of `sent.from.runs` that
+  names no `agentId`. A call without it adds nothing.
+- **Subagent file**: every `user` and `assistant` record is a sidechain
+  record that names one `agentId`, `file = subagent`. `agent` is that ID.
+- **Main transcript**: any other file, `file = main`, with:
+  - `sdk_requests`, the `api-request` records with `querySource = sdk` that
+    the range selects, and `answered_requests`, those of them that a
+    message answers;
+  - `unanswered_attempts`, the unanswered attempts that the import
+    publishes in the range (Unanswered attempts above);
+  - `launched_agents`, the subagents that requests in the range launched:
+    the `agentId` that `toolUseResult` names on a tool result of a tool
+    whose message the range selects;
+  - `boundary_segments`, for each `system` record with `subtype =
+    compact_boundary` that the range selects by its `timestamp` (one
+    without a time counts in every range), the root of the segment it
+    closes: the latest earlier record of its session that starts a
+    segment, a `user` record or a boundary with a null `parentUuid`;
+    `unrooted_boundaries` counts the boundaries whose root the file does
+    not hold, such as one that a continued session carries at its start;
+  - `engine_min` and `engine_max`, the lowest and highest engine `version`
+    that the records of the selected requests, attempts and boundaries
+    name, absent when the range selects none.
+
+A digest is `agt_` (a subagent ID) or `seg_` (a segment root) followed by
+32 hex digits, so native IDs stay private. Lists are sorted and hold each
+digest once. The identity is
+`claude_code_transcript:coverage:<run_id>:cov_<digest>`, the digest of the
+Run, the anchor and the proof as published, which `art validate`
+recomputes (`transcript_coverage_shape`). The same content imported again
+therefore writes nothing; an import whose range or file content differs
+writes a new proof beside the earlier ones, and a proof of another Run is
+a record of its own. A range that selects nothing still writes a proof:
+the import read the file. `art ingest claude-code` counts proofs in
+`events_written` with the records they accompany.
+
+The compaction log names no boundary, and a boundary names no call. A call
+summarizes the segment that starts at its `first`, and the harness closes
+that segment with the next boundary of the chain, so a boundary pairs with
+an answered call whose `first` is the root before the boundary. On engines
+2.1.340 to 2.1.353 every boundary that a session wrote after its first
+compaction call paired this way: 61 boundaries in 10 sessions. Desktop's
+automatic compaction is precomputed (`compactMetadata.precomputed =
+true`): the call is sent seconds to hours before its boundary, so it can
+fall in an earlier range than its boundary, and one segment can be
+summarized more than once.
+
+Releases before the one that writes proofs reject `transcript_coverage`
+records. Release ART and move the data repository's
+[pinned release](../cli-design.md#pinned-release) before publishing a Run
+that holds one.
+
+## Measured coverage
+
+Two measurements for
+[#145](https://github.com/illusion-tech/agent-run-tracker/issues/145)
+captured OTel log events through a local receiver, with every content
+gate off, beside the transcript files, and matched each OTel
+`api_request` with the transcript by `request_id`. Every session ran Haiku
+as its main model. The per-request data stays outside the repository.
+
+| Entry | Engine | Sessions |
+| --- | --- | --- |
+| `-p` (`sdk-cli`) | 2.1.352 | One session with the main loop and a built-in subagent, resumed twice and compacted by hand; two sessions that ran shell commands in automatic mode |
+| Desktop (`claude-desktop`) | 2.1.353 | One session in automatic mode with shell commands and a built-in subagent, compacted by hand; one session that compacted automatically twice, both precomputed |
+
+| `query_source` | OTel requests | In the transcript files | Where |
+| --- | ---: | ---: | --- |
+| `sdk` | 52 | 52 | Main transcript |
+| `agent:builtin:general-purpose` | 4 | 4 | Subagent files |
+| `compact` | 4 | 4 | Compaction log |
+| `agent_classifier` | 4 | 0 | None |
+| `prompt_suggestion` | 3 | 0 | None |
+
+- Every matched request carries the same `request_id` and the same four
+  usage counts in both, except the two precomputed compactions: two OTel
+  `compact` requests and two answered calls with request IDs in the
+  compaction log, whose usage was not compared. No transcript request is
+  missing from OTel.
+- The transcript files hold the Agent work calls (architecture
+  section 3.6); what they leave out are auxiliary calls, about 2 to 4% of
+  the cost of a Desktop session. `-p` sent none.
+- Both compaction boundaries of the automatic session paired with their
+  calls by segment root (Coverage proof above).
+- No `api_error` and no unanswered attempt occurred, so whether an
+  unanswered attempt is billed is unknown. No precomputed compaction was
+  computed again during the measurement; recomputed calls of earlier
+  sessions are in their compaction logs.
+- Not measured: the interactive terminal CLI (entry `cli`), and sessions
+  whose main model is larger, where the auxiliary share may differ.
 
 ## Range import
 
@@ -342,8 +450,9 @@ art --data-repo <DATA_REPO> --repo <REPO> ingest claude-code \
 Acceptance for range import:
 
 - One log imported whole, imported in adjacent ranges into one Run, and
-  imported range by range after each append gives the same records, the
-  same request and tool counts in SQLite and the same reports. Adjacent
+  imported range by range after each append gives the same request and
+  tool records, the same request and tool counts in SQLite and the same
+  reports; each import adds its own [coverage proof](#coverage-proof). Adjacent
   ranges imported into two Runs give each Run exactly the units whose start
   point its range holds.
 - Request A starts at 09:59:58 UTC with its `api-request`, holds a tool
