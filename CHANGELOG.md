@@ -16,9 +16,9 @@ are described on their GitHub Release pages.
   never published, removed when the Run ends or its pointer is cleared),
   confirmed only after the import commits, for the mark that import made,
   and bound to the content it read; both steps run under the Run's write
-  lock, and an import whose file changed after it read it records nothing
-  for itself. A record that cannot be marked before the commit stops the
-  import. Such a
+  lock, and an import whose file changed after it read it leaves its
+  selection stale until it is imported again. A record that cannot be
+  marked before the commit stops the import. Such a
   Run ends with `--completeness partial --gap-reason uncollected_tail`,
   which `art run end` checks against those records while the Run's file is
   locked: it refuses the reason without `partial`, without a recorded
