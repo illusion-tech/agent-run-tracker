@@ -407,12 +407,24 @@ pub fn parse_with_filter(
         source_anchor,
         filter,
         lines,
-        &|_| false,
+        &|_| CompactionLog::Unknown,
     )
 }
 
-/// As [`parse_with_filter`], where `compaction_log` tells whether a session
-/// keeps its compaction log next to the transcript, for the coverage proof.
+/// What an import can tell about the compaction log of a session, for the
+/// coverage proof of its transcript.
+pub enum CompactionLog {
+    /// Nothing: the transcript may be a copy, or the log could not be read.
+    Unknown,
+    /// The transcript sits where the harness wrote it, and the session has
+    /// no compaction log there.
+    Absent,
+    /// The records of the session's compaction log, as read.
+    Read(Vec<Value>),
+}
+
+/// As [`parse_with_filter`], where `compaction_log` tells what the import
+/// knows of each session's compaction log, for the coverage proof.
 ///
 /// # Errors
 /// As [`parse_with_filter`].
@@ -422,7 +434,7 @@ pub fn parse_with_logs(
     source_anchor: Option<&str>,
     filter: &TranscriptFilter,
     lines: &[(usize, Value)],
-    compaction_log: &dyn Fn(&str) -> bool,
+    compaction_log: &dyn Fn(&str) -> CompactionLog,
 ) -> Result<Parsed, String> {
     let finalize = filter.finalize;
     let records: Vec<&Value> = lines.iter().map(|(_, value)| value).collect();
@@ -721,6 +733,7 @@ pub fn parse_with_logs(
         }
     }
     let mut segments = BTreeMap::new();
+    let mut calls = BTreeMap::new();
     compact::collect(
         &ctx,
         lines,
@@ -729,7 +742,7 @@ pub fn parse_with_logs(
         &mut preview,
         &mut out,
         (&mut pending, &mut units, &mut pending_by),
-        &mut segments,
+        (&mut segments, &mut calls),
     )?;
     let compaction = lines.iter().any(|(_, record)| compact::is_call(record));
     let selected_messages: HashSet<&str> = selected.keys().copied().collect();
@@ -742,7 +755,7 @@ pub fn parse_with_logs(
         selected: &selected_messages,
         published: &out,
         pending: &pending_by,
-        compactions: compaction.then_some(&segments),
+        compactions: compaction.then_some((&segments, &calls)),
         requests_after,
         compaction_log,
     })?

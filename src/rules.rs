@@ -580,8 +580,10 @@ fn transcript_coverage_shape(
             requests,
             unanswered_attempts,
             launched_agents,
-            finished_agents,
+            launches,
+            finished_launches,
             boundary_segments,
+            compaction_calls,
             engines,
             ..
         } => {
@@ -595,10 +597,17 @@ fn transcript_coverage_shape(
             if !digests(launched_agents, "agt_") {
                 broken.push("launched_agents 必须是升序且不重复的 agt_ 摘要");
             }
-            if !digests(finished_agents, "fin_") || finished_agents.len() > launched_agents.len() {
-                broken.push(
-                    "finished_agents 必须是升序且不重复的 fin_ 摘要，且不多于 launched_agents",
-                );
+            if !digests(launches, "gen_") || launches.len() < launched_agents.len() {
+                broken.push("launches 必须是升序且不重复的 gen_ 摘要，且不少于 launched_agents");
+            }
+            if !digests(finished_launches, "fin_") || finished_launches.len() > launches.len() {
+                broken.push("finished_launches 必须是升序且不重复的 fin_ 摘要，且不多于 launches");
+            }
+            if compaction_calls
+                .as_deref()
+                .is_some_and(|calls| !digests(calls, "cal_"))
+            {
+                broken.push("compaction_calls 必须是 null，或升序且不重复的 cal_ 摘要");
             }
             if !digests(boundary_segments, "seg_") {
                 broken.push("boundary_segments 必须是升序且不重复的 seg_ 摘要");
@@ -617,7 +626,7 @@ fn transcript_coverage_shape(
             until_ms,
             agent,
             requests,
-            final_reply,
+            final_replies,
             continues_after_selection,
             ..
         } => {
@@ -631,11 +640,8 @@ fn transcript_coverage_shape(
             if !is_coverage_digest("agt_", agent) {
                 broken.push("agent 必须是 agt_ 摘要");
             }
-            if final_reply
-                .as_deref()
-                .is_some_and(|reply| !is_coverage_digest("fin_", reply))
-            {
-                broken.push("final_reply 必须是 fin_ 摘要");
+            if !digests(final_replies, "fin_") {
+                broken.push("final_replies 必须是升序且不重复的 fin_ 摘要");
             }
         }
         CoverageProof::Compaction {
@@ -643,6 +649,7 @@ fn transcript_coverage_shape(
             until_ms,
             requests,
             compaction_segments,
+            calls,
             ..
         } => {
             selection(since_ms, until_ms, &mut broken);
@@ -660,6 +667,9 @@ fn transcript_coverage_shape(
             }
             if compaction_segments.len() > requests.len() {
                 broken.push("compaction_segments 不得多于 requests");
+            }
+            if !digests(calls, "cal_") || calls.len() != requests.len() {
+                broken.push("calls 必须是升序且不重复的 cal_ 摘要，每个 request 一条");
             }
         }
     }
