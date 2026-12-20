@@ -618,6 +618,51 @@ fn uncollected_tail_needs_a_pending_tail() {
     );
 }
 
+/// The arguments are checked first, then the Run, and the records last:
+/// a missing Run or an invalid ID is reported as such, not as a missing
+/// record.
+#[test]
+fn run_end_checks_the_run_before_its_records() {
+    let cli = Cli::new();
+    let no_run = cli.end("partial", Some("uncollected_tail"));
+    assert_eq!(no_run.status.code(), Some(1), "{no_run:?}");
+    let error: Value = serde_json::from_slice(&no_run.stderr).unwrap();
+    assert!(
+        error["error"].as_str().unwrap().contains("没有活动 Run"),
+        "{error}"
+    );
+    let bad_id = cli.art(&[
+        "run",
+        "end",
+        "--status",
+        "succeeded",
+        "--completeness",
+        "partial",
+        "--gap-reason",
+        "uncollected_tail",
+        "--run",
+        "not-a-run",
+    ]);
+    assert_eq!(bad_id.status.code(), Some(2), "{bad_id:?}");
+    // Outside a Git working tree the arguments are still checked first.
+    let outside = temp_dir("claude-range-outside");
+    let out = run_art(
+        &outside,
+        &cli.root.join("config.json"),
+        &[
+            "--json",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+            "--gap-reason",
+            "uncollected_tail",
+        ],
+    );
+    refused(&out, "uncollected_tail_not_partial");
+    let _ = fs::remove_dir_all(&outside);
+}
+
 /// A Run ended from another worktree leaves this worktree's record until
 /// its pointer is cleared here.
 #[test]
