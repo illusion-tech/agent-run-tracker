@@ -1454,6 +1454,60 @@ fn a_request_without_its_api_request_is_placed_at_its_first_record() {
     assert_eq!(Cli::requests_in(&run_file), 1);
 }
 
+/// A request that two files show starts at its `api-request` when the Run
+/// holds one, else at the earliest first record of its message in either
+/// file: a copy holding only its later block moves it past no cutoff, in
+/// whichever order the files were imported.
+#[test]
+fn a_request_from_two_files_is_placed_alike_in_either_order() {
+    let block = |uuid: &str, time: &str, stop: Value| {
+        let mut r: Value = serde_json::from_str(&reply("A", "A-req", time)).unwrap();
+        r["uuid"] = json!(uuid);
+        r["message"]["stop_reason"] = stop;
+        r.to_string()
+    };
+    let last = block("A-a2", "2026-12-08T10:00:01.000Z", json!("end_turn"));
+    for with_api in [false, true] {
+        let first = if with_api {
+            api("A-req", "2026-12-08T09:59:59.000Z")
+        } else {
+            block("A-a1", "2026-12-08T09:59:59.000Z", Value::Null)
+        };
+        for copy_first in [false, true] {
+            let cli = Cli::new();
+            let (run, run_file) = cli.start();
+            let full = cli.write(&[
+                first.clone(),
+                last.clone(),
+                progress("2026-12-08T10:00:02.000Z"),
+            ]);
+            // The copy holds the later block only, still unanswered as far
+            // as it shows, so it writes nothing and stays pending.
+            let copy = cli.root.join("copy.jsonl");
+            fs::write(&copy, format!("{last}\n")).unwrap();
+            let copy = copy.to_str().unwrap().to_owned();
+            let order = if copy_first {
+                [&copy, &full]
+            } else {
+                [&full, &copy]
+            };
+            for file in order {
+                cli.ingest(file, None);
+            }
+            assert_eq!(Cli::requests_in(&run_file), 1);
+            let cutoff = T.to_string();
+            let deferred = cli.defer(&["--until-ms", &cutoff]);
+            assert!(
+                deferred.status.success(),
+                "api {with_api}, copy first {copy_first}: {deferred:?}"
+            );
+            let closed = cli.json(&["run", "finalize", "--run", &run]);
+            assert_eq!(closed["completeness"], json!("complete"));
+            assert_eq!(Cli::requests_in(&run_file), 1);
+        }
+    }
+}
+
 /// An ended Run takes imports again, even while a deferred record of it is
 /// left here, as when it was ended from a clone that cannot see the record.
 #[test]
