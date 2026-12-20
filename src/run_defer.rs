@@ -14,7 +14,7 @@ use agent_run_tracker::config::{ActiveRunLock, current_git_dir};
 use agent_run_tracker::deferred::{self, Deferred, DeferredImport, Entry};
 use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::identity::CLAUDE_TRANSCRIPT;
-use agent_run_tracker::pending_state::{self, ImportPending};
+use agent_run_tracker::pending_state::{self, ImportPending, Selection};
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{Completeness, EventEnvelope, RunStatus};
 use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, WriteError};
@@ -93,9 +93,10 @@ fn begins_with(bytes: &[u8], len: u64, sha256: &str) -> bool {
 }
 
 /// What a Run holds from the transcript, placed where the transcript selects
-/// it: a request at its start, a tool at the start of its request. Where a
-/// start is unknown, its end or the time it was recorded stands in, which
-/// come no earlier.
+/// it: a request at its start, a tool at the start of its request. The
+/// start the transcript selects a request by comes from the ranges read
+/// (`Parsed::starts`), else from `started_at_ms`; where both are unknown,
+/// its end or the time it was recorded stands in, which come no earlier.
 struct Placed {
     /// The latest start of a written unit.
     latest: Option<i64>,
@@ -103,9 +104,13 @@ struct Placed {
     unplaced: bool,
 }
 
-/// Place the transcript units of a Run file; any other source but
-/// `art_cli` is refused as unsupported.
-fn place(id: &str, contents: &str) -> Result<(Placed, bool), CliError> {
+/// Place the transcript units of a Run file, with `starts` from the ranges
+/// read; any other source but `art_cli` is refused as unsupported.
+fn place(
+    id: &str,
+    contents: &str,
+    starts: &HashMap<String, i64>,
+) -> Result<(Placed, bool), CliError> {
     let mut records = Vec::new();
     let mut linked = false;
     for line in contents.lines().filter(|line| !line.trim().is_empty()) {
@@ -121,9 +126,15 @@ fn place(id: &str, contents: &str) -> Result<(Placed, bool), CliError> {
         }
     }
     let own_time = |record: &Value| {
-        ["started_at_ms", "ended_at_ms", "recorded_at_ms"]
-            .iter()
-            .find_map(|field| record.get(*field).and_then(Value::as_i64))
+        let selected = record["request_id"]
+            .as_str()
+            .filter(|_| record["event_type"] == "request_completed")
+            .and_then(|request| starts.get(request).copied());
+        selected.or_else(|| {
+            ["started_at_ms", "ended_at_ms", "recorded_at_ms"]
+                .iter()
+                .find_map(|field| record.get(*field).and_then(Value::as_i64))
+        })
     };
     let requests: HashMap<&str, Option<i64>> = records
         .iter()
@@ -148,6 +159,39 @@ fn place(id: &str, contents: &str) -> Result<(Placed, bool), CliError> {
         }
     }
     Ok((placed, linked))
+}
+
+/// Where the transcript selects the requests of the given ranges, read as
+/// they are now. A range that cannot be read or parsed adds nothing: its
+/// requests are placed by what the Run file holds.
+fn starts_of<'a>(
+    run_id: &str,
+    ranges: impl IntoIterator<Item = (&'a Selection, &'a str)>,
+) -> HashMap<String, i64> {
+    let mut starts = HashMap::new();
+    for (selection, producer_id) in ranges {
+        let Ok(bytes) = fs::read(&selection.file) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let filter = TranscriptFilter {
+            since_ms: selection.since_ms,
+            until_ms: selection.until_ms,
+            finalize: true,
+        };
+        if let Ok(parsed) = claude_code::parse_claude_code_range(
+            run_id,
+            producer_id,
+            selection.source_anchor.as_deref(),
+            &filter,
+            text,
+        ) {
+            starts.extend(parsed.starts);
+        }
+    }
+    starts
 }
 
 /// Check that a pending record's file still begins with the content its
@@ -247,15 +291,32 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
     }
     let _deferred = deferred::lock(&common, &id).map_err(CliError::Runtime)?;
     let existing = deferred::load(&common, &id).map_err(|err| invalid_record(&id, &err))?;
-    let (placed, linked) = place(&id, txn.contents())?;
+    let _records = pending_state::lock(&git_dir, &id).map_err(CliError::Runtime)?;
+    let recorded = pending_state::load(&git_dir, &id).map_err(CliError::Runtime)?;
+    let starts = starts_of(
+        &id,
+        recorded
+            .iter()
+            .map(|import| {
+                (
+                    &import.selection,
+                    import.producer_id.as_deref().unwrap_or_default(),
+                )
+            })
+            .chain(existing.iter().flat_map(|record| {
+                record
+                    .imports
+                    .iter()
+                    .map(|import| (&import.selection, import.producer_id.as_str()))
+            })),
+    );
+    let (placed, linked) = place(&id, txn.contents(), &starts)?;
     if !linked {
         return Err(CliError::Validation(
             "Run 没有关联任何工作项；先用 `art run link-task` 关联 (run_without_work_item)"
                 .to_owned(),
         ));
     }
-    let _records = pending_state::lock(&git_dir, &id).map_err(CliError::Runtime)?;
-    let recorded = pending_state::load(&git_dir, &id).map_err(CliError::Runtime)?;
     if recorded.is_empty() && existing.is_none() {
         return Err(CliError::Validation(format!(
             "本工作树没有导入 Run `{id}` 的记录，无法推迟收尾；请先导入，或用 art run end 结束 (deferred_without_imports)"
@@ -338,6 +399,7 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
 struct Read {
     bytes: Vec<u8>,
     events: Vec<EventEnvelope>,
+    starts: HashMap<String, i64>,
     row: Value,
     clean: bool,
 }
@@ -374,6 +436,7 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
     });
     Ok(Read {
         events: parsed.events,
+        starts: parsed.starts,
         bytes,
         row,
         clean,
@@ -537,7 +600,11 @@ pub(super) fn finalize(
         ));
     };
     // Whatever wrote to the Run since the deferral must lie inside it.
-    let (placed, _) = place(run_id, txn.contents())?;
+    let starts = reads
+        .iter()
+        .flat_map(|(_, read)| read.starts.iter().map(|(id, at)| (id.clone(), *at)))
+        .collect();
+    let (placed, _) = place(run_id, txn.contents(), &starts)?;
     if placed.latest.is_some_and(|at| at > record.until_ms) {
         return Err(refuse(
             format!(
@@ -688,7 +755,6 @@ pub(super) fn list(cwd: &Path, cli: &GlobalOpts) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_run_tracker::pending_state::Selection;
 
     fn import(file: &Path) -> DeferredImport {
         DeferredImport {
@@ -709,6 +775,7 @@ mod tests {
         Read {
             bytes: bytes.to_vec(),
             events: Vec::new(),
+            starts: HashMap::new(),
             row: Value::Null,
             clean: true,
         }

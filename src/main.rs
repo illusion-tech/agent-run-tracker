@@ -2884,14 +2884,18 @@ fn ingest_log_inner(
     let moved = std::cell::Cell::new(false);
     let stats = target.append_with(
         |txn| {
-            if let Some(common) = &common
+            ended.set(run_has_ended(txn.contents()));
+            // An ended Run waits for no `finalize`, even if its record is
+            // still here: it was ended elsewhere, or its record could not be
+            // removed.
+            if !ended.get()
+                && let Some(common) = &common
                 && deferred::exists(common, run_id).map_err(CliError::Validation)?
             {
                 return Err(CliError::Validation(format!(
                     "Run `{run_id}` 已推迟收尾，只能由 art run finalize 导入 (deferred_run_import)"
                 )));
             }
-            ended.set(run_has_ended(txn.contents()));
             if log.adapter == CliAdapterKind::CopilotOtel
                 && let Some(anchor) = events
                     .iter()
