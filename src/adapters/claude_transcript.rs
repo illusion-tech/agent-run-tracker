@@ -17,7 +17,7 @@
 
 mod compact;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -71,6 +71,36 @@ pub struct Pending {
     /// Tools not yet published: without a result, or with a request not yet
     /// published.
     pub pending_tools: usize,
+    /// Whether everything pending belongs to one request that no other
+    /// request of the file follows, such as the request that runs the import
+    /// in its own session. `false` when nothing is pending.
+    #[serde(rename = "pending_tail_only")]
+    pub tail_only: bool,
+}
+
+/// Where the units of one file start: the last of them, and those with
+/// something pending. A unit starts at its `api-request` when the file holds
+/// one, else at the first record of its message; a compaction call starts at
+/// its `sent` record.
+#[derive(Debug, Default)]
+struct Units {
+    last: Option<usize>,
+    pending: BTreeSet<usize>,
+}
+
+impl Units {
+    fn start(&mut self, position: usize) {
+        self.last = self.last.max(Some(position));
+    }
+
+    fn pending(&mut self, position: usize) {
+        self.pending.insert(position);
+    }
+
+    /// Whether one unit holds everything pending, and it is the last unit.
+    fn tail_only(&self) -> bool {
+        self.pending.len() == 1 && self.pending.first().copied() == self.last
+    }
 }
 
 /// What one import of a transcript publishes, and what it leaves pending.
@@ -522,14 +552,25 @@ pub fn parse_with_filter(
     // the earliest record of its message; the whole file has been read, so
     // the range only chooses what is published.
     let mut selected: HashMap<&str, Option<i64>> = HashMap::new();
+    let mut units = Units::default();
+    let unit_of = |message: &Message| -> usize {
+        match message.request_ref.as_deref().and_then(|r| attempts.get(r)) {
+            Some(attempt) => attempt.position,
+            None => message.positions.first().copied().unwrap_or_default(),
+        }
+    };
     for (id, message) in &messages {
         let start = match message.request_ref.as_deref().and_then(|r| attempts.get(r)) {
             Some(attempt) => attempt.at_ms,
             None => message.first_at_ms,
         };
+        units.start(unit_of(message));
         if filter.selects(start)? {
             selected.insert(id.as_str(), start);
         }
+    }
+    for attempt in attempts.values() {
+        units.start(attempt.position);
     }
     let mut preview = super::preview::Evidence::default();
     let version_at = |position: usize| records[position].get("version").and_then(Value::as_str);
@@ -551,6 +592,7 @@ pub fn parse_with_filter(
         let complete = message.terminated && followed(message);
         if !(complete || finalize) {
             pending.pending_requests += 1;
+            units.pending(unit_of(message));
             continue;
         }
         published.insert(id.as_str());
@@ -575,6 +617,7 @@ pub fn parse_with_filter(
             out.push((attempt.position, ctx.attempt(id, attempt)));
         } else {
             pending.pending_requests += 1;
+            units.pending(attempt.position);
         }
     }
     // A tool is published with the request of its message, never before it,
@@ -588,6 +631,7 @@ pub fn parse_with_filter(
             out.push((tool.position, ctx.tool(id, tool)));
         } else {
             pending.pending_tools += 1;
+            units.pending(messages.get(&tool.message).map_or(tool.position, unit_of));
         }
     }
     compact::collect(
@@ -597,8 +641,9 @@ pub fn parse_with_filter(
         filter,
         &mut preview,
         &mut out,
-        &mut pending,
+        (&mut pending, &mut units),
     )?;
+    pending.tail_only = units.tail_only();
     out.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.ingest_event_id.cmp(&b.1.ingest_event_id))

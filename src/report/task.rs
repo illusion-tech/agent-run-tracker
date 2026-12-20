@@ -17,7 +17,7 @@ impl Text {
             self.row("Task", format!("id={}", s.task_id));
         }
         self.coverage(
-            s.complete_runs,
+            (s.complete_runs, None),
             s.total_runs,
             s.failed_or_cancelled_runs,
             Some(s.uncertain_coverage),

@@ -282,6 +282,24 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   Run's totals are lower bounds in any case (`transcript_unrecorded_calls`).
   A Run that ends with no pending unit needs no declaration, even when its
   range selected nothing.
+- **The tail of the session**: a Run that imports its own session ends
+  while the request that runs the import is still in flight. Preview and
+  import report `pending_tail_only: true` when everything pending in the
+  selection belongs to the last unit of the file, the one whose start no
+  other unit of the file follows; a compaction call's unit starts at its
+  `sent` record. The import records its counts and this flag for the file
+  and range in the worktree that ran it. When the last import of every
+  file and range of the Run reports either nothing pending or only the
+  tail, and at least one reports the tail, the Run ends with
+  `--completeness partial --gap-reason uncollected_tail` instead of
+  `missing_response_records`, and `art run end` refuses the reason
+  otherwise ([`art run end`](../cli-design.md)). The requests the Run
+  makes after the import, up to its end, are not collected either; the
+  reason covers them, which is why it names the tail and not one request.
+  Like `missing_response_records` it leaves the exact totals unknown, but
+  `art report doctor` and the summary count the Run apart from the gaps,
+  as one that misses nothing but lower bounds. A pending unit in the
+  middle of a file, or a range that stops before a later unit, is no tail.
 - **Subagent, compaction and derived files**: apply the bounds separately to
   each file. A session derived from another copies its parent's records, and a
   continued session carries the previous session's tail, with their native
@@ -343,6 +361,13 @@ Acceptance for range import:
 - A derived session's file holding the parent's A and its own B: a whole
   import into the child's Run fails with `record_owned_by_other_run` and
   writes nothing, while a range that selects only B succeeds.
+- A is complete and B, the last unit of the file, is in flight: preview
+  and import report one pending request with `pending_tail_only: true`, and
+  the Run ends as `uncollected_tail`; `art report doctor` lists it in
+  `lower_bound_runs`. A range that stops before C leaves B's tool pending
+  with `pending_tail_only: false`, and the reason is refused until that
+  range is imported again with nothing pending. Pending units in two
+  requests are no tail.
 - A continued session's file whose carried block states zero output
   beside its reasoning: a whole import fails with `contradicted_usage`,
   and a range that starts at the file's own first prompt imports its own

@@ -50,6 +50,7 @@ use agent_run_tracker::git_sync::{
 };
 use agent_run_tracker::identity::{ArtCliEvent, PublicAnchor, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
+use agent_run_tracker::pending_state;
 use agent_run_tracker::pin::{self, PinCheck};
 use agent_run_tracker::publish::{
     FileStatus, GhCli, MergeMethod, PinWatch, PublishError, Report as PublishReport,
@@ -1947,11 +1948,32 @@ fn handle_run(
                 gap_reason,
                 known_wait_ms,
             };
-            if let Some(id) = run {
-                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)
-            } else {
-                run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
+            let target = match &run {
+                Some(id) => Some(id.clone()),
+                None => load_active_run(cwd)
+                    .map_err(CliError::Runtime)?
+                    .map(|active| active.run_id),
+            };
+            let git_dir = agent_run_tracker::config::current_git_dir(cwd).ok();
+            if let (Some(id), Some(git_dir)) = (&target, &git_dir) {
+                check_pending_at_end(git_dir, id, &outcome, cli)?;
+            } else if pending_state::names_uncollected_tail(outcome.gap_reason.as_deref()) {
+                return Err(CliError::Validation(format!(
+                    "本工作树没有导入 Run `{}` 的记录，无法核对 uncollected_tail (uncollected_tail_unrecorded)",
+                    target.as_deref().unwrap_or("-")
+                )));
             }
+            if let Some(id) = run {
+                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)?;
+            } else {
+                run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))?;
+            }
+            if let (Some(id), Some(git_dir)) = (&target, &git_dir)
+                && let Err(err) = pending_state::remove(git_dir, id)
+            {
+                eprintln!("{}", msg!(cli.lang, "notice", notice = err));
+            }
+            Ok(())
         }
 
         RunCommand::Restore {
@@ -2391,6 +2413,76 @@ struct SourceLog<'a> {
     selection: Selection,
 }
 
+/// Check a Run's declared outcome against what the imports of this worktree
+/// left pending (`pending_state`): `uncollected_tail` needs everything
+/// pending to be the tail of its file, and a Run ended as complete while
+/// something is still pending gets a warning.
+fn check_pending_at_end(
+    git_dir: &Path,
+    run_id: &str,
+    outcome: &run_end::Outcome,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let imports = pending_state::load(git_dir, run_id).map_err(CliError::Runtime)?;
+    if !pending_state::names_uncollected_tail(outcome.gap_reason.as_deref()) {
+        let pending = imports.iter().filter(|import| import.has_pending()).count();
+        if outcome.completeness == Completeness::Complete && pending > 0 && !cli.quiet {
+            eprintln!(
+                "{}",
+                msg!(cli.lang, "pending-at-end", run = run_id, n = pending)
+            );
+        }
+        return Ok(());
+    }
+    if outcome.completeness != Completeness::Partial {
+        return Err(CliError::Validation(
+            "uncollected_tail 只能与 --completeness partial 一起声明 (uncollected_tail_not_partial)"
+                .to_owned(),
+        ));
+    }
+    match pending_state::TailCheck::of(&imports) {
+        pending_state::TailCheck::Tail => Ok(()),
+        pending_state::TailCheck::Unrecorded => Err(CliError::Validation(format!(
+            "本工作树没有导入 Run `{run_id}` 的记录，无法核对 uncollected_tail (uncollected_tail_unrecorded)"
+        ))),
+        pending_state::TailCheck::NothingPending => Err(CliError::Validation(format!(
+            "Run `{run_id}` 最近一次导入的各文件与区间都没有未完成项，不必声明 uncollected_tail (uncollected_tail_nothing_pending)"
+        ))),
+        pending_state::TailCheck::NotTail(n) => Err(CliError::Validation(format!(
+            "Run `{run_id}` 有 `{n}` 个文件或区间的未完成项不只属于其末条请求，请改为声明 missing_response_records (uncollected_tail_not_tail)"
+        ))),
+    }
+}
+
+/// Record what this import left pending, so that `art run end` can check a
+/// declared `uncollected_tail` (`pending_state`). Outside a Git working tree
+/// there is nowhere to keep it.
+fn record_pending(
+    cwd: &Path,
+    run_id: &str,
+    adapter: &str,
+    log: &SourceLog<'_>,
+    pending: &TranscriptPending,
+) -> Result<(), String> {
+    let Ok(git_dir) = agent_run_tracker::config::current_git_dir(cwd) else {
+        return Ok(());
+    };
+    let file = fs::canonicalize(log.file).unwrap_or_else(|_| log.file.to_path_buf());
+    pending_state::record(
+        &git_dir,
+        run_id,
+        pending_state::ImportPending {
+            adapter: adapter.to_owned(),
+            file: file.to_string_lossy().into_owned(),
+            since_ms: log.selection.since_ms,
+            until_ms: log.selection.until_ms,
+            pending_requests: pending.pending_requests,
+            pending_tools: pending.pending_tools,
+            tail_only: pending.tail_only,
+        },
+    )
+}
+
 /// What a source read from a log: its events and what it reports beside them.
 #[derive(Default)]
 struct SourceOutput {
@@ -2747,6 +2839,11 @@ fn ingest_log_inner(
             Ok(())
         },
     )?;
+    if let Some(pending) = &pending
+        && let Err(err) = record_pending(cwd, run_id, name, &log, pending)
+    {
+        eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
+    }
     if cli.json {
         let mut fields = json!({
             "ok": true,

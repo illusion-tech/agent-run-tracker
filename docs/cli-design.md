@@ -490,6 +490,8 @@ downloads or replaces an executable.
   - Status can be `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
   - A Run that links no work item cannot end (`run_without_work_item`, exit code `2`); link one with `run link-task` and end again.
   - Completeness can be `complete` (the default even without an import), `partial` or `unknown`. Supply a non-sensitive gap reason for missing data.
+  - The gap reason `uncollected_tail` declares that only the tail of the session was not collected: the request that ran the import in its own session, and any request after it until the Run ends. It is checked against the pending records of this worktree (`art ingest claude-code` above), never taken on the caller's word, and the Run fails to end with exit code `2` unless it is declared with `--completeness partial` (`uncollected_tail_not_partial`), this worktree recorded an import into the Run (`uncollected_tail_unrecorded`), some file and range was left with something pending (`uncollected_tail_nothing_pending`), and in every file and range everything pending is the tail of its file (`uncollected_tail_not_tail`; declare `missing_response_records` then). Only the Claude Code transcript reader can report a tail; the last import of each file and range counts.
+  - A Run ended as `complete` while the pending records of this worktree still hold pending units prints a warning and ends.
   - `run_ended` records how the Run ended, never its usage or cost. Tokens and the estimated cost come from `art report task <TASK_ID>`, which adds them up from the records of the Task's Runs each time it is built; `report summary` gives cross-task counts and the model distribution, not tokens or cost.
 - `art run clear-ended <RUN_ID>` — clear the matching pointer of a verified ended run in this worktree.
 - `art run restore --run <RUN_ID> --year-month <YYYY-MM> --task <TASK_ID>... --role <ROLE> --harness <ID> --harness-version <VER> --started-at-ms <MS> --ended-at-ms <MS> --status <STATUS> [--parent <RUN_ID>] [--base-oid <SHA>] [--completeness <LEVEL>] [--gap-reason <TEXT>] [--known-wait-ms <MS>]`
@@ -589,6 +591,8 @@ reads, what its bounds select and what preview and import report.
 
 - `art ingest codex --file <PATH> [--run <RUN_ID>] [--execution-id <ID>] [--producer-id <ID>] [--counter-start <STR>] [--source-anchor <ID>] [--from-ordinal <N>] [--to-ordinal <M>] [--finalize] [--year-month <YYYY-MM>]` reads the logs of [Codex CLI](sources/codex_cli_jsonl.md) and of [Codex Desktop](sources/codex_desktop_jsonl.md).
 - `art ingest claude-code --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads a [Claude Code session transcript](sources/claude_code_transcript.md).
+  - Preview and import report `pending_requests`, `pending_tools` and `pending_tail_only`, which is `true` when everything pending belongs to one request that no other request of the file follows, such as the request that runs the import in its own session.
+  - An import into a Run (`claude-code` and `claude-code-otel`) records what it left pending, keyed by reader, file and range, in the Git directory of the worktree that ran it (`<git-dir>/art/pending/<RUN_ID>.json`), replacing the earlier record of the same file and range. The record holds the local path of the file, is never published, and is removed when the Run ends. Outside a Git working tree nothing is recorded. A record that cannot be written leaves the import written and prints a warning.
 - `art ingest claude-code-otel --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <SESSION_ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads the [OTel logs of Claude Code](sources/claude_code_otlp.md).
 - `art ingest antigravity --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--from-step <N>] [--to-step <M>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads an [Antigravity transcript](sources/antigravity_transcript.md).
 - `art ingest mcode --file <PATH> [--run <RUN_ID>] [--producer-id <ID>] [--source-anchor <ID>] [--since-ms <MS>] [--until-ms <MS>] [--finalize] [--year-month <YYYY-MM>]` reads a [MiniMax Code session log](sources/minimax_code_session_jsonl.md).
@@ -819,14 +823,25 @@ expectations even on exit 0.
   Check `request_count_known` and `request_latency_known` before using
   counts or latencies. Run API time is an aggregate in ms. Tool attempts,
   logical calls, cumulative time and active union time have distinct fields.
-- **Summary** counts each Run once. `total_tasks` counts distinct nonempty
+- **Summary** counts each Run once. `complete_runs` counts Runs of complete
+  coverage and `lower_bound_runs` those that miss nothing but lower bounds
+  (Doctor below); neither counts in the other. `total_tasks` counts distinct nonempty
   work items across Run links and synced PRs. `total_requests` sums the
   records in `model_effort_requests`. These can include snapshots, so the
   displayed model record count alone cannot establish actual request count.
 - **Doctor** counts items, which can overlap on one Run. It shows up to two
   examples per category. Check all four arrays even on success
   (`completeness_gaps`, `unresolved_commits`, `missing_rework_rounds`,
-  `unregistered_models`). An unresolved commit with no recorded reason
+  `unregistered_models`). A Run that is not complete goes to
+  `lower_bound_runs` instead of `completeness_gaps` when it misses nothing
+  but lower bounds: it was ended as `complete`, or as `partial` with a gap
+  reason, and every reason of its effective coverage is
+  `transcript_unrecorded_calls`, `otel_delivery_unconfirmed` or
+  `uncollected_tail`. Its totals are lower bounds as for any partial Run,
+  but it needs no action, so it counts as no item; the text views show
+  its count beside the coverage gaps, and `--compact` as `lower_bound`. A
+  Run ended as `unknown`, or as `partial` without a reason, stays among the
+  gaps. An unresolved commit with no recorded reason
   has an unknown cause. Use JSON for full original OIDs. `art_pin`
   compares this build with the [pinned release](#pinned-release), and
   counts as an item unless it is `matched` or `absent`.

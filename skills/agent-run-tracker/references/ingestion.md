@@ -93,9 +93,19 @@ For confirmed coverage, use `art --json run end --status "$status" --completenes
 The CLI defaults to `complete` even when no usage was imported.
 
 If any Claude Code file and range imported into this Run still reports
-pending requests or tools, declare the gap instead. After the end, collect
-that range again as [saved-run recovery](reconciliation.md#recover-a-saved-run)
-describes; the declaration stays.
+pending requests or tools, declare the gap instead. When the Run imports its
+own session, the request that runs the import is still in flight. If every
+file and range last reported either nothing pending or
+`pending_tail_only: true`, declare only the uncollected tail:
+
+```sh
+art --json run end --status "$status" --completeness partial --gap-reason uncollected_tail
+```
+
+ART checks this against the imports recorded in the same worktree and
+refuses it otherwise. Otherwise declare missing responses. After the end,
+collect that range again as [saved-run recovery](reconciliation.md#recover-a-saved-run)
+describes; either declaration stays.
 
 ```sh
 art --json run end --status "$status" --completeness partial --gap-reason missing_response_records

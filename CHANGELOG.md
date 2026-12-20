@@ -7,6 +7,32 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Uncollected tail** (#134). A Run that imports its own Claude Code
+  session ends while the request that runs the import is still in flight.
+  Preview and import now report `pending_tail_only`, true when everything
+  pending belongs to the last request of the file, and an import into a
+  Run records what it left pending for each file and range in the Git
+  directory of its worktree (`<git-dir>/art/pending/`, never published,
+  removed when the Run ends). Such a Run ends with
+  `--completeness partial --gap-reason uncollected_tail`, which
+  `art run end` checks against those records: it refuses the reason
+  without `partial`, without a recorded import, when nothing is pending, or
+  when anything pending is not the tail of its file. Ending a Run as
+  `complete` while a record still holds pending units prints a warning.
+  The reason leaves the exact totals unknown, as `missing_response_records`
+  does. No record format changes: the reason is an ordinary gap reason.
+- **Lower bounds apart from gaps** (#134). `art report doctor` lists in
+  `lower_bound_runs`, apart from `completeness_gaps`, the Runs that miss
+  nothing but lower bounds: ended as `complete`, or as `partial` with a
+  reason, and with no reason in their effective coverage other than
+  `transcript_unrecorded_calls`, `otel_delivery_unconfirmed` or
+  `uncollected_tail`. Every Claude Code transcript Run without another gap
+  moves there. They count as no doctor item; `--compact` adds
+  `lower_bound=<N>` to the doctor row, and `art report summary` adds
+  `lower_bound_runs`. Scripts that read every partial Run from
+  `completeness_gaps` read both arrays now. Existing records are not
+  changed; a Run ended as `missing_response_records` before this release
+  stays among the gaps.
 - **Prebuilt binaries** (#139). Each GitHub Release attaches `art` for
   Linux on `x86_64` and `aarch64` (glibc 2.35 or later), macOS on Apple
   silicon and Windows on `x86_64`, each as `.tar.gz` (`.zip` for Windows)

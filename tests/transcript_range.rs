@@ -96,11 +96,9 @@ fn try_parse(
     parse_claude_code_range(run, "prod", None, &filter, text)
 }
 
-fn pending(requests: usize, tools: usize) -> Pending {
-    Pending {
-        pending_requests: requests,
-        pending_tools: tools,
-    }
+/// The pending requests and tools, apart from whether they are the tail.
+fn counts(pending: Pending) -> (usize, usize) {
+    (pending.pending_requests, pending.pending_tools)
 }
 
 fn kinds(events: &[EventEnvelope]) -> Vec<String> {
@@ -146,8 +144,8 @@ fn the_bound_follows_the_start_of_each_request() {
             .all(|e| e.ingest_event_id.contains('A') || e.ingest_event_id.contains('T'))
     );
     assert_eq!(late.events.len(), 1);
-    assert_eq!(early.pending, pending(0, 0));
-    assert_eq!(late.pending, pending(0, 0));
+    assert_eq!(counts(early.pending), (0, 0));
+    assert_eq!(counts(late.pending), (0, 0));
     let mut both = early.events.clone();
     both.extend(late.events.clone());
     assert_eq!(kinds(&both), kinds(&whole.events));
@@ -229,7 +227,7 @@ fn a_request_in_flight_stays_with_the_range_of_its_start() {
     // Only A's api-request is written when Run A ends.
     let first = parse(&a, &log(&all[..1]), None, Some(T - 1), false);
     assert!(first.events.is_empty());
-    assert_eq!(first.pending, pending(1, 0));
+    assert_eq!(counts(first.pending), (1, 0));
     // B's range never takes A, whatever is written by then.
     let text = log(&all);
     let later = parse(&b, &text, Some(T), None, false);
@@ -243,7 +241,7 @@ fn a_request_in_flight_stays_with_the_range_of_its_start() {
     // A's range again: A once, with its tool.
     let again = parse(&a, &text, None, Some(T - 1), false);
     assert_eq!(again.events.len(), 2);
-    assert_eq!(again.pending, pending(0, 0));
+    assert_eq!(counts(again.pending), (0, 0));
     let written = append(&root, "demo", &a, &again.events).unwrap();
     assert_eq!(written.written, 2);
     let replay = append(&root, "demo", &a, &again.events).unwrap();
@@ -267,7 +265,7 @@ fn a_tool_may_follow_its_request_and_stays_with_its_range() {
     ];
     let first = parse(&a, &log(&records), None, Some(T - 1), false);
     assert_eq!(first.events.len(), 1);
-    assert_eq!(first.pending, pending(0, 1));
+    assert_eq!(counts(first.pending), (0, 1));
     append(&root, "demo", &a, &first.events).unwrap();
     records.push(result("S", "T", S00 + 3));
     records.push(api("S", "B-req", S00 + 4));
@@ -297,11 +295,60 @@ fn a_tool_result_before_its_message_is_complete_waits_with_it() {
     ];
     let waiting = parse(&r, &log(&records), None, None, false);
     assert!(waiting.events.is_empty());
-    assert_eq!(waiting.pending, pending(1, 1));
+    assert_eq!(counts(waiting.pending), (1, 1));
     records.push(progress("S", S00 + 2));
     let done = parse(&r, &log(&records), None, None, false);
     assert_eq!(done.events.len(), 2);
-    assert_eq!(done.pending, pending(0, 0));
+    assert_eq!(counts(done.pending), (0, 0));
+}
+
+#[test]
+fn pending_is_the_tail_only_when_the_last_request_holds_all_of_it() {
+    let r = run(1);
+    // A is done; B, the last request, runs a tool that has no result yet,
+    // as the request that runs the import in its own session.
+    let mut records = vec![
+        api("S", "A-req", S58),
+        reply("S", "A", "A-req", S00, Some("T")),
+        result("S", "T", S00 + 1),
+        progress("S", S00 + 2),
+        api("S", "B-req", S00 + 3),
+        reply("S", "B", "B-req", S00 + 4, Some("U")),
+    ];
+    let tail = parse(&r, &log(&records), None, None, false).pending;
+    assert_eq!((counts(tail), tail.tail_only), ((1, 1), true));
+    // Once B is complete, only its tool is pending, still the tail.
+    records.push(progress("S", S00 + 5));
+    let tool = parse(&r, &log(&records), None, None, false).pending;
+    assert_eq!((counts(tool), tool.tail_only), ((0, 1), true));
+    // A request after B makes B's tool pending in the middle of the file.
+    records.push(api("S", "C-req", S00 + 6));
+    records.push(reply("S", "C", "C-req", S00 + 7, None));
+    records.push(progress("S", S00 + 8));
+    let middle = parse(&r, &log(&records), None, None, false).pending;
+    assert_eq!((counts(middle), middle.tail_only), ((0, 1), false));
+    // A range that ends before C keeps B's tool pending, and C still
+    // follows B in the file.
+    let cut = parse(&r, &log(&records), None, Some(T + 5_000), false).pending;
+    assert_eq!((counts(cut), cut.tail_only), ((0, 1), false));
+    // Nothing pending is no tail.
+    records.push(result("S", "U", S00 + 9));
+    let none = parse(&r, &log(&records), None, None, false).pending;
+    assert_eq!((counts(none), none.tail_only), ((0, 0), false));
+}
+
+#[test]
+fn pending_in_two_requests_is_not_the_tail() {
+    let r = run(1);
+    // A's tool has no result and B, the last request, is in flight.
+    let records = vec![
+        api("S", "A-req", S58),
+        reply("S", "A", "A-req", S00, Some("T")),
+        progress("S", S00 + 1),
+        api("S", "B-req", S00 + 2),
+    ];
+    let pending = parse(&r, &log(&records), None, None, false).pending;
+    assert_eq!((counts(pending), pending.tail_only), ((1, 1), false));
 }
 
 #[test]
@@ -315,22 +362,22 @@ fn pending_counts_speak_for_their_own_file_and_range() {
         progress("S", S00 + 3),
     ]);
     assert_eq!(
-        parse(&r, &session, None, None, false).pending,
-        pending(1, 0)
+        counts(parse(&r, &session, None, None, false).pending),
+        (1, 0)
     );
     assert_eq!(
-        parse(&r, &subagent, None, None, false).pending,
-        pending(0, 0)
+        counts(parse(&r, &subagent, None, None, false).pending),
+        (0, 0)
     );
     // One file in two ranges: the early range has A in flight, the later
     // range selects nothing.
     assert_eq!(
-        parse(&r, &session, None, Some(T - 1), false).pending,
-        pending(1, 0)
+        counts(parse(&r, &session, None, Some(T - 1), false).pending),
+        (1, 0)
     );
     assert_eq!(
-        parse(&r, &session, Some(T), None, false).pending,
-        pending(0, 0)
+        counts(parse(&r, &session, Some(T), None, false).pending),
+        (0, 0)
     );
 }
 
@@ -391,7 +438,7 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
     .unwrap();
     let flight = log(&[api("S", "A-req", S58)]);
     let first = parse(&claude, &flight, None, Some(T - 1), false);
-    assert_eq!(first.pending, pending(1, 0));
+    assert_eq!(counts(first.pending), (1, 0));
     append(&root, "demo", &claude, &first.events).unwrap();
     append(
         &root,
@@ -448,7 +495,7 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
     )
     .unwrap();
     let empty = parse(&claude, &flight, Some(T), None, false);
-    assert_eq!(empty.pending, pending(0, 0));
+    assert_eq!(counts(empty.pending), (0, 0));
     assert!(empty.events.is_empty());
     append(&root, "demo", &claude, &[ended(&claude, None)]).unwrap();
     let s = report(&root, &task(9));
@@ -567,7 +614,7 @@ fn a_carried_record_that_contradicts_itself_fails_only_when_selected() {
     let ranged = parse(&r, &text, Some(T), None, false);
     assert_eq!(ranged.events.len(), 1);
     assert!(ranged.events[0].ingest_event_id.ends_with(":msg:B"));
-    assert_eq!(ranged.pending, pending(0, 0));
+    assert_eq!(counts(ranged.pending), (0, 0));
     // A range that selects the carried message is held to it.
     let selected = try_parse(&r, &text, None, Some(T), true).unwrap_err();
     assert!(selected.contains("contradicted_usage"), "{selected}");
@@ -591,7 +638,7 @@ fn a_terminal_record_without_usage_completes_its_message() {
     ]);
     for (since, until) in [(None, None), (None, Some(T + 10_000))] {
         let parsed = parse(&r, &text, since, until, false);
-        assert_eq!(parsed.pending, pending(0, 0));
+        assert_eq!(counts(parsed.pending), (0, 0));
         assert_eq!(parsed.events.len(), 2);
         let finalized = parse(&r, &text, since, until, true);
         assert_eq!(kinds(&finalized.events), kinds(&parsed.events));
@@ -665,7 +712,7 @@ fn a_last_terminal_record_without_usage_leaves_only_a_lower_bound() {
         progress("S", S00 + 3),
     ]);
     let parsed = parse(&r, &text, None, None, false);
-    assert_eq!(parsed.pending, pending(0, 0));
+    assert_eq!(counts(parsed.pending), (0, 0));
     assert!(gap_of(&parsed.events[0]).contains("missing_terminal_usage"));
     append(&root, "demo", &r, &parsed.events).unwrap();
     let jsonl = std::fs::read_to_string(support::run_file(&root, "demo", &r)).unwrap();
@@ -732,7 +779,7 @@ fn through_the_store(label: &str, blocks: Vec<Value>) -> Through {
     records.extend(blocks);
     records.push(progress("S", S00 + 9));
     let parsed = parse(&r, &log(&records), None, None, false);
-    assert_eq!((parsed.events.len(), parsed.pending), (1, pending(0, 0)));
+    assert_eq!((parsed.events.len(), counts(parsed.pending)), (1, (0, 0)));
     append(&root, "demo", &r, &parsed.events).unwrap();
     // The published record, read back from the JSONL.
     let jsonl = std::fs::read_to_string(support::run_file(&root, "demo", &r)).unwrap();
@@ -979,7 +1026,7 @@ fn a_resent_attempt_is_published_without_finalize() {
     let a = run(1);
     let text = log(&a_resent_attempt());
     let growing = parse(&a, &text, None, None, false);
-    assert_eq!(growing.pending, pending(0, 0));
+    assert_eq!(counts(growing.pending), (0, 0));
     assert_eq!(growing.events.len(), 2);
     assert_eq!(
         attempt_status(&growing.events, "A1"),
@@ -991,7 +1038,7 @@ fn a_resent_attempt_is_published_without_finalize() {
     // Before the resend is written, the attempt is pending.
     let cut = parse(&a, &log(&a_resent_attempt()[..1]), None, None, false);
     assert!(cut.events.is_empty());
-    assert_eq!(cut.pending, pending(1, 0));
+    assert_eq!(counts(cut.pending), (1, 0));
 }
 
 #[test]
@@ -1003,7 +1050,7 @@ fn only_the_last_attempt_of_a_resend_chain_waits() {
         sent("S", "A3", Some("A2"), "D", S00 + 2),
     ];
     let open = parse(&a, &log(&chain), None, None, false);
-    assert_eq!(open.pending, pending(1, 0));
+    assert_eq!(counts(open.pending), (1, 0));
     let mut published: Vec<_> = open
         .events
         .iter()
@@ -1015,7 +1062,7 @@ fn only_the_last_attempt_of_a_resend_chain_waits() {
     answered.push(reply("S", "M", "A3", S00 + 3, None));
     answered.push(progress("S", S00 + 4));
     let done = parse(&a, &log(&answered), None, None, false);
-    assert_eq!(done.pending, pending(0, 0));
+    assert_eq!(counts(done.pending), (0, 0));
     assert_eq!(done.events.len(), 3);
 }
 
@@ -1037,7 +1084,7 @@ fn the_next_request_of_a_line_completes_an_unanswered_attempt() {
         let mut records = vec![sent("S", "A1", Some("P"), "D", S58), next];
         // The last attempt still waits.
         let open = parse(&a, &log(&records), None, None, false);
-        assert_eq!(open.pending, pending(1, 0), "{}", records[1]);
+        assert_eq!(counts(open.pending), (1, 0), "{}", records[1]);
         assert_eq!(open.events.len(), 1);
         assert_eq!(
             attempt_status(&open.events, "A1"),
@@ -1048,7 +1095,7 @@ fn the_next_request_of_a_line_completes_an_unanswered_attempt() {
         records.push(reply("S", "M", "A2", S00 + 2, None));
         records.push(progress("S", S00 + 3));
         let answered = parse(&a, &log(&records), None, None, false);
-        assert_eq!(answered.pending, pending(0, 0));
+        assert_eq!(counts(answered.pending), (0, 0));
         let stopped = parse(&a, &log(&records), None, None, true);
         assert_eq!(
             serde_json::to_value(&answered.events).unwrap(),
@@ -1070,7 +1117,7 @@ fn a_new_chain_completes_the_whole_chain_before_it() {
         sent("S", "B1", None, "F", S00 + 2),
     ];
     let parsed = parse(&a, &log(&records), None, None, false);
-    assert_eq!(parsed.pending, pending(1, 0));
+    assert_eq!(counts(parsed.pending), (1, 0));
     let published: Vec<_> = parsed
         .events
         .iter()
@@ -1108,7 +1155,7 @@ fn a_request_outside_the_line_proves_nothing() {
     ] {
         let records = vec![first(), later];
         let parsed = parse(&a, &log(&records), None, None, false);
-        assert_eq!(parsed.pending, pending(2, 0), "{}", records[1]);
+        assert_eq!(counts(parsed.pending), (2, 0), "{}", records[1]);
         assert!(parsed.events.is_empty());
     }
 }
@@ -1119,14 +1166,14 @@ fn a_resent_attempt_stays_with_the_range_of_its_start() {
     let text = log(&a_resent_attempt());
     // A1 starts before T, its resend after it.
     let earlier = parse(&a, &text, None, Some(T - 1), false);
-    assert_eq!(earlier.pending, pending(0, 0));
+    assert_eq!(counts(earlier.pending), (0, 0));
     assert_eq!(earlier.events.len(), 1);
     assert_eq!(
         attempt_status(&earlier.events, "A1"),
         Some(RunStatus::Incomplete)
     );
     let later = parse(&b, &text, Some(T), None, false);
-    assert_eq!(later.pending, pending(0, 0));
+    assert_eq!(counts(later.pending), (0, 0));
     assert_eq!(later.events.len(), 1);
     assert_eq!(attempt_status(&later.events, "A1"), None);
 }

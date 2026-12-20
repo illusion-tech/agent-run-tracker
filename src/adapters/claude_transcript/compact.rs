@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::{Context, Pending, TranscriptFilter, normalize_usage, raw_of, timestamp};
+use super::{Context, Pending, TranscriptFilter, Units, normalize_usage, raw_of, timestamp};
 use crate::adapters::preview::Evidence;
 use crate::identity::{PublicAnchor, RecordKey, TranscriptRecord};
 use crate::schema::{
@@ -109,7 +109,7 @@ pub(super) fn collect(
     filter: &TranscriptFilter,
     preview: &mut Evidence,
     out: &mut Vec<(usize, EventEnvelope)>,
-    pending: &mut Pending,
+    (pending, units): (&mut Pending, &mut Units),
 ) -> Result<(), String> {
     if !lines.iter().any(|(_, record)| is_call(record)) {
         return Ok(());
@@ -158,6 +158,7 @@ pub(super) fn collect(
                 let model = field(&sent["model"]).ok_or_else(|| invalid(at, "sent.model"))?;
                 let effort = field(&sent["output_config"]["effort"])
                     .ok_or_else(|| invalid(at, "sent.output_config.effort"))?;
+                units.start(position);
                 open.insert(
                     (session, uuid),
                     Sent {
@@ -200,6 +201,7 @@ pub(super) fn collect(
     for sent in open.values() {
         if filter.selects(Some(sent.start))? {
             pending.pending_requests += 1;
+            units.pending(sent.position);
         }
     }
     Ok(())

@@ -16,6 +16,7 @@ pub mod git_sync;
 pub mod identity;
 pub mod layout;
 pub mod model;
+pub mod pending_state;
 pub mod pin;
 pub mod pricing;
 pub mod publish;

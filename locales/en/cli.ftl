@@ -21,6 +21,8 @@ active-run = Active run
 no-active = No active run in current worktree.
 linked-task = Linked { $tasks } -> { $run }
 linked-commit = Linked commit { $oid } -> { $run }
+pending-unrecorded = Warning: the import is written, but what it left pending could not be recorded for art run end: { $error }
+pending-at-end = Warning: the last imports into Run { $run } left units pending in { $n } files or ranges, yet the Run is ended as complete. Import those ranges again once the units are written, or declare the gap.
 restored = Restored { $run } ({ $status })
 ended = Ended { $run } ({ $status }, wall={ $wall })
 cleared = Cleared pointer for already ended { $run } ({ $status }, wall={ $wall })

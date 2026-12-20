@@ -208,6 +208,8 @@ pub struct GlobalSummary {
     pub pr_rework: PrReworkSummary,
     pub total_runs: usize,
     pub complete_runs: usize,
+    /// Runs whose only gaps leave lower bounds: see [`lower_bound_only`].
+    pub lower_bound_runs: usize,
     pub failed_or_cancelled_runs: usize,
     pub total_requests: usize,
     pub total_tool_calls: usize,
@@ -220,7 +222,11 @@ pub struct GlobalSummary {
 /// 缺口与未解析提交诊断视图（`art report doctor`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
+    /// Runs with a gap other than the lower bounds of
+    /// [`lower_bound_only`].
     pub completeness_gaps: Vec<CompletenessGap>,
+    /// Runs whose only gaps leave their totals lower bounds.
+    pub lower_bound_runs: Vec<CompletenessGap>,
     pub unresolved_commits: Vec<UnresolvedCommit>,
     pub missing_rework_rounds: Vec<PrReworkGap>,
     /// Models that requests name and the model registry does not hold, to
@@ -251,12 +257,68 @@ pub struct PrReworkGap {
     pub task_id: Option<String>,
 }
 
+/// Gaps that only make a Run's totals lower bounds: the source cannot prove
+/// that it holds every call, or the tail of the session was not collected.
+const LOWER_BOUND_REASONS: &[&str] = &[
+    "transcript_unrecorded_calls",
+    "otel_delivery_unconfirmed",
+    crate::pending_state::UNCOLLECTED_TAIL,
+];
+
+/// Whether a Run that is not complete misses nothing but lower bounds: it
+/// was ended as complete, or as partial with a gap reason, and every reason
+/// of its coverage is one of [`LOWER_BOUND_REASONS`]. A Run ended as unknown,
+/// or as partial without a reason, has a gap.
+#[must_use]
+pub fn lower_bound_only(
+    declared: &str,
+    declared_reason: Option<&str>,
+    coverage: &str,
+    coverage_reason: Option<&str>,
+) -> bool {
+    let declared_ok = match declared {
+        "complete" => true,
+        "partial" => declared_reason.is_some_and(|reason| !reason.trim().is_empty()),
+        _ => false,
+    };
+    let reasons: Vec<&str> = coverage_reason
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .collect();
+    coverage != "complete"
+        && declared_ok
+        && !reasons.is_empty()
+        && reasons
+            .iter()
+            .all(|reason| LOWER_BOUND_REASONS.contains(reason))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CompletenessGap {
     pub run_id: String,
     pub task_ids: Vec<String>,
     pub completeness: String,
     pub gap_reason: Option<String>,
+}
+
+/// A Run that is not complete, with what it declared.
+struct CoverageRow {
+    gap: CompletenessGap,
+    declared: String,
+    declared_reason: Option<String>,
+}
+
+impl CoverageRow {
+    fn lower_bound_only(&self) -> bool {
+        lower_bound_only(
+            &self.declared,
+            self.declared_reason.as_deref(),
+            &self.gap.completeness,
+            self.gap.gap_reason.as_deref(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2464,6 +2526,11 @@ impl TelemetryDb {
                 |r| r.get(0),
             )
             .map_err(|err| format!("查询完整运行数失败: {err}"))?;
+        let lower_bound_runs = self
+            .coverage_rows()?
+            .iter()
+            .filter(|row| row.lower_bound_only())
+            .count();
         let failed_or_cancelled_runs: i64 = self
             .conn
             .query_row(
@@ -2519,6 +2586,7 @@ impl TelemetryDb {
             pr_rework: self.pr_rework_summary(None)?,
             total_runs: total_runs as usize,
             complete_runs: complete_runs as usize,
+            lower_bound_runs,
             failed_or_cancelled_runs: failed_or_cancelled_runs as usize,
             total_requests: model_effort_requests.values().sum(),
             total_tool_calls: total_tool_calls as usize,
@@ -2528,30 +2596,45 @@ impl TelemetryDb {
     }
 
     /// 诊断采集缺口与未解析主干提交（`art report doctor`）。
-    pub fn doctor_report(&self) -> Result<DoctorReport, String> {
-        let mut gap_stmt = self
+    /// Every Run that is not complete, with what it declared and its
+    /// coverage, in Run ID order.
+    fn coverage_rows(&self) -> Result<Vec<CoverageRow>, String> {
+        let mut stmt = self
             .conn
             .prepare(
                 "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
                                    FROM run_tasks t WHERE t.run_id = r.run_id),
-                        COALESCE(r.coverage, 'unknown'), r.coverage_reason
+                        COALESCE(r.coverage, 'unknown'), r.coverage_reason,
+                        COALESCE(r.completeness, 'unknown'), r.gap_reason
                  FROM run_coverage r
                  WHERE r.coverage IS NULL OR r.coverage != 'complete'
                  ORDER BY r.run_id ASC",
             )
             .map_err(|err| format!("查询缺口失败: {err}"))?;
-        let completeness_gaps = gap_stmt
-            .query_map([], |row| {
-                Ok(CompletenessGap {
+        stmt.query_map([], |row| {
+            Ok(CoverageRow {
+                gap: CompletenessGap {
                     run_id: row.get(0)?,
                     task_ids: split_task_ids(row.get(1)?),
                     completeness: row.get(2)?,
                     gap_reason: row.get(3)?,
-                })
+                },
+                declared: row.get(4)?,
+                declared_reason: row.get(5)?,
             })
-            .map_err(|err| format!("读取缺口失败: {err}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("解析缺口失败: {err}"))?;
+        })
+        .map_err(|err| format!("读取缺口失败: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("解析缺口失败: {err}"))
+    }
+
+    pub fn doctor_report(&self) -> Result<DoctorReport, String> {
+        let (lower_bound_runs, completeness_gaps): (Vec<_>, Vec<_>) = self
+            .coverage_rows()?
+            .into_iter()
+            .partition(CoverageRow::lower_bound_only);
+        let completeness_gaps = completeness_gaps.into_iter().map(|row| row.gap).collect();
+        let lower_bound_runs = lower_bound_runs.into_iter().map(|row| row.gap).collect();
 
         let mut unres_stmt = self
             .conn
@@ -2661,6 +2744,7 @@ impl TelemetryDb {
 
         Ok(DoctorReport {
             completeness_gaps,
+            lower_bound_runs,
             unresolved_commits,
             missing_rework_rounds,
             unregistered_models: unregistered_models.into_iter().collect(),
@@ -3155,6 +3239,54 @@ mod tests {
         Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
         Provenance,
     };
+
+    #[test]
+    fn only_lower_bound_reasons_keep_a_run_out_of_the_gaps() {
+        let t = "transcript_unrecorded_calls";
+        // Ended as complete: the source's lower bound alone.
+        assert!(super::lower_bound_only(
+            "complete",
+            None,
+            "partial",
+            Some(t)
+        ));
+        // The collected session lacks only its tail.
+        let tail = format!("uncollected_tail,{t}");
+        assert!(super::lower_bound_only(
+            "partial",
+            Some("uncollected_tail"),
+            "partial",
+            Some(&tail)
+        ));
+        // Any other reason, a partial Run without a reason, an unknown Run
+        // or a complete Run is no lower bound.
+        let missing = format!("missing_response_records,{t}");
+        assert!(!super::lower_bound_only(
+            "partial",
+            Some("missing_response_records"),
+            "partial",
+            Some(&missing)
+        ));
+        assert!(!super::lower_bound_only(
+            "partial",
+            None,
+            "partial",
+            Some(t)
+        ));
+        assert!(!super::lower_bound_only(
+            "unknown",
+            None,
+            "partial",
+            Some(t)
+        ));
+        assert!(!super::lower_bound_only("complete", None, "complete", None));
+        assert!(!super::lower_bound_only(
+            "partial",
+            Some(" "),
+            "partial",
+            None
+        ));
+    }
 
     /// Every table of the projection is derived and cleared when a business
     /// repo is loaded, so nothing of an earlier load remains.
