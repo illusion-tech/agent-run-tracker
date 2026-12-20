@@ -196,6 +196,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                 published_requests,
                 pending_requests,
                 final_reply: final_reply(input, agent, done),
+                continues_after_selection: continues_after(input),
             },
             Role::Main => {
                 let counts = main
@@ -210,7 +211,12 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     pending_requests,
                     unanswered_attempts: done.map_or(0, |p| p.attempts),
                     launched_agents: counts.launched.into_iter().collect(),
-                    finished_agents: counts.finished.into_iter().collect(),
+                    finished_agents: {
+                        let mut finished: Vec<String> = counts.finished.into_values().collect();
+                        finished.sort();
+                        finished.dedup();
+                        finished
+                    },
                     boundary_segments: counts.segments.into_iter().collect(),
                     unrooted_boundaries: counts.unrooted,
                     session_compacted: counts.compacted,
@@ -221,6 +227,18 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
         out.push(((*anchor).clone(), proof));
     }
     Ok(out)
+}
+
+/// Whether the file holds a record after the selection's upper bound: the
+/// subagent went on writing, so the records up to the bound are written.
+fn continues_after(input: &Input<'_, '_>) -> bool {
+    let Some(until) = input.filter.until_ms else {
+        return false;
+    };
+    input
+        .records
+        .iter()
+        .any(|record| timestamp(record).is_some_and(|at| at > until))
 }
 
 /// The `fin_` digest of a subagent file's last message, when the import
@@ -241,7 +259,9 @@ fn final_reply(input: &Input<'_, '_>, agent: &str, done: Option<&Published>) -> 
 #[derive(Default)]
 struct MainCounts {
     launched: BTreeSet<String>,
-    finished: BTreeSet<String>,
+    /// For each launched subagent (`agt_`), the final reply of its latest
+    /// launch, if that launch finished.
+    finished: BTreeMap<String, String>,
     segments: BTreeSet<String>,
     unrooted: u64,
     compacted: bool,
@@ -312,12 +332,22 @@ fn main_counts(input: &Input<'_, '_>) -> Result<HashMap<String, MainCounts>, Str
             });
             if launched_in_range {
                 let entry = counts.entry(session.to_owned()).or_default();
-                entry.launched.insert(public_coverage_digest("agt_", agent));
-                // Only a finished launch reports the usage of the final reply.
-                if result.get("status").and_then(Value::as_str) == Some("completed")
-                    && let Some(usage) = result.get("usage").and_then(launch_usage)
+                let id = public_coverage_digest("agt_", agent);
+                entry.launched.insert(id.clone());
+                // A subagent can be resumed: the latest launch in the file
+                // decides, and only a finished launch reports the usage of
+                // its final reply.
+                match result
+                    .get("usage")
+                    .filter(|_| result.get("status").and_then(Value::as_str) == Some("completed"))
+                    .and_then(launch_usage)
                 {
-                    entry.finished.insert(final_digest(agent, usage));
+                    Some(usage) => {
+                        entry.finished.insert(id, final_digest(agent, usage));
+                    }
+                    None => {
+                        entry.finished.remove(&id);
+                    }
                 }
             }
         }

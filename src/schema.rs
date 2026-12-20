@@ -359,8 +359,9 @@ pub enum CoverageProof {
         unanswered_attempts: u64,
         /// The subagents that selected requests launched (`agt_`).
         launched_agents: Vec<String>,
-        /// For each of them that finished, its ID and the usage of its
-        /// final reply as the launch reports it (`fin_`).
+        /// For each of them whose latest launch in the file finished, its ID
+        /// and the usage of its final reply as the launch reports it
+        /// (`fin_`).
         finished_agents: Vec<String>,
         /// For each selected `compact_boundary`, the root of the segment it
         /// closes (`seg_`): the first prompt or the boundary before it.
@@ -386,6 +387,10 @@ pub enum CoverageProof {
         /// The subagent's ID and the usage of its last message, when the
         /// import published that message (`fin_`).
         final_reply: Option<String>,
+        /// Whether the file holds a record after `until_ms`: the subagent
+        /// went on writing past the selection, so its records up to the
+        /// bound are written.
+        continues_after_selection: bool,
     },
     /// The compaction log of a session.
     Compaction {

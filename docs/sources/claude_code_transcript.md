@@ -271,15 +271,21 @@ The import judges from the records which file it read, and adds:
   and `final_reply` is the ID with the four usage counts of the file's
   last message, present only when the import published that message: a
   file still growing, a selection that ends before the last message and a
-  file without a reply all leave it `null`.
+  file without a reply all leave it `null`. `continues_after_selection`
+  is true when the selection has an upper bound and the file holds a
+  record after it: the subagent went on writing past the selection, so
+  its records up to the bound are written, and its later requests belong
+  to the range that holds their start.
 - **Main transcript**: any other file, `file = main`, with:
   - `unanswered_attempts`, the unanswered attempts among the published
     requests (Unanswered attempts above);
   - `launched_agents`, the subagents that selected requests launched: the
     `agentId` that `toolUseResult` names on a tool result of a tool whose
     message the range selects;
-  - `finished_agents`, for each of them whose launch reports `status =
-    completed`, the ID with the four counts of the launch's `usage`. On
+  - `finished_agents`, for each of them whose latest launch in the file
+    reports `status = completed`, the ID with the four counts of that
+    launch's `usage`; a subagent can be resumed, and a later launch in the
+    background clears it. On
     engines 2.1.340 to 2.1.353 that usage was the subagent's last message
     in all 15 finished launches observed, so it matches the subagent
     file's `final_reply` when the import reached that message. A launch in
