@@ -123,6 +123,9 @@ fn place(
         }
         match record.pointer("/provenance/source").and_then(Value::as_str) {
             None | Some("art_cli") => {}
+            // A coverage proof is no unit: it states no usage and no time
+            // of the transcript.
+            Some(CLAUDE_TRANSCRIPT) if record["event_type"] == "transcript_coverage" => {}
             Some(CLAUDE_TRANSCRIPT) => records.push(record),
             Some(source) => return Err(unsupported(id, source)),
         }
