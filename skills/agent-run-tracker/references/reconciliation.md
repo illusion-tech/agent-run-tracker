@@ -251,8 +251,9 @@ UTC month if `--year-month` is omitted.
 ### Link a commit
 
 Check for an existing link first. Supply the original commit OID explicitly,
-from a clone that holds the commit, and read back the full `original_oid`
-that is recorded. Outside a Git repository only a full OID is accepted.
+from a checkout of the Run's repository that holds its `base_oid`, and read
+back the full `original_oid` that is recorded. Anywhere else, or for a Run
+without `base_oid`, only a full OID is accepted.
 Use `--role contributing` for a supporting run.
 
 ```sh

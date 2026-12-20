@@ -31,6 +31,7 @@ no-oid = 无法确定提交 OID，请传入 --oid。
 invalid-oid = --oid { $oid } 不是提交 OID：需要 4 到 64 位十六进制字符。
 unknown-commit = 当前 Git 仓库没有名为 { $oid } 的提交，请在含该提交的仓库内关联。
 ambiguous-oid = { $oid } 对应当前仓库的多个提交，请给出更长的前缀或完整 OID。
+abbreviated-oid-unconfirmed-repository = { $oid } 是缩写 OID，而无法确认当前 Git 仓库是 Run { $run } 的源码仓（Run 未记录起点提交，或本仓库没有它）。请在该 Run 的源码仓内运行或传入完整 OID。
 abbreviated-oid-outside-repository = { $oid } 是缩写 OID。不在 Git 仓库中时只接受完整 OID（SHA-1 为 40 位、SHA-256 为 64 位十六进制），请在仓库内运行或传入完整 OID。
 oid-resolution-failed = 无法运行 git 解析 --oid { $oid }：{ $reason }
 publish-unit = 需要 --task 或 --run。
