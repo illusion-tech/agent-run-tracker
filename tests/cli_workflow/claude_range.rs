@@ -750,7 +750,8 @@ fn a_deferred_run_is_closed_once_its_session_stops() {
     let tail = cli.ingest(&file, None);
     assert_eq!(tail["pending_requests"], json!(1));
     let until = (T + 2_500).to_string();
-    let deferred = cli.defer(&["--until-ms", &until]);
+    // An empty gap reason declares no gap.
+    let deferred = cli.defer(&["--until-ms", &until, "--gap-reason", " "]);
     assert!(deferred.status.success(), "{deferred:?}");
     let out: Value = serde_json::from_slice(&deferred.stdout).unwrap();
     assert_eq!(
@@ -760,7 +761,9 @@ fn a_deferred_run_is_closed_once_its_session_stops() {
     // The pointer is free, the worktree's record moved into the repository's.
     assert_eq!(cli.json(&["run", "status"])["active"], Value::Null);
     assert!(!cli.pending_record(&run).exists());
-    assert!(cli.deferred_record(&run).exists());
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(cli.deferred_record(&run)).unwrap()).unwrap();
+    assert_eq!(record.get("gap_reason"), None);
     let listed = cli.json(&["run", "deferred"]);
     assert_eq!(listed["deferred"][0]["run_id"], json!(run));
     assert_eq!(listed["deferred"][0]["selections"], json!(1));
@@ -814,10 +817,32 @@ fn finalize_ends_a_run_as_partial_only_when_told() {
     cli.ingest(&file, None);
     assert!(cli.defer(&[]).status.success());
     fs::remove_file(&file).unwrap();
-    refused(
-        &cli.art(&["run", "finalize", "--run", &run]),
-        "finalize_incomplete",
+    let incomplete = cli.art(&["run", "finalize", "--run", &run]);
+    refused(&incomplete, "finalize_incomplete");
+    // One JSON error carries what each import found.
+    let error: Value = serde_json::from_slice(&incomplete.stderr).unwrap();
+    assert_eq!(
+        (&error["kind"], &error["run_id"]),
+        (&json!("validation"), &json!(run))
     );
+    assert!(error["imports"][0]["error"].is_string(), "{error}");
+    // Another data repository is refused, not silently replaced.
+    let other = cli.root.join("other-data");
+    fs::create_dir_all(&other).unwrap();
+    let elsewhere = run_art(
+        &cli.root,
+        &cli.root.join("config.json"),
+        &[
+            "--data-repo",
+            other.to_str().unwrap(),
+            "--json",
+            "run",
+            "finalize",
+            "--run",
+            &run,
+        ],
+    );
+    refused(&elsewhere, "deferred_data_repo_mismatch");
     assert!(!fs::read_to_string(&run_file).unwrap().contains("run_ended"));
     assert!(cli.deferred_record(&run).exists());
     let closed = cli.json(&["run", "finalize", "--run", &run, "--allow-partial"]);
