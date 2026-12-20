@@ -63,9 +63,12 @@ are described on their GitHub Release pages.
   the Agent calls still without a result, the segment root of each
   selected compaction boundary, whether the session compacted, the calls
   of its compaction log in the selection (empty when the transcript sits
-  where the harness writes the session, an engine from 2.1.340 wrote it
-  and it has no log, `null` when the import cannot tell, such as for a
-  copy), and each entry point with its
+  in the harness's own `projects` directory, in `CLAUDE_CONFIG_DIR` or
+  `~/.claude`, in the directory named after the session's working
+  directory, an engine from 2.1.340 wrote it and it has no log; `null`
+  when the import cannot tell, such as for a copy, even in a directory of
+  the same name, or for a log it would not import), and each entry point
+  with its
   engine version, `unknown` where a record names none; for a subagent
   file, its ID, the end of each launch it published (the reply that hands
   the result back, numbered by its place, with the tool calls up to it),

@@ -339,11 +339,15 @@ The import judges from the records which file it read, and adds:
     writes the file with the first compaction call, before any boundary,
     so a precomputed call sent before the first boundary still shows here.
     It is empty when the file is missing, the transcript sits where the
-    harness writes the session (a directory named after a working
-    directory that the session's records name, `cwd`, each character other
-    than an ASCII letter or digit replaced by `-`; 82 of 83 transcripts
-    observed, the other states `null`), and every record of the session
-    that names an engine names 2.1.340 or later. The earliest `sent` in any
+    harness writes the session, and every record of the session that names
+    an engine names 2.1.340 or later. The harness writes the session in a
+    directory of its `projects` directory, which is in `CLAUDE_CONFIG_DIR`
+    when that is set for `art` and otherwise in `.claude` in the user's
+    home, named after a working directory that the session's records name,
+    `cwd`, each character other than an ASCII letter or digit replaced by
+    `-` (82 of 83 transcripts observed; the other states `null`). A copy
+    elsewhere, even in a directory of the same name, is not where the
+    harness writes the session. The earliest `sent` in any
     compaction log of 83 local sessions is from 2.1.340: earlier engines
     wrote boundaries without the file. From 2.1.340 on, no session wrote a
     boundary of its own without the file, while one wrote the file for a
@@ -352,7 +356,8 @@ The import judges from the records which file it read, and adds:
     log, so it pairs with nothing in its own. It is `null` when the import
     cannot tell: a transcript read from elsewhere, such as a copy, a
     session ID other than hex digits and dashes, an earlier engine or none,
-    or a log it cannot read;
+    or a log it cannot read or would not import, such as one with a record
+    that is no valid call or a `came` whose `sent` is missing;
   - `engines`: each entry point and engine version that the selected
     messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as
     `claude-desktop@2.1.353`; a record without a valid entry point names

@@ -80,7 +80,11 @@ the compaction log when present. A compaction belongs to the range holding
 its `sent` time even if `came` arrives later. A lone `sent` stays pending
 even with `--finalize`. Repeat the same bounds once `came` arrives. For an
 ended Run add `--run "$run"` to target that Run. Replaying a file or its
-copy adds no duplicate requests.
+copy adds no duplicate requests. Import the main transcript from where the
+harness wrote it, under `$CLAUDE_CONFIG_DIR/projects` or
+`~/.claude/projects`: only there can its coverage proof state that the
+session made no compaction call. A copy, even in a directory of the same
+name, cannot.
 
 Without bounds, drop both options from both commands.
 

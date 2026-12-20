@@ -2748,7 +2748,7 @@ fn read_source(
                     finalize: selection.finalize,
                 },
                 &text,
-                log.file.parent(),
+                claude_code::native_dir(log.file).as_deref(),
             )
             .map_err(CliError::Validation)?;
             // The coverage proofs go with the records an import publishes;

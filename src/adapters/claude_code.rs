@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::claude_transcript::{CompactionLog, Parsed, TranscriptFilter};
 use crate::schema::EventEnvelope;
@@ -76,10 +76,11 @@ pub fn parse_claude_code_range(
     )
 }
 
-/// As [`parse_claude_code_range`], for a transcript read from
-/// `transcript_dir`: a main transcript's coverage proof states the calls of
-/// each session's compaction log there, or that it has none when the
-/// directory is the one the harness writes the session to.
+/// As [`parse_claude_code_range`], for a transcript that the harness wrote
+/// in `transcript_dir`, as [`native_dir`] finds it: a main transcript's
+/// coverage proof states the calls of each session's compaction log there,
+/// or that it has none. Pass `None` for a copy, or a file whose place is
+/// not known.
 ///
 /// # Errors
 /// As [`parse_claude_code_range`].
@@ -136,9 +137,10 @@ pub fn parse_claude_code_file(
     // named after it, next to its transcript. Only a session ID of hex
     // digits and dashes names a path. A missing log shows that the session
     // made no compaction call only where the harness writes the session:
-    // the directory named after a working directory of the session, by an
-    // engine that writes the log. A copy elsewhere, an earlier engine, or a
-    // log that cannot be read, tells nothing.
+    // its own directory, named after a working directory of the session, by
+    // an engine that writes the log. A copy elsewhere, even in a directory
+    // of the same name, an earlier engine, or a log that cannot be read,
+    // tells nothing.
     let mut cwds: HashMap<&str, HashSet<String>> = HashMap::new();
     let mut engines: HashMap<&str, (u64, u64, u64)> = HashMap::new();
     for (_, record) in &lines {
@@ -197,6 +199,38 @@ pub fn parse_claude_code_file(
         &lines,
         &compaction_log,
     )
+}
+
+/// The directory that the harness wrote the session transcript `file` in,
+/// when `file` is there: a directory of the harness's `projects` directory,
+/// which is in `CLAUDE_CONFIG_DIR` when that is set and otherwise in
+/// `.claude` in the user's home. A copy anywhere else, even in a directory
+/// of the same name, is in none.
+#[must_use]
+pub fn native_dir(file: &Path) -> Option<PathBuf> {
+    let roots = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+        Some(config) => vec![PathBuf::from(config).join("projects")],
+        None => ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(".claude").join("projects"))
+            .collect(),
+    };
+    native_dir_in(file, &roots)
+}
+
+/// As [`native_dir`], for the given `projects` directories. Links are
+/// resolved: the file is where its content is.
+#[must_use]
+pub fn native_dir_in(file: &Path, projects: &[PathBuf]) -> Option<PathBuf> {
+    let dir = std::fs::canonicalize(file).ok()?.parent()?.to_path_buf();
+    let parent = dir.parent()?;
+    projects
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .any(|root| root == parent)
+        .then_some(dir)
 }
 
 /// The name the harness gives the directory of a working directory's
