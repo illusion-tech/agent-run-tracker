@@ -154,6 +154,7 @@ const TRANSCRIPT_COVERAGE_SUBAGENT_KEYS: &[&str] = &[
     "published_requests",
     "pending_requests",
     "final_reply",
+    "continues_after_selection",
     "provenance",
 ];
 

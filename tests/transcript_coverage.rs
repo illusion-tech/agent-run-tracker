@@ -494,6 +494,68 @@ fn a_launch_in_the_background_names_no_final_reply() {
     assert!(finished_agents.is_empty());
 }
 
+/// The result of a launch of `agent` that finished with `usage`, or that
+/// runs in the background without one.
+fn launch_with(tool: &str, agent: &str, seconds: u32, usage: Option<[u64; 4]>) -> Value {
+    let mut record = launched(tool, agent, seconds);
+    record["toolUseResult"] = match usage {
+        Some([input, write, read, output]) => json!({
+            "agentId": agent, "status": "completed",
+            "usage": {"input_tokens": input, "cache_creation_input_tokens": write,
+                      "cache_read_input_tokens": read, "output_tokens": output},
+        }),
+        None => json!({"agentId": agent, "status": "async_launched"}),
+    };
+    record
+}
+
+/// Request A launches subagent X, request B resumes it; `first` and
+/// `second` are what the two launches report.
+fn resumed(first: Option<[u64; 4]>, second: Option<[u64; 4]>) -> Vec<Value> {
+    vec![
+        prompt("R", None, 1),
+        api("A-req", None, 2, "2.1.353"),
+        reply("A", "A-req", 3, Some("T1")),
+        launch_with("T1", "agent-x", 4, first),
+        api("B-req", None, 5, "2.1.353"),
+        reply("B", "B-req", 6, Some("T2")),
+        launch_with("T2", "agent-x", 7, second),
+        progress(8),
+    ]
+}
+
+#[test]
+fn the_latest_launch_of_a_resumed_subagent_decides() {
+    // Both launches finished: one subagent, the final reply of the second.
+    let parsed = parse(
+        &run(1),
+        &resumed(Some([1, 0, 0, 1]), Some([7, 0, 0, 5])),
+        None,
+        None,
+    );
+    let event = &parsed.coverage[0];
+    assert_eq!(record_violations(event), vec![]);
+    let CoverageProof::Main {
+        launched_agents,
+        finished_agents,
+        ..
+    } = proof(event)
+    else {
+        panic!("expected a main proof")
+    };
+    assert_eq!(launched_agents, &vec![agt("agent-x")]);
+    assert_eq!(finished_agents, &vec![fin("agent-x")]);
+    // Resumed in the background after it finished: no final reply yet.
+    let parsed = parse(&run(1), &resumed(Some([7, 0, 0, 5]), None), None, None);
+    let CoverageProof::Main {
+        finished_agents, ..
+    } = proof(&parsed.coverage[0])
+    else {
+        panic!("expected a main proof")
+    };
+    assert!(finished_agents.is_empty());
+}
+
 #[test]
 fn a_subagent_file_proves_its_final_reply_only_when_published() {
     let records = vec![
@@ -515,6 +577,7 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             published_requests: 2,
             pending_requests: 0,
             final_reply: Some(fin("agent-x")),
+            continues_after_selection: false,
         }
     );
     assert_eq!(record_violations(&done.coverage[0]), vec![]);
@@ -530,19 +593,36 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             published_requests: 1,
             pending_requests: 1,
             final_reply: None,
+            continues_after_selection: false,
         }
     );
-    // A selection that leaves out the last reply proves no end either.
+    // A selection that leaves out the last reply proves no end, but that
+    // the subagent went on writing after the selection.
     let early = parse_with(&run(1), &records, None, Some(3), true);
     let CoverageProof::Subagent {
         final_reply,
         published_requests,
+        continues_after_selection,
         ..
     } = proof(&early.coverage[0])
     else {
         panic!("expected a subagent proof")
     };
-    assert_eq!((final_reply, *published_requests), (&None, 1));
+    assert_eq!(
+        (final_reply, *published_requests, *continues_after_selection),
+        (&None, 1, true)
+    );
+    assert_eq!(record_violations(&early.coverage[0]), vec![]);
+    // A bound after its last record: nothing follows the selection.
+    let all = parse_with(&run(1), &records, None, Some(100), true);
+    let CoverageProof::Subagent {
+        continues_after_selection,
+        ..
+    } = proof(&all.coverage[0])
+    else {
+        panic!("expected a subagent proof")
+    };
+    assert!(!continues_after_selection);
     // Only user records: nothing published, nothing proven.
     let empty = parse_with(&run(1), &records[..1], None, None, true);
     let CoverageProof::Subagent {

@@ -60,7 +60,8 @@ are described on their GitHub Release pages.
   finished, of its final reply as the launch reports it, the segment root
   of each selected compaction boundary, whether the session compacted,
   and each entry point with its engine version; for a subagent file, its
-  ID and its last message when published; for the compaction log, the
+  ID, its last message when published and whether the file continues
+  after the selection; for the compaction log, the
   segment root of each answered call, once per call. `art validate`
   checks each kind for its own fields. Its identity names the Run and the
   digest of its content, so the same import of the same content writes

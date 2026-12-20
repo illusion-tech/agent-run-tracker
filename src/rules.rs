@@ -612,9 +612,13 @@ fn transcript_coverage_shape(
             until_ms,
             agent,
             final_reply,
+            continues_after_selection,
             ..
         } => {
             selection(since_ms, until_ms, &mut broken);
+            if *continues_after_selection && until_ms.is_none() {
+                broken.push("continues_after_selection 需要 until_ms");
+            }
             if !is_coverage_digest("agt_", agent) {
                 broken.push("agent 必须是 agt_ 摘要");
             }
