@@ -58,6 +58,7 @@ deferred-uncollected-tail = 推迟收尾不声明 uncollected_tail：art run fin
 deferred-run-ended = Run { $run } 已结束，不能推迟收尾；核对后用 art run clear-ended 清理指针。
 deferred-unsupported-source = Run { $run } 含来源 { $source } 的记录，该来源尚不支持推迟收尾；请在会话内用 art run end 结束。
 deferred-without-imports = 本工作树没有导入 Run { $run } 的记录，无法推迟收尾；请先导入，或用 art run end 结束。
+inverted-range = --since-ms { $since } 晚于 --until-ms { $until }，范围为空。
 deferred-until-before-since = --until-ms { $until } 早于导入区间的起点 { $since }。
 deferred-record-invalid = Run { $run } 的待收尾记录无法使用：{ $reason }
 deferred-record-missing = 本仓库没有 Run { $run } 的待收尾记录。

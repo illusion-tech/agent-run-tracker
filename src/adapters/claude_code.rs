@@ -53,8 +53,9 @@ pub fn names_a_session(jsonl_content: &str) -> bool {
 /// `filter` selects and counting those still pending.
 ///
 /// # Errors
-/// Rejects a line that is not JSON, a nonempty log that is not a session
-/// transcript, and whatever the transcript adapter rejects.
+/// Rejects a range that ends before it starts, a line that is not JSON, a
+/// nonempty log that is not a session transcript, and whatever the
+/// transcript adapter rejects.
 pub fn parse_claude_code_range(
     run_id: &str,
     producer_instance_id: &str,
@@ -62,6 +63,7 @@ pub fn parse_claude_code_range(
     filter: &TranscriptFilter,
     jsonl_content: &str,
 ) -> Result<Parsed, String> {
+    super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let mut lines: Vec<(usize, Value)> = Vec::new();
     let mut offset = 0;
     for raw in jsonl_content.split_inclusive('\n') {

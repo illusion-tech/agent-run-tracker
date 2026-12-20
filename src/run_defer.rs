@@ -164,11 +164,14 @@ fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, C
         )));
     };
     let mut selection = import.selection;
+    // The range ends where the Run's work ends, so `finalize` never infers
+    // it again and a resumed session stays outside the Run.
+    let bound = selection.until_ms.map_or(until, |u| u.min(until));
     if let Some(since) = selection.since_ms
-        && since > until
+        && since > bound
     {
         return Err(CliError::Validation(format!(
-            "--until-ms `{until}` 早于导入区间的起点 `{since}` (deferred_until_before_since)"
+            "--until-ms `{bound}` 早于导入区间的起点 `{since}` (deferred_until_before_since)"
         )));
     }
     let bytes = fs::read(&selection.file)
@@ -189,9 +192,7 @@ fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, C
             selection.file
         )));
     }
-    // The range ends where the Run's work ends, so `finalize` never infers
-    // it again and a resumed session stays outside the Run.
-    selection.until_ms = Some(selection.until_ms.map_or(until, |u| u.min(until)));
+    selection.until_ms = Some(bound);
     Ok(DeferredImport {
         selection,
         producer_id,

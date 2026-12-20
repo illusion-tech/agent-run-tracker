@@ -351,19 +351,27 @@ mod tests {
     }
 }
 
-/// A lock taken without waiting and held through an operating-system file
-/// lock, so the operating system releases it when its holder exits, even
-/// after a crash. The lock file stays in place; only the lock on it matters.
-/// A second guard on the same file fails while the first is held, in this
-/// process as in another.
+/// How long [`ProcessLock::try_acquire`] tries a busy lock again.
+pub const PROCESS_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// A lock that does not wait for its holder, held through an
+/// operating-system file lock, so the operating system releases it when its
+/// holder exits, even after a crash. The lock file stays in place; only the
+/// lock on it matters. A second guard on the same file fails while the first
+/// is held, in this process as in another.
 #[derive(Debug)]
 pub struct ProcessLock {
     _file: fs::File,
 }
 
 impl ProcessLock {
-    /// Take the lock at `lock_path`, or fail at once with `busy` when
-    /// another guard holds it.
+    /// Take the lock at `lock_path`, or fail with `busy` when another guard
+    /// holds it.
+    ///
+    /// A child process started on Unix keeps the lock file open from its
+    /// fork until its exec, so a lock just released can stay held for that
+    /// moment: a busy lock is tried again for [`PROCESS_LOCK_GRACE`] before
+    /// it counts as held.
     ///
     /// # Errors
     /// Returns `busy` with the lock path, or a lock file that cannot be
@@ -382,13 +390,19 @@ impl ProcessLock {
             .truncate(false)
             .open(lock_path)
             .map_err(|err| format!("打开锁文件 {} 失败: {err}", lock_path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => {
-                Err(format!("{busy}（锁文件: {}）", lock_path.display()))
-            }
-            Err(fs::TryLockError::Error(err)) => {
-                Err(format!("锁定 {} 失败: {err}", lock_path.display()))
+        let deadline = std::time::Instant::now() + PROCESS_LOCK_GRACE;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(format!("{busy}（锁文件: {}）", lock_path.display()));
+                }
+                Err(fs::TryLockError::Error(err)) => {
+                    return Err(format!("锁定 {} 失败: {err}", lock_path.display()));
+                }
             }
         }
     }

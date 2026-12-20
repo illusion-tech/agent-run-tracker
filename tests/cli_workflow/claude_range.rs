@@ -1253,6 +1253,33 @@ fn defer_binds_the_content_the_import_read() {
     assert!(deferred.status.success(), "{deferred:?}");
 }
 
+/// A range that ends before it starts selects nothing; the import fails
+/// rather than record it.
+#[test]
+fn an_inverted_range_is_refused() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&unanswered());
+    let (since, until) = ((T + 2_000).to_string(), (T - 2_000).to_string());
+    for reader in ["claude-code", "claude-code-otel"] {
+        refused(
+            &cli.art(&[
+                "ingest",
+                reader,
+                "--file",
+                &file,
+                "--since-ms",
+                &since,
+                "--until-ms",
+                &until,
+            ]),
+            "inverted_range",
+        );
+    }
+    assert_eq!(Cli::requests_in(&run_file), 0);
+    assert!(!cli.pending_record(&run).exists());
+}
+
 /// What an import read binds the source only once it names its session:
 /// an empty read, or file history alone, begins any transcript, so another
 /// session taking the path would pass for growth.

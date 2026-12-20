@@ -627,7 +627,8 @@ events can succeed. The CLI format rejects the range options and uses
 select whole units, as [Range import](sources/ranges.md) states: a request
 for the transcript, the OTel logs and MiniMax Code, a turn for ZCode, and a
 request group by `PLANNER_RESPONSE.created_at_ms` for Antigravity, which
-also takes the step bounds `--from-step` and `--to-step`. Codex Desktop takes
+also takes the step bounds `--from-step` and `--to-step`. The transcript and
+the OTel logs reject `--since-ms` after `--until-ms` (`inverted_range`). Codex Desktop takes
 inclusive ordinal bounds and rejects the others, and step bounds are
 rejected by every command but Antigravity. See
 [Desktop import and replay](sources/codex_desktop_jsonl.md) for the range,
