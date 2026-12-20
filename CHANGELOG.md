@@ -52,20 +52,25 @@ are described on their GitHub Release pages.
 - **Transcript coverage proofs** (#145). Each `art ingest claude-code`
   import now writes, beside the records it publishes, one
   `transcript_coverage` record for each session of the file: counts and
-  digests only, never usage, prompts or native IDs. For the main
-  transcript it states the range's `sdk` requests, how many a message
-  answers, the unanswered attempts it published, digests of the subagents
-  that requests in the range launched, the segment root of each
-  compaction boundary in the range, and the engine versions it saw; for a
-  subagent file, the digest of its ID; for the compaction log, the
-  segment roots of its answered calls. Its identity names the Run and the
-  digest of its content, so importing the same content again writes
-  nothing, and `events_written` counts it, so an import that only leaves
-  units pending now reports one record written. This is a schema change:
-  `art validate` of earlier releases rejects the new event type, so a
-  data repository moves its pinned release to this one before it
-  publishes a Run that holds one. The definition of a Run's usage, Agent
-  work calls only, is in `docs/architecture.md` section 3.6.
+  digests only, never usage, prompts or native IDs. Every proof states its
+  selection (`since_ms`, `until_ms`, `finalize`), the request records the
+  import published for the session and the requests it left pending. For
+  the main transcript it adds the unanswered attempts among them, digests
+  of the subagents that selected requests launched and, for each that
+  finished, of its final reply as the launch reports it, the segment root
+  of each selected compaction boundary, whether the session compacted,
+  and each entry point with its engine version; for a subagent file, its
+  ID and its last message when published; for the compaction log, the
+  segment root of each answered call, once per call. `art validate`
+  checks each kind for its own fields. Its identity names the Run and the
+  digest of its content, so the same import of the same content writes
+  nothing, while `events_written` counts a new proof, so an import that
+  only leaves units pending now reports one record written. A preview
+  writes and reports none. This is a schema change: `art validate` of
+  earlier releases rejects the new event type, so a data repository moves
+  its pinned release to this one before it publishes a Run that holds
+  one. The definition of a Run's usage, Agent work calls only, is in
+  `docs/architecture.md` section 3.6.
 - **Uncollected tail** (#134). A Run that imports its own Claude Code
   session ends while the request that runs the import is still in flight.
   Preview and import now report `pending_tail_only`, true when everything

@@ -6,6 +6,7 @@ mod support;
 use agent_run_tracker::adapters::claude_code::parse_claude_code_range;
 use agent_run_tracker::adapters::claude_transcript::{Parsed, TranscriptFilter};
 use agent_run_tracker::identity::{RecordKey, TranscriptRecord};
+use agent_run_tracker::redaction::check_raw_public_event_json;
 use agent_run_tracker::rules::record_violations;
 use agent_run_tracker::schema::{
     CoverageProof, EventEnvelope, EventPayload, MetricScope, public_coverage_digest,
@@ -75,12 +76,25 @@ fn reply(id: &str, request: &str, seconds: u32, tool: Option<&str>) -> Value {
     record
 }
 
-/// The result of an Agent tool call that launched subagent `agent`.
+/// The result of an Agent tool call whose subagent `agent` finished, with
+/// the usage of its final reply as the launch reports it.
 fn launched(tool: &str, agent: &str, seconds: u32) -> Value {
     let mut record = base("user", &format!("{tool}-r"), Some("p"), seconds, "2.1.353");
     record["message"] =
         json!({"content": [{"type": "tool_result", "tool_use_id": tool, "content": "x"}]});
-    record["toolUseResult"] = json!({"agentId": agent, "status": "completed"});
+    record["toolUseResult"] = json!({
+        "agentId": agent, "status": "completed",
+        "usage": {"input_tokens": 7, "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": 0, "output_tokens": 5},
+    });
+    record
+}
+
+/// The result of an Agent tool call that runs subagent `agent` in the
+/// background: no final reply yet.
+fn launched_async(tool: &str, agent: &str, seconds: u32) -> Value {
+    let mut record = launched(tool, agent, seconds);
+    record["toolUseResult"] = json!({"agentId": agent, "status": "async_launched"});
     record
 }
 
@@ -101,6 +115,14 @@ fn subagent(agent: &str, uuid: &str, seconds: u32) -> Value {
     record["isSidechain"] = json!(true);
     record["agentId"] = json!(agent);
     record["message"] = json!({"role": "user", "content": "x"});
+    record
+}
+
+/// A subagent's reply `id`, with the usage of `reply`.
+fn subagent_reply(agent: &str, id: &str, seconds: u32) -> Value {
+    let mut record = reply(id, &format!("{id}-req"), seconds, None);
+    record["isSidechain"] = json!(true);
+    record["agentId"] = json!(agent);
     record
 }
 
@@ -139,10 +161,20 @@ fn log(records: &[Value]) -> String {
 }
 
 fn parse(run_id: &str, records: &[Value], since: Option<u32>, until: Option<u32>) -> Parsed {
+    parse_with(run_id, records, since, until, false)
+}
+
+fn parse_with(
+    run_id: &str,
+    records: &[Value],
+    since: Option<u32>,
+    until: Option<u32>,
+    finalize: bool,
+) -> Parsed {
     let filter = TranscriptFilter {
         since_ms: since.map(ms),
         until_ms: until.map(ms),
-        finalize: false,
+        finalize,
     };
     parse_claude_code_range(run_id, "prod", None, &filter, &log(records)).unwrap()
 }
@@ -160,6 +192,11 @@ fn agt(id: &str) -> String {
 
 fn seg(id: &str) -> String {
     public_coverage_digest("seg_", id)
+}
+
+/// The final reply of subagent `agent` with the usage that `reply` states.
+fn fin(agent: &str) -> String {
+    public_coverage_digest("fin_", &format!("{agent}\0{}\0{}\0{}\0{}", 7, 0, 0, 5))
 }
 
 /// A session with the first prompt R, request A that launches subagent X,
@@ -182,24 +219,52 @@ fn main_session() -> Vec<Value> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
+fn main_proof(
+    (since_ms, until_ms): (Option<i64>, Option<i64>),
+    (published_requests, pending_requests, unanswered_attempts): (u64, u64, u64),
+    launched_agents: Vec<String>,
+    finished_agents: Vec<String>,
+    boundary_segments: Vec<String>,
+    unrooted_boundaries: u64,
+    session_compacted: bool,
+    engines: &[&str],
+) -> CoverageProof {
+    CoverageProof::Main {
+        since_ms,
+        until_ms,
+        finalize: false,
+        published_requests,
+        pending_requests,
+        unanswered_attempts,
+        launched_agents,
+        finished_agents,
+        boundary_segments,
+        unrooted_boundaries,
+        session_compacted,
+        engines: engines.iter().map(|e| (*e).to_owned()).collect(),
+    }
+}
+
 #[test]
-fn a_main_transcript_proves_its_requests_launches_and_boundaries() {
+fn a_main_transcript_proves_what_it_published() {
     let run_id = run(1);
     let parsed = parse(&run_id, &main_session(), None, None);
     assert_eq!(parsed.coverage.len(), 1);
     let event = &parsed.coverage[0];
+    // A, C and D, and the attempt B that C retried.
     assert_eq!(
         proof(event),
-        &CoverageProof::Main {
-            sdk_requests: 4,
-            answered_requests: 3,
-            unanswered_attempts: 1,
-            launched_agents: vec![agt("agent-x")],
-            boundary_segments: vec![seg("R")],
-            unrooted_boundaries: 0,
-            engine_min: Some("2.1.352".into()),
-            engine_max: Some("2.1.353".into()),
-        }
+        &main_proof(
+            (None, None),
+            (4, 0, 1),
+            vec![agt("agent-x")],
+            vec![fin("agent-x")],
+            vec![seg("R")],
+            0,
+            true,
+            &["claude-desktop@2.1.353"],
+        )
     );
     // The proof is a record of the source, of its own kind, and passes the
     // rules that the writer and `art validate` apply.
@@ -214,26 +279,60 @@ fn a_main_transcript_proves_its_requests_launches_and_boundaries() {
         RecordKey::decode(&event.ingest_event_id).unwrap(),
         RecordKey::ClaudeTranscript(TranscriptRecord::Coverage { run, .. }) if run == run_id
     ));
-    // The usage records stay apart from the proof.
-    assert!(
-        parsed
-            .events
-            .iter()
-            .all(|e| !matches!(e.payload, EventPayload::TranscriptCoverage { .. }))
+    // The proof counts exactly the requests the import publishes.
+    let requests = parsed
+        .events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::RequestCompleted { .. }))
+        .count();
+    assert_eq!(requests, 4);
+}
+
+#[test]
+fn a_reply_still_in_flight_is_pending_not_published() {
+    // D has its terminal record, but nothing follows it yet.
+    let mut records = main_session();
+    records.pop();
+    let parsed = parse(&run(1), &records, None, None);
+    let CoverageProof::Main {
+        published_requests,
+        pending_requests,
+        ..
+    } = proof(&parsed.coverage[0])
+    else {
+        panic!("expected a main proof")
+    };
+    assert_eq!((*published_requests, *pending_requests), (3, 1));
+    // With --finalize the reply is published and nothing is pending.
+    let done = parse_with(&run(1), &records, None, None, true);
+    let CoverageProof::Main {
+        published_requests,
+        pending_requests,
+        finalize,
+        ..
+    } = proof(&done.coverage[0])
+    else {
+        panic!("expected a main proof")
+    };
+    assert_eq!(
+        (*published_requests, *pending_requests, *finalize),
+        (4, 0, true)
     );
 }
 
 #[test]
-fn a_proof_holds_only_counts_and_digests() {
-    let parsed = parse(&run(1), &main_session(), None, None);
+fn a_proof_holds_only_counts_digests_and_its_selection() {
+    let parsed = parse(&run(1), &main_session(), Some(1), Some(100));
     let text = serde_json::to_string(&parsed.coverage[0]).unwrap();
     for native in ["agent-x", "\"R\"", "A-req", SESSION, "toolu", "Agent"] {
         assert!(!text.contains(native), "{native} leaked into {text}");
     }
+    assert!(text.contains(&format!("\"since_ms\":{}", ms(1))));
+    assert!(text.contains(&format!("\"until_ms\":{}", ms(100))));
 }
 
 #[test]
-fn the_same_import_gives_the_same_proof_and_another_content_another() {
+fn the_same_import_gives_the_same_proof_and_another_selection_another() {
     let run_id = run(1);
     let records = main_session();
     let first = parse(&run_id, &records, None, None);
@@ -244,36 +343,45 @@ fn the_same_import_gives_the_same_proof_and_another_content_another() {
         first.coverage[0].ingest_event_id,
         shorter.coverage[0].ingest_event_id
     );
+    // Two empty selections state different bounds.
+    let empty = parse(&run_id, &records, Some(100), None);
+    let other = parse(&run_id, &records, Some(200), None);
+    assert_ne!(
+        empty.coverage[0].ingest_event_id,
+        other.coverage[0].ingest_event_id
+    );
     // Another Run's proof of the same content is its own record.
-    let other = parse(&run(2), &records, None, None);
+    let elsewhere = parse(&run(2), &records, None, None);
     assert_ne!(
         first.coverage[0].ingest_event_id,
-        other.coverage[0].ingest_event_id
+        elsewhere.coverage[0].ingest_event_id
     );
 }
 
 #[test]
 fn a_range_proves_only_what_it_selects() {
-    // The range holds B, C, K, D: not A, its launch or the prompt.
+    // The range holds B, C, K and D: not A, its launch or the prompt.
     let parsed = parse(&run(1), &main_session(), Some(5), None);
     assert_eq!(
         proof(&parsed.coverage[0]),
-        &CoverageProof::Main {
-            sdk_requests: 3,
-            answered_requests: 2,
-            unanswered_attempts: 1,
-            launched_agents: vec![],
-            boundary_segments: vec![seg("R")],
-            unrooted_boundaries: 0,
-            engine_min: Some("2.1.353".into()),
-            engine_max: Some("2.1.353".into()),
-        }
+        &main_proof(
+            (Some(ms(5)), None),
+            (3, 0, 1),
+            vec![],
+            vec![],
+            vec![seg("R")],
+            0,
+            true,
+            &["claude-desktop@2.1.353"],
+        )
     );
-    // A range before the boundary leaves it out.
+    // A range before the boundary leaves it out, but the file still shows
+    // that the session compacted.
     let early = parse(&run(1), &main_session(), None, Some(8));
     let CoverageProof::Main {
         boundary_segments,
         launched_agents,
+        session_compacted,
         ..
     } = proof(&early.coverage[0])
     else {
@@ -281,30 +389,31 @@ fn a_range_proves_only_what_it_selects() {
     };
     assert!(boundary_segments.is_empty());
     assert_eq!(launched_agents, &vec![agt("agent-x")]);
+    assert!(*session_compacted);
 }
 
 #[test]
-fn a_range_that_selects_nothing_still_proves_the_file_was_read() {
+fn a_range_that_selects_nothing_still_states_its_selection() {
     let parsed = parse(&run(1), &main_session(), Some(100), None);
     assert!(parsed.events.is_empty());
     assert_eq!(
         proof(&parsed.coverage[0]),
-        &CoverageProof::Main {
-            sdk_requests: 0,
-            answered_requests: 0,
-            unanswered_attempts: 0,
-            launched_agents: vec![],
-            boundary_segments: vec![],
-            unrooted_boundaries: 0,
-            engine_min: None,
-            engine_max: None,
-        }
+        &main_proof(
+            (Some(ms(100)), None),
+            (0, 0, 0),
+            vec![],
+            vec![],
+            vec![],
+            0,
+            true,
+            &[],
+        )
     );
     assert_eq!(record_violations(&parsed.coverage[0]), vec![]);
 }
 
 #[test]
-fn a_boundary_without_a_root_in_the_file_is_counted_apart() {
+fn a_boundary_without_a_named_root_is_counted_apart() {
     let records = vec![
         boundary("K0", 1, "2.1.353"),
         prompt("U", Some("K0"), 2),
@@ -322,49 +431,190 @@ fn a_boundary_without_a_root_in_the_file_is_counted_apart() {
     // K1 closes the segment that K0 starts; K0's own root is not here.
     assert_eq!(boundary_segments, &vec![seg("K0")]);
     assert_eq!(*unrooted_boundaries, 1);
+    // A root that names no ID ends the segment before it: the boundary
+    // after it is unrooted, never paired with the older root.
+    let mut nameless = prompt("", None, 2);
+    nameless["uuid"] = json!(" ");
+    let records = vec![prompt("R", None, 1), nameless, boundary("K", 3, "2.1.353")];
+    let parsed = parse(&run(1), &records, None, None);
+    let CoverageProof::Main {
+        boundary_segments,
+        unrooted_boundaries,
+        ..
+    } = proof(&parsed.coverage[0])
+    else {
+        panic!("expected a main proof")
+    };
+    assert!(boundary_segments.is_empty());
+    assert_eq!(*unrooted_boundaries, 1);
 }
 
 #[test]
-fn a_subagent_file_proves_its_own_id() {
-    let records = vec![subagent("agent-x", "s1", 1), subagent("agent-x", "s2", 2)];
+fn engines_pair_each_entry_point_with_its_version() {
+    let mut records = main_session();
+    records[10]["entrypoint"] = json!("cli");
+    records[10]["version"] = json!("2.1.354");
     let parsed = parse(&run(1), &records, None, None);
+    let CoverageProof::Main { engines, .. } = proof(&parsed.coverage[0]) else {
+        panic!("expected a main proof")
+    };
     assert_eq!(
-        proof(&parsed.coverage[0]),
+        engines,
+        &vec![
+            "claude-desktop@2.1.353".to_owned(),
+            "cli@2.1.354".to_owned()
+        ]
+    );
+    // A record without an entry point names an unknown one.
+    records[10].as_object_mut().unwrap().remove("entrypoint");
+    let parsed = parse(&run(1), &records, None, None);
+    let CoverageProof::Main { engines, .. } = proof(&parsed.coverage[0]) else {
+        panic!("expected a main proof")
+    };
+    assert!(
+        engines.contains(&"unknown@2.1.354".to_owned()),
+        "{engines:?}"
+    );
+}
+
+#[test]
+fn a_launch_in_the_background_names_no_final_reply() {
+    let mut records = main_session();
+    records[3] = launched_async("T", "agent-x", 4);
+    let parsed = parse(&run(1), &records, None, None);
+    let CoverageProof::Main {
+        launched_agents,
+        finished_agents,
+        ..
+    } = proof(&parsed.coverage[0])
+    else {
+        panic!("expected a main proof")
+    };
+    assert_eq!(launched_agents, &vec![agt("agent-x")]);
+    assert!(finished_agents.is_empty());
+}
+
+#[test]
+fn a_subagent_file_proves_its_final_reply_only_when_published() {
+    let records = vec![
+        subagent("agent-x", "s1", 1),
+        subagent_reply("agent-x", "M1", 2),
+        subagent("agent-x", "s2", 3),
+        subagent_reply("agent-x", "M2", 4),
+    ];
+    // Finalized: both replies are published, the last one names the usage
+    // that the launch reports.
+    let done = parse_with(&run(1), &records, None, None, true);
+    assert_eq!(
+        proof(&done.coverage[0]),
         &CoverageProof::Subagent {
-            agent: agt("agent-x")
+            since_ms: None,
+            until_ms: None,
+            finalize: true,
+            agent: agt("agent-x"),
+            published_requests: 2,
+            pending_requests: 0,
+            final_reply: Some(fin("agent-x")),
         }
     );
-    assert_eq!(record_violations(&parsed.coverage[0]), vec![]);
+    assert_eq!(record_violations(&done.coverage[0]), vec![]);
+    // Still growing: the last reply is pending, so the file proves no end.
+    let growing = parse(&run(1), &records, None, None);
+    assert_eq!(
+        proof(&growing.coverage[0]),
+        &CoverageProof::Subagent {
+            since_ms: None,
+            until_ms: None,
+            finalize: false,
+            agent: agt("agent-x"),
+            published_requests: 1,
+            pending_requests: 1,
+            final_reply: None,
+        }
+    );
+    // A selection that leaves out the last reply proves no end either.
+    let early = parse_with(&run(1), &records, None, Some(3), true);
+    let CoverageProof::Subagent {
+        final_reply,
+        published_requests,
+        ..
+    } = proof(&early.coverage[0])
+    else {
+        panic!("expected a subagent proof")
+    };
+    assert_eq!((final_reply, *published_requests), (&None, 1));
+    // Only user records: nothing published, nothing proven.
+    let empty = parse_with(&run(1), &records[..1], None, None, true);
+    let CoverageProof::Subagent {
+        final_reply,
+        published_requests,
+        ..
+    } = proof(&empty.coverage[0])
+    else {
+        panic!("expected a subagent proof")
+    };
+    assert_eq!((final_reply, *published_requests), (&None, 0));
 }
 
 #[test]
-fn a_compaction_log_proves_the_segments_of_its_answered_calls() {
+fn a_compaction_log_proves_every_call_it_published() {
     let records = vec![
         sent("s1", "R", 1),
         came("c1", "s1", None, 2),
         sent("s2", "R", 3),
         came("c2", "s2", Some("req_1"), 4),
-        sent("s3", "K", 5),
+        sent("s3", "R", 5),
         came("c3", "s3", Some("req_2"), 6),
+        sent("s4", "K", 7),
     ];
     let parsed = parse(&run(1), &records, None, None);
-    let mut expected = vec![seg("R"), seg("K")];
-    expected.sort();
+    // The same segment twice, once per answered call; the unanswered call
+    // is published without a segment, and the lone sent is pending.
     assert_eq!(
         proof(&parsed.coverage[0]),
         &CoverageProof::Compaction {
-            compaction_segments: expected
+            since_ms: None,
+            until_ms: None,
+            finalize: false,
+            published_requests: 3,
+            pending_requests: 1,
+            compaction_segments: vec![seg("R"), seg("R")],
         }
     );
     assert_eq!(record_violations(&parsed.coverage[0]), vec![]);
     // A range takes a call by its `sent` time.
-    let late = parse(&run(1), &records, Some(5), None);
+    let late = parse(&run(1), &records, Some(5), Some(6));
     assert_eq!(
         proof(&late.coverage[0]),
         &CoverageProof::Compaction {
-            compaction_segments: vec![seg("K")]
+            since_ms: Some(ms(5)),
+            until_ms: Some(ms(6)),
+            finalize: false,
+            published_requests: 1,
+            pending_requests: 0,
+            compaction_segments: vec![seg("R")],
         }
     );
+}
+
+#[test]
+fn a_main_chain_entry_may_name_a_null_agent() {
+    let mut record = sent("s1", "R", 1);
+    record["attachment"]["sent"]["from"]["runs"][0]["agentId"] = Value::Null;
+    let parsed = parse(
+        &run(1),
+        &[record, came("c1", "s1", Some("req_1"), 2)],
+        None,
+        None,
+    );
+    let CoverageProof::Compaction {
+        compaction_segments,
+        ..
+    } = proof(&parsed.coverage[0])
+    else {
+        panic!("expected a compaction proof")
+    };
+    assert_eq!(compaction_segments, &vec![seg("R")]);
 }
 
 #[test]
@@ -376,15 +626,42 @@ fn a_proof_whose_identity_does_not_match_its_content_is_refused() {
         unreachable!()
     };
     let CoverageProof::Main {
-        unanswered_attempts,
-        ..
+        pending_requests, ..
     } = proof
     else {
         unreachable!()
     };
-    *unanswered_attempts = 0;
+    *pending_requests = 7;
     let codes: Vec<_> = record_violations(&event).iter().map(|v| v.code).collect();
     assert_eq!(codes, vec!["transcript_coverage_shape"]);
+}
+
+#[test]
+fn each_kind_of_proof_takes_only_its_own_fields() {
+    let main = parse(&run(1), &main_session(), None, None)
+        .coverage
+        .remove(0);
+    let raw = serde_json::to_value(&main).unwrap();
+    assert_eq!(check_raw_public_event_json(&raw), Ok(()));
+    // A field of another kind, harmless as it is, is refused before the
+    // record is read.
+    let mut extra = raw.clone();
+    extra["final_reply"] = Value::Null;
+    assert!(check_raw_public_event_json(&extra).is_err());
+    let mut extra = raw.clone();
+    extra["compaction_segments"] = json!([]);
+    assert!(check_raw_public_event_json(&extra).is_err());
+    // So is a kind that does not exist.
+    let mut unknown = raw;
+    unknown["file"] = json!("other");
+    assert!(check_raw_public_event_json(&unknown).is_err());
+    let sub = parse_with(&run(1), &[subagent("agent-x", "s1", 1)], None, None, true)
+        .coverage
+        .remove(0);
+    let mut raw = serde_json::to_value(&sub).unwrap();
+    assert_eq!(check_raw_public_event_json(&raw), Ok(()));
+    raw["engines"] = json!([]);
+    assert!(check_raw_public_event_json(&raw).is_err());
 }
 
 #[test]

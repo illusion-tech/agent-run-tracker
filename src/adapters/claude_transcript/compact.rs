@@ -1,7 +1,7 @@
 //! Compaction calls have no message. Pair them by the session's UUID chain,
 //! never by adjacency, file name or position within a selected time range.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -52,7 +52,7 @@ fn segment_root(sent: &Value) -> Option<&str> {
     sent["from"]["runs"]
         .as_array()?
         .iter()
-        .find(|run| run.get("agentId").is_none())
+        .find(|run| run.get("agentId").is_none_or(Value::is_null))
         .and_then(|run| field(&run["first"]))
 }
 
@@ -117,8 +117,8 @@ fn call_usage(value: &Value, answered: bool) -> Result<NormalizedUsage, &'static
 }
 
 /// Publish the compaction calls the range selects. For each session, the
-/// segment roots of the answered calls in the range go to `segments`, for
-/// the file's coverage proof.
+/// segment root of each answered call published goes to `segments`, once
+/// per call, for the file's coverage proof.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect(
     ctx: &Context<'_>,
@@ -128,7 +128,7 @@ pub(super) fn collect(
     preview: &mut Evidence,
     out: &mut Vec<(usize, EventEnvelope)>,
     (pending, units): (&mut Pending, &mut Units),
-    segments: &mut BTreeMap<String, BTreeSet<String>>,
+    segments: &mut BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
     if !lines.iter().any(|(_, record)| is_call(record)) {
         return Ok(());
@@ -216,7 +216,7 @@ pub(super) fn collect(
                 segments
                     .entry(session.to_owned())
                     .or_default()
-                    .insert(crate::schema::public_coverage_digest("seg_", root));
+                    .push(crate::schema::public_coverage_digest("seg_", root));
             }
             preview.time(Some(sent.start));
             preview.observe_version(lines[sent.position].1["version"].as_str());

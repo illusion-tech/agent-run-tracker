@@ -37,10 +37,13 @@ pub const MIN_ENGINE: (u64, u64, u64) = (2, 1, 335);
 /// Coverage proofs carry their own adapter version: a record kind that
 /// readers before it do not know.
 pub const COVERAGE_ADAPTER_VERSION: &str = "claude-code-transcript-0.3";
-/// The oldest engine on which a measurement showed the transcript to hold
-/// every Agent work call (`docs/sources/claude_code_transcript.md`,
-/// coverage). A Run's coverage proofs count only from it.
-pub const VERIFIED_ENGINE: (u64, u64, u64) = (2, 1, 352);
+/// The entry points on which a measurement showed the transcript to hold
+/// every Agent work call, each with the engine it was measured on
+/// (`docs/sources/claude_code_transcript.md`, measured coverage). A Run's
+/// coverage proofs count only for these entry points, from these engines
+/// on; the interactive terminal CLI (`cli`) is not measured.
+pub const VERIFIED_ENTRIES: &[(&str, (u64, u64, u64))] =
+    &[("sdk-cli", (2, 1, 352)), ("claude-desktop", (2, 1, 353))];
 
 /// Which requests an import selects, and whether the file has stopped
 /// growing.
@@ -699,11 +702,10 @@ pub fn parse_with_filter(
         anchors: &anchors,
         filter,
         messages: &messages,
-        attempts: &attempts,
         tools: &tools,
         selected: &selected_messages,
-        answered: &answered,
-        passed: &passed,
+        published: &out,
+        pending: &pending,
         compactions: compaction.then_some(&segments),
     })?
     .into_iter()

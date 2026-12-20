@@ -242,49 +242,76 @@ unverified. The transcript reader still supports engines from 2.1.335.
 
 Each import of a transcript file writes, beside the records it publishes,
 one `transcript_coverage` record for each session the file names: what
-the import read in the range it selected, in counts and digests only. A
+the import proved about its selection, in counts and digests only. A
 proof states no usage. It carries `adapter_version =
 "claude-code-transcript-0.3"`, the session's anchor, `scope = run_self`
-and no gap. The import judges from the records which file it read:
+and no gap. A preview writes none.
+
+Every proof states its selection and what the import did with it:
+
+- `since_ms`, `until_ms` and `finalize`: the bounds and option of the
+  import, `null` for a bound it did not set;
+- `published_requests`: the request records it published for the session,
+  unanswered attempts and compaction calls included, whether or not the
+  Run already held them;
+- `pending_requests`: the requests of the selection it left pending, in
+  the whole file ([Range import](#range-import)), such as a reply that has
+  its terminal record but nothing after it yet.
+
+The import judges from the records which file it read, and adds:
 
 - **Compaction log**: a file with [compaction calls](#compaction-calls),
   `file = compaction`. `compaction_segments` holds, for each answered call
-  that the range selects by its `sent` time, the root of the segment it
-  summarized: the `first` of the first entry of `sent.from.runs` that
-  names no `agentId`. A call without it adds nothing.
+  that it published, the root of the segment the call summarized: the
+  `first` of the first entry of `sent.from.runs` whose `agentId` is absent
+  or `null`. A segment summarized twice appears twice; a call without a
+  root adds nothing, and an unanswered call adds nothing but its request.
 - **Subagent file**: every `user` and `assistant` record is a sidechain
-  record that names one `agentId`, `file = subagent`. `agent` is that ID.
+  record that names one `agentId`, `file = subagent`. `agent` is that ID,
+  and `final_reply` is the ID with the four usage counts of the file's
+  last message, present only when the import published that message: a
+  file still growing, a selection that ends before the last message and a
+  file without a reply all leave it `null`.
 - **Main transcript**: any other file, `file = main`, with:
-  - `sdk_requests`, the `api-request` records with `querySource = sdk` that
-    the range selects, and `answered_requests`, those of them that a
-    message answers;
-  - `unanswered_attempts`, the unanswered attempts that the import
-    publishes in the range (Unanswered attempts above);
-  - `launched_agents`, the subagents that requests in the range launched:
-    the `agentId` that `toolUseResult` names on a tool result of a tool
-    whose message the range selects;
+  - `unanswered_attempts`, the unanswered attempts among the published
+    requests (Unanswered attempts above);
+  - `launched_agents`, the subagents that selected requests launched: the
+    `agentId` that `toolUseResult` names on a tool result of a tool whose
+    message the range selects;
+  - `finished_agents`, for each of them whose launch reports `status =
+    completed`, the ID with the four counts of the launch's `usage`. On
+    engines 2.1.340 to 2.1.353 that usage was the subagent's last message
+    in all 15 finished launches observed, so it matches the subagent
+    file's `final_reply` when the import reached that message. A launch in
+    the background (`async_launched`) reports none;
   - `boundary_segments`, for each `system` record with `subtype =
     compact_boundary` that the range selects by its `timestamp` (one
     without a time counts in every range), the root of the segment it
     closes: the latest earlier record of its session that starts a
-    segment, a `user` record or a boundary with a null `parentUuid`;
-    `unrooted_boundaries` counts the boundaries whose root the file does
-    not hold, such as one that a continued session carries at its start;
-  - `engine_min` and `engine_max`, the lowest and highest engine `version`
-    that the records of the selected requests, attempts and boundaries
-    name, absent when the range selects none.
+    segment, a `user` record or a boundary with a null `parentUuid`. A
+    root without a `uuid` ends the segment before it but names none;
+    `unrooted_boundaries` counts the boundaries whose root is not named in
+    the file, such as one that a continued session carries at its start;
+  - `session_compacted`: whether the file holds a boundary of the session
+    at all, in the selection or not, so its compaction log exists;
+  - `engines`: each entry point and engine version that the selected
+    messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as
+    `claude-desktop@2.1.353`; a record without an entry point names
+    `unknown`. `api-request` records name no entry point and add nothing.
 
-A digest is `agt_` (a subagent ID) or `seg_` (a segment root) followed by
-32 hex digits, so native IDs stay private. Lists are sorted and hold each
-digest once. The identity is
-`claude_code_transcript:coverage:<run_id>:cov_<digest>`, the digest of the
-Run, the anchor and the proof as published, which `art validate`
-recomputes (`transcript_coverage_shape`). The same content imported again
-therefore writes nothing; an import whose range or file content differs
-writes a new proof beside the earlier ones, and a proof of another Run is
-a record of its own. A range that selects nothing still writes a proof:
-the import read the file. `art ingest claude-code` counts proofs in
-`events_written` with the records they accompany.
+A digest is `agt_` (a subagent ID), `fin_` (a final reply) or `seg_` (a
+segment root) followed by 32 hex digits, so native IDs stay private. Lists
+are sorted and hold each item once, except `compaction_segments`, which
+holds one item per call. `art validate` checks each kind for its own
+fields before it reads the record, and its counts against each other. The
+identity is `claude_code_transcript:coverage:<run_id>:cov_<digest>`, the
+digest of the Run, the anchor and the proof as published, which `art
+validate` recomputes (`transcript_coverage_shape`). The same import of the
+same content therefore writes nothing, even from a copy of the file under
+another name; an import whose selection or result differs writes a new
+proof beside the earlier ones, and a proof of another Run is a record of
+its own. `art ingest claude-code` counts proofs in `events_written` with
+the records they accompany.
 
 The compaction log names no boundary, and a boundary names no call. A call
 summarizes the segment that starts at its `first`, and the harness closes
@@ -295,7 +322,9 @@ compaction call paired this way: 61 boundaries in 10 sessions. Desktop's
 automatic compaction is precomputed (`compactMetadata.precomputed =
 true`): the call is sent seconds to hours before its boundary, so it can
 fall in an earlier range than its boundary, and one segment can be
-summarized more than once.
+summarized more than once. Nothing in the main transcript marks a
+precomputed call in flight: until its boundary is written, only the
+compaction log shows it.
 
 Releases before the one that writes proofs reject `transcript_coverage`
 records. Release ART and move the data repository's
@@ -339,7 +368,12 @@ as its main model. The per-request data stays outside the repository.
   computed again during the measurement; recomputed calls of earlier
   sessions are in their compaction logs.
 - Not measured: the interactive terminal CLI (entry `cli`), and sessions
-  whose main model is larger, where the auxiliary share may differ.
+  whose main model is larger, where the auxiliary share may differ. A
+  measurement covers its entry point from the engine it ran on; that a
+  later engine of the same entry point writes the same records is an
+  extrapolation that ART accepts (`VERIFIED_ENTRIES` in the adapter:
+  `sdk-cli` from 2.1.352, `claude-desktop` from 2.1.353) until a
+  measurement shows otherwise.
 
 ## Range import
 

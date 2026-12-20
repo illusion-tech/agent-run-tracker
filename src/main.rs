@@ -2750,9 +2750,12 @@ fn read_source(
                 &text,
             )
             .map_err(CliError::Validation)?;
-            // The coverage proofs go with the records the import publishes.
+            // The coverage proofs go with the records an import publishes;
+            // a preview publishes nothing and reports none.
             let mut events = parsed.events;
-            events.extend(parsed.coverage);
+            if publishing {
+                events.extend(parsed.coverage);
+            }
             Ok(SourceOutput {
                 preview: parsed.preview,
                 events,
