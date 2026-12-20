@@ -267,8 +267,12 @@ const LOWER_BOUND_REASONS: &[&str] = &[
 
 /// Whether a Run that is not complete misses nothing but lower bounds: it
 /// was ended as complete, or as partial with a gap reason, and every reason
-/// of its coverage is one of [`LOWER_BOUND_REASONS`]. A Run ended as unknown,
-/// or as partial without a reason, has a gap.
+/// of its coverage is one of [`LOWER_BOUND_REASONS`], or
+/// `missing_response_records` beside `uncollected_tail`, which says that the
+/// missing responses are only the tail. A Run ended as unknown, or as
+/// partial without a reason, has a gap. The reasons are read as recorded:
+/// `art run end` checks `uncollected_tail` when it writes it, while
+/// `art run restore` copies an earlier declaration.
 #[must_use]
 pub fn lower_bound_only(
     declared: &str,
@@ -287,12 +291,14 @@ pub fn lower_bound_only(
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
         .collect();
+    let tail = reasons.contains(&crate::pending_state::UNCOLLECTED_TAIL);
     coverage != "complete"
         && declared_ok
         && !reasons.is_empty()
-        && reasons
-            .iter()
-            .all(|reason| LOWER_BOUND_REASONS.contains(reason))
+        && reasons.iter().all(|reason| {
+            LOWER_BOUND_REASONS.contains(reason)
+                || (tail && *reason == crate::pending_state::MISSING_RESPONSE_RECORDS)
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -3250,11 +3256,12 @@ mod tests {
             "partial",
             Some(t)
         ));
-        // The collected session lacks only its tail.
-        let tail = format!("uncollected_tail,{t}");
+        // The collected session lacks only its tail, recorded with the
+        // missing responses it qualifies.
+        let tail = format!("missing_response_records,uncollected_tail,{t}");
         assert!(super::lower_bound_only(
             "partial",
-            Some("uncollected_tail"),
+            Some("missing_response_records,uncollected_tail"),
             "partial",
             Some(&tail)
         ));

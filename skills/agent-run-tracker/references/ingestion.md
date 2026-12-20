@@ -102,8 +102,11 @@ file and range last reported either nothing pending or
 art --json run end --status "$status" --completeness partial --gap-reason uncollected_tail
 ```
 
-ART checks this against the imports recorded in the same worktree and
-refuses it otherwise. Otherwise declare missing responses. After the end,
+ART checks this against the imports recorded in the same worktree, each of
+which must have read the file's current content, and refuses it otherwise;
+import such a range again when told it is unconfirmed. Otherwise declare
+missing responses; ART refuses `complete` while a recorded import still
+reports pending units. After the end,
 collect that range again as [saved-run recovery](reconciliation.md#recover-a-saved-run)
 describes; either declaration stays.
 

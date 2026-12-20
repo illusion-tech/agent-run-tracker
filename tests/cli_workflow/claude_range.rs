@@ -388,102 +388,212 @@ fn a_bad_compaction_fails_before_writes_and_localizes_only_safe_details() {
     assert_eq!(fs::read(log).unwrap(), before);
 }
 
-/// A Run that imports its own session leaves the request that runs the import
-/// pending. `run end` accepts `uncollected_tail` only while everything the
-/// last imports left pending is the tail of its file, and doctor counts such
-/// a Run apart from the gaps.
-#[test]
-fn uncollected_tail_is_checked_against_the_recorded_imports() {
-    let cli = Cli::new();
-    let (run, _) = cli.start();
-    let done = [
-        api("A-req", "2026-12-08T09:59:58.000Z"),
-        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
-        progress("2026-12-08T10:00:01.000Z"),
-    ];
-    let mut lines = done.to_vec();
-    lines.push(api("B-req", "2026-12-08T10:00:02.000Z"));
-    let file = cli.write(&lines);
-    let tail = cli.json(&["ingest", "claude-code", "--file", &file]);
-    assert_eq!(
-        (&tail["pending_requests"], &tail["pending_tail_only"]),
-        (&json!(1), &json!(true))
-    );
-    let end = |completeness: &str, reason: &str| {
-        cli.art(&[
+fn tool_reply(id: &str, request: &str, time: &str, tool: &str) -> String {
+    let mut r: Value = serde_json::from_str(&reply(id, request, time)).unwrap();
+    r["message"]["content"] = json!([{"type": "tool_use", "id": tool, "name": "Read",
+                                      "input": {}}]);
+    r.to_string()
+}
+
+fn tool_result(tool: &str, time: &str) -> String {
+    let mut r = record("user", &format!("{tool}-r"), time);
+    r["message"] = json!({"content": [{"type": "tool_result", "tool_use_id": tool,
+                                       "content": "x"}]});
+    r.to_string()
+}
+
+impl Cli {
+    fn end(&self, completeness: &str, reason: Option<&str>) -> std::process::Output {
+        let mut args = vec![
             "run",
             "end",
             "--status",
             "succeeded",
             "--completeness",
             completeness,
-            "--gap-reason",
-            reason,
-        ])
-    };
-    // Only with partial.
-    let refused = end("complete", "uncollected_tail");
-    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("uncollected_tail_not_partial"));
-    // A range that leaves B's tool pending while C follows it is no tail.
-    let mut with_tool: Value =
-        serde_json::from_str(&reply("B", "B-req", "2026-12-08T10:00:03.000Z")).unwrap();
-    with_tool["message"]["content"] = json!([{"type": "tool_use", "id": "U", "name": "Read",
-                                             "input": {}}]);
-    let mut grown = lines.clone();
-    grown.push(with_tool.to_string());
-    grown.push(progress("2026-12-08T10:00:03.500Z"));
-    grown.push(api("C-req", "2026-12-08T10:00:04.000Z"));
-    grown.push(reply("C", "C-req", "2026-12-08T10:00:05.000Z"));
-    grown.push(progress("2026-12-08T10:00:06.000Z"));
-    let middle = cli.write(&grown);
-    let early = cli.json(&[
-        "ingest",
-        "claude-code",
-        "--file",
-        &middle,
-        "--until-ms",
-        &(T + 3_000).to_string(),
-    ]);
-    assert_eq!(
-        (&early["pending_tools"], &early["pending_tail_only"]),
-        (&json!(1), &json!(false))
-    );
-    let refused = end("partial", "uncollected_tail");
-    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("uncollected_tail_not_tail"));
-    // Importing that range again once B's tool has its result clears it;
-    // the whole file still holds the tail.
-    let mut result = record("user", "U-r", "2026-12-08T10:00:06.500Z");
-    result["message"] =
-        json!({"content": [{"type": "tool_result", "tool_use_id": "U", "content": "x"}]});
-    grown.push(result.to_string());
-    let later = cli.write(&grown);
-    let again = cli.json(&[
-        "ingest",
-        "claude-code",
-        "--file",
-        &later,
-        "--until-ms",
-        &(T + 3_000).to_string(),
-    ]);
-    assert_eq!(again["pending_requests"], json!(0));
-    let ended = end("partial", "uncollected_tail");
-    assert!(ended.status.success(), "{ended:?}");
-    // The record is gone with the Run, and doctor counts the Run apart.
-    let doctor = cli.json(&["report", "doctor"]);
-    let ids = |key: &str| -> Vec<String> {
-        doctor[key]
+        ];
+        if let Some(reason) = reason {
+            args.extend(["--gap-reason", reason]);
+        }
+        self.art(&args)
+    }
+
+    fn ingest(&self, file: &str, until: Option<i64>) -> Value {
+        let until = until.map(|t| t.to_string());
+        let mut args = vec!["ingest", "claude-code", "--file", file];
+        if let Some(until) = &until {
+            args.extend(["--until-ms", until]);
+        }
+        self.json(&args)
+    }
+
+    fn pending_record(&self, run: &str) -> PathBuf {
+        self.root
+            .join(".git/art/pending")
+            .join(format!("{run}.json"))
+    }
+
+    fn doctor_ids(&self, key: &str) -> Vec<String> {
+        self.json(&["report", "doctor"])[key]
             .as_array()
             .unwrap()
             .iter()
             .map(|gap| gap["run_id"].as_str().unwrap().to_owned())
             .collect()
-    };
-    assert_eq!(ids("lower_bound_runs"), vec![run.clone()]);
-    assert!(ids("completeness_gaps").is_empty());
+    }
+}
+
+fn refused(out: &std::process::Output, code: &str) {
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(code),
+        "{out:?}"
+    );
+}
+
+/// A Run that imports its own session leaves the request that runs the
+/// import pending. `run end` accepts `uncollected_tail` only on confirmed
+/// records of the file's current content in which everything pending is the
+/// tail, records it with `missing_response_records`, and doctor counts the
+/// Run apart from the gaps.
+#[test]
+fn uncollected_tail_is_checked_against_current_evidence() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ];
+    let file = cli.write(&lines);
+    let tail = cli.ingest(&file, None);
+    assert_eq!(
+        (&tail["pending_requests"], &tail["pending_tail_only"]),
+        (&json!(1), &json!(true))
+    );
+    // Only with partial, whatever the records say.
+    refused(
+        &cli.end("complete", Some("uncollected_tail")),
+        "uncollected_tail_not_partial",
+    );
+    // The file grows: B runs a tool that has no result, and C follows. A
+    // range that stops before C reads the new content, so the whole-file
+    // record of the old content no longer proves the tail.
+    lines.push(tool_reply("B", "B-req", "2026-12-08T10:00:03.000Z", "U"));
+    lines.push(progress("2026-12-08T10:00:03.500Z"));
+    lines.push(api("C-req", "2026-12-08T10:00:04.000Z"));
+    lines.push(reply("C", "C-req", "2026-12-08T10:00:05.000Z"));
+    lines.push(progress("2026-12-08T10:00:06.000Z"));
+    let file = cli.write(&lines);
+    let early = cli.ingest(&file, Some(T + 3_000));
+    assert_eq!(
+        (&early["pending_tools"], &early["pending_tail_only"]),
+        (&json!(1), &json!(false))
+    );
+    refused(
+        &cli.end("partial", Some("uncollected_tail")),
+        "uncollected_tail_unconfirmed",
+    );
+    // Importing the whole file again shows B's tool in the middle.
+    cli.ingest(&file, None);
+    refused(
+        &cli.end("partial", Some("uncollected_tail")),
+        "uncollected_tail_not_tail",
+    );
+    // B's tool gets its result and D is in flight: both ranges, imported
+    // again at that content, leave only D, the tail.
+    lines.push(tool_result("U", "2026-12-08T10:00:06.500Z"));
+    lines.push(api("D-req", "2026-12-08T10:00:07.000Z"));
+    let file = cli.write(&lines);
+    cli.ingest(&file, None);
+    refused(
+        &cli.end("partial", Some("uncollected_tail")),
+        "uncollected_tail_unconfirmed",
+    );
+    let again = cli.ingest(&file, Some(T + 3_000));
+    assert_eq!(again["pending_tools"], json!(0));
+    let ended = cli.end("partial", Some("uncollected_tail"));
+    assert!(ended.status.success(), "{ended:?}");
+    assert!(!cli.pending_record(&run).exists());
+    let end = fs::read_to_string(&run_file).unwrap();
+    assert!(end.contains(r#""gap_reason":"missing_response_records,uncollected_tail""#));
+    // Doctor counts the Run apart from the gaps, and the summary too.
+    assert_eq!(cli.doctor_ids("lower_bound_runs"), vec![run.clone()]);
+    assert!(cli.doctor_ids("completeness_gaps").is_empty());
     let summary = cli.json(&["report", "summary"]);
     assert_eq!(summary["lower_bound_runs"], json!(1));
+    // A later collection of the ended Run keeps no local record.
+    let late = cli.json(&["ingest", "claude-code", "--file", &file, "--run", &run]);
+    assert_eq!(late["ok"], json!(true));
+    assert!(!cli.pending_record(&run).exists());
+}
+
+/// Units known to be pending in the middle rule out `complete`, so the gap
+/// they leave stays among the gaps in doctor.
+#[test]
+fn known_pending_units_rule_out_complete() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        tool_reply("A", "A-req", "2026-12-08T10:00:00.000Z", "T"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+        reply("B", "B-req", "2026-12-08T10:00:03.000Z"),
+        progress("2026-12-08T10:00:04.000Z"),
+    ]);
+    let middle = cli.ingest(&file, None);
+    assert_eq!(
+        (&middle["pending_tools"], &middle["pending_tail_only"]),
+        (&json!(1), &json!(false))
+    );
+    refused(&cli.end("complete", None), "pending_units_at_end");
+    refused(
+        &cli.end("partial", Some("uncertain_run_boundary")),
+        "pending_units_at_end",
+    );
+    let ended = cli.end("partial", Some("missing_response_records"));
+    assert!(ended.status.success(), "{ended:?}");
+    assert_eq!(cli.doctor_ids("completeness_gaps"), vec![run]);
+    assert!(cli.doctor_ids("lower_bound_runs").is_empty());
+}
+
+/// A record that cannot be written before the commit stops the import, and
+/// one whose counts were never stored is no evidence.
+#[test]
+fn unconfirmed_records_are_no_evidence() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ]);
+    let before = fs::read_to_string(&run_file).unwrap();
+    let lock = cli
+        .root
+        .join(".git/art/pending")
+        .join(format!("{run}.lock"));
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    let held = cli.art(&["ingest", "claude-code", "--file", &file]);
+    assert!(!held.status.success(), "{held:?}");
+    assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
+    fs::remove_file(&lock).unwrap();
+    // The import commits but its counts are lost, as after a failed write.
+    cli.ingest(&file, None);
+    let record = cli.pending_record(&run);
+    let text = fs::read_to_string(&record).unwrap();
+    fs::write(&record, text.replace(r#""confirmed""#, r#""unconfirmed""#)).unwrap();
+    refused(
+        &cli.end("partial", Some("uncollected_tail")),
+        "uncollected_tail_unconfirmed",
+    );
+    refused(&cli.end("complete", None), "pending_units_at_end");
+    let ended = cli.end("partial", Some("missing_response_records"));
+    assert!(ended.status.success(), "{ended:?}");
 }
 
 /// Without a recorded import, or when nothing is pending, the reason is
@@ -492,8 +602,43 @@ fn uncollected_tail_is_checked_against_the_recorded_imports() {
 fn uncollected_tail_needs_a_pending_tail() {
     let cli = Cli::new();
     cli.start();
-    let end = || {
-        cli.art(&[
+    refused(
+        &cli.end("partial", Some("uncollected_tail")),
+        "uncollected_tail_unrecorded",
+    );
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+    ]);
+    cli.ingest(&file, None);
+    refused(
+        &cli.end("partial", Some("uncollected_tail")),
+        "uncollected_tail_nothing_pending",
+    );
+}
+
+/// A Run ended from another worktree leaves this worktree's record until
+/// its pointer is cleared here.
+#[test]
+fn clearing_an_ended_pointer_removes_the_record() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let file = cli.write(&[api("A-req", "2026-12-08T09:59:58.000Z")]);
+    cli.ingest(&file, None);
+    assert!(cli.pending_record(&run).exists());
+    let other = temp_dir("claude-range-other");
+    init_empty_repo(&other);
+    let data = cli.root.join("data");
+    let ended = run_art(
+        &other,
+        &cli.root.join("config.json"),
+        &[
+            "--data-repo",
+            data.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--json",
             "run",
             "end",
             "--status",
@@ -501,17 +646,17 @@ fn uncollected_tail_needs_a_pending_tail() {
             "--completeness",
             "partial",
             "--gap-reason",
-            "uncollected_tail",
-        ])
-    };
-    let unrecorded = end();
-    assert!(String::from_utf8_lossy(&unrecorded.stderr).contains("uncollected_tail_unrecorded"));
-    let file = cli.write(&[
-        api("A-req", "2026-12-08T09:59:58.000Z"),
-        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
-        progress("2026-12-08T10:00:01.000Z"),
-    ]);
-    cli.json(&["ingest", "claude-code", "--file", &file]);
-    let nothing = end();
-    assert!(String::from_utf8_lossy(&nothing.stderr).contains("uncollected_tail_nothing_pending"));
+            "missing_response_records",
+            "--run",
+            &run,
+            "--year-month",
+            "2026-12",
+        ],
+    );
+    assert!(ended.status.success(), "{ended:?}");
+    assert!(cli.pending_record(&run).exists());
+    let cleared = cli.json(&["run", "clear-ended", &run]);
+    assert_eq!(cleared["ok"], json!(true));
+    assert!(!cli.pending_record(&run).exists());
+    let _ = fs::remove_dir_all(&other);
 }
