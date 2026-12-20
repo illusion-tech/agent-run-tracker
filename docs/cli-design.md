@@ -867,7 +867,12 @@ expectations even on exit 0.
   report and have no end, with their `started_at_ms`, such as a deferred
   Run nobody closed (`art run finalize`); each counts as an item, and
   `--compact` shows their count as `open`. An unresolved commit with no recorded reason
-  has an unknown cause. Use JSON for full original OIDs. `art_pin`
+  has an unknown cause. A link recorded with an abbreviated OID, as
+  `run link-commit` wrote one before it expanded `--oid`, is resolved by the
+  one commit of all PR records whose longer OID starts with it (see
+  [architecture section 5](architecture.md#5-deterministic-rebase-sha-backfill-git_syncrs));
+  otherwise its reason is `abbreviated_oid: no single commit of the synced
+  PRs starts with it`. Use JSON for full original OIDs. `art_pin`
   compares this build with the [pinned release](#pinned-release), and
   counts as an item unless it is `matched` or `absent`.
 
