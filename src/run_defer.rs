@@ -93,10 +93,12 @@ fn begins_with(bytes: &[u8], len: u64, sha256: &str) -> bool {
 }
 
 /// What a Run holds from the transcript, placed where the transcript selects
-/// it: a request at its start, a tool at the start of its request. The
-/// start the transcript selects a request by comes from the ranges read
-/// (`Parsed::starts`), else from `started_at_ms`; where both are unknown,
-/// its end or the time it was recorded stands in, which come no earlier.
+/// it: a request at its start, a tool at the start of its request. A request
+/// starts at its `started_at_ms`, its `api-request` record; without one, at
+/// the earliest first record of its message that the ranges read show
+/// (`Parsed::starts`), whatever order they were imported in. Where neither is
+/// known, its end or the time it was recorded stands in, which come no
+/// earlier.
 struct Placed {
     /// The latest start of a written unit.
     latest: Option<i64>,
@@ -125,16 +127,18 @@ fn place(
             Some(source) => return Err(unsupported(id, source)),
         }
     }
+    let field = |record: &Value, name: &str| record.get(name).and_then(Value::as_i64);
     let own_time = |record: &Value| {
-        let selected = record["request_id"]
-            .as_str()
-            .filter(|_| record["event_type"] == "request_completed")
-            .and_then(|request| starts.get(request).copied());
-        selected.or_else(|| {
-            ["started_at_ms", "ended_at_ms", "recorded_at_ms"]
-                .iter()
-                .find_map(|field| record.get(*field).and_then(Value::as_i64))
-        })
+        let read = || {
+            record["request_id"]
+                .as_str()
+                .filter(|_| record["event_type"] == "request_completed")
+                .and_then(|request| starts.get(request).copied())
+        };
+        field(record, "started_at_ms")
+            .or_else(read)
+            .or_else(|| field(record, "ended_at_ms"))
+            .or_else(|| field(record, "recorded_at_ms"))
     };
     let requests: HashMap<&str, Option<i64>> = records
         .iter()
@@ -161,9 +165,21 @@ fn place(
     Ok((placed, linked))
 }
 
+/// Keep the earliest start seen for each request: a message starts no later
+/// than any record of it, in whichever file the record is.
+fn earliest(starts: &mut HashMap<String, i64>, more: HashMap<String, i64>) {
+    for (request, at) in more {
+        starts
+            .entry(request)
+            .and_modify(|known| *known = (*known).min(at))
+            .or_insert(at);
+    }
+}
+
 /// Where the transcript selects the requests of the given ranges, read as
-/// they are now. A range that cannot be read or parsed adds nothing: its
-/// requests are placed by what the Run file holds.
+/// they are now, the earliest of them for a request that several show. A
+/// range that cannot be read or parsed adds nothing: its requests are placed
+/// by what the Run file holds.
 fn starts_of<'a>(
     run_id: &str,
     ranges: impl IntoIterator<Item = (&'a Selection, &'a str)>,
@@ -188,7 +204,7 @@ fn starts_of<'a>(
             &filter,
             text,
         ) {
-            starts.extend(parsed.starts);
+            earliest(&mut starts, parsed.starts);
         }
     }
     starts
@@ -600,10 +616,10 @@ pub(super) fn finalize(
         ));
     };
     // Whatever wrote to the Run since the deferral must lie inside it.
-    let starts = reads
-        .iter()
-        .flat_map(|(_, read)| read.starts.iter().map(|(id, at)| (id.clone(), *at)))
-        .collect();
+    let mut starts = HashMap::new();
+    for (_, read) in &reads {
+        earliest(&mut starts, read.starts.clone());
+    }
     let (placed, _) = place(run_id, txn.contents(), &starts)?;
     if placed.latest.is_some_and(|at| at > record.until_ms) {
         return Err(refuse(
