@@ -87,6 +87,37 @@ impl Lang {
                 repo = fields.next()?,
                 recorded = fields.next()?
             ),
+            "finalize_unstable" => msg!(
+                self,
+                "finalize-unstable",
+                run = fields.next()?,
+                n = fields.next()?
+            ),
+            "deferred_record_conflict" => {
+                msg!(self, "deferred-record-conflict", run = fields.next()?)
+            }
+            "deferred_until_before_written" => {
+                msg!(
+                    self,
+                    "deferred-until-before-written",
+                    until = fields.next()?
+                )
+            }
+            "deferred_import_unbound" => msg!(
+                self,
+                "deferred-import-unbound",
+                run = fields.next()?,
+                file = fields.next()?
+            ),
+            "deferred_source_changed" => msg!(
+                self,
+                "deferred-source-changed",
+                file = fields.next()?,
+                len = fields.next()?
+            ),
+            "deferred_run_needs_finalize" => {
+                msg!(self, "deferred-run-needs-finalize", run = fields.next()?)
+            }
             "finalize_incomplete" => msg!(
                 self,
                 "finalize-incomplete",

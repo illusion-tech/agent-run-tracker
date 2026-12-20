@@ -51,15 +51,19 @@ are described on their GitHub Release pages.
   what the active Run needs to be closed after its session stops writing,
   in the Git common directory of the repository
   (`<git-common-dir>/art/deferred/`, never published), closes every
-  recorded range at that moment and releases the worktree's pointer.
-  `art run finalize --run <RUN_ID>`, from any worktree of the repository,
-  imports every recorded file and range again with `--finalize` and ends
-  the Run as `complete` when nothing is left pending; otherwise the Run
-  stays open, or ends as `partial` with `missing_response_records` under
-  `--allow-partial`. `art run deferred` lists the waiting Runs. Only Runs
-  that hold nothing but Claude Code transcript and OTel imports can be
-  deferred. The pending records of each import now also keep its producer
-  and source anchor.
+  recorded range at a cutoff, binds each to its file's length and SHA-256,
+  and releases the worktree's pointer. `art run finalize --run <RUN_ID>`,
+  from any worktree of the repository, imports every recorded range again
+  with `--finalize` from the bound file and ends the Run as `complete` only
+  when nothing is left pending or without a terminal record; otherwise it
+  writes nothing for that range and the Run stays open, or ends as
+  `partial` with `missing_response_records` under `--allow-partial`.
+  `art run deferred` lists the waiting Runs. Only Runs that hold nothing
+  but Claude Code transcript imports can be deferred, and only `finalize`
+  ends one as `complete`: `art run end` ends a deferred Run as `partial` or
+  `unknown`. The pending records of each import now also keep its producer
+  and source anchor, and their locks, like the deferred records', are
+  operating-system file locks that a crash does not leave held.
 - **Runs without an end in doctor** (#135). `art report doctor` lists in
   `open_runs` the Runs that started more than a day before the report and
   have no end, each counted as an item; `--compact` adds `open=<N>` to the

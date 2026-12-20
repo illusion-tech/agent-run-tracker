@@ -116,8 +116,8 @@ art --json run end --status "$status" --completeness partial --gap-reason missin
 
 When something will run after the session stops, such as a session-end
 hook or the next session in the repository, defer the end instead of
-declaring the tail. The Run must hold only Claude Code transcript or OTel
-imports from this worktree:
+declaring the tail. The Run must hold only Claude Code transcript imports
+from this worktree:
 
 ```sh
 art --json run defer --status "$status"
@@ -132,10 +132,12 @@ art --json run finalize --run "$run_id"
 ```
 
 It imports each range again with `--finalize` and ends the Run as
-`complete` when nothing stays pending. If it reports `finalize_incomplete`,
-retry once the session has stopped, or add `--allow-partial` to end the Run
-as `partial` with `missing_response_records`. `art run deferred` lists the
-Runs still waiting; `finalize` does not publish.
+`complete` when nothing stays pending or lacks a terminal record. On
+`finalize_unstable`, retry once the session has stopped writing. On
+`finalize_incomplete`, retry later, or add `--allow-partial` to end the Run
+as `partial` with `missing_response_records`. Do not end a deferred Run
+with `art run end` as complete; ART refuses it. `art run deferred` lists
+the Runs still waiting; `finalize` does not publish.
 
 For an unsupported export, keep the run and any real commit links.
 

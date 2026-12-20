@@ -76,6 +76,12 @@ pub struct Pending {
     /// in its own session. `false` when nothing is pending.
     #[serde(rename = "pending_tail_only")]
     pub tail_only: bool,
+    /// Units that only `--finalize` published, without a terminal record:
+    /// messages without one, unanswered attempts that no later request
+    /// passed, and tools without a result. `art run finalize` ends a Run as
+    /// complete only when there are none.
+    #[serde(skip)]
+    pub forced: usize,
 }
 
 /// Where the units of one file start: the last of them, and those with
@@ -595,6 +601,9 @@ pub fn parse_with_filter(
             units.pending(unit_of(message));
             continue;
         }
+        if !message.terminated {
+            pending.forced += 1;
+        }
         published.insert(id.as_str());
         let attempt = message.request_ref.as_deref().and_then(|r| attempts.get(r));
         preview.time(start);
@@ -612,6 +621,9 @@ pub fn parse_with_filter(
             continue;
         }
         if finalize || passed.contains(id.as_str()) {
+            if !passed.contains(id.as_str()) {
+                pending.forced += 1;
+            }
             preview.time(attempt.at_ms);
             preview.observe_version(version_at(attempt.position));
             out.push((attempt.position, ctx.attempt(id, attempt)));
@@ -628,6 +640,9 @@ pub fn parse_with_filter(
             continue;
         }
         if finalize || (tool.result.is_some() && published.contains(tool.message.as_str())) {
+            if tool.result.is_none() {
+                pending.forced += 1;
+            }
             out.push((tool.position, ctx.tool(id, tool)));
         } else {
             pending.pending_tools += 1;

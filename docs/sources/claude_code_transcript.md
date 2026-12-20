@@ -311,8 +311,11 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   range at that moment. Once the session has stopped writing, `art run
   finalize` imports each range again with `--finalize`: the request that
   ran the deferral has its response by then, so the range leaves nothing
-  pending and the Run ends as `complete` ([`art run
-  defer`](../cli-design.md)). Its totals remain lower bounds
+  pending and nothing that only `--finalize` publishes without a terminal
+  record, and the Run ends as `complete` ([`art run
+  defer`](../cli-design.md)). The range is selected by where each unit
+  starts, so a request started before the deferral stays in it when its
+  result comes later. Its totals remain lower bounds
   (`transcript_unrecorded_calls`). Defer when something will run
   `finalize` after the session, such as a hook at the end of the session
   or the next session in the repository; end in the session, with
