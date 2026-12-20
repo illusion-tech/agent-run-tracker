@@ -21,6 +21,7 @@ active-run = Active run
 no-active = No active run in current worktree.
 linked-task = Linked { $tasks } -> { $run }
 linked-commit = Linked commit { $oid } -> { $run }
+pending-moved = Notice: the file changed after this import read it, so what the import left pending is not evidence for art run end. Import the range again before ending the Run.
 pending-unrecorded = Warning: the import is written, but what it left pending could not be recorded for art run end: { $error }
 restored = Restored { $run } ({ $status })
 ended = Ended { $run } ({ $status }, wall={ $wall })

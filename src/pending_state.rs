@@ -7,13 +7,17 @@
 //! states. The record holds a local path and is never published; ending the
 //! Run, or clearing its pointer, removes it.
 //!
-//! The record follows the Run's data in two steps. Before the import commits,
-//! [`begin`] marks its selection unconfirmed; after the commit, [`confirm`]
-//! stores the counts. A failure in between leaves the selection unconfirmed,
-//! which `art run end` never takes as evidence. Each selection also keeps the
-//! digest of the file content it was read from: reading the file at another
-//! content marks every other selection of that file stale until it is
-//! imported again, since what was the tail may no longer be.
+//! The record follows the Run's data in two steps, both taken while the
+//! import holds the Run's write lock. Before the import commits, [`begin`]
+//! marks its selection unconfirmed under a new generation; after the commit,
+//! [`confirm`] stores the counts for that generation only. A failure in
+//! between leaves the selection unconfirmed, which `art run end` never takes
+//! as evidence. Each selection also keeps the digest of the file content it
+//! was read from: reading the file at another content marks every other
+//! selection of that file stale until it is imported again, since what was
+//! the tail may no longer be. An import that finds, under the lock, that the
+//! file changed after it read it records nothing for itself and calls
+//! [`supersede`] instead, so an earlier read never replaces later evidence.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -64,6 +68,9 @@ pub struct ImportPending {
     pub selection: Selection,
     /// SHA-256 of the file content the import read.
     pub snapshot: String,
+    /// The mark of the import that wrote this entry; only its confirmation
+    /// stores counts.
+    pub generation: u64,
     pub evidence: Evidence,
     pub pending_requests: usize,
     pub pending_tools: usize,
@@ -87,7 +94,31 @@ impl ImportPending {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
+    /// The generation of the next mark.
+    next_generation: u64,
     imports: Vec<ImportPending>,
+}
+
+impl State {
+    /// Mark stale every entry of `adapter` and `file` read at a content other
+    /// than `snapshot`, except `keep`.
+    fn stale_except(
+        &mut self,
+        adapter: &str,
+        file: &str,
+        snapshot: &str,
+        keep: Option<&Selection>,
+    ) {
+        for known in &mut self.imports {
+            if known.selection.adapter == adapter
+                && known.selection.file == file
+                && Some(&known.selection) != keep
+                && known.snapshot != snapshot
+            {
+                known.evidence = Evidence::Stale;
+            }
+        }
+    }
 }
 
 /// What the recorded imports of a Run say about its pending units.
@@ -185,9 +216,11 @@ pub fn load(git_dir: &Path, run_id: &str) -> Result<Vec<ImportPending>, String> 
     Ok(read(&path(git_dir, run_id)?)?.unwrap_or_default().imports)
 }
 
-/// Before an import commits: mark its selection unconfirmed at `snapshot`,
-/// and every other selection of the same reader and file read at another
-/// content stale.
+/// Before an import commits, with the Run's write lock held and `snapshot`
+/// checked to be the file's content under it: mark its selection
+/// unconfirmed at `snapshot` under a new generation, which it returns, and
+/// every other selection of the same reader and file read at another content
+/// stale.
 ///
 /// # Errors
 /// Returns an invalid Run ID, a held lock or a failed write; the import must
@@ -197,22 +230,22 @@ pub fn begin(
     run_id: &str,
     selection: &Selection,
     snapshot: &str,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let target = path(git_dir, run_id)?;
     let _lock = lock(git_dir, run_id)?;
     let mut state = read(&target)?.unwrap_or_default();
-    for known in &mut state.imports {
-        if known.selection.adapter == selection.adapter
-            && known.selection.file == selection.file
-            && known.selection != *selection
-            && known.snapshot != snapshot
-        {
-            known.evidence = Evidence::Stale;
-        }
-    }
+    state.stale_except(
+        &selection.adapter,
+        &selection.file,
+        snapshot,
+        Some(selection),
+    );
+    let generation = state.next_generation;
+    state.next_generation += 1;
     let marker = ImportPending {
         selection: selection.clone(),
         snapshot: snapshot.to_owned(),
+        generation,
         evidence: Evidence::Unconfirmed,
         pending_requests: 0,
         pending_tools: 0,
@@ -226,12 +259,38 @@ pub fn begin(
         Some(known) => *known = marker,
         None => state.imports.push(marker),
     }
+    write(&target, &state)?;
+    Ok(generation)
+}
+
+/// Before an import commits, with the Run's write lock held, when the file
+/// no longer holds the content the import read: record nothing for the
+/// import, and mark stale every selection of the same reader and file read
+/// at a content other than `current`, the content under the lock.
+///
+/// # Errors
+/// Returns an invalid Run ID, a held lock or a failed write; the import must
+/// not commit then.
+pub fn supersede(
+    git_dir: &Path,
+    run_id: &str,
+    adapter: &str,
+    file: &str,
+    current: &str,
+) -> Result<(), String> {
+    let target = path(git_dir, run_id)?;
+    let _lock = lock(git_dir, run_id)?;
+    let Some(mut state) = read(&target)? else {
+        return Ok(());
+    };
+    state.stale_except(adapter, file, current, None);
     write(&target, &state)
 }
 
-/// After an import commits: store its counts, when [`begin`] marked its
-/// selection at the same `snapshot` and nothing has removed the record
-/// since, such as the end of the Run. Returns whether it stored them.
+/// After an import commits, with the Run's write lock still held: store its
+/// counts, when the selection still holds the mark of `generation` that
+/// [`begin`] returned and nothing has removed the record since, such as the
+/// end of the Run. Returns whether it stored them.
 ///
 /// # Errors
 /// Returns an invalid Run ID, a held lock or a failed write; the selection
@@ -240,7 +299,7 @@ pub fn confirm(
     git_dir: &Path,
     run_id: &str,
     selection: &Selection,
-    snapshot: &str,
+    generation: u64,
     (pending_requests, pending_tools, tail_only): (usize, usize, bool),
 ) -> Result<bool, String> {
     let target = path(git_dir, run_id)?;
@@ -250,7 +309,7 @@ pub fn confirm(
     };
     let Some(known) = state.imports.iter_mut().find(|known| {
         known.selection == *selection
-            && known.snapshot == snapshot
+            && known.generation == generation
             && known.evidence == Evidence::Unconfirmed
     }) else {
         return Ok(false);
@@ -308,6 +367,7 @@ mod tests {
         ImportPending {
             selection: selection(file, until),
             snapshot: "s".into(),
+            generation: 0,
             evidence: Evidence::Confirmed,
             pending_requests: pending.0,
             pending_tools: pending.1,
@@ -341,22 +401,32 @@ mod tests {
     }
 
     #[test]
-    fn only_a_confirmed_selection_is_evidence() {
+    fn only_the_mark_of_the_same_import_is_confirmed() {
         let dir = git_dir("confirm");
         let whole = selection("a", None);
-        begin(&dir, RUN, &whole, "s1").unwrap();
+        let first = begin(&dir, RUN, &whole, "s1").unwrap();
         // A failure after the commit leaves the selection unconfirmed.
         assert_eq!(
             TailCheck::of(&load(&dir, RUN).unwrap()),
             TailCheck::Unconfirmed(1)
         );
-        // The counts of another snapshot do not confirm it.
-        assert!(!confirm(&dir, RUN, &whole, "s0", (1, 0, true)).unwrap());
-        assert!(confirm(&dir, RUN, &whole, "s1", (1, 0, true)).unwrap());
+        // A second import of the same bytes and range marks it again, as a
+        // finalizing import may, with other counts.
+        let second = begin(&dir, RUN, &whole, "s1").unwrap();
+        assert_ne!(first, second);
+        // The first import's late confirmation does not claim the mark.
+        assert!(!confirm(&dir, RUN, &whole, first, (0, 0, false)).unwrap());
+        assert_eq!(
+            TailCheck::of(&load(&dir, RUN).unwrap()),
+            TailCheck::Unconfirmed(1)
+        );
+        assert!(confirm(&dir, RUN, &whole, second, (1, 0, true)).unwrap());
         assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
+        // A confirmed mark is not confirmed again.
+        assert!(!confirm(&dir, RUN, &whole, second, (0, 0, false)).unwrap());
         // Once the record is removed, a late confirmation writes nothing.
         remove(&dir, RUN).unwrap();
-        assert!(!confirm(&dir, RUN, &whole, "s1", (1, 0, true)).unwrap());
+        assert!(!confirm(&dir, RUN, &whole, second, (1, 0, true)).unwrap());
         assert!(!exists(&dir, RUN).unwrap());
         remove(&dir, RUN).unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -369,12 +439,12 @@ mod tests {
         let early = selection("a", Some(9));
         let other = selection("b", None);
         for (sel, snapshot) in [(&whole, "s1"), (&other, "t1")] {
-            begin(&dir, RUN, sel, snapshot).unwrap();
-            confirm(&dir, RUN, sel, snapshot, (1, 0, true)).unwrap();
+            let generation = begin(&dir, RUN, sel, snapshot).unwrap();
+            confirm(&dir, RUN, sel, generation, (1, 0, true)).unwrap();
         }
         // The file grew: the early range reads it at s2.
-        begin(&dir, RUN, &early, "s2").unwrap();
-        confirm(&dir, RUN, &early, "s2", (0, 0, false)).unwrap();
+        let generation = begin(&dir, RUN, &early, "s2").unwrap();
+        confirm(&dir, RUN, &early, generation, (0, 0, false)).unwrap();
         let evidence = |sel: &Selection| {
             load(&dir, RUN)
                 .unwrap()
@@ -391,10 +461,39 @@ mod tests {
         );
         // Importing the whole range again at s2 confirms it; the early range
         // read the same content and stays.
-        begin(&dir, RUN, &whole, "s2").unwrap();
-        confirm(&dir, RUN, &whole, "s2", (1, 0, true)).unwrap();
+        let generation = begin(&dir, RUN, &whole, "s2").unwrap();
+        confirm(&dir, RUN, &whole, generation, (1, 0, true)).unwrap();
         assert_eq!(evidence(&early), Evidence::Confirmed);
         assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
+        remove(&dir, RUN).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_earlier_read_never_replaces_later_evidence() {
+        let dir = git_dir("supersede");
+        let whole = selection("a", None);
+        let early = selection("a", Some(9));
+        let generation = begin(&dir, RUN, &whole, "s1").unwrap();
+        confirm(&dir, RUN, &whole, generation, (1, 0, true)).unwrap();
+        let generation = begin(&dir, RUN, &early, "s2").unwrap();
+        confirm(&dir, RUN, &early, generation, (0, 0, false)).unwrap();
+        let entries = || load(&dir, RUN).unwrap();
+        // An import of the whole range that read s1 commits after the file
+        // moved on to s2: it records nothing for itself and leaves the s2
+        // evidence as it was, while the s1 entry stays stale.
+        supersede(&dir, RUN, "claude-code", "a", "s2").unwrap();
+        let after = entries();
+        let whole_entry = after.iter().find(|known| known.selection == whole).unwrap();
+        assert_eq!(
+            (whole_entry.snapshot.as_str(), whole_entry.evidence),
+            ("s1", Evidence::Stale)
+        );
+        let early_entry = after.iter().find(|known| known.selection == early).unwrap();
+        assert_eq!(early_entry.evidence, Evidence::Confirmed);
+        // Content seen under the lock that is newer still makes s2 stale.
+        supersede(&dir, RUN, "claude-code", "a", "s3").unwrap();
+        assert_eq!(TailCheck::of(&entries()), TailCheck::Unconfirmed(2));
         remove(&dir, RUN).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
