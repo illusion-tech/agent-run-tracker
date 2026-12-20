@@ -11,9 +11,11 @@ name: Release
 # Release 只在发布任务读回并核对全部附件后才公开，此后视为完成：plan 跳过已
 # 公开的 Release，不再核对它的附件，包括本流程之前没有附件的历史 Release；
 # 工作流也从不改动公开的 Release。需要复核时只读核对：
-# `gh release download v<版本> -D <目录>`，在该目录中运行
-# `sha256sum -c --ignore-missing SHA256SUMS`，并对每个归档运行发布说明中的
-# `gh attestation verify`；发现问题由维护者处理。
+# `gh release download v<版本> -D <目录>`，确认目录中恰好是 plan 所列每个目标的
+# tar.gz（Windows 为 zip）与 tar.zst，再加 SHA256SUMS，共 9 个文件；在该目录中
+# 运行 `grep -v / SHA256SUMS | sha256sum -c`（不加 --ignore-missing），8 个归档
+# 须全部为 OK；再对每个归档运行发布说明中的 `gh attestation verify`。发现问题
+# 由维护者处理。
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
 # 改动本文件、.github/scripts/release.sh、build.rs 或工具链（rust-toolchain.toml、
 # setup-rust）的 PR 也运行构建与打包，不生成证明，也不发布。
