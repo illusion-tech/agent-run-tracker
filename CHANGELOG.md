@@ -7,6 +7,20 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Full commit OIDs in links** (#155). `art run link-commit --oid` used to
+  record the OID as given, so a link made with an abbreviation never
+  matched the full OIDs that `art sync pr` maps, and `art report doctor`
+  listed it as unresolved for good. Inside a Git repository `--oid` is now
+  resolved with `git rev-parse --verify <OID>^{commit}`, in either object
+  format, and the full OID of the commit is recorded. A name that no commit
+  of the repository has (`unknown_commit`) or an abbreviation of several
+  (`ambiguous_oid`) is refused with exit code `2`. A full OID is checked
+  the same way, so it must name a commit of the repository the command
+  runs in. Outside a Git repository, or where `git` cannot run, only a
+  full SHA-1 (40) or SHA-256 (64) hexadecimal OID is accepted, in
+  lowercase (`abbreviated_oid_outside_repository`), and anything other than
+  4 to 64 hexadecimal digits fails with `invalid_oid`. A refused `--oid`
+  writes nothing; the default, `HEAD`, is unchanged.
 - **Uncollected tail** (#134). A Run that imports its own Claude Code
   session ends while the request that runs the import is still in flight.
   Preview and import now report `pending_tail_only`, true when everything

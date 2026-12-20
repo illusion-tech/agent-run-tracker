@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::{init_empty_repo, run_art, temp_dir};
+use super::{init_empty_repo, run_art, run_git, temp_dir};
 
 const RUN: &str = "run_01m909mq86pspgg5e6rbqfn55g";
 /// 2026-12-08T10:00:00Z and two minutes later.
@@ -33,6 +33,25 @@ impl Cli {
         let mut all = vec!["--data-repo", "data", "--repo", "demo", "--json"];
         all.extend_from_slice(args);
         run_art(&self.root, &self.root.join("config.json"), &all)
+    }
+
+    /// The OID of a new commit of the repository, which a link must name.
+    fn commit(&self) -> String {
+        run_git(
+            &self.root,
+            &[
+                "-c",
+                "user.name=Test Agent",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "work",
+            ],
+        );
+        run_git(&self.root, &["rev-parse", "HEAD"])
     }
 
     fn json(&self, args: &[&str]) -> Value {
@@ -165,6 +184,7 @@ fn a_run_is_restored_under_its_original_identity() {
     assert_eq!(end["provenance"]["gap_reason"], "missing_response_records");
     assert_eq!(cli.json(&["run", "status"])["active"], Value::Null);
 
+    let oid = cli.commit();
     cli.json(&[
         "run",
         "link-commit",
@@ -173,7 +193,7 @@ fn a_run_is_restored_under_its_original_identity() {
         "--year-month",
         "2026-12",
         "--oid",
-        "2d99ba9b5038ca6d70fc50e25eaed39d77be2ac9",
+        &oid,
     ]);
     assert_eq!(events(&file).len(), 5);
     let validated = cli.json(&["validate", "data"]);
@@ -213,6 +233,7 @@ fn a_run_never_gets_a_second_file() {
         assert!(error.contains("run_recorded_elsewhere"), "{error}");
     };
     let link = |cli: &Cli, repo: &str, month: &str| {
+        let oid = cli.commit();
         run_art(
             &cli.root,
             &cli.root.join("config.json"),
@@ -229,7 +250,7 @@ fn a_run_never_gets_a_second_file() {
                 "--year-month",
                 month,
                 "--oid",
-                "2d99ba9b5038ca6d70fc50e25eaed39d77be2ac9",
+                &oid,
             ],
         )
     };
@@ -262,6 +283,7 @@ fn a_run_never_gets_a_second_file() {
 fn validation_reports_two_files_of_one_run() {
     let cli = Cli::new();
     assert!(cli.restore(RUN, "2026-12", STARTED, ENDED).status.success());
+    let oid = cli.commit();
     cli.json(&[
         "run",
         "link-commit",
@@ -270,7 +292,7 @@ fn validation_reports_two_files_of_one_run() {
         "--year-month",
         "2026-12",
         "--oid",
-        "2d99ba9b5038ca6d70fc50e25eaed39d77be2ac9",
+        &oid,
     ]);
     // Move the commit link into a file of the same Run in another month.
     let file = cli.file("2026-12", RUN);
