@@ -39,6 +39,8 @@ the source before the first preview.
 | `codex` | [Codex Desktop native session JSONL](sources/codex_desktop_jsonl.md) |
 | `claude-code` | [Claude Code session transcript](sources/claude_code_transcript.md) |
 | `claude-code-otel` | [Claude Code OTel logs](sources/claude_code_otlp.md) |
+| `copilot-otel` | [GitHub Copilot OTel logs](sources/copilot_otel.md) |
+| `copilot-session` | [GitHub Copilot session journal](sources/copilot_session_journal.md) |
 | `antigravity` | [Antigravity transcript JSONL](sources/antigravity_transcript.md) |
 | `mcode` | [MiniMax Code session log](sources/minimax_code_session_jsonl.md) |
 | `zcode` | [ZCode session store](sources/zcode_session_store.md) |

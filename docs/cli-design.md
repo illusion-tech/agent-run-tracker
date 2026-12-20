@@ -694,7 +694,10 @@ accounting facts; the journal reader reconciles an existing OTel primary.
   `gen_ai.conversation.id` from a file that holds several sessions, which the
   App's append-only OTel file does; without it a multi-session file is
   rejected. `art ingest inspect copilot-otel` previews the same file and writes
-  nothing.
+  nothing, but it takes no `--session`: its statistics describe the whole
+  shared file, not the preview of the session a later `--session` import would
+  account. Select the session at import time, and treat an unscoped preview of
+  a multi-session App file as a whole-file observation only.
 - `art ingest copilot-session --file <events.jsonl> --run <RUN>` reconciles a
   persisted journal against an existing OTel primary. It writes zero events
   and rejects a journal call the primary cannot account for.

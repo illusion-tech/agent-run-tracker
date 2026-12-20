@@ -19,6 +19,11 @@ lifetime, so it accumulates sessions; the reader still registers exactly one
 source session per import. Without `--session` a multi-session file is
 rejected, and spans of other sessions are dropped rather than merged.
 
+`art ingest inspect copilot-otel` takes no `--session`. Its statistics describe
+the whole file it read, so on a multi-session App file they are not the
+preview of the session that a later `--session` import accounts. Use the
+unscoped probe to observe the file, and select the session at import time.
+
 The probe accepts mixed `span` and `metric` records with the default
 `service.name = github-copilot` and instrumentation scope `github.copilot`.
 Foreign products and other signal types are counted and ignored.
