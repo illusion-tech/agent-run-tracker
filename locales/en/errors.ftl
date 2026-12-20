@@ -31,6 +31,7 @@ no-oid = Cannot determine the commit OID. Pass --oid.
 invalid-oid = --oid { $oid } is not a commit OID: give 4 to 64 hexadecimal characters.
 unknown-commit = This Git repository has no commit named { $oid }. Link it from a repository that has the commit.
 ambiguous-oid = { $oid } names more than one commit of this repository. Give a longer prefix or the full OID.
+abbreviated-oid-unconfirmed-repository = { $oid } is an abbreviated OID, and this Git repository is not known to be the repository of Run { $run }: the Run records no start commit, or this repository lacks it. Run in the Run's repository or pass the full OID.
 abbreviated-oid-outside-repository = { $oid } is an abbreviated OID. Outside a Git repository only a full OID is accepted (40 hexadecimal characters for SHA-1, 64 for SHA-256). Run in the repository or pass the full OID.
 oid-resolution-failed = Cannot run git to resolve --oid { $oid }: { $reason }
 publish-unit = Specify --task or --run.

@@ -39,7 +39,7 @@ use agent_run_tracker::adapters::{
     zcode,
 };
 use agent_run_tracker::baseline::check_against_base;
-use agent_run_tracker::commit_oid::{OidError, resolve_commit_oid};
+use agent_run_tracker::commit_oid::{Anchor, OidError, resolve_commit_oid};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
@@ -1916,10 +1916,18 @@ fn handle_run(
             }
             let run_id = &target.id;
             // A link names its commit in full: `sync pr` maps full OIDs and
-            // the cache backfills a link by exact match.
+            // the cache backfills a link by exact match. Only a checkout tied
+            // to the Run may expand an abbreviation.
             let original_oid = match oid {
                 Some(input) => {
-                    resolve_commit_oid(cwd, &input).map_err(|err| oid_error(&input, err))?
+                    let base = target.active.is_none().then(|| target.base_oid()).flatten();
+                    let anchor = match (&target.active, &base) {
+                        (Some(_), _) => Anchor::Worktree,
+                        (None, Some(base)) => Anchor::Base(base),
+                        (None, None) => Anchor::Unknown,
+                    };
+                    resolve_commit_oid(cwd, &input, anchor)
+                        .map_err(|err| oid_error(&input, run_id, err))?
                 }
                 None => current_head_oid(cwd).ok_or_else(|| {
                     CliError::Runtime(cli.error_text("no-oid", "无法确定提交 OID：请传入 --oid"))
@@ -2086,6 +2094,19 @@ struct RunTarget {
 }
 
 impl RunTarget {
+    /// The commit the Run started from, as its `run_started` record holds
+    /// it, or `None` when the file or the record holds none. Records are
+    /// only appended, so it is read without the write lock.
+    fn base_oid(&self) -> Option<String> {
+        let path = resolve_run_file(&self.root, &self.repo, &self.month, &self.id).ok()?;
+        fs::read_to_string(path).ok()?.lines().find_map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            (event["event_type"] == "run_started")
+                .then(|| event["base_oid"].as_str().map(str::to_owned))
+                .flatten()
+        })
+    }
+
     /// 输入日志可能读取很久。读取后才开启写入事务，并在事务内核验起点、预检和提交。
     fn append(
         &self,
@@ -2131,7 +2152,7 @@ impl RunTarget {
 
 /// The error of a `--oid` that names no single commit. Nothing has been
 /// written when it is returned.
-fn oid_error(input: &str, err: OidError) -> CliError {
+fn oid_error(input: &str, run: &str, err: OidError) -> CliError {
     let code = err.code();
     match err {
         OidError::Invalid => CliError::Validation(format!(
@@ -2142,6 +2163,9 @@ fn oid_error(input: &str, err: OidError) -> CliError {
         )),
         OidError::Ambiguous => CliError::Validation(format!(
             "`{input}` 对应当前仓库的多个提交；请给出更长的前缀或完整 OID ({code})"
+        )),
+        OidError::AbbreviatedUnconfirmedRepository => CliError::Validation(format!(
+            "`{input}` 是缩写 OID；无法确认当前 Git 仓库是 Run `{run}` 的源码仓（Run 未记录起点提交，或本仓库没有它），不在此展开。请在该 Run 的源码仓内运行或传入完整 OID ({code})"
         )),
         OidError::AbbreviatedOutsideRepository => CliError::Validation(format!(
             "`{input}` 是缩写 OID；不在 Git 仓库中时只接受完整 OID（SHA-1 为 40 位、SHA-256 为 64 位十六进制），请在仓库内运行或传入完整 OID ({code})"

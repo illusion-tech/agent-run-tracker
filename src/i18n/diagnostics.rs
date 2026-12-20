@@ -186,6 +186,12 @@ impl Lang {
             "invalid_oid" => msg!(self, "invalid-oid", oid = fields.next()?),
             "unknown_commit" => msg!(self, "unknown-commit", oid = fields.next()?),
             "ambiguous_oid" => msg!(self, "ambiguous-oid", oid = fields.next()?),
+            "abbreviated_oid_unconfirmed_repository" => msg!(
+                self,
+                "abbreviated-oid-unconfirmed-repository",
+                oid = fields.next()?,
+                run = fields.next()?
+            ),
             "abbreviated_oid_outside_repository" => msg!(
                 self,
                 "abbreviated-oid-outside-repository",

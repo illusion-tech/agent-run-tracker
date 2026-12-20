@@ -240,6 +240,82 @@ fn oids_that_name_no_single_commit_are_refused_without_a_write() {
     }
 }
 
+/// Git can only vouch for the checkout it runs in, so `--oid` is expanded
+/// only in a checkout tied to the Run: its own worktree, or one that holds
+/// the commit the Run started from.
+#[test]
+fn abbreviations_expand_only_in_the_runs_repository() {
+    for (format, len) in FORMATS {
+        let w = Workspace::new("link-source", format);
+        let (run, file) = w.start();
+        let other = w.root.join("other");
+        fs::create_dir(&other).unwrap();
+        run_git(
+            &other,
+            &[
+                "init",
+                "--template=",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+            ],
+        );
+        run_git(
+            &other,
+            &[
+                "-c",
+                "user.name=Test Agent",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "elsewhere",
+            ],
+        );
+        let foreign = run_git(&other, &["rev-parse", "HEAD"]);
+        let before = fs::read(&file).unwrap();
+        // Another repository holds the commit, but not the Run's start.
+        refused(
+            &w.link(&other, &run, &foreign[..10]),
+            "abbreviated_oid_unconfirmed_repository",
+        );
+        assert_eq!(fs::read(&file).unwrap(), before, "{format}");
+
+        // A linked worktree of the Run's repository holds its start.
+        let mine = w.commit("one.txt", "feat: one");
+        let tree = w.root.join("tree");
+        run_git(
+            &w.work,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        let linked: Value =
+            serde_json::from_slice(&w.link(&tree, &run, &mine[..7]).stdout).unwrap();
+        assert_eq!(linked["original_oid"], mine.as_str());
+
+        // Where it cannot be confirmed, a full OID is taken as given.
+        let linked: Value =
+            serde_json::from_slice(&w.link(&other, &run, &foreign.to_ascii_uppercase()).stdout)
+                .unwrap();
+        assert_eq!(linked["original_oid"], foreign.as_str());
+        assert_eq!(Workspace::linked(&file), [mine.clone(), foreign.clone()]);
+
+        // A Run that records no start ties no checkout to it.
+        let id = w.json(&w.work, &["new-id"])["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        refused(
+            &w.link(&w.work, &id, &mine[..7]),
+            "abbreviated_oid_unconfirmed_repository",
+        );
+        let linked: Value = serde_json::from_slice(&w.link(&w.work, &id, &mine).stdout).unwrap();
+        assert_eq!(linked["original_oid"], mine.as_str());
+        assert_eq!((mine.len(), foreign.len()), (len, len));
+    }
+}
+
 #[test]
 fn refusals_are_localized() {
     let w = Workspace::new("link-i18n", "sha1");

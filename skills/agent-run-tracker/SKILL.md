@@ -253,9 +253,10 @@ stop and reconcile the returned record before retrying.
   without a work item, and an ended Run takes no new one.
 - Recheck the active run before writing. For each real commit, link its
   verified original OID with `art --json run link-commit --oid "$oid"`
-  from a clone that holds the commit: there an abbreviation is expanded,
-  and the returned `original_oid` is the full OID recorded. Outside a Git
-  repository pass the full OID. Add `--role contributing` for a supporting
+  from the Run's worktree, or with `--run` from a checkout of its
+  repository: there an abbreviation is expanded, and the returned
+  `original_oid` is the full OID recorded. Anywhere else pass the full
+  OID. Add `--role contributing` for a supporting
   run. Use the returned
   `Agent-Run:` trailer only where project policy permits it.
 - [Inspect, import and end the run](references/ingestion.md), including
