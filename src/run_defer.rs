@@ -417,6 +417,8 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
 /// One recorded range as `finalize` read it.
 struct Read {
     bytes: Vec<u8>,
+    /// The usage records the range publishes, then the coverage proofs of
+    /// what it read, as an import writes them.
     events: Vec<EventEnvelope>,
     starts: HashMap<String, i64>,
     row: Value,
@@ -424,6 +426,8 @@ struct Read {
 }
 
 /// Read and parse one recorded range from its bound file, writing nothing.
+/// The file is read where it is, as an import reads it, so that a main
+/// transcript's proof can state its session's compaction calls.
 fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
     let selection = &import.selection;
     let bytes =
@@ -434,7 +438,7 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
     }
     let text =
         std::str::from_utf8(&bytes).map_err(|_| format!("{} 不是 UTF-8 文本", selection.file))?;
-    let parsed = claude_code::parse_claude_code_range(
+    let parsed = claude_code::parse_claude_code_file(
         run_id,
         &import.producer_id,
         selection.source_anchor.as_deref(),
@@ -444,6 +448,7 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
             finalize: true,
         },
         text,
+        claude_code::native_dir(Path::new(&selection.file)).as_deref(),
     )?;
     let pending = parsed.pending;
     let clean = pending.pending_requests + pending.pending_tools + pending.forced == 0;
@@ -453,8 +458,10 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
         "pending_tools": pending.pending_tools,
         "unterminated": pending.forced,
     });
+    let mut events = parsed.events;
+    events.extend(parsed.coverage);
     Ok(Read {
-        events: parsed.events,
+        events,
         starts: parsed.starts,
         bytes,
         row,

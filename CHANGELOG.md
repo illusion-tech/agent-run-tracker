@@ -80,7 +80,9 @@ are described on their GitHub Release pages.
   digest of its content, so the same import of the same content writes
   nothing, while `events_written` counts a new proof, so an import that
   only leaves units pending now reports one record written. A preview
-  writes and reports none. This is a schema change: `art validate` of
+  writes and reports none. `art run finalize` reads each range where its
+  file is and writes its proofs with its records, counted in
+  `events_written`. This is a schema change: `art validate` of
   earlier releases rejects the new event type, so a data repository moves
   its pinned release to this one before it publishes a Run that holds
   one. The definition of a Run's usage, Agent work calls only, is in

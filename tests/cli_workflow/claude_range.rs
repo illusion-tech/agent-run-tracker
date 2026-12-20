@@ -881,6 +881,21 @@ fn a_deferred_run_is_closed_once_its_session_stops() {
     );
     // A and B belong to the Run; C started after the deferral.
     assert_eq!(Cli::requests_in(&run_file), 2);
+    // The proof of the range closed at the cutoff lists both, nothing
+    // pending, written with them.
+    let closing: Vec<_> = main_proofs(&run_file)
+        .into_iter()
+        .filter(|proof| proof["until_ms"] == json!(T + 2_500))
+        .collect();
+    assert_eq!(closing.len(), 1, "{closing:?}");
+    assert_eq!(
+        (
+            &closing[0]["finalize"],
+            &closing[0]["pending_requests"],
+            closing[0]["requests"].as_array().map(Vec::len)
+        ),
+        (&json!(true), &json!(0), Some(2))
+    );
     assert!(!cli.deferred_record(&run).exists());
     refused(
         &cli.art(&["run", "finalize", "--run", &run]),
