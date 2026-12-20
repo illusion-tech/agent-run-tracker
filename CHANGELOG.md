@@ -53,15 +53,18 @@ are described on their GitHub Release pages.
   import now writes, beside the records it publishes, one
   `transcript_coverage` record for each session of the file: counts and
   digests only, never usage, prompts or native IDs. Every proof states its
-  selection (`since_ms`, `until_ms`, `finalize`), the request records the
-  import published for the session and the requests it left pending. For
-  the main transcript it adds the unanswered attempts among them, digests
-  of the subagents that selected requests launched and, for each that
-  finished, of its final reply as the launch reports it, the segment root
-  of each selected compaction boundary, whether the session compacted,
-  and each entry point with its engine version; for a subagent file, its
-  ID, its last message when published and whether the file continues
-  after the selection; for the compaction log, the
+  selection (`since_ms`, `until_ms`, `finalize`), a digest of each request
+  record the import published for the session and the requests of the
+  session it left pending. For the main transcript it adds the unanswered
+  attempts among them, digests of the subagents that selected requests
+  launched and, for each that finished, of its final reply and tool-call
+  count as the launch reports them, the segment root of each selected
+  compaction boundary, whether the session compacted, whether its
+  compaction log sat next to the transcript, and each entry point with
+  its engine version, `unknown` where a record names none; for a
+  subagent file, its ID, its last message and tool-call count when
+  published and whether a request of the file starts after the
+  selection; for the compaction log, the
   segment root of each answered call, once per call. `art validate`
   checks each kind for its own fields. Its identity names the Run and the
   digest of its content, so the same import of the same content writes

@@ -401,6 +401,29 @@ pub fn parse_with_filter(
     filter: &TranscriptFilter,
     lines: &[(usize, Value)],
 ) -> Result<Parsed, String> {
+    parse_with_logs(
+        run_id,
+        producer_instance_id,
+        source_anchor,
+        filter,
+        lines,
+        &|_| false,
+    )
+}
+
+/// As [`parse_with_filter`], where `compaction_log` tells whether a session
+/// keeps its compaction log next to the transcript, for the coverage proof.
+///
+/// # Errors
+/// As [`parse_with_filter`].
+pub fn parse_with_logs(
+    run_id: &str,
+    producer_instance_id: &str,
+    source_anchor: Option<&str>,
+    filter: &TranscriptFilter,
+    lines: &[(usize, Value)],
+    compaction_log: &dyn Fn(&str) -> bool,
+) -> Result<Parsed, String> {
     let finalize = filter.finalize;
     let records: Vec<&Value> = lines.iter().map(|(_, value)| value).collect();
     if let Some((at, record)) = lines.iter().find(|(_, r)| !is_transcript_record(r)) {
@@ -593,6 +616,14 @@ pub fn parse_with_filter(
     // the earliest record of its message; the whole file has been read, so
     // the range only chooses what is published.
     let mut selected: HashMap<&str, Option<i64>> = HashMap::new();
+    // Whether a unit starts after the upper bound: the file goes on past
+    // the selection.
+    let mut requests_after = false;
+    let after = |start: Option<i64>| {
+        filter
+            .until_ms
+            .is_some_and(|until| start.is_some_and(|at| at > until))
+    };
     let mut units = Units::default();
     let unit_of = |message: &Message| -> usize {
         match message.request_ref.as_deref().and_then(|r| attempts.get(r)) {
@@ -606,17 +637,20 @@ pub fn parse_with_filter(
             None => message.first_at_ms,
         };
         units.start(unit_of(message));
+        requests_after |= after(start);
         if filter.selects(start)? {
             selected.insert(id.as_str(), start);
         }
     }
     for attempt in attempts.values() {
         units.start(attempt.position);
+        requests_after |= after(attempt.at_ms);
     }
     let mut preview = super::preview::Evidence::default();
     let version_at = |position: usize| records[position].get("version").and_then(Value::as_str);
     let mut out: Vec<(usize, EventEnvelope)> = Vec::new();
     let mut pending = Pending::default();
+    let mut pending_by: BTreeMap<Option<PublicAnchor>, u64> = BTreeMap::new();
     let mut published: HashSet<&str> = HashSet::new();
     for (id, message) in &messages {
         let Some(&start) = selected.get(id.as_str()) else {
@@ -633,6 +667,7 @@ pub fn parse_with_filter(
         let complete = message.terminated && followed(message);
         if !(complete || finalize) {
             pending.pending_requests += 1;
+            *pending_by.entry(message.anchor.clone()).or_default() += 1;
             units.pending(unit_of(message));
             continue;
         }
@@ -664,6 +699,7 @@ pub fn parse_with_filter(
             out.push((attempt.position, ctx.attempt(id, attempt)));
         } else {
             pending.pending_requests += 1;
+            *pending_by.entry(attempt.anchor.clone()).or_default() += 1;
             units.pending(attempt.position);
         }
     }
@@ -692,7 +728,7 @@ pub fn parse_with_filter(
         filter,
         &mut preview,
         &mut out,
-        (&mut pending, &mut units),
+        (&mut pending, &mut units, &mut pending_by),
         &mut segments,
     )?;
     let compaction = lines.iter().any(|(_, record)| compact::is_call(record));
@@ -705,8 +741,10 @@ pub fn parse_with_filter(
         tools: &tools,
         selected: &selected_messages,
         published: &out,
-        pending: &pending,
+        pending: &pending_by,
         compactions: compaction.then_some(&segments),
+        requests_after,
+        compaction_log,
     })?
     .into_iter()
     .map(|(anchor, proof)| ctx.coverage(&anchor, proof))

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::{Message, Pending, Tool, TranscriptFilter, content, engine, timestamp};
+use super::{Message, Tool, TranscriptFilter, content, engine, timestamp};
 use crate::identity::{PublicAnchor, RecordKey, TranscriptRecord};
 use crate::schema::{
     CoverageProof, EventEnvelope, EventPayload, NormalizedUsage, format_engine_version,
@@ -57,12 +57,22 @@ pub(super) struct Input<'a, 'r> {
     pub selected: &'r HashSet<&'r str>,
     /// The records the import publishes.
     pub published: &'r [(usize, EventEnvelope)],
-    /// What the import leaves pending in the whole file.
-    pub pending: &'r Pending,
+    /// The requests the import leaves pending, by session; `None` for those
+    /// that name none, which count for every session.
+    pub pending: &'r BTreeMap<Option<PublicAnchor>, u64>,
     /// For each session of a compaction log, the segment roots of the
     /// answered calls published, once per call.
     pub compactions: Option<&'r BTreeMap<String, Vec<String>>>,
+    /// Whether a request of the file starts after the selection's upper
+    /// bound.
+    pub requests_after: bool,
+    /// Whether a session's compaction log sits next to the transcript.
+    pub compaction_log: &'r dyn Fn(&str) -> bool,
 }
+
+/// The harness's own tool that hands a subagent's result back, which the
+/// launch leaves out of `totalToolUseCount`.
+const HANDBACK_TOOL: &str = "SubagentHandback";
 
 fn sidechain(record: &Value) -> bool {
     record.get("isSidechain").and_then(Value::as_bool) == Some(true)
@@ -82,14 +92,14 @@ fn is_root(record: &Value) -> bool {
         && (record.get("type").and_then(Value::as_str) == Some("user") || is_boundary(record))
 }
 
-/// The `fin_` digest of a subagent and the usage of its final reply: what
-/// the launch reports in the parent's file and what the subagent's own file
-/// states for its last message.
-fn final_digest(agent: &str, usage: [u64; 4]) -> String {
+/// The `fin_` digest of a subagent, the usage of its final reply and the
+/// number of its tool calls: what the launch reports in the parent's file
+/// and what the subagent's own file states.
+fn final_digest(agent: &str, usage: [u64; 4], tools: u64) -> String {
     let [input, cache_write, cache_read, output] = usage;
     public_coverage_digest(
         "fin_",
-        &format!("{agent}\0{input}\0{cache_write}\0{cache_read}\0{output}"),
+        &format!("{agent}\0{input}\0{cache_write}\0{cache_read}\0{output}\0{tools}"),
     )
 }
 
@@ -117,7 +127,8 @@ fn message_usage(usage: &NormalizedUsage) -> Option<[u64; 4]> {
 /// What the import publishes for one session.
 #[derive(Default)]
 struct Published {
-    requests: u64,
+    /// The `req_` digests of the request records' identities.
+    requests: BTreeSet<String>,
     attempts: u64,
     messages: HashSet<String>,
 }
@@ -132,7 +143,9 @@ fn published_by_session(input: &Input<'_, '_>) -> HashMap<String, Published> {
             continue;
         };
         let entry = out.entry(anchor.clone()).or_default();
-        entry.requests += 1;
+        entry
+            .requests
+            .insert(public_coverage_digest("req_", &event.ingest_event_id));
         match RecordKey::decode(&event.ingest_event_id) {
             Ok(RecordKey::ClaudeTranscript(TranscriptRecord::Attempt(_))) => entry.attempts += 1,
             Ok(RecordKey::ClaudeTranscript(TranscriptRecord::Message(id))) => {
@@ -155,7 +168,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
         input.filter.finalize,
     );
     let published = published_by_session(input);
-    let pending_requests = u64::try_from(input.pending.pending_requests).unwrap_or(u64::MAX);
+    let unnamed = input.pending.get(&None).copied().unwrap_or(0);
     let sessions: BTreeMap<&str, &PublicAnchor> = input
         .anchors
         .iter()
@@ -170,13 +183,21 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
     let mut out = Vec::new();
     for (session, anchor) in sessions {
         let done = count(anchor);
-        let published_requests = done.map_or(0, |p| p.requests);
+        let requests: Vec<String> = done
+            .map(|p| p.requests.iter().cloned().collect())
+            .unwrap_or_default();
+        let pending_requests = input
+            .pending
+            .get(&Some((*anchor).clone()))
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(unnamed);
         let proof = match role {
             Role::Compaction => CoverageProof::Compaction {
                 since_ms,
                 until_ms,
                 finalize,
-                published_requests,
+                requests,
                 pending_requests,
                 compaction_segments: {
                     let mut calls = input
@@ -193,10 +214,10 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                 until_ms,
                 finalize,
                 agent: public_coverage_digest("agt_", agent),
-                published_requests,
+                requests,
                 pending_requests,
                 final_reply: final_reply(input, agent, done),
-                continues_after_selection: continues_after(input),
+                continues_after_selection: input.requests_after && until_ms.is_some(),
             },
             Role::Main => {
                 let counts = main
@@ -207,7 +228,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     since_ms,
                     until_ms,
                     finalize,
-                    published_requests,
+                    requests,
                     pending_requests,
                     unanswered_attempts: done.map_or(0, |p| p.attempts),
                     launched_agents: counts.launched.into_iter().collect(),
@@ -220,6 +241,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     boundary_segments: counts.segments.into_iter().collect(),
                     unrooted_boundaries: counts.unrooted,
                     session_compacted: counts.compacted,
+                    compaction_log: (input.compaction_log)(session),
                     engines: counts.engines.into_iter().collect(),
                 }
             }
@@ -229,20 +251,9 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
     Ok(out)
 }
 
-/// Whether the file holds a record after the selection's upper bound: the
-/// subagent went on writing, so the records up to the bound are written.
-fn continues_after(input: &Input<'_, '_>) -> bool {
-    let Some(until) = input.filter.until_ms else {
-        return false;
-    };
-    input
-        .records
-        .iter()
-        .any(|record| timestamp(record).is_some_and(|at| at > until))
-}
-
 /// The `fin_` digest of a subagent file's last message, when the import
-/// published it with all four usage counts.
+/// published it with all four usage counts, and of the file's tool calls
+/// apart from the handback.
 fn final_reply(input: &Input<'_, '_>, agent: &str, done: Option<&Published>) -> Option<String> {
     let (id, last) = input
         .messages
@@ -253,7 +264,16 @@ fn final_reply(input: &Input<'_, '_>, agent: &str, done: Option<&Published>) -> 
         return None;
     }
     let usage = message_usage(&last.terminal.as_ref()?.0)?;
-    Some(final_digest(agent, usage))
+    let tools = input
+        .tools
+        .values()
+        .filter(|tool| tool.name != HANDBACK_TOOL)
+        .count();
+    Some(final_digest(
+        agent,
+        usage,
+        u64::try_from(tools).unwrap_or(u64::MAX),
+    ))
 }
 
 #[derive(Default)]
@@ -268,23 +288,39 @@ struct MainCounts {
     engines: BTreeSet<String>,
 }
 
+/// The entry point and engine a record names, as `<entrypoint>@<x.y.z>`;
+/// `unknown` for a part it does not name validly.
+fn engine_label(record: &Value) -> String {
+    let entry = record
+        .get("entrypoint")
+        .and_then(Value::as_str)
+        .filter(|entry| {
+            (1..=32).contains(&entry.len())
+                && entry
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        .unwrap_or("unknown");
+    let version = engine(record).map_or_else(|| "unknown".to_owned(), format_engine_version);
+    format!("{entry}@{version}")
+}
+
 impl MainCounts {
-    fn engine(&mut self, record: &Value) {
-        let Some(version) = engine(record) else {
-            return;
-        };
-        let entry = record
-            .get("entrypoint")
-            .and_then(Value::as_str)
-            .filter(|entry| {
-                (1..=32).contains(&entry.len())
-                    && entry
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
-            .unwrap_or("unknown");
-        self.engines
-            .insert(format!("{entry}@{}", format_engine_version(version)));
+    /// The engines of a message: those its records name with a version, or
+    /// an unknown one when none does.
+    fn message(&mut self, records: &[&Value]) {
+        let named: Vec<String> = records
+            .iter()
+            .filter(|record| engine(record).is_some())
+            .map(|record| engine_label(record))
+            .collect();
+        match (named.is_empty(), records.first()) {
+            (false, _) => self.engines.extend(named),
+            (true, Some(first)) => {
+                self.engines.insert(engine_label(first));
+            }
+            (true, None) => {}
+        }
     }
 }
 
@@ -305,10 +341,12 @@ fn main_counts(input: &Input<'_, '_>) -> Result<HashMap<String, MainCounts>, Str
         let Some(session) = session_of(message.anchor.as_ref()) else {
             continue;
         };
-        let entry = counts.entry(session).or_default();
-        for &position in &message.positions {
-            entry.engine(input.records[position]);
-        }
+        let records: Vec<&Value> = message
+            .positions
+            .iter()
+            .map(|&position| input.records[position])
+            .collect();
+        counts.entry(session).or_default().message(&records);
     }
     // Launches, roots and boundaries, in file order.
     let mut roots: HashMap<&str, &str> = HashMap::new();
@@ -336,14 +374,15 @@ fn main_counts(input: &Input<'_, '_>) -> Result<HashMap<String, MainCounts>, Str
                 entry.launched.insert(id.clone());
                 // A subagent can be resumed: the latest launch in the file
                 // decides, and only a finished launch reports the usage of
-                // its final reply.
-                match result
+                // its final reply and the number of its tool calls.
+                let finished = result
                     .get("usage")
                     .filter(|_| result.get("status").and_then(Value::as_str) == Some("completed"))
                     .and_then(launch_usage)
-                {
-                    Some(usage) => {
-                        entry.finished.insert(id, final_digest(agent, usage));
+                    .zip(result.get("totalToolUseCount").and_then(Value::as_u64));
+                match finished {
+                    Some((usage, tools)) => {
+                        entry.finished.insert(id, final_digest(agent, usage, tools));
                     }
                     None => {
                         entry.finished.remove(&id);
@@ -358,7 +397,7 @@ fn main_counts(input: &Input<'_, '_>) -> Result<HashMap<String, MainCounts>, Str
             // so it is held to the check.
             let at = timestamp(record);
             if at.is_none() || input.filter.selects(at)? {
-                entry.engine(record);
+                entry.engines.insert(engine_label(record));
                 match roots.get(session) {
                     Some(root) => {
                         entry.segments.insert(public_coverage_digest("seg_", root));

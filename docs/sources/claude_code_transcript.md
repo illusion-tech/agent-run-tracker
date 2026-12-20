@@ -251,12 +251,14 @@ Every proof states its selection and what the import did with it:
 
 - `since_ms`, `until_ms` and `finalize`: the bounds and option of the
   import, `null` for a bound it did not set;
-- `published_requests`: the request records it published for the session,
+- `requests`: the request records it published for the session,
   unanswered attempts and compaction calls included, whether or not the
-  Run already held them;
-- `pending_requests`: the requests of the selection it left pending, in
-  the whole file ([Range import](#range-import)), such as a reply that has
-  its terminal record but nothing after it yet.
+  Run already held them, each as the `req_` digest of its identity, so a
+  report can check every request of the Run against them;
+- `pending_requests`: the requests of the session in the selection that it
+  left pending ([Range import](#range-import)), such as a reply that has
+  its terminal record but nothing after it yet. A pending request that
+  names no session counts for every session of the file.
 
 The import judges from the records which file it read, and adds:
 
@@ -269,13 +271,15 @@ The import judges from the records which file it read, and adds:
 - **Subagent file**: every `user` and `assistant` record is a sidechain
   record that names one `agentId`, `file = subagent`. `agent` is that ID,
   and `final_reply` is the ID with the four usage counts of the file's
-  last message, present only when the import published that message: a
-  file still growing, a selection that ends before the last message and a
-  file without a reply all leave it `null`. `continues_after_selection`
-  is true when the selection has an upper bound and the file holds a
-  record after it: the subagent went on writing past the selection, so
-  its records up to the bound are written, and its later requests belong
-  to the range that holds their start.
+  last message and the number of the file's tool calls other than the
+  harness's `SubagentHandback`, present only when the import published
+  that message: a file still growing, a selection that ends before the
+  last message and a file without a reply all leave it `null`.
+  `continues_after_selection` is true when the selection has an upper
+  bound and a request of the file starts after it: the subagent went on
+  working past the selection, and those later requests belong to the
+  range that holds their start. A prompt or other record after the bound
+  is not enough.
 - **Main transcript**: any other file, `file = main`, with:
   - `unanswered_attempts`, the unanswered attempts among the published
     requests (Unanswered attempts above);
@@ -284,12 +288,15 @@ The import judges from the records which file it read, and adds:
     message the range selects;
   - `finished_agents`, for each of them whose latest launch in the file
     reports `status = completed`, the ID with the four counts of that
-    launch's `usage`; a subagent can be resumed, and a later launch in the
-    background clears it. On
-    engines 2.1.340 to 2.1.353 that usage was the subagent's last message
-    in all 15 finished launches observed, so it matches the subagent
-    file's `final_reply` when the import reached that message. A launch in
-    the background (`async_launched`) reports none;
+    launch's `usage` and its `totalToolUseCount`; a subagent can be
+    resumed, and a later launch in the background clears it. On engines
+    2.1.340 to 2.1.353, in all 15 finished launches observed, that usage
+    was the subagent's last message and `totalToolUseCount` the number of
+    tool calls in its file other than the one `SubagentHandback`, so it
+    matches the subagent file's `final_reply` when the import reached that
+    message. No subagent file of 23 (255 replies) held two replies with the
+    same four counts. A launch in the background (`async_launched`), or
+    one that does not report `totalToolUseCount`, names none;
   - `boundary_segments`, for each `system` record with `subtype =
     compact_boundary` that the range selects by its `timestamp` (one
     without a time counts in every range), the root of the segment it
@@ -300,13 +307,23 @@ The import judges from the records which file it read, and adds:
     the file, such as one that a continued session carries at its start;
   - `session_compacted`: whether the file holds a boundary of the session
     at all, in the selection or not, so its compaction log exists;
+  - `compaction_log`: whether the session's compaction log,
+    `<session>/subagents/model-calls/calls.jsonl.record`, sat next to the
+    transcript when the import read it. The harness writes that file with
+    the first compaction call, before any boundary, so a session without
+    it made no compaction call; a precomputed call sent before the first
+    boundary still shows here. Only a session ID of hex digits and dashes
+    names a path, and a transcript read from elsewhere states `false`;
   - `engines`: each entry point and engine version that the selected
     messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as
-    `claude-desktop@2.1.353`; a record without an entry point names
-    `unknown`. `api-request` records name no entry point and add nothing.
+    `claude-desktop@2.1.353`; a record without a valid entry point names
+    `unknown@…`, and a message none of whose records names a version, or
+    a boundary without one, names `…@unknown`. `api-request` records name
+    no entry point and add nothing.
 
-A digest is `agt_` (a subagent ID), `fin_` (a final reply) or `seg_` (a
-segment root) followed by 32 hex digits, so native IDs stay private. Lists
+A digest is `req_` (a request record's identity), `agt_` (a subagent ID),
+`fin_` (a final reply) or `seg_` (a segment root) followed by 32 hex
+digits, so native IDs stay private. Lists
 are sorted and hold each item once, except `compaction_segments`, which
 holds one item per call. `art validate` checks each kind for its own
 fields before it reads the record, and its counts against each other. The
