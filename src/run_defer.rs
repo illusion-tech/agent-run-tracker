@@ -12,7 +12,7 @@ use agent_run_tracker::identity::{CLAUDE_OTLP, CLAUDE_TRANSCRIPT};
 use agent_run_tracker::pending_state::{self, ImportPending};
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{Completeness, EventEnvelope, EventPayload, RunStatus};
-use agent_run_tracker::write::{DataRepo, RunOpen, RunRef};
+use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, WriteError};
 use serde_json::json;
 
 use super::{
@@ -49,6 +49,25 @@ fn git_dirs(cwd: &Path) -> Result<(PathBuf, PathBuf), CliError> {
     Ok((git_dir, common))
 }
 
+/// A gap reason list that names at least one reason, or `None`.
+fn declared(gap_reason: Option<&str>) -> Option<&str> {
+    gap_reason.filter(|reasons| !reasons.trim().is_empty())
+}
+
+/// The name a status has on the command line and in JSON.
+fn status_name(status: RunStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A path as the file system resolves it, or as given when it cannot.
+fn resolved(cwd: &Path, path: &Path) -> PathBuf {
+    let path = cwd.join(path);
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
 fn error_text(err: &CliError) -> String {
     match err {
         CliError::Links(message) => (*message).to_owned(),
@@ -61,7 +80,9 @@ fn error_text(err: &CliError) -> String {
 /// the Run's file lock, move what its imports left pending
 /// (`pending_state`) into the deferred record, each range closed at the
 /// moment of deferring, and release the pointer.
-pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, plan: Plan) -> Result<(), CliError> {
+pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), CliError> {
+    // An empty list declares no gap, so `finalize` can still end complete.
+    plan.gap_reason = declared(plan.gap_reason.as_deref()).map(str::to_owned);
     if pending_state::names_uncollected_tail(plan.gap_reason.as_deref()) {
         return Err(CliError::Validation(
             "推迟收尾不声明 uncollected_tail：run finalize 会补导会话末段 (deferred_uncollected_tail)"
@@ -227,6 +248,15 @@ pub(super) fn finalize(
             record.repo
         )));
     }
+    if let Some(data_repo) = &cli.data_repo
+        && resolved(cwd, data_repo) != resolved(cwd, &record.data_repo)
+    {
+        return Err(CliError::Validation(format!(
+            "--data-repo `{}` 与待收尾记录的 `{}` 不符 (deferred_data_repo_mismatch)",
+            data_repo.display(),
+            record.data_repo.display()
+        )));
+    }
     let data = DataRepo::new(&record.data_repo);
     let txn = data.begin(
         RunRef {
@@ -254,13 +284,14 @@ pub(super) fn finalize(
         return Ok(());
     }
     // The imports and the end write as the record names the Run, silently:
-    // this command reports for them.
+    // this command reports for them, a changed file included.
     let quiet = GlobalOpts {
         lang: cli.lang,
         data_repo: Some(record.data_repo.clone()),
         repo: Some(record.repo.clone()),
         json: false,
         quiet: true,
+        notices: !cli.json,
     };
     let mut rows = Vec::new();
     let mut open = 0_usize;
@@ -348,28 +379,29 @@ pub(super) fn finalize(
         }
         rows.push(row);
     }
+    let declared_reason = declared(record.gap_reason.as_deref());
     let (completeness, gap_reason) = if open == 0 {
-        match &record.gap_reason {
-            Some(reason) => (Completeness::Partial, Some(reason.clone())),
+        match declared_reason {
+            Some(reason) => (Completeness::Partial, Some(reason.to_owned())),
             None => (Completeness::Complete, None),
         }
     } else if allow_partial {
         let missing = pending_state::MISSING_RESPONSE_RECORDS;
-        let reason = match &record.gap_reason {
-            Some(reason) if pending_state::names(Some(reason), missing) => reason.clone(),
+        let reason = match declared_reason {
+            Some(reason) if pending_state::names(Some(reason), missing) => reason.to_owned(),
             Some(reason) => format!("{reason},{missing}"),
             None => missing.to_owned(),
         };
         (Completeness::Partial, Some(reason))
     } else {
-        if cli.json {
-            for row in &rows {
-                eprintln!("{row}");
-            }
-        }
-        return Err(CliError::Validation(format!(
-            "Run `{run_id}` 有 `{open}` 个文件或区间补导后仍有未完成项、读取失败或文件仍在变化，Run 保持未结束；请在会话停止写入后重试，或加 --allow-partial 以 partial 结束 (finalize_incomplete)"
-        )));
+        // One error object carries what each import found, so `--json`
+        // keeps a single error line.
+        return Err(CliError::Detailed(
+            WriteError::Validation(format!(
+                "Run `{run_id}` 有 `{open}` 个文件或区间补导后仍有未完成项、读取失败或文件仍在变化，Run 保持未结束；请在会话停止写入后重试，或加 --allow-partial 以 partial 结束 (finalize_incomplete)"
+            )),
+            json!({"run_id": run_id, "imports": rows}),
+        ));
     };
     let outcome = run_end::Outcome {
         status: record.status,
@@ -411,7 +443,7 @@ pub(super) fn finalize(
                 cli.lang,
                 "finalize-ended",
                 run = run_id,
-                status = format!("{:?}", record.status),
+                status = status_name(record.status),
                 completeness = completeness
             )
         );

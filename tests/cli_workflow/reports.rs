@@ -212,6 +212,9 @@ fn a_run_without_an_end_is_a_doctor_item() {
     put(&d, REVIEW, &open);
     let (j, c, p) = views(&d, "doctor");
     assert_eq!(j["open_runs"][0]["run_id"], json!(REVIEW));
+    // Until it ends, a Run keeps the completeness its start declared, so it
+    // is no coverage gap as well.
+    assert_eq!(j["completeness_gaps"], json!([]));
     assert!(c.contains("open=1"), "{c}");
     assert!(c.contains(&format!("id={REVIEW} tasks=")), "{c}");
     assert!(p.contains(REVIEW), "{p}");

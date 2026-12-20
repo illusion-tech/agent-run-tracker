@@ -61,6 +61,7 @@ deferred-without-imports = 本工作树没有导入 Run { $run } 的记录，无
 deferred-until-before-since = --until-ms { $until } 早于导入区间的起点 { $since }。
 deferred-record-invalid = Run { $run } 的待收尾记录无法使用：{ $reason }
 deferred-record-missing = 本仓库没有 Run { $run } 的待收尾记录。
+deferred-data-repo-mismatch = --data-repo { $data_repo } 与待收尾记录的 { $recorded } 不符。
 deferred-repo-mismatch = --repo { $repo } 与待收尾记录的 { $recorded } 不符。
 finalize-incomplete = Run { $run } 有 { $n } 个文件或区间补导后仍有未完成项、读取失败或文件仍在变化，Run 保持未结束；请在会话停止写入后重试，或加 --allow-partial 以 partial 结束。
 uncollected-tail-not-tail = Run { $run } 有 { $n } 个文件或区间的未完成项不只属于其末条请求，请改为声明 missing_response_records。

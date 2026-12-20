@@ -83,6 +83,10 @@ struct GlobalOpts {
     repo: Option<String>,
     json: bool,
     quiet: bool,
+    /// Whether an import prints its notices on stderr. A command that
+    /// imports for itself and reports what the import found turns them off
+    /// under `--json`, so its stderr stays one JSON error.
+    notices: bool,
 }
 
 impl GlobalOpts {
@@ -1360,6 +1364,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         repo: cli.repo,
         json: cli.json,
         quiet: cli.quiet,
+        notices: true,
     };
 
     match cli.command {
@@ -2970,12 +2975,13 @@ fn ingest_log_inner(
                         pending.tail_only,
                     ),
                 )
+                && cli.notices
             {
                 eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
             }
         },
     )?;
-    if moved.get() {
+    if moved.get() && cli.notices {
         eprintln!("{}", cli.lang.text("pending-moved"));
     }
     if cli.json {

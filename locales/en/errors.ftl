@@ -61,6 +61,7 @@ deferred-without-imports = This worktree recorded no import into Run { $run }, s
 deferred-until-before-since = --until-ms { $until } precedes the start { $since } of an imported range.
 deferred-record-invalid = The deferred record of Run { $run } cannot be used: { $reason }
 deferred-record-missing = This repository holds no deferred record of Run { $run }.
+deferred-data-repo-mismatch = --data-repo { $data_repo } does not match { $recorded } in the deferred record.
 deferred-repo-mismatch = --repo { $repo } does not match { $recorded } in the deferred record.
 finalize-incomplete = In { $n } files or ranges of Run { $run }, the import again left units pending, failed, or found the file still changing; the Run stays open. Retry once the session stops writing, or end it as partial with --allow-partial.
 uncollected-tail-not-tail = In { $n } files or ranges of Run { $run }, what the last import left pending is not only its last request. Declare missing_response_records instead.

@@ -75,6 +75,12 @@ impl Lang {
             "deferred_record_missing" => {
                 msg!(self, "deferred-record-missing", run = fields.next()?)
             }
+            "deferred_data_repo_mismatch" => msg!(
+                self,
+                "deferred-data-repo-mismatch",
+                data_repo = fields.next()?,
+                recorded = fields.next()?
+            ),
             "deferred_repo_mismatch" => msg!(
                 self,
                 "deferred-repo-mismatch",
