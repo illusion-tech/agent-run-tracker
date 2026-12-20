@@ -47,6 +47,23 @@ are described on their GitHub Release pages.
   `completeness_gaps` read both arrays now. Existing records are not
   changed; a Run ended as `missing_response_records` before this release
   stays among the gaps.
+- **Deferred end** (#135). `art run defer` ends nothing yet: it records
+  what the active Run needs to be closed after its session stops writing,
+  in the Git common directory of the repository
+  (`<git-common-dir>/art/deferred/`, never published), closes every
+  recorded range at that moment and releases the worktree's pointer.
+  `art run finalize --run <RUN_ID>`, from any worktree of the repository,
+  imports every recorded file and range again with `--finalize` and ends
+  the Run as `complete` when nothing is left pending; otherwise the Run
+  stays open, or ends as `partial` with `missing_response_records` under
+  `--allow-partial`. `art run deferred` lists the waiting Runs. Only Runs
+  that hold nothing but Claude Code transcript and OTel imports can be
+  deferred. The pending records of each import now also keep its producer
+  and source anchor.
+- **Runs without an end in doctor** (#135). `art report doctor` lists in
+  `open_runs` the Runs that started more than a day before the report and
+  have no end, each counted as an item; `--compact` adds `open=<N>` to the
+  doctor row after `lower_bound`.
 - **Prebuilt binaries** (#139). Each GitHub Release attaches `art` for
   Linux on `x86_64` and `aarch64` (glibc 2.35 or later), macOS on Apple
   silicon and Windows on `x86_64`, each as `.tar.gz` (`.zip` for Windows)

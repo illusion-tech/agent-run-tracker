@@ -227,6 +227,9 @@ pub struct DoctorReport {
     pub completeness_gaps: Vec<CompletenessGap>,
     /// Runs whose only gaps leave their totals lower bounds.
     pub lower_bound_runs: Vec<CompletenessGap>,
+    /// Runs without an end that started more than
+    /// [`crate::deferred::OPEN_RUN_AFTER_MS`] before the report.
+    pub open_runs: Vec<OpenRun>,
     pub unresolved_commits: Vec<UnresolvedCommit>,
     pub missing_rework_rounds: Vec<PrReworkGap>,
     /// Models that requests name and the model registry does not hold, to
@@ -299,6 +302,14 @@ pub fn lower_bound_only(
             LOWER_BOUND_REASONS.contains(reason)
                 || (tail && *reason == crate::pending_state::MISSING_RESPONSE_RECORDS)
         })
+}
+
+/// A Run that started and never ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OpenRun {
+    pub run_id: String,
+    pub task_ids: Vec<String>,
+    pub started_at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2634,7 +2645,42 @@ impl TelemetryDb {
         .map_err(|err| format!("解析缺口失败: {err}"))
     }
 
+    /// Runs without an end that started before `before_ms`.
+    ///
+    /// # Errors
+    /// Returns a failed query.
+    pub fn open_runs(&self, before_ms: i64) -> Result<Vec<OpenRun>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
+                                   FROM run_tasks t WHERE t.run_id = r.run_id),
+                        r.started_at_ms
+                 FROM runs r
+                 WHERE r.ended_at_ms IS NULL AND r.started_at_ms < ?1
+                 ORDER BY r.started_at_ms ASC, r.run_id ASC",
+            )
+            .map_err(|err| format!("查询未结束的 Run 失败: {err}"))?;
+        stmt.query_map([before_ms], |row| {
+            Ok(OpenRun {
+                run_id: row.get(0)?,
+                task_ids: split_task_ids(row.get(1)?),
+                started_at_ms: row.get(2)?,
+            })
+        })
+        .map_err(|err| format!("读取未结束的 Run 失败: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("解析未结束的 Run 失败: {err}"))
+    }
+
     pub fn doctor_report(&self) -> Result<DoctorReport, String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            });
+        let open_runs =
+            self.open_runs(now_ms.saturating_sub(crate::deferred::OPEN_RUN_AFTER_MS))?;
         let (lower_bound_runs, completeness_gaps): (Vec<_>, Vec<_>) = self
             .coverage_rows()?
             .into_iter()
@@ -2751,6 +2797,7 @@ impl TelemetryDb {
         Ok(DoctorReport {
             completeness_gaps,
             lower_bound_runs,
+            open_runs,
             unresolved_commits,
             missing_rework_rounds,
             unregistered_models: unregistered_models.into_iter().collect(),

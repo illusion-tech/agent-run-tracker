@@ -190,6 +190,7 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
     let mut d = DoctorReport {
         completeness_gaps: vec![],
         lower_bound_runs: vec![],
+        open_runs: vec![],
         unresolved_commits: vec![],
         missing_rework_rounds: vec![],
         unregistered_models: vec![],

@@ -554,6 +554,7 @@ impl Text {
     pub(super) fn doctor(mut self, d: &DoctorReport) -> String {
         let gaps = d.completeness_gaps.len();
         let lower_bound = d.lower_bound_runs.len();
+        let open = d.open_runs.len();
         let commits = d.unresolved_commits.len();
         let prs = d.missing_rework_rounds.len();
         let models = d.unregistered_models.len();
@@ -565,6 +566,7 @@ impl Text {
         let pin = d.art_pin.as_ref();
         let pin_notice = pin.is_some_and(|check| check.needs_notice());
         let total = gaps
+            + open
             + commits
             + prs
             + models
@@ -578,6 +580,7 @@ impl Text {
             self.title("DOCTOR", self.quantity(total, "item"));
             for (key, n) in [
                 ("Coverage gaps", gaps),
+                ("Open Runs", open),
                 ("Unresolved commits", commits),
                 ("Missing rework rounds", prs),
                 ("Unregistered models", models),
@@ -629,7 +632,7 @@ impl Text {
             self.row(
                 "Doctor",
                 format!(
-                    "items={total} coverage={gaps} lower_bound={lower_bound} unresolved={commits} missing_rework={prs} unregistered={models} unpriced_models={unpriced_models} unpriced_missing_ts={missing_ts} unpriced_before_pricelist={before_pl} unpriced_missing_rate={missing_rate} unpriced_incomplete_usage={incomplete_usage} registry_version={} pricelist_version={pl}",
+                    "items={total} coverage={gaps} lower_bound={lower_bound} open={open} unresolved={commits} missing_rework={prs} unregistered={models} unpriced_models={unpriced_models} unpriced_missing_ts={missing_ts} unpriced_before_pricelist={before_pl} unpriced_missing_rate={missing_rate} unpriced_incomplete_usage={incomplete_usage} registry_version={} pricelist_version={pl}",
                     field(&d.registry_version)
                 ),
             );
@@ -683,6 +686,32 @@ impl Text {
                             "id={} coverage={} gap={reason} group={group}",
                             g.run_id,
                             field(&g.completeness)
+                        ),
+                    );
+                }
+            }
+        }
+        if open > 0 {
+            let rows = select::examples(&d.open_runs, DIAGNOSTICS, |_| (0, ()), |r| &r.run_id);
+            let shown = self.shown(rows.len(), open);
+            self.section("Open", shown);
+            for r in rows {
+                let tasks = if r.task_ids.is_empty() {
+                    "-".to_owned()
+                } else {
+                    r.task_ids.join(",")
+                };
+                if self.pretty {
+                    self.lines
+                        .push(format!("! {}  ·  {}", r.run_id, field(&tasks)));
+                } else {
+                    self.row(
+                        "Open",
+                        format!(
+                            "id={} tasks={} started_at_ms={}",
+                            r.run_id,
+                            field(&tasks),
+                            r.started_at_ms
                         ),
                     );
                 }

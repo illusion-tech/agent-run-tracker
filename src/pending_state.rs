@@ -47,6 +47,9 @@ pub struct Selection {
     pub adapter: String,
     /// The file, as the import resolved it on this machine.
     pub file: String,
+    /// The `--source-anchor` the import named, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_anchor: Option<String>,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
 }
@@ -70,6 +73,10 @@ pub struct ImportPending {
     pub selection: Selection,
     /// SHA-256 of the file content the import read.
     pub snapshot: String,
+    /// The producer the import wrote its records as, so that a later import
+    /// of the selection (`art run finalize`) writes the same records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_id: Option<String>,
     /// The mark of the import that wrote this entry; only its confirmation
     /// stores counts.
     pub generation: u64,
@@ -232,6 +239,7 @@ pub fn begin(
     run_id: &str,
     selection: &Selection,
     snapshot: &str,
+    producer_id: &str,
 ) -> Result<u64, String> {
     let target = path(git_dir, run_id)?;
     let _lock = lock(git_dir, run_id)?;
@@ -247,6 +255,7 @@ pub fn begin(
     let marker = ImportPending {
         selection: selection.clone(),
         snapshot: snapshot.to_owned(),
+        producer_id: Some(producer_id.to_owned()),
         generation,
         evidence: Evidence::Unconfirmed,
         pending_requests: 0,
@@ -279,8 +288,8 @@ pub fn supersede(
     git_dir: &Path,
     run_id: &str,
     selection: &Selection,
-    read_snapshot: &str,
-    current: &str,
+    (read_snapshot, current): (&str, &str),
+    producer_id: &str,
 ) -> Result<(), String> {
     let target = path(git_dir, run_id)?;
     let _lock = lock(git_dir, run_id)?;
@@ -296,6 +305,7 @@ pub fn supersede(
         state.imports.push(ImportPending {
             selection: selection.clone(),
             snapshot: read_snapshot.to_owned(),
+            producer_id: Some(producer_id.to_owned()),
             generation,
             evidence: Evidence::Stale,
             pending_requests: 0,
@@ -372,6 +382,7 @@ mod tests {
         Selection {
             adapter: "claude-code".into(),
             file: file.into(),
+            source_anchor: None,
             since_ms: Some(1),
             until_ms: until,
         }
@@ -386,6 +397,7 @@ mod tests {
         ImportPending {
             selection: selection(file, until),
             snapshot: "s".into(),
+            producer_id: None,
             generation: 0,
             evidence: Evidence::Confirmed,
             pending_requests: pending.0,
@@ -423,7 +435,7 @@ mod tests {
     fn only_the_mark_of_the_same_import_is_confirmed() {
         let dir = git_dir("confirm");
         let whole = selection("a", None);
-        let first = begin(&dir, RUN, &whole, "s1").unwrap();
+        let first = begin(&dir, RUN, &whole, "s1", "p").unwrap();
         // A failure after the commit leaves the selection unconfirmed.
         assert_eq!(
             TailCheck::of(&load(&dir, RUN).unwrap()),
@@ -431,7 +443,7 @@ mod tests {
         );
         // A second import of the same bytes and range marks it again, as a
         // finalizing import may, with other counts.
-        let second = begin(&dir, RUN, &whole, "s1").unwrap();
+        let second = begin(&dir, RUN, &whole, "s1", "p").unwrap();
         assert_ne!(first, second);
         // The first import's late confirmation does not claim the mark.
         assert!(!confirm(&dir, RUN, &whole, first, (0, 0, false)).unwrap());
@@ -458,11 +470,11 @@ mod tests {
         let early = selection("a", Some(9));
         let other = selection("b", None);
         for (sel, snapshot) in [(&whole, "s1"), (&other, "t1")] {
-            let generation = begin(&dir, RUN, sel, snapshot).unwrap();
+            let generation = begin(&dir, RUN, sel, snapshot, "p").unwrap();
             confirm(&dir, RUN, sel, generation, (1, 0, true)).unwrap();
         }
         // The file grew: the early range reads it at s2.
-        let generation = begin(&dir, RUN, &early, "s2").unwrap();
+        let generation = begin(&dir, RUN, &early, "s2", "p").unwrap();
         confirm(&dir, RUN, &early, generation, (0, 0, false)).unwrap();
         let evidence = |sel: &Selection| {
             load(&dir, RUN)
@@ -480,7 +492,7 @@ mod tests {
         );
         // Importing the whole range again at s2 confirms it; the early range
         // read the same content and stays.
-        let generation = begin(&dir, RUN, &whole, "s2").unwrap();
+        let generation = begin(&dir, RUN, &whole, "s2", "p").unwrap();
         confirm(&dir, RUN, &whole, generation, (1, 0, true)).unwrap();
         assert_eq!(evidence(&early), Evidence::Confirmed);
         assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
@@ -493,15 +505,15 @@ mod tests {
         let dir = git_dir("supersede");
         let whole = selection("a", None);
         let early = selection("a", Some(9));
-        let generation = begin(&dir, RUN, &whole, "s1").unwrap();
+        let generation = begin(&dir, RUN, &whole, "s1", "p").unwrap();
         confirm(&dir, RUN, &whole, generation, (1, 0, true)).unwrap();
-        let generation = begin(&dir, RUN, &early, "s2").unwrap();
+        let generation = begin(&dir, RUN, &early, "s2", "p").unwrap();
         confirm(&dir, RUN, &early, generation, (0, 0, false)).unwrap();
         let entries = || load(&dir, RUN).unwrap();
         // An import of the whole range that read s1 commits after the file
         // moved on to s2: it leaves the s2 evidence as it was, while the s1
         // entry stays stale.
-        supersede(&dir, RUN, &whole, "s1", "s2").unwrap();
+        supersede(&dir, RUN, &whole, ("s1", "s2"), "p").unwrap();
         let after = entries();
         let whole_entry = after.iter().find(|known| known.selection == whole).unwrap();
         assert_eq!(
@@ -512,7 +524,7 @@ mod tests {
         assert_eq!(early_entry.evidence, Evidence::Confirmed);
         // An import of the early range that read s1 finds its own entry at
         // s2, newer than its read, and leaves it.
-        supersede(&dir, RUN, &early, "s1", "s2").unwrap();
+        supersede(&dir, RUN, &early, ("s1", "s2"), "p").unwrap();
         let early_entry = entries()
             .into_iter()
             .find(|known| known.selection == early)
@@ -522,7 +534,7 @@ mod tests {
             ("s2", Evidence::Confirmed)
         );
         // Content seen under the lock that is newer still makes s2 stale.
-        supersede(&dir, RUN, &early, "s2", "s3").unwrap();
+        supersede(&dir, RUN, &early, ("s2", "s3"), "p").unwrap();
         assert_eq!(TailCheck::of(&entries()), TailCheck::Unconfirmed(2));
         remove(&dir, RUN).unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -534,7 +546,7 @@ mod tests {
         let whole = selection("a", None);
         let other = selection("b", None);
         // No record yet: the first import of the Run finds its file moved on.
-        supersede(&dir, RUN, &whole, "s1", "s2").unwrap();
+        supersede(&dir, RUN, &whole, ("s1", "s2"), "p").unwrap();
         let entries = load(&dir, RUN).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(
@@ -545,16 +557,16 @@ mod tests {
         assert!(entries[0].open());
         remove(&dir, RUN).unwrap();
         // Another file holds tail evidence; a range not recorded yet moves.
-        let generation = begin(&dir, RUN, &other, "t1").unwrap();
+        let generation = begin(&dir, RUN, &other, "t1", "p").unwrap();
         confirm(&dir, RUN, &other, generation, (1, 0, true)).unwrap();
         assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
-        supersede(&dir, RUN, &whole, "s1", "s2").unwrap();
+        supersede(&dir, RUN, &whole, ("s1", "s2"), "p").unwrap();
         assert_eq!(
             TailCheck::of(&load(&dir, RUN).unwrap()),
             TailCheck::Unconfirmed(1)
         );
         // Importing it again at the current content clears the way.
-        let generation = begin(&dir, RUN, &whole, "s2").unwrap();
+        let generation = begin(&dir, RUN, &whole, "s2", "p").unwrap();
         confirm(&dir, RUN, &whole, generation, (0, 0, false)).unwrap();
         assert_eq!(TailCheck::of(&load(&dir, RUN).unwrap()), TailCheck::Tail);
         remove(&dir, RUN).unwrap();

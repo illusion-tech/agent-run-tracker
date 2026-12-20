@@ -114,6 +114,29 @@ describes; either declaration stays.
 art --json run end --status "$status" --completeness partial --gap-reason missing_response_records
 ```
 
+When something will run after the session stops, such as a session-end
+hook or the next session in the repository, defer the end instead of
+declaring the tail. The Run must hold only Claude Code transcript or OTel
+imports from this worktree:
+
+```sh
+art --json run defer --status "$status"
+```
+
+This releases the pointer and records every imported range, closed at that
+moment. After the session stops writing, from any worktree of the same
+repository:
+
+```sh
+art --json run finalize --run "$run_id"
+```
+
+It imports each range again with `--finalize` and ends the Run as
+`complete` when nothing stays pending. If it reports `finalize_incomplete`,
+retry once the session has stopped, or add `--allow-partial` to end the Run
+as `partial` with `missing_response_records`. `art run deferred` lists the
+Runs still waiting; `finalize` does not publish.
+
 For an unsupported export, keep the run and any real commit links.
 
 ```sh
