@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use unicode_width::UnicodeWidthStr;
 const TASK: &str = "gh:example/widget#42";
@@ -305,12 +306,31 @@ fn malformed_arguments_and_runtime_failures_preserve_json_and_exit_codes() {
     }
 }
 
-/// Run a command, retrying the transient `ExecutableFileBusy` error.
+/// Put the binary in `dir` without opening it for writing.
 ///
-/// CI copies the binary to a temporary directory and executes it at once. On
-/// a slow or layered filesystem the write handle of the copy can still be
-/// settling when the exec arrives, which reports `ETXTBSY`. The copy itself
-/// succeeded, so a short retry is enough.
+/// Linux refuses to execute a file that any process holds open for writing
+/// (`ETXTBSY`), and the other tests spawn children from parallel threads: a
+/// child forked while `fs::copy` held the destination open inherits that
+/// descriptor until its own exec closes it. Renaming a temporary copy into
+/// place or closing the handle explicitly does not help, because the inherited
+/// descriptor refers to the same file. A hard link opens no descriptor, so no
+/// child can inherit one. Linking fails across filesystems; there the binary
+/// is copied, and [`output_retry`] covers the race.
+fn place_binary(dir: &Path) -> PathBuf {
+    let art = Path::new(super::art_bin());
+    let exe = dir.join(art.file_name().unwrap());
+    if std::fs::hard_link(art, &exe).is_err() {
+        std::fs::copy(art, &exe).unwrap();
+    }
+    exe
+}
+
+/// Run a command, retrying the transient `ExecutableFileBusy` error that a
+/// copied binary can report (see [`place_binary`]).
+///
+/// The copy's descriptor is closed by now, so no later child can inherit it,
+/// and the error clears once the children already forked exec: a bounded
+/// retry is enough.
 fn output_retry(command: &mut Command) -> Output {
     let mut attempt = 0u32;
     loop {
@@ -328,8 +348,7 @@ fn output_retry(command: &mut Command) -> Output {
 #[test]
 fn offline_binary_handles_help_preflight_and_broken_config() {
     let dir = super::temp_dir("i18n");
-    let exe = dir.join(std::path::Path::new(super::art_bin()).file_name().unwrap());
-    std::fs::copy(super::art_bin(), &exe).unwrap();
+    let exe = place_binary(&dir);
     let config = dir.join("broken.json");
     std::fs::write(&config, "{").unwrap();
     for (lang, heading) in [("zh-CN", "用法:"), ("en", "Usage:")] {
