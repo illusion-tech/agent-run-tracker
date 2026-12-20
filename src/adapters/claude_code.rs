@@ -8,7 +8,10 @@
 
 use serde_json::Value;
 
-use super::claude_transcript::{Parsed, TranscriptFilter};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use super::claude_transcript::{CompactionLog, Parsed, TranscriptFilter};
 use crate::schema::EventEnvelope;
 
 /// Parse a whole Claude Code session transcript.
@@ -74,8 +77,9 @@ pub fn parse_claude_code_range(
 }
 
 /// As [`parse_claude_code_range`], for a transcript read from
-/// `transcript_dir`: a main transcript's coverage proof states whether each
-/// session keeps its compaction log there.
+/// `transcript_dir`: a main transcript's coverage proof states the calls of
+/// each session's compaction log there, or that it has none when the
+/// directory is the one the harness writes the session to.
 ///
 /// # Errors
 /// As [`parse_claude_code_range`].
@@ -85,7 +89,7 @@ pub fn parse_claude_code_file(
     source_anchor: Option<&str>,
     filter: &TranscriptFilter,
     jsonl_content: &str,
-    transcript_dir: Option<&std::path::Path>,
+    transcript_dir: Option<&Path>,
 ) -> Result<Parsed, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let mut lines: Vec<(usize, Value)> = Vec::new();
@@ -130,18 +134,47 @@ pub fn parse_claude_code_file(
     }
     // A session keeps its subagent files and compaction log in a directory
     // named after it, next to its transcript. Only a session ID of hex
-    // digits and dashes names a path.
-    let compaction_log = |session: &str| {
-        transcript_dir.is_some_and(|dir| {
-            (1..=64).contains(&session.len())
-                && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-                && dir
-                    .join(session)
-                    .join("subagents")
-                    .join("model-calls")
-                    .join("calls.jsonl.record")
-                    .is_file()
-        })
+    // digits and dashes names a path. A missing log shows that the session
+    // made no compaction call only where the harness writes the session:
+    // the directory named after a working directory of the session. A copy
+    // elsewhere, or a log that cannot be read, tells nothing.
+    let mut cwds: HashMap<&str, HashSet<String>> = HashMap::new();
+    for (_, record) in &lines {
+        if let (Some(session), Some(cwd)) = (
+            record.get("sessionId").and_then(Value::as_str),
+            record.get("cwd").and_then(Value::as_str),
+        ) {
+            cwds.entry(session)
+                .or_default()
+                .insert(project_dir_name(cwd));
+        }
+    }
+    let here = transcript_dir.and_then(dir_name);
+    let compaction_log = |session: &str| -> CompactionLog {
+        let (Some(dir), Some(name)) = (transcript_dir, here.as_deref()) else {
+            return CompactionLog::Unknown;
+        };
+        let named = (1..=64).contains(&session.len())
+            && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+        if !named || !cwds.get(session).is_some_and(|names| names.contains(name)) {
+            return CompactionLog::Unknown;
+        }
+        let path = dir
+            .join(session)
+            .join("subagents")
+            .join("model-calls")
+            .join("calls.jsonl.record");
+        match std::fs::read_to_string(path) {
+            Ok(text) => text
+                .lines()
+                .map(|line| line.trim_start_matches('\u{feff}').trim())
+                .filter(|line| !line.is_empty())
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_or(CompactionLog::Unknown, CompactionLog::Read),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => CompactionLog::Absent,
+            Err(_) => CompactionLog::Unknown,
+        }
     };
     super::claude_transcript::parse_with_logs(
         run_id,
@@ -151,4 +184,26 @@ pub fn parse_claude_code_file(
         &lines,
         &compaction_log,
     )
+}
+
+/// The name the harness gives the directory of a working directory's
+/// sessions: every character but an ASCII letter or digit becomes `-`.
+fn project_dir_name(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The last component of a directory, resolved: the transcript of a file
+/// named without a directory sits in the current one.
+fn dir_name(dir: &Path) -> Option<String> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::canonicalize(dir)
+        .ok()?
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
 }

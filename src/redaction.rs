@@ -137,11 +137,13 @@ const TRANSCRIPT_COVERAGE_MAIN_KEYS: &[&str] = &[
     "pending_requests",
     "unanswered_attempts",
     "launched_agents",
-    "finished_agents",
+    "launches",
+    "finished_launches",
+    "open_launches",
     "boundary_segments",
     "unrooted_boundaries",
     "session_compacted",
-    "compaction_log",
+    "compaction_calls",
     "engines",
     "provenance",
 ];
@@ -154,7 +156,8 @@ const TRANSCRIPT_COVERAGE_SUBAGENT_KEYS: &[&str] = &[
     "agent",
     "requests",
     "pending_requests",
-    "final_reply",
+    "final_replies",
+    "broken_links",
     "continues_after_selection",
     "provenance",
 ];
@@ -167,6 +170,7 @@ const TRANSCRIPT_COVERAGE_COMPACTION_KEYS: &[&str] = &[
     "requests",
     "pending_requests",
     "compaction_segments",
+    "calls",
     "provenance",
 ];
 

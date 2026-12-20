@@ -15,6 +15,46 @@ use crate::schema::{
 
 const ADAPTER_VERSION: &str = "claude-code-transcript-0.2";
 
+/// Digests by session, for the coverage proof of a compaction log.
+pub(super) type BySession = BTreeMap<String, Vec<String>>;
+
+/// The `cal_` digest of a compaction call: the ID of its `sent` record,
+/// which the log writes with the call's start.
+pub(super) fn call_digest(sent: &str) -> String {
+    crate::schema::public_coverage_digest("cal_", sent)
+}
+
+/// The `cal_` digests of the calls of `session` in a compaction log that
+/// start in the selection, sorted; `None` when a call's `sent` record names
+/// no ID or start.
+///
+/// # Errors
+/// As the selection.
+pub(super) fn calls_of(
+    records: &[Value],
+    session: &str,
+    filter: &TranscriptFilter,
+) -> Result<Option<Vec<String>>, String> {
+    let mut out = Vec::new();
+    for record in records {
+        if !is_call(record)
+            || record["attachment"].get("sent").is_none()
+            || field(&record["sessionId"]) != Some(session)
+        {
+            continue;
+        }
+        let (Some(uuid), Some(start)) = (field(&record["uuid"]), timestamp(record)) else {
+            return Ok(None);
+        };
+        if filter.selects(Some(start))? {
+            out.push(call_digest(uuid));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(Some(out))
+}
+
 pub(super) fn is_call(record: &Value) -> bool {
     record["attachment"]["type"] == "model_call"
         || (record["type"] == "attachment" && record["agentId"] == "model-calls")
@@ -118,7 +158,8 @@ fn call_usage(value: &Value, answered: bool) -> Result<NormalizedUsage, &'static
 
 /// Publish the compaction calls the range selects. For each session, the
 /// segment root of each answered call published goes to `segments`, once
-/// per call, for the file's coverage proof.
+/// per call, and the `cal_` digest of each call published to `calls`, for
+/// the file's coverage proof.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect(
     ctx: &Context<'_>,
@@ -132,7 +173,7 @@ pub(super) fn collect(
         &mut Units,
         &mut BTreeMap<Option<PublicAnchor>, u64>,
     ),
-    segments: &mut BTreeMap<String, Vec<String>>,
+    (segments, calls): (&mut BySession, &mut BySession),
 ) -> Result<(), String> {
     if !lines.iter().any(|(_, record)| is_call(record)) {
         return Ok(());
@@ -214,6 +255,10 @@ pub(super) fn collect(
             return Err(invalid(at, "came.timestamp"));
         }
         if filter.selects(Some(sent.start))? {
+            calls
+                .entry(session.to_owned())
+                .or_default()
+                .push(call_digest(sent.uuid));
             if came.status == RunStatus::Succeeded
                 && let Some(root) = sent.first
             {

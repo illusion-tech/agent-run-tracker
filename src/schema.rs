@@ -374,10 +374,17 @@ pub enum CoverageProof {
         unanswered_attempts: u64,
         /// The subagents that selected requests launched (`agt_`).
         launched_agents: Vec<String>,
-        /// For each of them whose latest launch in the file finished, its ID,
-        /// the usage of its final reply and the number of its tool calls,
-        /// as the launch reports them (`fin_`).
-        finished_agents: Vec<String>,
+        /// Each launch that a selected request made, as the subagent's ID
+        /// and the launch's place among that subagent's launches in the
+        /// file (`gen_`): a resumed subagent has one for each launch.
+        launches: Vec<String>,
+        /// For each of those launches that finished, the subagent's ID, the
+        /// launch's place, the usage of its final reply and the number of
+        /// its tool calls, as the launch reports them (`fin_`).
+        finished_launches: Vec<String>,
+        /// Agent tool calls of selected requests that have no result in the
+        /// file yet: a subagent the file cannot name is still running.
+        open_launches: u64,
         /// For each selected `compact_boundary`, the root of the segment it
         /// closes (`seg_`): the first prompt or the boundary before it.
         boundary_segments: Vec<String>,
@@ -386,10 +393,13 @@ pub enum CoverageProof {
         /// Whether the file holds a compaction boundary of the session, in
         /// the selection or not: its compaction log exists.
         session_compacted: bool,
-        /// Whether the session's compaction log sat next to the transcript
-        /// when the import read it. The harness writes it with the first
-        /// compaction call, so without it the session made none.
-        compaction_log: bool,
+        /// The compaction calls of the session's compaction log that start in
+        /// the selection, by the ID of their `sent` record (`cal_`), when the
+        /// import could tell: empty when the transcript sits where the
+        /// harness wrote it and the session has no compaction log there.
+        /// `None` when the import cannot tell, as for a copy of the
+        /// transcript, or a log it cannot read.
+        compaction_calls: Option<Vec<String>>,
         /// The entry points and engine versions that the selected messages
         /// and boundaries name, as `<entrypoint>@<x.y.z>`; `unknown` stands
         /// for a part a record does not name validly.
@@ -404,10 +414,14 @@ pub enum CoverageProof {
         agent: String,
         requests: Vec<String>,
         pending_requests: u64,
-        /// The subagent's ID, the usage of its last message and the number
-        /// of its tool calls, when the import published that message
-        /// (`fin_`).
-        final_reply: Option<String>,
+        /// For each reply that hands the subagent's result back and that the
+        /// import published, the subagent's ID, the reply's place among the
+        /// file's handbacks, its usage and the number of tool calls up to
+        /// it (`fin_`): the final reply of each launch.
+        final_replies: Vec<String>,
+        /// Records whose `parentUuid` names no record of the file: the file
+        /// misses part of the subagent's chain.
+        broken_links: u64,
         /// Whether a request of the subagent starts after `until_ms`: it
         /// went on working past the selection, whose requests are written.
         continues_after_selection: bool,
@@ -422,6 +436,9 @@ pub enum CoverageProof {
         /// For each answered compaction call that the import published, the
         /// root of the segment it summarized (`seg_`), once per call.
         compaction_segments: Vec<String>,
+        /// Each compaction call that the import published, by the ID of its
+        /// `sent` record (`cal_`).
+        calls: Vec<String>,
     },
 }
 
