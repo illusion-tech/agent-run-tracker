@@ -14,8 +14,9 @@ are described on their GitHub Release pages.
   release workflow builds them from the release commit before it publishes
   anything, and GitHub attests each archive and the executable in it, which
   `gh attestation verify` checks. The release notes show how.
-  `cargo binstall agent-run-tracker` installs the same executable. Other
-  systems, such as Intel Macs, install from source with `cargo install`.
+  `cargo binstall agent-run-tracker` installs it, or builds from source
+  where there is no archive. Other systems, such as Intel Macs, install from
+  source with `cargo install`.
 - **Pinned release** (#138). `art report doctor`, `art run start` and
   `art publish` compare this build with the release that the data
   repository pins in `art-version.json`, read from the default branch of

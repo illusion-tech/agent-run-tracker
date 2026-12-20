@@ -33,11 +33,13 @@ name = "art"
 path = "src/main.rs"
 
 # `cargo binstall` installs the executable from the `.tar.zst` archive that
-# the release workflow attaches to the GitHub Release of each version.
+# the release workflow attaches to the GitHub Release of each version, or
+# builds from source; it never takes a third-party build (`quick-install`).
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.zst"
 bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
 pkg-fmt = "tzstd"
+disabled-strategies = ["quick-install"]
 
 [dependencies]
 agent-run-registry.workspace = true
