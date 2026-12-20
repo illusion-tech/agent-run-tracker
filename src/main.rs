@@ -2738,7 +2738,7 @@ fn read_source(
         }
         CliAdapterKind::ClaudeCode => {
             let text = read()?;
-            let parsed = claude_code::parse_claude_code_range(
+            let parsed = claude_code::parse_claude_code_file(
                 run_id,
                 producer_id,
                 log.source_anchor,
@@ -2748,6 +2748,7 @@ fn read_source(
                     finalize: selection.finalize,
                 },
                 &text,
+                log.file.parent(),
             )
             .map_err(CliError::Validation)?;
             // The coverage proofs go with the records an import publishes;

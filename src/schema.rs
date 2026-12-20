@@ -70,13 +70,27 @@ pub fn format_engine_version((major, minor, patch): (u64, u64, u64)) -> String {
 /// `<entrypoint>@<x.y.z>`: the entry point is 1 to 32 lowercase letters,
 /// digits or hyphens.
 pub fn engine_entry(text: &str) -> Option<(&str, (u64, u64, u64))> {
+    let (entry, version) = engine_label(text)?;
+    Some((entry, version?))
+}
+
+/// A Claude Code engine version: major, minor and patch.
+pub type EngineVersion = (u64, u64, u64);
+
+/// An entry point and engine as a coverage proof names them,
+/// `<entrypoint>@<x.y.z>`, where either part may be `unknown`: the version
+/// is `None` when unknown. `None` when the text is neither.
+pub fn engine_label(text: &str) -> Option<(&str, Option<EngineVersion>)> {
     let (entry, version) = text.split_once('@')?;
     let valid = (1..=32).contains(&entry.len())
         && entry
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     valid.then_some(())?;
-    Some((entry, engine_version(version)?))
+    if version == "unknown" {
+        return Some((entry, None));
+    }
+    Some((entry, Some(engine_version(version)?)))
 }
 
 /// The `cov_` digest that a transcript coverage proof's identity carries:
@@ -349,19 +363,20 @@ pub enum CoverageProof {
         since_ms: Option<i64>,
         until_ms: Option<i64>,
         finalize: bool,
-        /// Request records the import published for the session, the
-        /// unanswered attempts among them.
-        published_requests: u64,
-        /// Requests of the selection that the import left pending, in the
-        /// whole file.
+        /// The request records the import published for the session,
+        /// unanswered attempts included, as `req_` digests of their
+        /// identities: a report checks each request of the Run against them.
+        requests: Vec<String>,
+        /// Requests of the session in the selection that the import left
+        /// pending.
         pending_requests: u64,
         /// The unanswered attempts among the published requests.
         unanswered_attempts: u64,
         /// The subagents that selected requests launched (`agt_`).
         launched_agents: Vec<String>,
-        /// For each of them whose latest launch in the file finished, its ID
-        /// and the usage of its final reply as the launch reports it
-        /// (`fin_`).
+        /// For each of them whose latest launch in the file finished, its ID,
+        /// the usage of its final reply and the number of its tool calls,
+        /// as the launch reports them (`fin_`).
         finished_agents: Vec<String>,
         /// For each selected `compact_boundary`, the root of the segment it
         /// closes (`seg_`): the first prompt or the boundary before it.
@@ -371,8 +386,13 @@ pub enum CoverageProof {
         /// Whether the file holds a compaction boundary of the session, in
         /// the selection or not: its compaction log exists.
         session_compacted: bool,
+        /// Whether the session's compaction log sat next to the transcript
+        /// when the import read it. The harness writes it with the first
+        /// compaction call, so without it the session made none.
+        compaction_log: bool,
         /// The entry points and engine versions that the selected messages
-        /// and boundaries name, as `<entrypoint>@<x.y.z>`.
+        /// and boundaries name, as `<entrypoint>@<x.y.z>`; `unknown` stands
+        /// for a part a record does not name validly.
         engines: Vec<String>,
     },
     /// The file of one subagent.
@@ -382,14 +402,14 @@ pub enum CoverageProof {
         finalize: bool,
         /// The subagent's own ID (`agt_`).
         agent: String,
-        published_requests: u64,
+        requests: Vec<String>,
         pending_requests: u64,
-        /// The subagent's ID and the usage of its last message, when the
-        /// import published that message (`fin_`).
+        /// The subagent's ID, the usage of its last message and the number
+        /// of its tool calls, when the import published that message
+        /// (`fin_`).
         final_reply: Option<String>,
-        /// Whether the file holds a record after `until_ms`: the subagent
-        /// went on writing past the selection, so its records up to the
-        /// bound are written.
+        /// Whether a request of the subagent starts after `until_ms`: it
+        /// went on working past the selection, whose requests are written.
         continues_after_selection: bool,
     },
     /// The compaction log of a session.
@@ -397,7 +417,7 @@ pub enum CoverageProof {
         since_ms: Option<i64>,
         until_ms: Option<i64>,
         finalize: bool,
-        published_requests: u64,
+        requests: Vec<String>,
         pending_requests: u64,
         /// For each answered compaction call that the import published, the
         /// root of the segment it summarized (`seg_`), once per call.

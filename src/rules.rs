@@ -577,7 +577,7 @@ fn transcript_coverage_shape(
         CoverageProof::Main {
             since_ms,
             until_ms,
-            published_requests,
+            requests,
             unanswered_attempts,
             launched_agents,
             finished_agents,
@@ -586,8 +586,11 @@ fn transcript_coverage_shape(
             ..
         } => {
             selection(since_ms, until_ms, &mut broken);
-            if unanswered_attempts > published_requests {
-                broken.push("unanswered_attempts 不得大于 published_requests");
+            if !digests(requests, "req_") {
+                broken.push("requests 必须是升序且不重复的 req_ 摘要");
+            }
+            if usize::try_from(*unanswered_attempts).map_or(true, |n| n > requests.len()) {
+                broken.push("unanswered_attempts 不得多于 requests");
             }
             if !digests(launched_agents, "agt_") {
                 broken.push("launched_agents 必须是升序且不重复的 agt_ 摘要");
@@ -602,20 +605,26 @@ fn transcript_coverage_shape(
             }
             let entries = engines
                 .iter()
-                .all(|entry| crate::schema::engine_entry(entry).is_some());
+                .all(|entry| crate::schema::engine_label(entry).is_some());
             if !entries || !engines.windows(2).all(|pair| pair[0] < pair[1]) {
-                broken.push("engines 必须是升序且不重复的 <entrypoint>@x.y.z");
+                broken.push(
+                    "engines 必须是升序且不重复的 <entrypoint>@x.y.z 或 <entrypoint>@unknown",
+                );
             }
         }
         CoverageProof::Subagent {
             since_ms,
             until_ms,
             agent,
+            requests,
             final_reply,
             continues_after_selection,
             ..
         } => {
             selection(since_ms, until_ms, &mut broken);
+            if !digests(requests, "req_") {
+                broken.push("requests 必须是升序且不重复的 req_ 摘要");
+            }
             if *continues_after_selection && until_ms.is_none() {
                 broken.push("continues_after_selection 需要 until_ms");
             }
@@ -632,11 +641,14 @@ fn transcript_coverage_shape(
         CoverageProof::Compaction {
             since_ms,
             until_ms,
-            published_requests,
+            requests,
             compaction_segments,
             ..
         } => {
             selection(since_ms, until_ms, &mut broken);
+            if !digests(requests, "req_") {
+                broken.push("requests 必须是升序且不重复的 req_ 摘要");
+            }
             let sorted = compaction_segments
                 .iter()
                 .all(|d| is_coverage_digest("seg_", d))
@@ -646,8 +658,8 @@ fn transcript_coverage_shape(
             if !sorted {
                 broken.push("compaction_segments 必须是升序的 seg_ 摘要，每次调用一条");
             }
-            if u64::try_from(compaction_segments.len()).unwrap_or(u64::MAX) > *published_requests {
-                broken.push("compaction_segments 不得多于 published_requests");
+            if compaction_segments.len() > requests.len() {
+                broken.push("compaction_segments 不得多于 requests");
             }
         }
     }

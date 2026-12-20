@@ -63,6 +63,30 @@ pub fn parse_claude_code_range(
     filter: &TranscriptFilter,
     jsonl_content: &str,
 ) -> Result<Parsed, String> {
+    parse_claude_code_file(
+        run_id,
+        producer_instance_id,
+        source_anchor,
+        filter,
+        jsonl_content,
+        None,
+    )
+}
+
+/// As [`parse_claude_code_range`], for a transcript read from
+/// `transcript_dir`: a main transcript's coverage proof states whether each
+/// session keeps its compaction log there.
+///
+/// # Errors
+/// As [`parse_claude_code_range`].
+pub fn parse_claude_code_file(
+    run_id: &str,
+    producer_instance_id: &str,
+    source_anchor: Option<&str>,
+    filter: &TranscriptFilter,
+    jsonl_content: &str,
+    transcript_dir: Option<&std::path::Path>,
+) -> Result<Parsed, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let mut lines: Vec<(usize, Value)> = Vec::new();
     let mut offset = 0;
@@ -104,11 +128,27 @@ pub fn parse_claude_code_range(
             )
         });
     }
-    super::claude_transcript::parse_with_filter(
+    // A session keeps its subagent files and compaction log in a directory
+    // named after it, next to its transcript. Only a session ID of hex
+    // digits and dashes names a path.
+    let compaction_log = |session: &str| {
+        transcript_dir.is_some_and(|dir| {
+            (1..=64).contains(&session.len())
+                && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                && dir
+                    .join(session)
+                    .join("subagents")
+                    .join("model-calls")
+                    .join("calls.jsonl.record")
+                    .is_file()
+        })
+    };
+    super::claude_transcript::parse_with_logs(
         run_id,
         producer_instance_id,
         source_anchor,
         filter,
         &lines,
+        &compaction_log,
     )
 }

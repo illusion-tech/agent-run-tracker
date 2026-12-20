@@ -127,7 +127,11 @@ pub(super) fn collect(
     filter: &TranscriptFilter,
     preview: &mut Evidence,
     out: &mut Vec<(usize, EventEnvelope)>,
-    (pending, units): (&mut Pending, &mut Units),
+    (pending, units, pending_by): (
+        &mut Pending,
+        &mut Units,
+        &mut BTreeMap<Option<PublicAnchor>, u64>,
+    ),
     segments: &mut BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
     if !lines.iter().any(|(_, record)| is_call(record)) {
@@ -226,9 +230,12 @@ pub(super) fn collect(
     }
     // Even --finalize cannot turn a growing call into an unanswered attempt.
     // Only came tells us whether a request ID and usage will be available.
-    for sent in open.values() {
+    for ((session, _), sent) in &open {
         if filter.selects(Some(sent.start))? {
             pending.pending_requests += 1;
+            *pending_by
+                .entry(anchors.get(*session).cloned())
+                .or_default() += 1;
             units.pending(sent.position);
         }
     }
