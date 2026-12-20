@@ -919,6 +919,129 @@ fn finalize_cannot_take_a_moved_log_for_no_call() {
     assert_eq!(calls, vec![(json!(false), Some(1)), (json!(true), None)]);
 }
 
+/// A Run ended before its subagent file was imported keeps its lower
+/// bound and names the missing check; importing the file into the ended
+/// Run passes it, and the Run becomes complete.
+#[test]
+fn an_ended_run_becomes_complete_once_its_subagent_file_is_imported() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let verified = |line: String| line.replace("2.1.335", "2.1.353");
+    let mut launch = record("assistant", "A-a", "2026-12-08T10:00:02.000Z");
+    launch["requestRef"] = json!("A-req");
+    launch["message"] = json!({"id": "A", "model": "claude", "stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "id": "T", "name": "Agent", "input": {}}],
+        "usage": {"input_tokens": 7, "cache_read_input_tokens": 0,
+                  "cache_creation_input_tokens": 0, "output_tokens": 5}});
+    let mut result = record("user", "T-r", "2026-12-08T10:00:03.000Z");
+    result["message"] =
+        json!({"content": [{"type": "tool_result", "tool_use_id": "T", "content": "x"}]});
+    result["toolUseResult"] = json!({"agentId": "agent-x", "status": "completed", "totalToolUseCount": 0,
+        "usage": {"input_tokens": 7, "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": 0, "output_tokens": 5}});
+    let mut sdk: Value = serde_json::from_str(&api("A-req", "2026-12-08T10:00:00.000Z")).unwrap();
+    sdk["querySource"] = json!("sdk");
+    // The session as the harness writes it: a session ID of hex digits,
+    // records that name the working directory, and its transcript in the
+    // directory named after that working directory.
+    let session = "00000000-0000-4000-8000-0000000000aa";
+    let home = |mut value: Value| {
+        value["sessionId"] = json!(session);
+        if value.get("uuid").is_some() {
+            value["cwd"] = json!("/work/repo");
+        }
+        verified(value.to_string())
+    };
+    let lines = [
+        sdk,
+        launch,
+        result,
+        serde_json::from_str(&progress("2026-12-08T10:00:04.000Z")).unwrap(),
+    ]
+    .map(home);
+    // Read from a copy, the import cannot tell whether the session made a
+    // compaction call.
+    let copy = cli.write(&lines);
+    cli.json(&["ingest", "claude-code", "--file", &copy, "--finalize"]);
+    cli.json(&["run", "end", "--status", "succeeded"]);
+    let doctor = cli.json(&["report", "doctor"]);
+    assert_eq!(doctor["completeness_gaps"], json!([]));
+    assert_eq!(doctor["lower_bound_runs"][0]["run_id"], run.as_str());
+    assert_eq!(
+        doctor["lower_bound_runs"][0]["coverage_checks"],
+        json!(["compaction_unproven", "subagent_unproven"])
+    );
+    // Read where the harness wrote it, it shows that the session has no
+    // compaction log.
+    let dir = cli
+        .root
+        .join(".claude-config")
+        .join("projects")
+        .join("-work-repo");
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join(format!("{session}.jsonl"));
+    fs::write(&main, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+    cli.json(&[
+        "ingest",
+        "claude-code",
+        "--file",
+        main.to_str().unwrap(),
+        "--run",
+        &run,
+        "--finalize",
+    ]);
+    let doctor = cli.json(&["report", "doctor"]);
+    assert_eq!(
+        doctor["lower_bound_runs"][0]["coverage_checks"],
+        json!(["subagent_unproven"])
+    );
+    // The subagent's file: its prompt, its request, the reply that hands
+    // its result back with the usage the launch reports, and the result of
+    // the handback, one chain.
+    let sidechain = |mut value: Value| {
+        value["isSidechain"] = json!(true);
+        value["agentId"] = json!("agent-x");
+        home(value)
+    };
+    let mut child = record("user", "s1", "2026-12-08T10:00:02.100Z");
+    child["message"] = json!({"role": "user", "content": "x"});
+    let request: Value = serde_json::from_str(&api("X-req", "2026-12-08T10:00:02.200Z")).unwrap();
+    let mut answer: Value =
+        serde_json::from_str(&reply("X", "X-req", "2026-12-08T10:00:02.500Z")).unwrap();
+    answer["parentUuid"] = json!("s1");
+    answer["message"]["content"] =
+        json!([{"type": "tool_use", "id": "X-hb", "name": "SubagentHandback", "input": {}}]);
+    let mut handed = record("user", "X-hr", "2026-12-08T10:00:02.600Z");
+    handed["parentUuid"] = json!("X-a");
+    handed["message"] =
+        json!({"content": [{"type": "tool_result", "tool_use_id": "X-hb", "content": "x"}]});
+    let subagent = cli.root.join("agent-agent-x.jsonl");
+    fs::write(
+        &subagent,
+        [child, request, answer, handed]
+            .map(|line| format!("{}\n", sidechain(line)))
+            .concat(),
+    )
+    .unwrap();
+    let imported = cli.json(&[
+        "ingest",
+        "claude-code",
+        "--file",
+        subagent.to_str().unwrap(),
+        "--run",
+        &run,
+        "--finalize",
+    ]);
+    // The reply, its handback tool call and the proof.
+    assert_eq!(imported["events_written"], 3);
+    let doctor = cli.json(&["report", "doctor"]);
+    assert_eq!(doctor["lower_bound_runs"], json!([]));
+    assert_eq!(doctor["completeness_gaps"], json!([]));
+    let summary = cli.json(&["report", "summary"]);
+    assert_eq!(summary["complete_runs"], 1);
+    cli.json(&["validate"]);
+}
+
 impl Cli {
     fn defer(&self, extra: &[&str]) -> std::process::Output {
         let mut args = vec!["run", "defer", "--status", "succeeded"];

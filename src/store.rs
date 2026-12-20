@@ -319,6 +319,11 @@ pub struct CompletenessGap {
     pub task_ids: Vec<String>,
     pub completeness: String,
     pub gap_reason: Option<String>,
+    /// The checks that the Claude Code transcript coverage proofs of the
+    /// Run do not pass, in order: why it keeps
+    /// `transcript_unrecorded_calls`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage_checks: Vec<String>,
 }
 
 /// A Run that is not complete, with what it declared.
@@ -357,7 +362,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 27;
+const CACHE_SCHEMA_VERSION: u32 = 28;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -401,6 +406,9 @@ const DERIVED_TABLES: &[&str] = &[
     "task_links",
     "commit_links",
     "retired_records",
+    "transcript_coverage",
+    "transcript_coverage_items",
+    "transcript_requests",
 ];
 
 /// Remember a model that the registry does not hold. A record that states
@@ -550,6 +558,56 @@ impl TelemetryDb {
                     source TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_retired_records_run ON retired_records(run_id);
+                -- Coverage proofs of Claude Code transcript imports: no
+                -- usage, read when the gaps of a Run are derived. The
+                -- engine is 1 when every entry point and engine the proof
+                -- saw is verified, 0 when one is not and NULL when it saw
+                -- none. `calls_known` is 0 for a main proof that could not
+                -- tell the calls of its session's compaction log, and
+                -- `broken` 1 for a subagent proof of a file that misses
+                -- part of its chain.
+                CREATE TABLE IF NOT EXISTS transcript_coverage (
+                    ingest_event_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    source_anchor TEXT NOT NULL,
+                    file TEXT NOT NULL,
+                    agent TEXT,
+                    since_ms INTEGER,
+                    until_ms INTEGER,
+                    published INTEGER NOT NULL,
+                    pending INTEGER NOT NULL,
+                    unanswered INTEGER NOT NULL,
+                    unrooted INTEGER NOT NULL,
+                    open_launches INTEGER NOT NULL,
+                    calls_known INTEGER NOT NULL,
+                    broken INTEGER NOT NULL,
+                    continues INTEGER NOT NULL,
+                    engine_verified INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_transcript_coverage_run
+                    ON transcript_coverage(run_id, file);
+                -- The digests a proof lists: its `request` records; the
+                -- `launched` subagents, their `launch`es, the end of each
+                -- `finished` launch, the `boundary` segments and the
+                -- compaction calls it `saw` of a main transcript; the
+                -- `final` reply of each launch of a subagent file; the
+                -- `compaction` segments of a log with the number of calls
+                -- of each, and each `call`.
+                CREATE TABLE IF NOT EXISTS transcript_coverage_items (
+                    ingest_event_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    calls INTEGER NOT NULL,
+                    PRIMARY KEY (ingest_event_id, kind, digest)
+                );
+                CREATE INDEX IF NOT EXISTS idx_transcript_coverage_items_digest
+                    ON transcript_coverage_items(kind, digest);
+                -- The `req_` digest of each Claude Code transcript request's
+                -- identity, as coverage proofs list them.
+                CREATE TABLE IF NOT EXISTS transcript_requests (
+                    request_id TEXT PRIMARY KEY,
+                    digest TEXT NOT NULL
+                );
                 -- Facts about the projection itself that change its output,
                 -- kept here so that they commit and roll back with it.
                 CREATE TABLE IF NOT EXISTS projection_state (
@@ -804,6 +862,181 @@ impl TelemetryDb {
                            NULL, NULL, NULL, NULL, NULL,
                            NULL, NULL, NULL
                     FROM desktop_usage WHERE has_summary;
+                -- The proofs of one file and selection in a Run, merged:
+                -- the files only grow, so what any import showed holds. A
+                -- launch keeps its number and its end, so a later launch
+                -- never withdraws what an earlier one showed. What can
+                -- still change, the pending requests, the launches still
+                -- running and whether the compaction log could be read,
+                -- comes from the latest import: the one that saw the most
+                -- units and published the most of them; of two such, one
+                -- that could read the log, and then one that saw a launch
+                -- still running. A subagent proof of a file that misses
+                -- part of its chain proves its requests, nothing more: no
+                -- end, no continuation, no selection.
+                CREATE TEMP VIEW IF NOT EXISTS transcript_decisive AS
+                    SELECT run_id, source_anchor, file, agent, since_ms, until_ms,
+                           MAX(CASE WHEN pick = 1 THEN pending END) AS pending,
+                           MAX(CASE WHEN pick = 1 THEN open_launches END) AS open,
+                           MAX(CASE WHEN pick = 1 THEN calls_known END) AS calls_known,
+                           MAX(published) AS published,
+                           MAX(unanswered) AS unanswered,
+                           MAX(unrooted) AS unrooted,
+                           MAX(broken = 0) AS sound,
+                           MAX(CASE WHEN broken = 0 THEN continues ELSE 0 END) AS continues,
+                           -- Verified only when no proof saw an unverified
+                           -- engine and none with requests saw none.
+                           CASE
+                               WHEN COALESCE(SUM(engine_verified = 0), 0) > 0
+                                 OR COALESCE(SUM(published > 0 AND engine_verified IS NULL), 0) > 0
+                                   THEN 0
+                               WHEN MAX(engine_verified) = 1 THEN 1
+                           END AS engine_verified
+                    FROM (
+                        SELECT c.*, ROW_NUMBER() OVER (
+                            PARTITION BY run_id, source_anchor, file, agent, since_ms, until_ms
+                            ORDER BY published + pending DESC, published DESC,
+                                     calls_known DESC, open_launches DESC, pending DESC
+                        ) AS pick
+                        FROM transcript_coverage c
+                    )
+                    GROUP BY run_id, source_anchor, file, agent, since_ms, until_ms;
+                -- Every digest that any proof of a file and selection lists,
+                -- but the ends that a subagent file missing part of its
+                -- chain states.
+                CREATE TEMP VIEW IF NOT EXISTS transcript_items AS
+                    SELECT DISTINCT c.run_id, c.source_anchor, c.file, c.agent,
+                           c.since_ms, c.until_ms, i.kind, i.digest
+                    FROM transcript_coverage c
+                    JOIN transcript_coverage_items i ON i.ingest_event_id = c.ingest_event_id
+                    WHERE NOT (i.kind = 'final' AND c.broken = 1);
+                -- The checks of a Run with Claude Code transcript requests
+                -- that its coverage proofs do not pass
+                -- (`docs/sources/claude_code_transcript.md`, report rule).
+                CREATE TEMP VIEW IF NOT EXISTS transcript_checks AS
+                    WITH anchors AS (
+                        SELECT DISTINCT run_id, source_anchor FROM projected_requests
+                        WHERE source = 'claude_code_transcript'
+                    ),
+                    -- Only the proofs of a session whose requests the Run
+                    -- holds: a fork's file names its parent session too.
+                    proofs AS (
+                        SELECT d.* FROM transcript_decisive d
+                        JOIN anchors a ON a.run_id = d.run_id AND a.source_anchor = d.source_anchor
+                    ),
+                    main AS (SELECT * FROM proofs WHERE file = 'main')
+                    -- Every session of the Run's requests has a proof of
+                    -- its main transcript in the Run.
+                    SELECT a.run_id, 'coverage_proof_missing' AS check_name FROM anchors a
+                    WHERE a.source_anchor IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM main m
+                        WHERE m.run_id = a.run_id AND m.source_anchor = a.source_anchor
+                    )
+                    UNION
+                    -- Every selection was imported whole, nothing pending,
+                    -- in any session: one whose requests are all pending
+                    -- has none in the Run yet.
+                    SELECT run_id, 'selection_pending' FROM transcript_decisive WHERE pending > 0
+                    UNION
+                    -- Each transcript request of the Run is one that a
+                    -- proof of the Run lists for its session.
+                    SELECT r.run_id, 'requests_unproven' FROM projected_requests r
+                    LEFT JOIN transcript_requests t ON t.request_id = r.request_id
+                    WHERE r.source = 'claude_code_transcript' AND NOT EXISTS (
+                        SELECT 1 FROM transcript_items i
+                        WHERE i.run_id = r.run_id AND i.source_anchor = r.source_anchor
+                          AND i.kind = 'request' AND i.digest = t.digest
+                    )
+                    UNION
+                    SELECT run_id, 'unanswered_attempt' FROM main WHERE unanswered > 0
+                    UNION
+                    -- No launch of the Run's requests is still running
+                    -- without a result that names its subagent.
+                    SELECT run_id, 'subagent_unproven' FROM main WHERE open > 0
+                    UNION
+                    -- Each subagent that the Run's requests launched has its
+                    -- whole file imported into the Run with the same
+                    -- selection.
+                    SELECT l.run_id, 'subagent_unproven' FROM transcript_items l
+                    JOIN anchors a ON a.run_id = l.run_id AND a.source_anchor = l.source_anchor
+                    WHERE l.file = 'main' AND l.kind = 'launched'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM transcript_decisive s
+                        WHERE s.file = 'subagent' AND s.run_id = l.run_id
+                          AND s.source_anchor = l.source_anchor AND s.agent = l.digest
+                          AND s.since_ms IS l.since_ms AND s.until_ms IS l.until_ms
+                          AND s.sound = 1
+                      )
+                    UNION
+                    -- Each launch of the Run's requests finished.
+                    SELECT l.run_id, 'subagent_unproven' FROM transcript_items l
+                    JOIN anchors a ON a.run_id = l.run_id AND a.source_anchor = l.source_anchor
+                    WHERE l.file = 'main' AND l.kind IN ('launch', 'finished')
+                    GROUP BY l.run_id, l.source_anchor, l.since_ms, l.until_ms
+                    HAVING SUM(l.kind = 'launch') > SUM(l.kind = 'finished')
+                    UNION
+                    -- The end of each launch is a reply imported from the
+                    -- subagent's file into the Run with the same selection;
+                    -- or, when that file goes on past the selection's upper
+                    -- bound, into any Run.
+                    SELECT f.run_id, 'subagent_unproven' FROM transcript_items f
+                    JOIN anchors a ON a.run_id = f.run_id AND a.source_anchor = f.source_anchor
+                    WHERE f.file = 'main' AND f.kind = 'finished'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM transcript_items r
+                        WHERE r.file = 'subagent' AND r.kind = 'final'
+                          AND r.source_anchor = f.source_anchor AND r.digest = f.digest
+                          AND (
+                            (r.run_id = f.run_id
+                             AND r.since_ms IS f.since_ms AND r.until_ms IS f.until_ms)
+                            OR EXISTS (
+                              SELECT 1 FROM transcript_decisive s
+                              WHERE s.file = 'subagent' AND s.run_id = f.run_id
+                                AND s.source_anchor = f.source_anchor AND s.agent = r.agent
+                                AND s.since_ms IS f.since_ms AND s.until_ms IS f.until_ms
+                                AND s.continues = 1
+                            )
+                          )
+                      )
+                    UNION
+                    -- Each session's compaction log was read where the
+                    -- harness writes it, and each call of it that starts in
+                    -- a selection of the Run is imported into the Run.
+                    SELECT run_id, 'compaction_unproven' FROM main WHERE calls_known = 0
+                    UNION
+                    SELECT c.run_id, 'compaction_unproven' FROM transcript_items c
+                    JOIN anchors a ON a.run_id = c.run_id AND a.source_anchor = c.source_anchor
+                    WHERE c.file = 'main' AND c.kind = 'saw'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM transcript_items p
+                        WHERE p.file = 'compaction' AND p.kind = 'call'
+                          AND p.run_id = c.run_id AND p.source_anchor = c.source_anchor
+                          AND p.digest = c.digest
+                      )
+                    UNION
+                    -- Each boundary in the Run's range pairs with an answered
+                    -- compaction call of its session, imported into any Run:
+                    -- a precomputed call can start in an earlier range.
+                    SELECT b.run_id, 'compaction_unmatched' FROM transcript_items b
+                    JOIN anchors a ON a.run_id = b.run_id AND a.source_anchor = b.source_anchor
+                    WHERE b.file = 'main' AND b.kind = 'boundary'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM transcript_items c
+                        WHERE c.file = 'compaction' AND c.kind = 'compaction'
+                          AND c.source_anchor = b.source_anchor AND c.digest = b.digest
+                      )
+                    UNION
+                    SELECT run_id, 'compaction_unmatched' FROM main WHERE unrooted > 0
+                    UNION
+                    -- Every main proof with requests saw only entry points
+                    -- and engines that a measurement verified, and the Run
+                    -- saw at least one.
+                    SELECT run_id, 'engine_unverified' FROM main
+                    WHERE published > 0 AND engine_verified IS NOT 1
+                    UNION
+                    SELECT run_id, 'engine_unverified' FROM main
+                    GROUP BY run_id
+                    HAVING COALESCE(MAX(engine_verified = 1), 0) = 0;
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason, request_id
                         FROM projected_requests WHERE completeness != 'complete'
@@ -811,19 +1044,19 @@ impl TelemetryDb {
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness), NULL
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
                         UNION ALL
-                        -- A session transcript does not record every API call
-                        -- of the process, and a ZCode or OpenCode session
-                        -- store does not prove that it holds every request:
-                        -- their requests are exact, the usage of the Run is
-                        -- only a lower bound.
+                        -- A MiniMax Code session log, and a ZCode or OpenCode
+                        -- session store, does not prove that it holds every
+                        -- request, nor does a Claude Code transcript whose
+                        -- coverage proofs miss a check: their requests are
+                        -- exact, the usage of the Run is only a lower bound.
                         SELECT DISTINCT run_id, 'transcript_unrecorded_calls', NULL
                         FROM projected_requests
                         WHERE source IN (
-                            'claude_code_transcript',
                             'minimax_code_session_jsonl',
                             'zcode_session_store',
                             'opencode_session_store'
-                        )
+                        ) OR (source = 'claude_code_transcript'
+                            AND run_id IN (SELECT run_id FROM transcript_checks))
                         UNION ALL
                         -- Nothing in an OTel log proves that every exported
                         -- event arrived: its requests are exact, the usage of
@@ -1412,6 +1645,23 @@ impl TelemetryDb {
                     Some(anchor) => Some(anchor.clone()),
                     None => self.evidence_anchor(&event.run_id, &event.ingest_event_id)?,
                 };
+                // A transcript request's identity, as coverage proofs name
+                // it, for the checks of `transcript_checks`.
+                if provenance.source == "claude_code_transcript" {
+                    self.conn
+                        .execute(
+                            "INSERT OR IGNORE INTO transcript_requests (request_id, digest)
+                             VALUES (?1, ?2)",
+                            params![
+                                request_id,
+                                crate::schema::public_coverage_digest(
+                                    "req_",
+                                    &event.ingest_event_id
+                                ),
+                            ],
+                        )
+                        .map_err(|err| format!("写入转录请求摘要失败: {err}"))?;
+                }
                 // Facts keep what the record discloses. They are merged and
                 // reconciled on disclosed values, and closed once, when the
                 // request is projected (`upsert_request`).
@@ -1685,7 +1935,9 @@ impl TelemetryDb {
             }
             // Evidence about an import, not usage: read when a report
             // decides a transcript Run's coverage.
-            EventPayload::TranscriptCoverage { .. } => {}
+            EventPayload::TranscriptCoverage { proof, provenance } => {
+                self.apply_transcript_coverage(event, proof, provenance)?;
+            }
             EventPayload::CommitLinked {
                 original_oid,
                 main_oid,
@@ -2139,6 +2391,165 @@ impl TelemetryDb {
                     )
                     .map_err(|err| format!("标记 Copilot field evidence 冲突失败: {err}"))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Index a coverage proof for the checks of `transcript_checks`.
+    fn apply_transcript_coverage(
+        &self,
+        event: &EventEnvelope,
+        proof: &crate::schema::CoverageProof,
+        provenance: &crate::schema::Provenance,
+    ) -> Result<(), String> {
+        use crate::schema::CoverageProof;
+        let error = |err: rusqlite::Error| format!("写入转录覆盖证明失败: {err}");
+        let Some(anchor) = provenance.source_anchor.as_deref() else {
+            // The writer and `art validate` refuse a proof without anchor.
+            return Ok(());
+        };
+        let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let length = |list: &Vec<String>| i64::try_from(list.len()).unwrap_or(i64::MAX);
+        let mut row = TranscriptCoverageRow::default();
+        let none = Vec::new();
+        let mut items: BTreeMap<(&str, &String), i64> = BTreeMap::new();
+        match proof {
+            CoverageProof::Main {
+                since_ms,
+                until_ms,
+                requests,
+                pending_requests,
+                unanswered_attempts,
+                launched_agents,
+                launches,
+                finished_launches,
+                open_launches,
+                boundary_segments,
+                unrooted_boundaries,
+                compaction_calls,
+                engines,
+                ..
+            } => {
+                row = TranscriptCoverageRow {
+                    file: "main",
+                    since_ms: *since_ms,
+                    until_ms: *until_ms,
+                    published: length(requests),
+                    pending: count(*pending_requests),
+                    unanswered: count(*unanswered_attempts),
+                    unrooted: count(*unrooted_boundaries),
+                    open_launches: count(*open_launches),
+                    calls_known: compaction_calls.is_some(),
+                    engine_verified: engines_verified(engines),
+                    ..row
+                };
+                for (kind, list) in [
+                    ("request", requests),
+                    ("launched", launched_agents),
+                    ("launch", launches),
+                    ("finished", finished_launches),
+                    ("boundary", boundary_segments),
+                    ("saw", compaction_calls.as_ref().unwrap_or(&none)),
+                ] {
+                    for digest in list {
+                        *items.entry((kind, digest)).or_default() += 1;
+                    }
+                }
+            }
+            CoverageProof::Subagent {
+                since_ms,
+                until_ms,
+                agent,
+                requests,
+                pending_requests,
+                final_replies,
+                broken_links,
+                continues_after_selection,
+                ..
+            } => {
+                row = TranscriptCoverageRow {
+                    file: "subagent",
+                    continues: *continues_after_selection,
+                    agent: Some(agent.clone()),
+                    since_ms: *since_ms,
+                    until_ms: *until_ms,
+                    published: length(requests),
+                    pending: count(*pending_requests),
+                    broken: *broken_links > 0,
+                    calls_known: true,
+                    ..row
+                };
+                for digest in requests {
+                    *items.entry(("request", digest)).or_default() += 1;
+                }
+                for digest in final_replies {
+                    *items.entry(("final", digest)).or_default() += 1;
+                }
+            }
+            CoverageProof::Compaction {
+                since_ms,
+                until_ms,
+                requests,
+                pending_requests,
+                compaction_segments,
+                calls,
+                ..
+            } => {
+                row = TranscriptCoverageRow {
+                    file: "compaction",
+                    since_ms: *since_ms,
+                    until_ms: *until_ms,
+                    published: length(requests),
+                    pending: count(*pending_requests),
+                    calls_known: true,
+                    ..row
+                };
+                for digest in calls {
+                    *items.entry(("call", digest)).or_default() += 1;
+                }
+                for digest in requests {
+                    *items.entry(("request", digest)).or_default() += 1;
+                }
+                for digest in compaction_segments {
+                    *items.entry(("compaction", digest)).or_default() += 1;
+                }
+            }
+        }
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO transcript_coverage (
+                    ingest_event_id, run_id, source_anchor, file, agent, since_ms, until_ms,
+                    published, pending, unanswered, unrooted, open_launches, calls_known,
+                    broken, continues, engine_verified
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    event.ingest_event_id,
+                    event.run_id,
+                    anchor,
+                    row.file,
+                    row.agent,
+                    row.since_ms,
+                    row.until_ms,
+                    row.published,
+                    row.pending,
+                    row.unanswered,
+                    row.unrooted,
+                    row.open_launches,
+                    row.calls_known,
+                    row.broken,
+                    row.continues,
+                    row.engine_verified,
+                ],
+            )
+            .map_err(error)?;
+        for ((kind, digest), calls) in items {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO transcript_coverage_items (ingest_event_id, kind, digest, calls)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![event.ingest_event_id, kind, digest, calls],
+                )
+                .map_err(error)?;
         }
         Ok(())
     }
@@ -2779,7 +3190,9 @@ impl TelemetryDb {
                 "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
                                    FROM run_tasks t WHERE t.run_id = r.run_id),
                         COALESCE(r.coverage, 'unknown'), r.coverage_reason,
-                        COALESCE(r.completeness, 'unknown'), r.gap_reason
+                        COALESCE(r.completeness, 'unknown'), r.gap_reason,
+                        (SELECT group_concat(c.check_name, ',' ORDER BY c.check_name)
+                         FROM transcript_checks c WHERE c.run_id = r.run_id)
                  FROM run_coverage r
                  WHERE r.coverage IS NULL OR r.coverage != 'complete'
                  ORDER BY r.run_id ASC",
@@ -2792,6 +3205,7 @@ impl TelemetryDb {
                     task_ids: split_task_ids(row.get(1)?),
                     completeness: row.get(2)?,
                     gap_reason: row.get(3)?,
+                    coverage_checks: split_task_ids(row.get(6)?),
                 },
                 declared: row.get(4)?,
                 declared_reason: row.get(5)?,
@@ -3407,6 +3821,40 @@ pub fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> 
 
 /// The work items of a Run as `group_concat` joins them. A work item ID
 /// holds no comma.
+/// A coverage proof as `transcript_coverage` holds it.
+#[derive(Default)]
+struct TranscriptCoverageRow {
+    file: &'static str,
+    agent: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    published: i64,
+    pending: i64,
+    unanswered: i64,
+    unrooted: i64,
+    open_launches: i64,
+    calls_known: bool,
+    broken: bool,
+    continues: bool,
+    engine_verified: Option<bool>,
+}
+
+/// Whether every `<entrypoint>@<x.y.z>` of a main proof is an entry point
+/// that a measurement verified, from the engine it was measured on; `None`
+/// when the proof names none.
+fn engines_verified(engines: &[String]) -> Option<bool> {
+    if engines.is_empty() {
+        return None;
+    }
+    Some(engines.iter().all(|entry| {
+        crate::schema::engine_entry(entry).is_some_and(|(point, version)| {
+            crate::adapters::claude_transcript::VERIFIED_ENTRIES
+                .iter()
+                .any(|(verified, from)| *verified == point && version >= *from)
+        })
+    }))
+}
+
 fn split_task_ids(joined: Option<String>) -> Vec<String> {
     joined
         .map(|text| text.split(',').map(str::to_owned).collect())

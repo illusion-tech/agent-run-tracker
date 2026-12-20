@@ -14,6 +14,7 @@ label-coverage-gaps = 记录缺口
 label-lower-bound-only = 仅有下界
 label-open-runs = 未结束的 Run
 label-open = 未结束的 Run
+label-transcript-checks = 转录核对
 label-unresolved-commits = 未解析的提交
 label-missing-rework-rounds = 缺失返工轮次
 label-commits = 提交

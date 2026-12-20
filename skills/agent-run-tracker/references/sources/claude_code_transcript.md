@@ -22,8 +22,22 @@ writes one and reports it in `events_written`, and importing the same
 file with other bounds writes another.
 
 Choose either these files or OTel for a session. Keep inclusive millisecond
-bounds when a session spans Runs. Even with the compaction log, transcript
-totals remain lower bounds.
+bounds when a session spans Runs. Transcript totals stay lower bounds until
+the Run's coverage proofs pass every check: import the main transcript,
+every subagent file and the compaction log from where the harness wrote
+them, whole, with the same bounds, even when a file selects nothing, and
+import each again with the same bounds once nothing in it is pending. A
+copy of the main transcript cannot show that its session made no
+compaction call, and a copy that lacks part of a subagent's file proves
+nothing of that subagent. Import each file once per Run with one set of
+bounds; an overlap proves nothing more. Finalize a subagent file only
+after the subagent has handed its result back; a subagent still working
+past the Run's upper bound passes once its file is imported with the same
+bounds and the next Run imports the rest up to its final reply. A launch
+whose result is not written yet, or a resumed subagent whose latest
+launch has not ended, keeps the lower bound until the main transcript and
+the subagent file are imported again. `art report doctor` lists the
+checks a Run misses in `coverage_checks`.
 
 For a Claude Code session transcript, inspect without an execution ID. If
 the session served only this Run, no bounds are needed. If it also serves an

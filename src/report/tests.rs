@@ -210,6 +210,7 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
             task_ids: vec![],
             completeness: "partial".into(),
             gap_reason: None,
+            coverage_checks: vec![],
         });
         d.unresolved_commits.push(UnresolvedCommit {
             run_id: format!("commit_{i}"),
@@ -237,6 +238,51 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
         assert_eq!(output.matches("--json").count(), 1);
     }
     assert_eq!(field("a b"), r#""a b""#);
+}
+
+#[test]
+fn doctor_names_the_transcript_checks_a_lower_bound_run_misses() {
+    let mut d = DoctorReport {
+        completeness_gaps: vec![],
+        lower_bound_runs: vec![],
+        open_runs: vec![],
+        unresolved_commits: vec![],
+        missing_rework_rounds: vec![],
+        unregistered_models: vec![],
+        registry_version: agent_run_registry::VERSION.to_owned(),
+        pricelist_version: None,
+        unpriced_models: vec![],
+        unpriced_missing_timestamp_requests: 0,
+        unpriced_before_pricelist_requests: 0,
+        unpriced_missing_rate_requests: 0,
+        unpriced_missing_rates: vec![],
+        unpriced_incomplete_usage_requests: 0,
+        art_pin: None,
+    };
+    // A complete doctor shows no section.
+    assert!(!text(false).doctor(&d).contains("Transcript checks"));
+    d.lower_bound_runs.push(CompletenessGap {
+        run_id: "run_a".into(),
+        task_ids: vec![],
+        completeness: "partial".into(),
+        gap_reason: Some("transcript_unrecorded_calls".into()),
+        coverage_checks: vec!["compaction_unmatched".into(), "subagent_unproven".into()],
+    });
+    let compact = text(false).doctor(&d);
+    assert!(
+        compact.contains("id=run_a missing=compaction_unmatched,subagent_unproven group=1"),
+        "{compact}"
+    );
+    // Checks count as no item.
+    assert!(
+        compact.contains("items=0 coverage=0 lower_bound=1"),
+        "{compact}"
+    );
+    let pretty = text(true).doctor(&d);
+    assert!(pretty.contains("TRANSCRIPT CHECKS"), "{pretty}");
+    assert!(pretty.contains("compaction_unmatched,subagent_unproven"));
+    let zh = Text::new(true, crate::Lang::Zh).doctor(&d);
+    assert!(zh.contains("转录核对"), "{zh}");
 }
 
 #[test]

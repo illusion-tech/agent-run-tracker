@@ -172,7 +172,8 @@ summing that input once per identity. For both sources the writer skips a
 replay in the same Run and rejects the same identity in another Run with
 `record_owned_by_other_run`. Missing calls can add usage, so
 `transcript_unrecorded_calls` and `otel_delivery_unconfirmed` still leave
-exact totals and the full request count unknown.
+exact totals and the full request count unknown; a transcript Run drops the
+first once its coverage proofs pass every check (section 3.6).
 
 All ten generated parent/child cases now match the independently computed
 lower bounds, with no overlap warning. The regression requires equality
@@ -482,10 +483,16 @@ definition is the same for every source. What each source's records prove:
   every main-loop, subagent and compaction request that OTel reports in
   the transcript files and only auxiliary calls outside them. The matched
   requests had the same usage, except two precomputed compactions whose
-  usage was not compared. Each import writes a coverage
-  proof of its selection and of what it published
-  ([coverage proof](sources/claude_code_transcript.md#coverage-proof)), for
-  reports to decide whether a Run's transcript holds every Agent work call.
+  usage was not compared. Each import writes a coverage proof of its
+  selection and of what it published. A Run whose proofs show every
+  selection proven whole, every transcript request of the Run listed by a
+  proof, no unanswered attempt, no launch still running, every launch of
+  a subagent ended at a reply imported from its whole file, every
+  compaction call they saw imported and every boundary matched, on a
+  verified entry point, has no source gap
+  ([report rule](sources/claude_code_transcript.md#report-rule)).
+  Otherwise it keeps `transcript_unrecorded_calls`, as every Run imported
+  before proofs existed does.
 - **Claude Code OTel logs.** Every `api_request` is imported, auxiliary
   calls included, since `query_source` is not mapped, and nothing proves
   that every event arrived (`otel_delivery_unconfirmed`): no Run of the

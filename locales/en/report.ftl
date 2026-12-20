@@ -14,6 +14,7 @@ label-coverage-gaps = Coverage gaps
 label-lower-bound-only = Lower bound only
 label-open-runs = Runs without an end
 label-open = Runs without an end
+label-transcript-checks = Transcript checks
 label-unresolved-commits = Unresolved commits
 label-missing-rework-rounds = Missing rework rounds
 label-commits = Commits
