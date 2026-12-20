@@ -137,8 +137,8 @@ It imports each range again with `--finalize` and ends the Run as
 `complete` when nothing stays pending or lacks a terminal record. On
 `finalize_unstable`, retry once the session has stopped writing. On
 `finalize_incomplete`, retry later, or add `--allow-partial` to end the Run
-as `partial` with `missing_response_records`. Do not end a deferred Run
-with `art run end` as complete; ART refuses it. `art run deferred` lists
+as `partial` with `missing_response_records`. Do not import into a
+deferred Run or end it with `art run end` as complete; ART refuses both. `art run deferred` lists
 the Runs still waiting; `finalize` does not publish.
 
 For an unsupported export, keep the run and any real commit links.

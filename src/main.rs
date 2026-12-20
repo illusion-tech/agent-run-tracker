@@ -45,6 +45,8 @@ use agent_run_tracker::config::{
     resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::copilot::COPILOT_SESSION;
+use agent_run_tracker::deferred;
+use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::git_sync::{
     ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported,
     map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
@@ -83,10 +85,6 @@ struct GlobalOpts {
     repo: Option<String>,
     json: bool,
     quiet: bool,
-    /// Whether an import prints its notices on stderr. A command that
-    /// imports for itself and reports what the import found turns them off
-    /// under `--json`, so its stderr stays one JSON error.
-    notices: bool,
 }
 
 impl GlobalOpts {
@@ -1364,7 +1362,6 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         repo: cli.repo,
         json: cli.json,
         quiet: cli.quiet,
-        notices: true,
     };
 
     match cli.command {
@@ -1980,7 +1977,7 @@ fn handle_run(
                 ));
             }
             if let Some(id) = run {
-                run_end::explicit(cwd, cfg, cli, id, year_month, outcome, false)
+                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)
             } else {
                 run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
             }
@@ -2042,7 +2039,7 @@ fn handle_run(
         ),
 
         RunCommand::Finalize { run, allow_partial } => {
-            run_defer::finalize(cwd, cfg, cli, &run, allow_partial)
+            run_defer::finalize(cwd, cli, &run, allow_partial)
         }
 
         RunCommand::Deferred => run_defer::list(cwd, cli),
@@ -2431,13 +2428,6 @@ struct Selection {
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     finalize: bool,
-    /// Write nothing when the file changes after the import read it
-    /// (`art run finalize`).
-    stable_only: bool,
-    /// Write nothing when the reader leaves units pending, or publishes some
-    /// only because of `finalize`, without a terminal record
-    /// (`art run finalize` without `--allow-partial`).
-    clean_only: bool,
 }
 
 impl Selection {
@@ -2568,6 +2558,8 @@ struct SourceOutput {
     copilot_parsed: Option<copilot_otel::Parsed>,
     /// SHA-256 of the content read, for a reader that reports pending units.
     content_digest: Option<String>,
+    /// The length in bytes of that content.
+    content_len: Option<u64>,
 }
 
 impl CliAdapterKind {
@@ -2649,6 +2641,7 @@ fn read_source(
                 events: parsed.events,
                 pending: Some(parsed.pending),
                 content_digest: Some(content_digest(&text)),
+                content_len: Some(text.len() as u64),
                 ..SourceOutput::default()
             })
         }
@@ -2672,6 +2665,7 @@ fn read_source(
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
                 content_digest: Some(content_digest(&text)),
+                content_len: Some(text.len() as u64),
                 ..SourceOutput::default()
             })
         }
@@ -2814,24 +2808,7 @@ fn ingest_log(
     cfg: &UserConfig,
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
-    ingest_log_inner(log, target, session, None, cwd, cfg, cli).map(drop)
-}
-
-/// What one import wrote and left pending, for a caller that imports on
-/// behalf of another command (`art run finalize`).
-#[derive(Debug)]
-struct ImportSummary {
-    written: usize,
-    skipped: usize,
-    /// The pending requests and tools of a reader that reports them.
-    pending: Option<(usize, usize)>,
-    /// Units that only `finalize` published, without a terminal record.
-    forced: usize,
-    /// Whether the file changed after the import read it.
-    moved: bool,
-    /// Whether the import wrote nothing because it was not clean
-    /// (`Selection::clean_only`).
-    held: bool,
+    ingest_log_inner(log, target, session, None, cwd, cfg, cli)
 }
 
 /// Import one log, optionally from a prepared snapshot instead of the file.
@@ -2846,7 +2823,7 @@ fn ingest_log_inner(
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
-) -> Result<ImportSummary, CliError> {
+) -> Result<(), CliError> {
     let name = log.adapter.name();
     let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
     let run_id = &target.id;
@@ -2867,6 +2844,7 @@ fn ingest_log_inner(
         copilot_parsed,
         preview: _,
         content_digest,
+        content_len,
     } = read_source(
         &log,
         run_id,
@@ -2883,33 +2861,29 @@ fn ingest_log_inner(
     // collection of an ended Run keeps no local record. Content prepared by
     // the caller cannot be checked against the file again, so it records
     // nothing.
-    let evidence = match (&pending, &content_digest, snapshot) {
-        (Some(_), Some(digest), None) => agent_run_tracker::config::current_git_dir(cwd)
+    let evidence = match (&pending, &content_digest, content_len, snapshot) {
+        (Some(_), Some(digest), Some(len), None) => agent_run_tracker::config::current_git_dir(cwd)
             .ok()
-            .map(|dir| (dir, pending_selection(name, &log), digest.clone())),
+            .map(|dir| (dir, pending_selection(name, &log), (digest.clone(), len))),
         _ => None,
     };
-    let counts = pending
-        .as_ref()
-        .map(|pending| (pending.pending_requests, pending.pending_tools));
-    let forced = pending.as_ref().map_or(0, |pending| pending.forced);
-    if log.selection.clean_only
-        && (forced > 0 || counts.is_some_and(|(requests, tools)| requests + tools > 0))
-    {
-        return Ok(ImportSummary {
-            written: 0,
-            skipped: 0,
-            pending: counts,
-            forced,
-            moved: false,
-            held: true,
-        });
-    }
+    // A deferred Run takes records only from `art run finalize`, which
+    // imports up to the cutoff the deferral fixed.
+    let common = agent_run_tracker::config::current_git_dir(cwd)
+        .ok()
+        .and_then(|dir| common_git_dir(&dir).ok());
     let ended = std::cell::Cell::new(false);
     let mark = std::cell::Cell::new(None);
     let moved = std::cell::Cell::new(false);
-    let committed = target.append_with(
+    let stats = target.append_with(
         |txn| {
+            if let Some(common) = &common
+                && deferred::exists(common, run_id).map_err(CliError::Validation)?
+            {
+                return Err(CliError::Validation(format!(
+                    "Run `{run_id}` 已推迟收尾，只能由 art run finalize 导入 (deferred_run_import)"
+                )));
+            }
             ended.set(run_has_ended(txn.contents()));
             if log.adapter == CliAdapterKind::CopilotOtel
                 && let Some(anchor) = events
@@ -2956,22 +2930,10 @@ fn ingest_log_inner(
             Ok(Cow::Owned(events))
         },
         || {
-            if log.selection.stable_only {
-                let current = fs::read(log.file)
-                    .map(|bytes| bytes_digest(&bytes))
-                    .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))?;
-                if content_digest.as_deref() != Some(current.as_str()) {
-                    moved.set(true);
-                    return Err(format!(
-                        "{} 在读取后有变化，本批次未写入",
-                        log.file.display()
-                    ));
-                }
-            }
             if should_persist_producer {
                 persist_producer_id(run_id, name, log.file, &effective_producer_id)?;
             }
-            if let Some((dir, selection, digest)) = &evidence
+            if let Some((dir, selection, (digest, len))) = &evidence
                 && !ended.get()
             {
                 // The file was read before the lock: an import that read
@@ -2985,7 +2947,7 @@ fn ingest_log_inner(
                         dir,
                         run_id,
                         selection,
-                        digest,
+                        (digest, *len),
                         &effective_producer_id,
                     )?));
                 } else {
@@ -2993,7 +2955,7 @@ fn ingest_log_inner(
                         dir,
                         run_id,
                         selection,
-                        (digest, &current),
+                        ((digest, *len), &current),
                         &effective_producer_id,
                     )?;
                     moved.set(true);
@@ -3015,27 +2977,12 @@ fn ingest_log_inner(
                         pending.tail_only,
                     ),
                 )
-                && cli.notices
             {
                 eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
             }
         },
-    );
-    let stats = match committed {
-        Ok(stats) => stats,
-        Err(_) if moved.get() && log.selection.stable_only => {
-            return Ok(ImportSummary {
-                written: 0,
-                skipped: 0,
-                pending: counts,
-                forced,
-                moved: true,
-                held: false,
-            });
-        }
-        Err(err) => return Err(err),
-    };
-    if moved.get() && cli.notices {
+    )?;
+    if moved.get() {
         eprintln!("{}", cli.lang.text("pending-moved"));
     }
     if cli.json {
@@ -3102,14 +3049,7 @@ fn ingest_log_inner(
             print_otel_diagnostics(cli.lang, diagnostics);
         }
     }
-    Ok(ImportSummary {
-        written: stats.written,
-        skipped: stats.skipped_duplicates,
-        pending: counts,
-        forced,
-        moved: moved.get(),
-        held: false,
-    })
+    Ok(())
 }
 
 fn reconcile_copilot_session(
@@ -3689,8 +3629,7 @@ fn watch_copilot_otel(
                 cwd,
                 cfg,
                 cli,
-            )
-            .map(drop)?;
+            )?;
         }
 
         // Map every still-pending offset back to the generation that holds it
@@ -4223,7 +4162,6 @@ fn handle_ingest(
                     since_ms,
                     until_ms,
                     finalize,
-                    ..Selection::default()
                 },
             };
             let SourceOutput {
@@ -4239,6 +4177,7 @@ fn handle_ingest(
                 copilot_session,
                 copilot_parsed: _,
                 content_digest: _,
+                content_len: _,
             } = read_source(
                 &log,
                 &run,

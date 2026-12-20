@@ -93,6 +93,13 @@ impl Lang {
                 run = fields.next()?,
                 n = fields.next()?
             ),
+            "deferred_run_outside_cutoff" => msg!(
+                self,
+                "deferred-run-outside-cutoff",
+                run = fields.next()?,
+                until = fields.next()?
+            ),
+            "deferred_run_import" => msg!(self, "deferred-run-import", run = fields.next()?),
             "deferred_record_conflict" => {
                 msg!(self, "deferred-record-conflict", run = fields.next()?)
             }

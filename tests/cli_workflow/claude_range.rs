@@ -1132,8 +1132,8 @@ fn run_end_yields_to_finalize() {
 }
 
 /// A unit that only `--finalize` would publish, without a terminal record,
-/// proves no complete Run: finalize writes nothing for its range and leaves
-/// the Run open unless told to end it as partial.
+/// proves no complete Run: finalize writes nothing and leaves the Run open
+/// unless told to end it as partial.
 #[test]
 fn finalize_writes_no_unterminated_unit_by_default() {
     let cli = Cli::new();
@@ -1146,20 +1146,15 @@ fn finalize_writes_no_unterminated_unit_by_default() {
     let held = cli.art(&["run", "finalize", "--run", &run]);
     refused(&held, "finalize_incomplete");
     let error = error_of(&held);
-    assert_eq!(
-        (
-            &error["imports"][0]["unterminated"],
-            &error["imports"][0]["held"]
-        ),
-        (&json!(1), &json!(true))
-    );
+    assert_eq!(error["imports"][0]["unterminated"], json!(1));
+    assert_eq!(error["imports"][0].get("events_written"), None);
     assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
     let closed = cli.json(&["run", "finalize", "--run", &run, "--allow-partial"]);
     assert_eq!(
         (&closed["completeness"], &closed["gap_reason"]),
         (&json!("partial"), &json!("missing_response_records"))
     );
-    assert_eq!(closed["imports"][0]["held"], json!(false));
+    assert!(closed["imports"][0]["events_written"].as_u64().unwrap() > 0);
 }
 
 /// finalize imports only the source the Run was deferred with, grown or
@@ -1230,4 +1225,190 @@ fn an_interrupted_deferral_is_completed_not_replaced() {
     );
     assert_eq!(cli.json(&["run", "status"])["active"], Value::Null);
     assert!(!pending.exists());
+}
+
+/// defer binds each range to the content its import read: a file replaced
+/// before the deferral is refused, a file that only grew is accepted.
+#[test]
+fn defer_binds_the_content_the_import_read() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let mut lines = unanswered();
+    let file = cli.write(&lines);
+    cli.ingest(&file, None);
+    // Another session's transcript takes the path before the deferral.
+    cli.write(&[
+        api("X-req", "2026-12-08T09:59:58.000Z"),
+        reply("X", "X-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        progress("2026-12-08T10:00:02.000Z"),
+    ]);
+    refused(&cli.defer(&[]), "deferred_source_changed");
+    assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], json!(run));
+    assert!(!cli.deferred_record(&run).exists());
+    // The source the import read, grown since, is accepted.
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    cli.write(&lines);
+    let deferred = cli.defer(&[]);
+    assert!(deferred.status.success(), "{deferred:?}");
+}
+
+/// After the deferral only finalize imports into the Run: an explicit
+/// import is refused, so nothing past the cutoff enters it this way, and
+/// finalize still takes the late answer of a request started before it.
+#[test]
+fn a_deferred_run_takes_imports_only_from_finalize() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = unanswered();
+    let file = cli.write(&lines);
+    cli.ingest(&file, None);
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    lines.extend([
+        reply("B", "B-req", "2026-12-08T10:00:03.000Z"),
+        progress("2026-12-08T10:00:03.500Z"),
+        api("C-req", "2026-12-08T10:00:04.000Z"),
+        reply("C", "C-req", "2026-12-08T10:00:05.000Z"),
+        progress("2026-12-08T10:00:06.000Z"),
+    ]);
+    cli.write(&lines);
+    refused(
+        &cli.art(&[
+            "ingest",
+            "claude-code",
+            "--file",
+            &file,
+            "--run",
+            &run,
+            "--year-month",
+            "2026-12",
+        ]),
+        "deferred_run_import",
+    );
+    assert_eq!(Cli::requests_in(&run_file), 1);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    // A and B, started before the cutoff; not C.
+    assert_eq!(Cli::requests_in(&run_file), 2);
+}
+
+/// What another repository wrote into a deferred Run is checked before the
+/// end: usage past the cutoff leaves the Run open and nothing written.
+#[test]
+fn finalize_refuses_a_run_written_past_its_cutoff() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = unanswered();
+    let file = cli.write(&lines);
+    cli.ingest(&file, None);
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    lines.extend([
+        reply("B", "B-req", "2026-12-08T10:00:03.000Z"),
+        progress("2026-12-08T10:00:03.500Z"),
+        api("C-req", "2026-12-08T10:00:04.000Z"),
+        reply("C", "C-req", "2026-12-08T10:00:05.000Z"),
+        progress("2026-12-08T10:00:06.000Z"),
+    ]);
+    cli.write(&lines);
+    // A clone of the repository sees no deferred record.
+    let other = temp_dir("claude-range-defer-clone");
+    init_empty_repo(&other);
+    let data = cli.root.join("data");
+    let imported = run_art(
+        &other,
+        &cli.root.join("config.json"),
+        &[
+            "--data-repo",
+            data.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--json",
+            "ingest",
+            "claude-code",
+            "--file",
+            &file,
+            "--run",
+            &run,
+            "--year-month",
+            "2026-12",
+        ],
+    );
+    assert!(imported.status.success(), "{imported:?}");
+    let before = fs::read_to_string(&run_file).unwrap();
+    refused(
+        &cli.art(&["run", "finalize", "--run", &run]),
+        "deferred_run_outside_cutoff",
+    );
+    assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
+    assert!(cli.deferred_record(&run).exists());
+    let _ = fs::remove_dir_all(&other);
+}
+
+/// A tool belongs to the range of its request: a cutoff after the request's
+/// start but before the tool's keeps both, and the Run closes as complete.
+#[test]
+fn a_tool_is_placed_at_its_request() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        tool_reply("A", "A-req", "2026-12-08T10:00:00.000Z", "t1"),
+        tool_result("t1", "2026-12-08T10:00:01.000Z"),
+        progress("2026-12-08T10:00:02.000Z"),
+    ]);
+    cli.ingest(&file, None);
+    let between = (T - 1_000).to_string();
+    let deferred = cli.defer(&["--until-ms", &between]);
+    assert!(deferred.status.success(), "{deferred:?}");
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+}
+
+/// finalize commits every range and the end together or nothing: a range
+/// that is not clean keeps the late records of a clean one out too, and
+/// `--allow-partial` writes both with the end.
+#[test]
+fn finalize_writes_all_ranges_or_none() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut first = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ];
+    let file = cli.write(&first);
+    cli.ingest(&file, None);
+    let second = cli.root.join("second.jsonl");
+    let other_session = |line: String| line.replace(r#""sessionId":"S""#, r#""sessionId":"S2""#);
+    fs::write(
+        &second,
+        [
+            api("D-req", "2026-12-08T10:00:01.000Z"),
+            reply("D", "D-req", "2026-12-08T10:00:01.500Z"),
+            progress("2026-12-08T10:00:01.800Z"),
+            api("E-req", "2026-12-08T10:00:02.000Z"),
+        ]
+        .into_iter()
+        .map(|line| format!("{}\n", other_session(line)))
+        .collect::<String>(),
+    )
+    .unwrap();
+    cli.ingest(second.to_str().unwrap(), None);
+    assert!(cli.defer(&[]).status.success());
+    // The first session answers B; the second never answers E.
+    first.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    cli.write(&first);
+    let before = fs::read_to_string(&run_file).unwrap();
+    let out = cli.art(&["run", "finalize", "--run", &run]);
+    refused(&out, "finalize_incomplete");
+    assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
+    let closed = cli.json(&["run", "finalize", "--run", &run, "--allow-partial"]);
+    assert_eq!(closed["completeness"], json!("partial"));
+    let end = fs::read_to_string(&run_file).unwrap();
+    assert!(end.contains(r#""event_type":"run_ended""#));
+    // A, B and D, and the unanswered E as an incomplete attempt.
+    assert_eq!(Cli::requests_in(&run_file), 4);
 }
