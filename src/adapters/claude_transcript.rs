@@ -129,6 +129,11 @@ pub struct Parsed {
     pub preview: super::preview::Evidence,
     pub events: Vec<EventEnvelope>,
     pub pending: Pending,
+    /// Where the range selected each selected request, by its `request_id`
+    /// in the Run: its `api-request`, else the earliest record of its
+    /// message. A request without an `api-request` record has no
+    /// `started_at_ms`, so this is the only place its start is kept.
+    pub starts: HashMap<String, i64>,
 }
 
 /// Whether a record has the transcript envelope: a `user` or `assistant`
@@ -677,10 +682,18 @@ pub fn parse_with_filter(
         a.0.cmp(&b.0)
             .then_with(|| a.1.ingest_event_id.cmp(&b.1.ingest_event_id))
     });
+    let starts = selected
+        .iter()
+        .filter_map(|(id, start)| {
+            let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message((*id).to_owned()));
+            Some((key.entity(run_id), (*start)?))
+        })
+        .collect();
     Ok(Parsed {
         preview,
         events: out.into_iter().map(|(_, event)| event).collect(),
         pending,
+        starts,
     })
 }
 

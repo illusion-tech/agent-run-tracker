@@ -1426,6 +1426,72 @@ fn a_tool_is_placed_at_its_request() {
     assert_eq!(closed["completeness"], json!("complete"));
 }
 
+/// A request without its `api-request` record starts at the first record of
+/// its message, as the transcript selects it, not at its end: a cutoff
+/// between the two keeps it in the Run.
+#[test]
+fn a_request_without_its_api_request_is_placed_at_its_first_record() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let block = |uuid: &str, time: &str, stop: Value| {
+        let mut r: Value = serde_json::from_str(&reply("A", "A-req", time)).unwrap();
+        r["uuid"] = json!(uuid);
+        r["message"]["stop_reason"] = stop;
+        r.to_string()
+    };
+    let file = cli.write(&[
+        block("A-a1", "2026-12-08T09:59:59.000Z", Value::Null),
+        block("A-a2", "2026-12-08T10:00:01.000Z", json!("end_turn")),
+        progress("2026-12-08T10:00:02.000Z"),
+    ]);
+    cli.ingest(&file, None);
+    assert_eq!(Cli::requests_in(&run_file), 1);
+    let cutoff = T.to_string();
+    let deferred = cli.defer(&["--until-ms", &cutoff]);
+    assert!(deferred.status.success(), "{deferred:?}");
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    assert_eq!(Cli::requests_in(&run_file), 1);
+}
+
+/// An ended Run takes imports again, even while a deferred record of it is
+/// left here, as when it was ended from a clone that cannot see the record.
+#[test]
+fn an_ended_run_takes_imports_despite_a_left_record() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let file = cli.write(&unanswered());
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    let record = fs::read(cli.deferred_record(&run)).unwrap();
+    cli.json(&[
+        "run",
+        "end",
+        "--status",
+        "succeeded",
+        "--run",
+        &run,
+        "--year-month",
+        "2026-12",
+        "--completeness",
+        "partial",
+        "--gap-reason",
+        "missing_response_records",
+    ]);
+    fs::write(cli.deferred_record(&run), record).unwrap();
+    cli.json(&[
+        "ingest",
+        "claude-code",
+        "--file",
+        &file,
+        "--run",
+        &run,
+        "--year-month",
+        "2026-12",
+    ]);
+    assert!(!cli.pending_record(&run).exists());
+}
+
 /// finalize commits every range and the end together or nothing: a range
 /// that is not clean keeps the late records of a clean one out too, and
 /// `--allow-partial` writes both with the end.
