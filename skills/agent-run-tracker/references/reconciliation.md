@@ -169,7 +169,9 @@ Check the exit code before parsing stdout. Even on exit 0 inspect
 `completeness_gaps`, `unresolved_commits`, `missing_rework_rounds` and
 `unregistered_models` in the doctor report. `lower_bound_runs` lists Runs
 whose totals are lower bounds and need no action, such as every Claude Code
-transcript Run. A second query reads the
+transcript Run. `open_runs` lists Runs that started more than a day ago and
+never ended, such as a deferred Run nobody closed; close it with
+`art run finalize --run <RUN_ID>` where its deferred record is, or end it. A second query reads the
 current files again. For a single snapshot keep the initial JSON.
 
 Only if a persistent index is needed, rebuild at an approved disposable path.

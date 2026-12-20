@@ -10,6 +10,7 @@ pub mod copilot;
 pub mod counter;
 mod coverage;
 pub mod dedup;
+pub mod deferred;
 pub mod fs_atomic;
 pub mod git_dir;
 pub mod git_sync;

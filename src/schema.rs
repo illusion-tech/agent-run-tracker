@@ -581,6 +581,12 @@ impl EventPayload {
 }
 
 impl EventEnvelope {
+    /// The source that wrote this record, such as `claude_code_transcript`
+    /// or `art_cli`, for a record that names one.
+    pub fn source(&self) -> Option<&str> {
+        Some(self.payload.provenance()?.source.as_str())
+    }
+
     /// The upstream source anchor this record names, if any.
     pub fn source_anchor(&self) -> Option<&str> {
         self.payload.provenance()?.source_anchor.as_deref()

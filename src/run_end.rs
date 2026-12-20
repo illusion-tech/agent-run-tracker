@@ -7,6 +7,8 @@ use std::path::Path;
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, current_git_dir, load_active_run,
 };
+use agent_run_tracker::deferred;
+use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::validate_year_month;
 use agent_run_tracker::pending_state;
@@ -217,7 +219,8 @@ pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(),
 
 /// Write or verify the end of a Run under its file lock. `git_dir` is the
 /// worktree whose pending records (`pending_state`) a new end is checked
-/// against; the records of the Run are removed once it has ended.
+/// against; the records of the Run are removed once it has ended, and so is
+/// its deferred record (`deferred`) in the repository of that worktree.
 fn finish(
     cli: &GlobalOpts,
     (root, repo, month): (&Path, &str, &str),
@@ -329,6 +332,13 @@ fn finish(
     }
     if let Some((dir, _lock)) = &records
         && let Err(err) = pending_state::remove(dir, id)
+    {
+        eprintln!("{}", msg!(cli.lang, "notice", notice = err));
+    }
+    // An ended Run waits for no `art run finalize`; one that holds its
+    // record's lock removes the record itself as well.
+    if let Some(dir) = git_dir
+        && let Err(err) = common_git_dir(dir).and_then(|common| deferred::remove(&common, id))
     {
         eprintln!("{}", msg!(cli.lang, "notice", notice = err));
     }

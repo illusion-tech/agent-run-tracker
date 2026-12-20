@@ -306,6 +306,19 @@ bounds of [Range import](ranges.md). Preview and import apply them alike.
   `art report doctor` and the summary count the Run apart from the gaps,
   as one that misses nothing but lower bounds. A pending unit in the
   middle of a file, or a range that stops before a later unit, is no tail.
+- **Ending after the session stops**: instead of ending in the session, a
+  Run can defer its end with `art run defer`, which closes each recorded
+  range at that moment. Once the session has stopped writing, `art run
+  finalize` imports each range again with `--finalize`: the request that
+  ran the deferral has its response by then, so the range leaves nothing
+  pending and the Run ends as `complete` ([`art run
+  defer`](../cli-design.md)). Its totals remain lower bounds
+  (`transcript_unrecorded_calls`). Defer when something will run
+  `finalize` after the session, such as a hook at the end of the session
+  or the next session in the repository; end in the session, with
+  `uncollected_tail`, when nothing will, when the transcript will not be
+  readable on this machine later, or when the records must be published
+  at once.
 - **Subagent, compaction and derived files**: apply the bounds separately to
   each file. A session derived from another copies its parent's records, and a
   continued session carries the previous session's tail, with their native

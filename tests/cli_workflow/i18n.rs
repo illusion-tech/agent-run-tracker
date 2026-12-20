@@ -157,8 +157,18 @@ fn protected_errors_remain_redacted() {
     }
 }
 
+/// Subcommands added after v0.7.0, each placed after the line it follows.
+const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[(
+    "run",
+    "  end          ",
+    "  defer        推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
+  finalize     按待收尾记录以 --finalize 重新导入各文件与区间，再结束 Run。
+  deferred     列出本仓库的待收尾记录。",
+)];
+
 // Captured from v0.7.0 (aeb3a9a) with `art --json <group>`. Only the
-// executable name in Usage varies between Windows and Unix. Comparing the
+// executable name in Usage varies between Windows and Unix, and the
+// subcommands added since (`ADDED_SINCE_V070`) join the list. Comparing the
 // current locales to each other would miss a shared loss of help text.
 #[test]
 fn missing_subcommand_json_matches_v070() {
@@ -177,9 +187,14 @@ fn missing_subcommand_json_matches_v070() {
             include_str!("../fixtures/cli-v0.7.0/registry.txt"),
         ),
     ] {
-        let message = baseline
+        let mut message = baseline
             .replace("\r\n", "\n")
             .replace("Usage: art ", &format!("Usage: {bin} "));
+        for (_, after, added) in ADDED_SINCE_V070.iter().filter(|(g, ..)| *g == group) {
+            let start = message.find(after).unwrap();
+            let end = start + message[start..].find('\n').unwrap() + 1;
+            message.insert_str(end, &format!("{added}\n"));
+        }
         let expected = serde_json::json!({"ok":false,"kind":"validation","error":message});
         let expected = format!("{expected}\n");
         for lang in ["en", "zh-CN"] {

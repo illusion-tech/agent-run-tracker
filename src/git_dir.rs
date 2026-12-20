@@ -311,6 +311,17 @@ fn linked(file: &Path) -> Result<PathBuf, String> {
     Ok(base.join(git_path(target).map_err(read_error)?))
 }
 
+/// The common directory of the repository that `git_dir` belongs to: the
+/// Git directory itself, or the one its `commondir` file names, shared by
+/// every worktree of the repository.
+///
+/// # Errors
+/// Returns a `commondir` file that cannot be read.
+pub fn common_git_dir(git_dir: &Path) -> Result<PathBuf, String> {
+    common_dir(git_dir)
+        .map_err(|err| format!("读取 {} 的 commondir 失败: {err}", git_dir.display()))
+}
+
 /// Shared refs live in the Git directory itself unless commondir names another.
 fn common_dir(git_dir: &Path) -> io::Result<PathBuf> {
     match git_file_value(&git_dir.join("commondir")) {

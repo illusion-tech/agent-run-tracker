@@ -1108,6 +1108,23 @@ metadata, for example by setting a change time through the native NT
 interface. JSONL stays the sole source of truth: `art validate` always
 checks the whole data repo without the catalog.
 
+**Git directory state.** The business repository's Git directories hold
+the local state of open Runs. Like the data repo's `.art/`, nothing in them
+is published, and each file holds local paths.
+
+- `<git-dir>/art/active-run.json` is the worktree's active pointer. Each
+  worktree has its own, so a Run is ended where it started.
+- `<git-dir>/art/pending/<RUN_ID>.json` records, per reader, file and range,
+  what the last import into an open Run left pending, for `art run end` to
+  check a declared end against. It belongs to the worktree that imported
+  and goes when the worktree is removed.
+- `<git-common-dir>/art/deferred/<RUN_ID>.json` is the deferred record of a
+  Run whose end waits until its session stops (`art run defer`). It lives
+  in the common directory, so every worktree of the repository reads it
+  and it outlives the worktree that wrote it; `art run finalize` imports
+  the recorded ranges again and ends the Run. Each record has its own lock,
+  so one Run is closed by one process at a time.
+
 ### 6.9 Multi-source Merge
 
 Some harnesses expose the same session through several readers: an OTel trace

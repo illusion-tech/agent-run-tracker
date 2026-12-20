@@ -199,6 +199,24 @@ fn folded_run_keeps_its_unique_gap_in_both_text_reports() {
     assert!(!c.contains("status=succeeded") && !p.contains("succeeded / partial"));
 }
 
+/// A Run that started more than a day ago and never ended is a doctor item.
+#[test]
+fn a_run_without_an_end_is_a_doctor_item() {
+    let d = fixture();
+    put(&d, IMPL, &sample(IMPL));
+    let open: String = sample(REVIEW)
+        .lines()
+        .filter(|line| !line.contains(r#""event_type":"run_ended""#))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    put(&d, REVIEW, &open);
+    let (j, c, p) = views(&d, "doctor");
+    assert_eq!(j["open_runs"][0]["run_id"], json!(REVIEW));
+    assert!(c.contains("open=1"), "{c}");
+    assert!(c.contains(&format!("id={REVIEW} tasks=")), "{c}");
+    assert!(p.contains(REVIEW), "{p}");
+}
+
 #[test]
 fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
     let d = fixture();
@@ -238,7 +256,7 @@ fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
     }
     let (j, c, p) = views(&d, "doctor");
     assert_eq!(j["completeness_gaps"].as_array().unwrap().len(), 99);
-    assert!(c.contains("items=100 coverage=99 lower_bound=0 unresolved=1"));
+    assert!(c.contains("items=100 coverage=99 lower_bound=0 open=0 unresolved=1"));
     for text in [&c, &p] {
         assert!(text.contains(rare) && text.contains(IMPL));
         assert!(text.contains("2/99") && text.contains("--json"));

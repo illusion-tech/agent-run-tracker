@@ -49,6 +49,44 @@ impl Lang {
             }
             "run_without_work_item" => self.text("missing-work-item"),
             "uncollected_tail_not_partial" => self.text("uncollected-tail-not-partial"),
+            "deferred_uncollected_tail" => self.text("deferred-uncollected-tail"),
+            "deferred_run_ended" => msg!(self, "deferred-run-ended", run = fields.next()?),
+            "deferred_unsupported_source" => msg!(
+                self,
+                "deferred-unsupported-source",
+                run = fields.next()?,
+                source = fields.next()?
+            ),
+            "deferred_without_imports" => {
+                msg!(self, "deferred-without-imports", run = fields.next()?)
+            }
+            "deferred_until_before_since" => msg!(
+                self,
+                "deferred-until-before-since",
+                until = fields.next()?,
+                since = fields.next()?
+            ),
+            "deferred_record_invalid" => msg!(
+                self,
+                "deferred-record-invalid",
+                run = fields.next()?,
+                reason = fields.next()?
+            ),
+            "deferred_record_missing" => {
+                msg!(self, "deferred-record-missing", run = fields.next()?)
+            }
+            "deferred_repo_mismatch" => msg!(
+                self,
+                "deferred-repo-mismatch",
+                repo = fields.next()?,
+                recorded = fields.next()?
+            ),
+            "finalize_incomplete" => msg!(
+                self,
+                "finalize-incomplete",
+                run = fields.next()?,
+                n = fields.next()?
+            ),
             "uncollected_tail_unrecorded" => {
                 msg!(self, "uncollected-tail-unrecorded", run = fields.next()?)
             }

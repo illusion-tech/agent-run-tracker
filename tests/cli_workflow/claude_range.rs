@@ -709,3 +709,250 @@ fn clearing_an_ended_pointer_removes_the_record() {
     assert!(!cli.pending_record(&run).exists());
     let _ = fs::remove_dir_all(&other);
 }
+
+impl Cli {
+    fn defer(&self, extra: &[&str]) -> std::process::Output {
+        let mut args = vec!["run", "defer", "--status", "succeeded"];
+        args.extend_from_slice(extra);
+        self.art(&args)
+    }
+
+    fn deferred_record(&self, run: &str) -> PathBuf {
+        self.root
+            .join(".git/art/deferred")
+            .join(format!("{run}.json"))
+    }
+
+    fn requests_in(run_file: &Path) -> usize {
+        fs::read_to_string(run_file)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(r#""event_type":"request_completed""#))
+            .count()
+    }
+}
+
+/// A Run that imports its own session defers its end: the record keeps
+/// every range, closed at the moment of deferring, and releases the
+/// pointer; once the session stops, `finalize` imports the ranges again
+/// with `--finalize` and ends the Run as complete.
+#[test]
+fn a_deferred_run_is_closed_once_its_session_stops() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ];
+    let file = cli.write(&lines);
+    let tail = cli.ingest(&file, None);
+    assert_eq!(tail["pending_requests"], json!(1));
+    let until = (T + 2_500).to_string();
+    let deferred = cli.defer(&["--until-ms", &until]);
+    assert!(deferred.status.success(), "{deferred:?}");
+    let out: Value = serde_json::from_slice(&deferred.stdout).unwrap();
+    assert_eq!(
+        (&out["selections"], &out["until_ms"]),
+        (&json!(1), &json!(T + 2_500))
+    );
+    // The pointer is free, the worktree's record moved into the repository's.
+    assert_eq!(cli.json(&["run", "status"])["active"], Value::Null);
+    assert!(!cli.pending_record(&run).exists());
+    assert!(cli.deferred_record(&run).exists());
+    let listed = cli.json(&["run", "deferred"]);
+    assert_eq!(listed["deferred"][0]["run_id"], json!(run));
+    assert_eq!(listed["deferred"][0]["selections"], json!(1));
+    // The worktree takes a new Run while the deferred one waits.
+    let other = cli.json(&[
+        "run",
+        "start",
+        "--task",
+        "gh:illusion-tech/demo#2",
+        "--harness",
+        "anthropic/claude-code/desktop",
+    ]);
+    assert_ne!(other["run_id"], json!(run));
+    // The session answers B and moves on to C after the deferral.
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    lines.push(progress("2026-12-08T10:00:03.500Z"));
+    lines.push(api("C-req", "2026-12-08T10:00:04.000Z"));
+    lines.push(reply("C", "C-req", "2026-12-08T10:00:05.000Z"));
+    cli.write(&lines);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(
+        (&closed["completeness"], &closed["already_ended"]),
+        (&json!("complete"), &json!(false))
+    );
+    assert_eq!(closed["imports"][0]["pending_requests"], json!(0));
+    let end = fs::read_to_string(&run_file).unwrap();
+    assert!(
+        end.contains(r#""event_type":"run_ended""#) && end.contains(r#""completeness":"complete""#)
+    );
+    // A and B belong to the Run; C started after the deferral.
+    assert_eq!(Cli::requests_in(&run_file), 2);
+    assert!(!cli.deferred_record(&run).exists());
+    refused(
+        &cli.art(&["run", "finalize", "--run", &run]),
+        "deferred_record_missing",
+    );
+}
+
+/// `finalize` leaves the Run open when an import fails, unless told to end
+/// it as partial.
+#[test]
+fn finalize_ends_a_run_as_partial_only_when_told() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ]);
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    fs::remove_file(&file).unwrap();
+    refused(
+        &cli.art(&["run", "finalize", "--run", &run]),
+        "finalize_incomplete",
+    );
+    assert!(!fs::read_to_string(&run_file).unwrap().contains("run_ended"));
+    assert!(cli.deferred_record(&run).exists());
+    let closed = cli.json(&["run", "finalize", "--run", &run, "--allow-partial"]);
+    assert_eq!(
+        (&closed["completeness"], &closed["gap_reason"]),
+        (&json!("partial"), &json!("missing_response_records"))
+    );
+    assert!(closed["imports"][0]["error"].is_string());
+    assert!(!cli.deferred_record(&run).exists());
+}
+
+/// What `defer` cannot close later it refuses, and leaves the Run active.
+#[test]
+fn defer_refuses_what_finalize_could_not_close() {
+    let cli = Cli::new();
+    let no_run = cli.defer(&[]);
+    assert_eq!(no_run.status.code(), Some(1), "{no_run:?}");
+    let (run, _) = cli.start();
+    refused(&cli.defer(&[]), "deferred_without_imports");
+    refused(
+        &cli.defer(&["--gap-reason", "uncollected_tail"]),
+        "deferred_uncollected_tail",
+    );
+    let file = cli.write(&[api("A-req", "2026-12-08T09:59:58.000Z")]);
+    let since = T.to_string();
+    cli.json(&[
+        "ingest",
+        "claude-code",
+        "--file",
+        &file,
+        "--since-ms",
+        &since,
+    ]);
+    refused(
+        &cli.defer(&["--until-ms", "1"]),
+        "deferred_until_before_since",
+    );
+    // A Codex log in the Run has no pending record to finalize against.
+    let codex = cli.root.join("codex.jsonl");
+    fs::write(
+        &codex,
+        concat!(
+            r#"{"type":"thread.started","thread_id":"th_1"}"#,
+            "\n",
+            r#"{"timestamp_ms":1796724010000,"type":"turn.completed","model":"openai/gpt-5.4","effort":"medium","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    cli.json(&[
+        "ingest",
+        "codex",
+        "--execution-id",
+        "exec-1",
+        "--file",
+        codex.to_str().unwrap(),
+    ]);
+    refused(&cli.defer(&[]), "deferred_unsupported_source");
+    assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], json!(run));
+    assert!(!cli.deferred_record(&run).exists());
+}
+
+/// A deferred Run that another worktree ended needs no import: `finalize`
+/// removes its record. An end in this repository removes it as well.
+#[test]
+fn an_ended_run_waits_for_no_finalize() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let file = cli.write(&[api("A-req", "2026-12-08T09:59:58.000Z")]);
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    let other = temp_dir("claude-range-defer-other");
+    init_empty_repo(&other);
+    let data = cli.root.join("data");
+    let end = |cwd: &Path| {
+        run_art(
+            cwd,
+            &cli.root.join("config.json"),
+            &[
+                "--data-repo",
+                data.to_str().unwrap(),
+                "--repo",
+                "demo",
+                "--json",
+                "run",
+                "end",
+                "--status",
+                "succeeded",
+                "--completeness",
+                "partial",
+                "--gap-reason",
+                "missing_response_records",
+                "--run",
+                &run,
+                "--year-month",
+                "2026-12",
+            ],
+        )
+    };
+    assert!(end(&other).status.success());
+    assert!(cli.deferred_record(&run).exists());
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["already_ended"], json!(true));
+    assert!(!cli.deferred_record(&run).exists());
+    let _ = fs::remove_dir_all(&other);
+
+    // A second deferred Run ended here directly.
+    let (second, _) = cli.start();
+    let file = cli.write(&[api("B-req", "2026-12-08T10:00:02.000Z")]);
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    assert!(cli.deferred_record(&second).exists());
+    let ended = run_art(
+        &cli.root,
+        &cli.root.join("config.json"),
+        &[
+            "--data-repo",
+            data.to_str().unwrap(),
+            "--repo",
+            "demo",
+            "--json",
+            "run",
+            "end",
+            "--status",
+            "succeeded",
+            "--completeness",
+            "partial",
+            "--gap-reason",
+            "missing_response_records",
+            "--run",
+            &second,
+            "--year-month",
+            "2026-12",
+        ],
+    );
+    assert!(ended.status.success(), "{ended:?}");
+    assert!(!cli.deferred_record(&second).exists());
+}

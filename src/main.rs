@@ -14,6 +14,7 @@ mod inspect;
 mod locate;
 mod registry;
 mod report;
+mod run_defer;
 mod run_end;
 mod run_restore;
 mod version;
@@ -448,6 +449,29 @@ enum RunCommand {
         #[arg(long)]
         year_month: Option<String>,
     },
+
+    /// 推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
+    Defer {
+        #[arg(long, value_enum)]
+        status: CliRunStatus,
+        #[arg(long)]
+        gap_reason: Option<String>,
+        #[arg(long)]
+        known_wait_ms: Option<u64>,
+        #[arg(long)]
+        until_ms: Option<i64>,
+    },
+
+    /// 按待收尾记录以 --finalize 重新导入各文件与区间，再结束 Run。
+    Finalize {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        allow_partial: bool,
+    },
+
+    /// 列出本仓库的待收尾记录。
+    Deferred,
 
     /// 按原身份重建一个已结束的 Run，用于从私有上游日志重新采集 ART 不再读取的旧记录。
     /// 新建 Run 文件并写入给定的 `run_started` 与 `run_ended`，不读写工作树指针；文件已存在时拒绝。
@@ -1996,6 +2020,28 @@ fn handle_run(
             ended_at_ms,
         ),
 
+        RunCommand::Defer {
+            status,
+            gap_reason,
+            known_wait_ms,
+            until_ms,
+        } => run_defer::defer(
+            cwd,
+            cli,
+            run_defer::Plan {
+                status: status.into(),
+                gap_reason,
+                known_wait_ms,
+                until_ms,
+            },
+        ),
+
+        RunCommand::Finalize { run, allow_partial } => {
+            run_defer::finalize(cwd, cfg, cli, &run, allow_partial)
+        }
+
+        RunCommand::Deferred => run_defer::list(cwd, cli),
+
         RunCommand::ClearEnded { run_id } => {
             run_end::active(cwd, cli, run_end::Action::ClearEnded(run_id))
         }
@@ -2468,6 +2514,7 @@ fn pending_selection(adapter: &str, log: &SourceLog<'_>) -> pending_state::Selec
     pending_state::Selection {
         adapter: adapter.to_owned(),
         file: file.to_string_lossy().into_owned(),
+        source_anchor: log.source_anchor.map(str::to_owned),
         since_ms: log.selection.since_ms,
         until_ms: log.selection.until_ms,
     }
@@ -2755,7 +2802,19 @@ fn ingest_log(
     cfg: &UserConfig,
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
-    ingest_log_inner(log, target, session, None, cwd, cfg, cli)
+    ingest_log_inner(log, target, session, None, cwd, cfg, cli).map(drop)
+}
+
+/// What one import wrote and left pending, for a caller that imports on
+/// behalf of another command (`art run finalize`).
+#[derive(Debug)]
+struct ImportSummary {
+    written: usize,
+    skipped: usize,
+    /// The pending requests and tools of a reader that reports them.
+    pending: Option<(usize, usize)>,
+    /// Whether the file changed after the import read it.
+    moved: bool,
 }
 
 /// Import one log, optionally from a prepared snapshot instead of the file.
@@ -2770,7 +2829,7 @@ fn ingest_log_inner(
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
-) -> Result<(), CliError> {
+) -> Result<ImportSummary, CliError> {
     let name = log.adapter.name();
     let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
     let run_id = &target.id;
@@ -2877,9 +2936,21 @@ fn ingest_log_inner(
                     .map(|bytes| bytes_digest(&bytes))
                     .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))?;
                 if current == *digest {
-                    mark.set(Some(pending_state::begin(dir, run_id, selection, digest)?));
+                    mark.set(Some(pending_state::begin(
+                        dir,
+                        run_id,
+                        selection,
+                        digest,
+                        &effective_producer_id,
+                    )?));
                 } else {
-                    pending_state::supersede(dir, run_id, selection, digest, &current)?;
+                    pending_state::supersede(
+                        dir,
+                        run_id,
+                        selection,
+                        (digest, &current),
+                        &effective_producer_id,
+                    )?;
                     moved.set(true);
                 }
             }
@@ -2971,7 +3042,14 @@ fn ingest_log_inner(
             print_otel_diagnostics(cli.lang, diagnostics);
         }
     }
-    Ok(())
+    Ok(ImportSummary {
+        written: stats.written,
+        skipped: stats.skipped_duplicates,
+        pending: pending
+            .as_ref()
+            .map(|pending| (pending.pending_requests, pending.pending_tools)),
+        moved: moved.get(),
+    })
 }
 
 fn reconcile_copilot_session(
@@ -3551,7 +3629,8 @@ fn watch_copilot_otel(
                 cwd,
                 cfg,
                 cli,
-            )?;
+            )
+            .map(drop)?;
         }
 
         // Map every still-pending offset back to the generation that holds it
