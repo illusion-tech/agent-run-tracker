@@ -55,11 +55,17 @@ impl Workspace {
     }
 
     fn art(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.art_env(cwd, &[], args)
+    }
+
+    /// `art` with further environment variables.
+    fn art_env(&self, cwd: &Path, env: &[(&str, &Path)], args: &[&str]) -> Output {
         Command::new(art_bin())
             .current_dir(cwd)
             .env("ART_CONFIG", self.root.join("config.json"))
             .env("ART_LANG", "en")
             .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .envs(env.iter().copied())
             .args(["--json", "--repo", "demo", "--data-repo"])
             .arg(&self.data)
             .args(args)
@@ -103,8 +109,13 @@ impl Workspace {
     }
 
     fn link(&self, cwd: &Path, run: &str, oid: &str) -> Output {
-        self.art(
+        self.link_env(cwd, &[], run, oid)
+    }
+
+    fn link_env(&self, cwd: &Path, env: &[(&str, &Path)], run: &str, oid: &str) -> Output {
+        self.art_env(
             cwd,
+            env,
             &[
                 "run",
                 "link-commit",
@@ -282,6 +293,22 @@ fn abbreviations_expand_only_where_the_run_is_active() {
             &w.link(&other, &run, &foreign[..10]),
             "abbreviated_oid_unconfirmed_repository",
         );
+        // In the Run's worktree, a variable that points Git at objects the
+        // Git directories on disk do not show leaves the checkout
+        // unconfirmed, even one that names the Run's own repository.
+        let objects = other.join(".git/objects");
+        let git_dir = w.work.join(".git");
+        for env in [
+            ("GIT_OBJECT_DIRECTORY", objects.as_path()),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects.as_path()),
+            ("GIT_COMMON_DIR", other.join(".git").as_path()),
+            ("GIT_DIR", git_dir.as_path()),
+        ] {
+            refused(
+                &w.link_env(&w.work, &[env], &run, &foreign[..10]),
+                "abbreviated_oid_unconfirmed_repository",
+            );
+        }
         assert_eq!(fs::read(&file).unwrap(), before, "{format}");
 
         // A linked worktree of the repository where the Run is active.
@@ -333,16 +360,47 @@ fn abbreviations_expand_only_where_the_run_is_active() {
             serde_json::from_slice(&w.link(&w.work, second, &mine[..7]).stdout).unwrap();
         assert_eq!(linked["original_oid"], mine.as_str());
 
-        // Once the Run ends, its own worktree no longer vouches for it.
+        // An explicit end keeps the pointer, which then proves no open
+        // Run, in either worktree; a full OID is still taken.
         let before = fs::read(&file).unwrap();
-        w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+        w.json(
+            &w.work,
+            &[
+                "run",
+                "end",
+                "--run",
+                &run,
+                "--year-month",
+                MONTH,
+                "--status",
+                "succeeded",
+            ],
+        );
+        assert!(w.work.join(".git/art/active-run.json").is_file());
         let ended = fs::read(&file).unwrap();
-        assert!(ended.starts_with(&before));
+        assert!(ended.starts_with(&before) && ended.len() > before.len());
+        for dir in [&w.work, &tree] {
+            refused(
+                &w.link(dir, &run, &mine[..7]),
+                "abbreviated_oid_unconfirmed_repository",
+            );
+        }
+        let out = w.art(&w.work, &["run", "link-commit", "--oid", &mine[..7]]);
+        refused(&out, "abbreviated_oid_unconfirmed_repository");
+        assert_eq!(fs::read(&file).unwrap(), ended, "{format}");
+        let late = w.commit("three.txt", "fix: late");
+        let linked: Value = serde_json::from_slice(&w.link(&w.work, &run, &late).stdout).unwrap();
+        assert_eq!(linked["original_oid"], late.as_str());
+
+        // So does an end that clears it.
+        let file2 = PathBuf::from(started["jsonl_path"].as_str().unwrap());
+        w.json(&tree, &["run", "end", "--status", "succeeded"]);
+        let ended = fs::read(&file2).unwrap();
         refused(
-            &w.link(&w.work, &run, &mine[..7]),
+            &w.link(&w.work, second, &mine[..7]),
             "abbreviated_oid_unconfirmed_repository",
         );
-        assert_eq!(fs::read(&file).unwrap(), ended, "{format}");
+        assert_eq!(fs::read(&file2).unwrap(), ended, "{format}");
         assert_eq!((mine.len(), foreign.len()), (len, len));
     }
 }

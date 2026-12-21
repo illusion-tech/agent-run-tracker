@@ -22,8 +22,11 @@ are described on their GitHub Release pages.
   outside a Git repository or where `git` cannot run
   (`abbreviated_oid_outside_repository`) and in any other repository
   (`abbreviated_oid_unconfirmed_repository`): another clone or a fork of
-  the repository, which shares its history, a Run that has ended, or one
-  active nowhere. Anything other than 4 to 64
+  the repository, which shares its history, a Run that has ended, even
+  where `run end --run` kept its pointer, or one active nowhere, and
+  wherever `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` or
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES` points Git at objects that the Git
+  directories holding the pointers do not show. Anything other than 4 to 64
   hexadecimal digits fails with `invalid_oid`. A refused `--oid` writes
   nothing; the default, `HEAD`, is unchanged.
 - **Recorded abbreviations resolve through PR evidence** (#155). Links
