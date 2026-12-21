@@ -120,16 +120,16 @@ pub fn load_active_run(cwd: &Path) -> Result<Option<ActiveRun>, String> {
     read_active_run(&active_run_path(cwd)?)
 }
 
-/// Whether a worktree of the repository that contains `cwd`, this one or
-/// a linked worktree that shares its Git directory, holds the active
-/// pointer of Run `run_id` of dataset `repo`. Such worktrees read one
-/// object database. A pointer that cannot be read counts as none.
-pub fn run_active_in_repository(cwd: &Path, run_id: &str, repo: &str) -> bool {
+/// The active pointers of Run `run_id` that worktrees of the repository
+/// that contains `cwd` hold, this one or a linked worktree that shares its
+/// Git directory. Such worktrees read one object database. A pointer that
+/// cannot be read counts as none.
+pub fn active_runs_in_repository(cwd: &Path, run_id: &str) -> Vec<ActiveRun> {
     let Ok(git_dir) = current_git_dir(cwd) else {
-        return false;
+        return Vec::new();
     };
     let Ok(common) = crate::git_dir::common_git_dir(&git_dir) else {
-        return false;
+        return Vec::new();
     };
     let linked = fs::read_dir(common.join("worktrees"))
         .into_iter()
@@ -139,12 +139,9 @@ pub fn run_active_in_repository(cwd: &Path, run_id: &str, repo: &str) -> bool {
     [git_dir, common.clone()]
         .into_iter()
         .chain(linked)
-        .any(|dir| {
-            matches!(
-                read_active_run(&dir.join("art").join("active-run.json")),
-                Ok(Some(active)) if active.run_id == run_id && active.repo == repo
-            )
-        })
+        .filter_map(|dir| read_active_run(&dir.join("art").join("active-run.json")).ok()?)
+        .filter(|active| active.run_id == run_id)
+        .collect()
 }
 
 fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {

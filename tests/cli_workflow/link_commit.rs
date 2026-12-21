@@ -60,6 +60,11 @@ impl Workspace {
 
     /// `art` with further environment variables.
     fn art_env(&self, cwd: &Path, env: &[(&str, &Path)], args: &[&str]) -> Output {
+        self.art_in(&self.data, cwd, env, args)
+    }
+
+    /// `art` on the data repository `data`.
+    fn art_in(&self, data: &Path, cwd: &Path, env: &[(&str, &Path)], args: &[&str]) -> Output {
         Command::new(art_bin())
             .current_dir(cwd)
             .env("ART_CONFIG", self.root.join("config.json"))
@@ -67,7 +72,7 @@ impl Workspace {
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .envs(env.iter().copied())
             .args(["--json", "--repo", "demo", "--data-repo"])
-            .arg(&self.data)
+            .arg(data)
             .args(args)
             .output()
             .expect("spawn art")
@@ -402,6 +407,57 @@ fn abbreviations_expand_only_where_the_run_is_active() {
         );
         assert_eq!(fs::read(&file2).unwrap(), ended, "{format}");
         assert_eq!((mine.len(), foreign.len()), (len, len));
+    }
+}
+
+/// An active pointer vouches only for its own target. Another data
+/// repository of the dataset that holds no record of the Run gets no
+/// expanded abbreviation and no new Run file; a full OID still creates one
+/// there, as an explicit `--run` always could.
+#[test]
+fn a_pointer_vouches_only_for_its_own_data_repository() {
+    for (format, len) in FORMATS {
+        let w = Workspace::new("link-data", format);
+        let (run, file) = w.start();
+        let mine = w.commit("one.txt", "feat: one");
+        let other = w.root.join("other-data");
+        fs::create_dir(&other).unwrap();
+        super::support::declare(&other, "demo");
+        let link = |oid: &str| {
+            w.art_in(
+                &other,
+                &w.work,
+                &[],
+                &[
+                    "run",
+                    "link-commit",
+                    "--run",
+                    &run,
+                    "--year-month",
+                    MONTH,
+                    "--oid",
+                    oid,
+                ],
+            )
+        };
+        let runs = other.join("data/v1/repos/demo/runs");
+        let before = fs::read(&file).unwrap();
+        for prefix in [&mine[..7], &mine[..len - 1]] {
+            refused(&link(prefix), "abbreviated_oid_unconfirmed_repository");
+        }
+        assert!(!runs.exists(), "{format}");
+        assert_eq!(fs::read(&file).unwrap(), before, "{format}");
+
+        // The pointer's own data repository still gets the expansion.
+        let linked: Value =
+            serde_json::from_slice(&w.link(&w.work, &run, &mine[..7]).stdout).unwrap();
+        assert_eq!(linked["original_oid"], mine.as_str());
+
+        let out = link(&mine);
+        assert!(out.status.success(), "{out:?}");
+        let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(created["original_oid"], mine.as_str());
+        assert!(Path::new(created["path"].as_str().unwrap()).starts_with(&runs));
     }
 }
 

@@ -23,7 +23,9 @@ are described on their GitHub Release pages.
   (`abbreviated_oid_outside_repository`) and in any other repository
   (`abbreviated_oid_unconfirmed_repository`): another clone or a fork of
   the repository, which shares its history, a Run that has ended, even
-  where `run end --run` kept its pointer, or one active nowhere, and
+  where `run end --run` kept its pointer, one active nowhere, or a data
+  repository other than the one the pointer names, which may hold no
+  record of the Run, and
   wherever `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` or
   `GIT_ALTERNATE_OBJECT_DIRECTORIES` points Git at objects that the Git
   directories holding the pointers do not show. Anything other than 4 to 64
