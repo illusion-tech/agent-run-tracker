@@ -428,9 +428,9 @@ its records hold every Agent work call of the Run
 - `art ingest claude-code` counts new proofs in `events_written`, so an import
   that only leaves units pending still writes one.
 
-ART releases before 0.9.0 reject `transcript_coverage` records. Move the
+ART releases before 0.9.1 reject `transcript_coverage` records. Move the
 [pinned release](../cli-design.md#pinned-release) of the data repository to
-0.9.0 or later before you publish a Run that holds one.
+0.9.1 or later before you publish a Run that holds one.
 
 ### Fields of every proof
 
@@ -668,7 +668,7 @@ Run](#collecting-the-range-of-an-ended-run)). Nothing published is ever undone.
 
 | Check | What passes it |
 | --- | --- |
-| `coverage_proof_missing`, `requests_unproven` | The files of the session, imported again with ART 0.9.0 or later. A Run imported by an earlier release stays a lower bound until then |
+| `coverage_proof_missing`, `requests_unproven` | The files of the session, imported again with ART 0.9.1 or later. A Run imported by an earlier release stays a lower bound until then |
 | `selection_pending` | The same file with the same bounds, once the pending records are written |
 | `subagent_unproven` | The whole file of each launched subagent, with the bounds of the main transcript, once the subagent has handed its result back, and the main transcript again once it holds the result of the launch |
 | `compaction_unproven` | The main transcript, read where the harness wrote it, and the compaction log, both with the same bounds as before |

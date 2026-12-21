@@ -27,8 +27,8 @@ under `~/.claude/projects` when that variable is not set:
   [OTel logs](claude_code_otlp.md), never from both.
 
 Before you share the records, move the ART version that the data repository
-checks with to 0.9.0 or later. Validators before 0.8.0 reject compaction
-records, and those before 0.9.0 reject the coverage proofs
+checks with to 0.9.1 or later. Validators before 0.8.0 reject compaction
+records, and those before 0.9.1 reject the coverage proofs
 (`transcript_coverage`) that every import writes.
 
 ## Set the bounds

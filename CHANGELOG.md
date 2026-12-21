@@ -5,7 +5,10 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## 0.9.0
+## 0.9.1
+
+Version 0.9.0 was not completed: only its `agent-run-registry` crate reached
+crates.io, and there is no `art` 0.9.0. Everything below is new since 0.8.0.
 
 ### Highlights
 
@@ -102,11 +105,11 @@ are described on their GitHub Release pages.
 - **Move the data repository first.** Validators of earlier releases reject
   the coverage proofs that every Claude Code transcript import now writes
   (`transcript_coverage`) and the Copilot records. Before you publish a Run
-  collected with 0.9.0, update `art-version.json`, or whatever sets the
+  collected with 0.9.1, update `art-version.json`, or whatever sets the
   release your CI validates with.
 - **Existing records need no change.** ART rebuilds its derived SQLite cache
   from layout 24 to 28. A Claude Code Run imported by an earlier release stays
-  a lower bound until you import its files again with 0.9.0 and the original
+  a lower bound until you import its files again with 0.9.1 and the original
   bounds.
 - **Reports can differ for the same records.** Requests of newly priced
   models now have a cost estimate, and Runs move from `completeness_gaps` to
@@ -126,12 +129,12 @@ are described on their GitHub Release pages.
   - Claude Code imports and previews refuse `--since-ms` after `--until-ms`
     (`inverted_range`).
 - **`art --version` prints more than the version**, for example
-  `art 0.9.0 (crates.io)`. Match the prefix `art 0.9.0`, or read
+  `art 0.9.1 (crates.io)`. Match the prefix `art 0.9.1`, or read
   `art --json version`.
 - **Rust clients** that match `EventPayload` exhaustively need to handle the
   new Copilot and `TranscriptCoverage` variants.
-- Use `art` and `agent-run-registry` 0.9.0 together, and install the
-  [matching Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.9.0/skills/agent-run-tracker)
+- Use `art` and `agent-run-registry` 0.9.1 together, and install the
+  [matching Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.9.1/skills/agent-run-tracker)
   with its entire `references/` directory.
 
 ### Known limits

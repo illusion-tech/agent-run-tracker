@@ -49,12 +49,12 @@ The sample runs locally and publishes nothing. You need no coding agent, real
 logs, Git checkout or ART settings.
 
 Use the [sample directory][sample] from the same version as this README:
-download **Source code (zip)** from the [v0.9.0 release][release], extract it,
+download **Source code (zip)** from the [v0.9.1 release][release], extract it,
 and start in the directory that contains this README.
 
 ### Install the CLI
 
-If `art --version` already prints a line that starts with `art 0.9.0`,
+If `art --version` already prints a line that starts with `art 0.9.1`,
 [run the report](#run-the-report).
 
 **Prebuilt binary.** The [release][release] attaches binaries for Linux
@@ -66,7 +66,7 @@ provenance attestation. Put the executable in a directory on your `PATH`.
 native C compiler and a linker, and Cargo's `bin` directory on your `PATH`:
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.9.0 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.9.1 --locked
 art --version
 ```
 
@@ -204,7 +204,7 @@ usage, so read `coverage_warnings` before you interpret totals.
 [sample]: examples/first-report/data/
 [implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
 [rustup]: https://rustup.rs/
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.9.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.9.1
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [adapters]: docs/adapters.md
 [identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline

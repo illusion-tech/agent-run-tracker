@@ -6,13 +6,13 @@ needs no Cargo dependency.
 
 ## Choose a matching checkout
 
-Pair the Skill from `v0.9.0` with `art 0.9.0`, or take both from the same
+Pair the Skill from `v0.9.1` with `art 0.9.1`, or take both from the same
 reviewed commit. To install the CLI, follow
 [Check or install the CLI](../SKILL.md#check-or-install-the-cli). If you built
 it from a verified checkout, reuse that checkout as `$src`.
 
 Otherwise, use a Git that supports SHA-256. Set `$rev` to the full commit ID in
-the [release notes](https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.9.0),
+the [release notes](https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.9.1),
 or to another approved commit that contains the Skill. Set `$src` to a new
 absolute checkout path outside your project and data repository.
 
