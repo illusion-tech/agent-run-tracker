@@ -216,6 +216,11 @@ enum CreateFailure {
 struct FakeForge {
     calls: Vec<String>,
     open: Option<PullRequest>,
+    /// The branch `open` is from.
+    open_head: Option<String>,
+    /// Open pull requests from the same branch into other bases, each with
+    /// whether its auto-merge is on.
+    other_bases: Vec<(PullRequest, bool)>,
     auto_merge: bool,
     unusable: bool,
     create_failure: Option<CreateFailure>,
@@ -250,6 +255,18 @@ impl Forge for FakeForge {
         Ok(())
     }
 
+    fn list_open_from(&mut self, _: &str, head: &str) -> Result<Vec<PullRequest>, String> {
+        self.calls.push(format!("list {head}"));
+        let own = self
+            .open
+            .clone()
+            .filter(|_| self.open_head.as_deref() == Some(head));
+        Ok(own
+            .into_iter()
+            .chain(self.other_bases.iter().map(|(pr, _)| pr.clone()))
+            .collect())
+    }
+
     fn find_open(
         &mut self,
         _: &str,
@@ -277,6 +294,9 @@ impl Forge for FakeForge {
             number: 1,
             url: "https://github.com/example/data/pull/1".to_owned(),
         };
+        if self.create_failure != Some(CreateFailure::Refused) {
+            self.open_head = Some(head.to_owned());
+        }
         match self.create_failure {
             Some(CreateFailure::Refused) => Err("the forge refused".to_owned()),
             Some(CreateFailure::Lost) => {
@@ -308,8 +328,9 @@ impl Forge for FakeForge {
 
     fn merge_state(&mut self, _: &str, pr: &PullRequest) -> Result<MergeState, String> {
         self.calls.push(format!("state {}", pr.number));
+        let other = self.other_bases.iter().find(|(other, _)| other == pr);
         Ok(MergeState {
-            auto_merge: self.auto_merge,
+            auto_merge: other.map_or(self.auto_merge, |(_, on)| *on),
             in_merge_queue: (!self.rest_only).then_some(false),
             merge_queue_unknown: self.rest_only.then(|| "GraphQL is closed".to_owned()),
         })
@@ -557,11 +578,15 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
     );
     assert!(second.published);
     assert_eq!(second.pull_request.as_ref().unwrap().created, Some(false));
+    // The open pull requests of the branch are checked before the push;
+    // --auto-merge authorizes the auto-merge that is on.
     assert_eq!(
         forge.calls,
         [
             "check".to_owned(),
             "check auto-merge".to_owned(),
+            "list art/demo/task-1".to_owned(),
+            "state 1".to_owned(),
             "find main art/demo/task-1".to_owned(),
             format!("auto-merge 1 {commit} Some(Rebase)"),
             "state 1".to_owned(),
@@ -587,8 +612,8 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
         ]
     );
 
-    // Published again without --auto-merge: it stays on, and the report
-    // says so as the forge does.
+    // New records without --auto-merge: the pull request would merge them
+    // on its own, so the branch is not updated.
     append(
         &repo.data,
         "demo",
@@ -597,9 +622,25 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
     )
     .unwrap();
     forge.calls.clear();
-    let fourth = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    let refs = repo.remote_refs();
+    let plain = repo.request(Unit::Task(task(1)), Via::Pr);
+    let result = publish(&plain, &mut forge);
+    assert!(
+        matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
+            if message.contains("https://github.com/example/data/pull/1: auto_merge")),
+        "{result:?}"
+    );
+    assert_eq!(repo.remote_refs(), refs);
+    assert_eq!(forge.calls, ["check", "list art/demo/task-1", "state 1"]);
+    // With auto-merge turned off on the forge, the same publication goes
+    // through and leaves it off.
+    forge.auto_merge = false;
+    let fourth = publish(&plain, &mut forge).unwrap();
     assert!(fourth.published);
-    assert_eq!(fourth.pull_request.as_ref().unwrap().auto_merge, Some(true));
+    assert_eq!(
+        fourth.pull_request.as_ref().unwrap().auto_merge,
+        Some(false)
+    );
     assert!(
         !forge
             .calls
@@ -798,11 +839,12 @@ fn an_unusable_forge_stops_before_the_push() {
 
 /// Where only REST answers, a pull request is still opened and reused, the
 /// merge queue is reported as unknown rather than `false`, and auto-merge
-/// fails before anything is pushed.
+/// and new records on the branch of an open pull request stop before
+/// anything is pushed.
 #[test]
 fn a_rest_only_forge_opens_pull_requests_and_refuses_auto_merge_before_the_push() {
     let repo = Repo::new("publish-rest-only");
-    repo.ended_run(1, &[1]);
+    let id = repo.ended_run(1, &[1]);
     repo.ended_run(2, &[2]);
     let mut forge = FakeForge {
         rest_only: true,
@@ -836,6 +878,26 @@ fn a_rest_only_forge_opens_pull_requests_and_refuses_auto_merge_before_the_push(
     assert_eq!((pr.number, pr.created), (1, Some(false)));
     assert_eq!(pr.in_merge_queue, None);
 
+    // New records for the branch of that pull request: whether it is in
+    // the merge queue cannot be read, so the branch is not updated.
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("late", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    let refs = repo.remote_refs();
+    forge.calls.clear();
+    let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge);
+    assert!(
+        matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
+            if message.contains("pull/1: in_merge_queue unknown (GraphQL is closed)")),
+        "{result:?}"
+    );
+    assert_eq!(repo.remote_refs(), refs);
+    assert_eq!(forge.calls, ["check", "list art/demo/task-1", "state 1"]);
+
     // Auto-merge needs GraphQL: nothing is pushed and no pull request is
     // looked up or opened.
     let refs = repo.remote_refs();
@@ -852,6 +914,116 @@ fn a_rest_only_forge_opens_pull_requests_and_refuses_auto_merge_before_the_push(
     );
     assert_eq!(repo.remote_refs(), refs);
     assert_eq!(forge.calls, ["check", "check auto-merge"]);
+}
+
+/// A push to the branch of the unit changes every open pull request from
+/// it, whatever its base: one into another base that will merge on its own
+/// stops the update, and the pull request lookup for the report still
+/// names the one into the baseline.
+#[test]
+fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
+    let repo = Repo::new("publish-other-base");
+    let id = repo.ended_run(1, &[1]);
+    let other = PullRequest {
+        number: 2,
+        url: "https://github.com/example/data/pull/2".to_owned(),
+    };
+    let mut forge = FakeForge::default();
+    publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    forge.other_bases.push((other.clone(), true));
+
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("late", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    let refs = repo.remote_refs();
+    forge.calls.clear();
+    let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge);
+    assert!(
+        matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
+            if message.contains("pull/2: auto_merge") && !message.contains("pull/1")),
+        "{result:?}"
+    );
+    assert_eq!(repo.remote_refs(), refs);
+    assert_eq!(
+        forge.calls,
+        ["check", "list art/demo/task-1", "state 1", "state 2"]
+    );
+
+    // Once auto-merge is off there, the update goes through.
+    forge.other_bases[0].1 = false;
+    let report = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(report.published);
+    assert_eq!(report.pull_request.unwrap().number, 1);
+}
+
+/// `--via pr` asks the forge about the repository of the fetch URL, so Git
+/// must push there and nowhere else: a push URL of another repository stops
+/// the publication before anything is fetched or pushed.
+#[test]
+fn a_push_url_of_another_repository_stops_a_pull_request() {
+    let repo = Repo::new("publish-push-url");
+    repo.ended_run(1, &[1]);
+    let other = repo.dir.join("other.git");
+    git(
+        &repo.dir,
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "-b",
+            "main",
+            other.to_str().unwrap(),
+        ],
+    );
+    let refs = repo.remote_refs();
+    let remote = repo.remote.to_str().unwrap();
+    let set_push_urls = |urls: &[&str]| {
+        // Exit code 5: there was none to unset.
+        Command::new("git")
+            .current_dir(&repo.data)
+            .args(["config", "--unset-all", "remote.origin.pushurl"])
+            .output()
+            .unwrap();
+        for url in urls {
+            git(
+                &repo.data,
+                &["config", "--add", "remote.origin.pushurl", url],
+            );
+        }
+    };
+    for push_urls in [
+        vec![other.to_str().unwrap()],
+        // Every push URL counts.
+        vec![remote, other.to_str().unwrap()],
+    ] {
+        set_push_urls(&push_urls);
+        let mut forge = FakeForge::default();
+        let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge);
+        assert!(
+            matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
+                if message.contains("other.git")),
+            "{result:?}"
+        );
+        assert!(forge.calls.is_empty(), "{:?}", forge.calls);
+        assert_eq!(repo.remote_refs(), refs);
+        assert_eq!(
+            git(&other, &["for-each-ref", "--format=%(refname)"]),
+            "",
+            "nothing reaches the other repository"
+        );
+    }
+    // A push URL that names the same repository is fine.
+    set_push_urls(&[remote]);
+    let report = publish(
+        &repo.request(Unit::Task(task(1)), Via::Pr),
+        &mut FakeForge::default(),
+    )
+    .unwrap();
+    assert!(report.published);
 }
 
 /// A publication that lands on the branch of the unit after another one

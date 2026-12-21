@@ -390,6 +390,22 @@ exec sh -c "$command"
         assert_eq!(reused["pull_request"]["created"], false);
         assert_eq!(reused["pull_request"]["number"], 7);
 
+        // A new Run of the work item: its branch has an open pull request
+        // whose merge queue cannot be read, so the branch is not updated.
+        forge.ended_run(first);
+        let update = ["publish", "--task", first, "--via", "pr"];
+        let en = forge.refused("en", &update);
+        assert!(
+            en.contains("Branch art/demo/task-1 was not updated"),
+            "{en}"
+        );
+        assert!(
+            en.contains("- https://github.com/example/data/pull/7: in_merge_queue unknown ("),
+            "{en}"
+        );
+        let zh = forge.refused("zh-CN", &update);
+        assert!(zh.contains("未更新已有分支 art/demo/task-1"), "{zh}");
+
         // Auto-merge needs GraphQL: refused before the push, in either
         // language and in JSON.
         let auto = [
@@ -440,5 +456,23 @@ exec sh -c "$command"
             "{failed}"
         );
         assert!(failed.contains("Bad credentials"), "{failed}");
+
+        // Git would push to another repository than the one gh is asked
+        // about: stopped before anything else.
+        run_git(
+            &forge.data,
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "git@github.com:other/data.git",
+            ],
+        );
+        let elsewhere = forge.refused("en", &plain);
+        assert!(
+            elsewhere.contains(
+                "Remote origin pushes to git@github.com:other/data.git, not to the repository of its URL git@github.com:example/data.git"
+            ),
+            "{elsewhere}"
+        );
     }
 }

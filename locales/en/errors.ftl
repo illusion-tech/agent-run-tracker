@@ -116,3 +116,6 @@ gh-rest-failed = gh cannot read { $repo } through the GitHub REST API. --via pr 
 gh-no-push = The account gh is signed in with cannot push to { $repo }. --via pr does not publish from a fork.
 gh-repo-moved = Remote { $repo } is now { $current } on GitHub. Point the remote at its current address first.
 auto-merge-needs-graphql = --auto-merge needs the GraphQL API of { $host }, which is unavailable. Nothing was pushed. GitHub turns on auto-merge only through GraphQL: publish where GraphQL is available, or leave out --auto-merge. ({ $reason })
+open-pr-merges = Branch { $branch } was not updated: an open pull request from it will merge on its own, or that cannot be ruled out, and this publication has no --auto-merge or cannot read the merge queue. Turn off auto-merge or take it out of the merge queue on GitHub, or add --auto-merge once the new records may merge with it; where the merge queue cannot be read, publish where GraphQL is available:
+open-pr-unchecked = Cannot check the open pull requests from branch { $branch }, so it was not updated. ({ $reason })
+push-target-differs = Remote { $remote } pushes to { $targets }, not to the repository of its URL { $url }. --via pr pushes to and opens the pull request in one repository: make the push URLs name the same repository.
