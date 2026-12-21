@@ -1997,6 +1997,55 @@ fn a_range_closed_at_a_cutoff_replaces_the_bounded_range_it_names() {
 }
 
 #[test]
+fn a_cutoff_replaces_each_range_it_closes_and_no_other() {
+    // One file imported up to 12 and up to 14, or without an upper bound
+    // and up to 12, while D, which starts at 10, was still being answered;
+    // the Run deferred at 8 closes both ranges to one.
+    let cutoff = (None, Some(8));
+    for bounds in [[Some(12), Some(14)], [None, Some(12)]] {
+        let imported = |db: &mut Store| {
+            for until in bounds {
+                let range = (None, until);
+                import_with(db, 1, &clean_session()[..9], range, false);
+                import_with(db, 1, &subagent_file(), range, false);
+                import_with(db, 1, &compaction_log("R"), range, false);
+            }
+        };
+        let closed = |db: &mut Store, replaced: &[Option<u32>]| {
+            for until in replaced {
+                for records in [clean_session(), subagent_file(), compaction_log("R")] {
+                    close(db, &records, cutoff, *until);
+                }
+            }
+        };
+        let pending = checks(&["selection_pending", "subagent_unproven"]);
+        // `finalize` names each of them.
+        let mut db = store();
+        imported(&mut db);
+        assert_eq!(verdict(&db, 1), pending, "{bounds:?}");
+        closed(&mut db, &bounds);
+        assert_eq!(verdict(&db, 1), None, "{bounds:?}");
+        assert_eq!(verdict(&db.rebuilt(), 1), None, "{bounds:?}");
+        // Naming one leaves the other as it was, in either order.
+        for one in bounds {
+            let mut db = store();
+            imported(&mut db);
+            closed(&mut db, &[one]);
+            assert_eq!(verdict(&db, 1), pending, "{bounds:?} {one:?}");
+        }
+    }
+    // A range of the session with another lower bound is no range the
+    // cutoff closes.
+    let mut db = store();
+    import_all(&mut db, (None, Some(12)));
+    import_with(&mut db, 1, &clean_session()[..9], (Some(9), None), false);
+    for records in [clean_session(), subagent_file(), compaction_log("R")] {
+        close(&mut db, &records, cutoff, Some(12));
+    }
+    assert_eq!(verdict(&db, 1), checks(&["selection_pending"]));
+}
+
+#[test]
 fn a_call_seen_past_the_cutoff_is_no_work_of_the_run() {
     // The open range saw compaction call s1, sent at 8, in the session's
     // log, while C was still being answered; the Run deferred at 7 leaves

@@ -430,15 +430,19 @@ could read the log, then one that saw a launch running. A proof that
 `art run finalize` wrote at the cutoff of a deferred Run (`cutoff`)
 replaces the proofs of the range it closes: the same file, session and
 `since_ms` in that Run, with the upper bound it names
-(`replaces_until_ms`, `null` for none), read before the deferral. A
-replaced proof still lists the requests it published, which the Run
-holds; everything else it states of its range, what was pending or
-running and the launches, ends, boundaries and compaction calls it saw,
-gives way to the proof at the cutoff, read once the session had stopped
-and up to where the Run ends, since what starts after the cutoff is no
-work of the Run. Any other range of the session stays as it is, such as
-one imported with `--finalize` and an upper bound beside an open
-range. A subagent proof whose file misses part of its chain
+(`replaces_until_ms`, `null` for none), read before the deferral; a
+range imported with several upper bounds that close to the same range
+has a proof at the cutoff for each. A replaced proof still lists the
+requests it published, which the Run holds; everything else it states of
+its range, what was pending or running and the launches, ends,
+boundaries and compaction calls it saw, gives way to the proof at the
+cutoff, read once the session had stopped and up to where the Run ends,
+since what starts after the cutoff is no work of the Run. A proof at the
+cutoff whose compaction log moved or lost a call the Run saw states
+`null`, so the Run keeps its lower bound (`compaction_unproven`). Any
+other range of the session stays as it is, such as one with another
+lower bound, or one imported with `--finalize` and an upper bound beside
+an open range. A subagent proof whose file misses part of its chain
 (`broken_links`) proves its requests and nothing more: no end, no
 continuation, no selection. The checks read
 only the proofs of a session whose requests the Run holds, apart from

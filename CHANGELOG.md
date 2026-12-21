@@ -69,6 +69,7 @@ are described on their GitHub Release pages.
   earlier one's end, so the order of imports never matters. A proof
   that `art run finalize` writes at a deferred Run's cutoff replaces the
   proofs of the range it closes, the one it names by file, session and
+  bounds, each of them when the range was imported with several upper
   bounds, so a deferred Run can be complete too: the replaced proofs keep
   the requests they published, and what they state of the rest of their
   range, past the cutoff too, gives way to the proof at the cutoff. Such
