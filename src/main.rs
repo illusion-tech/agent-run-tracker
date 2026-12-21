@@ -39,7 +39,9 @@ use agent_run_tracker::adapters::{
     zcode,
 };
 use agent_run_tracker::baseline::check_against_base;
-use agent_run_tracker::commit_oid::{Checkout, OidError, resolve_commit_oid};
+use agent_run_tracker::commit_oid::{
+    Checkout, OidError, object_store_redirected, resolve_commit_oid,
+};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
@@ -1916,20 +1918,19 @@ fn handle_run(
             }
             let run_id = &target.id;
             // A link names its commit in full: `sync pr` maps full OIDs and
-            // the cache backfills a link by exact match. Only a worktree of
-            // the repository the Run is active in may expand an
-            // abbreviation; shared history proves no identity.
+            // the cache backfills a link by exact match. Only Git that reads
+            // the object database of an open Run may expand an abbreviation;
+            // shared history proves no identity.
+            let mut expanded = None;
             let original_oid = match oid {
                 Some(input) => {
-                    let checkout = if target.active.is_some()
-                        || run_active_in_repository(cwd, run_id, &target.repo)
-                    {
-                        Checkout::OfRun
-                    } else {
-                        Checkout::Unconfirmed
-                    };
-                    resolve_commit_oid(cwd, &input, checkout)
-                        .map_err(|err| oid_error(&input, run_id, err))?
+                    let checkout = target.checkout(cwd);
+                    let oid = resolve_commit_oid(cwd, &input, checkout)
+                        .map_err(|err| oid_error(&input, run_id, err))?;
+                    if oid != input.to_ascii_lowercase() {
+                        expanded = Some(input);
+                    }
+                    oid
                 }
                 None => current_head_oid(cwd).ok_or_else(|| {
                     CliError::Runtime(cli.error_text("no-oid", "无法确定提交 OID：请传入 --oid"))
@@ -1956,7 +1957,21 @@ fn handle_run(
                     unresolved_reason: None,
                 },
             };
-            let path = target.append(&[event], || Ok(()))?.path;
+            let path = target
+                .append_with(
+                    |txn| match &expanded {
+                        // The Run may have ended since it was read.
+                        Some(input) if run_has_ended(txn.contents()) => Err(oid_error(
+                            input,
+                            run_id,
+                            OidError::AbbreviatedUnconfirmedRepository,
+                        )),
+                        _ => Ok(Cow::Owned(vec![event])),
+                    },
+                    || Ok(()),
+                    || {},
+                )?
+                .path;
             if cli.json {
                 println!(
                     "{}",
@@ -2096,6 +2111,36 @@ struct RunTarget {
 }
 
 impl RunTarget {
+    /// Whether Git in `cwd` reads the object database the Run works in, so
+    /// that it may expand an abbreviation: a worktree of the repository
+    /// that contains `cwd`, this one or a linked worktree, holds the Run's
+    /// active pointer, the Run file holds no end, and no environment
+    /// variable points Git at another repository or object database than
+    /// the one on disk whose pointers were read. A pointer stays after an
+    /// explicit `run end --run`, so it alone does not prove an open Run.
+    fn checkout(&self, cwd: &Path) -> Checkout {
+        let active = self.active.is_some() || run_active_in_repository(cwd, &self.id, &self.repo);
+        if active && !object_store_redirected() && !self.has_ended() {
+            Checkout::OfRun
+        } else {
+            Checkout::Unconfirmed
+        }
+    }
+
+    /// Whether the Run file holds its end. A file that cannot be read
+    /// counts as ended, so that nothing is expanded for it. Records are only
+    /// appended, so it is read without the write lock and checked again
+    /// under it.
+    fn has_ended(&self) -> bool {
+        match resolve_run_file(&self.root, &self.repo, &self.month, &self.id) {
+            Ok(path) => match fs::read_to_string(path) {
+                Ok(contents) => run_has_ended(&contents),
+                Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+            },
+            Err(_) => true,
+        }
+    }
+
     /// 输入日志可能读取很久。读取后才开启写入事务，并在事务内核验起点、预检和提交。
     fn append(
         &self,
@@ -2154,7 +2199,7 @@ fn oid_error(input: &str, run: &str, err: OidError) -> CliError {
             "`{input}` 对应当前仓库的多个提交；请给出更长的前缀或完整 OID ({code})"
         )),
         OidError::AbbreviatedUnconfirmedRepository => CliError::Validation(format!(
-            "`{input}` 是缩写 OID；当前 Git 仓库没有哪个工作树持有 Run `{run}` 的活动指针（Run 不在此仓库中活动、已结束，或这是另一个克隆或 fork），不在此展开。请在该 Run 活动的工作树内运行或传入完整 OID ({code})"
+            "`{input}` 是缩写 OID；无法确认此处的 Git 读取的是未结束的 Run `{run}` 所用的对象库（Run 不在此仓库的工作树中活动或已结束，这是另一个克隆或 fork，或环境变量把 Git 指向了别的仓库或对象库），不在此展开。请在该 Run 活动的工作树内运行或传入完整 OID ({code})"
         )),
         OidError::AbbreviatedOutsideRepository => CliError::Validation(format!(
             "`{input}` 是缩写 OID；不在 Git 仓库中时只接受完整 OID（SHA-1 为 40 位、SHA-256 为 64 位十六进制），请在仓库内运行或传入完整 OID ({code})"

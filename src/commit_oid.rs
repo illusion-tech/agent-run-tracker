@@ -5,9 +5,10 @@
 //! can only say what the object database it reads holds, and a clone or a
 //! fork can share a repository's history, its start commit included,
 //! without being that repository. So `--oid` is resolved only where Git
-//! reads the object database the Run works in: a worktree of the
+//! reads the object database an open Run works in: a worktree of the
 //! repository that holds the Run's active pointer, this one or a linked
-//! worktree that shares its Git directory. There Git expands an
+//! worktree that shares its Git directory, with no environment variable
+//! that points Git at another object database. There Git expands an
 //! abbreviation and checks a full OID; a name that resolves to no commit,
 //! or to more than one, is refused. Anywhere else, inside another
 //! repository or outside any, only a full SHA-1 (40) or SHA-256 (64)
@@ -70,13 +71,32 @@ pub fn normalize_full_oid(oid: &str) -> Option<String> {
     is_full_oid(&lower).then_some(lower)
 }
 
+/// Environment variables that point Git at another repository or object
+/// database than the one its discovery finds on disk.
+pub const OBJECT_STORE_ENV: [&str; 4] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+/// Whether any of [`OBJECT_STORE_ENV`] is set, even empty: Git would then
+/// read objects from somewhere that the Git directories on disk do not
+/// show, so a checkout cannot be confirmed by them.
+pub fn object_store_redirected() -> bool {
+    OBJECT_STORE_ENV
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
 /// Whether the checkout of the current directory is known to read the
 /// object database the Run works in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checkout {
     /// A worktree of the checkout's repository, this one or a linked
-    /// worktree that shares its Git directory, holds the Run's active
-    /// pointer.
+    /// worktree that shares its Git directory, holds the active pointer of
+    /// the Run, which has not ended, and Git reads that repository's object
+    /// database as found on disk.
     OfRun,
     /// Nothing ties the checkout to the Run. Shared history proves no
     /// identity: a clone or a fork of the repository holds the commit the
