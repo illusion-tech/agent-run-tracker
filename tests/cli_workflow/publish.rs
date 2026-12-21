@@ -271,6 +271,9 @@ exec sh -c "$command"
                 .env("GIT_CONFIG_COUNT", "0")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                // Only the simulated forge: a URL of another transport fails
+                // at once instead of reaching the network.
+                .env("GIT_ALLOW_PROTOCOL", "ssh:file")
                 .env("PATH", path)
                 .env("GIT_SSH_COMMAND", self.bin.join("fake-ssh"))
                 .env("GIT_SSH_VARIANT", "simple")
@@ -544,5 +547,47 @@ exec sh -c "$command"
             port.contains("Remote origin pushes to ssh://github.com:2222/example/data.git"),
             "{port}"
         );
+
+        // Fetch and push both at an HTTPS port other than the default: gh
+        // would read the repository and its pull requests at the default
+        // HTTPS endpoint of the host, which may be another service than the
+        // one Git writes to. Stopped before gh is asked or Git connects.
+        run_git(
+            &forge.data,
+            &["config", "--unset-all", "remote.origin.pushurl"],
+        );
+        let https = "https://x-access-token:ghp_FAKESECRET@github.com:8443/example/data.git";
+        run_git(&forge.data, &["remote", "set-url", "origin", https]);
+        let calls = forge.calls();
+        let en = forge.refused("en", &plain);
+        assert!(
+            en.contains(
+                "The remote URL https://github.com:8443/example/data.git names HTTP(S) port 8443"
+            ),
+            "{en}"
+        );
+        let zh = forge.refused("zh-CN", &plain);
+        assert!(
+            zh.contains(
+                "远端地址 https://github.com:8443/example/data.git 指定了 HTTP(S) 端口 8443"
+            ),
+            "{zh}"
+        );
+        let out = forge.art("en", true, &plain);
+        assert_eq!(out.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["kind"], "runtime");
+        for text in [&en, &zh, &error.to_string()] {
+            assert!(!text.contains("FAKE"), "{text}");
+        }
+        // A dry run stops the same way.
+        let mut dry = plain.to_vec();
+        dry.push("--dry-run");
+        assert!(
+            forge
+                .refused("en", &dry)
+                .contains("names HTTP(S) port 8443")
+        );
+        assert_eq!(forge.calls(), calls, "gh is not asked");
     }
 }
