@@ -10,19 +10,20 @@ are described on their GitHub Release pages.
 - **Full commit OIDs in links** (#155). `art run link-commit --oid` used to
   record the OID as given, so a link made with an abbreviation never
   matched the full OIDs that `art sync pr` maps, and `art report doctor`
-  listed it as unresolved for good. In a checkout tied to the Run, the
-  worktree whose active pointer names it or, with `--run`, a checkout that
-  holds the Run's `base_oid`, `--oid` is now resolved with
-  `git rev-parse --verify <OID>^{commit}` in either object format, and the
-  full OID of the commit is recorded. A name that no commit of the
+  listed it as unresolved for good. In a worktree of the repository where
+  the Run is active, the one whose active pointer names it or, with
+  `--run`, a linked worktree that shares its Git directory, `--oid` is now
+  resolved with `git rev-parse --verify <OID>^{commit}` in either object
+  format, and the full OID of the commit is recorded. A name that no commit of the
   repository has (`unknown_commit`) or an abbreviation of several
   (`ambiguous_oid`) is refused with exit code `2`; a full OID is checked
   the same way. Anywhere else only a full SHA-1 (40) or SHA-256 (64)
   hexadecimal OID is accepted, in lowercase: an abbreviation is refused
   outside a Git repository or where `git` cannot run
-  (`abbreviated_oid_outside_repository`) and in a repository not tied to
-  the Run, as for a Run without `base_oid`
-  (`abbreviated_oid_unconfirmed_repository`). Anything other than 4 to 64
+  (`abbreviated_oid_outside_repository`) and in any other repository
+  (`abbreviated_oid_unconfirmed_repository`): another clone or a fork of
+  the repository, which shares its history, a Run that has ended, or one
+  active nowhere. Anything other than 4 to 64
   hexadecimal digits fails with `invalid_oid`. A refused `--oid` writes
   nothing; the default, `HEAD`, is unchanged.
 - **Recorded abbreviations resolve through PR evidence** (#155). Links

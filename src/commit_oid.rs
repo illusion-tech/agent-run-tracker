@@ -2,13 +2,16 @@
 //!
 //! `art sync pr` maps commits by their full OIDs and the cache backfills a
 //! commit link by exact match, so a link must name its commit in full. Git
-//! can only say that a checkout holds a commit, so `--oid` is resolved only
-//! in a checkout known to be the Run's repository: the worktree whose
-//! active pointer names the Run, or a checkout that holds the commit the Run
-//! started from. There Git expands an abbreviation and checks a full OID;
-//! a name that resolves to no commit, or to more than one, is refused.
-//! Anywhere else, inside another repository or outside any, only a full
-//! SHA-1 (40) or SHA-256 (64) hexadecimal OID is accepted, as given.
+//! can only say what the object database it reads holds, and a clone or a
+//! fork can share a repository's history, its start commit included,
+//! without being that repository. So `--oid` is resolved only where Git
+//! reads the object database the Run works in: a worktree of the
+//! repository that holds the Run's active pointer, this one or a linked
+//! worktree that shares its Git directory. There Git expands an
+//! abbreviation and checks a full OID; a name that resolves to no commit,
+//! or to more than one, is refused. Anywhere else, inside another
+//! repository or outside any, only a full SHA-1 (40) or SHA-256 (64)
+//! hexadecimal OID is accepted, as given.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -67,26 +70,27 @@ pub fn normalize_full_oid(oid: &str) -> Option<String> {
     is_full_oid(&lower).then_some(lower)
 }
 
-/// What ties the checkout of the current directory to the Run.
+/// Whether the checkout of the current directory is known to read the
+/// object database the Run works in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Anchor<'a> {
-    /// The checkout's worktree holds the Run's active pointer: the Run
-    /// started there.
-    Worktree,
-    /// The commit the Run started from: a checkout that holds it belongs to
-    /// the Run's repository.
-    Base(&'a str),
-    /// Nothing ties a checkout to the Run, such as a Run that records no
-    /// start commit.
-    Unknown,
+pub enum Checkout {
+    /// A worktree of the checkout's repository, this one or a linked
+    /// worktree that shares its Git directory, holds the Run's active
+    /// pointer.
+    OfRun,
+    /// Nothing ties the checkout to the Run. Shared history proves no
+    /// identity: a clone or a fork of the repository holds the commit the
+    /// Run started from, and Git there could expand an abbreviation to a
+    /// commit of its own.
+    Unconfirmed,
 }
 
 /// The full lowercase OID of the commit that `input` names, as seen from
-/// `cwd`, whose checkout `anchor` may tie to the Run.
+/// `cwd`, whose checkout `checkout` may tie to the Run.
 ///
 /// # Errors
 /// See [`OidError`].
-pub fn resolve_commit_oid(cwd: &Path, input: &str, anchor: Anchor<'_>) -> Result<String, OidError> {
+pub fn resolve_commit_oid(cwd: &Path, input: &str, checkout: Checkout) -> Result<String, OidError> {
     if !(MIN_ABBREV..=SHA256_HEX).contains(&input.len())
         || !input.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -102,12 +106,7 @@ pub fn resolve_commit_oid(cwd: &Path, input: &str, anchor: Anchor<'_>) -> Result
             Err(OidError::AbbreviatedOutsideRepository)
         };
     }
-    let confirmed = match anchor {
-        Anchor::Worktree => true,
-        Anchor::Base(base) => is_full_oid(base) && holds_commit(cwd, base),
-        Anchor::Unknown => false,
-    };
-    if !confirmed {
+    if checkout == Checkout::Unconfirmed {
         // Git here can only vouch for this checkout, not for the Run's.
         return if is_full_oid(&prefix) {
             Ok(prefix)
@@ -144,20 +143,6 @@ pub fn resolve_commit_oid(cwd: &Path, input: &str, anchor: Anchor<'_>) -> Result
     } else {
         Err(OidError::Unknown)
     }
-}
-
-/// Whether the checkout of `cwd` holds the commit `oid`.
-fn holds_commit(cwd: &Path, oid: &str) -> bool {
-    git(
-        cwd,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{oid}^{{commit}}"),
-        ],
-    )
-    .is_ok_and(|out| out.status.success())
 }
 
 fn git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -205,7 +190,7 @@ mod tests {
         let missing = Path::new("/nonexistent/art-commit-oid");
         for input in ["", "abc", "xyz1234", "abc 123", "-abcdef", &"a".repeat(65)] {
             assert_eq!(
-                resolve_commit_oid(missing, input, Anchor::Worktree),
+                resolve_commit_oid(missing, input, Checkout::OfRun),
                 Err(OidError::Invalid),
                 "{input}"
             );

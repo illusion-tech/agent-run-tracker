@@ -120,6 +120,33 @@ pub fn load_active_run(cwd: &Path) -> Result<Option<ActiveRun>, String> {
     read_active_run(&active_run_path(cwd)?)
 }
 
+/// Whether a worktree of the repository that contains `cwd`, this one or
+/// a linked worktree that shares its Git directory, holds the active
+/// pointer of Run `run_id` of dataset `repo`. Such worktrees read one
+/// object database. A pointer that cannot be read counts as none.
+pub fn run_active_in_repository(cwd: &Path, run_id: &str, repo: &str) -> bool {
+    let Ok(git_dir) = current_git_dir(cwd) else {
+        return false;
+    };
+    let Ok(common) = crate::git_dir::common_git_dir(&git_dir) else {
+        return false;
+    };
+    let linked = fs::read_dir(common.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    [git_dir, common.clone()]
+        .into_iter()
+        .chain(linked)
+        .any(|dir| {
+            matches!(
+                read_active_run(&dir.join("art").join("active-run.json")),
+                Ok(Some(active)) if active.run_id == run_id && active.repo == repo
+            )
+        })
+}
+
 fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {
     // 只有路径确实不存在才是空闲。不可读文件、目录和悬空链接均不得覆盖。
     match fs::symlink_metadata(path) {
