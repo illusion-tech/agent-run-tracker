@@ -5,6 +5,26 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+- **OpenCode calls that cannot be published are refused.** A tool call without a
+  call ID, or whose `data` is not JSON, used to be left out of
+  `art ingest opencode` and its preview without an error or a count. Both now
+  fail with `invalid_opencode_row` and exit code `2` before any write, and name
+  the message and its `seq`. Calls that are still pending are counted in
+  `pending_tools` as before, now including such calls, so importing a live
+  session is not affected. **Impact:** a session that holds such a call no longer
+  imports as a whole, also when an earlier release imported it. Bounds that leave
+  its message out import the rest. Published records and `art validate` do not
+  change. OpenCode writes every call as JSON with its ID, and no call of the
+  measured store lacks either.
+- **`art copilot watch` waits for the first finished request.** When tools of a
+  session had finished and none of its `chat` spans had, the watcher tried to
+  import and stopped with `copilot_no_final_chat`. It now waits for the next
+  round, and it keeps the finished tools, also when the file is rotated, until it
+  imports them with the first finished request. `art ingest copilot-otel` still
+  refuses such a file.
+
 ## 0.9.1
 
 Version 0.9.0 was not completed: only its `agent-run-registry` crate reached

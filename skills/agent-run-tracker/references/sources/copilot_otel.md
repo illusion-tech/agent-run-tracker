@@ -69,6 +69,9 @@ runs a single round:
 art --json copilot watch --file "$log" --run "$run" --once
 ```
 
+A round succeeds without importing anything until a request of the session has
+finished. Tools that finished earlier are imported with it.
+
 It has no `--session`, so a file of several sessions is refused. To import at
 the end of each session instead, print the hook configuration and review it
 before you install it:
