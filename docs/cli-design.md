@@ -1328,6 +1328,8 @@ command to one round. `--hook` reads the event JSON from stdin and imports the
 session that the event names. The cursor stops at the earliest pending span, so
 an invocation whose root span has not been exported yet is not skipped. A round
 that finds only unfinished `chat` spans imports nothing and exits with code `0`.
+A tool that names a request in an archive that cannot be read now is held until
+the archive has been read.
 
 Rounds that share a file are serialized by a lock. A round waits for it up to 30
 seconds and releases it before the pause between rounds. The private state in

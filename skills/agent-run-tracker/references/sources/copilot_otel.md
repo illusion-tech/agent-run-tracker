@@ -72,6 +72,12 @@ art --json copilot watch --file "$log" --run "$run" --once
 A round succeeds without importing anything until a request of the session has
 finished. Tools that finished earlier are imported with it.
 
+The warning `pending_recovery_unavailable` means that a rotated file with
+unfinished spans cannot be read. Tools that name a request in it are held until
+it is back. Ask the user to restore it next to the current file. Only if it is
+lost for good, import the current file with `art ingest copilot-otel`: it
+publishes these tools without their request, and that cannot be corrected later.
+
 It has no `--session`, so a file of several sessions is refused. To import at
 the end of each session instead, print the hook configuration and review it
 before you install it:

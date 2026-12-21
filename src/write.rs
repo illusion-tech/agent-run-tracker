@@ -326,6 +326,11 @@ impl<'r> RunTxn<'r> {
         &self.run.path
     }
 
+    /// The Run's record with this `ingest_event_id`.
+    pub fn record(&self, id: &str) -> Option<&EventEnvelope> {
+        self.run.record(id)
+    }
+
     /// Confirm that the Run file still holds the content read under its lock.
     ///
     /// # Errors

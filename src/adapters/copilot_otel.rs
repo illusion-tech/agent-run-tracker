@@ -132,6 +132,8 @@ struct Invocation {
     /// parent `execute_tool task` span, which lives in the parent trace.
     parent_span: Option<String>,
     root: bool,
+    /// Byte offset of the span's line.
+    offset: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -343,14 +345,131 @@ impl Parsed {
             .any(|call| call.status != TerminalStatus::Pending)
     }
 
-    /// Whether the file holds at least one finished tool.
+    /// Whether `tool` names the request that issued it and no finished call
+    /// here is that request.
+    fn lacks_request(&self, tool: &ToolExecution) -> bool {
+        let (span, response) = (&tool.model_call_span, &tool.model_call_response);
+        (span.is_some() || response.is_some())
+            && !self.calls.iter().any(|call| {
+                call.status != TerminalStatus::Pending
+                    && (span.as_ref() == Some(&call.span)
+                        || (response.is_some() && *response == call.response))
+            })
+    }
+
+    /// Make every finished tool pending whose request is not here.
     ///
-    /// A finished tool is not pending, so no pending offset covers it: a
-    /// watcher that imports nothing has to keep it by itself.
-    pub fn has_final_tools(&self) -> bool {
-        self.tools
+    /// For a text that lacks a part which may come back. Its tools would be
+    /// published without a request, and the whole text would later state the
+    /// same calls with one, which is a conflict and not a repeated import.
+    pub fn hold_unlinked_tools(&mut self) {
+        let held: Vec<bool> = self
+            .tools
             .iter()
-            .any(|tool| tool.status != TerminalStatus::Pending)
+            .map(|tool| self.lacks_request(tool))
+            .collect();
+        for (tool, held) in self.tools.iter_mut().zip(held) {
+            if held {
+                tool.status = TerminalStatus::Pending;
+            }
+        }
+        self.recompute();
+        self.diagnostics.first_pending_offset = self.pending_offsets().first().copied();
+    }
+
+    /// Let a tool whose request is not here keep the request that the Run
+    /// already states for it. `published` looks a record of the Run up by its
+    /// `ingest_event_id`.
+    ///
+    /// A watched file is read whole in every round, while the archive that
+    /// holds the request of one of its tools is read only until that request
+    /// is imported. The published request stands only if it is the one that
+    /// the tool names. Every other difference is left for the writer to
+    /// refuse.
+    ///
+    /// # Errors
+    /// Fails when a tool or the request it names has an empty identity.
+    pub fn keep_published_requests<'r>(
+        &self,
+        events: &mut [EventEnvelope],
+        published: impl Fn(&str) -> Option<&'r EventEnvelope>,
+    ) -> Result<(), String> {
+        for tool in &self.tools {
+            if tool.status == TerminalStatus::Pending || !self.lacks_request(tool) {
+                continue;
+            }
+            let (Some(session), Some(id)) = (&tool.conversation, &tool.tool_call_id) else {
+                continue;
+            };
+            let anchor = PublicAnchor::derive(COPILOT_SESSION, session);
+            let key = |record| RecordKey::Copilot {
+                anchor: anchor.clone(),
+                record,
+            };
+            let tool_key = CopilotToolKey::tool_call(&anchor, id).map_err(|err| err.to_string())?;
+            let tool_id = key(CopilotRecord::Tool {
+                tool: tool_key.digest().as_str().to_owned(),
+            })
+            .encode();
+            let Some(EventPayload::ToolCallCompleted {
+                request_id: Some(request),
+                provenance: known,
+                ..
+            }) = published(&tool_id).map(|event| &event.payload)
+            else {
+                continue;
+            };
+            let Some(event) = events
+                .iter_mut()
+                .find(|event| event.ingest_event_id == tool_id)
+            else {
+                continue;
+            };
+            let call_of = |alias: CallAlias| {
+                let alias = key(CopilotRecord::Alias {
+                    alias: alias.digest().as_str().to_owned(),
+                });
+                match &published(&alias.encode())?.payload {
+                    EventPayload::CopilotCallAlias { call_digest, .. } => Some(call_digest.clone()),
+                    _ => None,
+                }
+            };
+            let mut named = Vec::new();
+            if let Some(span) = &tool.model_call_span {
+                let registration = PrimaryRegistration::new(
+                    anchor.clone(),
+                    PrimaryMeter::Otel,
+                    KeyScheme::OtelTraceSpanV1,
+                )
+                .map_err(|err| err.to_string())?;
+                let call = CopilotCallKey::otel_trace_span(&registration, &tool.trace, span)
+                    .map_err(|err| err.to_string())?;
+                named.push(call.digest().as_str().to_owned());
+                named.extend(call_of(
+                    CallAlias::trace_span(&anchor, &tool.trace, span)
+                        .map_err(|err| err.to_string())?,
+                ));
+            }
+            if let Some(response) = &tool.model_call_response {
+                named.extend(call_of(
+                    CallAlias::response_id(&anchor, response).map_err(|err| err.to_string())?,
+                ));
+            }
+            let stands = named
+                .into_iter()
+                .any(|call| key(CopilotRecord::Call { call }).entity(&event.run_id) == *request);
+            if stands
+                && let EventPayload::ToolCallCompleted {
+                    request_id,
+                    provenance,
+                    ..
+                } = &mut event.payload
+            {
+                *request_id = Some(request.clone());
+                provenance.scope = known.scope;
+            }
+        }
+        Ok(())
     }
 
     pub fn unique_response_ids(&self) -> usize {
@@ -471,55 +590,34 @@ impl Parsed {
         self.calls.len()
     }
 
-    /// Every pending byte offset in the parsed text, ascending.
+    /// The byte offset of every line that a later import of this text still
+    /// needs, ascending: the pending calls and tools, the finished tools that
+    /// no import takes before a call has finished, and the spans that verify
+    /// the invocation of each.
     ///
-    /// Used to map each unfinished span back to the generation that holds it
-    /// when the parse input was a concatenation of several generations.
+    /// Used to map each of them back to the generation that holds it when the
+    /// parse input was a concatenation of several generations.
     pub fn pending_offsets(&self) -> Vec<u64> {
-        let mut out: Vec<u64> = self
+        let importable = self.has_final_calls();
+        let calls = self
             .calls
             .iter()
-            .filter(|call| matches!(call.status, TerminalStatus::Pending))
-            .map(|call| call.offset)
-            .chain(
-                self.tools
-                    .iter()
-                    .filter(|tool| matches!(tool.status, TerminalStatus::Pending))
-                    .map(|tool| tool.offset),
-            )
-            .collect();
-        out.sort_unstable();
-        out
-    }
-
-    /// The earliest pending byte offset of each source session.
-    ///
-    /// Offsets are in the coordinates of the parsed text, so the caller can
-    /// map them back to a physical file when the parse input was a
-    /// concatenation.
-    pub fn pending_offsets_by_session(&self) -> BTreeMap<&str, u64> {
-        let mut out: BTreeMap<&str, u64> = BTreeMap::new();
-        for call in &self.calls {
-            if !matches!(call.status, TerminalStatus::Pending) {
-                continue;
-            }
-            if let Some(session) = call.conversation.as_deref() {
-                out.entry(session)
-                    .and_modify(|offset| *offset = (*offset).min(call.offset))
-                    .or_insert(call.offset);
+            .filter(|call| call.status == TerminalStatus::Pending)
+            .map(|call| (call.offset, call.trace.as_str()));
+        let tools = self
+            .tools
+            .iter()
+            .filter(|tool| !importable || tool.status == TerminalStatus::Pending)
+            .map(|tool| (tool.offset, tool.trace.as_str()));
+        let mut out = BTreeSet::new();
+        let mut traces = BTreeSet::new();
+        for (offset, trace) in calls.chain(tools) {
+            out.insert(offset);
+            if traces.insert(trace) {
+                out.extend(self.ownership_offsets(trace));
             }
         }
-        for tool in &self.tools {
-            if !matches!(tool.status, TerminalStatus::Pending) {
-                continue;
-            }
-            if let Some(session) = tool.conversation.as_deref() {
-                out.entry(session)
-                    .and_modify(|offset| *offset = (*offset).min(tool.offset))
-                    .or_insert(tool.offset);
-            }
-        }
-        out
+        out.into_iter().collect()
     }
 
     /// The single source session of the file, or an error when it holds
@@ -600,25 +698,51 @@ impl Parsed {
             .map(|session| session == session_id)
     }
 
-    /// The span's trace, resolved from any record that owns that span.
+    /// The span's trace and line, from any record that owns that span.
     ///
     /// A subagent invocation names the parent `execute_tool task` span, so a
     /// span may belong to an invocation, a chat call or a tool execution.
-    fn span_trace(&self, span: &str) -> Option<&str> {
+    fn span_line(&self, span: &str) -> Option<(&str, u64)> {
         if let Some(invocation) = self
             .invocations
             .iter()
             .find(|invocation| invocation.span == span)
         {
-            return Some(invocation.trace.as_str());
+            return Some((invocation.trace.as_str(), invocation.offset));
         }
         if let Some(call) = self.calls.iter().find(|call| call.span == span) {
-            return Some(call.trace.as_str());
+            return Some((call.trace.as_str(), call.offset));
         }
         self.tools
             .iter()
             .find(|tool| tool.span == span)
-            .map(|tool| tool.trace.as_str())
+            .map(|tool| (tool.trace.as_str(), tool.offset))
+    }
+
+    /// The span that started the subagent whose trace is `trace`, as far as
+    /// this text states it.
+    fn parent_line(&self, trace: &str) -> Option<(&str, u64)> {
+        let parent_span = self
+            .invocations
+            .iter()
+            .find(|invocation| invocation.trace == trace && !invocation.root)
+            .and_then(|invocation| invocation.parent_span.as_deref())?;
+        self.span_line(parent_span)
+    }
+
+    /// The lines that [`Parsed::owning_root`] reads for a span of `trace`,
+    /// also when they do not lead to a root yet.
+    fn ownership_offsets(&self, trace: &str) -> Vec<u64> {
+        let parent = self.parent_line(trace);
+        self.invocations
+            .iter()
+            .filter(|invocation| {
+                invocation.trace == trace
+                    || parent.is_some_and(|(parent_trace, _)| invocation.trace == parent_trace)
+            })
+            .map(|invocation| invocation.offset)
+            .chain(parent.map(|(_, offset)| offset))
+            .collect()
     }
 
     /// The one verified root invocation that owns `trace`.
@@ -644,12 +768,7 @@ impl Parsed {
         if !roots.is_empty() {
             return None;
         }
-        let parent_span = self
-            .invocations
-            .iter()
-            .find(|invocation| invocation.trace == trace && !invocation.root)
-            .and_then(|invocation| invocation.parent_span.as_deref())?;
-        let parent_trace = self.span_trace(parent_span)?;
+        let (parent_trace, _) = self.parent_line(trace)?;
         let parent_roots: Vec<&Invocation> = self
             .invocations
             .iter()
@@ -1402,7 +1521,11 @@ fn parse_call(record: &Value, attrs: &serde_json::Map<String, Value>, offset: u6
     })
 }
 
-fn parse_invocation(record: &Value, attrs: &serde_json::Map<String, Value>) -> Option<Invocation> {
+fn parse_invocation(
+    record: &Value,
+    attrs: &serde_json::Map<String, Value>,
+    offset: u64,
+) -> Option<Invocation> {
     if string(attrs, "gen_ai.operation.name") != Some("invoke_agent") {
         return None;
     }
@@ -1418,6 +1541,7 @@ fn parse_invocation(record: &Value, attrs: &serde_json::Map<String, Value>) -> O
             .get("gen_ai.agent.invocation.root")
             .and_then(Value::as_bool)
             == Some(true),
+        offset,
     })
 }
 
@@ -1550,7 +1674,7 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                         {
                             parsed.agent_instances.insert(instance.to_owned());
                         }
-                        if let Some(invocation) = parse_invocation(&record, attrs) {
+                        if let Some(invocation) = parse_invocation(&record, attrs, line_offset) {
                             parsed.invocations.push(invocation);
                         }
                     }
@@ -1984,14 +2108,104 @@ mod tests {
             format!("{INVOCATION}\n{tool}\n{running}\n"),
         ] {
             let parsed = parse(&waiting).unwrap();
-            assert!(parsed.has_final_tools());
+            assert_eq!(parsed.diagnostics.pending_tools, 0);
             assert!(!parsed.has_final_calls());
+            // The tool and its root are kept for the import that takes them.
+            assert_eq!(parsed.pending_offsets()[0], 0);
             let refused = parsed.events(run, "producer").unwrap_err();
             assert!(refused.contains("(copilot_no_final_chat)"), "{refused}");
         }
         let finished = parse(&format!("{INVOCATION}\n{tool}\n{CHAT}\n")).unwrap();
         assert!(finished.has_final_calls());
         assert!(finished.events(run, "producer").is_ok());
+    }
+
+    /// A subagent tool is verified over two traces, so holding it keeps the
+    /// lines of both.
+    #[test]
+    fn a_held_tool_is_not_imported_and_keeps_the_lines_that_verify_it() {
+        let run = "run_01kbg8m2q4r6t8v9x0z2b4d706";
+        let raw = include_str!("../../tests/fixtures/copilot-app-1.0.126/subagent-otel.jsonl");
+        let without_request: String = raw
+            .split_inclusive('\n')
+            .filter(|line| !line.contains(r#""spanId":"span-app-sub-chat""#))
+            .collect();
+        let tools = |parsed: &Parsed| {
+            let events = parsed.events(run, "producer").unwrap();
+            events
+                .iter()
+                .filter(|event| matches!(event.payload, EventPayload::ToolCallCompleted { .. }))
+                .count()
+        };
+        let line = |span: &str| {
+            let span = format!(r#""spanId":"{span}""#);
+            let before = without_request
+                .split_inclusive('\n')
+                .take_while(|line| !line.contains(&span));
+            before.map(str::len).sum::<usize>() as u64
+        };
+
+        let mut parsed = parse(&without_request).unwrap();
+        assert_eq!(tools(&parsed), 2);
+        assert_eq!(parsed.pending_offsets(), Vec::<u64>::new());
+        parsed.hold_unlinked_tools();
+        assert_eq!(tools(&parsed), 1);
+        assert_eq!(parsed.diagnostics.pending_tools, 1);
+        let mut needed = [
+            "span-app-root",
+            "span-app-task",
+            "span-app-sub-agent",
+            "span-app-sub-tool",
+        ]
+        .map(line);
+        needed.sort_unstable();
+        assert_eq!(parsed.pending_offsets(), needed);
+
+        // With its request here, no tool is held.
+        let mut whole = parse(raw).unwrap();
+        whole.hold_unlinked_tools();
+        assert_eq!(whole.diagnostics.pending_tools, 0);
+    }
+
+    #[test]
+    fn a_published_request_stands_only_for_a_tool_that_names_it() {
+        let run = "run_01kbg8m2q4r6t8v9x0z2b4d706";
+        let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/tool-otel.jsonl");
+        let request = |events: &[EventEnvelope]| {
+            events
+                .iter()
+                .find_map(|event| match &event.payload {
+                    EventPayload::ToolCallCompleted { request_id, .. } => Some(request_id.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let published = parse(raw).unwrap().events(run, "producer").unwrap();
+        let known = request(&published);
+        assert!(known.is_some());
+
+        let rest: String = raw
+            .split_inclusive('\n')
+            .filter(|line| !line.contains(r#""spanId":"span-chat-one-fixture""#))
+            .collect();
+        let other = rest
+            .replace(
+                r#"model_call.span_id":"span-chat-one-fixture"#,
+                r#"model_call.span_id":"span-other"#,
+            )
+            .replace(
+                r#"model_call.response_id":"call-tool-request-one-fixture"#,
+                r#"model_call.response_id":"call-other"#,
+            );
+        assert_ne!(rest, other);
+        for (text, expected) in [(rest, known), (other, None)] {
+            let parsed = parse(&text).unwrap();
+            let mut events = parsed.events(run, "producer").unwrap();
+            assert_eq!(request(&events), None);
+            let find = |id: &str| published.iter().find(|event| event.ingest_event_id == id);
+            parsed.keep_published_requests(&mut events, find).unwrap();
+            assert_eq!(request(&events), expected);
+        }
     }
 
     #[test]

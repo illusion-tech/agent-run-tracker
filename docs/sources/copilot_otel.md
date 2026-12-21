@@ -163,6 +163,12 @@ same one. A parent span shows the hierarchy only and never links a tool to a
 request. A linked tool takes the scope of its request. Any other tool is
 `run_self` when its parent is the root invocation, else `run_tree`.
 
+A tool whose request is not in the file is published without `request_id`. If
+the Run already holds this tool call with the request that the tool names, the
+published request stands, so a file can be imported again after the one with the
+request is gone. [The watcher](#following-a-growing-file) waits for a request
+that may still come back.
+
 ### Status of a tool
 
 The first matching row decides. The order differs from that of a chat, and a
@@ -256,10 +262,11 @@ when it has a finished `chat` span, and then saves its state. `--once` runs a
 single round.
 
 A round without a finished `chat` span imports nothing and succeeds; only
-[`--hook`](#hooks) fails when the file has no `chat` span at all. Tools can finish
-first: the request that issued them may belong to a file that cannot be read
-now, or be missing. The watcher keeps the files that hold these tools and imports
-them together with the first finished `chat` span of the session.
+[`--hook`](#hooks) fails when the file has no `chat` span at all. Tools can
+finish first: the request that issued them may belong to a file that cannot be
+read now, or be missing. The watcher keeps the lines of these tools and of the
+spans that verify them, and imports the tools together with the first finished
+`chat` span of the session.
 
 The state is a file in `.art/copilot-watch/` of the data repository. It holds a
 digest that identifies the current file, the committed offset, the pending
@@ -277,6 +284,15 @@ rebuilt: deleting it never changes a published record.
   first line is the same. If no such file can be read, the watcher warns with
   `pending_recovery_unavailable`, keeps the entry and tries again in the next
   round.
+- **Missing request.** While such an archive cannot be read, a finished tool
+  that names a request found in no readable file is held, whatever else of the
+  session is imported. A published tool call never changes, so without its
+  request it would conflict with the archive once that is back. When every
+  archive with pending units has been read, the tool is published with its
+  request, or without one if none of them holds it. If the archive is lost for
+  good, import the current file with `art ingest copilot-otel`, which does not
+  wait. Do so only then: if the archive does come back, the watcher fails with
+  `conflicting_record`.
 - **Late root.** When the new file names no session, the session comes from the
   archive with pending units. Several candidates fail with
   `copilot_ambiguous_session`, and none fails with `copilot_missing_chat`.

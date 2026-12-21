@@ -2103,6 +2103,7 @@ impl Watched {
     fn chat(trace: &str) -> String {
         let reply = json!({
             "gen_ai.response.id": format!("call-{trace}"),
+            "gen_ai.response.model": format!("model-{trace}"),
             "gen_ai.response.finish_reasons": ["stop"],
             "gen_ai.usage.input_tokens": 10,
             "gen_ai.usage.output_tokens": 2,
@@ -2119,45 +2120,92 @@ impl Watched {
         Self::span(trace, "tool", "execute_tool", call)
     }
 
+    /// A tool that names the chat of its trace in each attribute of `by`.
+    fn linked_tool(trace: &str, by: &[&str]) -> String {
+        let mut call = json!({
+            "gen_ai.tool.call.id": format!("linked-call-{trace}"),
+            "gen_ai.tool.name": format!("tool-{trace}"),
+            "process.exit.code": 0,
+        });
+        for name in by {
+            let chat = match *name {
+                "span_id" => format!("chat-{trace}"),
+                "response_id" => format!("call-{trace}"),
+                other => panic!("unknown attribute {other}"),
+            };
+            call[format!("github.copilot.model_call.{name}")] = json!(chat);
+        }
+        Self::span(trace, "linked", "execute_tool", call)
+    }
+
     /// The archive that holds generation `number` after its rotation.
     fn archive(&self, number: usize) -> PathBuf {
         self.source.with_file_name(format!("otel.{number}.jsonl"))
     }
 
-    /// One poll, which must succeed whatever it finds.
-    fn poll(&self) {
-        let args = [
-            "--json",
-            "--data-repo",
-            "data",
-            "--repo",
-            "demo",
-            "copilot",
-            "watch",
+    /// Import the file with `command`, which must succeed whatever it finds.
+    fn import(&self, command: &[&str]) {
+        let target = [
             "--file",
             self.source.to_str().unwrap(),
             "--run",
             Self::RUN,
             "--year-month",
             "2026-12",
-            "--once",
         ];
+        let global = ["--json", "--data-repo", "data", "--repo", "demo"];
+        let args = [&global, command, &target].concat();
         let out = run_art(&self.root, &self.root.join("config.json"), &args);
         assert!(out.status.success(), "{out:?}");
     }
 
-    /// The requests and the tool calls published so far.
-    fn published(&self) -> (usize, usize) {
+    /// One round of the watcher.
+    fn poll(&self) {
+        self.import(&["copilot", "watch", "--once"]);
+    }
+
+    /// The published records of one type.
+    fn records(&self, event: &str) -> Vec<Value> {
         let file = self
             .root
             .join("data/data/v1/repos/demo/runs/2026-12")
             .join(format!("{}.jsonl", Self::RUN));
-        let text = fs::read_to_string(file).unwrap_or_default();
-        let count = |event: &str| {
-            let event = format!("\"event_type\":\"{event}\"");
-            text.lines().filter(|line| line.contains(&event)).count()
-        };
-        (count("request_completed"), count("tool_call_completed"))
+        fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["event_type"] == event)
+            .collect()
+    }
+
+    /// The requests and the tool calls published so far.
+    fn published(&self) -> (usize, usize) {
+        (
+            self.records("request_completed").len(),
+            self.records("tool_call_completed").len(),
+        )
+    }
+
+    /// The published tools by name, each with the model of the request that
+    /// its `request_id` names. A chat of trace `a` states the model `model-a`.
+    fn links(&self) -> Vec<(String, Option<String>)> {
+        let requests = self.records("request_completed");
+        let mut links: Vec<_> = self
+            .records("tool_call_completed")
+            .iter()
+            .map(|tool| {
+                let model = tool["request_id"].as_str().map(|id| {
+                    let request = requests
+                        .iter()
+                        .find(|request| request["request_id"] == id)
+                        .expect("a tool names a published request");
+                    request["raw_model_id"].as_str().unwrap().to_owned()
+                });
+                (tool["tool_name"].as_str().unwrap().to_owned(), model)
+            })
+            .collect();
+        links.sort();
+        links
     }
 
     /// The offsets kept for the session, one per generation, and the
@@ -2253,4 +2301,136 @@ fn copilot_watcher_keeps_finished_tools_while_their_chat_is_unreadable() {
     watched.poll();
     assert_eq!(watched.published(), (2, 1));
     assert_eq!(watched.kept().0, Vec::<u64>::new());
+}
+
+/// A finished request of the session says nothing about the request that
+/// another tool names. While that one may sit in an archive that cannot be
+/// read now, the tool waits: published without its request, the same call
+/// would state something else once the archive is back.
+#[test]
+fn copilot_watcher_holds_a_tool_until_the_request_it_names_can_be_read() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let link = |tool: &str, model: Option<&str>| (tool.to_owned(), model.map(str::to_owned));
+    // How the tools name their request, and how many files follow.
+    let cases: [(&[&str], usize); 3] = [
+        (&["span_id"], 0),
+        (&["response_id"], 1),
+        (&["span_id", "response_id"], 2),
+    ];
+    for (by, rotations) in cases {
+        let name = format!("watch-tool-link-{}-{rotations}", by.join("-"));
+        let watched = Watched::new(&name);
+        fs::write(&watched.source, chat("a")).unwrap();
+        watched.poll();
+
+        // B has finished, and the chat of A cannot be read.
+        let hidden = watched.source.with_file_name("hidden.jsonl");
+        fs::rename(&watched.source, &hidden).unwrap();
+        let second = [
+            tool("a", by),
+            agent("a"),
+            Watched::tool("b"),
+            chat("b"),
+            tool("b", by),
+            agent("b"),
+        ];
+        fs::write(&watched.source, second.concat()).unwrap();
+        let mut expected = vec![link("powershell", None), link("tool-b", Some("model-b"))];
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.published(), (1, 2), "{name}");
+            assert_eq!(watched.links(), expected, "{name}");
+        }
+
+        // More files follow before A is back.
+        for (index, trace) in ["c", "d"].iter().take(rotations).enumerate() {
+            fs::rename(&watched.source, watched.archive(index + 2)).unwrap();
+            fs::write(&watched.source, [chat(trace), agent(trace)].concat()).unwrap();
+            watched.poll();
+            assert_eq!(watched.links(), expected, "{name}");
+        }
+
+        fs::rename(&hidden, watched.archive(1)).unwrap();
+        expected.insert(1, link("tool-a", Some("model-a")));
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.published().0, 2 + rotations, "{name}");
+            assert_eq!(watched.links(), expected, "{name}");
+            assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
+        }
+    }
+}
+
+/// The wait ends when no unread archive is left that could hold the request.
+#[test]
+fn copilot_watcher_publishes_a_tool_whose_request_is_in_no_file() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let watched = Watched::new("watch-tool-link-lost");
+    fs::write(&watched.source, chat("x")).unwrap();
+    watched.poll();
+
+    let hidden = watched.source.with_file_name("hidden.jsonl");
+    fs::rename(&watched.source, &hidden).unwrap();
+    let second = [tool("a", &["span_id"]), agent("a"), chat("b"), agent("b")];
+    fs::write(&watched.source, second.concat()).unwrap();
+    watched.poll();
+    assert_eq!(watched.published(), (1, 0));
+
+    fs::rename(&hidden, watched.archive(1)).unwrap();
+    for _ in 0..2 {
+        watched.poll();
+        assert_eq!(watched.published(), (1, 1));
+        assert_eq!(watched.links(), [("tool-a".to_owned(), None)]);
+    }
+}
+
+/// An archive can be lost for good. An explicit import knows of no missing
+/// file and publishes the tool that the watcher holds for it.
+#[test]
+fn copilot_watcher_goes_on_after_an_explicit_import_of_a_held_tool() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let watched = Watched::new("watch-tool-link-gone");
+    fs::write(&watched.source, chat("a")).unwrap();
+    watched.poll();
+
+    fs::remove_file(&watched.source).unwrap();
+    let second = [tool("a", &["span_id"]), agent("a"), chat("b"), agent("b")];
+    fs::write(&watched.source, second.concat()).unwrap();
+    watched.poll();
+    assert_eq!(watched.published(), (1, 0));
+
+    watched.import(&["ingest", "copilot-otel"]);
+    watched.poll();
+    assert_eq!(watched.published(), (1, 1));
+    assert_eq!(watched.links(), [("tool-a".to_owned(), None)]);
+}
+
+/// A file can be rotated between a request and the tool it issued. Its archive
+/// is not read again once the request is imported, while the current file is
+/// read whole in every round.
+#[test]
+fn copilot_watcher_keeps_the_request_of_a_tool_after_its_archive_is_done() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let links = [("tool-a".to_owned(), Some("model-a".to_owned()))];
+    let attributes: [&[&str]; 3] = [&["span_id"], &["response_id"], &["span_id", "response_id"]];
+    for by in attributes {
+        let watched = Watched::new(&format!("watch-tool-link-done-{}", by.join("-")));
+        fs::write(&watched.source, chat("a")).unwrap();
+        watched.poll();
+
+        fs::rename(&watched.source, watched.archive(1)).unwrap();
+        let second = [tool("a", by), agent("a"), chat("b"), agent("b")].concat();
+        fs::write(&watched.source, &second).unwrap();
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.published(), (2, 1), "{by:?}");
+            assert_eq!(watched.links(), links, "{by:?}");
+        }
+        // The archive is not needed any more, nor is the private state.
+        fs::remove_file(watched.archive(1)).unwrap();
+        fs::remove_dir_all(watched.root.join("data/.art/copilot-watch")).unwrap();
+        watched.poll();
+        assert_eq!(watched.links(), links, "{by:?}");
+        assert_eq!(watched.kept(), (Vec::new(), second.len() as u64), "{by:?}");
+    }
 }

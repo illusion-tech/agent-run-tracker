@@ -24,6 +24,14 @@ are described on their GitHub Release pages.
   round, and it keeps the finished tools, also when the file is rotated, until it
   imports them with the first finished request. `art ingest copilot-otel` still
   refuses such a file.
+- **`art copilot watch` keeps the request of a tool across rotated files.** When
+  a file was rotated between a request and the tool it issued, the watcher could
+  stop in every later round with `conflicting_record`. It published the tool
+  without its request while the archive could not be read, or read the tool again
+  after the archive was done. A tool now waits while an archive that may hold its
+  request cannot be read, and a repeated import keeps the request that the
+  published call states. Published records do not change: a tool that was
+  published without its request stays so.
 
 ## 0.9.1
 
