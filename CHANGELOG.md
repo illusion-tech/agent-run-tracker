@@ -56,11 +56,15 @@ are described on their GitHub Release pages.
   the current file. When that file was rotated in turn, the root span in it was
   forgotten, and the request stayed pending without a message after its archive
   was back. The watcher now keeps every later file with a span that had started
-  before the archive was replaced. A lost archive no longer adds an entry for
-  each file that is lost after it. The private state of an earlier version is
-  read as it is. A request that an earlier version left pending like this can
-  still be added: join its archive and the files that follow it into one file,
-  in order, and import that into the same Run with `art ingest copilot-otel`.
+  before the archive was replaced, or that states no start. Files with newer
+  spans only are dropped once they are rotated and can be read. Files that cannot
+  be read used to add an entry each for good. Of those without a known needed
+  span, a session now waits for the eight most recent, and the new warning
+  `pending_recovery_given_up` reports each older one that it gives up. The
+  private state of an earlier version is read as it is. A request that an earlier
+  version left pending like this can still be added: join its archive and the
+  files that follow it into one file, in order, and import that into the same Run
+  with `art ingest copilot-otel`.
 - **Copilot sessions keyed by response ID take no more imports.** A session that
   is registered with `otel_response_id_v1` is refused with
   `copilot_retired_key_scheme` before any write. Its records stay readable and

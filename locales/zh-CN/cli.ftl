@@ -30,6 +30,7 @@ finalize-already-ended = Run { $run } 已经结束，已删除其待收尾记录
 finalize-ended = Run { $run } 已结束：{ $status }，{ $completeness }；写入 { $written } 条记录
 pending-moved = 提示：本次导入读取文件后，文件已有变化，因此本次导入的未完成项不作为 art run end 的证据。请在结束 Run 前重新导入该区间。
 pending-unrecorded = 警告：导入已写入，但未能为 art run end 记下本次导入的未完成项：{ $error }
+copilot-recovery-given-up = 警告：watcher 不再等待 { $count } 个较早的、读不到的轮转文件 (pending_recovery_given_up)。之前各轮没有在其中发现所需的 span，但文件在轮转前可能还有新增。如果有请求一直待定，请恢复这些文件，与之后的文件按顺序拼成一个，再用 art ingest copilot-otel 导入。
 restored = 已恢复 { $run }（{ $status }）
 ended = 已结束 { $run }（{ $status }，耗时 { $wall }）
 cleared = 已清除已结束的 { $run } 的活动指针（{ $status }，耗时 { $wall }）

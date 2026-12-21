@@ -60,13 +60,20 @@ pub enum Reason {
     /// It holds a pending unit, or a span that verifies one.
     #[default]
     Pending,
-    /// It holds a span that may verify a unit of another generation, which
+    /// It holds a span that may verify a pending unit of an archive, which
     /// nobody can tell while an archive cannot be read.
     MayVerify,
-    /// It was the current generation while an archive could not be read. It
-    /// held no such span yet, but it could still grow.
-    Current,
+    /// No round found such a span in it. It can still hold one: it can have
+    /// grown after its last round, or it follows an archive that did.
+    Unproven,
 }
+
+/// How many archives that cannot be read, and in which no round found a needed
+/// span, a session waits for.
+///
+/// Without a limit, a lost archive would leave an entry for every later file
+/// that is lost as well.
+pub const MAX_UNPROVEN: usize = 8;
 
 impl Reason {
     fn is_pending(&self) -> bool {
@@ -79,18 +86,13 @@ impl PendingEvidence {
     pub fn is_in(&self, generation: &str) -> bool {
         self.generation == generation
     }
-
-    /// Whether to wait for the archive of this entry when it cannot be read.
-    ///
-    /// Without this limit, a lost archive would leave an entry for every later
-    /// file that is lost as well.
-    pub fn outlasts_its_archive(&self) -> bool {
-        self.reason != Reason::Current
-    }
 }
 
 impl WatchState {
     /// Make `generation` the current one, as a round finds it at `now_ms`.
+    ///
+    /// The times of the entries follow the order of the generations, also when
+    /// the clock was set back in between.
     pub fn enter(&mut self, generation: Option<String>, now_ms: i64) {
         // The first successful round records the generation it saw, so the
         // next round can detect a rotation.
@@ -101,6 +103,10 @@ impl WatchState {
             self.committed_offset = 0;
         }
         let current = generation.as_deref().unwrap_or_default();
+        let times = self.pending.values().flatten();
+        let now_ms = times
+            .filter_map(|entry| entry.replaced_ms)
+            .fold(now_ms, i64::max);
         for entry in self.pending.values_mut().flatten() {
             if entry.is_in(current) {
                 entry.replaced_ms = None;
@@ -112,6 +118,15 @@ impl WatchState {
     }
 }
 
+/// What a session keeps after a round.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Retained {
+    pub entries: Vec<PendingEvidence>,
+    /// How many archives that cannot be read the session no longer waits for,
+    /// because of [`MAX_UNPROVEN`].
+    pub given_up: usize,
+}
+
 /// The entries that a session keeps after a round.
 ///
 /// `older` holds the entries that the round started with, each with the place
@@ -121,72 +136,119 @@ impl WatchState {
 /// tells whether a span within a place had started by a time.
 ///
 /// `pending` cannot name a line whose only use is to verify a unit in an
-/// archive that could not be read. Such a line belongs to a span that had
-/// started when that archive was replaced. While an archive cannot be read, a
-/// file with such a span is therefore kept from its entry on, and the current
-/// file, which can still grow, from its start. Later files hold no such span,
-/// so a lost archive does not keep them.
+/// archive that could not be read, and nobody knows all units of such an
+/// archive: it can have grown after its last round. But the span on such a line
+/// had started when the archive was replaced. While an archive cannot be read,
+/// a later file with a span from before that time is therefore kept from its
+/// entry on, and the current file, which can still grow, from its start. Files
+/// with newer spans only are not needed, so a lost archive does not keep them.
 pub fn retain(
-    older: Vec<(PendingEvidence, Option<Range<u64>>)>,
+    mut older: Vec<(PendingEvidence, Option<Range<u64>>)>,
     current: Option<(&str, Range<u64>)>,
     pending: &[u64],
     started_by: impl Fn(&Range<u64>, i64) -> bool,
-) -> Vec<PendingEvidence> {
+) -> Retained {
+    type Older = (PendingEvidence, Option<Range<u64>>);
     let first_in = |place: &Range<u64>| pending.iter().copied().find(|at| place.contains(at));
-    let has_pending = |(entry, place): &(PendingEvidence, Option<Range<u64>>)| match place {
+    let has_units = |(entry, place): &Older| match place {
         Some(place) => first_in(place).is_some(),
         None => entry.reason == Reason::Pending,
     };
-    if pending.is_empty() && !older.iter().any(has_pending) {
-        return Vec::new();
-    }
-    let unreadable = older.iter().any(|(_, place)| place.is_none());
-    // Units of a readable archive count too: what verifies them can lead
-    // through the archive that cannot be read.
-    let until = older
-        .iter()
-        .filter(|older| unreadable && has_pending(older))
-        .filter_map(|(entry, _)| entry.replaced_ms)
-        .max();
-    let may_verify = |place: &Range<u64>| until.is_some_and(|until| started_by(place, until));
 
-    let mut kept = Vec::new();
+    // The span that an archive was kept for is found, but the archive can still
+    // hold lines that no round has read.
+    let units: Vec<_> = older
+        .iter()
+        .filter(|older| has_units(older))
+        .filter_map(|(entry, _)| entry.replaced_ms)
+        .collect();
+    for (entry, place) in &mut older {
+        let replaced = entry.replaced_ms.unwrap_or(i64::MAX);
+        if place.is_none()
+            && entry.reason == Reason::MayVerify
+            && !units.iter().any(|time| *time <= replaced)
+        {
+            entry.reason = Reason::Unproven;
+        }
+    }
+
+    // The most recent ones are the most likely to come back.
+    let unproven = |(entry, place): &Older| place.is_none() && entry.reason == Reason::Unproven;
+    let given_up = older
+        .iter()
+        .filter(|older| unproven(older))
+        .count()
+        .saturating_sub(MAX_UNPROVEN);
+    let mut left = given_up;
+    older.retain(|older| {
+        let drop = left > 0 && unproven(older);
+        left -= usize::from(drop);
+        !drop
+    });
+
+    // The archives that may need a span of a later file, each with the time of
+    // its replacement and whether it has pending units. One that can be read
+    // counts for its units, because what verifies them can lead through an
+    // archive that cannot.
+    let unreadable = older.iter().any(|(_, place)| place.is_none());
+    let needing: Vec<(i64, bool)> = older
+        .iter()
+        .filter(|older| unreadable && (older.1.is_none() || has_units(older)))
+        .filter_map(|older| Some((older.0.replaced_ms?, has_units(older))))
+        .collect();
+    let reason = |place: &Range<u64>, replaced_ms: Option<i64>| {
+        // Only an archive that was replaced no later comes before this file.
+        let may_verify = |units_only: bool| {
+            needing
+                .iter()
+                .filter(|(time, units)| {
+                    (*units || !units_only) && replaced_ms.is_none_or(|replaced| *time <= replaced)
+                })
+                .map(|(time, _)| *time)
+                .max()
+                .is_some_and(|time| started_by(place, time))
+        };
+        if first_in(place).is_some() {
+            Some(Reason::Pending)
+        } else if may_verify(true) {
+            Some(Reason::MayVerify)
+        } else if may_verify(false) {
+            Some(Reason::Unproven)
+        } else {
+            None
+        }
+    };
+
+    let mut entries = Vec::new();
     for (mut entry, place) in older {
         if let Some(place) = place {
-            let first = first_in(&place);
-            let may_verify = may_verify(&place);
-            entry.reason = match first {
-                Some(_) => Reason::Pending,
-                None if may_verify => Reason::MayVerify,
-                None => continue,
+            let Some(reason) = reason(&place, entry.replaced_ms) else {
+                continue;
             };
-            if let Some(first) = first
-                && !may_verify
+            entry.reason = reason;
+            if let Some(first) = first_in(&place)
+                && !unreadable
             {
                 entry.offset += first - place.start;
             }
         }
-        kept.push(entry);
+        entries.push(entry);
     }
     if let Some((generation, place)) = current {
         let first = first_in(&place);
         if unreadable || first.is_some() {
-            kept.push(PendingEvidence {
+            entries.push(PendingEvidence {
                 generation: generation.to_owned(),
                 offset: match first {
                     Some(first) if !unreadable => first - place.start,
                     _ => 0,
                 },
                 replaced_ms: None,
-                reason: match first {
-                    Some(_) => Reason::Pending,
-                    None if may_verify(&place) => Reason::MayVerify,
-                    None => Reason::Current,
-                },
+                reason: reason(&place, None).unwrap_or(Reason::Unproven),
             });
         }
     }
-    kept
+    Retained { entries, given_up }
 }
 
 /// The state file of one source path under the data repository.
@@ -315,10 +377,31 @@ mod tests {
     }
 
     #[test]
+    fn the_times_of_the_entries_follow_the_order_of_the_generations() {
+        let mut state = WatchState {
+            generation: Some("b".into()),
+            pending: BTreeMap::from([(
+                "one".into(),
+                vec![
+                    entry("a", 0, Some(50), Reason::Pending),
+                    entry("b", 0, None, Reason::Unproven),
+                ],
+            )]),
+            ..WatchState::default()
+        };
+        // The clock was set back.
+        state.enter(Some("c".into()), 20);
+        assert_eq!(state.pending["one"][1].replaced_ms, Some(50));
+        // The file is back in place.
+        state.enter(Some("b".into()), 60);
+        assert_eq!(state.pending["one"][1].replaced_ms, None);
+    }
+
+    #[test]
     fn only_files_with_a_span_from_before_wait_for_an_unreadable_archive() {
         let lost = entry("lost", 3, Some(100), Reason::Pending);
         let next = entry("next", 5, Some(200), Reason::MayVerify);
-        let after = entry("after", 0, Some(300), Reason::Current);
+        let after = entry("after", 0, Some(300), Reason::Unproven);
         // The spans of `next` started at 90, those of `after` at 150, and
         // those of the current file at 250.
         let started_by = |place: &Range<u64>, time: i64| match place.start {
@@ -326,44 +409,97 @@ mod tests {
             10 => time >= 150,
             _ => time >= 250,
         };
-        let older = |first: Option<Range<u64>>, second: Option<Range<u64>>| {
-            vec![
+        let kept = |first: Option<Range<u64>>, second: Option<Range<u64>>, pending: &[u64]| {
+            let older = vec![
                 (lost.clone(), first),
                 (next.clone(), second),
                 (after.clone(), Some(10..20)),
-            ]
+            ];
+            let kept = retain(older, Some(("current", 20..30)), pending, started_by);
+            assert_eq!(kept.given_up, 0);
+            kept.entries
         };
-        let current = Some(("current", 20..30));
-        let growing = entry("current", 0, None, Reason::Current);
+        let growing = entry("current", 0, None, Reason::Unproven);
 
-        // `next` stays as it is, also when it has a pending line behind.
-        let kept = retain(older(None, Some(0..10)), current.clone(), &[], started_by);
-        assert_eq!(kept, [lost.clone(), next.clone(), growing.clone()]);
-        let kept = retain(older(None, Some(0..10)), current.clone(), &[8], started_by);
-        let mut pending = next.clone();
-        pending.reason = Reason::Pending;
-        // The pending line of `next` may lead to a span from before 200.
-        let mut after_kept = after.clone();
-        after_kept.reason = Reason::MayVerify;
-        assert_eq!(kept, [lost.clone(), pending, after_kept, growing]);
-
-        // Nothing is pending any more, so nothing waits for `next`.
-        let kept = retain(older(Some(0..0), None), current.clone(), &[], started_by);
-        assert_eq!(kept, []);
-        // Every archive can be read: only pending lines count.
-        let kept = retain(
-            older(Some(0..0), Some(0..10)),
-            current,
-            &[8, 24],
-            started_by,
-        );
+        // Only `next` can hold a span that `lost` needs. It stays as it is,
+        // also when a pending line comes later in it.
         assert_eq!(
-            kept,
+            kept(None, Some(0..10), &[]),
+            [lost.clone(), next.clone(), growing.clone()]
+        );
+        let pending = entry("next", 5, Some(200), Reason::Pending);
+        let may_verify = entry("after", 0, Some(300), Reason::MayVerify);
+        assert_eq!(
+            kept(None, Some(0..10), &[8]),
+            [lost.clone(), pending, may_verify, growing.clone()]
+        );
+        // `next` can have grown, so `after` can hold a span for that part.
+        assert_eq!(
+            kept(None, None, &[]),
+            [lost.clone(), next.clone(), after.clone(), growing]
+        );
+
+        // Nothing is pending any more. `next` can still have grown.
+        let unproven = entry("next", 5, Some(200), Reason::Unproven);
+        let growing = entry("current", 0, None, Reason::Unproven);
+        assert_eq!(
+            kept(Some(0..0), None, &[]),
+            [unproven, after.clone(), growing]
+        );
+        assert_eq!(kept(Some(0..0), Some(0..10), &[]), []);
+        // Every archive can be read: only pending lines count.
+        assert_eq!(
+            kept(Some(0..0), Some(0..10), &[8, 24]),
             [
                 entry("next", 13, Some(200), Reason::Pending),
                 entry("current", 4, None, Reason::Pending)
             ]
         );
+    }
+
+    #[test]
+    fn a_lost_archive_does_not_make_the_state_grow() {
+        // Which of the later archives are lost too. A round finds each file
+        // some time after it was started, so its first spans are older than
+        // the time at which the file before it counts as replaced.
+        for (name, step) in [("none", 0), ("every one", 1), ("every other one", 2)] {
+            let is_lost = |number: i64| step > 0 && number % step == 0;
+            let mut state = WatchState::default();
+            state.enter(Some("0".into()), 0);
+            let lost = entry("0", 0, None, Reason::Pending);
+            state.pending.insert("one".into(), vec![lost]);
+            let mut sizes = Vec::new();
+            for number in 1..60_i64 {
+                let generation = number.to_string();
+                state.enter(Some(generation.clone()), number * 100);
+                // The text of generation `n` is the place `n..n + 1`.
+                let number_of = |entry: &PendingEvidence| entry.generation.parse::<i64>().unwrap();
+                let place = |number: i64| number as u64..number as u64 + 1;
+                let older = state.pending["one"]
+                    .iter()
+                    .filter(|entry| !entry.is_in(&generation))
+                    .map(|entry| {
+                        let number = number_of(entry);
+                        let readable = number != 0 && !is_lost(number);
+                        (entry.clone(), readable.then(|| place(number)))
+                    })
+                    .collect();
+                let current = Some((generation.as_str(), place(number)));
+                let kept = retain(older, current, &[], |place, time| {
+                    place.start as i64 * 100 - 10 <= time
+                });
+                assert_eq!(kept.entries[0].generation, "0", "{name}");
+                sizes.push((kept.entries.len(), kept.given_up));
+                state.pending.insert("one".into(), kept.entries);
+            }
+            assert_eq!(sizes[30], sizes[28], "{name}");
+            assert_eq!(sizes[30], sizes[58], "{name}");
+            let lost = (1..60).filter(|number| is_lost(*number)).count();
+            let given_up: usize = sizes.iter().map(|(_, given_up)| given_up).sum();
+            // The first file after the lost one holds a span that it may need.
+            let expected = lost.saturating_sub(MAX_UNPROVEN + 1);
+            assert!(given_up.abs_diff(expected) <= 1, "{name}: {given_up}");
+        }
     }
 
     #[test]

@@ -3711,13 +3711,12 @@ fn watch_copilot_otel(
                     merged.push_str(&archive.text[from..]);
                     older.push((pending.clone(), Some(start..merged.len() as u64)));
                 }
-                None if pending.outlasts_its_archive() => {
+                None => {
                     eprintln!(
                         "warning: 轮转前的 pending 证据暂时不可读，保留待重试 (pending_recovery_unavailable)"
                     );
                     older.push((pending.clone(), None));
                 }
-                None => {}
             }
         }
         let current_start = merged.len() as u64;
@@ -3813,10 +3812,16 @@ fn watch_copilot_otel(
             &parsed.pending_offsets(),
             |place, time_ms| parsed.has_span_started_by(place, time_ms),
         );
-        if kept.is_empty() {
+        if kept.given_up > 0 {
+            eprintln!(
+                "{}",
+                msg!(cli.lang, "copilot-recovery-given-up", count = kept.given_up)
+            );
+        }
+        if kept.entries.is_empty() {
             state.pending.remove(&anchor);
         } else {
-            state.pending.insert(anchor.clone(), kept);
+            state.pending.insert(anchor.clone(), kept.entries);
         }
         state.committed_offset = state
             .pending

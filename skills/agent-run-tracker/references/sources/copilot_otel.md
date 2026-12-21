@@ -84,6 +84,11 @@ end of an unfinished invocation. Only if it is lost for good, import the current
 file with `art ingest copilot-otel`: it publishes these tools without their
 request, and that cannot be corrected later.
 
+The warning `pending_recovery_given_up` means that so many rotated files cannot
+be read that the watcher no longer waits for the oldest. If a request stays
+pending after they are back, join them with the later files in order and import
+the result with `art ingest copilot-otel`.
+
 It has no `--session`, so a file of several sessions is refused. To import at
 the end of each session instead, print the hook configuration and review it
 before you install it:
