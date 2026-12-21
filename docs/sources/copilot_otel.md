@@ -312,12 +312,12 @@ published record. A state of an earlier version is read as it is.
   waiting for the file. [New lines](#end-of-a-file) of the old file are read from
   the archive as well.
 - **Copies.** Of several files with the same first line, the longest is the
-  archive if each of the others is a beginning of it, such as a copy from before
-  the rotation. If they differ, or if all are shorter than what a round has read,
-  the watcher warns with `rotated_file_ambiguous` and waits as for a file that
-  cannot be read. Leave only the whole file there. A copy that has all that was
-  read cannot be told from the archive while the archive itself is missing, so
-  keep copies in another directory.
+  archive if each of the others, however short, is a beginning of it, such as a
+  copy from before the rotation. If they differ, or if all are shorter than what a
+  round has read, the watcher warns with `rotated_file_ambiguous` and waits as for
+  a file that cannot be read. Leave only the whole file there. A single copy that
+  has all that was read cannot be told from the archive while the archive itself
+  is missing, so keep copies in another directory.
 - **Refused.** If an import would refuse the archive, for example because it
   [holds content](#privacy), the watcher warns with `rotated_file_refused` and
   goes on with the other files. It waits as for a file that cannot be read,

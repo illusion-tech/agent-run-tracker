@@ -82,9 +82,9 @@ are described on their GitHub Release pages.
 - **`art copilot watch` checks which rotated file it reads.** It used to read the
   first file by name whose first line matched, so a copy from before the rotation
   could hide the rest of the archive. It now reads the longest file if the others
-  are beginnings of it. If they differ, or are shorter than what was read, the
-  new warning `rotated_file_ambiguous` asks to leave only the whole file, and the
-  watcher waits. An archive that an import would refuse, for example for its
+  are beginnings of it. If they differ, or all are shorter than what was read,
+  the new warning `rotated_file_ambiguous` asks to leave only the whole file, and
+  the watcher waits. An archive that an import would refuse, for example for its
   content, no longer stops every round: the new warning `rotated_file_refused`
   gives the reason, the other files are imported, and a tool whose request may be
   in that archive waits until it is corrected.

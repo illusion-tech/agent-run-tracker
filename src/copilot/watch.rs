@@ -411,19 +411,16 @@ pub enum Archive {
 /// A file can have been copied before its rotation, and a copy can go on with
 /// the files that followed. The longest file is then the one that has every
 /// line, as long as the others only stop earlier. A file that is shorter than
-/// what a round has read is not the archive.
+/// what a round has read is not the archive, but it still has to agree.
 pub fn archive(mut copies: Vec<Vec<u8>>, bytes: u64) -> Archive {
-    if copies.is_empty() {
-        return Archive::Missing;
-    }
-    copies.retain(|copy| copy.len() as u64 >= bytes);
     copies.sort_by_key(Vec::len);
-    match copies.pop() {
-        Some(whole) if copies.iter().all(|copy| whole.starts_with(copy)) => {
-            replaced_text(whole).map_or(Archive::Missing, Archive::Found)
-        }
-        _ => Archive::Ambiguous,
+    let Some(whole) = copies.pop() else {
+        return Archive::Missing;
+    };
+    if (whole.len() as u64) < bytes || !copies.iter().all(|copy| whole.starts_with(copy)) {
+        return Archive::Ambiguous;
     }
+    replaced_text(whole).map_or(Archive::Missing, Archive::Found)
 }
 
 /// The text of a replaced file, or `None` when it is not UTF-8.
@@ -661,10 +658,12 @@ mod tests {
         assert_eq!(find(&files, 9), found("{}\n{}\n[]\n"));
         // None of them has everything that was read.
         assert_eq!(find(&files, 10), Archive::Ambiguous);
-        // They go on in different ways. The length decides if it can.
+        // They go on in different ways. One that is too short to be the archive
+        // still shows that the other one may not be it.
         let files: [&[u8]; 2] = [b"{}\n[]\n[]\n", b"{}\n{}\n"];
-        assert_eq!(find(&files, 6), Archive::Ambiguous);
-        assert_eq!(find(&files, 7), found("{}\n[]\n[]\n"));
+        for bytes in [0, 6, 7, 9] {
+            assert_eq!(find(&files, bytes), Archive::Ambiguous);
+        }
 
         // Half a line at the end is not part of the text.
         for (bytes, text) in [
