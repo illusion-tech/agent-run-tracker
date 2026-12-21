@@ -39,11 +39,11 @@ use agent_run_tracker::adapters::{
     zcode,
 };
 use agent_run_tracker::baseline::check_against_base;
-use agent_run_tracker::commit_oid::{Anchor, OidError, resolve_commit_oid};
+use agent_run_tracker::commit_oid::{Checkout, OidError, resolve_commit_oid};
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, UserConfig, configured_data_repo, current_head_oid, load_active_run,
     load_user_config, persist_producer_id, resolve_data_repo, resolve_or_prepare_producer_id,
-    resolve_repo_name, save_user_config,
+    resolve_repo_name, run_active_in_repository, save_user_config,
 };
 use agent_run_tracker::copilot::COPILOT_SESSION;
 use agent_run_tracker::deferred;
@@ -1916,17 +1916,19 @@ fn handle_run(
             }
             let run_id = &target.id;
             // A link names its commit in full: `sync pr` maps full OIDs and
-            // the cache backfills a link by exact match. Only a checkout tied
-            // to the Run may expand an abbreviation.
+            // the cache backfills a link by exact match. Only a worktree of
+            // the repository the Run is active in may expand an
+            // abbreviation; shared history proves no identity.
             let original_oid = match oid {
                 Some(input) => {
-                    let base = target.active.is_none().then(|| target.base_oid()).flatten();
-                    let anchor = match (&target.active, &base) {
-                        (Some(_), _) => Anchor::Worktree,
-                        (None, Some(base)) => Anchor::Base(base),
-                        (None, None) => Anchor::Unknown,
+                    let checkout = if target.active.is_some()
+                        || run_active_in_repository(cwd, run_id, &target.repo)
+                    {
+                        Checkout::OfRun
+                    } else {
+                        Checkout::Unconfirmed
                     };
-                    resolve_commit_oid(cwd, &input, anchor)
+                    resolve_commit_oid(cwd, &input, checkout)
                         .map_err(|err| oid_error(&input, run_id, err))?
                 }
                 None => current_head_oid(cwd).ok_or_else(|| {
@@ -2094,19 +2096,6 @@ struct RunTarget {
 }
 
 impl RunTarget {
-    /// The commit the Run started from, as its `run_started` record holds
-    /// it, or `None` when the file or the record holds none. Records are
-    /// only appended, so it is read without the write lock.
-    fn base_oid(&self) -> Option<String> {
-        let path = resolve_run_file(&self.root, &self.repo, &self.month, &self.id).ok()?;
-        fs::read_to_string(path).ok()?.lines().find_map(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).ok()?;
-            (event["event_type"] == "run_started")
-                .then(|| event["base_oid"].as_str().map(str::to_owned))
-                .flatten()
-        })
-    }
-
     /// 输入日志可能读取很久。读取后才开启写入事务，并在事务内核验起点、预检和提交。
     fn append(
         &self,
@@ -2165,7 +2154,7 @@ fn oid_error(input: &str, run: &str, err: OidError) -> CliError {
             "`{input}` 对应当前仓库的多个提交；请给出更长的前缀或完整 OID ({code})"
         )),
         OidError::AbbreviatedUnconfirmedRepository => CliError::Validation(format!(
-            "`{input}` 是缩写 OID；无法确认当前 Git 仓库是 Run `{run}` 的源码仓（Run 未记录起点提交，或本仓库没有它），不在此展开。请在该 Run 的源码仓内运行或传入完整 OID ({code})"
+            "`{input}` 是缩写 OID；当前 Git 仓库没有哪个工作树持有 Run `{run}` 的活动指针（Run 不在此仓库中活动、已结束，或这是另一个克隆或 fork），不在此展开。请在该 Run 活动的工作树内运行或传入完整 OID ({code})"
         )),
         OidError::AbbreviatedOutsideRepository => CliError::Validation(format!(
             "`{input}` 是缩写 OID；不在 Git 仓库中时只接受完整 OID（SHA-1 为 40 位、SHA-256 为 64 位十六进制），请在仓库内运行或传入完整 OID ({code})"

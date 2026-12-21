@@ -241,11 +241,11 @@ fn oids_that_name_no_single_commit_are_refused_without_a_write() {
     }
 }
 
-/// Git can only vouch for the checkout it runs in, so `--oid` is expanded
-/// only in a checkout tied to the Run: its own worktree, or one that holds
-/// the commit the Run started from.
+/// Git can only vouch for the object database it reads, and shared
+/// history proves no identity, so `--oid` is expanded only in a worktree of
+/// the repository where the Run is active: its own, or a linked worktree.
 #[test]
-fn abbreviations_expand_only_in_the_runs_repository() {
+fn abbreviations_expand_only_where_the_run_is_active() {
     for (format, len) in FORMATS {
         let w = Workspace::new("link-source", format);
         let (run, file) = w.start();
@@ -277,14 +277,14 @@ fn abbreviations_expand_only_in_the_runs_repository() {
         );
         let foreign = run_git(&other, &["rev-parse", "HEAD"]);
         let before = fs::read(&file).unwrap();
-        // Another repository holds the commit, but not the Run's start.
+        // Another repository holds the commit, but not the Run.
         refused(
             &w.link(&other, &run, &foreign[..10]),
             "abbreviated_oid_unconfirmed_repository",
         );
         assert_eq!(fs::read(&file).unwrap(), before, "{format}");
 
-        // A linked worktree of the Run's repository holds its start.
+        // A linked worktree of the repository where the Run is active.
         let mine = w.commit("one.txt", "feat: one");
         let tree = w.root.join("tree");
         run_git(
@@ -302,7 +302,7 @@ fn abbreviations_expand_only_in_the_runs_repository() {
         assert_eq!(linked["original_oid"], foreign.as_str());
         assert_eq!(Workspace::linked(&file), [mine.clone(), foreign.clone()]);
 
-        // A Run that records no start ties no checkout to it.
+        // A Run that is active nowhere ties no checkout to it.
         let id = w.json(&w.work, &["new-id"])["run_id"]
             .as_str()
             .unwrap()
@@ -313,7 +313,105 @@ fn abbreviations_expand_only_in_the_runs_repository() {
         );
         let linked: Value = serde_json::from_slice(&w.link(&w.work, &id, &mine).stdout).unwrap();
         assert_eq!(linked["original_oid"], mine.as_str());
+
+        // A Run active in a linked worktree is seen from the main one.
+        let started = w.json(
+            &tree,
+            &[
+                "run",
+                "start",
+                "--harness",
+                "openai/codex/cli",
+                "--task",
+                TASK,
+                "--year-month",
+                MONTH,
+            ],
+        );
+        let second = started["run_id"].as_str().unwrap();
+        let linked: Value =
+            serde_json::from_slice(&w.link(&w.work, second, &mine[..7]).stdout).unwrap();
+        assert_eq!(linked["original_oid"], mine.as_str());
+
+        // Once the Run ends, its own worktree no longer vouches for it.
+        let before = fs::read(&file).unwrap();
+        w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+        let ended = fs::read(&file).unwrap();
+        assert!(ended.starts_with(&before));
+        refused(
+            &w.link(&w.work, &run, &mine[..7]),
+            "abbreviated_oid_unconfirmed_repository",
+        );
+        assert_eq!(fs::read(&file).unwrap(), ended, "{format}");
         assert_eq!((mine.len(), foreign.len()), (len, len));
+    }
+}
+
+/// A clone of the Run's repository and a fork of it share its history, the
+/// Run's start included, and may even name the target repository as a
+/// remote; neither proves that it is the repository the Run works in, so
+/// neither expands an abbreviation, while a full OID is taken as given.
+#[test]
+fn shared_history_does_not_expand_abbreviations() {
+    for (format, len) in FORMATS {
+        let w = Workspace::new("link-fork", format);
+        let (run, file) = w.start();
+        let mine = w.commit("one.txt", "feat: one");
+        let clone = w.root.join("clone");
+        let fork = w.root.join("fork");
+        for dir in [&clone, &fork] {
+            run_git(
+                &w.root,
+                &[
+                    "clone",
+                    "-q",
+                    w.work.to_str().unwrap(),
+                    dir.to_str().unwrap(),
+                ],
+            );
+        }
+        let target = "https://github.com/illusion-tech/demo.git";
+        run_git(&clone, &["remote", "set-url", "origin", target]);
+        run_git(
+            &fork,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/someone/demo.git",
+            ],
+        );
+        run_git(&fork, &["remote", "add", "upstream", target]);
+        fs::write(fork.join("two.txt"), "fork").unwrap();
+        run_git(&fork, &["add", "two.txt"]);
+        run_git(
+            &fork,
+            &[
+                "-c",
+                "user.name=Test Agent",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "feat: fork only",
+            ],
+        );
+        let theirs = run_git(&fork, &["rev-parse", "HEAD"]);
+        let before = fs::read(&file).unwrap();
+        for (dir, oid) in [(&clone, &mine), (&fork, &mine), (&fork, &theirs)] {
+            for prefix in [&oid[..7], &oid[..len - 1]] {
+                refused(
+                    &w.link(dir, &run, prefix),
+                    "abbreviated_oid_unconfirmed_repository",
+                );
+            }
+        }
+        assert_eq!(fs::read(&file).unwrap(), before, "{format}");
+
+        let linked: Value = serde_json::from_slice(&w.link(&fork, &run, &theirs).stdout).unwrap();
+        assert_eq!(linked["original_oid"], theirs.as_str());
+        assert_eq!(Workspace::linked(&file), [theirs]);
     }
 }
 
