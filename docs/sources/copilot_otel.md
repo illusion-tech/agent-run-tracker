@@ -289,9 +289,12 @@ the spans that verify them, and imports the tools together with the first
 finished `chat` span of the session.
 
 The state is a file in `.art/copilot-watch/` of the data repository. It holds a
-digest that identifies the current file, the committed offset, the pending
-offsets of each session and the Run of each session. It is private and can be
-rebuilt: deleting it never changes a published record.
+digest that identifies the current file, the committed offset and the Run of
+each session. For each session it also lists the files that a later round still
+needs: the digest of the file, the offset to read it from, when the watcher
+first found it replaced, and why it is kept. The state is private and can be
+rebuilt: deleting it never changes a published record. A state of an earlier
+version is read as it is.
 
 - **Session.** The file must name one session, or `--hook` must name it. There
   is no `--session` option, so a file of several sessions fails with
@@ -304,6 +307,17 @@ rebuilt: deleting it never changes a published record.
   first line is the same. If no such file can be read, the watcher warns with
   `pending_recovery_unavailable`, keeps the entry and tries again in the next
   round.
+- **Later files.** The span that [verifies](#session-and-ownership) a unit in an
+  archive that cannot be read can be in a later file: the root invocation, or
+  the tool that started a subagent. The watcher cannot tell which spans these
+  are, but each of them had started when the archive was replaced. Until every
+  archive can be read, it therefore also keeps each later file with a span of
+  the session whose `startTime` is not after the time at which the watcher first
+  found the archive replaced. The current file is kept too, because it can still
+  grow. Files that hold only newer spans are dropped once they are rotated, so
+  an archive that is lost for good does not add one file after another. When the
+  archive of such a file cannot be read either, the watcher waits for it only if
+  a round has already found a span in it that may be needed.
 - **Missing request.** While such an archive cannot be read, a finished tool
   whose [request](#request-of-a-tool) is not found is held, whatever else of the
   session is imported. If the archive is lost for good, import the current file

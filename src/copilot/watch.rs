@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -33,12 +34,44 @@ pub struct WatchState {
 }
 
 /// Unfinished evidence of one session in one file generation.
+///
+/// An entry that an earlier version wrote has only the first two fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingEvidence {
     /// Fingerprint of the generation that holds the evidence.
     pub generation: String,
     /// Physical byte offset inside that generation's file.
     pub offset: u64,
+    /// When a round first found another generation in place of this one.
+    ///
+    /// Every line of this one had been written by then, so each of its spans
+    /// had started, and so had every span that verifies one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_ms: Option<i64>,
+    /// Why the entry is kept, as of the last round that read the generation.
+    #[serde(default, skip_serializing_if = "Reason::is_pending")]
+    pub reason: Reason,
+}
+
+/// Why a session keeps a generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// It holds a pending unit, or a span that verifies one.
+    #[default]
+    Pending,
+    /// It holds a span that may verify a unit of another generation, which
+    /// nobody can tell while an archive cannot be read.
+    MayVerify,
+    /// It was the current generation while an archive could not be read. It
+    /// held no such span yet, but it could still grow.
+    Current,
+}
+
+impl Reason {
+    fn is_pending(&self) -> bool {
+        *self == Self::Pending
+    }
 }
 
 impl PendingEvidence {
@@ -46,6 +79,114 @@ impl PendingEvidence {
     pub fn is_in(&self, generation: &str) -> bool {
         self.generation == generation
     }
+
+    /// Whether to wait for the archive of this entry when it cannot be read.
+    ///
+    /// Without this limit, a lost archive would leave an entry for every later
+    /// file that is lost as well.
+    pub fn outlasts_its_archive(&self) -> bool {
+        self.reason != Reason::Current
+    }
+}
+
+impl WatchState {
+    /// Make `generation` the current one, as a round finds it at `now_ms`.
+    pub fn enter(&mut self, generation: Option<String>, now_ms: i64) {
+        // The first successful round records the generation it saw, so the
+        // next round can detect a rotation.
+        if self.generation.is_some() && self.generation != generation {
+            // A rotation keeps every session's pending evidence: each entry
+            // names the generation that holds it, so an older generation is
+            // still re-read instead of being dropped with the old cursor.
+            self.committed_offset = 0;
+        }
+        let current = generation.as_deref().unwrap_or_default();
+        for entry in self.pending.values_mut().flatten() {
+            if entry.is_in(current) {
+                entry.replaced_ms = None;
+            } else {
+                entry.replaced_ms.get_or_insert(now_ms);
+            }
+        }
+        self.generation = generation;
+    }
+}
+
+/// The entries that a session keeps after a round.
+///
+/// `older` holds the entries that the round started with, each with the place
+/// of its text in the text of the round, or `None` when its archive could not
+/// be read. `current` is the current generation with its place. `pending` are
+/// the offsets of the lines that a later round needs, ascending. `started_by`
+/// tells whether a span within a place had started by a time.
+///
+/// `pending` cannot name a line whose only use is to verify a unit in an
+/// archive that could not be read. Such a line belongs to a span that had
+/// started when that archive was replaced. While an archive cannot be read, a
+/// file with such a span is therefore kept from its entry on, and the current
+/// file, which can still grow, from its start. Later files hold no such span,
+/// so a lost archive does not keep them.
+pub fn retain(
+    older: Vec<(PendingEvidence, Option<Range<u64>>)>,
+    current: Option<(&str, Range<u64>)>,
+    pending: &[u64],
+    started_by: impl Fn(&Range<u64>, i64) -> bool,
+) -> Vec<PendingEvidence> {
+    let first_in = |place: &Range<u64>| pending.iter().copied().find(|at| place.contains(at));
+    let has_pending = |(entry, place): &(PendingEvidence, Option<Range<u64>>)| match place {
+        Some(place) => first_in(place).is_some(),
+        None => entry.reason == Reason::Pending,
+    };
+    if pending.is_empty() && !older.iter().any(has_pending) {
+        return Vec::new();
+    }
+    let unreadable = older.iter().any(|(_, place)| place.is_none());
+    // Units of a readable archive count too: what verifies them can lead
+    // through the archive that cannot be read.
+    let until = older
+        .iter()
+        .filter(|older| unreadable && has_pending(older))
+        .filter_map(|(entry, _)| entry.replaced_ms)
+        .max();
+    let may_verify = |place: &Range<u64>| until.is_some_and(|until| started_by(place, until));
+
+    let mut kept = Vec::new();
+    for (mut entry, place) in older {
+        if let Some(place) = place {
+            let first = first_in(&place);
+            let may_verify = may_verify(&place);
+            entry.reason = match first {
+                Some(_) => Reason::Pending,
+                None if may_verify => Reason::MayVerify,
+                None => continue,
+            };
+            if let Some(first) = first
+                && !may_verify
+            {
+                entry.offset += first - place.start;
+            }
+        }
+        kept.push(entry);
+    }
+    if let Some((generation, place)) = current {
+        let first = first_in(&place);
+        if unreadable || first.is_some() {
+            kept.push(PendingEvidence {
+                generation: generation.to_owned(),
+                offset: match first {
+                    Some(first) if !unreadable => first - place.start,
+                    _ => 0,
+                },
+                replaced_ms: None,
+                reason: match first {
+                    Some(_) => Reason::Pending,
+                    None if may_verify(&place) => Reason::MayVerify,
+                    None => Reason::Current,
+                },
+            });
+        }
+    }
+    kept
 }
 
 /// The state file of one source path under the data repository.
@@ -125,6 +266,106 @@ pub fn save(path: &Path, state: &WatchState) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn entry(
+        generation: &str,
+        offset: u64,
+        replaced_ms: Option<i64>,
+        reason: Reason,
+    ) -> PendingEvidence {
+        PendingEvidence {
+            generation: generation.into(),
+            offset,
+            replaced_ms,
+            reason,
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_time_counts_as_replaced_at_the_next_round() {
+        let mut state: WatchState = serde_json::from_str(
+            r#"{"generation":"b","committed_offset":5,"bindings":{},"pending":{
+                "one":[{"generation":"b","offset":0},{"generation":"a","offset":3}],
+                "two":[{"generation":"b","offset":4}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            state.pending["one"],
+            [
+                entry("b", 0, None, Reason::Pending),
+                entry("a", 3, None, Reason::Pending)
+            ]
+        );
+        // The time of each entry is the first round that found it replaced,
+        // whichever session that round served.
+        for (generation, now, committed, times) in [
+            ("b", 10, 5, [None, Some(10), None]),
+            ("c", 20, 0, [Some(20), Some(10), Some(20)]),
+            ("d", 30, 0, [Some(20), Some(10), Some(20)]),
+        ] {
+            state.enter(Some(generation.into()), now);
+            assert_eq!(state.committed_offset, committed, "{generation}");
+            let found: Vec<_> = state
+                .pending
+                .values()
+                .flatten()
+                .map(|entry| entry.replaced_ms)
+                .collect();
+            assert_eq!(found, times, "{generation}");
+        }
+    }
+
+    #[test]
+    fn only_files_with_a_span_from_before_wait_for_an_unreadable_archive() {
+        let lost = entry("lost", 3, Some(100), Reason::Pending);
+        let next = entry("next", 5, Some(200), Reason::MayVerify);
+        let after = entry("after", 0, Some(300), Reason::Current);
+        // The spans of `next` started at 90, those of `after` at 150, and
+        // those of the current file at 250.
+        let started_by = |place: &Range<u64>, time: i64| match place.start {
+            0 => time >= 90,
+            10 => time >= 150,
+            _ => time >= 250,
+        };
+        let older = |first: Option<Range<u64>>, second: Option<Range<u64>>| {
+            vec![
+                (lost.clone(), first),
+                (next.clone(), second),
+                (after.clone(), Some(10..20)),
+            ]
+        };
+        let current = Some(("current", 20..30));
+        let growing = entry("current", 0, None, Reason::Current);
+
+        // `next` stays as it is, also when it has a pending line behind.
+        let kept = retain(older(None, Some(0..10)), current.clone(), &[], started_by);
+        assert_eq!(kept, [lost.clone(), next.clone(), growing.clone()]);
+        let kept = retain(older(None, Some(0..10)), current.clone(), &[8], started_by);
+        let mut pending = next.clone();
+        pending.reason = Reason::Pending;
+        // The pending line of `next` may lead to a span from before 200.
+        let mut after_kept = after.clone();
+        after_kept.reason = Reason::MayVerify;
+        assert_eq!(kept, [lost.clone(), pending, after_kept, growing]);
+
+        // Nothing is pending any more, so nothing waits for `next`.
+        let kept = retain(older(Some(0..0), None), current.clone(), &[], started_by);
+        assert_eq!(kept, []);
+        // Every archive can be read: only pending lines count.
+        let kept = retain(
+            older(Some(0..0), Some(0..10)),
+            current,
+            &[8, 24],
+            started_by,
+        );
+        assert_eq!(
+            kept,
+            [
+                entry("next", 13, Some(200), Reason::Pending),
+                entry("current", 4, None, Reason::Pending)
+            ]
+        );
+    }
+
     #[test]
     fn appending_keeps_generation_but_rotation_changes_it() {
         let growing = b"{\"a\":1}\n";
@@ -159,10 +400,10 @@ mod tests {
             committed_offset: 42,
             pending: BTreeMap::from([(
                 "src".into(),
-                vec![PendingEvidence {
-                    generation: "generation".into(),
-                    offset: 7,
-                }],
+                vec![
+                    entry("older", 7, Some(9), Reason::MayVerify),
+                    entry("generation", 0, None, Reason::Pending),
+                ],
             )]),
             bindings: BTreeMap::from([("src".into(), "run".into())]),
         };

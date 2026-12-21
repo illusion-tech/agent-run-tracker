@@ -3650,16 +3650,9 @@ fn watch_copilot_otel(
             CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
         })?;
         let generation = agent_run_tracker::copilot::watch::generation_fingerprint(&bytes);
-        // The first successful round records the generation it saw, so the
-        // next round can detect a rotation.
-        let rotated = state.generation.is_some() && state.generation != generation;
-        state.generation = generation.clone();
-        if rotated {
-            // A rotation keeps every session's pending evidence: each entry
-            // names the generation that holds it, so an older generation is
-            // still re-read instead of being dropped with the old cursor.
-            state.committed_offset = 0;
-        }
+        // The time is taken after the read, so the file that this one replaced
+        // was complete by then.
+        state.enter(generation.clone(), now_ms());
         let raw = String::from_utf8(bytes.clone())
             .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
         let current_parsed = copilot_otel::parse(&raw).map_err(CliError::Validation)?;
@@ -3703,43 +3696,31 @@ fn watch_copilot_otel(
         // generation re-evaluate an older chat's terminal state, which
         // merging already-parsed results cannot do.
         let mut merged = String::new();
-        // (generation, from, start, len): `from` is the offset inside that
-        // generation's own file, `start` its position in `merged`.
-        let mut segments: Vec<(String, usize, usize, usize)> = Vec::new();
-        // Generations whose archive could not be read now. They keep their
-        // pending entry so a later round retries instead of dropping them.
-        let mut unreadable: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
-        if let Some(entries) = state.pending.get(&anchor) {
-            for pending in entries {
-                if pending.is_in(generation.as_deref().unwrap_or_default()) {
-                    continue;
+        // Each entry with the place of its text in `merged`, or `None` when the
+        // archive could not be read now. Such an entry is kept, so a later
+        // round retries instead of dropping the evidence.
+        let mut older = Vec::new();
+        for pending in state.pending.get(&anchor).into_iter().flatten() {
+            if pending.is_in(generation.as_deref().unwrap_or_default()) {
+                continue;
+            }
+            match rotated_source(&canonical, &pending.generation) {
+                Some(archive) => {
+                    let from = (pending.offset as usize).min(archive.text.len());
+                    let start = merged.len() as u64;
+                    merged.push_str(&archive.text[from..]);
+                    older.push((pending.clone(), Some(start..merged.len() as u64)));
                 }
-                match rotated_source(&canonical, &pending.generation) {
-                    Some(archive) => {
-                        let old_raw = archive.text;
-                        let from = (pending.offset as usize).min(old_raw.len());
-                        let start = merged.len();
-                        merged.push_str(&old_raw[from..]);
-                        segments.push((
-                            pending.generation.clone(),
-                            from,
-                            start,
-                            merged.len() - start,
-                        ));
-                    }
-                    None => {
-                        // The archive is not readable yet. Keep the entry so
-                        // the next round retries; only a successful recovery
-                        // retires it.
-                        eprintln!(
-                            "warning: 轮转前的 pending 证据暂时不可读，保留待重试 (pending_recovery_unavailable)"
-                        );
-                        unreadable.push(pending.clone());
-                    }
+                None if pending.outlasts_its_archive() => {
+                    eprintln!(
+                        "warning: 轮转前的 pending 证据暂时不可读，保留待重试 (pending_recovery_unavailable)"
+                    );
+                    older.push((pending.clone(), None));
                 }
+                None => {}
             }
         }
-        let current_start = merged.len();
+        let current_start = merged.len() as u64;
         merged.push_str(&raw);
         // The verified immutable snapshot is what the session check, the
         // import and the cursor all use, so none of them re-reads the file
@@ -3773,7 +3754,7 @@ fn watch_copilot_otel(
         // has finished.
         let scope = CopilotScope {
             session: Some(&session_id),
-            incomplete: !unreadable.is_empty(),
+            incomplete: older.iter().any(|(_, place)| place.is_none()),
         };
         let published = target.copilot_records()?;
         parsed.settle_tools(scope.incomplete, |id| published.get(id));
@@ -3821,60 +3802,21 @@ fn watch_copilot_otel(
             )?;
         }
 
-        // Map every line that a later round still needs back to the generation
-        // that holds it and its physical byte offset inside that file.
-        // A recovered tail starts at `from` in that file, so the original
-        // offset is `from` plus the offset inside the tail.
-        let mut new_entries: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
-        for offset in parsed.pending_offsets() {
-            if offset >= current_start as u64 {
-                new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
-                    generation: generation.clone().unwrap_or_default(),
-                    offset: offset - current_start as u64,
-                });
-            } else if let Some((generation_name, from, start, _)) =
-                segments.iter().find(|(_, _, start, len)| {
-                    offset >= *start as u64 && offset < (*start + *len) as u64
-                })
-            {
-                new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
-                    generation: generation_name.clone(),
-                    offset: *from as u64 + (offset - *start as u64),
-                });
-            }
-        }
-        // An archive that could not be read now keeps its entry, so a later
-        // round retries instead of retiring the evidence.
-        new_entries.extend(unreadable.iter().cloned());
-        // A generation read while another archive was still unreadable may
-        // itself hold a root that pairs with the unreadable chat. Keep that
-        // generation from its very start, so no earlier root is cut off by a
-        // later pending entry of the same generation.
-        if !unreadable.is_empty()
-            && let Some(current) = generation.as_deref()
-        {
-            match new_entries.iter_mut().find(|entry| entry.is_in(current)) {
-                Some(entry) => entry.offset = 0,
-                None => new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
-                    generation: current.to_owned(),
-                    offset: 0,
-                }),
-            }
-        }
-        // One entry per generation, oldest first.
-        let mut unique: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
-        for entry in new_entries {
-            if !unique
-                .iter()
-                .any(|held| held.generation == entry.generation)
-            {
-                unique.push(entry);
-            }
-        }
-        if unique.is_empty() {
+        // Map what a later round still needs back to the generations that hold
+        // it and to physical byte offsets inside their files.
+        let current = generation
+            .as_deref()
+            .map(|generation| (generation, current_start..snapshot.len() as u64));
+        let kept = agent_run_tracker::copilot::watch::retain(
+            older,
+            current,
+            &parsed.pending_offsets(),
+            |place, time_ms| parsed.has_span_started_by(place, time_ms),
+        );
+        if kept.is_empty() {
             state.pending.remove(&anchor);
         } else {
-            state.pending.insert(anchor.clone(), unique);
+            state.pending.insert(anchor.clone(), kept);
         }
         state.committed_offset = state
             .pending
