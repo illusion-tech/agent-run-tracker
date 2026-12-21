@@ -3175,6 +3175,49 @@ fn copilot_watcher_tells_a_rotated_file_from_its_copies() {
     }
 }
 
+/// A copy that is too short to be the archive still counts against a longer file
+/// that differs from it, so that one is not imported while the archive is away.
+#[test]
+fn copilot_watcher_reads_no_file_that_contradicts_a_shorter_copy() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    for open in [false, true] {
+        // Whether the file has unfinished work when its last round ends.
+        let (last, root) = if open {
+            (chat("b"), agent("b"))
+        } else {
+            (done("b"), String::new())
+        };
+        let watched = Watched::new(&format!("watch-copies-contradict-{open}"));
+        fs::write(&watched.source, done("a")).unwrap();
+        watched.poll();
+        fs::copy(&watched.source, watched.archive(0)).unwrap();
+        watched.grow(&last);
+        watched.poll();
+        watched.grow(&done("c"));
+        fs::rename(&watched.source, watched.hidden(1)).unwrap();
+        // It has the first line of the copy, and more than what was read.
+        let other = watched.source.with_file_name("otel.other.jsonl");
+        let lines = [chat("a"), done("x"), done("y"), done("z")].concat();
+        fs::write(&other, lines).unwrap();
+        fs::write(&watched.source, [root, done("d")].concat()).unwrap();
+
+        let requests = if open { "a d" } else { "a b d" };
+        let code = "(rotated_file_ambiguous)";
+        for restored in [false, false, true] {
+            if restored {
+                watched.restore(1);
+            }
+            assert!(watched.warnings().contains(code), "{open}");
+            assert_eq!(watched.requests().join(" "), requests, "{open}");
+        }
+        fs::remove_file(&other).unwrap();
+        assert_eq!(watched.warnings(), "", "{open}");
+        assert_eq!(watched.requests().join(" "), "a b c d", "{open}");
+        assert_eq!(watched.kept().0, Vec::<u64>::new(), "{open}");
+    }
+}
+
 /// The spans of a session that a round can read do not tell when the session
 /// started. Its first round waits for a file that it may have started in.
 #[test]
