@@ -199,6 +199,7 @@ fn starts_of<'a>(
             since_ms: selection.since_ms,
             until_ms: selection.until_ms,
             finalize: true,
+            cutoff: true,
         };
         if let Ok(parsed) = claude_code::parse_claude_code_range(
             run_id,
@@ -446,6 +447,7 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
             since_ms: selection.since_ms,
             until_ms: selection.until_ms,
             finalize: true,
+            cutoff: true,
         },
         text,
         claude_code::native_dir(Path::new(&selection.file)).as_deref(),

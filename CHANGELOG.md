@@ -53,7 +53,8 @@ are described on their GitHub Release pages.
   import now writes, beside the records it publishes, one
   `transcript_coverage` record for each session of the file: counts and
   digests only, never usage, prompts or native IDs. Every proof states its
-  selection (`since_ms`, `until_ms`, `finalize`), a digest of each request
+  selection (`since_ms`, `until_ms`, `finalize`, and `cutoff` when
+  `art run finalize` closed it at a deferred Run's cutoff), a digest of each request
   record the import published for the session and the requests of the
   session it left pending. For the main transcript it adds the unanswered
   attempts among them, digests of the subagents that selected requests

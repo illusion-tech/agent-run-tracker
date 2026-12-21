@@ -208,6 +208,7 @@ fn parse_with(
         since_ms: since.map(ms),
         until_ms: until.map(ms),
         finalize,
+        cutoff: false,
     };
     parse_claude_code_range(run_id, "prod", None, &filter, &log(records)).unwrap()
 }
@@ -300,6 +301,7 @@ fn main_proof(
         since_ms,
         until_ms,
         finalize: false,
+        cutoff: false,
         requests,
         pending_requests,
         unanswered_attempts,
@@ -682,6 +684,45 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
 }
 
 #[test]
+fn a_cutoff_closes_a_finalized_range() {
+    // As `art run finalize` reads a range at the cutoff of a deferred Run.
+    let filter = TranscriptFilter {
+        until_ms: Some(ms(100)),
+        finalize: true,
+        cutoff: true,
+        ..TranscriptFilter::default()
+    };
+    let parsed =
+        parse_claude_code_range(&run(1), "prod", None, &filter, &log(&main_session())).unwrap();
+    for event in &parsed.coverage {
+        assert_eq!(record_violations(event), vec![]);
+        let EventPayload::TranscriptCoverage { proof, .. } = &event.payload else {
+            panic!("expected a coverage proof")
+        };
+        assert!(matches!(proof, CoverageProof::Main { cutoff: true, .. }));
+    }
+    // A cutoff without an upper bound, or without `finalize`, is invalid.
+    let mut open = parsed.coverage[0].clone();
+    if let EventPayload::TranscriptCoverage {
+        proof: CoverageProof::Main { until_ms, .. },
+        ..
+    } = &mut open.payload
+    {
+        *until_ms = None;
+    }
+    assert!(!record_violations(&open).is_empty());
+    let mut growing = parsed.coverage[0].clone();
+    if let EventPayload::TranscriptCoverage {
+        proof: CoverageProof::Main { finalize, .. },
+        ..
+    } = &mut growing.payload
+    {
+        *finalize = false;
+    }
+    assert!(!record_violations(&growing).is_empty());
+}
+
+#[test]
 fn only_the_harness_projects_directory_holds_a_session_where_it_wrote_it() {
     let root = temp("coverage-native-dir");
     let projects = root.join(".claude").join("projects");
@@ -990,6 +1031,7 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             since_ms: None,
             until_ms: None,
             finalize: true,
+            cutoff: false,
             agent: agt("agent-x"),
             requests: reqs(&done),
             pending_requests: 0,
@@ -1008,6 +1050,7 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             since_ms: None,
             until_ms: None,
             finalize: false,
+            cutoff: false,
             agent: agt("agent-x"),
             requests: reqs(&growing),
             pending_requests: 1,
@@ -1094,6 +1137,7 @@ fn a_compaction_log_proves_every_call_it_published() {
             since_ms: None,
             until_ms: None,
             finalize: false,
+            cutoff: false,
             requests: reqs(&parsed),
             pending_requests: 1,
             compaction_segments: vec![seg("R"), seg("R")],
@@ -1114,6 +1158,7 @@ fn a_compaction_log_proves_every_call_it_published() {
             since_ms: Some(ms(5)),
             until_ms: Some(ms(6)),
             finalize: false,
+            cutoff: false,
             requests: reqs(&late),
             pending_requests: 0,
             compaction_segments: vec![seg("R")],

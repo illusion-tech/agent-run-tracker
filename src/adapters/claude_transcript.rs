@@ -61,6 +61,9 @@ pub struct TranscriptFilter {
     /// The latest start point selected, inclusive.
     pub until_ms: Option<i64>,
     pub finalize: bool,
+    /// Whether `art run finalize` reads the range, closed at the cutoff of
+    /// a deferred Run: the coverage proofs say so.
+    pub cutoff: bool,
 }
 
 /// Reject a range that ends before it starts: it selects nothing, so an
