@@ -150,10 +150,22 @@ struct ToolExecution {
     tool_category: Option<String>,
     model_call_span: Option<String>,
     model_call_response: Option<String>,
+    /// The published request that each of the two names leads to, where this
+    /// text does not hold it as finished.
+    known_span: Option<Request>,
+    known_response: Option<Request>,
     started_at_ms: Option<i64>,
     ended_at_ms: Option<i64>,
+    /// Whether the trace leads to a verified root in this text.
+    verified: bool,
+    /// What the span itself states.
+    ended: TerminalStatus,
+    /// `ended`, or pending while an import cannot take the tool.
     status: TerminalStatus,
 }
+
+/// The `request_id` of a request and its scope, which its tools take.
+type Request = (String, MetricScope);
 
 /// A parsed file whose raw identifiers remain private to the reader.
 #[derive(Clone, Debug, Default)]
@@ -164,6 +176,9 @@ pub struct Parsed {
     tools: Vec<ToolExecution>,
     agent_definitions: BTreeSet<String>,
     agent_instances: BTreeSet<String>,
+    /// Whether the Run already holds this session, so that it can take a tool
+    /// without a request beside it.
+    registered: bool,
 }
 
 impl Parsed {
@@ -334,142 +349,103 @@ impl Parsed {
                 .any(|invocation| invocation.conversation.as_deref() == Some(session_id))
     }
 
-    /// Whether the file holds at least one finished chat call, without which
-    /// [`Parsed::events`] refuses to build any fact.
-    ///
-    /// A watcher that finds none, whatever tools have finished, must wait for
-    /// the next round instead of failing the run.
+    /// Whether the file holds at least one finished chat call.
     pub fn has_final_calls(&self) -> bool {
         self.calls
             .iter()
             .any(|call| call.status != TerminalStatus::Pending)
     }
 
-    /// Whether `tool` names the request that issued it and no finished call
-    /// here is that request.
-    fn lacks_request(&self, tool: &ToolExecution) -> bool {
-        let (span, response) = (&tool.model_call_span, &tool.model_call_response);
-        (span.is_some() || response.is_some())
-            && !self.calls.iter().any(|call| {
-                call.status != TerminalStatus::Pending
-                    && (span.as_ref() == Some(&call.span)
-                        || (response.is_some() && *response == call.response))
-            })
+    /// Whether [`Parsed::events`] has a fact to build: a finished call, or a
+    /// finished tool of a session that the Run already holds.
+    ///
+    /// A watcher that finds neither must wait for the next round instead of
+    /// failing the run.
+    pub fn is_importable(&self) -> bool {
+        self.has_final_calls()
+            || (self.registered
+                && self
+                    .tools
+                    .iter()
+                    .any(|tool| tool.status != TerminalStatus::Pending))
     }
 
-    /// Make every finished tool pending whose request is not here.
+    /// Decide for every tool whether an import can take it now, and with which
+    /// request.
     ///
-    /// For a text that lacks a part which may come back. Its tools would be
-    /// published without a request, and the whole text would later state the
-    /// same calls with one, which is a conflict and not a repeated import.
-    pub fn hold_unlinked_tools(&mut self) {
-        let held: Vec<bool> = self
-            .tools
-            .iter()
-            .map(|tool| self.lacks_request(tool))
-            .collect();
-        for (tool, held) in self.tools.iter_mut().zip(held) {
-            if held {
-                tool.status = TerminalStatus::Pending;
-            }
-        }
-        self.recompute();
-        self.diagnostics.first_pending_offset = self.pending_offsets().first().copied();
-    }
-
-    /// Let a tool whose request is not here keep the request that the Run
-    /// already states for it. `published` looks a record of the Run up by its
-    /// `ingest_event_id`.
+    /// A published call never changes, so a tool is taken only once the
+    /// request it names cannot be found any better later. `published` looks a
+    /// record of the Run up by its `ingest_event_id`. `incomplete` states that
+    /// a part of the session cannot be read now and may come back. For each
+    /// name, in this order:
     ///
-    /// A watched file is read whole in every round, while the archive that
-    /// holds the request of one of its tools is read only until that request
-    /// is imported. The published request stands only if it is the one that
-    /// the tool names. Every other difference is left for the writer to
-    /// refuse.
-    ///
-    /// # Errors
-    /// Fails when a tool or the request it names has an empty identity.
-    pub fn keep_published_requests<'r>(
-        &self,
-        events: &mut [EventEnvelope],
+    /// 1. A finished call of this text is the request.
+    /// 2. A request that the Run holds under this name is the request. Its
+    ///    file need not be here, and neither does the root of the tool.
+    /// 3. A call of this text that has not finished will be: the tool waits.
+    /// 4. Otherwise the request is missing. The tool waits while the text is
+    ///    incomplete, and is taken without a request when it is not.
+    pub fn settle_tools<'r>(
+        &mut self,
+        incomplete: bool,
         published: impl Fn(&str) -> Option<&'r EventEnvelope>,
-    ) -> Result<(), String> {
-        for tool in &self.tools {
-            if tool.status == TerminalStatus::Pending || !self.lacks_request(tool) {
-                continue;
-            }
-            let (Some(session), Some(id)) = (&tool.conversation, &tool.tool_call_id) else {
-                continue;
+    ) {
+        let mut tools = std::mem::take(&mut self.tools);
+        for tool in &mut tools {
+            // Whether this text holds the named call, and as finished.
+            let here = |names: &dyn Fn(&Call) -> bool| {
+                self.calls
+                    .iter()
+                    .filter(|call| call.conversation == tool.conversation && names(call))
+                    .map(|call| call.status != TerminalStatus::Pending)
+                    .max()
             };
-            let anchor = PublicAnchor::derive(COPILOT_SESSION, session);
-            let key = |record| RecordKey::Copilot {
-                anchor: anchor.clone(),
-                record,
-            };
-            let tool_key = CopilotToolKey::tool_call(&anchor, id).map_err(|err| err.to_string())?;
-            let tool_id = key(CopilotRecord::Tool {
-                tool: tool_key.digest().as_str().to_owned(),
-            })
-            .encode();
-            let Some(EventPayload::ToolCallCompleted {
-                request_id: Some(request),
-                provenance: known,
-                ..
-            }) = published(&tool_id).map(|event| &event.payload)
-            else {
-                continue;
-            };
-            let Some(event) = events
-                .iter_mut()
-                .find(|event| event.ingest_event_id == tool_id)
-            else {
-                continue;
-            };
-            let call_of = |alias: CallAlias| {
-                let alias = key(CopilotRecord::Alias {
-                    alias: alias.digest().as_str().to_owned(),
-                });
-                match &published(&alias.encode())?.payload {
-                    EventPayload::CopilotCallAlias { call_digest, .. } => Some(call_digest.clone()),
-                    _ => None,
+            let span = tool.model_call_span.as_deref();
+            let response = tool.model_call_response.as_deref();
+            let span_here = span.and_then(|span| here(&|call| call.span == span));
+            let response_here = response
+                .and_then(|response| here(&|call| call.response.as_deref() == Some(response)));
+            let known = tool
+                .conversation
+                .as_deref()
+                .map(|session| PublishedSession::new(session, &published));
+            let (known_span, known_response) = known.map_or((None, None), |known| {
+                let by_span = span
+                    .filter(|_| span_here != Some(true))
+                    .and_then(|span| known.request_of_span(&tool.trace, span));
+                let by_response = response
+                    .filter(|_| response_here != Some(true))
+                    .and_then(|response| known.request_of_response(response));
+                let agree = match (&by_span, &by_response) {
+                    (Some(left), Some(right)) => left.0 == right.0,
+                    _ => true,
+                };
+                // A call that was published without a request stays so.
+                if agree && known.holds_unlinked(tool.tool_call_id.as_deref()) {
+                    (None, None)
+                } else {
+                    (by_span, by_response)
                 }
+            });
+            let waits = (span_here == Some(false) && known_span.is_none())
+                || (response_here == Some(false) && known_response.is_none());
+            let is_known = known_span.is_some() || known_response.is_some();
+            let is_here = span_here == Some(true) || response_here == Some(true);
+            let missing = (span.is_some() || response.is_some()) && !is_known && !is_here;
+            let taken = !waits && (is_known || (tool.verified && !(missing && incomplete)));
+            tool.status = if taken {
+                tool.ended
+            } else {
+                TerminalStatus::Pending
             };
-            let mut named = Vec::new();
-            if let Some(span) = &tool.model_call_span {
-                let registration = PrimaryRegistration::new(
-                    anchor.clone(),
-                    PrimaryMeter::Otel,
-                    KeyScheme::OtelTraceSpanV1,
-                )
-                .map_err(|err| err.to_string())?;
-                let call = CopilotCallKey::otel_trace_span(&registration, &tool.trace, span)
-                    .map_err(|err| err.to_string())?;
-                named.push(call.digest().as_str().to_owned());
-                named.extend(call_of(
-                    CallAlias::trace_span(&anchor, &tool.trace, span)
-                        .map_err(|err| err.to_string())?,
-                ));
-            }
-            if let Some(response) = &tool.model_call_response {
-                named.extend(call_of(
-                    CallAlias::response_id(&anchor, response).map_err(|err| err.to_string())?,
-                ));
-            }
-            let stands = named
-                .into_iter()
-                .any(|call| key(CopilotRecord::Call { call }).entity(&event.run_id) == *request);
-            if stands
-                && let EventPayload::ToolCallCompleted {
-                    request_id,
-                    provenance,
-                    ..
-                } = &mut event.payload
-            {
-                *request_id = Some(request.clone());
-                provenance.scope = known.scope;
-            }
+            tool.known_span = known_span;
+            tool.known_response = known_response;
         }
-        Ok(())
+        self.tools = tools;
+        self.registered = self
+            .unique_source_session()
+            .is_ok_and(|session| PublishedSession::new(&session, &published).is_registered());
+        self.recompute();
     }
 
     pub fn unique_response_ids(&self) -> usize {
@@ -591,14 +567,14 @@ impl Parsed {
     }
 
     /// The byte offset of every line that a later import of this text still
-    /// needs, ascending: the pending calls and tools, the finished tools that
-    /// no import takes before a call has finished, and the spans that verify
-    /// the invocation of each.
+    /// needs, ascending: the pending calls and tools, the finished tools of a
+    /// text that is not importable yet, and the spans that verify the
+    /// invocation of each.
     ///
     /// Used to map each of them back to the generation that holds it when the
     /// parse input was a concatenation of several generations.
     pub fn pending_offsets(&self) -> Vec<u64> {
-        let importable = self.has_final_calls();
+        let importable = self.is_importable();
         let calls = self
             .calls
             .iter()
@@ -871,7 +847,7 @@ impl Parsed {
             .iter()
             .filter(|call| call.status != TerminalStatus::Pending)
             .collect();
-        if final_calls.is_empty() {
+        if !self.is_importable() {
             return Err(
                 "Copilot OTel 文件没有已完成的 chat span，未生成计量事实 (copilot_no_final_chat)"
                     .into(),
@@ -885,15 +861,17 @@ impl Parsed {
                 )
             })
             .collect::<Result<_, _>>()?;
-        if sessions.len() != 1 {
+        if sessions.len() > 1 {
             return Err(format!(
                 "Copilot OTel 导入一次只接受一个 source session，实际为 {} 个 (copilot_multiple_source_sessions)",
                 sessions.len()
             ));
         }
-        let source_session = *sessions
-            .first()
-            .expect("the preceding check proves one source session");
+        let source_session = match sessions.first() {
+            Some(session) => (*session).to_owned(),
+            None => self.unique_source_session()?,
+        };
+        let source_session = source_session.as_str();
         let anchor = PublicAnchor::derive(COPILOT_SESSION, source_session);
         // A session can grow, and a legal request may lack a response ID (a
         // failed call still has a trace and span). The first registration
@@ -1134,20 +1112,16 @@ impl Parsed {
                 .tool_name
                 .as_deref()
                 .ok_or("Copilot execute_tool 缺少 gen_ai.tool.name (copilot_missing_tool_name)")?;
-            let Some(root) = self.owning_root(&tool.trace, tool.conversation.as_deref()) else {
-                return Err(
-                    "Copilot execute_tool 缺少可验证的 root invoke_agent (copilot_unverified_tool_invocation)"
-                        .into(),
-                );
-            };
             let from_span = tool
                 .model_call_span
                 .as_deref()
-                .and_then(|span| calls_by_span.get(span));
+                .and_then(|span| calls_by_span.get(span))
+                .or(tool.known_span.as_ref());
             let from_response = tool
                 .model_call_response
                 .as_deref()
-                .and_then(|response| calls_by_response.get(response));
+                .and_then(|response| calls_by_response.get(response))
+                .or(tool.known_response.as_ref());
             if let (Some(left), Some(right)) = (from_span, from_response)
                 && left.0 != right.0
             {
@@ -1157,13 +1131,21 @@ impl Parsed {
                 );
             }
             let relation = from_response.or(from_span);
-            let scope = relation.map(|(_, scope)| *scope).unwrap_or_else(|| {
+            let scope = if let Some((_, scope)) = relation {
+                *scope
+            } else {
+                let Some(root) = self.owning_root(&tool.trace, tool.conversation.as_deref()) else {
+                    return Err(
+                        "Copilot execute_tool 缺少可验证的 root invoke_agent (copilot_unverified_tool_invocation)"
+                            .into(),
+                    );
+                };
                 if tool.parent_span.as_deref() == Some(root.span.as_str()) {
                     MetricScope::RunSelf
                 } else {
                     MetricScope::RunTree
                 }
-            });
+            };
             let tool_key =
                 CopilotToolKey::tool_call(&anchor, tool_call_id).map_err(|err| err.to_string())?;
             let record = RecordKey::Copilot {
@@ -1210,6 +1192,106 @@ impl Parsed {
             ));
         }
         Ok(events)
+    }
+}
+
+/// The records of one session that a Run already holds.
+struct PublishedSession<'p, F> {
+    anchor: PublicAnchor,
+    published: &'p F,
+}
+
+impl<'p, 'r, F: Fn(&str) -> Option<&'r EventEnvelope>> PublishedSession<'p, F> {
+    fn new(session: &str, published: &'p F) -> Self {
+        Self {
+            anchor: PublicAnchor::derive(COPILOT_SESSION, session),
+            published,
+        }
+    }
+
+    fn record(&self, record: CopilotRecord) -> Option<&'r EventPayload> {
+        let key = RecordKey::Copilot {
+            anchor: self.anchor.clone(),
+            record,
+        };
+        (self.published)(&key.encode()).map(|event| &event.payload)
+    }
+
+    fn is_registered(&self) -> bool {
+        self.record(CopilotRecord::Primary).is_some()
+    }
+
+    /// Whether the tool call is published and names no request.
+    fn holds_unlinked(&self, tool_call_id: Option<&str>) -> bool {
+        let Some(key) =
+            tool_call_id.and_then(|id| CopilotToolKey::tool_call(&self.anchor, id).ok())
+        else {
+            return false;
+        };
+        let tool = CopilotRecord::Tool {
+            tool: key.digest().as_str().to_owned(),
+        };
+        matches!(
+            self.record(tool),
+            Some(EventPayload::ToolCallCompleted {
+                request_id: None,
+                ..
+            })
+        )
+    }
+
+    /// A span ID is unique within its trace, so it names the call of the
+    /// tool's own trace.
+    fn request_of_span(&self, trace: &str, span: &str) -> Option<Request> {
+        self.request(
+            CopilotCallKey::otel_trace_span(
+                &self.registration(KeyScheme::OtelTraceSpanV1)?,
+                trace,
+                span,
+            )
+            .ok(),
+            CallAlias::trace_span(&self.anchor, trace, span).ok(),
+        )
+    }
+
+    fn request_of_response(&self, response: &str) -> Option<Request> {
+        self.request(
+            CopilotCallKey::otel_response(
+                &self.registration(KeyScheme::OtelResponseIdV1)?,
+                response,
+            )
+            .ok(),
+            CallAlias::response_id(&self.anchor, response).ok(),
+        )
+    }
+
+    fn registration(&self, scheme: KeyScheme) -> Option<PrimaryRegistration> {
+        PrimaryRegistration::new(self.anchor.clone(), PrimaryMeter::Otel, scheme).ok()
+    }
+
+    /// The request that is published under `key`, or to which `alias` leads.
+    /// The scheme of the session decides which of the two its records hold.
+    fn request(&self, key: Option<CopilotCallKey>, alias: Option<CallAlias>) -> Option<Request> {
+        let aliased = alias.and_then(|alias| {
+            let alias = CopilotRecord::Alias {
+                alias: alias.digest().as_str().to_owned(),
+            };
+            match self.record(alias)? {
+                EventPayload::CopilotCallAlias { call_digest, .. } => Some(call_digest.clone()),
+                _ => None,
+            }
+        });
+        key.map(|key| key.digest().as_str().to_owned())
+            .into_iter()
+            .chain(aliased)
+            .find_map(|call| match self.record(CopilotRecord::Call { call })? {
+                EventPayload::RequestCompleted {
+                    request_id,
+                    provenance,
+                    ..
+                } => Some((request_id.clone(), provenance.scope)),
+                _ => None,
+            })
     }
 }
 
@@ -1568,8 +1650,12 @@ fn parse_tool(
         model_call_span: string(attrs, "github.copilot.model_call.span_id").map(str::to_owned),
         model_call_response: string(attrs, "github.copilot.model_call.response_id")
             .map(str::to_owned),
+        known_span: None,
+        known_response: None,
         started_at_ms: time_ms(record, "startTime"),
         ended_at_ms: time_ms(record, "endTime"),
+        verified: false,
+        ended: tool_terminal_status(record, attrs),
         status: tool_terminal_status(record, attrs),
     })
 }
@@ -1777,10 +1863,9 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
         }
     }
     for tool in &mut parsed.tools {
-        if !verified_traces.contains(&tool.trace) {
-            tool.status = TerminalStatus::Pending;
-        }
+        tool.verified = verified_traces.contains(&tool.trace);
     }
+    parsed.settle_tools(false, |_| None);
     let mut error_spans = 0;
     let mut unknown_spans = 0;
     let mut cancelled_spans = 0;
@@ -1810,6 +1895,13 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
         .iter()
         .filter(|tool| matches!(tool.status, TerminalStatus::Pending))
         .count();
+    // A tool can be pending in a verified trace, for the request it names.
+    let first_tool = parsed
+        .tools
+        .iter()
+        .filter(|tool| tool.status == TerminalStatus::Pending)
+        .map(|tool| tool.offset)
+        .min();
     if let Some(offset) = parsed
         .calls
         .iter()
@@ -1822,8 +1914,9 @@ pub fn parse(raw: &str) -> Result<Parsed, String> {
                 .filter(|tool| !verified_traces.contains(&tool.trace))
                 .filter_map(|tool| trace_first.get(tool.trace.as_str())),
         )
-        .min()
         .copied()
+        .chain(first_tool)
+        .min()
     {
         parsed.diagnostics.first_pending_offset = match parsed.diagnostics.first_pending_offset {
             Some(existing) => Some(existing.min(offset)),
@@ -2148,7 +2241,7 @@ mod tests {
         let mut parsed = parse(&without_request).unwrap();
         assert_eq!(tools(&parsed), 2);
         assert_eq!(parsed.pending_offsets(), Vec::<u64>::new());
-        parsed.hold_unlinked_tools();
+        parsed.settle_tools(true, |_| None);
         assert_eq!(tools(&parsed), 1);
         assert_eq!(parsed.diagnostics.pending_tools, 1);
         let mut needed = [
@@ -2163,7 +2256,7 @@ mod tests {
 
         // With its request here, no tool is held.
         let mut whole = parse(raw).unwrap();
-        whole.hold_unlinked_tools();
+        whole.settle_tools(true, |_| None);
         assert_eq!(whole.diagnostics.pending_tools, 0);
     }
 
@@ -2198,14 +2291,28 @@ mod tests {
                 r#"model_call.response_id":"call-other"#,
             );
         assert_ne!(rest, other);
-        for (text, expected) in [(rest, known), (other, None)] {
-            let parsed = parse(&text).unwrap();
-            let mut events = parsed.events(run, "producer").unwrap();
-            assert_eq!(request(&events), None);
-            let find = |id: &str| published.iter().find(|event| event.ingest_event_id == id);
-            parsed.keep_published_requests(&mut events, find).unwrap();
-            assert_eq!(request(&events), expected);
+        let find = |id: &str| published.iter().find(|event| event.ingest_event_id == id);
+        for (text, expected) in [(&rest, known), (&other, None)] {
+            let mut parsed = parse(text).unwrap();
+            assert_eq!(request(&parsed.events(run, "producer").unwrap()), None);
+            parsed.settle_tools(false, find);
+            assert_eq!(request(&parsed.events(run, "producer").unwrap()), expected);
         }
+
+        // One name leads to the published request, the other to one that is
+        // here.
+        let torn = rest.replace(
+            r#"model_call.response_id":"call-tool-request-one-fixture"#,
+            r#"model_call.response_id":"call-tool-request-two-fixture"#,
+        );
+        assert_ne!(rest, torn);
+        let mut parsed = parse(&torn).unwrap();
+        parsed.settle_tools(false, find);
+        let refused = parsed.events(run, "producer").unwrap_err();
+        assert!(
+            refused.contains("(copilot_tool_request_conflict)"),
+            "{refused}"
+        );
     }
 
     #[test]

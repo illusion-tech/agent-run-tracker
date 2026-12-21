@@ -20,7 +20,7 @@ mod run_restore;
 mod version;
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2159,15 +2159,26 @@ impl RunTarget {
         self.append_with(|_| Ok(Cow::Borrowed(events)), before_commit, || {})
     }
 
-    /// What the coverage proofs in the Run file state now, nothing for a Run
-    /// without a file yet.
-    fn held(&self) -> Result<Held, CliError> {
+    /// The content of the Run file now, empty for a Run without a file yet.
+    fn contents(&self) -> Result<String, CliError> {
         let path = resolve_run_file(&self.root, &self.repo, &self.month, &self.id)?;
         match fs::read_to_string(&path) {
-            Ok(contents) => Ok(Held::read(&contents)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Held::default()),
+            Ok(contents) => Ok(contents),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(err) => Err(format!("读取 {} 失败: {err}", path.display()).into()),
         }
+    }
+
+    /// The Copilot records in the Run file now, by `ingest_event_id`. A line
+    /// that is no record is left for the transaction to refuse.
+    fn copilot_records(&self) -> Result<HashMap<String, EventEnvelope>, CliError> {
+        Ok(self
+            .contents()?
+            .lines()
+            .filter(|line| line.contains(COPILOT_SESSION))
+            .filter_map(|line| serde_json::from_str::<EventEnvelope>(line).ok())
+            .map(|event| (event.ingest_event_id.clone(), event))
+            .collect())
     }
 
     /// `prepare` 在事务内读取目标 Run 与同一来源的其他 Run，再决定待写批次。
@@ -2550,12 +2561,19 @@ impl Selection {
 }
 
 /// The part of a Copilot OTel file that one import takes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CopilotScope<'a> {
-    session: &'a str,
-    /// Whether an archive of this session could not be read now, so that a
+    session: Option<&'a str>,
+    /// Whether an archive of the session could not be read now, so that a
     /// missing request may still come back.
     incomplete: bool,
+}
+
+/// What the Run already holds of the source that an import reads.
+#[derive(Default)]
+struct Known {
+    coverage: Held,
+    copilot: HashMap<String, EventEnvelope>,
 }
 
 /// One upstream log, as its source reads it for a preview or an import.
@@ -2720,8 +2738,8 @@ fn read_source(
     producer_id: &str,
     codex_usage: CodexUsage,
     snapshot: Option<&str>,
-    publishing: Option<&Held>,
-    copilot: Option<CopilotScope<'_>>,
+    publishing: Option<&Known>,
+    copilot: CopilotScope<'_>,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
         if let Some(text) = snapshot {
@@ -2772,7 +2790,7 @@ fn read_source(
                 },
                 &text,
                 claude_code::native_transcript(log.file).as_deref(),
-                publishing.unwrap_or(&nothing),
+                publishing.map_or(&nothing, |known| &known.coverage),
             )
             .map_err(CliError::Validation)?;
             // The coverage proofs go with the records an import publishes;
@@ -2816,13 +2834,11 @@ fn read_source(
         }
         CliAdapterKind::CopilotOtel => {
             let mut parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
-            if let Some(scope) = copilot {
-                parsed.retain_session(scope.session);
-                if scope.incomplete {
-                    parsed.hold_unlinked_tools();
-                }
+            if let Some(session) = copilot.session {
+                parsed.retain_session(session);
             }
-            let events = if publishing.is_some() {
+            let events = if let Some(known) = publishing {
+                parsed.settle_tools(copilot.incomplete, |id| known.copilot.get(id));
                 parsed
                     .events(run_id, producer_id)
                     .map_err(CliError::Validation)?
@@ -2957,10 +2973,10 @@ fn ingest_log(
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     // The caller names one file, and no other one is known to be missing.
-    let copilot = session.map(|session| CopilotScope {
+    let copilot = CopilotScope {
         session,
         incomplete: false,
-    });
+    };
     ingest_log_inner(log, target, copilot, None, cwd, cfg, cli)
 }
 
@@ -2971,7 +2987,7 @@ fn ingest_log(
 fn ingest_log_inner(
     log: SourceLog<'_>,
     (run, year_month, producer_id): (Option<String>, Option<String>, Option<String>),
-    copilot: Option<CopilotScope<'_>>,
+    copilot: CopilotScope<'_>,
     snapshot: Option<&str>,
     cwd: &Path,
     cfg: &UserConfig,
@@ -2986,9 +3002,16 @@ fn ingest_log_inner(
     };
     // Read before the file: a range that the Run holds closed at its cutoff
     // is one that this import reads after `art run finalize` did.
-    let held = match log.adapter {
-        CliAdapterKind::ClaudeCode => target.held()?,
-        _ => Held::default(),
+    let known = match log.adapter {
+        CliAdapterKind::ClaudeCode => Known {
+            coverage: Held::read(&target.contents()?),
+            ..Known::default()
+        },
+        CliAdapterKind::CopilotOtel => Known {
+            copilot: target.copilot_records()?,
+            ..Known::default()
+        },
+        _ => Known::default(),
     };
     let SourceOutput {
         mut events,
@@ -3000,7 +3023,7 @@ fn ingest_log_inner(
         opencode,
         copilot_otel: _,
         copilot_session: _,
-        copilot_parsed,
+        mut copilot_parsed,
         preview: _,
         content_digest,
         content_len,
@@ -3010,7 +3033,7 @@ fn ingest_log_inner(
         &effective_producer_id,
         CodexUsage::Defer,
         snapshot,
-        Some(&held),
+        Some(&known),
         copilot,
     )?;
     let filter = log.selection.desktop();
@@ -3048,33 +3071,36 @@ fn ingest_log_inner(
                     "Run `{run_id}` 已推迟收尾，只能由 art run finalize 导入 (deferred_run_import)"
                 )));
             }
-            if log.adapter == CliAdapterKind::CopilotOtel
-                && let Some(anchor) = events
+            if let Some(parsed) = copilot_parsed.as_mut()
+                && let Some((primary, anchor)) = events
                     .iter()
                     .find(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
-                    .and_then(EventEnvelope::source_anchor)
-                    .map(str::to_owned)
+                    .and_then(|event| {
+                        let anchor = PublicAnchor::parse(event.source_anchor()?).ok()?;
+                        Some((event.ingest_event_id.clone(), anchor))
+                    })
             {
-                let existing = txn.records_with_anchor(COPILOT_SESSION, &anchor)?;
-                // A growing session reuses the scheme it already registered:
-                // reselecting per batch would conflict with the registration.
-                if let Some(parsed) = &copilot_parsed
-                    && let Ok(anchor) = PublicAnchor::parse(&anchor)
-                    && let Some(scheme) =
-                        copilot_otel::Parsed::existing_key_scheme(&existing, &anchor)
-                            .map_err(CliError::Validation)?
-                {
-                    events = parsed
-                        .events_with_key_scheme(run_id, &effective_producer_id, Some(scheme))
-                        .map_err(CliError::Validation)?;
-                }
+                let existing = txn.records_with_anchor(COPILOT_SESSION, anchor.as_str())?;
+                // A growing session reuses the scheme it already registered,
+                // here or in another Run: reselecting per batch would conflict
+                // with the registration. One of another meter is left for the
+                // writer to refuse.
+                let scheme = match txn.record(&primary).map(|event| &event.payload) {
+                    Some(EventPayload::CopilotPrimary {
+                        primary_meter: agent_run_tracker::copilot::PrimaryMeter::Otel,
+                        key_scheme,
+                        ..
+                    }) => Some(*key_scheme),
+                    _ => copilot_otel::Parsed::existing_key_scheme(&existing, &anchor)
+                        .map_err(CliError::Validation)?,
+                };
+                // The records under the lock decide, not those read before it.
+                parsed.settle_tools(copilot.incomplete, |id| txn.record(id));
+                events = parsed
+                    .events_with_key_scheme(run_id, &effective_producer_id, scheme)
+                    .map_err(CliError::Validation)?;
                 copilot_otel::Parsed::reconcile_existing_primary(&mut events, &existing)
                     .map_err(CliError::Validation)?;
-                if let Some(parsed) = &copilot_parsed {
-                    parsed
-                        .keep_published_requests(&mut events, |id| txn.record(id))
-                        .map_err(CliError::Validation)?;
-                }
             }
             if let Some(diagnostics) = codex.as_mut()
                 && diagnostics.source == Some(codex::DESKTOP_SOURCE)
@@ -3757,15 +3783,14 @@ fn watch_copilot_otel(
             }
         }
         parsed.retain_session(&session_id);
-        // A tool can name a request whose archive cannot be read now. It
-        // waits for that request, whatever else of the session has finished.
+        // Tools wait for the request they name, whatever else of the session
+        // has finished.
         let scope = CopilotScope {
-            session: &session_id,
+            session: Some(&session_id),
             incomplete: !unreadable.is_empty(),
         };
-        if scope.incomplete {
-            parsed.hold_unlinked_tools();
-        }
+        let published = target.copilot_records()?;
+        parsed.settle_tools(scope.incomplete, |id| published.get(id));
         match state.bindings.get(&anchor) {
             Some(owner) if owner != &target.id => {
                 return Err(CliError::Validation(
@@ -3791,7 +3816,7 @@ fn watch_copilot_otel(
         // not yet is a normal mid-session state, and so is one whose tools
         // have finished before any chat span has. Skip the import this round
         // and keep the pending watermark instead of failing the watcher.
-        if parsed.has_final_calls() {
+        if parsed.is_importable() {
             // The same verified snapshot and the same verified session the
             // check used are imported, so the check, the import and the
             // cursor never disagree.
@@ -3802,7 +3827,7 @@ fn watch_copilot_otel(
                     Some(target.month.clone()),
                     producer_id.clone(),
                 ),
-                Some(scope),
+                scope,
                 Some(&snapshot),
                 cwd,
                 cfg,
@@ -4365,7 +4390,7 @@ fn handle_ingest(
                 CodexUsage::Project,
                 snapshot.as_deref(),
                 None,
-                None,
+                CopilotScope::default(),
             )
             .map_err(|e| {
                 if snapshot.is_some() {
