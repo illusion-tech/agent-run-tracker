@@ -117,7 +117,7 @@ const SOURCES: &[Source] = &[
         required_args: &["--file"],
         ranges: &[],
         version_source: Some("resource.attributes.service.version"),
-        guidance: "显式 ingest 仅接受一个完整 session；要求 --run，primary 固定为 OTel，journal 只能随后 reconciliation。",
+        guidance: "每次导入一个完整会话，须给 --run。文件含多个会话时用 --session 选择。预览只诊断整个文件，不列出将写入的记录。",
         pending_fields: &[],
         inspect_only: false,
     },
@@ -129,7 +129,7 @@ const SOURCES: &[Source] = &[
         required_args: &["--file"],
         ranges: &[],
         version_source: Some("session.start.data.copilotVersion"),
-        guidance: "ingest 仅作既有 OTel primary 的 reconciliation；要求 --run，不写 request/usage，也不切换 primary。",
+        guidance: "须给 --run，并先用 copilot-otel 导入同一会话。只核对已导入的记录，不写入任何内容。",
         pending_fields: &[],
         inspect_only: false,
     },
@@ -367,6 +367,13 @@ mod tests {
         let mut sources = BTreeSet::new();
         for s in SOURCES {
             assert!(sources.insert(s.source));
+            let key = format!("guidance-{}", s.source.replace('_', "-"));
+            for text in [
+                include_str!("../locales/en/cli.ftl"),
+                include_str!("../locales/zh-CN/cli.ftl"),
+            ] {
+                assert!(text.contains(&format!("\n{key} = ")), "missing {key}");
+            }
             assert!(!s.harnesses.is_empty());
             assert!(s.harnesses.iter().all(|id| registry.contains(id)));
             for flag in s
