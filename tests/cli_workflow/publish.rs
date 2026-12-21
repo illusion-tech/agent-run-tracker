@@ -118,8 +118,9 @@ fn publish_reports_what_it_pushes() {
 
 /// `--via pr` where only the REST API answers, as in sessions whose proxy
 /// closes GraphQL and the `gh pr` commands built on it: a `gh` that answers
-/// only `gh api` REST calls, and an `ssh` that serves `github.com` from a
-/// local directory.
+/// only `gh api` REST calls and lists first a pull request from a branch of
+/// the same name in a fork of the owner, and an `ssh` that serves
+/// `github.com` from a local directory.
 #[cfg(unix)]
 mod rest_only {
     use std::ffi::OsString;
@@ -141,18 +142,42 @@ if [ "$1" != api ]; then
   echo "gh $1: GraphQL is not available (HTTP 403)" >&2
   exit 1
 fi
-pr='{"number":7,"html_url":"https://github.com/example/data/pull/7","auto_merge":null}'
+branch=
+page=1
+for arg; do
+  case "$arg" in
+    head=example:*) branch="${arg#head=example:}" ;;
+    head=*) branch="${arg#head=}" ;;
+    page=*) page="${arg#page=}" ;;
+  esac
+done
+# The pull request of this repository from branch $1, at the branch's head.
+own() {
+  sha=$(git --git-dir="$FAKE_FORGE/example/data.git" rev-parse "refs/heads/$1")
+  printf '{"number":7,"html_url":"https://github.com/example/data/pull/7","auto_merge":null,"head":{"ref":"%s","sha":"%s","repo":{"full_name":"example/data"}},"base":{"ref":"main","sha":"0","repo":{"full_name":"example/data"}}}' "$1" "$sha"
+}
+# A pull request from a branch of the same name in a fork of the same
+# owner, which the head filter of the list also returns.
+fork() {
+  printf '{"number":5,"html_url":"https://github.com/example/data/pull/5","auto_merge":{"merge_method":"merge"},"head":{"ref":"%s","sha":"0","repo":{"full_name":"example/data-fork"}},"base":{"ref":"main","sha":"0","repo":{"full_name":"example/data"}}}' "$1"
+}
 case "$*" in
   *graphql*)
     echo "gh: GraphQL is not available (HTTP 403)" >&2
     exit 1 ;;
   *"--method POST repos/example/data/pulls "*)
-    touch "$state/open"
-    echo "$pr" ;;
+    echo "$branch" > "$state/open"
+    own "$branch" ;;
   *"--method GET repos/example/data/pulls "*)
-    if [ -f "$state/open" ]; then echo "[$pr]"; else echo "[]"; fi ;;
+    if [ "$page" != 1 ]; then
+      echo "[]"
+    elif [ "$(cat "$state/open" 2>/dev/null)" = "$branch" ]; then
+      echo "[$(fork "$branch"),$(own "$branch")]"
+    else
+      echo "[$(fork "$branch")]"
+    fi ;;
   *" repos/example/data/pulls/7")
-    echo "$pr" ;;
+    own "$(cat "$state/open")" ;;
   *" repos/example/data")
     if [ -f "$state/unauthorized" ]; then
       echo "gh: Bad credentials (HTTP 401)" >&2
@@ -403,6 +428,9 @@ exec sh -c "$command"
             en.contains("- https://github.com/example/data/pull/7: in_merge_queue unknown ("),
             "{en}"
         );
+        // The fork's pull request from a branch of the same name is not
+        // changed by the push and does not count.
+        assert!(!en.contains("pull/5"), "{en}");
         let zh = forge.refused("zh-CN", &update);
         assert!(zh.contains("未更新已有分支 art/demo/task-1"), "{zh}");
 

@@ -221,6 +221,9 @@ struct FakeForge {
     /// Open pull requests from the same branch into other bases, each with
     /// whether its auto-merge is on.
     other_bases: Vec<(PullRequest, bool)>,
+    /// The head that lookups report for the open pull request, when it is
+    /// not the commit pushed.
+    stale_head: Option<String>,
     auto_merge: bool,
     unusable: bool,
     create_failure: Option<CreateFailure>,
@@ -272,12 +275,17 @@ impl Forge for FakeForge {
         _: &str,
         base: &str,
         head: &str,
+        head_oid: Option<&str>,
     ) -> Result<Option<PullRequest>, String> {
         self.calls.push(format!("find {base} {head}"));
         if self.lookups_fail_after_create && self.calls.iter().any(|c| c.starts_with("create")) {
             return Err("the lookup timed out".to_owned());
         }
-        Ok(self.open.clone())
+        let head_sha = self
+            .stale_head
+            .clone()
+            .or_else(|| head_oid.map(str::to_owned));
+        Ok(self.open.clone().map(|pr| PullRequest { head_sha, ..pr }))
     }
 
     fn create(
@@ -293,6 +301,7 @@ impl Forge for FakeForge {
         let pr = PullRequest {
             number: 1,
             url: "https://github.com/example/data/pull/1".to_owned(),
+            head_sha: None,
         };
         if self.create_failure != Some(CreateFailure::Refused) {
             self.open_head = Some(head.to_owned());
@@ -927,6 +936,7 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     let other = PullRequest {
         number: 2,
         url: "https://github.com/example/data/pull/2".to_owned(),
+        head_sha: None,
     };
     let mut forge = FakeForge::default();
     publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
@@ -958,6 +968,52 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     let report = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
     assert!(report.published);
     assert_eq!(report.pull_request.unwrap().number, 1);
+}
+
+/// The pull request found by its branch must show the commit pushed: one
+/// that shows another head fails after the push, with auto-merge left off,
+/// and publishing again checks it once more without pushing again.
+#[test]
+fn a_reused_pull_request_must_show_the_pushed_commit() {
+    let repo = Repo::new("publish-stale-head");
+    let id = repo.ended_run(1, &[1]);
+    let mut forge = FakeForge::default();
+    publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("late", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    forge.stale_head = Some("0".repeat(64));
+    forge.calls.clear();
+    let request = Request {
+        auto_merge: true,
+        merge_method: Some(MergeMethod::Rebase),
+        ..repo.request(Unit::Task(task(1)), Via::Pr)
+    };
+    let (error, report) = failed_after_push(publish(&request, &mut forge));
+    let commit = git(&repo.remote, &["rev-parse", "art/demo/task-1"]);
+    assert!(error.contains(&"0".repeat(64)), "{error}");
+    assert!(report.published);
+    assert_eq!(report.commit.as_deref(), Some(commit.trim()));
+    let pr = report.pull_request.unwrap();
+    assert_eq!(
+        (pr.number, pr.created, pr.auto_merge),
+        (1, Some(false), None)
+    );
+    assert!(
+        !forge
+            .calls
+            .iter()
+            .any(|call| call.starts_with("auto-merge"))
+    );
+
+    forge.stale_head = None;
+    let again = publish(&request, &mut forge).unwrap();
+    assert!(!again.published);
+    assert_eq!(again.pull_request.unwrap().auto_merge, Some(true));
 }
 
 /// `--via pr` asks the forge about the repository of the fetch URL, so Git
