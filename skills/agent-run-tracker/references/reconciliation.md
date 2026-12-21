@@ -231,7 +231,10 @@ git -C "$data" remote get-url --push --all "$remote"
 
 Each command must print exactly one URL, and both must name the intended data
 repository. Without `--all`, Git shows only the first URL. Set `$owner` and
-`$name` to that repository.
+`$name` to that repository. With `--via pr`, a release after 0.9.1 also checks
+them itself before anything is fetched: it stops unless every URL is HTTPS at
+the default port or SSH and every push URL names the repository of the fetch
+URL.
 
 ### Check the affected pull requests
 
@@ -261,7 +264,19 @@ gh api graphql --paginate -f owner="$owner" -f name="$name" -f ref="refs/heads/$
 The query starts from the branch, so it also finds pull requests into another
 branch, into the upstream repository of a fork, or into another fork. `gh pr list`
 and `art publish` do not: they see only pull requests into this repository, and
-ART only those into `base_branch`. `--paginate` prints one JSON object per page.
+ART up to 0.9.1 only those into `base_branch`. `--paginate` prints one JSON object
+per page.
+
+With `--via pr`, a release after 0.9.1 makes a check of its own before it pushes
+to a branch that already exists. It lists every open pull request from the branch
+in the data repository through the REST API, into any base, and stops with exit
+`1` and nothing pushed when one has auto-merge on or is in the merge queue,
+unless `--auto-merge` was given and it is the pull request into `base_branch`, or
+when it cannot read the merge queue. It never updates an existing branch of a
+fork, whose pull requests can be in other repositories. Its refusal is not
+permission to retry with `--auto-merge`. The query above needs GraphQL: where only
+the REST API is available it fails, and only that check of a release after 0.9.1
+can stand in for it.
 
 ### Decide whether to continue
 
@@ -272,7 +287,7 @@ permission.
 | Check | Continue | Stop |
 | --- | --- | --- |
 | Fetch and push URLs | One of each, both of the intended repository | Several URLs, or two repositories |
-| Query | Exit code `0`, no `errors`, and `nameWithOwner` is the intended repository | It fails, or names another repository |
+| Query | Exit code `0`, no `errors`, and `nameWithOwner` is the intended repository; or, where only REST is available, `--via pr` with a release after 0.9.1 that checks the branch itself | It fails, or names another repository |
 | Pages | The last page has `hasNextPage: false`, and all pages together hold `totalCount` pull requests | A page or a pull request is missing |
 | Pull requests | None (`ref: null` means that the branch does not exist yet), or `isInMergeQueue: false` and `autoMergeRequest: null` on every one | Any is queued or has auto-merge on, unless the user has approved that this publication may merge; or a state is missing |
 
@@ -302,7 +317,9 @@ The result is a receipt, not a check:
   with a `commit` means that the branch of the task already held the records.
 - `pull_request.auto_merge` and `in_merge_queue` state what GitHub reports now,
   not what you asked for. If either is `true` without approval, tell the user at
-  once.
+  once. `in_merge_queue: null` with `merge_queue_unknown` means that GraphQL, the
+  only API that reports the merge queue, could not be read: look at the pull
+  request before you treat it as not queued.
 
 The command never changes the working tree of the data repository and reads no
 token.
@@ -323,6 +340,13 @@ token.
     branch.
   - A failed push that names the branch means that another publication landed
     first: start again from the [preview](#preview-the-publication).
+  - After the push, a pull request that shows another head than `commit` means
+    that GitHub had not caught up or someone pushed meanwhile. Publish again,
+    which checks it once more.
+  - Before the push, a release after 0.9.1 may stop on a URL of the remote, a
+    fork, the repository check of `gh`, or an open pull request that would merge
+    on its own or whose merge queue cannot be read. Fix the cause or ask the
+    user; never add `--auto-merge` to get past it without approval.
 
 ## Handle errors locally
 

@@ -1475,9 +1475,9 @@ that has not ended (`run_not_ended`) or links no work item
 change.
 
 1. ART fetches the baseline branch and, with `--via pr`, the branch of the
-   unit. The remote is `origin` and the baseline its default branch unless
-   `--remote` and `--base-branch` name others. Only then does ART read the
-   files.
+   unit, after it checked the URLs of the remote as **Remote** describes. The
+   remote is `origin` and the baseline its default branch unless `--remote`
+   and `--base-branch` name others. Only then does ART read the files.
 2. It compares each file with the baseline and stops with exit code `2` when a
    published fact would be lost: a Run file must extend the records the
    baseline holds (`run_record_rewritten`), and a link file must keep its facts
@@ -1529,24 +1529,46 @@ since the fetch rejects the push; run the command again.
   fetched before the files were read. If another publication lands in between,
   this push fails, so older files never replace newer ones. Publishing again
   reads the newer files.
-- The open pull request of the branch is reused. If there is none, `gh` opens
-  one.
+- The open pull request from the branch into the baseline branch is reused.
+  If there is none, ART opens one. Only a pull request whose head is the branch
+  of the data repository itself counts, never one from a branch of the same
+  name in another repository, such as a fork. It must show the commit just
+  pushed: GitHub is asked again for about seven seconds, and one that still
+  shows another head ends the command with exit code `1`, after the push and
+  without auto-merge. Publishing again checks it once more.
+- Before a push updates a branch that already exists, ART lists every open pull
+  request from it in the data repository, into any base, and reads its merge
+  state. One with auto-merge on or in the merge queue stops the publication
+  with exit code `1` before the push, unless it is the pull request into the
+  baseline branch and `--auto-merge` is given: that flag covers only the pull
+  request it turns auto-merge on for. One whose merge queue cannot be read
+  stops it too, with or without `--auto-merge`. The list does not show pull
+  requests in other repositories, which a branch of a fork can have, so ART
+  never updates an existing branch when GitHub reports the data repository as
+  a fork or does not say that it is none. A new branch, and a branch that
+  already holds the files, need no such check.
 
 **Auto-merge.** `--auto-merge`, with `--via pr` only, turns on auto-merge while
 the head of the pull request is still the commit of this publication
-(`gh pr merge --auto --match-head-commit`).
+(`gh pr merge --auto --match-head-commit`). GitHub turns auto-merge on, and
+reports the merge queue, only through its GraphQL API. With `--auto-merge`, ART
+makes a GraphQL request before anything is pushed. Where GraphQL is unavailable,
+it exits with code `1`, pushes nothing and never publishes without auto-merge in
+its place.
 
 - That check applies only when auto-merge is turned on. Once on, auto-merge
   stays on for later pushes of anyone with write access, so a later publication
   of the unit merges as well once its checks pass.
-- Without `--auto-merge`, the setting of a reused pull request stays as it is.
-  ART pushes before it looks up the pull request, so the push alone can get the
-  records merged when auto-merge is already on. It looks only for a pull request
-  into the baseline branch of the same repository, while the push also updates
-  pull requests from the branch into another branch or repository. Before you
-  publish records that need a review,
-  [check all of them](../skills/agent-run-tracker/references/reconciliation.md#check-the-affected-pull-requests)
-  and turn auto-merge off with `gh pr merge --disable-auto`.
+- Without `--auto-merge`, the setting of a reused pull request stays as it is:
+  ART never turns auto-merge off. The check before an update, under
+  `--via pr`, stops a push that a pull request with auto-merge on or in the
+  merge queue would merge. Turn auto-merge off with `gh pr merge --disable-auto`
+  or take the pull request out of the queue, or give `--auto-merge` for the pull
+  request into the baseline branch once the records may merge with it.
+- Releases up to 0.9.1 push without that check and look only for a pull
+  request into the baseline branch. With them, before you publish records that
+  need a review,
+  [check every pull request of the branch](../skills/agent-run-tracker/references/reconciliation.md#check-the-affected-pull-requests).
 - A data repository with a merge queue needs no `--merge-method`. Without a
   queue, give one, or the pull request stays open without auto-merge and the
   command exits with code `1`.
@@ -1554,16 +1576,42 @@ the head of the pull request is still the commit of this publication
   merges.
 
 **Remote.** ART takes the repository of the pull request from the first fetch URL
-of the remote, and `git push` sends the commit to every push URL. ART does not
-compare the two, so give the remote one URL for both.
+of the remote, and `git push` sends the commit to every push URL
+(`git remote get-url --push --all`). With `--via pr`, ART checks them all before
+anything is fetched or asked, in a dry run too, and stops with exit code `1`
+unless:
+
+- Every URL is HTTPS at its default port, or SSH. `gh` reaches the API of a host
+  only at its default HTTPS endpoint, and an endpoint at another port or through
+  plain HTTP may be another service. The port of SSH is only the transport of
+  Git.
+- Every push URL is the fetch URL as written, or names the same GitHub
+  repository, case aside. A port other than the default one counts only with
+  the same scheme and port in both.
+
+Messages show these URLs without their user part, query or fragment, which can
+hold a token.
 
 **Login.** `git` and `gh` use the login you already have; ART reads no token.
 `--via pr` supports GitHub remotes only and needs `gh`, installed and logged in
-to the host of the remote, which ART checks before it pushes anything. Every
-`gh` call names that host, so `GH_HOST` cannot send it to another one.
+to the host of the remote. Every `gh` call names that host, so `GH_HOST` cannot
+send it to another one. Before it pushes anything, ART reads
+`gh api repos/<owner>/<repo>`: the call must succeed, and GitHub must report the
+repository under the name that the remote gives. Point the remote at the current
+address of a renamed or moved repository first. When the publication pushes or
+turns on auto-merge, the login must also be able to push, where GitHub reports
+that. A retry that only reads back the pull request of a branch that already
+holds the files needs no push access.
+
+Finding, opening and reading pull requests use only the REST API through
+`gh api` (`GET` and `POST /repos/<owner>/<repo>/pulls`,
+`GET /repos/<owner>/<repo>/pulls/<number>`), reading every page of a list, so
+`--via pr` also works where GraphQL and the `gh pr` commands built on it are
+closed. Only auto-merge and the merge queue need GraphQL.
+
 Publishing from a fork is not supported. Without push access to the data
-repository the push fails, and records have to be submitted from a fork by
-hand.
+repository the publication stops before the push, and records have to be
+submitted from a fork by hand.
 
 **`--dry-run`** lists the files and how each differs from the baseline. It
 fetches nothing, creates no worktree or branch and pushes nothing. It compares
@@ -1580,14 +1628,16 @@ the unit.
 | `files` | For each file, `path` relative to the data repository, `git_path` as Git tracks it, `kind` (`run`, `pr`, `task` or `links`) and `status` |
 | `published` | Whether a commit was pushed |
 | `branch`, `commit` | The branch, and the commit pushed or the head of the branch that already held the files |
-| `pull_request` | `number`, `url`, `created`, `auto_merge` and `in_merge_queue` |
+| `pull_request` | `number`, `url`, `created`, `auto_merge`, `in_merge_queue` and, when that is `null`, `merge_queue_unknown` |
 | `pull_request_unknown` | `true` when a lookup or an attempt to open the pull request failed without an answer, so it is not known whether the branch has an open pull request |
 | `art_pin` | Added when this build does not match the [pinned release](#pinned-release) at `base`, which ART checks before it pushes anything |
 
 `created` is `true` when this publication opened the pull request, `false` when
 it reused one, and `null` when the pull request was found open after a failed
 attempt to open it. `auto_merge` and `in_merge_queue` are what the forge reports
-afterwards.
+afterwards. When GraphQL cannot be read, `auto_merge` is read through REST and
+`in_merge_queue` is `null`, never `false`, with the reason in
+`merge_queue_unknown`; the text output says that the merge queue is unknown.
 
 **Errors after the push.** Such an error still exits with code `1`. With
 `--json`, its object on stderr also holds the fields above as far as they are
