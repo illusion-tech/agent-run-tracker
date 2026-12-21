@@ -195,25 +195,90 @@ dataset declaration changed: restore it from the baseline instead of publishing.
 Exit `1` means that the baseline or the Git working tree could not be checked,
 which is not a pass. Local validation does not grant permission to share.
 
-### Preview and publish
+### Preview the publication
 
-Publish a task after its Runs ended and its PR or task record was synced. The
-preview fetches and writes nothing.
+Publish a task after its Runs ended and its PR or task record was synced. Take
+`$via` (`pr` or `push`) from project policy. Fetch the remote of the data
+repository, then preview. The preview itself fetches and writes nothing:
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via pr --dry-run
-art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via pr
+git -C "$data" fetch origin
+art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via" --dry-run
 ```
 
-- Review `files` in the preview: every path must belong to the task.
-  `base_current: false` means that the remote moved since the last fetch.
-- Take `--via` (`pr` or `push`) from project policy, and use the same value for
-  both commands. Add `--auto-merge` only where the policy or the user authorizes
-  it, and `--merge-method` only where the data repository has no merge queue.
-- Auto-merge that is already on stays on. Check `pull_request.auto_merge` and
-  `in_merge_queue` as reported, not as requested.
-- `published: false` with every file `unchanged` means that the baseline already
-  holds the records. With a `commit`, the branch of the task already does.
+Do not publish yet. Check the result:
+
+- `base_current` must be `true`. Otherwise the remote has moved: fetch and
+  preview again.
+- `remote`, `base_branch` and `branch` name the destination. Check that the push
+  URL of the remote is the intended data repository
+  (`git -C "$data" remote get-url --push origin`).
+- `files` must hold only what you mean to publish. `--task` selects every Run
+  linked to the task, including Runs shared with other tasks, and the PR, task
+  and link records; `--run <RUN_ID>` selects one Run file.
+- Read the actual change of every file that is not `unchanged`: the whole file if
+  it is `added`, otherwise its difference from the commit in `base`.
+
+If every file is `unchanged`, the baseline already holds the records and there is
+nothing to publish.
+
+### Check the affected pull requests
+
+`art publish` pushes first and looks at the pull request afterwards. Leaving out
+`--auto-merge` does not turn off auto-merge that is already on, so the push alone
+can get the records merged. Reading the state after the push is too late.
+
+With `--via pr`, set `$branch` to the `branch` of the preview, and `$owner` and
+`$name` to the GitHub repository of the remote. List every open pull request of
+that branch (for a host other than github.com, add `--hostname`):
+
+```sh
+gh api graphql -f owner="$owner" -f name="$name" -f branch="$branch" -f query='
+  query($owner: String!, $name: String!, $branch: String!) {
+    repository(owner: $owner, name: $name) {
+      pullRequests(headRefName: $branch, states: OPEN, first: 100) {
+        nodes { number url baseRefName isCrossRepository isInMergeQueue autoMergeRequest { enabledAt } }
+      }
+    }
+  }'
+```
+
+- The push updates every pull request listed, whatever its `baseRefName`, except
+  those with `isCrossRepository: true`, which come from a fork. ART itself reports
+  only the one into `base_branch`.
+- **Stop before pushing** if `autoMergeRequest` is not null or `isInMergeQueue` is
+  `true` on any of them, unless the user has approved that this publication may
+  merge. Do not change either setting without permission.
+- **Stop as well** if the query fails or does not show the state. An unknown state
+  is not a safe one.
+- An empty list means that the publication will open a pull request.
+
+With `--via push` there is no pull request: the records reach `base_branch` at
+once.
+
+### Publish after approval
+
+Tell the user the destination, `$via`, the files and Runs, and the affected pull
+requests with their state, and publish only after they approve exactly that.
+Permission to update a pull request covers neither a merge nor auto-merge. Add
+`--auto-merge` only if it was approved too, and `--merge-method` only where the
+data repository has no merge queue.
+
+```sh
+art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via"
+```
+
+Use the selection and options of the preview. The command fetches and reads the
+files again, so if the remote, a file or a pull request may have changed since the
+check, start again from the preview.
+
+The result is a receipt, not a check:
+
+- Compare `base`, `files` and `commit` with what was approved. `published: false`
+  with a `commit` means that the branch of the task already held the records.
+- `pull_request.auto_merge` and `in_merge_queue` state what GitHub reports now,
+  not what you asked for. If either is `true` without approval, tell the user at
+  once.
 
 The command never changes the working tree of the data repository and reads no
 token.
@@ -226,12 +291,14 @@ token.
   retrying.
 - **Exit `1`**: read the JSON on stderr. `published: true` or a `commit` means
   that the push happened, and `pull_request` holds what is known.
-  - If `pull_request` is absent, publish again. That pushes nothing new, and
-    opens or reuses the pull request.
+  - If `pull_request` is absent, check the
+    [affected pull requests](#check-the-affected-pull-requests) and publish
+    again. That pushes nothing new while the files are the same, and opens or
+    reuses the pull request.
   - With `pull_request_unknown: true`, first check the open pull requests of the
     branch.
   - A failed push that names the branch means that another publication landed
-    first: publish again.
+    first: start again from the [preview](#preview-the-publication).
 
 ## Handle errors locally
 
@@ -280,6 +347,11 @@ other active pointer stayed unchanged.
 
 ```sh
 art --json ingest inspect codex --file "$log" --run "$run" --from-ordinal "$first" --to-ordinal "$last"
+```
+
+If the preview passes:
+
+```sh
 art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
@@ -292,6 +364,11 @@ the [bounds of the source](sources/codex_cli_jsonl.md), including any original
 
 ```sh
 art --json ingest inspect codex --file "$log" --run "$run" --execution-id "$exec"
+```
+
+If the preview passes:
+
+```sh
 art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --execution-id "$exec"
 ```
 
@@ -299,6 +376,11 @@ art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "
 
 ```sh
 art --json ingest inspect claude-code --file "$log" --run "$run" --since-ms "$start" --until-ms "$end"
+```
+
+If the preview passes:
+
+```sh
 art --repo "$repo" --data-repo "$data" --json ingest claude-code --file "$log" --run "$run" --year-month "$month" --since-ms "$start" --until-ms "$end"
 ```
 

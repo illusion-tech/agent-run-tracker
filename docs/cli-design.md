@@ -1538,8 +1538,10 @@ the head of the pull request is still the commit of this publication
   stays on for later pushes of anyone with write access, so a later publication
   of the unit merges as well once its checks pass.
 - Without `--auto-merge`, the setting of a reused pull request stays as it is.
-  Before you publish records that need a review, turn it off with
-  `gh pr merge --disable-auto`.
+  ART pushes before it looks up the pull request, so the push alone can get the
+  records merged when auto-merge is already on. Before you publish records that
+  need a review, check every open pull request of the branch and turn auto-merge
+  off with `gh pr merge --disable-auto`.
 - A data repository with a merge queue needs no `--merge-method`. Without a
   queue, give one, or the pull request stays open without auto-merge and the
   command exits with code `1`.
