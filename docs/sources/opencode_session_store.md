@@ -10,7 +10,7 @@ on the source and the official tests of OpenCode v2.5.1 and on the
 OpenCode keeps one SQLite database per user, `<data-dir>/opencode.db`, and
 writes it while a session runs. An import opens it read-only and reads it in one
 transaction, so recognition and records describe one state of the store. That
-state can still change: a message may be streaming, or a call may be running
+state can still change: a message may be streaming, or a call may not have ended
 ([Completion](#completion)).
 
 | Table | One row is | Columns read |
@@ -143,8 +143,12 @@ writes no retry of a call.
 | `completed` | `succeeded` |
 | `error` with `state.error.type` `aborted` | `cancelled` |
 | `error` with any other type | `failed` |
-| `pending`, `running` or absent | [Pending](#completion) |
+| `streaming`, `running`, `pending` or absent | [Pending](#completion) |
 | Any other value | `unknown`, gap `unknown_tool_status`, no times |
+
+The engine writes `streaming`, `running`, `completed` and `error`
+(`SessionMessage.ToolState` of 2.0.0, 2.5.1 and 2.6.4). None of these releases
+writes `pending`, which is accepted too.
 
 The category follows the built-in name:
 
@@ -218,8 +222,18 @@ execution slot. An ended call without both times has no times and the gap
 
 A message is settled when it states a `finish` or a `time.completed`. Until then
 the message and all its calls are pending. A call can outlive its message, so a
-call that is `pending` or `running`, or states no status, is pending even when
-the message is settled.
+call that has not ended is pending even when the message is settled.
+
+The engine creates a call as `streaming` when its arguments start to arrive, and
+turns it to `running` when it issues the call (`message-updater.ts`). A call that
+is never issued goes from `streaming` straight to `error`. Two cases leave a
+`streaming` call behind:
+
+- The engine stopped while the arguments arrived. The message has not settled
+  either. When the session resumes, the engine ends the call with `aborted`.
+- OpenCode 2.0.0 can settle a message without ending a call whose arguments never
+  became complete. It ends the call when the session runs again. 2.5.1 and 2.6.4
+  end such a call before they settle the message, but leave one that 2.0.0 left.
 
 An import skips pending units. A later import of the same range publishes the
 messages that have settled and the calls that have ended since.
@@ -308,11 +322,12 @@ read-only transaction. The sessions were written by 2.0.15 to 2.6.4.
 An earlier read on 2026-12-13, with v2.5.1, found 30 sessions, 3,561 messages
 and 248 part rows.
 
-The measured store has no fork and no compaction. Their rules rest on the
-official implementation (`projector.ts`, `SessionMessage.Compaction`,
-`SessionCompaction`). The schema of 2.6.4 also has `credentialID` on assistant
-and compaction messages and six more tables. The adapter reads none of them, and
-none holds usage per request.
+The measured store has no fork, no compaction and no `streaming` call. Their
+rules rest on the official implementation (`projector.ts`,
+`SessionMessage.Compaction`, `SessionCompaction`, `message-updater.ts`). The
+schema of 2.6.4 also has `credentialID` on assistant and compaction messages and
+six more tables. The adapter reads none of them, and none holds usage per
+request.
 
 ## Ranges
 
@@ -355,7 +370,7 @@ that must never reach a record. The tests require:
 - **Status**: the status above for a request with `stop`, `tool-calls`,
   `length`, `error` with `provider.transport` and `error` with `aborted`; for a
   call with `completed`, `error` and `error` with `aborted`; and for a streaming
-  message and a running call under `--finalize`.
+  message, a `running` call and a `streaming` call under `--finalize`.
 - **Usage**: 10 output tokens for a reply with `output = 2` and `reasoning = 8`;
   no input field and `input_usage_unproven` for the two context-sizing cases of
   the official tests, with the stored counts only in `raw_usage`;
@@ -371,8 +386,8 @@ that must never reach a record. The tests require:
 - **Forks**: none of the copied messages, with and without tools, and every
   message that the fork added.
 - **Completion**: nothing from a streaming message until it settles, and a
-  settled message without its running call until the call has ended; both also
-  when the pending call has no call ID.
+  settled message without its `running` or `streaming` call until the call has
+  ended; both also when the pending call has no call ID.
 - **Ranges**: two adjacent Runs collect each message once.
 - **Sessions**: `subagent_session` for a child session.
 - **Refusals**: `unsupported_opencode_generation`, `unsupported_opencode_store`,

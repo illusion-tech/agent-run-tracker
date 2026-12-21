@@ -18,6 +18,20 @@ are described on their GitHub Release pages.
   its message out import the rest. Published records and `art validate` do not
   change. OpenCode writes every call as JSON with its ID, and no call of the
   measured store lacks either.
+- **OpenCode calls that are still `streaming` are pending.** OpenCode creates a
+  call with this status while its arguments arrive. `art ingest opencode` did not
+  know it: it published such a call of a settled message at once, as `unknown`
+  with the gap `unknown_tool_status`, and every later import of that message
+  failed with `conflicting_record` once the call had ended. The call now counts in
+  `pending_tools` until it ends, and `--finalize` publishes it with the gap
+  `missing_tool_result`, as it does a `running` call. **Impact:** published
+  records do not change and stay valid, and the adapter version stays
+  `opencode-session-store-0.1`: it is part of what a repeated import compares, so
+  a new one would make every published OpenCode record conflict. If an earlier
+  release published a `streaming` call and the store still holds it as such, an
+  import with `--finalize` now fails with `conflicting_record` before any write;
+  bounds that leave its message out import the rest. No call of the measured store
+  is `streaming`.
 - **`art copilot watch` waits for the first finished request.** When tools of a
   session had finished and none of its `chat` spans had, the watcher tried to
   import and stopped with `copilot_no_final_chat`. It now waits for the next

@@ -16,8 +16,8 @@
 //!   复制历史不发布（它属于来源会话的 Run），只发布 fork 之后的原创消息。复制行由
 //!   fork 复制构造的 ID 形状识别（`<fork 事件 ID>_<原 seq>`）。
 //! - 范围单位是消息，按 `session_message.seq` 选中、含端点。在途的 assistant 消息
-//!   （还没有 `finish`）整条待定，`--finalize` 时才按现状发布；`pending`/`running`
-//!   的工具同样待定。
+//!   （还没有 `finish`）整条待定，`--finalize` 时才按现状发布；还没结束的工具
+//!   （`streaming`/`running`/`pending`）同样待定。
 //! - 要发布的工具项若 `data` 不是 JSON 或没有调用 ID，整个导入在写入前拒绝
 //!   （`invalid_opencode_row`）：引擎创建工具项时就写入这两者，缺少即不再是契约描述的
 //!   形状，跳过会让已发布的记录少掉调用而无从得知。待定的工具不发布，也就只计数。
@@ -326,10 +326,15 @@ impl ToolItem {
     }
 
     /// Whether the call may still change: it has not ended. The engine
-    /// writes `data` whole, so an item that cannot be read is no call it is
-    /// still writing.
+    /// creates a call as `streaming`, while its arguments arrive, and turns
+    /// it to `running` when it issues the call. It writes `data` whole, so an
+    /// item that cannot be read is no call it is still writing.
     fn pending(&self) -> bool {
-        self.readable && matches!(self.status.as_str(), "pending" | "running" | "")
+        self.readable
+            && matches!(
+                self.status.as_str(),
+                "streaming" | "pending" | "running" | ""
+            )
     }
 }
 
@@ -862,7 +867,7 @@ impl Context<'_> {
                 Vec::new(),
             ),
             // Reached only under `--finalize`: the call has not ended.
-            "pending" | "running" | "" => (ToolStatus::Unknown, vec!["missing_tool_result"]),
+            _ if tool.pending() => (ToolStatus::Unknown, vec!["missing_tool_result"]),
             _ => (ToolStatus::Unknown, vec!["unknown_tool_status"]),
         };
         let ended = matches!(tool.status.as_str(), "completed" | "error");
@@ -1036,11 +1041,14 @@ mod tests {
 
     #[test]
     fn a_call_is_pending_until_it_ends() {
+        assert!(tool("streaming", None).pending());
         assert!(tool("pending", None).pending());
         assert!(tool("running", None).pending());
         assert!(tool("", None).pending());
         assert!(!tool("completed", None).pending());
         assert!(!tool("error", Some("aborted")).pending());
+        // A status the contract does not name is no sign of a call that runs.
+        assert!(!tool("other", None).pending());
         // A row that is not JSON states no status that could still change.
         assert!(!ToolItem::unreadable().pending());
     }
