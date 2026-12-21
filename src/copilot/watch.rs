@@ -50,6 +50,8 @@ pub struct Replaced {
     pub generation: String,
     /// When a round first found another generation in place of this one.
     pub replaced_ms: i64,
+    /// The length of its file in the last round that read it.
+    pub bytes: u64,
 }
 
 /// How many replaced generations the state lists.
@@ -95,6 +97,15 @@ pub struct PendingEvidence {
     /// Why the entry is kept, as of the last round that read the generation.
     #[serde(default, skip_serializing_if = "Reason::is_pending")]
     pub reason: Reason,
+    /// The least length of the archive: that of the file in the last round of
+    /// any session before it was replaced. 0 if that is not known, or if the
+    /// archive has to be corrected before an import takes it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: u64,
+}
+
+fn is_zero(bytes: &u64) -> bool {
+    *bytes == 0
 }
 
 /// Why a session keeps a generation.
@@ -152,21 +163,32 @@ impl WatchState {
             .filter_map(|entry| entry.replaced_ms)
             .chain(self.replaced.iter().map(|file| file.replaced_ms))
             .fold(now_ms, i64::max);
+        let last = self.generation.take();
+        let is_last = |generation: &str| last.as_deref() == Some(generation);
+        let bytes = self
+            .read
+            .values()
+            .filter(|read| is_last(&read.generation))
+            .map(|read| read.bytes)
+            .max()
+            .unwrap_or(0);
         for entry in self.pending.values_mut().flatten() {
             if entry.is_in(current) {
                 entry.replaced_ms = None;
             } else if entry.replaced_ms.is_none() {
                 entry.replaced_ms = Some(now_ms);
+                entry.bytes = if is_last(&entry.generation) { bytes } else { 0 };
                 // What was added after the last round can need a line that was
                 // done before it, such as the root of a late subagent.
                 entry.offset = 0;
             }
         }
-        if let Some(last) = self.generation.take() {
+        if let Some(last) = last {
             self.replaced.retain(|file| file.generation != last);
             self.replaced.push(Replaced {
                 generation: last,
                 replaced_ms: now_ms,
+                bytes,
             });
         }
         self.replaced.retain(|file| file.generation != current);
@@ -192,6 +214,7 @@ impl WatchState {
                 .replaced
                 .first()
                 .map_or(i64::MAX, |file| file.replaced_ms),
+            bytes: own.bytes,
         });
         let held = self.pending.get(session).map_or(&[][..], Vec::as_slice);
         older
@@ -205,6 +228,7 @@ impl WatchState {
                     offset: 0,
                     replaced_ms: Some(file.replaced_ms),
                     reason: Reason::Unproven,
+                    bytes: file.bytes,
                 },
             })
             .collect()
@@ -338,6 +362,7 @@ pub fn retain(
                 },
                 replaced_ms: None,
                 reason: reason(&place, None).unwrap_or(Reason::Unproven),
+                bytes: 0,
             });
         }
     }
@@ -370,11 +395,42 @@ pub fn state_path(data_root: &Path, source: &Path) -> Result<PathBuf, String> {
         .join(format!("{key}.json")))
 }
 
+/// What the files beside the current one hold of a replaced generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Archive {
+    Found(String),
+    /// No file has its first line, or the file is not UTF-8.
+    Missing,
+    /// Files have its first line, but none is known to be the whole one.
+    Ambiguous,
+}
+
+/// Find the archive of a generation among `copies`, the files with its first
+/// line. A round has read `bytes` bytes of it.
+///
+/// A file can have been copied before its rotation, and a copy can go on with
+/// the files that followed. The longest file is then the one that has every
+/// line, as long as the others only stop earlier. A file that is shorter than
+/// what a round has read is not the archive.
+pub fn archive(mut copies: Vec<Vec<u8>>, bytes: u64) -> Archive {
+    if copies.is_empty() {
+        return Archive::Missing;
+    }
+    copies.retain(|copy| copy.len() as u64 >= bytes);
+    copies.sort_by_key(Vec::len);
+    match copies.pop() {
+        Some(whole) if copies.iter().all(|copy| whole.starts_with(copy)) => {
+            replaced_text(whole).map_or(Archive::Missing, Archive::Found)
+        }
+        _ => Archive::Ambiguous,
+    }
+}
+
 /// The text of a replaced file, or `None` when it is not UTF-8.
 ///
 /// Nothing is added to such a file any more. Half a line at its end, which a
 /// process leaves that is stopped while it writes, is not part of the text.
-pub fn replaced_text(mut bytes: Vec<u8>) -> Option<String> {
+fn replaced_text(mut bytes: Vec<u8>) -> Option<String> {
     let last = bytes
         .iter()
         .rposition(|byte| *byte == b'\n')
@@ -447,6 +503,7 @@ mod tests {
             offset,
             replaced_ms,
             reason,
+            bytes: 0,
         }
     }
 
@@ -557,19 +614,68 @@ mod tests {
     }
 
     #[test]
-    fn half_a_line_at_the_end_is_not_part_of_a_replaced_file() {
-        let text = |bytes: &[u8]| replaced_text(bytes.to_vec());
-        for (bytes, expected) in [
-            (&b"{}\n{\"a\":1}\n"[..], "{}\n{\"a\":1}\n"),
-            (b"{}\n{\"a\":1}", "{}\n{\"a\":1}"),
+    fn a_replaced_file_has_the_length_that_the_last_round_of_any_session_read() {
+        let mut state = WatchState::default();
+        state.enter(Some("a".into()), 10);
+        for (session, bytes) in [("one", 5), ("two", 9)] {
+            let generation = "a".into();
+            state
+                .read
+                .insert(session.into(), ReadTo { generation, bytes });
+        }
+        let kept = |reason| {
+            vec![
+                entry("older", 3, Some(5), reason),
+                entry("a", 4, None, reason),
+            ]
+        };
+        state.pending.insert("one".into(), kept(Reason::Pending));
+        state.enter(Some("b".into()), 20);
+        let lengths = |entries: &[PendingEvidence]| -> Vec<(u64, u64)> {
+            let entries = entries.iter();
+            entries.map(|entry| (entry.offset, entry.bytes)).collect()
+        };
+        assert_eq!(lengths(&state.pending["one"]), [(3, 0), (0, 9)]);
+        for (session, read) in [("two", 9), ("new", 0)] {
+            let unread = state.unread(session);
+            assert_eq!(unread.len(), 1, "{session}");
+            assert_eq!((unread[0].read, unread[0].entry.bytes), (read, 9));
+        }
+        // It stays known when the file is replaced again.
+        state.enter(Some("c".into()), 30);
+        assert_eq!(lengths(&state.pending["one"]), [(3, 0), (0, 9)]);
+        assert_eq!(state.unread("two")[0].entry.bytes, 9);
+    }
+
+    #[test]
+    fn the_archive_is_the_longest_of_the_files_that_agree() {
+        let find = |copies: &[&[u8]], bytes: u64| {
+            let copies = copies.iter().map(|copy| copy.to_vec()).collect();
+            archive(copies, bytes)
+        };
+        let found = |text: &str| Archive::Found(text.into());
+        assert_eq!(find(&[], 0), Archive::Missing);
+        // Earlier copies, also one that was made in the middle of a line.
+        let files: [&[u8]; 4] = [b"{}\n", b"{}\n{}\n[]\n", b"{}\n{", b"{}\n{}\n[]\n"];
+        assert_eq!(find(&files, 0), found("{}\n{}\n[]\n"));
+        assert_eq!(find(&files, 9), found("{}\n{}\n[]\n"));
+        // None of them has everything that was read.
+        assert_eq!(find(&files, 10), Archive::Ambiguous);
+        // They go on in different ways. The length decides if it can.
+        let files: [&[u8]; 2] = [b"{}\n[]\n[]\n", b"{}\n{}\n"];
+        assert_eq!(find(&files, 6), Archive::Ambiguous);
+        assert_eq!(find(&files, 7), found("{}\n[]\n[]\n"));
+
+        // Half a line at the end is not part of the text.
+        for (bytes, text) in [
+            (&b"{}\n{\"a\":1}"[..], "{}\n{\"a\":1}"),
             (b"{}\n{\"a\":", "{}\n"),
             (b"{}\n{\"a\":\"\xc3", "{}\n"),
             (b"{\"a\":", ""),
-            (b"", ""),
         ] {
-            assert_eq!(text(bytes).as_deref(), Some(expected));
+            assert_eq!(find(&[bytes], bytes.len() as u64), found(text));
         }
-        assert_eq!(text(b"{\"a\":\"\xc3\"}\n{}\n"), None);
+        assert_eq!(find(&[b"{\"a\":\"\xc3\"}\n{}\n"], 0), Archive::Missing);
     }
 
     #[test]
@@ -727,6 +833,7 @@ mod tests {
             replaced: vec![Replaced {
                 generation: "older".into(),
                 replaced_ms: 9,
+                bytes: 7,
             }],
         };
         save(&path, &state).unwrap();

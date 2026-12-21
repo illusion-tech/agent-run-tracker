@@ -72,15 +72,22 @@ are described on their GitHub Release pages.
   first round only after the rotation. The next round of each session now also
   reads the archives of the files since its last round, up to the eight that were
   replaced last. If such an archive cannot be read, the watcher waits for it,
-  within the limit of eight above. If an import would refuse it, the new warning
-  `rotated_file_refused` says so and the watcher goes on without it. Half a line
-  at the end of a rotated file no longer stops the watcher. A file that was
-  created and replaced between two rounds is still not found. **Impact:** a file
-  that is deleted instead of moved now causes the warning
-  `pending_recovery_unavailable`, which each process gives once for a file
-  instead of in every round. Published records do not change. Requests that an
-  earlier version lost can still be added: import the archive into the same Run
-  with `art ingest copilot-otel`.
+  within the limit of eight above. Half a line at the end of a rotated file no
+  longer stops the watcher. A file that was created and replaced between two
+  rounds is still not found. **Impact:** a file that is deleted instead of moved
+  now causes the warning `pending_recovery_unavailable`, which a watcher gives
+  when it begins to wait instead of in every round. Published records do not
+  change. Requests that an earlier version lost can still be added: import the
+  archive into the same Run with `art ingest copilot-otel`.
+- **`art copilot watch` checks which rotated file it reads.** It used to read the
+  first file by name whose first line matched, so a copy from before the rotation
+  could hide the rest of the archive. It now reads the longest file if the others
+  are beginnings of it. If they differ, or are shorter than what was read, the
+  new warning `rotated_file_ambiguous` asks to leave only the whole file, and the
+  watcher waits. An archive that an import would refuse, for example for its
+  content, no longer stops every round: the new warning `rotated_file_refused`
+  gives the reason, the other files are imported, and a tool whose request may be
+  in that archive waits until it is corrected.
 - **Copilot sessions keyed by response ID take no more imports.** A session that
   is registered with `otel_response_id_v1` is refused with
   `copilot_retired_key_scheme` before any write. Its records stay readable and

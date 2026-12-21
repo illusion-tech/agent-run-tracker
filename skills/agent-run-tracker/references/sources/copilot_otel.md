@@ -79,27 +79,33 @@ finished. Tools that finished earlier are imported with it.
 Each round also reads what was added to a rotated file after its last round. To
 rotate a file, move it to a name in the same directory that starts with the same
 stem, such as `otel.1.jsonl` for `otel.jsonl`, and do not delete it before the
-next round of each of its sessions. A file that is created and rotated between
-two rounds is not found: import it with `art ingest copilot-otel`.
+next round of each of its sessions. Keep copies of it in another directory. A
+file that is created and rotated between two rounds is not found: import it with
+`art ingest copilot-otel`.
 
 The warning `pending_recovery_unavailable` means that a rotated file cannot be
 read that has unfinished spans, or that may have grown after its last round.
 Tools that name a request in it are held until it is back. Ask the user to
 restore it next to the current file, and to leave the files that were rotated
 after it there until then: one of them can hold the end of an unfinished
-invocation. Only if it is lost for good, import the current
-file with `art ingest copilot-otel`: it publishes these tools without their
-request, and that cannot be corrected later.
+invocation. Only if it is lost for good, import the current file with
+`art ingest copilot-otel`: it publishes these tools without their request, and
+that cannot be corrected later.
 
 The warning `pending_recovery_given_up` means that so many rotated files cannot
 be read that the watcher no longer waits for the oldest. If a request stays
 pending after they are back, join them with the later files in order and import
 the result with `art ingest copilot-otel`.
 
-The warning `rotated_file_refused` means that a rotated file has grown after its
-last round and cannot be imported, for example because it holds content. The
-watcher has gone on without it. Tell the user the stated reason, and import the
-file with `art ingest copilot-otel` once it is corrected.
+The warning `rotated_file_ambiguous` means that several files start like a
+rotated file and then differ, or that all are shorter than what was read. Ask the
+user which one is whole, and to move the others to another directory.
+
+The warning `rotated_file_refused` means that a rotated file cannot be imported,
+for example because it holds content. The watcher goes on with the other files
+and holds the tools that may name a request in this one. Tell the user the stated
+reason. Once the file is corrected in place, with its first line as it was, the
+next round reads it.
 
 It has no `--session`, so a file of several sessions is refused. To import at
 the end of each session instead, print the hook configuration and review it

@@ -30,8 +30,9 @@ finalize-already-ended = Run { $run } has already ended; its deferred record is 
 finalize-ended = Run { $run } ended: { $status }, { $completeness }; { $written } records written
 pending-moved = Notice: the file changed after this import read it, so what the import left pending is not evidence for art run end. Import the range again before ending the Run.
 pending-unrecorded = Warning: the import is written, but what it left pending could not be recorded for art run end: { $error }
-copilot-recovery-unavailable = Warning: a rotated file cannot be read that has unfinished spans, or that may have grown after its last round. The watcher keeps waiting for it (pending_recovery_unavailable).
-copilot-rotated-file-refused = Warning: a rotated file has grown after its last round, but it cannot be imported and is left out: { $reason } (rotated_file_refused). Correct the file and import it with art ingest copilot-otel.
+copilot-rotated-file-missing = Warning: rotated files that cannot be read: { $count }. They have unfinished spans, or may have lines that no round has read. The watcher keeps waiting (pending_recovery_unavailable).
+copilot-rotated-file-ambiguous = Warning: rotated files of which no whole copy is certain: { $count }. The files beside the current one that start with the same line differ after it, or are shorter than what was read. The watcher keeps waiting (rotated_file_ambiguous). Leave only the whole file there.
+copilot-rotated-file-refused = Warning: rotated files that cannot be imported: { $count }. Reason: { $reason }. The watcher goes on with the others and keeps waiting (rotated_file_refused). Correct the file in place.
 copilot-recovery-given-up = Warning: the watcher no longer waits for { $count } of the older rotated files that cannot be read (pending_recovery_given_up). No round found a needed span in them, but they may have grown before the rotation. If a request stays pending, restore the files, join them with the later ones in order and import the result with art ingest copilot-otel.
 restored = Restored { $run } ({ $status })
 ended = Ended { $run } ({ $status }, wall={ $wall })
