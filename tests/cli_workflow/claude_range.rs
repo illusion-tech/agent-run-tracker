@@ -833,45 +833,53 @@ fn native_file(cli: &Cli, lines: &[String]) -> PathBuf {
     path
 }
 
-/// Imports of one file with two upper bounds close to the same range at
-/// the cutoff: `finalize` reads it once and replaces each of them.
+/// Imports of one file with two upper bounds, or with one and none, close
+/// to the same range at the cutoff: `finalize` reads it once and replaces
+/// each of them, and the Run is complete.
 #[test]
 fn finalize_replaces_each_bound_a_range_was_imported_with() {
-    let cli = Cli::new();
-    let (run, run_file) = cli.start();
-    let mut lines = vec![
-        api("A-req", "2026-12-08T09:59:58.000Z"),
-        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
-        progress("2026-12-08T10:00:01.000Z"),
-        api("B-req", "2026-12-08T10:00:03.000Z"),
-    ];
-    let file = native_file(&cli, &lines);
-    let file = file.to_str().unwrap();
-    cli.ingest(file, Some(T + 5_000));
-    cli.ingest(file, Some(T + 6_000));
-    let until = (T + 2_500).to_string();
-    assert!(cli.defer(&["--until-ms", &until]).status.success());
-    let record: Value =
-        serde_json::from_str(&fs::read_to_string(cli.deferred_record(&run)).unwrap()).unwrap();
-    assert_eq!(
-        (
-            &record["imports"].as_array().map(Vec::len),
-            &record["imports"][0]["imported_until_ms"]
-        ),
-        (&Some(1), &json!([T + 5_000, T + 6_000]))
-    );
-    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.500Z"));
-    lines.push(progress("2026-12-08T10:00:04.000Z"));
-    native_file(&cli, &lines);
-    let closed = cli.json(&["run", "finalize", "--run", &run]);
-    assert_eq!(closed["completeness"], json!("complete"));
-    let mut replaced: Vec<_> = main_proofs(&run_file)
-        .iter()
-        .filter(|proof| proof["cutoff"] == json!(true))
-        .map(|proof| proof["replaces_until_ms"].clone())
-        .collect();
-    replaced.sort_by_key(|bound| bound.as_i64());
-    assert_eq!(replaced, vec![json!(T + 5_000), json!(T + 6_000)]);
+    for bounds in [[Some(T + 5_000), Some(T + 6_000)], [None, Some(T + 5_000)]] {
+        let cli = Cli::new();
+        let (run, run_file) = cli.start();
+        let mut lines = vec![
+            api("A-req", "2026-12-08T09:59:58.000Z"),
+            reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+            progress("2026-12-08T10:00:01.000Z"),
+            api("B-req", "2026-12-08T10:00:03.000Z"),
+        ];
+        let file = native_file(&cli, &lines);
+        let file = file.to_str().unwrap();
+        for until in bounds {
+            cli.ingest(file, until);
+        }
+        let until = (T + 2_500).to_string();
+        assert!(cli.defer(&["--until-ms", &until]).status.success());
+        let record: Value =
+            serde_json::from_str(&fs::read_to_string(cli.deferred_record(&run)).unwrap()).unwrap();
+        assert_eq!(
+            (
+                &record["imports"].as_array().map(Vec::len),
+                &record["imports"][0]["imported_until_ms"]
+            ),
+            (&Some(1), &json!(bounds))
+        );
+        lines.push(reply("B", "B-req", "2026-12-08T10:00:03.500Z"));
+        lines.push(progress("2026-12-08T10:00:04.000Z"));
+        native_file(&cli, &lines);
+        let closed = cli.json(&["run", "finalize", "--run", &run]);
+        assert_eq!(closed["completeness"], json!("complete"));
+        let mut replaced: Vec<_> = main_proofs(&run_file)
+            .iter()
+            .filter(|proof| proof["cutoff"] == json!(true))
+            .map(|proof| proof["replaces_until_ms"].as_i64())
+            .collect();
+        replaced.sort_unstable();
+        assert_eq!(replaced, bounds);
+        let complete = (json!([]), json!([]), json!(1));
+        assert_eq!(cli.coverage(), complete, "{bounds:?}");
+        cli.json(&["sync", "rebuild"]);
+        assert_eq!(cli.coverage(), complete, "{bounds:?}");
+    }
 }
 
 /// A compaction log that the import before the deferral read, and that is
@@ -917,6 +925,15 @@ fn finalize_cannot_take_a_moved_log_for_no_call() {
         .map(|(cutoff, calls)| (cutoff, calls.as_array().map(Vec::len)))
         .collect();
     assert_eq!(calls, vec![(json!(false), Some(1)), (json!(true), None)]);
+    // The call the Run saw is not denied: the Run keeps its lower bound.
+    let unproven = |cli: &Cli| {
+        let (lower, _, complete) = cli.coverage();
+        (lower[0]["coverage_checks"].clone(), complete)
+    };
+    let expected = (json!(["compaction_unproven"]), json!(0));
+    assert_eq!(unproven(&cli), expected);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(unproven(&cli), expected);
 }
 
 /// A Run ended before its subagent file was imported keeps its lower
