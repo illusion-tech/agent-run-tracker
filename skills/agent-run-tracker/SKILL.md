@@ -279,8 +279,9 @@ start, stop and reconcile the returned record before you retry.
 - **Checks and publication.** [Validate, sync and report](references/reconciliation.md)
   for PRs, tasks without PRs, cache rebuilds, errors and recovery.
   [Publish authorized records](references/reconciliation.md#publish-authorized-records)
-  with `art publish` in separate steps: preview, check the pull requests that the
-  push would update, get exactly that scope approved, then publish.
+  with `art publish` in separate steps: preview, check where the push goes and
+  which pull requests it would update, get exactly that scope approved, then
+  publish. Stop if any of this cannot be established in full.
 
 Keep raw logs, prompts, messages, tool output, command arguments, absolute
 paths, accounts, secrets and actual bills out of shared records. Use short,
