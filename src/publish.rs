@@ -358,7 +358,11 @@ pub fn publish_watched(
         .to_owned();
     if request.via == Via::Pr {
         // The forge is asked about the repository of the fetch URL: Git
-        // must push to that repository and no other.
+        // must push to that repository and no other, at an endpoint that
+        // the forge reaches too.
+        if let Some(port) = custom_http_port(&remote_url) {
+            return Err(runtime(http_port_unsupported(&remote_url, port)).into());
+        }
         check_push_targets(top, request.remote, &remote_url)?;
     }
     let base_branch = match request.base_branch {
@@ -718,6 +722,27 @@ fn same_repository(a: &str, b: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The port of an HTTP(S) remote URL that is not the default one of its
+/// scheme. Git connects there, while `gh` reaches the API of the host only
+/// at its default HTTPS endpoint, which may be another service: nothing
+/// shows that the two are the same. The port of SSH is only the transport
+/// of Git and says nothing about the API.
+fn custom_http_port(url: &str) -> Option<u16> {
+    match remote_endpoint(url)?.1? {
+        ("https://" | "http://", port) => Some(port),
+        _ => None,
+    }
+}
+
+/// Why a remote with a [`custom_http_port`] cannot publish through a pull
+/// request; `i18n` reads it back.
+fn http_port_unsupported(url: &str, port: u16) -> String {
+    format!(
+        "远端地址 {} 指定了 HTTP(S) 端口 {port}；gh 只经该主机默认的 HTTPS 端点读取仓库和 PR，无法证明与 Git 连接的是同一服务；--via pr 只支持默认端口的 HTTPS 远端或 SSH 远端",
+        shown_url(url)
+    )
 }
 
 /// A remote URL as a message may show it: without a user part, which can
@@ -1395,6 +1420,9 @@ impl GhCli {
     /// The repository of a GitHub remote whose owner and name are safe in a
     /// REST path.
     fn repo(remote_url: &str) -> Result<GitHubRepo, String> {
+        if let Some(port) = custom_http_port(remote_url) {
+            return Err(http_port_unsupported(remote_url, port));
+        }
         github_repo(remote_url)
             .filter(|repo| rest_name(&repo.owner) && rest_name(&repo.name))
             .ok_or_else(|| {
@@ -2128,6 +2156,28 @@ mod tests {
         ] {
             let err = GhCli::repo(url).unwrap_err();
             assert!(err.contains("不是 GitHub 仓库"), "{url}: {err}");
+        }
+        // The API of a host is reached at its default HTTPS endpoint only:
+        // an HTTP(S) remote on another port may be another service. A port
+        // of SSH is only the transport of Git.
+        for url in [
+            "https://github.com:443/o/data",
+            "http://github.com:80/o/data",
+            "ssh://git@github.com:2222/o/data",
+            "git://github.com:9419/o/data",
+        ] {
+            assert!(GhCli::repo(url).is_ok(), "{url}");
+        }
+        for url in [
+            "https://github.com:8443/o/data",
+            "https://user:FAKE@ghe.example.com:8443/o/data.git",
+            "http://github.com:8080/o/data",
+        ] {
+            let err = GhCli::repo(url).unwrap_err();
+            assert!(
+                err.contains("HTTP(S) 端口") && !err.contains("FAKE"),
+                "{url}: {err}"
+            );
         }
     }
 
