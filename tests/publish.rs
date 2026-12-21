@@ -211,16 +211,24 @@ enum CreateFailure {
     Refused,
 }
 
-/// A forge that records its calls and holds at most one open pull request.
+/// An open pull request from the branch of the unit into another base.
+struct OtherBase {
+    base: &'static str,
+    pr: PullRequest,
+    auto_merge: bool,
+    in_merge_queue: bool,
+}
+
+/// A forge that records its calls and holds at most one open pull request
+/// into the baseline branch.
 #[derive(Default)]
 struct FakeForge {
     calls: Vec<String>,
     open: Option<PullRequest>,
-    /// The branch `open` is from.
-    open_head: Option<String>,
-    /// Open pull requests from the same branch into other bases, each with
-    /// whether its auto-merge is on.
-    other_bases: Vec<(PullRequest, bool)>,
+    /// The base and the branch `open` is from.
+    open_branches: Option<(String, String)>,
+    /// Open pull requests from the same branch into other bases.
+    other_bases: Vec<OtherBase>,
     /// The head that lookups report for the open pull request, when it is
     /// not the commit pushed.
     stale_head: Option<String>,
@@ -258,15 +266,23 @@ impl Forge for FakeForge {
         Ok(())
     }
 
-    fn list_open_from(&mut self, _: &str, head: &str) -> Result<Vec<PullRequest>, String> {
+    fn list_open_from(
+        &mut self,
+        _: &str,
+        head: &str,
+    ) -> Result<Vec<(String, PullRequest)>, String> {
         self.calls.push(format!("list {head}"));
-        let own = self
-            .open
-            .clone()
-            .filter(|_| self.open_head.as_deref() == Some(head));
+        let own = match (&self.open, &self.open_branches) {
+            (Some(pr), Some((base, from))) if from == head => Some((base.clone(), pr.clone())),
+            _ => None,
+        };
         Ok(own
             .into_iter()
-            .chain(self.other_bases.iter().map(|(pr, _)| pr.clone()))
+            .chain(
+                self.other_bases
+                    .iter()
+                    .map(|other| (other.base.to_owned(), other.pr.clone())),
+            )
             .collect())
     }
 
@@ -304,7 +320,7 @@ impl Forge for FakeForge {
             head_sha: None,
         };
         if self.create_failure != Some(CreateFailure::Refused) {
-            self.open_head = Some(head.to_owned());
+            self.open_branches = Some((base.to_owned(), head.to_owned()));
         }
         match self.create_failure {
             Some(CreateFailure::Refused) => Err("the forge refused".to_owned()),
@@ -337,10 +353,11 @@ impl Forge for FakeForge {
 
     fn merge_state(&mut self, _: &str, pr: &PullRequest) -> Result<MergeState, String> {
         self.calls.push(format!("state {}", pr.number));
-        let other = self.other_bases.iter().find(|(other, _)| other == pr);
+        let other = self.other_bases.iter().find(|other| &other.pr == pr);
         Ok(MergeState {
-            auto_merge: other.map_or(self.auto_merge, |(_, on)| *on),
-            in_merge_queue: (!self.rest_only).then_some(false),
+            auto_merge: other.map_or(self.auto_merge, |other| other.auto_merge),
+            in_merge_queue: (!self.rest_only)
+                .then_some(other.is_some_and(|other| other.in_merge_queue)),
             merge_queue_unknown: self.rest_only.then(|| "GraphQL is closed".to_owned()),
         })
     }
@@ -636,7 +653,7 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
     let result = publish(&plain, &mut forge);
     assert!(
         matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
-            if message.contains("https://github.com/example/data/pull/1: auto_merge")),
+            if message.contains("https://github.com/example/data/pull/1 (base main): auto_merge")),
         "{result:?}"
     );
     assert_eq!(repo.remote_refs(), refs);
@@ -901,7 +918,7 @@ fn a_rest_only_forge_opens_pull_requests_and_refuses_auto_merge_before_the_push(
     let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge);
     assert!(
         matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
-            if message.contains("pull/1: in_merge_queue unknown (GraphQL is closed)")),
+            if message.contains("pull/1 (base main): in_merge_queue unknown (GraphQL is closed)")),
         "{result:?}"
     );
     assert_eq!(repo.remote_refs(), refs);
@@ -940,7 +957,12 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     };
     let mut forge = FakeForge::default();
     publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
-    forge.other_bases.push((other.clone(), true));
+    forge.other_bases.push(OtherBase {
+        base: "release",
+        pr: other,
+        auto_merge: true,
+        in_merge_queue: false,
+    });
 
     append(
         &repo.data,
@@ -954,7 +976,7 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge);
     assert!(
         matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
-            if message.contains("pull/2: auto_merge") && !message.contains("pull/1")),
+            if message.contains("pull/2 (base release): auto_merge") && !message.contains("pull/1")),
         "{result:?}"
     );
     assert_eq!(repo.remote_refs(), refs);
@@ -963,11 +985,52 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
         ["check", "list art/demo/task-1", "state 1", "state 2"]
     );
 
-    // Once auto-merge is off there, the update goes through.
-    forge.other_bases[0].1 = false;
-    let report = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    // `--auto-merge` covers only the pull request into the baseline: one
+    // into another base that has auto-merge on or is in the merge queue
+    // still stops the update.
+    let request = Request {
+        auto_merge: true,
+        merge_method: Some(MergeMethod::Rebase),
+        ..repo.request(Unit::Task(task(1)), Via::Pr)
+    };
+    forge.auto_merge = true;
+    for queued in [false, true] {
+        forge.other_bases[0].in_merge_queue = queued;
+        forge.calls.clear();
+        let result = publish(&request, &mut forge);
+        let reason = if queued {
+            "pull/2 (base release): in_merge_queue"
+        } else {
+            "pull/2 (base release): auto_merge"
+        };
+        assert!(
+            matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
+                if message.contains(reason) && !message.contains("pull/1")),
+            "{result:?}"
+        );
+        assert_eq!(repo.remote_refs(), refs);
+        assert_eq!(
+            forge.calls,
+            [
+                "check",
+                "check auto-merge",
+                "list art/demo/task-1",
+                "state 1",
+                "state 2"
+            ]
+        );
+    }
+
+    // Once the other one will not merge on its own, the update goes
+    // through: with `--auto-merge` the pull request into the baseline may
+    // have auto-merge on, and keeps it.
+    forge.other_bases[0].auto_merge = false;
+    forge.other_bases[0].in_merge_queue = false;
+    let report = publish(&request, &mut forge).unwrap();
     assert!(report.published);
-    assert_eq!(report.pull_request.unwrap().number, 1);
+    assert_ne!(repo.remote_refs(), refs);
+    let pr = report.pull_request.unwrap();
+    assert_eq!((pr.number, pr.auto_merge), (1, Some(true)));
 }
 
 /// The pull request found by its branch must show the commit pushed: one
