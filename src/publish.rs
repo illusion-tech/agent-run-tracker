@@ -358,11 +358,8 @@ pub fn publish_watched(
         .to_owned();
     if request.via == Via::Pr {
         // The forge is asked about the repository of the fetch URL: Git
-        // must push to that repository and no other, at an endpoint that
-        // the forge reaches too.
-        if let Some(port) = custom_http_port(&remote_url) {
-            return Err(runtime(http_port_unsupported(&remote_url, port)).into());
-        }
+        // must fetch from it and push to it and no other, at an endpoint
+        // that the forge reaches too.
         check_push_targets(top, request.remote, &remote_url)?;
     }
     let base_branch = match request.base_branch {
@@ -683,12 +680,20 @@ fn check_open_before_update(
 /// The reason of [`check_open_before_update`], which `i18n` reads back.
 const OPEN_PR_MERGES: &str = "它的打开的 PR 会自行合并或无法确认。--auto-merge 只授权合入本次基线分支的那个 PR，不授权合入其他分支的 PR，也不能代替读不到的合并队列。请先在 GitHub 上关闭自动合并或移出合并队列；新记录可以随本次基线的 PR 合并时再加 --auto-merge；读不到合并队列时请在能用 GraphQL 的环境中发布：";
 
-/// Every URL that `git push <remote>` pushes to must name the repository
-/// of `remote_url`, as written or as the same GitHub repository at the same
-/// endpoint. The message names the URLs without what could authenticate.
+/// `remote_url` and every URL that `git push <remote>` pushes to must be
+/// at an endpoint the forge can be shown to share, and every push URL must
+/// name the repository of `remote_url`, as written or as the same GitHub
+/// repository at the same endpoint. The message names the URLs without
+/// what could authenticate.
 fn check_push_targets(top: &Path, remote: &str, remote_url: &str) -> Result<(), WriteError> {
     let urls = git_text(top, &["remote", "get-url", "--push", "--all", remote])
         .map_err(|err| WriteError::Runtime(format!("无法读取远端 `{remote}` 的推送地址: {err}")))?;
+    let unsupported = std::iter::once(remote_url)
+        .chain(urls.lines().map(str::trim))
+        .find(|url| unsupported_endpoint(url));
+    if let Some(url) = unsupported {
+        return Err(WriteError::Runtime(endpoint_unsupported(url)));
+    }
     let others: Vec<String> = urls
         .lines()
         .map(str::trim)
@@ -724,23 +729,39 @@ fn same_repository(a: &str, b: &str) -> bool {
     }
 }
 
-/// The port of an HTTP(S) remote URL that is not the default one of its
-/// scheme. Git connects there, while `gh` reaches the API of the host only
-/// at its default HTTPS endpoint, which may be another service: nothing
-/// shows that the two are the same. The port of SSH is only the transport
-/// of Git and says nothing about the API.
-fn custom_http_port(url: &str) -> Option<u16> {
-    match remote_endpoint(url)?.1? {
-        ("https://" | "http://", port) => Some(port),
-        _ => None,
+/// Whether Git would reach a remote URL at an endpoint that nothing shows
+/// to be the service whose API `gh` reads. `gh` reaches the API of a host
+/// only at its default HTTPS endpoint, so of the network URLs only HTTPS
+/// at its default port and SSH, whose port is only the transport of Git,
+/// can be used: plain HTTP, even at port 80, `git://` and any other scheme
+/// cannot. A local path, scp-like `host:path` (SSH) and `file://` name no
+/// such endpoint; the forge decides whether it can use them.
+fn unsupported_endpoint(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "ssh" | "file" => false,
+        "https" => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let address = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            match split_port(address) {
+                Some((_, None)) => false,
+                Some((_, Some(port))) => port.parse::<u16>() != Ok(443),
+                None => true,
+            }
+        }
+        _ => true,
     }
 }
 
-/// Why a remote with a [`custom_http_port`] cannot publish through a pull
-/// request; `i18n` reads it back.
-fn http_port_unsupported(url: &str, port: u16) -> String {
+/// Why a remote URL with an [`unsupported_endpoint`] cannot publish through
+/// a pull request; `i18n` reads it back.
+fn endpoint_unsupported(url: &str) -> String {
     format!(
-        "远端地址 {} 指定了 HTTP(S) 端口 {port}；gh 只经该主机默认的 HTTPS 端点读取仓库和 PR，无法证明与 Git 连接的是同一服务；--via pr 只支持默认端口的 HTTPS 远端或 SSH 远端",
+        "远端地址 {} 不是默认端口的 HTTPS 地址或 SSH 地址；gh 只经该主机默认的 HTTPS 端点读取仓库和 PR，无法证明与 Git 连接的是同一服务；--via pr 只支持默认端口的 HTTPS 远端或 SSH 远端",
         shown_url(url)
     )
 }
@@ -1420,8 +1441,8 @@ impl GhCli {
     /// The repository of a GitHub remote whose owner and name are safe in a
     /// REST path.
     fn repo(remote_url: &str) -> Result<GitHubRepo, String> {
-        if let Some(port) = custom_http_port(remote_url) {
-            return Err(http_port_unsupported(remote_url, port));
+        if unsupported_endpoint(remote_url) {
+            return Err(endpoint_unsupported(remote_url));
         }
         github_repo(remote_url)
             .filter(|repo| rest_name(&repo.owner) && rest_name(&repo.name))
@@ -2008,7 +2029,7 @@ mod tests {
     use super::{
         GhCli, GitHubRepo, MergeMethod, RestPull, check_not_fork, check_repository, exact_open,
         gh_args, gh_env, github_repo, graphql_merge_state, own_open, rest_auto_merge,
-        same_repository, shown_url,
+        same_repository, shown_url, unsupported_endpoint,
     };
 
     fn repo(host: &str, owner: &str, name: &str) -> GitHubRepo {
@@ -2158,26 +2179,46 @@ mod tests {
             assert!(err.contains("不是 GitHub 仓库"), "{url}: {err}");
         }
         // The API of a host is reached at its default HTTPS endpoint only:
-        // an HTTP(S) remote on another port may be another service. A port
-        // of SSH is only the transport of Git.
+        // HTTPS at its default port and SSH, whose port is only the
+        // transport of Git, can be used; any other endpoint may be another
+        // service.
         for url in [
+            "https://github.com/o/data",
             "https://github.com:443/o/data",
-            "http://github.com:80/o/data",
+            "HTTPS://github.com/o/data",
+            "ssh://git@github.com/o/data",
             "ssh://git@github.com:2222/o/data",
-            "git://github.com:9419/o/data",
+            "git@github.com:o/data.git",
         ] {
-            assert!(GhCli::repo(url).is_ok(), "{url}");
+            assert!(!unsupported_endpoint(url), "{url}");
         }
+        assert!(GhCli::repo("ssh://git@github.com:2222/o/data").is_ok());
         for url in [
             "https://github.com:8443/o/data",
             "https://user:FAKE@ghe.example.com:8443/o/data.git",
-            "http://github.com:8080/o/data",
+            "https://github.com:x/o/data",
+            "http://github.com/o/data",
+            "http://github.com:80/o/data",
+            "http://user:FAKE@github.com:8080/o/data",
+            "git://github.com/o/data",
+            "git+ssh://git@github.com/o/data",
+            "ftp://github.com/o/data",
         ] {
+            assert!(unsupported_endpoint(url), "{url}");
             let err = GhCli::repo(url).unwrap_err();
             assert!(
-                err.contains("HTTP(S) 端口") && !err.contains("FAKE"),
+                err.contains("不是默认端口的 HTTPS 地址或 SSH 地址") && !err.contains("FAKE"),
                 "{url}: {err}"
             );
+        }
+        // Local paths name no endpoint; gh refuses them as no GitHub
+        // repository.
+        for url in [
+            "/srv/git/data.git",
+            "file:///srv/git/data.git",
+            "C:/repos/data",
+        ] {
+            assert!(!unsupported_endpoint(url), "{url}");
         }
     }
 

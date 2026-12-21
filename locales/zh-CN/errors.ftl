@@ -120,4 +120,4 @@ auto-merge-needs-graphql = --auto-merge 需要 { $host } 的 GraphQL API，但�
 open-pr-merges = 未更新已有分支 { $branch }：它的打开的 PR 会自行合并或无法排除这一点。--auto-merge 只授权合入本次基线分支的那个 PR，不涵盖合入其他分支的 PR，也不能代替读不到的合并队列。请在 GitHub 上关闭自动合并或移出合并队列；新记录可以随合入本次基线的 PR 合并时再加 --auto-merge；读不到合并队列时请在能用 GraphQL 的环境中发布：
 open-pr-unchecked = 无法核对分支 { $branch } 的打开的 PR，未更新该分支。（{ $reason }）
 push-target-differs = 远端 { $remote } 推送到 { $targets }，不是它的地址 { $url } 所指的仓库。--via pr 只向同一个仓库推送并开 PR：请让推送地址指向同一仓库；给出非默认端口时，协议和端口也须相同。
-http-port-unsupported = 远端地址 { $url } 指定了 HTTP(S) 端口 { $port }。gh 只经该主机默认的 HTTPS 端点读取仓库和 PR，那里可能是与 Git 连接的不同的服务。--via pr 支持默认端口的 HTTPS 远端和 SSH 远端。
+endpoint-unsupported = 远端地址 { $url } 既不是默认端口的 HTTPS 地址，也不是 SSH 地址。gh 只经该主机默认的 HTTPS 端点读取仓库和 PR，那里可能是与 Git 连接的不同的服务。--via pr 支持默认端口的 HTTPS 远端和 SSH 远端。

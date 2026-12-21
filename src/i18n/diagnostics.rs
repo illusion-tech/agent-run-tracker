@@ -290,16 +290,12 @@ impl Lang {
         {
             return Some(msg!(self, "gh-no-push", repo = repo));
         }
-        if let Some((url, port)) = raw
-            .strip_prefix("远端地址 ")
-            .and_then(|s| {
-                s.strip_suffix(
-                    "；gh 只经该主机默认的 HTTPS 端点读取仓库和 PR，无法证明与 Git 连接的是同一服务；--via pr 只支持默认端口的 HTTPS 远端或 SSH 远端",
-                )
-            })
-            .and_then(|s| s.split_once(" 指定了 HTTP(S) 端口 "))
-        {
-            return Some(msg!(self, "http-port-unsupported", url = url, port = port));
+        if let Some(url) = raw.strip_prefix("远端地址 ").and_then(|s| {
+            s.strip_suffix(
+                " 不是默认端口的 HTTPS 地址或 SSH 地址；gh 只经该主机默认的 HTTPS 端点读取仓库和 PR，无法证明与 Git 连接的是同一服务；--via pr 只支持默认端口的 HTTPS 远端或 SSH 远端",
+            )
+        }) {
+            return Some(msg!(self, "endpoint-unsupported", url = url));
         }
         if let Some(repo) = raw.strip_suffix(
             " 是 fork，或 GitHub 没有说明它不是 fork：fork 分支的 PR 可以开在其他仓库，它的 PR 列表看不到，所以只在不是 fork 的仓库中更新已有分支",
