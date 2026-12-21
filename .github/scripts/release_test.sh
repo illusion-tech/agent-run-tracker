@@ -192,8 +192,8 @@ a definition]: https://example.com
 text
 ***
 
-Title
-===
+- Title
+  ===
 =>
 > quote
 > more
@@ -207,8 +207,8 @@ a definition]: https://example.com
 text
 ***
 
-Title
-===
+- Title
+  ===
 E
 
 expect "显式的强制换行" <<'E'
@@ -220,6 +220,76 @@ wraps
 two spaces  
 backslash\
 end wraps
+E
+
+expect "列表项、引用与代码中的 ## 不是版本标题" <<'E'
+- item
+  ## 0.9.0
+
+  text
+  - ## 0.9.0
+    text
+10. item
+
+    ## 0.9.0
+    ```
+    ## 0.9.0
+    ```
+
+> ## 0.9.0
+
+    ## 0.9.0
+
+text
+wraps
+=>
+- item
+  ## 0.9.0
+
+  text
+  - ## 0.9.0
+    text
+10. item
+
+    ## 0.9.0
+    ```
+    ## 0.9.0
+    ```
+
+> ## 0.9.0
+
+    ## 0.9.0
+
+text wraps
+E
+
+expect "没有缩进的续行不结束列表项，脚注定义则结束" <<'E'
+- item
+wraps
+  ## 0.9.0
+- item
+===
+  ```
+  ## 0.9.0
+  ```
+- item
+[^1]: note
+   ```
+    ```
+   ```
+=>
+- item wraps
+  ## 0.9.0
+- item
+===
+  ```
+  ## 0.9.0
+  ```
+- item
+[^1]: note
+   ```
+    ```
+   ```
 E
 
 expect "行首像标记的续行" <<'E'
@@ -234,10 +304,27 @@ E
 
 refuse "没有这一节" "没有 ## 1.0.0 一节" <<< $'## 1.0.1\n\ntext'
 refuse "空的一节" "没有 ## 1.0.0 一节" <<< $'## 1.0.0\n\n## 0.9.0\n\ntext'
+# 顶层的一、二级标题只能写成行首的 `## <版本>`，否则一节的边界不明。
+refuse "目标标题前有空格" "第 1 行的 ## 标题前有空格" <<< $'  ## 1.0.0\n\ntext\n\n## 0.9.0'
+for indent in ' ' '  ' '   '; do
+  for text in text '- item' $'text\n2. text' $'- item\n\ntext'; do
+    [[ "$text$indent" == '- item  '* ]] && continue # 在列表项中
+    refuse "${#indent} 个空格的下一版本标题，在 ${text@Q} 之后" "的 ## 标题前有空格" \
+      <<< "## 1.0.0"$'\n'"$text"$'\n'"$indent## 0.9.0"$'\n\nolder\n\n## 0.8.0'
+  done
+done
+refuse "下划线标题" "第 3 行使上一行成为标题" <<< $'## 1.0.0\ntext\n---\n## 0.9.0'
+refuse "一级标题" "第 3 行是一级标题" <<< $'## 1.0.0\ntext\n# 0.9.0\n## 0.8.0'
+refuse "空标题之后不属于这一节" "没有 ## 1.0.0 一节" <<< $'## 1.0.0\n##\nolder'
+refuse "列表项随 ## 标题结束，其中的代码块没有闭合" "第 4 行的代码块没有闭合" \
+  <<< $'## 1.0.0\n- item\n===\n  ```\n## 0.9.0\n  ```\nolder\n## 0.8.0'
+refuse "不能确认是否属于上面的列表项" "第 4 行可能属于上一行的块" <<< $'## 1.0.0\n- item\n  > quote\ntext'
 refuse "没有闭合的代码块" "第 2 行的代码块没有闭合" <<< $'## 1.0.0\n```\ntext\n## 0.9.0'
 refuse "列表项中没有闭合的代码块" "第 3 行的代码块没有闭合" <<< $'## 1.0.0\n- item\n  ```\n## 0.9.0\n```'
 refuse "HTML 块" "第 2 行以 HTML 开头" <<< $'## 1.0.0\n<!--\n## 0.9.0\n-->'
-refuse "空的列表项" "第 2 行是空的列表项" <<< $'## 1.0.0\n-\n  text'
+for text in - '- -' '1. *'; do
+  refuse "空的列表项 $text" "第 2 行是空的列表项" <<< $'## 1.0.0\n'"$text"$'\n  text'
+done
 
 # CRLF，以及超过管道缓冲区的更新日志。
 long="$(printf '## 1.0.0\r\nText\r\nwraps.\r\n## 0.9.0\r\n'; yes 'older text' | head -n 20000 || true)"

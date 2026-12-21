@@ -4,8 +4,13 @@
 #
 # 只合并能确认是同一段落（包括列表项的首段）的相邻行。代码、表格、引用、分隔线、
 # 链接定义、显式的强制换行，以及其他不能确认的行都保持原样：最多多显示一个换行，
-# 不会改变结构。会使版本节的边界无法确认的写法则报错：HTML 块、没有闭合的代码块、
-# 空的列表项。
+# 不会改变结构。
+#
+# 一节到下一个从行首开始的 `## ` 标题为止；列表项、引用与代码中的同形文本不算。
+# 会使一节的边界有歧义或无法确认的写法都报错，不猜测：
+# - 不在列表项中、前面有空格的二级标题，以及节内的一级标题与下划线标题；
+# - HTML 块、没有闭合的代码块、空的列表项；
+# - 紧接在引用、表格等之后，又不能确认是否属于上面的块的行。
 # 块结构的规则见 https://github.github.com/gfm/。
 
 # `s` 从第 `col` 列开始时，其中第一个非空白字符所在的列。
@@ -38,13 +43,13 @@ function flush(    i, out, text) {
     }
   }
   if (n) emit(out)
-  n = verbatim = 0
+  n = verbatim = para = 0
 }
 
-# 结束内容缩进大于 `col` 的列表项，返回结束的个数。
-function close_items(col,    closed) {
-  for (; depth && offset[depth] > col; depth--) closed++
-  return closed + 0
+# 单独成块的一行：标题或分隔线。
+function emit_line() {
+  flush()
+  emit($0)
 }
 
 # 所在列表项的内容缩进；不在列表项中时为 0。
@@ -57,8 +62,20 @@ function special(s, first) {
     (first && s ~ /^\[/ && (s !~ /\]/ || s ~ /\]:/))
 }
 
-function is_item(s) {
-  return s ~ /^([-+*]|[0-9]+[.)])([ \t]|$)/ && s !~ /^[-*_]([ \t]*[-*_])+[ \t]*$/
+# 标题的级别；不是标题时为 0。
+function heading(s) {
+  return match(s, /^#+/) && RLENGTH <= 6 && substr(s, RLENGTH + 1) ~ /^([ \t]|$)/ ? RLENGTH : 0
+}
+
+function is_rule(s) {
+  gsub(/[ \t]/, "", s)
+  return s ~ /^(---+|\*\*\*+|___+)$/
+}
+
+# 列表标记的长度；不是列表项时为 0。编号最多九位。
+function marker(s) {
+  return !is_rule(s) && match(s, /^([-+*]|[0-9]+[.)])/) && RLENGTH <= 10 &&
+    substr(s, RLENGTH + 1) ~ /^([ \t]|$)/ ? RLENGTH : 0
 }
 
 function is_fence(s) { return s ~ /^(```+[^`]*|~~~+.*)$/ }
@@ -71,6 +88,8 @@ function open_fence(s) {
 }
 
 function unclosed() { fail("第 " fence_line " 行", "的代码块没有闭合") }
+
+function unsure() { fail("第 " NR " 行", "可能属于上一行的块，也可能另起一块；请在前面空一行") }
 
 function check_html(s) {
   if (s ~ /^<[A-Za-z\/!?]/ && s !~ /^<[A-Za-z][A-Za-z0-9+.-]*:/)
@@ -97,42 +116,60 @@ fence != "" {
 
 text == "" { flush(); emit($0); next }
 
-/^##[ \t]/ {
-  flush()
-  depth = 0
-  inside = $0 == head
-  if (inside) seen = 1
-  next
-}
-
-/^#+[ \t]/ {
-  flush()
-  depth = 0
-  sub(/^###/, "##")
-  emit($0)
-  next
-}
-
+# 所属的列表项、是否另起一块。`para` 表示攒下的块可以确认是没有结束的段落，只有
+# 它能确认有续行：续行可以任意缩进，不结束列表项。
 {
-  # 段落的续行可以任意缩进，不结束列表项。
-  closed = !n || verbatim || special(text, 0) ? close_items(col) : 0
-  code = col - base() >= 4
+  for (outer = depth; outer && offset[outer] > col; outer--);
+  code = col - (outer ? offset[outer] : 0) >= 4
+  underline = !code && n && outer == depth && text ~ /^(-+|=+)[ \t]*$/
+  level = code ? 0 : heading(text)
+  item = code ? 0 : marker(text)
+  # 空的列表项与大于 1 的编号不能打断段落。
+  if (item && n && outer == depth && text !~ /^([-+*]|0*1[.)])[ \t]+[^ \t]/) {
+    if (!para) unsure()
+    item = 0
+  }
+  start = !code && (level || item || is_rule(text) || is_fence(text) ||
+    text ~ /^(>|\[\^[^] \t]+\]:)/)
+  if (n && !para && (underline || !start && outer < depth)) unsure()
+  if (!n || start) depth = outer
 }
 
-!code && is_fence(text) {
+underline {
+  if (inside && !depth) fail("第 " NR " 行", "使上一行成为标题；版本节中请用 ### 标题，分隔线前请空一行")
+  verbatim = 1
+  line[++n] = $0
+  flush()
+  next
+}
+
+level && !depth {
+  if (level == 1 && inside) fail("第 " NR " 行", "是一级标题；版本节中请用 ### 或更低级的标题")
+  if (level == 2 && col) fail("第 " NR " 行", "的 ## 标题前有空格；版本标题须从行首开始")
+  if (level == 2) {
+    flush()
+    inside = $0 == head
+    if (inside) seen = 1
+    next
+  }
+  sub(/###/, "##")
+}
+
+level || start && !item && is_rule(text) { emit_line(); next }
+
+start && is_fence(text) {
   flush()
   open_fence(text)
   emit($0)
   next
 }
 
-# 列表项，同一行可以有多层。大于 1 的编号与空的列表项不能打断段落。
-!code && is_item(text) && (!n || closed || text ~ /^([-+*]|1[.)])[ \t]+[^ \t]/) {
+# 列表项，同一行可以有多层。
+item {
   flush()
   do {
-    match(text, /^([-+*]|[0-9]+[.)])/)
-    col += RLENGTH
-    text = substr(text, RLENGTH + 1)
+    col += item
+    text = substr(text, item + 1)
     if (text ~ /^[ \t]*$/) fail("第 " NR " 行", "是空的列表项，发布说明不支持")
     offset[++depth] = indent(text, col)
     # 标记之后有五个以上的空格时，内容是缩进代码。
@@ -142,23 +179,33 @@ text == "" { flush(); emit($0); next }
     }
     col = offset[depth]
     sub(/^[ \t]+/, "", text)
-  } while (!verbatim && is_item(text))
+  } while (!verbatim && (item = marker(text)))
   if (!verbatim && is_fence(text)) {
     open_fence(text)
     emit($0)
     next
   }
+  if (!verbatim && (heading(text) || is_rule(text))) { emit_line(); next }
   if (!verbatim) {
     check_html(text)
     verbatim = special(text, 1)
   }
+  para = !verbatim
   line[++n] = $0
   next
 }
 
 {
   if (!code) check_html(text)
-  if (n ? special(text, 0) : code || special(text, 1)) verbatim = 1
+  if (start) flush()
+  if (!n) {
+    verbatim = code || special(text, 1)
+    para = !verbatim
+  } else if (special(text, 0)) {
+    verbatim = 1
+    # 可能是表格的分隔行，段落到此结束。
+    if (text ~ /^[-|: \t]+$/) para = 0
+  }
   line[++n] = $0
 }
 
