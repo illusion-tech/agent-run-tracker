@@ -234,6 +234,8 @@ struct FakeForge {
     stale_head: Option<String>,
     auto_merge: bool,
     unusable: bool,
+    /// The login may read the repository but not push to it.
+    read_only: bool,
     create_failure: Option<CreateFailure>,
     /// Lookups fail once an attempt to open a pull request failed.
     lookups_fail_after_create: bool,
@@ -247,13 +249,17 @@ struct FakeForge {
 }
 
 impl Forge for FakeForge {
-    fn check(&mut self, _: &str) -> Result<(), String> {
-        self.calls.push("check".to_owned());
+    fn check(&mut self, _: &str, write: bool) -> Result<(), String> {
+        self.calls
+            .push(if write { "check" } else { "check read" }.to_owned());
         if let Some(hook) = self.on_check.as_mut() {
             hook();
         }
         if self.unusable {
             return Err("gh is not logged in".to_owned());
+        }
+        if write && self.read_only {
+            return Err("cannot push".to_owned());
         }
         Ok(())
     }
@@ -1031,6 +1037,54 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     assert_ne!(repo.remote_refs(), refs);
     let pr = report.pull_request.unwrap();
     assert_eq!((pr.number, pr.auto_merge), (1, Some(true)));
+}
+
+/// A retry that pushes nothing only reads back the pull request of the
+/// branch: it needs no push access. Turning auto-merge on, and a push of new
+/// records, still do.
+#[test]
+fn a_retry_that_pushes_nothing_needs_no_push_access() {
+    let repo = Repo::new("publish-read-only");
+    let id = repo.ended_run(1, &[1]);
+    let mut forge = FakeForge::default();
+    publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    forge.read_only = true;
+
+    forge.calls.clear();
+    let again = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(!again.published);
+    assert_eq!(again.pull_request.unwrap().number, 1);
+    assert_eq!(
+        forge.calls,
+        ["check read", "find main art/demo/task-1", "state 1"]
+    );
+
+    let refused = |forge: &mut FakeForge, request: &Request<'_>| {
+        forge.calls.clear();
+        let refs = repo.remote_refs();
+        let result = publish(request, forge);
+        assert!(
+            matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
+                if message.contains("cannot push")),
+            "{result:?}"
+        );
+        assert_eq!(repo.remote_refs(), refs);
+        assert_eq!(forge.calls, ["check"]);
+    };
+    let auto = Request {
+        auto_merge: true,
+        merge_method: Some(MergeMethod::Rebase),
+        ..repo.request(Unit::Task(task(1)), Via::Pr)
+    };
+    refused(&mut forge, &auto);
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("late", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    refused(&mut forge, &repo.request(Unit::Task(task(1)), Via::Pr));
 }
 
 /// The pull request found by its branch must show the commit pushed: one

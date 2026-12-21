@@ -114,6 +114,7 @@ missing-gh = 未找到 gh，--via pr 需要已安装并登录的 GitHub CLI。
 bad-remote = 远端 { $remote } 不是 GitHub 仓库。请改用 --via push 或为 --via pr 指定 GitHub 远端。
 gh-rest-failed = gh 无法经 GitHub REST API 读取 { $repo }。--via pr 需要已安装并登录远端所在主机的 GitHub CLI（gh）。（{ $reason }）
 gh-no-push = gh 当前登录的账号没有 { $repo } 的推送权限。--via pr 不支持从 fork 发布。
+gh-fork-unchecked = { $repo } 是 fork，或 GitHub 没有说明它不是 fork。fork 分支的 PR 可以开在其他仓库，它的 PR 列表看不到，所以只在不是 fork 的仓库中更新已有分支。
 gh-repo-moved = 远端 { $repo } 在 GitHub 上现为 { $current }。请先把远端改为它现在的地址。
 auto-merge-needs-graphql = --auto-merge 需要 { $host } 的 GraphQL API，但它不可用，未推送任何内容。GitHub 只经 GraphQL 打开自动合并：请在能用 GraphQL 的环境中发布，或去掉 --auto-merge。（{ $reason }）
 open-pr-merges = 未更新已有分支 { $branch }：它的打开的 PR 会自行合并或无法排除这一点。--auto-merge 只授权合入本次基线分支的那个 PR，不涵盖合入其他分支的 PR，也不能代替读不到的合并队列。请在 GitHub 上关闭自动合并或移出合并队列；新记录可以随合入本次基线的 PR 合并时再加 --auto-merge；读不到合并队列时请在能用 GraphQL 的环境中发布：

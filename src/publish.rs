@@ -109,8 +109,9 @@ pub struct MergeState {
 /// Opens pull requests and turns on their auto-merge, with the login the
 /// user already has.
 pub trait Forge {
-    /// Fails when the forge of `remote_url` cannot be used.
-    fn check(&mut self, remote_url: &str) -> Result<(), String>;
+    /// Fails when the forge of `remote_url` cannot be used and, with
+    /// `write`, when it says that the login cannot push to the repository.
+    fn check(&mut self, remote_url: &str, write: bool) -> Result<(), String>;
     /// Fails when auto-merge cannot be turned on through the forge of
     /// `remote_url`. Called before anything is pushed, only when auto-merge
     /// is asked for.
@@ -118,7 +119,8 @@ pub trait Forge {
     /// Every open pull request from branch `head` of the repository itself,
     /// into any base, each with the name of its base branch: not one from a
     /// branch of the same name in another repository. Fails when it cannot
-    /// list them all.
+    /// list them all, as for a fork, whose branches can have pull requests
+    /// in other repositories of its network.
     fn list_open_from(
         &mut self,
         remote_url: &str,
@@ -472,7 +474,11 @@ pub fn publish_watched(
         return Ok(report);
     }
     if request.via == Via::Pr {
-        forge.check(&remote_url).map_err(runtime)?;
+        // Push access is needed for a push and for auto-merge; a retry that
+        // only reads back the pull request of a branch that already holds
+        // these files needs none.
+        let write = current_head.is_none() || request.auto_merge;
+        forge.check(&remote_url, write).map_err(runtime)?;
         if request.auto_merge {
             forge.check_auto_merge(&remote_url).map_err(runtime)?;
         }
@@ -1693,9 +1699,9 @@ fn exact_open(
 }
 
 /// Check the REST answer for the repository of `repo` before anything is
-/// pushed: it is the repository the remote names, and the login may push
-/// to it where GitHub says so.
-fn check_repository(repo: &GitHubRepo, out: &str) -> Result<(), String> {
+/// pushed: it is the repository the remote names and, with `write`, the
+/// login may push to it where GitHub says so.
+fn check_repository(repo: &GitHubRepo, out: &str, write: bool) -> Result<(), String> {
     #[derive(Deserialize)]
     struct Permissions {
         push: Option<bool>,
@@ -1717,13 +1723,32 @@ fn check_repository(repo: &GitHubRepo, out: &str) -> Result<(), String> {
             found.full_name
         ));
     }
-    if found.permissions.and_then(|p| p.push) == Some(false) {
+    if write && found.permissions.and_then(|p| p.push) == Some(false) {
         return Err(format!(
             "当前登录没有 {} 的推送权限；--via pr 不支持从 fork 发布",
             repo.slug()
         ));
     }
     Ok(())
+}
+
+/// Check the REST answer for the repository of `repo` before its open pull
+/// requests are taken for every one from a branch of it: a fork, or one that
+/// GitHub does not say is none, may have them in other repositories too.
+fn check_not_fork(repo: &GitHubRepo, out: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Repository {
+        fork: Option<bool>,
+    }
+    let found: Repository = serde_json::from_str(out)
+        .map_err(|err| format!("无法解析 {} 的 REST 回应: {err}", repo.slug()))?;
+    if found.fork == Some(false) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} 是 fork，或 GitHub 没有说明它不是 fork：fork 分支的 PR 可以开在其他仓库，它的 PR 列表看不到，所以只在不是 fork 的仓库中更新已有分支",
+        repo.slug()
+    ))
 }
 
 /// The merge state in a GraphQL answer to [`gh_args::MERGE_STATE_QUERY`].
@@ -1759,11 +1784,11 @@ fn rest_auto_merge(out: &str) -> Result<bool, String> {
 }
 
 impl Forge for GhCli {
-    fn check(&mut self, remote_url: &str) -> Result<(), String> {
+    fn check(&mut self, remote_url: &str, write: bool) -> Result<(), String> {
         let repo = Self::repo(remote_url)?;
         let out = Self::run(&repo, &gh_args::repository(&repo))
             .map_err(|err| format!("gh 无法经 REST API 读取 {}: {err}", repo.slug()))?;
-        check_repository(&repo, &out)
+        check_repository(&repo, &out, write)
     }
 
     fn check_auto_merge(&mut self, remote_url: &str) -> Result<(), String> {
@@ -1784,6 +1809,9 @@ impl Forge for GhCli {
         head: &str,
     ) -> Result<Vec<(String, PullRequest)>, String> {
         let repo = Self::repo(remote_url)?;
+        let out = Self::run(&repo, &gh_args::repository(&repo))
+            .map_err(|err| format!("gh 无法经 REST API 读取 {}: {err}", repo.slug()))?;
+        check_not_fork(&repo, &out)?;
         let pulls = Self::pulls(&repo, |page| gh_args::list_open_from(&repo, head, page))?;
         Ok(own_open(pulls, &repo, head))
     }
@@ -1950,8 +1978,9 @@ fn split_port(address: &str) -> Option<(&str, Option<&str>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GhCli, GitHubRepo, MergeMethod, RestPull, check_repository, exact_open, gh_args, gh_env,
-        github_repo, graphql_merge_state, own_open, rest_auto_merge, same_repository, shown_url,
+        GhCli, GitHubRepo, MergeMethod, RestPull, check_not_fork, check_repository, exact_open,
+        gh_args, gh_env, github_repo, graphql_merge_state, own_open, rest_auto_merge,
+        same_repository, shown_url,
     };
 
     fn repo(host: &str, owner: &str, name: &str) -> GitHubRepo {
@@ -2264,18 +2293,38 @@ mod tests {
             r#"{"full_name":"illusion-tech/data"}"#,
             r#"{"full_name":"illusion-tech/data","permissions":{}}"#,
         ] {
-            assert_eq!(check_repository(&data, ok), Ok(()), "{ok}");
+            assert_eq!(check_repository(&data, ok, true), Ok(()), "{ok}");
         }
-        let denied = check_repository(
-            &data,
-            r#"{"full_name":"illusion-tech/data","permissions":{"push":false}}"#,
-        )
-        .unwrap_err();
+        let read_only = r#"{"full_name":"illusion-tech/data","permissions":{"push":false}}"#;
+        let denied = check_repository(&data, read_only, true).unwrap_err();
         assert!(denied.contains("推送权限"), "{denied}");
-        let moved = check_repository(&data, r#"{"full_name":"other/data"}"#).unwrap_err();
-        assert!(moved.contains("other/data"), "{moved}");
-        assert!(check_repository(&data, "{}").is_err());
-        assert!(check_repository(&data, "not json").is_err());
+        // Reading back a pull request needs no push access.
+        assert_eq!(check_repository(&data, read_only, false), Ok(()));
+        for write in [true, false] {
+            let moved =
+                check_repository(&data, r#"{"full_name":"other/data"}"#, write).unwrap_err();
+            assert!(moved.contains("other/data"), "{moved}");
+            assert!(check_repository(&data, "{}", write).is_err());
+            assert!(check_repository(&data, "not json", write).is_err());
+        }
+
+        // Pull requests are listed only for a repository that GitHub says
+        // is not a fork.
+        assert_eq!(
+            check_not_fork(&data, r#"{"full_name":"illusion-tech/data","fork":false}"#),
+            Ok(())
+        );
+        for answer in [
+            r#"{"full_name":"illusion-tech/data","fork":true,"parent":{"full_name":"up/data"}}"#,
+            r#"{"full_name":"illusion-tech/data"}"#,
+            "not json",
+        ] {
+            let err = check_not_fork(&data, answer).unwrap_err();
+            assert!(
+                err.contains("github.com/illusion-tech/data"),
+                "{answer}: {err}"
+            );
+        }
     }
 
     /// The merge queue is `None`, never `false`, when the answer does not

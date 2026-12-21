@@ -230,7 +230,9 @@ exec sh -c "$command"
                 state,
                 bin,
             };
-            this.repository(r#"{"full_name":"example/data","permissions":{"push":true}}"#);
+            this.repository(
+                r#"{"full_name":"example/data","fork":false,"permissions":{"push":true}}"#,
+            );
             run_git(&this.data, &["init", "--quiet", "-b", "main"]);
             for (key, value) in [
                 ("user.name", "Test Agent"),
@@ -435,6 +437,21 @@ exec sh -c "$command"
         assert!(!en.contains("pull/5"), "{en}");
         let zh = forge.refused("zh-CN", &update);
         assert!(zh.contains("未更新已有分支 art/demo/task-1"), "{zh}");
+
+        // A fork can have pull requests from its branches in other
+        // repositories, which its list does not show: its existing branches
+        // are not updated.
+        forge.repository(r#"{"full_name":"example/data","fork":true,"permissions":{"push":true}}"#);
+        let fork = forge.refused("en", &update);
+        assert!(
+            fork.contains("Cannot check the open pull requests from branch art/demo/task-1"),
+            "{fork}"
+        );
+        assert!(fork.contains("github.com/example/data is a fork"), "{fork}");
+        let zh = forge.refused("zh-CN", &update);
+        assert!(zh.contains("github.com/example/data 是 fork"), "{zh}");
+        forge
+            .repository(r#"{"full_name":"example/data","fork":false,"permissions":{"push":true}}"#);
 
         // Auto-merge needs GraphQL: refused before the push, in either
         // language and in JSON.
