@@ -566,17 +566,26 @@ fn transcript_coverage_shape(
         list.iter().all(|d| is_coverage_digest(prefix, d))
             && list.windows(2).all(|pair| pair[0] < pair[1])
     };
-    let selection = |since: &Option<i64>, until: &Option<i64>, broken: &mut Vec<&str>| {
+    let selection = |since: &Option<i64>,
+                     until: &Option<i64>,
+                     (finalize, cutoff): (&bool, &bool),
+                     broken: &mut Vec<&str>| {
         if let (Some(since), Some(until)) = (since, until)
             && since > until
         {
             broken.push("since_ms 不得大于 until_ms");
+        }
+        // The cutoff of a deferred Run closes a range that finalize read.
+        if *cutoff && (until.is_none() || !finalize) {
+            broken.push("cutoff 需要 until_ms 与 finalize");
         }
     };
     match proof {
         CoverageProof::Main {
             since_ms,
             until_ms,
+            finalize,
+            cutoff,
             requests,
             unanswered_attempts,
             launched_agents,
@@ -587,7 +596,7 @@ fn transcript_coverage_shape(
             engines,
             ..
         } => {
-            selection(since_ms, until_ms, &mut broken);
+            selection(since_ms, until_ms, (finalize, cutoff), &mut broken);
             if !digests(requests, "req_") {
                 broken.push("requests 必须是升序且不重复的 req_ 摘要");
             }
@@ -624,13 +633,15 @@ fn transcript_coverage_shape(
         CoverageProof::Subagent {
             since_ms,
             until_ms,
+            finalize,
+            cutoff,
             agent,
             requests,
             final_replies,
             continues_after_selection,
             ..
         } => {
-            selection(since_ms, until_ms, &mut broken);
+            selection(since_ms, until_ms, (finalize, cutoff), &mut broken);
             if !digests(requests, "req_") {
                 broken.push("requests 必须是升序且不重复的 req_ 摘要");
             }
@@ -647,12 +658,14 @@ fn transcript_coverage_shape(
         CoverageProof::Compaction {
             since_ms,
             until_ms,
+            finalize,
+            cutoff,
             requests,
             compaction_segments,
             calls,
             ..
         } => {
-            selection(since_ms, until_ms, &mut broken);
+            selection(since_ms, until_ms, (finalize, cutoff), &mut broken);
             if !digests(requests, "req_") {
                 broken.push("requests 必须是升序且不重复的 req_ 摘要");
             }

@@ -2746,6 +2746,7 @@ fn read_source(
                     since_ms: selection.since_ms,
                     until_ms: selection.until_ms,
                     finalize: selection.finalize,
+                    cutoff: false,
                 },
                 &text,
                 claude_code::native_dir(log.file).as_deref(),

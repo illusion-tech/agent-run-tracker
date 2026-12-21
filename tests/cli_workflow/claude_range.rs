@@ -891,10 +891,18 @@ fn a_deferred_run_is_closed_once_its_session_stops() {
     assert_eq!(
         (
             &closing[0]["finalize"],
+            &closing[0]["cutoff"],
             &closing[0]["pending_requests"],
             closing[0]["requests"].as_array().map(Vec::len)
         ),
-        (&json!(true), &json!(0), Some(2))
+        (&json!(true), &json!(true), &json!(0), Some(2))
+    );
+    // The import before the deferral closed nothing.
+    assert!(
+        main_proofs(&run_file)
+            .iter()
+            .filter(|proof| proof["until_ms"].is_null())
+            .all(|proof| proof["cutoff"] == json!(false))
     );
     assert!(!cli.deferred_record(&run).exists());
     refused(

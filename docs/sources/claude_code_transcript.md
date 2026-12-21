@@ -253,6 +253,10 @@ Every proof states its selection and what the import did with it:
 
 - `since_ms`, `until_ms` and `finalize`: the bounds and option of the
   import, `null` for a bound it did not set;
+- `cutoff`: whether `art run finalize` made the import, closing a range
+  of a deferred Run at the Run's cutoff, which is then `until_ms`; such a
+  proof has `finalize` too. A report reads it as the end of the open range
+  that the import before the deferral read;
 - `requests`: the request records it published for the session,
   unanswered attempts and compaction calls included, whether or not the
   Run already held them, each as the `req_` digest of its identity, so a
