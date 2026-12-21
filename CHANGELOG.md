@@ -35,7 +35,12 @@ are described on their GitHub Release pages.
   then takes the full OID, so a Run that linked a commit short and again
   in full counts it once. Doctor lists any other abbreviated link with
   the reason `abbreviated_oid: no single PR commit attributed to this Run
-  or to the linked PR starts with it`, where it used to give none. Until
+  or to the linked PR starts with it`, where it used to give none. A PR
+  mapping matches links only by a full OID: one that holds an
+  abbreviation no longer resolves a link that holds the same string, and
+  instead of matching nothing, a full OID that an earlier release recorded
+  in upper case now matches its commit, since the cache compares full
+  OIDs in lowercase; records keep the case they were written in. Until
   the pinned release of a data repository moves past this one, its
   `link-commit` still records `--oid` as given.
 - **Uncollected tail** (#134). A Run that imports its own Claude Code

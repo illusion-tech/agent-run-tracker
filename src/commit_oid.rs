@@ -59,6 +59,14 @@ pub fn is_full_oid(oid: &str) -> bool {
         && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// `oid` in lowercase when it is a full object name in hexadecimal of
+/// either case, which Git reads alike; `None` for anything else, an
+/// abbreviation included.
+pub fn normalize_full_oid(oid: &str) -> Option<String> {
+    let lower = oid.to_ascii_lowercase();
+    is_full_oid(&lower).then_some(lower)
+}
+
 /// What ties the checkout of the current directory to the Run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Anchor<'a> {
@@ -172,6 +180,24 @@ mod tests {
         assert!(!is_full_oid(&"a".repeat(SHA1_HEX + 1)));
         assert!(!is_full_oid(&"g".repeat(SHA1_HEX)));
         assert!(!is_full_oid("abc1234"));
+    }
+
+    #[test]
+    fn full_oids_of_either_case_normalize_to_lowercase() {
+        let upper = "AB".repeat(SHA256_HEX / 2);
+        assert_eq!(normalize_full_oid(&upper), Some(upper.to_ascii_lowercase()));
+        assert_eq!(
+            normalize_full_oid(&"F".repeat(SHA1_HEX)),
+            Some("f".repeat(SHA1_HEX))
+        );
+        for oid in [
+            "ABC1234",
+            "",
+            &"a".repeat(SHA1_HEX + 1),
+            &"G".repeat(SHA1_HEX),
+        ] {
+            assert_eq!(normalize_full_oid(oid), None, "{oid}");
+        }
     }
 
     #[test]
