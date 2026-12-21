@@ -43,6 +43,50 @@ are described on their GitHub Release pages.
   valid. **Impact:** none for sessions that 0.9.1 registered, which use
   `otel_trace_span_v1`. Only earlier development builds wrote the old scheme. To
   go on after one of them, use a new Copilot session and a new Run.
+- **Pull requests through the REST API** (#159). `art publish --via pr` no
+  longer needs GraphQL or the `gh pr` commands built on it, so it works in
+  sessions that may call only GitHub's REST API. Before the push it reads
+  `gh api repos/<owner>/<repo>` instead of `gh auth status`, which could
+  call a token that REST accepts invalid: a repository that GitHub reports
+  under another name stops the publication until the remote names its
+  current address, and so does, for a push or for auto-merge, a login
+  that GitHub says cannot push. A retry that pushes nothing needs no push
+  access. Pull requests are found with `GET /repos/<owner>/<repo>/pulls`
+  and opened with `POST`, whose answer gives the number and address
+  directly. Every page is read, and only a pull request whose head is the
+  branch of the repository itself counts: one from a branch of the same
+  name in a fork, which `gh pr list --head` took for the branch's own, is
+  never reused. The pull request reused or opened must show the commit
+  just pushed; one that still shows another head after about seven
+  seconds fails with exit code `1` after the push, without auto-merge.
+  Only auto-merge and the merge queue still need GraphQL, the only API
+  GitHub offers them through: `--auto-merge` makes a GraphQL request
+  before the push and, where it fails, exits `1` with nothing pushed.
+  Where GraphQL cannot be read, `auto_merge` is read through REST and
+  `pull_request.in_merge_queue` is `null`, no longer `false`, with the
+  reason in the new `pull_request.merge_queue_unknown`.
+- **Checks before a publication updates a branch** (#159). A push to a
+  branch that already exists used to give its new records to any open pull
+  request from it, which merged them on its own when auto-merge was on.
+  Now `--via pr` first lists every open pull request from the branch in
+  the data repository, into any base: one with auto-merge on or in the
+  merge queue stops the publication with exit code `1` and nothing pushed,
+  unless it is the pull request into the baseline branch and
+  `--auto-merge` is given, and so does one whose merge queue cannot be
+  read. An existing branch of a data repository that GitHub reports as a
+  fork is not updated, since its pull requests can be in other
+  repositories. Before anything is fetched, every fetch and push URL of
+  the remote must be HTTPS at the default port or SSH, since `gh` reads
+  the API only at the default HTTPS endpoint of the host, and every push
+  URL must name the repository of the fetch URL. Error messages no longer
+  show a remote URL with its user part, query or fragment. For the
+  library, `Forge` gains `check_auto_merge` and `list_open_from`, which
+  gives each pull request with its base, `Forge::check` takes whether
+  push access is needed, `Forge::find_open` takes the commit pushed,
+  `PullRequest` gains `head_sha`, and `MergeState::in_merge_queue` is an
+  `Option<bool>` with the reason in `merge_queue_unknown`. Publishers
+  that keep to the pinned release of a data repository still need GraphQL
+  until the pin moves to a release with this change.
 
 ## 0.9.1
 
