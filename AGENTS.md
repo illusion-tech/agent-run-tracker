@@ -29,9 +29,25 @@ git config --local --bool --get art.telemetry.enabled
 (If `extensions.worktreeConfig` is enabled, read and write `<git-common-dir>/config` via `--file` instead of `--local` so linked worktrees share the same consent.)
 
 - `true`: read and follow `.agents/skills/art-telemetry/SKILL.md`.
-- unset (exit code `1`): explain what `art` collects, its privacy boundaries, and persistence, and ask the developer before enabling or initializing.
+- unset (exit code `1`): apply the [fresh-clone fallback](#fresh-clone-fallback). If it gives no answer, explain what `art` collects, its privacy boundaries, and persistence, and ask the developer before enabling or initializing. Skip without asking only in an [unattended session](#unattended-sessions), and do not write `false` then.
 - `false`: skip telemetry silently.
 - invalid value or config error (any other non-zero exit code): report the error, do not overwrite the setting, skip telemetry, and continue the primary task.
+
+### Unattended Sessions
+
+A session is unattended only when no developer can receive and answer a question during it: scheduled or triggered jobs, CI, and batch runs started without a conversation. A session in which the developer can read and answer messages is attended wherever it runs, including cloud, remote, mobile, and agent-platform sessions, and even when replies take hours. Where the session runs, or how long the developer takes to reply, never makes it unattended.
+
+Ask before substantive work begins. While the answer is pending the primary task may continue; start the Run only after the developer agrees, and do not record or backfill the work done before it.
+
+### Fresh-Clone Fallback
+
+Cloud and other ephemeral sessions start from a fresh clone, so the local setting is always unset there, and anything written to it ends with the clone. A developer may keep a standing answer in the environment the session runs in, such as a cloud environment's variables, by setting `AGENT_RUN_TRACKER_TELEMETRY`. Read it only when the local setting is unset:
+
+- `true` or `false`: the developer's answer. Write the same value with `git config --local art.telemetry.enabled` (or the common-dir `--file`), say in your first reply that it came from `AGENT_RUN_TRACKER_TELEMETRY`, and continue as for that value.
+- not set or empty: no answer; ask as above.
+- any other value: report it, write nothing, skip telemetry, and continue the primary task.
+
+The variable is specific to this repository, so setting it is an explicit answer for this repository alone. It does not relax the rule that global or system Git config never counts as opt-in, and an agent never sets it for the developer. When you ask in a session whose clone will be discarded, also tell the developer that their answer lasts only for this clone, and that setting `AGENT_RUN_TRACKER_TELEMETRY` keeps it for later sessions. `AGENT_RUN_TRACKER_TELEMETRY_PUBLISH` records the publishing preference the same way (`.agents/skills/art-telemetry/SKILL.md` §1).
 
 ## Hard Boundaries
 
