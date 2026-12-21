@@ -89,6 +89,9 @@ pub struct Request<'a> {
 pub struct PullRequest {
     pub number: u64,
     pub url: String,
+    /// The commit at its head when the forge was asked, if it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 /// Whether a pull request will merge without anyone acting on it.
@@ -113,14 +116,18 @@ pub trait Forge {
     /// is asked for.
     fn check_auto_merge(&mut self, remote_url: &str) -> Result<(), String>;
     /// Every open pull request from branch `head` of the repository itself,
-    /// into any base. Fails when it cannot list them all.
+    /// into any base: not one from a branch of the same name in another
+    /// repository. Fails when it cannot list them all.
     fn list_open_from(&mut self, remote_url: &str, head: &str) -> Result<Vec<PullRequest>, String>;
-    /// The open pull request from branch `head` into `base`, if any.
+    /// The open pull request from branch `head` of the repository itself
+    /// into `base` of it, if any. Just after a push of `head_oid`, the forge
+    /// may wait briefly for the pull request to show that head.
     fn find_open(
         &mut self,
         remote_url: &str,
         base: &str,
         head: &str,
+        head_oid: Option<&str>,
     ) -> Result<Option<PullRequest>, String>;
     /// Open a pull request from branch `head` into `base`.
     fn create(
@@ -535,14 +542,14 @@ fn open_pull_request(
         PublishError::after(WriteError::Runtime(message), report)
     };
     let found = forge
-        .find_open(remote_url, &base, branch)
+        .find_open(remote_url, &base, branch, Some(commit))
         .map_err(|err| failed(report, true, format!("{pushed}，但无法查询它的 PR: {err}")))?;
     let (pr, created) = match found {
         Some(pr) => (pr, Some(false)),
         None => match forge.create(remote_url, &base, branch, title, body) {
             Ok(pr) => (pr, Some(true)),
             // The forge may have opened it without answering: look again.
-            Err(err) => match forge.find_open(remote_url, &base, branch) {
+            Err(err) => match forge.find_open(remote_url, &base, branch, Some(commit)) {
                 Ok(Some(pr)) => (pr, None),
                 Ok(None) => {
                     return Err(failed(
@@ -571,6 +578,21 @@ fn open_pull_request(
         in_merge_queue: None,
         merge_queue_unknown: None,
     });
+    // The pull request found by its branch must show the commit pushed.
+    if let Some(head) = pr
+        .head_sha
+        .as_deref()
+        .filter(|head| !head.eq_ignore_ascii_case(commit))
+    {
+        return Err(failed(
+            report,
+            false,
+            format!(
+                "{pushed}，但 {} 的 head 是 {head}，不是这个提交：GitHub 可能还没有更新它，或分支又被推送过。未打开自动合并；重新发布即可再次核对",
+                pr.url
+            ),
+        ));
+    }
     if request.auto_merge {
         forge
             .enable_auto_merge(remote_url, &pr, commit, request.merge_method)
@@ -1345,6 +1367,30 @@ impl GhCli {
     }
 }
 
+impl GhCli {
+    /// Every pull request of a list, page by page.
+    fn pulls(
+        repo: &GitHubRepo,
+        page_args: impl Fn(usize) -> Vec<String>,
+    ) -> Result<Vec<RestPull>, String> {
+        let mut all = Vec::new();
+        for page in 1..=gh_args::MAX_PAGES {
+            let out = Self::run(repo, &page_args(page))?;
+            let found: Vec<RestPull> = serde_json::from_str(&out)
+                .map_err(|err| format!("无法解析打开的 PR 列表: {err}"))?;
+            let more = found.len() >= gh_args::PER_PAGE;
+            all.extend(found);
+            if !more {
+                return Ok(all);
+            }
+        }
+        Err(format!(
+            "打开的 PR 超过 {} 页，无法确认已全部列出",
+            gh_args::MAX_PAGES
+        ))
+    }
+}
+
 /// Whether `part` can be an owner or a repository name on GitHub, and so
 /// one segment of a REST path that names nothing else.
 fn rest_name(part: &str) -> bool {
@@ -1379,9 +1425,11 @@ pub mod gh_args {
         strings(&["api", "--hostname", &repo.host, &repo.endpoint("")])
     }
 
-    /// REST: the open pull requests from branch `head` of the repository
-    /// itself into `base`.
-    pub fn list_open(repo: &GitHubRepo, base: &str, head: &str) -> Vec<String> {
+    /// REST: page `page` of the open pull requests into `base` whose head
+    /// is branch `head` of an account named like the owner. That filter
+    /// also takes a branch of the same name in another repository of the
+    /// owner, so every answer is checked against `head.repo`.
+    pub fn list_open(repo: &GitHubRepo, base: &str, head: &str, page: usize) -> Vec<String> {
         strings(&[
             "api",
             "--hostname",
@@ -1396,13 +1444,16 @@ pub mod gh_args {
             "-f",
             &format!("head={}:{head}", repo.owner),
             "-f",
-            "per_page=10",
+            &format!("per_page={PER_PAGE}"),
+            "-f",
+            &format!("page={page}"),
         ])
     }
 
-    /// REST: every open pull request from branch `head` of the repository
-    /// itself, into any base. [`LIST_LIMIT`] per page.
-    pub fn list_open_from(repo: &GitHubRepo, head: &str) -> Vec<String> {
+    /// REST: page `page` of the open pull requests into any base whose head
+    /// is branch `head` of an account named like the owner; see
+    /// [`list_open`].
+    pub fn list_open_from(repo: &GitHubRepo, head: &str, page: usize) -> Vec<String> {
         strings(&[
             "api",
             "--hostname",
@@ -1415,12 +1466,16 @@ pub mod gh_args {
             "-f",
             &format!("head={}:{head}", repo.owner),
             "-f",
-            &format!("per_page={LIST_LIMIT}"),
+            &format!("per_page={PER_PAGE}"),
+            "-f",
+            &format!("page={page}"),
         ])
     }
 
-    /// The most pull requests [`list_open_from`] asks for at once.
-    pub const LIST_LIMIT: usize = 100;
+    /// Pull requests per page of a list.
+    pub const PER_PAGE: usize = 100;
+    /// The most pages of a list read before giving up on reading it whole.
+    pub const MAX_PAGES: usize = 10;
 
     /// REST: open a pull request from branch `head` into `base`. `-f` sends
     /// every value as a string, as written.
@@ -1532,6 +1587,35 @@ pub mod gh_args {
 struct RestPull {
     number: u64,
     html_url: String,
+    head: RestBranch,
+    base: RestBranch,
+}
+
+/// The head or base of a [`RestPull`].
+#[derive(Deserialize)]
+struct RestBranch {
+    #[serde(rename = "ref")]
+    name: String,
+    sha: String,
+    /// `null` once the repository is gone.
+    repo: Option<RestRepo>,
+}
+
+#[derive(Deserialize)]
+struct RestRepo {
+    full_name: String,
+}
+
+impl RestBranch {
+    /// Whether this is branch `name` of `repo` itself.
+    fn is(&self, repo: &GitHubRepo, name: &str) -> bool {
+        self.name == name
+            && self.repo.as_ref().is_some_and(|found| {
+                found
+                    .full_name
+                    .eq_ignore_ascii_case(&format!("{}/{}", repo.owner, repo.name))
+            })
+    }
 }
 
 impl From<RestPull> for PullRequest {
@@ -1539,8 +1623,40 @@ impl From<RestPull> for PullRequest {
         Self {
             number: pull.number,
             url: pull.html_url,
+            head_sha: Some(pull.head.sha),
         }
     }
+}
+
+/// The open pull requests from branch `head` of `repo` itself.
+fn own_open(pulls: Vec<RestPull>, repo: &GitHubRepo, head: &str) -> Vec<PullRequest> {
+    pulls
+        .into_iter()
+        .filter(|pull| pull.head.is(repo, head))
+        .map(PullRequest::from)
+        .collect()
+}
+
+/// The one open pull request from branch `head` of `repo` into its `base`.
+/// GitHub allows one at most; more than one is an error, not a choice.
+fn exact_open(
+    pulls: Vec<RestPull>,
+    repo: &GitHubRepo,
+    base: &str,
+    head: &str,
+) -> Result<Option<PullRequest>, String> {
+    let mut exact: Vec<RestPull> = pulls
+        .into_iter()
+        .filter(|pull| pull.head.is(repo, head) && pull.base.is(repo, base))
+        .collect();
+    if exact.len() > 1 {
+        let urls: Vec<&str> = exact.iter().map(|pull| pull.html_url.as_str()).collect();
+        return Err(format!(
+            "分支 {head} 有多个合入 {base} 的打开的 PR（{}），无法确定复用哪一个",
+            urls.join(", ")
+        ));
+    }
+    Ok(exact.pop().map(PullRequest::from))
 }
 
 /// Check the REST answer for the repository of `repo` before anything is
@@ -1631,30 +1747,36 @@ impl Forge for GhCli {
 
     fn list_open_from(&mut self, remote_url: &str, head: &str) -> Result<Vec<PullRequest>, String> {
         let repo = Self::repo(remote_url)?;
-        let out = Self::run(&repo, &gh_args::list_open_from(&repo, head))?;
-        let found: Vec<RestPull> =
-            serde_json::from_str(&out).map_err(|err| format!("无法解析打开的 PR 列表: {err}"))?;
-        // A full page may not be all of them.
-        if found.len() >= gh_args::LIST_LIMIT {
-            return Err(format!(
-                "分支 {head} 有 {} 个以上打开的 PR，无法确认已全部列出",
-                gh_args::LIST_LIMIT
-            ));
-        }
-        Ok(found.into_iter().map(PullRequest::from).collect())
+        let pulls = Self::pulls(&repo, |page| gh_args::list_open_from(&repo, head, page))?;
+        Ok(own_open(pulls, &repo, head))
     }
 
+    /// After a push, asks again up to three times, over about seven
+    /// seconds, while the pull request still shows another head.
     fn find_open(
         &mut self,
         remote_url: &str,
         base: &str,
         head: &str,
+        head_oid: Option<&str>,
     ) -> Result<Option<PullRequest>, String> {
         let repo = Self::repo(remote_url)?;
-        let out = Self::run(&repo, &gh_args::list_open(&repo, base, head))?;
-        let found: Vec<RestPull> =
-            serde_json::from_str(&out).map_err(|err| format!("无法解析打开的 PR 列表: {err}"))?;
-        Ok(found.into_iter().next().map(PullRequest::from))
+        let mut waits = [1, 2, 4].into_iter();
+        loop {
+            let pulls = Self::pulls(&repo, |page| gh_args::list_open(&repo, base, head, page))?;
+            let found = exact_open(pulls, &repo, base, head)?;
+            let stale = match (&found, head_oid) {
+                (Some(pr), Some(oid)) => pr
+                    .head_sha
+                    .as_deref()
+                    .is_none_or(|sha| !sha.eq_ignore_ascii_case(oid)),
+                _ => false,
+            };
+            match waits.next().filter(|_| stale) {
+                Some(seconds) => std::thread::sleep(std::time::Duration::from_secs(seconds)),
+                None => return Ok(found),
+            }
+        }
     }
 
     fn create(
@@ -1669,6 +1791,12 @@ impl Forge for GhCli {
         let out = Self::run(&repo, &gh_args::create(&repo, base, head, title, body))?;
         let created: RestPull =
             serde_json::from_str(&out).map_err(|err| format!("无法解析开出的 PR: {err}: {out}"))?;
+        if !(created.head.is(&repo, head) && created.base.is(&repo, base)) {
+            return Err(format!(
+                "开出的 {} 不是 {}/{} 的 {head} 合入 {base}",
+                created.html_url, repo.owner, repo.name
+            ));
+        }
         Ok(created.into())
     }
 
@@ -1743,8 +1871,8 @@ pub fn github_repo(url: &str) -> Option<GitHubRepo> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GhCli, GitHubRepo, MergeMethod, check_repository, gh_args, gh_env, github_repo,
-        graphql_merge_state, rest_auto_merge, same_repository,
+        GhCli, GitHubRepo, MergeMethod, RestPull, check_repository, exact_open, gh_args, gh_env,
+        github_repo, graphql_merge_state, own_open, rest_auto_merge, same_repository,
     };
 
     fn repo(host: &str, owner: &str, name: &str) -> GitHubRepo {
@@ -1847,12 +1975,12 @@ mod tests {
                 || at("--hostname").as_deref() == Some("github.com")
         };
         assert!(names_host(gh_args::repository(&data)));
-        assert!(names_host(gh_args::list_open(&data, "main", "art/x")));
+        assert!(names_host(gh_args::list_open(&data, "main", "art/x", 1)));
         assert!(names_host(gh_args::create(
             &data, "main", "art/x", "title", "body"
         )));
         assert!(names_host(gh_args::pull(&data, 7)));
-        assert!(names_host(gh_args::list_open_from(&data, "art/x")));
+        assert!(names_host(gh_args::list_open_from(&data, "art/x", 1)));
         let merge = gh_args::enable_auto_merge(&data, 7, "abc", Some(MergeMethod::Rebase));
         assert!(merge.ends_with(&[
             "--match-head-commit".to_owned(),
@@ -1876,10 +2004,10 @@ mod tests {
         let data = repo("github.com", "illusion-tech", "data");
         let rest = [
             gh_args::repository(&data),
-            gh_args::list_open(&data, "main", "art/demo/task-1"),
+            gh_args::list_open(&data, "main", "art/demo/task-1", 2),
             gh_args::create(&data, "main", "art/demo/task-1", "t", "b"),
             gh_args::pull(&data, 7),
-            gh_args::list_open_from(&data, "art/demo/task-1"),
+            gh_args::list_open_from(&data, "art/demo/task-1", 1),
         ];
         for args in &rest {
             assert_eq!(args[0], "api", "{args:?}");
@@ -1901,6 +2029,8 @@ mod tests {
             "state=open",
             "base=main",
             "head=illusion-tech:art/demo/task-1",
+            "per_page=100",
+            "page=2",
         ] {
             assert!(list.contains(&field.to_owned()), "{list:?}");
         }
@@ -1915,6 +2045,64 @@ mod tests {
         assert_eq!(after(from, "--method").as_deref(), Some("GET"));
         assert!(from.contains(&"head=illusion-tech:art/demo/task-1".to_owned()));
         assert!(!from.iter().any(|arg| arg.starts_with("base=")), "{from:?}");
+    }
+
+    /// A pull request in the REST shape, from `head_repo`'s branch `head`
+    /// into `base` of `illusion-tech/data`.
+    fn pull(number: u64, head_repo: Option<&str>, head: &str, base: &str) -> RestPull {
+        let head_repo = head_repo.map(|name| serde_json::json!({ "full_name": name }));
+        serde_json::from_value(serde_json::json!({
+            "number": number,
+            "html_url": format!("https://github.com/illusion-tech/data/pull/{number}"),
+            "head": { "ref": head, "sha": format!("{number:064x}"), "repo": head_repo },
+            "base": { "ref": base, "sha": "0", "repo": { "full_name": "illusion-tech/data" } },
+        }))
+        .unwrap()
+    }
+
+    /// The `head=<owner>:<branch>` filter also takes a branch of the same
+    /// name in another repository of the owner: only the repository's own
+    /// branch counts, into the base asked for, and never by its position.
+    #[test]
+    fn pull_requests_are_matched_by_their_head_repository() {
+        let data = repo("github.com", "illusion-tech", "data");
+        let branch = "art/demo/task-1";
+        let fork = || pull(5, Some("illusion-tech/data-fork"), branch, "main");
+        let own = || pull(7, Some("Illusion-Tech/Data"), branch, "main");
+
+        // The fork comes first, the repository's own pull request next.
+        let found = exact_open(vec![fork(), own()], &data, "main", branch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.number, 7);
+        assert_eq!(found.head_sha, Some(format!("{:064x}", 7)));
+        // Only the fork: nothing to reuse.
+        assert_eq!(exact_open(vec![fork()], &data, "main", branch), Ok(None));
+        // A fork that is gone, another branch, another base: none of them.
+        for other in [
+            pull(6, None, branch, "main"),
+            pull(8, Some("illusion-tech/data"), "art/demo/task-10", "main"),
+            pull(9, Some("illusion-tech/data"), branch, "release"),
+        ] {
+            assert_eq!(exact_open(vec![other], &data, "main", branch), Ok(None));
+        }
+        // Two of its own into the same base cannot be told apart.
+        let two = exact_open(vec![own(), own()], &data, "main", branch).unwrap_err();
+        assert!(two.contains("pull/7"), "{two}");
+
+        // Before an update every base counts, still only from its own branch.
+        let affected = own_open(
+            vec![
+                fork(),
+                own(),
+                pull(9, Some("illusion-tech/data"), branch, "release"),
+                pull(6, None, branch, "main"),
+            ],
+            &data,
+            branch,
+        );
+        let numbers: Vec<u64> = affected.iter().map(|pr| pr.number).collect();
+        assert_eq!(numbers, [7, 9]);
     }
 
     #[test]
