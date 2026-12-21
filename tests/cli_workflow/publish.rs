@@ -191,9 +191,12 @@ esac
 "#;
 
     const SSH: &str = r#"#!/bin/sh
-# ssh to github.com: run the Git command on the repositories of the forge.
+# ssh to github.com: run the Git command on the repositories of the forge,
+# whose paths an ssh:// URL makes absolute.
+echo "$*" >> "$FAKE_GH_STATE/ssh"
 cd "$FAKE_FORGE" || exit 1
 for command; do :; done
+command=$(printf '%s' "$command" | sed "s|'/|'|")
 exec sh -c "$command"
 "#;
 
@@ -276,7 +279,7 @@ exec sh -c "$command"
                 .env("GIT_ALLOW_PROTOCOL", "ssh:file")
                 .env("PATH", path)
                 .env("GIT_SSH_COMMAND", self.bin.join("fake-ssh"))
-                .env("GIT_SSH_VARIANT", "simple")
+                .env("GIT_SSH_VARIANT", "ssh")
                 .env("FAKE_FORGE", self.root.join("forge"))
                 .env("FAKE_GH_STATE", &self.state)
                 .env("ART_CONFIG", self.data.join(".art-config.json"))
@@ -548,46 +551,101 @@ exec sh -c "$command"
             "{port}"
         );
 
-        // Fetch and push both at an HTTPS port other than the default: gh
-        // would read the repository and its pull requests at the default
-        // HTTPS endpoint of the host, which may be another service than the
-        // one Git writes to. Stopped before gh is asked or Git connects.
+        // Git must reach the repository at an endpoint whose API gh reads:
+        // HTTPS at its default port, or SSH. gh reads the API only at the
+        // default HTTPS endpoint of the host, and an endpoint at another port
+        // or through plain HTTP may be another service. Every fetch and push
+        // URL is checked before gh is asked or Git connects; the commands of
+        // this test allow only the SSH and file transports, so none of them
+        // could reach a network.
+        let set_push_url = |url: Option<&str>| {
+            // Exit code 5: there was none to unset.
+            let _ = forge
+                .command("git")
+                .args(["config", "--unset-all", "remote.origin.pushurl"])
+                .output();
+            if let Some(url) = url {
+                run_git(&forge.data, &["config", "remote.origin.pushurl", url]);
+            }
+        };
+        let calls = forge.calls();
+        let token = "x-access-token:ghp_FAKESECRET@";
+        for (fetch, push, shown) in [
+            // Fetch and push both at an HTTPS port other than the default.
+            (
+                format!("https://{token}github.com:8443/example/data.git"),
+                None,
+                "https://github.com:8443/example/data.git",
+            ),
+            // Fetch through HTTPS at its default port, push through HTTP.
+            (
+                format!("https://{token}github.com/example/data.git"),
+                Some(format!("http://{token}github.com/example/data.git")),
+                "http://github.com/example/data.git",
+            ),
+            // Fetch and push both through HTTP at its default port.
+            (
+                format!("http://{token}github.com/example/data.git"),
+                None,
+                "http://github.com/example/data.git",
+            ),
+        ] {
+            run_git(&forge.data, &["remote", "set-url", "origin", &fetch]);
+            set_push_url(push.as_deref());
+            let en = forge.refused("en", &plain);
+            assert!(
+                en.contains(&format!(
+                    "The remote URL {shown} is neither HTTPS at the default port nor SSH"
+                )),
+                "{en}"
+            );
+            let zh = forge.refused("zh-CN", &plain);
+            assert!(
+                zh.contains(&format!("远端地址 {shown} 既不是默认端口的 HTTPS 地址")),
+                "{zh}"
+            );
+            let out = forge.art("en", true, &plain);
+            assert_eq!(out.status.code(), Some(1));
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(error["kind"], "runtime");
+            assert!(error["error"].as_str().unwrap().contains(shown), "{error}");
+            // A dry run stops the same way.
+            let mut dry = plain.to_vec();
+            dry.push("--dry-run");
+            let preview = forge.refused("en", &dry);
+            assert!(preview.contains(shown), "{preview}");
+            for text in [&en, &zh, &error.to_string(), &preview] {
+                assert!(!text.contains("FAKE"), "{text}");
+            }
+        }
+        assert_eq!(forge.calls(), calls, "gh is not asked");
+
+        // A port of SSH is only the transport of Git: through it the
+        // pull request is opened as gh reads it at the host.
         run_git(
             &forge.data,
-            &["config", "--unset-all", "remote.origin.pushurl"],
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://git@github.com:2222/example/data.git",
+            ],
         );
-        let https = "https://x-access-token:ghp_FAKESECRET@github.com:8443/example/data.git";
-        run_git(&forge.data, &["remote", "set-url", "origin", https]);
-        let calls = forge.calls();
-        let en = forge.refused("en", &plain);
+        set_push_url(None);
+        fs::remove_file(forge.state.join("unauthorized")).unwrap();
+        forge
+            .repository(r#"{"full_name":"example/data","fork":false,"permissions":{"push":true}}"#);
+        let opened = forge.json(&plain);
+        assert_eq!(opened["published"], true);
+        assert_eq!(opened["pull_request"]["number"], 7);
+        assert_eq!(opened["pull_request"]["created"], true);
+        let ssh = fs::read_to_string(forge.state.join("ssh")).unwrap();
         assert!(
-            en.contains(
-                "The remote URL https://github.com:8443/example/data.git names HTTP(S) port 8443"
-            ),
-            "{en}"
+            ssh.lines()
+                .last()
+                .unwrap()
+                .contains("-p 2222 git@github.com"),
+            "{ssh}"
         );
-        let zh = forge.refused("zh-CN", &plain);
-        assert!(
-            zh.contains(
-                "远端地址 https://github.com:8443/example/data.git 指定了 HTTP(S) 端口 8443"
-            ),
-            "{zh}"
-        );
-        let out = forge.art("en", true, &plain);
-        assert_eq!(out.status.code(), Some(1));
-        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(error["kind"], "runtime");
-        for text in [&en, &zh, &error.to_string()] {
-            assert!(!text.contains("FAKE"), "{text}");
-        }
-        // A dry run stops the same way.
-        let mut dry = plain.to_vec();
-        dry.push("--dry-run");
-        assert!(
-            forge
-                .refused("en", &dry)
-                .contains("names HTTP(S) port 8443")
-        );
-        assert_eq!(forge.calls(), calls, "gh is not asked");
     }
 }
