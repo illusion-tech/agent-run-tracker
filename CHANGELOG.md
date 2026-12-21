@@ -65,6 +65,22 @@ are described on their GitHub Release pages.
   version left pending like this can still be added: join its archive and the
   files that follow it into one file, in order, and import that into the same Run
   with `art ingest copilot-otel`.
+- **`art copilot watch` reads the end of a rotated file.** Lines that Copilot
+  added to a file after its last round were lost without a message when the file
+  was rotated before the next one, unless the file had unfinished requests. This
+  was most likely with `--hook` and `--once`, and for a session that had its
+  first round only after the rotation. The next round of each session now also
+  reads the archives of the files since its last round, up to the eight that were
+  replaced last. If such an archive cannot be read, the watcher waits for it,
+  within the limit of eight above. If an import would refuse it, the new warning
+  `rotated_file_refused` says so and the watcher goes on without it. Half a line
+  at the end of a rotated file no longer stops the watcher. A file that was
+  created and replaced between two rounds is still not found. **Impact:** a file
+  that is deleted instead of moved now causes the warning
+  `pending_recovery_unavailable`, which each process gives once for a file
+  instead of in every round. Published records do not change. Requests that an
+  earlier version lost can still be added: import the archive into the same Run
+  with `art ingest copilot-otel`.
 - **Copilot sessions keyed by response ID take no more imports.** A session that
   is registered with `otel_response_id_v1` is refused with
   `copilot_retired_key_scheme` before any write. Its records stay readable and

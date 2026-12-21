@@ -351,17 +351,25 @@ impl Parsed {
     /// A multi-session file holds the hook's session alongside others, so
     /// the whole-file match cannot answer this on its own.
     pub fn contains_session(&self, session_id: &str) -> bool {
-        self.calls
+        self.contains_session_from(session_id, 0)
+    }
+
+    /// Whether any span of `session_id` is on a line from byte `from` on.
+    pub fn contains_session_from(&self, session_id: &str, from: u64) -> bool {
+        let calls = self
+            .calls
             .iter()
-            .any(|call| call.conversation.as_deref() == Some(session_id))
-            || self
-                .tools
-                .iter()
-                .any(|tool| tool.conversation.as_deref() == Some(session_id))
-            || self
-                .invocations
-                .iter()
-                .any(|invocation| invocation.conversation.as_deref() == Some(session_id))
+            .map(|call| (&call.conversation, call.offset));
+        let tools = self
+            .tools
+            .iter()
+            .map(|tool| (&tool.conversation, tool.offset));
+        self.invocations
+            .iter()
+            .map(|invocation| (&invocation.conversation, invocation.offset))
+            .chain(calls)
+            .chain(tools)
+            .any(|(session, offset)| session.as_deref() == Some(session_id) && offset >= from)
     }
 
     /// Whether the file holds at least one finished chat call.
