@@ -72,9 +72,14 @@ are described on their GitHub Release pages.
   bounds, each of them when the range was imported with several upper
   bounds, so a deferred Run can be complete too: the replaced proofs keep
   the requests they published, and what they state of the rest of their
-  range, past the cutoff too, gives way to the proof at the cutoff. Such
-  a Run ended as `complete` is a complete Run: its totals and request
-  count are exact, and it leaves `lower_bound_runs` for `complete_runs`.
+  range, past the cutoff too, gives way to the proof at the cutoff. When
+  the compaction log was gone at `art run finalize`, importing the main
+  transcript and the log again up to the cutoff, once it is back, settles
+  its calls: the proof of such an import states `after_cutoff`, and any
+  import into a Run now states `null` for a log that lost a call the Run
+  saw. Such a Run ended as `complete` is a complete Run: its totals and
+  request count are exact, and it leaves `lower_bound_runs` for
+  `complete_runs`.
   A subagent launched in the background reports no final reply, a copy
   of a transcript cannot show its session's compaction log, and a copy
   that lacks part of a subagent's file proves nothing of it, so such Runs

@@ -32,7 +32,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use agent_run_tracker::adapters::claude_transcript::{
-    Pending as TranscriptPending, TranscriptFilter,
+    Held, Pending as TranscriptPending, TranscriptFilter,
 };
 use agent_run_tracker::adapters::{
     antigravity, claude_code, claude_otlp, codex, copilot_otel, copilot_session, mcode, opencode,
@@ -2159,6 +2159,17 @@ impl RunTarget {
         self.append_with(|_| Ok(Cow::Borrowed(events)), before_commit, || {})
     }
 
+    /// What the coverage proofs in the Run file state now, nothing for a Run
+    /// without a file yet.
+    fn held(&self) -> Result<Held, CliError> {
+        let path = resolve_run_file(&self.root, &self.repo, &self.month, &self.id)?;
+        match fs::read_to_string(&path) {
+            Ok(contents) => Ok(Held::read(&contents)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Held::default()),
+            Err(err) => Err(format!("读取 {} 失败: {err}", path.display()).into()),
+        }
+    }
+
     /// `prepare` 在事务内读取目标 Run 与同一来源的其他 Run，再决定待写批次。
     /// `after_commit` runs once the records are written, before the Run's
     /// write lock is released.
@@ -2692,14 +2703,15 @@ impl CliAdapterKind {
     }
 }
 
-/// Share source readers across lookup, preview and import.
+/// Share source readers across lookup, preview and import. An import passes
+/// what the proofs of its Run already state; the others publish nothing.
 fn read_source(
     log: &SourceLog<'_>,
     run_id: &str,
     producer_id: &str,
     codex_usage: CodexUsage,
     snapshot: Option<&str>,
-    publishing: bool,
+    publishing: Option<&Held>,
     session: Option<&str>,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
@@ -2738,7 +2750,8 @@ fn read_source(
         }
         CliAdapterKind::ClaudeCode => {
             let text = read()?;
-            let parsed = claude_code::parse_claude_code_file(
+            let nothing = Held::default();
+            let parsed = claude_code::parse_claude_code_into(
                 run_id,
                 producer_id,
                 log.source_anchor,
@@ -2750,12 +2763,13 @@ fn read_source(
                 },
                 &text,
                 claude_code::native_transcript(log.file).as_deref(),
+                publishing.unwrap_or(&nothing),
             )
             .map_err(CliError::Validation)?;
             // The coverage proofs go with the records an import publishes;
             // a preview publishes nothing and reports none.
             let mut events = parsed.events;
-            if publishing {
+            if publishing.is_some() {
                 events.extend(parsed.coverage);
             }
             Ok(SourceOutput {
@@ -2796,7 +2810,7 @@ fn read_source(
             if let Some(session) = session {
                 parsed.retain_session(session);
             }
-            let events = if publishing {
+            let events = if publishing.is_some() {
                 parsed
                     .events(run_id, producer_id)
                     .map_err(CliError::Validation)?
@@ -2953,6 +2967,12 @@ fn ingest_log_inner(
         Some(explicit) => (explicit, false),
         None => resolve_or_prepare_producer_id(run_id, name, log.file)?,
     };
+    // Read before the file: a range that the Run holds closed at its cutoff
+    // is one that this import reads after `art run finalize` did.
+    let held = match log.adapter {
+        CliAdapterKind::ClaudeCode => target.held()?,
+        _ => Held::default(),
+    };
     let SourceOutput {
         mut events,
         mut codex,
@@ -2973,7 +2993,7 @@ fn ingest_log_inner(
         &effective_producer_id,
         CodexUsage::Defer,
         snapshot,
-        true,
+        Some(&held),
         session,
     )?;
     let filter = log.selection.desktop();
@@ -4310,7 +4330,7 @@ fn handle_ingest(
                 &producer_id,
                 CodexUsage::Project,
                 snapshot.as_deref(),
-                false,
+                None,
                 None,
             )
             .map_err(|e| {

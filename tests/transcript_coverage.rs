@@ -4,11 +4,10 @@
 mod support;
 
 use agent_run_tracker::adapters::claude_code::{
-    native_transcript_in, parse_claude_code_at_cutoff, parse_claude_code_file,
-    parse_claude_code_range,
+    native_transcript_in, parse_claude_code_file, parse_claude_code_into, parse_claude_code_range,
 };
 use agent_run_tracker::adapters::claude_transcript::{
-    CompactionLog, Cutoff, Parsed, TranscriptFilter, parse_with_logs,
+    CompactionLog, Cutoff, Held, Parsed, TranscriptFilter, parse_with_logs,
 };
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey, TranscriptRecord};
 use agent_run_tracker::redaction::check_raw_public_event_json;
@@ -19,7 +18,6 @@ use agent_run_tracker::schema::{
 };
 use agent_run_tracker::store::TelemetryDb;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
 use support::{linked, run, started, task, temp};
 
 const SESSION: &str = "00000000-0000-4000-8000-0000000000aa";
@@ -321,6 +319,7 @@ fn main_proof(
         finalize: false,
         cutoff: false,
         replaces_until_ms: None,
+        after_cutoff: false,
         requests,
         pending_requests,
         unanswered_attempts,
@@ -779,6 +778,28 @@ fn a_cutoff_closes_a_finalized_range() {
         }
         record_violations(&event)
     };
+    // Only another import, up to the cutoff, reads the closed range again.
+    let after = |cut: bool, until: Option<i64>| {
+        changed(&|proof| {
+            if let CoverageProof::Main {
+                cutoff,
+                replaces_until_ms,
+                until_ms,
+                after_cutoff,
+                ..
+            } = proof
+            {
+                *after_cutoff = true;
+                *until_ms = until;
+                if !cut {
+                    (*cutoff, *replaces_until_ms) = (false, None);
+                }
+            }
+        })
+    };
+    assert_eq!(after(false, Some(ms(100))), vec![]);
+    assert!(!after(false, None).is_empty());
+    assert!(!after(true, Some(ms(100))).is_empty());
     // A cutoff without an upper bound, or without `finalize`, is invalid;
     // so is one past the bound of the range it closes, or a replaced range
     // that no cutoff closes.
@@ -825,8 +846,16 @@ fn a_cutoff_closes_a_finalized_range() {
     );
 }
 
+/// The records of a Run file that hold `events`.
+fn run_file(events: &[EventEnvelope]) -> String {
+    events
+        .iter()
+        .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
+        .collect()
+}
+
 #[test]
-fn a_log_at_the_cutoff_holds_every_call_the_run_saw() {
+fn a_log_tells_nothing_once_it_lost_a_call_the_run_saw() {
     let root = temp("coverage-cutoff-log");
     let home = root.join(PROJECT_DIR);
     let calls = home.join(SESSION).join("subagents").join("model-calls");
@@ -834,49 +863,100 @@ fn a_log_at_the_cutoff_holds_every_call_the_run_saw() {
     let own = home.join(format!("{SESSION}.jsonl"));
     let file = calls.join("calls.jsonl.record");
     let text = log(&main_session());
-    let filter = TranscriptFilter {
+    let open = TranscriptFilter::default();
+    let later = TranscriptFilter {
         until_ms: Some(ms(100)),
+        ..open
+    };
+    let cutoff = TranscriptFilter {
         finalize: true,
         cutoff: Some(Cutoff::default()),
+        ..later
+    };
+    // Each import into the Run, which reads its proofs first: the calls it
+    // states, and whether it read a range closed at the cutoff.
+    let mut held = Vec::new();
+    let mut import = |filter: &TranscriptFilter| {
+        let before = Held::read(&run_file(&held));
+        let parsed =
+            parse_claude_code_into(&run(1), "prod", None, filter, &text, Some(&own), &before)
+                .unwrap();
+        held.extend(parsed.coverage.clone());
+        match proof(&parsed.coverage[0]) {
+            CoverageProof::Main {
+                compaction_calls,
+                after_cutoff,
+                ..
+            } => (compaction_calls.clone(), *after_cutoff),
+            _ => panic!("expected a main proof"),
+        }
+    };
+    let one = [sent("s1", "R", 1), came("c1", "s1", Some("req_1"), 2)];
+    let both = [&one[..], &[sent("s2", "R", 150)]].concat();
+    std::fs::write(&file, log(&both)).unwrap();
+    assert_eq!(import(&open), (Some(vec![cal("s1"), cal("s2")]), false));
+    // Moved away, or replaced by one without s2, it tells nothing, at the
+    // cutoff and in any later import of the range.
+    std::fs::write(&file, log(&one)).unwrap();
+    assert_eq!(import(&later), (None, false));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(import(&cutoff), (None, false));
+    assert_eq!(import(&later), (None, true));
+    std::fs::write(&file, log(&one)).unwrap();
+    assert_eq!(import(&later), (None, true));
+    // Back with both, the one past the cutoff too, it tells the calls of
+    // the range; an import of another range reads none that was closed.
+    std::fs::write(&file, log(&both)).unwrap();
+    assert_eq!(import(&later), (Some(vec![cal("s1")]), true));
+    assert_eq!(import(&open), (Some(vec![cal("s1"), cal("s2")]), false));
+}
+
+#[test]
+fn a_missing_log_does_not_settle_what_the_cutoff_could_not_tell() {
+    let root = temp("coverage-damaged-log");
+    let home = root.join(PROJECT_DIR);
+    let calls = home.join(SESSION).join("subagents").join("model-calls");
+    std::fs::create_dir_all(&calls).unwrap();
+    let own = home.join(format!("{SESSION}.jsonl"));
+    let file = calls.join("calls.jsonl.record");
+    let text = log(&main_session());
+    let later = TranscriptFilter {
+        until_ms: Some(ms(100)),
         ..TranscriptFilter::default()
     };
-    let anchor = |parsed: &Parsed| match &parsed.coverage[0].payload {
-        EventPayload::TranscriptCoverage { provenance, .. } => {
-            provenance.source_anchor.clone().unwrap()
-        }
-        _ => panic!("expected a coverage proof"),
+    let cutoff = TranscriptFilter {
+        finalize: true,
+        cutoff: Some(Cutoff::default()),
+        ..later
     };
-    let first = parse_claude_code_file(&run(1), "prod", None, &filter, &text, Some(&own)).unwrap();
-    // An earlier proof of the Run saw s1 and s2 in the log.
-    let seen = HashMap::from([(anchor(&first), BTreeSet::from([cal("s1"), cal("s2")]))]);
-    let read = || {
+    let read = |filter: &TranscriptFilter, held: &Held| {
         let parsed =
-            parse_claude_code_at_cutoff(&run(1), "prod", None, &filter, &text, Some(&own), &seen)
-                .unwrap();
-        match proof(&parsed.coverage[0]) {
+            parse_claude_code_into(&run(1), "prod", None, filter, &text, Some(&own), held).unwrap();
+        let calls = match proof(&parsed.coverage[0]) {
             CoverageProof::Main {
                 compaction_calls, ..
             } => compaction_calls.clone(),
             _ => panic!("expected a main proof"),
-        }
+        };
+        (calls, Held::read(&run_file(&parsed.coverage)))
     };
-    let both = log(&[
-        sent("s1", "R", 1),
-        came("c1", "s1", Some("req_1"), 2),
-        sent("s2", "R", 150),
-    ]);
-    std::fs::write(&file, &both).unwrap();
-    // It still holds both, the one past the cutoff too.
-    assert_eq!(read(), Some(vec![cal("s1")]));
-    // Moved away, or replaced by one without s2: it tells nothing.
+    // No log at the cutoff, and none later: no call.
+    let (calls, held) = read(&cutoff, &Held::default());
+    assert_eq!(calls, Some(Vec::new()));
+    assert_eq!(read(&later, &held).0, Some(Vec::new()));
+    // A damaged log at the cutoff: that it is gone later shows nothing,
+    // while a log that can be read shows its calls.
+    std::fs::write(&file, "{}\n").unwrap();
+    let (calls, held) = read(&cutoff, &Held::default());
+    assert_eq!(calls, None);
     std::fs::remove_file(&file).unwrap();
-    assert_eq!(read(), None);
+    assert_eq!(read(&later, &held).0, None);
     std::fs::write(
         &file,
         log(&[sent("s1", "R", 1), came("c1", "s1", Some("req_1"), 2)]),
     )
     .unwrap();
-    assert_eq!(read(), None);
+    assert_eq!(read(&later, &held).0, Some(vec![cal("s1")]));
 }
 
 #[test]
@@ -1193,6 +1273,7 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             finalize: true,
             cutoff: false,
             replaces_until_ms: None,
+            after_cutoff: false,
             agent: agt("agent-x"),
             requests: reqs(&done),
             pending_requests: 0,
@@ -1213,6 +1294,7 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             finalize: false,
             cutoff: false,
             replaces_until_ms: None,
+            after_cutoff: false,
             agent: agt("agent-x"),
             requests: reqs(&growing),
             pending_requests: 1,
@@ -1301,6 +1383,7 @@ fn a_compaction_log_proves_every_call_it_published() {
             finalize: false,
             cutoff: false,
             replaces_until_ms: None,
+            after_cutoff: false,
             requests: reqs(&parsed),
             pending_requests: 1,
             compaction_segments: vec![seg("R"), seg("R")],
@@ -1323,6 +1406,7 @@ fn a_compaction_log_proves_every_call_it_published() {
             finalize: false,
             cutoff: false,
             replaces_until_ms: None,
+            after_cutoff: false,
             requests: reqs(&late),
             pending_requests: 0,
             compaction_segments: vec![seg("R")],
@@ -1546,7 +1630,15 @@ fn import_filtered(db: &mut Store, n: u8, records: &[Value], filter: &Transcript
         Some(records) => CompactionLog::Read(records.clone()),
         None => CompactionLog::Unknown,
     };
-    let parsed = parse_with_logs(&run(n), "prod", None, filter, &lines, &found).unwrap();
+    // Read what the Run's proofs state first, as an import does.
+    let own: Vec<EventEnvelope> = db
+        .events
+        .iter()
+        .filter(|event| event.run_id == run(n))
+        .cloned()
+        .collect();
+    let held = Held::read(&run_file(&own));
+    let parsed = parse_with_logs(&run(n), "prod", None, filter, &lines, &found, &held).unwrap();
     let mut events = parsed.events;
     events.extend(parsed.coverage);
     db.ingest(events);
@@ -2066,6 +2158,59 @@ fn a_call_seen_past_the_cutoff_is_no_work_of_the_run() {
     close(&mut db, &subagent_file(), cutoff, None);
     assert_eq!(verdict(&db, 1), None);
     assert_eq!(verdict(&db.rebuilt(), 1), None);
+}
+
+#[test]
+fn an_import_after_the_cutoff_tells_the_calls_the_cutoff_could_not() {
+    // The Run deferred at 8 saw compaction call s1, sent at 8, in the log,
+    // which was gone at the cutoff. Its range had no upper bound, or
+    // already the cutoff's.
+    let cutoff = (None, Some(8));
+    let main = &clean_session()[..8];
+    let calls = compaction_log("R");
+    let unproven = checks(&["compaction_unproven"]);
+    for before in [None, Some(8)] {
+        let deferred = |call_imported: bool| {
+            let mut db = store();
+            import_with(&mut db, 1, main, (None, before), false);
+            import_with(&mut db, 1, &subagent_file(), (None, before), false);
+            if call_imported {
+                import_with(&mut db, 1, &calls, (None, before), false);
+            }
+            db.log = None;
+            close(&mut db, main, cutoff, before);
+            close(&mut db, &subagent_file(), cutoff, before);
+            assert_eq!(verdict(&db, 1), unproven, "{before:?}");
+            db
+        };
+        // What the Run read before the cutoff does not settle it, though it
+        // names the call and holds it; nor does the transcript alone.
+        let mut db = deferred(true);
+        import_with(&mut db, 1, main, cutoff, false);
+        assert_eq!(verdict(&db, 1), unproven, "{before:?}");
+        // With the log back, the transcript read again names the call,
+        // which the Run then has to hold, in either order.
+        for log_first in [false, true] {
+            let mut db = deferred(false);
+            db.log = Some(calls.clone());
+            let (first, second) = if log_first {
+                (&calls[..], main)
+            } else {
+                (main, &calls[..])
+            };
+            import_with(&mut db, 1, first, cutoff, false);
+            assert_eq!(verdict(&db, 1), unproven, "{before:?} {log_first}");
+            import_with(&mut db, 1, second, cutoff, false);
+            assert_eq!(verdict(&db, 1), None, "{before:?} {log_first}");
+            assert_eq!(verdict(&db.rebuilt(), 1), None, "{before:?} {log_first}");
+            // An import that finds no log again takes nothing back, and one
+            // that reads the last reply as still open reopens nothing.
+            db.log = None;
+            import_with(&mut db, 1, main, cutoff, false);
+            import_with(&mut db, 1, &main[..6], cutoff, false);
+            assert_eq!(verdict(&db, 1), None, "{before:?} {log_first}");
+        }
+    }
 }
 
 #[test]

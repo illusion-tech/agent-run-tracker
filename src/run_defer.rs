@@ -4,12 +4,12 @@
 //! the same transaction, and `art run deferred` lists the records of the
 //! repository.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_run_tracker::adapters::claude_code;
-use agent_run_tracker::adapters::claude_transcript::{Cutoff, TranscriptFilter};
+use agent_run_tracker::adapters::claude_transcript::{Cutoff, Held, TranscriptFilter};
 use agent_run_tracker::config::{ActiveRunLock, current_git_dir};
 use agent_run_tracker::deferred::{self, Deferred, DeferredImport, Entry};
 use agent_run_tracker::git_dir::common_git_dir;
@@ -438,13 +438,9 @@ struct Read {
 /// Read and parse one recorded range from its bound file, writing nothing.
 /// The file is read where it is, as an import reads it, so that a main
 /// transcript's proof can state its session's compaction calls, as long as
-/// the log still holds each call the Run's proofs saw in it (`seen`). The
+/// the log still holds each call the Run's proofs saw in it (`held`). The
 /// range writes one set of proofs for each range it replaces.
-fn read_range(
-    run_id: &str,
-    import: &DeferredImport,
-    seen: &HashMap<String, BTreeSet<String>>,
-) -> Result<Read, String> {
+fn read_range(run_id: &str, import: &DeferredImport, held: &Held) -> Result<Read, String> {
     let selection = &import.selection;
     let bytes =
         fs::read(&selection.file).map_err(|err| format!("读取 {} 失败: {err}", selection.file))?;
@@ -456,7 +452,7 @@ fn read_range(
         std::str::from_utf8(&bytes).map_err(|_| format!("{} 不是 UTF-8 文本", selection.file))?;
     let transcript = claude_code::native_transcript(Path::new(&selection.file));
     let parse = |replaces_until_ms: Option<i64>| {
-        claude_code::parse_claude_code_at_cutoff(
+        claude_code::parse_claude_code_into(
             run_id,
             &import.producer_id,
             selection.source_anchor.as_deref(),
@@ -468,7 +464,7 @@ fn read_range(
             },
             text,
             transcript.as_deref(),
-            seen,
+            held,
         )
     };
     // A record of an earlier release names no bound: one open range.
@@ -499,32 +495,6 @@ fn read_range(
         row,
         clean,
     })
-}
-
-/// The compaction calls that the main transcript proofs of a Run file saw
-/// in their sessions' logs, by session anchor.
-fn seen_calls(contents: &str) -> HashMap<String, BTreeSet<String>> {
-    let mut seen: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for line in contents.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if record["event_type"] != "transcript_coverage" || record["file"] != "main" {
-            continue;
-        }
-        let (Some(anchor), Some(calls)) = (
-            record
-                .pointer("/provenance/source_anchor")
-                .and_then(Value::as_str),
-            record["compaction_calls"].as_array(),
-        ) else {
-            continue;
-        };
-        seen.entry(anchor.to_owned())
-            .or_default()
-            .extend(calls.iter().filter_map(Value::as_str).map(str::to_owned));
-    }
-    seen
 }
 
 /// The files of `reads` that no longer hold the bytes that were read.
@@ -613,8 +583,7 @@ pub(super) fn finalize(
         }
         return Ok(());
     }
-    // The compaction calls that the Run's proofs saw, by session.
-    let seen = seen_calls(txn.contents());
+    let held = Held::read(txn.contents());
     let mut rows = Vec::new();
     let mut reads = Vec::new();
     let mut open = 0_usize;
@@ -626,7 +595,7 @@ pub(super) fn finalize(
             "since_ms": selection.since_ms,
             "until_ms": selection.until_ms,
         });
-        match read_range(run_id, import, &seen) {
+        match read_range(run_id, import, &held) {
             Ok(read) => {
                 if !read.clean {
                     open += 1;

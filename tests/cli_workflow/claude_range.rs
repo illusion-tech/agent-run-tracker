@@ -936,6 +936,125 @@ fn finalize_cannot_take_a_moved_log_for_no_call() {
     assert_eq!(unproven(&cli), expected);
 }
 
+/// The log that was gone when `finalize` read the range is back: importing
+/// the transcript again up to the cutoff, and the log with its call, into
+/// the ended Run settles what `finalize` could not tell, whether the range
+/// had no upper bound before the deferral or already the cutoff's. The
+/// transcript alone, with the log still missing, settles nothing.
+#[test]
+fn a_finalized_run_is_complete_once_its_moved_log_is_back() {
+    let call = |uuid: &str, parent: Value, at: &str, part: Value| {
+        let mut attachment = json!({"type": "model_call", "source": "compact"});
+        attachment
+            .as_object_mut()
+            .unwrap()
+            .extend(part.as_object().unwrap().clone());
+        json!({"parentUuid": parent, "isSidechain": true, "agentId": "model-calls",
+            "type": "attachment", "uuid": uuid, "timestamp": at, "sessionId": SESSION,
+            "version": "2.1.353", "attachment": attachment})
+    };
+    let sent = call(
+        "c-sent",
+        Value::Null,
+        "2026-12-08T10:00:01.500Z",
+        json!({"sent": {"model": "claude", "output_config": {"effort": "low"},
+            "from": {"runs": [{"first": "A-a", "last": "A-a", "count": 1}], "edited": []}}}),
+    );
+    let came = call(
+        "c-came",
+        json!("c-sent"),
+        "2026-12-08T10:00:01.800Z",
+        json!({"came": {"requestId": "C-req", "isAborted": false, "isAnswered": true,
+            "stop_reason": "end_turn", "usage": {"input_tokens": 1,
+                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2,
+                "output_tokens": 3}}}),
+    );
+    let cutoff = T + 2_500;
+    let until = cutoff.to_string();
+    for before in [None, Some(cutoff)] {
+        let cli = Cli::new();
+        let (run, run_file) = cli.start();
+        let mut lines = vec![
+            api("A-req", "2026-12-08T09:59:58.000Z"),
+            reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+            progress("2026-12-08T10:00:01.000Z"),
+            api("B-req", "2026-12-08T10:00:02.000Z"),
+        ];
+        let file = native_file(&cli, &lines);
+        let log = file
+            .parent()
+            .unwrap()
+            .join(SESSION)
+            .join("subagents")
+            .join("model-calls")
+            .join("calls.jsonl.record");
+        let away = log.with_extension("away");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, format!("{sent}\n{came}\n")).unwrap();
+        cli.ingest(file.to_str().unwrap(), before);
+        assert!(cli.defer(&["--until-ms", &until]).status.success());
+        fs::rename(&log, &away).unwrap();
+        lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+        lines.push(progress("2026-12-08T10:00:03.500Z"));
+        native_file(&cli, &lines);
+        cli.json(&["run", "finalize", "--run", &run]);
+        let finalized = fs::read(&run_file).unwrap();
+        // The checks the Run misses and the complete Runs, which a rebuilt
+        // database agrees on.
+        let state = || {
+            let read = || {
+                let (lower, _, complete) = cli.coverage();
+                (lower[0]["coverage_checks"].clone(), complete)
+            };
+            let first = read();
+            cli.json(&["sync", "rebuild"]);
+            assert_eq!(read(), first, "{before:?}");
+            first
+        };
+        let again = |file: &Path| {
+            cli.json(&[
+                "ingest",
+                "claude-code",
+                "--file",
+                file.to_str().unwrap(),
+                "--run",
+                &run,
+                "--year-month",
+                run_file
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "--until-ms",
+                &until,
+            ])
+        };
+        // Of the last main proof: the calls it states, and whether it read
+        // the closed range again.
+        let last = || {
+            let proof = main_proofs(&run_file).pop().unwrap();
+            (
+                proof["compaction_calls"].as_array().map(Vec::len),
+                proof["after_cutoff"] == json!(true),
+            )
+        };
+        let unproven = (json!(["compaction_unproven"]), json!(0));
+        assert_eq!((last(), state()), ((None, false), unproven.clone()));
+        again(&file);
+        assert_eq!((last(), state()), ((None, true), unproven.clone()));
+        fs::rename(&away, &log).unwrap();
+        again(&file);
+        assert_eq!((last(), state()), ((Some(1), true), unproven));
+        assert_eq!(again(&log)["pending_requests"], json!(0));
+        assert_eq!(state(), (Value::Null, json!(1)), "{before:?}");
+        assert_eq!(Cli::requests_in(&run_file), 3);
+        assert!(fs::read(&run_file).unwrap().starts_with(&finalized));
+        cli.json(&["validate"]);
+    }
+}
+
 /// A Run ended before its subagent file was imported keeps its lower
 /// bound and names the missing check; importing the file into the ended
 /// Run passes it, and the Run becomes complete.

@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::{CompactionLog, Message, Tool, TranscriptFilter, compact, content, engine, timestamp};
+use super::{
+    CompactionLog, Held, Message, Tool, TranscriptFilter, compact, content, engine, timestamp,
+};
 use crate::identity::{PublicAnchor, RecordKey, TranscriptRecord};
 use crate::schema::{
     CoverageProof, EventEnvelope, EventPayload, NormalizedUsage, format_engine_version,
@@ -69,6 +71,8 @@ pub(super) struct Input<'a, 'r> {
     pub requests_after: bool,
     /// What the import knows of a session's compaction log.
     pub compaction_log: &'r dyn Fn(&str) -> CompactionLog,
+    /// What the Run's proofs already state.
+    pub held: &'r Held,
 }
 
 /// The harness's own tool that hands a subagent's result back, which the
@@ -184,6 +188,14 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
             .cutoff
             .and_then(|cutoff| cutoff.replaces_until_ms),
     );
+    // An import of a range that the Run already holds closed at its cutoff.
+    let after = |anchor: &PublicAnchor, file: &str, agent: Option<&str>| {
+        !cutoff
+            && input
+                .held
+                .closed(anchor, file, agent, input.filter)
+                .is_some()
+    };
     let published = published_by_session(input);
     let unnamed = input.pending.get(&None).copied().unwrap_or(0);
     let sessions: BTreeMap<&str, &PublicAnchor> = input
@@ -216,6 +228,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                 finalize,
                 cutoff,
                 replaces_until_ms,
+                after_cutoff: after(anchor, "compaction", None),
                 requests,
                 pending_requests,
                 compaction_segments: {
@@ -238,19 +251,23 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     calls
                 },
             },
-            Role::Subagent(agent) => CoverageProof::Subagent {
-                since_ms,
-                until_ms,
-                finalize,
-                cutoff,
-                replaces_until_ms,
-                agent: public_coverage_digest("agt_", agent),
-                requests,
-                pending_requests,
-                final_replies: final_replies(input, agent, done),
-                broken_links: broken_links(input.records),
-                continues_after_selection: input.requests_after && until_ms.is_some(),
-            },
+            Role::Subagent(id) => {
+                let agent = public_coverage_digest("agt_", id);
+                CoverageProof::Subagent {
+                    since_ms,
+                    until_ms,
+                    finalize,
+                    cutoff,
+                    replaces_until_ms,
+                    after_cutoff: after(anchor, "subagent", Some(&agent)),
+                    agent,
+                    requests,
+                    pending_requests,
+                    final_replies: final_replies(input, id, done),
+                    broken_links: broken_links(input.records),
+                    continues_after_selection: input.requests_after && until_ms.is_some(),
+                }
+            }
             Role::Main => {
                 let counts = main
                     .as_mut()
@@ -262,6 +279,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     finalize,
                     cutoff,
                     replaces_until_ms,
+                    after_cutoff: after(anchor, "main", None),
                     requests,
                     pending_requests,
                     unanswered_attempts: done.map_or(0, |p| p.attempts),
@@ -272,7 +290,11 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     boundary_segments: counts.segments.into_iter().collect(),
                     unrooted_boundaries: counts.unrooted,
                     session_compacted: counts.compacted,
-                    compaction_calls: match (input.compaction_log)(session) {
+                    compaction_calls: match input.held.still(
+                        (input.compaction_log)(session),
+                        (session, anchor),
+                        input.filter,
+                    ) {
                         CompactionLog::Unknown => None,
                         CompactionLog::Absent => Some(Vec::new()),
                         CompactionLog::Read(records) => {

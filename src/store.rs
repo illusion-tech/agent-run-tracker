@@ -576,6 +576,7 @@ impl TelemetryDb {
                     until_ms INTEGER,
                     cutoff INTEGER NOT NULL,
                     replaces_until_ms INTEGER,
+                    after_cutoff INTEGER NOT NULL,
                     published INTEGER NOT NULL,
                     pending INTEGER NOT NULL,
                     unanswered INTEGER NOT NULL,
@@ -874,8 +875,10 @@ impl TelemetryDb {
                 -- units and published the most of them; of two such, one
                 -- that could read the log, and then one that saw a launch
                 -- still running; a proof at a deferred Run's cutoff, read
-                -- once the session had stopped, before any other. A
-                -- subagent proof of a file that misses part of its chain
+                -- once the session had stopped, or of a later import of the
+                -- same range (`after_cutoff`), before any other. The end of
+                -- the range was over by then, so whichever of these could
+                -- tell the compaction calls tells them all. A subagent proof of a file that misses part of its chain
                 -- proves its requests, nothing more: no end, no
                 -- continuation, no selection.
                 -- `art run finalize` closes each range of a deferred Run at
@@ -887,9 +890,11 @@ impl TelemetryDb {
                 -- holds; everything else it says of its range, what was
                 -- pending or running and the launches, ends, boundaries and
                 -- calls it saw, past the cutoff too, gives way to the proof
-                -- at the cutoff. Any other range stays as it is.
+                -- at the cutoff. A later import of the closed range, even
+                -- with the bound that range had, is not replaced: it read
+                -- the range again. Any other range stays as it is.
                 CREATE TEMP VIEW IF NOT EXISTS transcript_current AS
-                    SELECT c.*, (c.cutoff = 0 AND EXISTS (
+                    SELECT c.*, (c.cutoff = 0 AND c.after_cutoff = 0 AND EXISTS (
                         SELECT 1 FROM transcript_coverage k
                         WHERE k.cutoff = 1 AND k.run_id = c.run_id
                           AND k.source_anchor = c.source_anchor AND k.file = c.file
@@ -901,7 +906,10 @@ impl TelemetryDb {
                     SELECT run_id, source_anchor, file, agent, since_ms, until_ms,
                            MAX(CASE WHEN pick = 1 THEN pending END) AS pending,
                            MAX(CASE WHEN pick = 1 THEN open_launches END) AS open,
-                           MAX(CASE WHEN pick = 1 THEN calls_known END) AS calls_known,
+                           COALESCE(
+                               MAX(CASE WHEN cutoff OR after_cutoff THEN calls_known END),
+                               MAX(CASE WHEN pick = 1 THEN calls_known END)
+                           ) AS calls_known,
                            MAX(published) AS published,
                            MAX(unanswered) AS unanswered,
                            MAX(unrooted) AS unrooted,
@@ -918,8 +926,8 @@ impl TelemetryDb {
                     FROM (
                         SELECT c.*, ROW_NUMBER() OVER (
                             PARTITION BY run_id, source_anchor, file, agent, since_ms, until_ms
-                            ORDER BY cutoff DESC, published + pending DESC, published DESC,
-                                     calls_known DESC, open_launches DESC, pending DESC
+                            ORDER BY (cutoff OR after_cutoff) DESC,
+                                     published + pending DESC, published DESC, calls_known DESC, open_launches DESC, pending DESC
                         ) AS pick
                         FROM transcript_current c
                         WHERE NOT c.replaced
@@ -2445,6 +2453,7 @@ impl TelemetryDb {
                 until_ms,
                 cutoff,
                 replaces_until_ms,
+                after_cutoff,
                 requests,
                 pending_requests,
                 unanswered_attempts,
@@ -2464,6 +2473,7 @@ impl TelemetryDb {
                     until_ms: *until_ms,
                     cutoff: *cutoff,
                     replaces_until_ms: *replaces_until_ms,
+                    after_cutoff: *after_cutoff,
                     published: length(requests),
                     pending: count(*pending_requests),
                     unanswered: count(*unanswered_attempts),
@@ -2491,6 +2501,7 @@ impl TelemetryDb {
                 until_ms,
                 cutoff,
                 replaces_until_ms,
+                after_cutoff,
                 agent,
                 requests,
                 pending_requests,
@@ -2507,6 +2518,7 @@ impl TelemetryDb {
                     until_ms: *until_ms,
                     cutoff: *cutoff,
                     replaces_until_ms: *replaces_until_ms,
+                    after_cutoff: *after_cutoff,
                     published: length(requests),
                     pending: count(*pending_requests),
                     broken: *broken_links > 0,
@@ -2525,6 +2537,7 @@ impl TelemetryDb {
                 until_ms,
                 cutoff,
                 replaces_until_ms,
+                after_cutoff,
                 requests,
                 pending_requests,
                 compaction_segments,
@@ -2537,6 +2550,7 @@ impl TelemetryDb {
                     until_ms: *until_ms,
                     cutoff: *cutoff,
                     replaces_until_ms: *replaces_until_ms,
+                    after_cutoff: *after_cutoff,
                     published: length(requests),
                     pending: count(*pending_requests),
                     calls_known: true,
@@ -2557,9 +2571,9 @@ impl TelemetryDb {
             .execute(
                 "INSERT OR IGNORE INTO transcript_coverage (
                     ingest_event_id, run_id, source_anchor, file, agent, since_ms, until_ms,
-                    cutoff, replaces_until_ms, published, pending, unanswered, unrooted,
-                    open_launches, calls_known, broken, continues, engine_verified
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    cutoff, replaces_until_ms, after_cutoff, published, pending, unanswered,
+                    unrooted, open_launches, calls_known, broken, continues, engine_verified
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     event.ingest_event_id,
                     event.run_id,
@@ -2570,6 +2584,7 @@ impl TelemetryDb {
                     row.until_ms,
                     row.cutoff,
                     row.replaces_until_ms,
+                    row.after_cutoff,
                     row.published,
                     row.pending,
                     row.unanswered,
@@ -3870,6 +3885,7 @@ struct TranscriptCoverageRow {
     until_ms: Option<i64>,
     cutoff: bool,
     replaces_until_ms: Option<i64>,
+    after_cutoff: bool,
     published: i64,
     pending: i64,
     unanswered: i64,
