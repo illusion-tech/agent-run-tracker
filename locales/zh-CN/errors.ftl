@@ -112,3 +112,7 @@ bad-cwd = 无法获取当前工作目录：{ $reason }
 missing-branch = 远端 { $remote } 没有默认分支，请用 --base-branch 指定基线分支。
 missing-gh = 未找到 gh，--via pr 需要已安装并登录的 GitHub CLI。
 bad-remote = 远端 { $remote } 不是 GitHub 仓库。请改用 --via push 或为 --via pr 指定 GitHub 远端。
+gh-rest-failed = gh 无法经 GitHub REST API 读取 { $repo }。--via pr 需要已安装并登录远端所在主机的 GitHub CLI（gh）。（{ $reason }）
+gh-no-push = gh 当前登录的账号没有 { $repo } 的推送权限。--via pr 不支持从 fork 发布。
+gh-repo-moved = 远端 { $repo } 在 GitHub 上现为 { $current }。请先把远端改为它现在的地址。
+auto-merge-needs-graphql = --auto-merge 需要 { $host } 的 GraphQL API，但它不可用，未推送任何内容。GitHub 只经 GraphQL 打开自动合并：请在能用 GraphQL 的环境中发布，或去掉 --auto-merge。（{ $reason }）

@@ -112,3 +112,7 @@ bad-cwd = Cannot access the current working directory: { $reason }
 missing-branch = Remote { $remote } has no default branch. Set --base-branch.
 missing-gh = Install and sign in to the GitHub CLI (gh) to use --via pr.
 bad-remote = Remote { $remote } is outside GitHub. Use --via push or choose a GitHub remote for --via pr.
+gh-rest-failed = gh cannot read { $repo } through the GitHub REST API. --via pr needs the GitHub CLI (gh) installed and signed in to the host of the remote. ({ $reason })
+gh-no-push = The account gh is signed in with cannot push to { $repo }. --via pr does not publish from a fork.
+gh-repo-moved = Remote { $repo } is now { $current } on GitHub. Point the remote at its current address first.
+auto-merge-needs-graphql = --auto-merge needs the GraphQL API of { $host }, which is unavailable. Nothing was pushed. GitHub turns on auto-merge only through GraphQL: publish where GraphQL is available, or leave out --auto-merge. ({ $reason })

@@ -1,7 +1,8 @@
 //! `art publish`: what a unit selects, that the working tree of the data
 //! repository never changes, that published records are never rewritten,
 //! and how the commit reaches the remote. A bare repository stands in for
-//! the remote and a forge that records its calls stands in for `gh`.
+//! the remote and a forge that records its calls stands in for `gh`; the
+//! CLI test in `cli_workflow/publish.rs` runs a `gh` that answers only REST.
 
 mod support;
 
@@ -221,6 +222,9 @@ struct FakeForge {
     /// Lookups fail once an attempt to open a pull request failed.
     lookups_fail_after_create: bool,
     auto_merge_fails: bool,
+    /// Only the REST API answers: auto-merge cannot be turned on and the
+    /// merge queue cannot be read.
+    rest_only: bool,
     /// Runs when the publication checks the forge: after it read its files
     /// and before it pushes.
     on_check: Option<Box<dyn FnMut()>>,
@@ -234,6 +238,14 @@ impl Forge for FakeForge {
         }
         if self.unusable {
             return Err("gh is not logged in".to_owned());
+        }
+        Ok(())
+    }
+
+    fn check_auto_merge(&mut self, _: &str) -> Result<(), String> {
+        self.calls.push("check auto-merge".to_owned());
+        if self.rest_only {
+            return Err("GraphQL is closed".to_owned());
         }
         Ok(())
     }
@@ -298,7 +310,8 @@ impl Forge for FakeForge {
         self.calls.push(format!("state {}", pr.number));
         Ok(MergeState {
             auto_merge: self.auto_merge,
-            in_merge_queue: false,
+            in_merge_queue: (!self.rest_only).then_some(false),
+            merge_queue_unknown: self.rest_only.then(|| "GraphQL is closed".to_owned()),
         })
     }
 }
@@ -519,6 +532,7 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
         forge.calls,
         [
             "check".to_owned(),
+            "check auto-merge".to_owned(),
             "find main art/demo/task-1".to_owned(),
             format!("create main art/demo/task-1 data(demo): record {}", task(1)),
             format!("auto-merge 1 {commit} Some(Rebase)"),
@@ -547,6 +561,7 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
         forge.calls,
         [
             "check".to_owned(),
+            "check auto-merge".to_owned(),
             "find main art/demo/task-1".to_owned(),
             format!("auto-merge 1 {commit} Some(Rebase)"),
             "state 1".to_owned(),
@@ -565,6 +580,7 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
         forge.calls,
         [
             "check".to_owned(),
+            "check auto-merge".to_owned(),
             "find main art/demo/task-1".to_owned(),
             format!("auto-merge 1 {commit} Some(Rebase)"),
             "state 1".to_owned(),
@@ -778,6 +794,64 @@ fn an_unusable_forge_stops_before_the_push() {
         !git(&repo.data, &["worktree", "list"]).contains("art-publish"),
         "the temporary worktree is removed"
     );
+}
+
+/// Where only REST answers, a pull request is still opened and reused, the
+/// merge queue is reported as unknown rather than `false`, and auto-merge
+/// fails before anything is pushed.
+#[test]
+fn a_rest_only_forge_opens_pull_requests_and_refuses_auto_merge_before_the_push() {
+    let repo = Repo::new("publish-rest-only");
+    repo.ended_run(1, &[1]);
+    repo.ended_run(2, &[2]);
+    let mut forge = FakeForge {
+        rest_only: true,
+        ..FakeForge::default()
+    };
+
+    let first = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(first.published);
+    let pr = first.pull_request.as_ref().unwrap();
+    assert_eq!(
+        (pr.number, pr.url.as_str(), pr.created),
+        (1, "https://github.com/example/data/pull/1", Some(true))
+    );
+    assert_eq!((pr.auto_merge, pr.in_merge_queue), (Some(false), None));
+    assert_eq!(pr.merge_queue_unknown.as_deref(), Some("GraphQL is closed"));
+    assert_eq!(
+        forge.calls,
+        [
+            "check".to_owned(),
+            "find main art/demo/task-1".to_owned(),
+            format!("create main art/demo/task-1 data(demo): record {}", task(1)),
+            "state 1".to_owned(),
+        ]
+    );
+
+    // Published again: the open pull request is found and reused.
+    forge.calls.clear();
+    let again = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge).unwrap();
+    assert!(!again.published);
+    let pr = again.pull_request.as_ref().unwrap();
+    assert_eq!((pr.number, pr.created), (1, Some(false)));
+    assert_eq!(pr.in_merge_queue, None);
+
+    // Auto-merge needs GraphQL: nothing is pushed and no pull request is
+    // looked up or opened.
+    let refs = repo.remote_refs();
+    forge.calls.clear();
+    let request = Request {
+        auto_merge: true,
+        merge_method: Some(MergeMethod::Rebase),
+        ..repo.request(Unit::Task(task(2)), Via::Pr)
+    };
+    let result = publish(&request, &mut forge);
+    assert!(
+        matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None }) if message.contains("GraphQL is closed")),
+        "{result:?}"
+    );
+    assert_eq!(repo.remote_refs(), refs);
+    assert_eq!(forge.calls, ["check", "check auto-merge"]);
 }
 
 /// A publication that lands on the branch of the unit after another one

@@ -229,6 +229,38 @@ impl Lang {
         }) {
             return Some(msg!(self, "bad-remote", remote = remote));
         }
+        if let Some((repo, current)) = raw
+            .strip_prefix("远端 ")
+            .and_then(|s| s.strip_suffix("；请先把远端改为它现在的地址"))
+            .and_then(|s| s.split_once(" 在 GitHub 上现为 "))
+        {
+            return Some(msg!(self, "gh-repo-moved", repo = repo, current = current));
+        }
+        if let Some((repo, reason)) = raw
+            .strip_prefix("gh 无法经 REST API 读取 ")
+            .and_then(|s| s.split_once(": "))
+        {
+            let reason = self.diagnostic(reason);
+            return Some(msg!(self, "gh-rest-failed", repo = repo, reason = reason));
+        }
+        if let Some(repo) = raw
+            .strip_prefix("当前登录没有 ")
+            .and_then(|s| s.strip_suffix(" 的推送权限；--via pr 不支持从 fork 发布"))
+        {
+            return Some(msg!(self, "gh-no-push", repo = repo));
+        }
+        if let Some((host, reason)) = raw.strip_prefix("--auto-merge 需要 ").and_then(|s| {
+            s.split_once(
+                " 的 GraphQL API，它不可用，未推送任何内容；GitHub 只经 GraphQL 打开自动合并，请在能用 GraphQL 的环境中发布，或去掉 --auto-merge: ",
+            )
+        }) {
+            return Some(msg!(
+                self,
+                "auto-merge-needs-graphql",
+                host = host,
+                reason = reason
+            ));
+        }
         let key = match raw {
             "未找到 gh：--via pr 需要已安装并登录的 GitHub CLI" => Some("missing-gh"),
             "未指定数据仓路径：请传入 --data-repo，或先运行 `art init --data-repo <PATH>`" => {
