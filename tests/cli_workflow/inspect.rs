@@ -2601,6 +2601,75 @@ fn copilot_watcher_refuses_a_tool_whose_attributes_name_two_published_requests()
     }
 }
 
+/// A span ID is unique only within its trace. A tool that names a span means
+/// the one of its own trace, wherever the request is, and never a request of
+/// another trace whose span has the same ID.
+#[test]
+fn a_copilot_tool_names_a_span_of_its_own_trace() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let ended = r#""endTime":[101,0],"#;
+    // The request of trace `b` has the span ID of the request of trace `a`.
+    let twin = chat("b").replace(r#""spanId":"chat-b""#, r#""spanId":"chat-a""#);
+    assert_ne!(twin, chat("b"));
+    let tool_a = Watched::tool_naming("a", Some("a"), None);
+    let tool_b = Watched::tool_naming("b", Some("a"), None);
+    let roots = [agent("a"), agent("b")].concat();
+    let earlier = [chat("x"), agent("x")].concat();
+    let requests = [chat("x"), chat("a"), agent("x"), agent("a")].concat();
+    let link = |tool: &str, model: Option<&str>| (tool.to_owned(), model.map(str::to_owned));
+    let (own_a, own_b) = (
+        link("tool-a", Some("model-a")),
+        link("tool-b", Some("model-b")),
+    );
+    let cases = [
+        // Both requests are in the file, in either order.
+        (
+            &earlier,
+            [chat("a"), twin.clone(), tool_a.clone(), tool_b.clone()].concat(),
+            vec![own_a.clone(), own_b.clone()],
+        ),
+        (
+            &earlier,
+            [twin.clone(), chat("a"), tool_a.clone(), tool_b.clone()].concat(),
+            vec![own_a.clone(), own_b.clone()],
+        ),
+        // The request of the tool is in the Run, its twin in the file.
+        (
+            &requests,
+            [twin.clone(), tool_a.clone(), tool_b.clone()].concat(),
+            vec![own_a.clone(), own_b],
+        ),
+        // The request is in no file, and its twin is no substitute.
+        (
+            &earlier,
+            [twin.clone(), tool_a.clone()].concat(),
+            vec![link("tool-a", None)],
+        ),
+        // The tool waits for its own request, not for the twin.
+        (
+            &earlier,
+            [chat("a").replace(ended, ""), twin.clone(), tool_a.clone()].concat(),
+            Vec::new(),
+        ),
+        (
+            &earlier,
+            [chat("a"), twin.replace(ended, ""), tool_a].concat(),
+            vec![own_a],
+        ),
+    ];
+    for scheme in SCHEMES {
+        for (index, (published, file, links)) in cases.iter().enumerate() {
+            let watched = Watched::new(&format!("watch-tool-link-twin-{scheme:?}-{index}"));
+            watched.publish(std::slice::from_ref(*published), scheme);
+            fs::write(&watched.source, [file, &roots].map(String::as_str).concat()).unwrap();
+            for _ in 0..2 {
+                watched.poll();
+                assert_eq!(watched.links(), *links, "{scheme:?} {index}");
+            }
+        }
+    }
+}
+
 /// One attribute of a tool can be found while the other may still lead to an
 /// archive that cannot be read. Only the tool waits.
 #[test]
