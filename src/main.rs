@@ -3757,9 +3757,14 @@ fn watch_copilot_otel(
             selection: Selection::default(),
         };
         // A file whose chat spans are exported but whose root invocation is
-        // not yet is a normal mid-session state. Skip the import this round
+        // not yet is a normal mid-session state, and so is one whose tools
+        // have finished before any chat span has. Skip the import this round
         // and keep the pending watermark instead of failing the watcher.
-        if parsed.has_final_calls() {
+        let importable = parsed.has_final_calls();
+        // Finished tools that this round read and did not import. No pending
+        // offset covers them or the root that verifies them.
+        let held_tools = !importable && parsed.has_final_tools();
+        if importable {
             // The same verified snapshot and the same verified session the
             // check used are imported, so the check, the import and the
             // cursor never disagree.
@@ -3783,6 +3788,24 @@ fn watch_copilot_otel(
         // A recovered tail starts at `from` in that file, so the original
         // offset is `from` plus the offset inside the tail.
         let mut new_entries: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
+        if held_tools {
+            // Keep every generation from where this round read it, so that a
+            // later round imports the tools with the first finished chat
+            // even after a rotation. These entries come before those of the
+            // pending offsets, and the first one of a generation stands.
+            new_entries.extend(segments.iter().map(|(generation, from, _, _)| {
+                agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: generation.clone(),
+                    offset: *from as u64,
+                }
+            }));
+            new_entries.extend(generation.iter().map(|generation| {
+                agent_run_tracker::copilot::watch::PendingEvidence {
+                    generation: generation.clone(),
+                    offset: 0,
+                }
+            }));
+        }
         for offset in parsed.pending_offsets() {
             if offset >= current_start as u64 {
                 new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
@@ -3833,11 +3856,15 @@ fn watch_copilot_otel(
         } else {
             state.pending.insert(anchor.clone(), unique);
         }
-        state.committed_offset = current_parsed
-            .pending_offsets_by_session()
-            .get(session_id.as_str())
-            .copied()
-            .unwrap_or(bytes.len() as u64);
+        state.committed_offset = if held_tools {
+            0
+        } else {
+            current_parsed
+                .pending_offsets_by_session()
+                .get(session_id.as_str())
+                .copied()
+                .unwrap_or(bytes.len() as u64)
+        };
         // The lock covers this whole round, so the state read at the top is
         // still current and no merge is needed.
         agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;

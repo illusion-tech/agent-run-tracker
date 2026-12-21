@@ -332,18 +332,25 @@ impl Parsed {
                 .any(|invocation| invocation.conversation.as_deref() == Some(session_id))
     }
 
-    /// Whether the file holds at least one finished call or tool.
+    /// Whether the file holds at least one finished chat call, without which
+    /// [`Parsed::events`] refuses to build any fact.
     ///
-    /// A watcher that has only pending evidence must wait for the next round
-    /// instead of failing the run.
+    /// A watcher that finds none, whatever tools have finished, must wait for
+    /// the next round instead of failing the run.
     pub fn has_final_calls(&self) -> bool {
         self.calls
             .iter()
             .any(|call| call.status != TerminalStatus::Pending)
-            || self
-                .tools
-                .iter()
-                .any(|tool| tool.status != TerminalStatus::Pending)
+    }
+
+    /// Whether the file holds at least one finished tool.
+    ///
+    /// A finished tool is not pending, so no pending offset covers it: a
+    /// watcher that imports nothing has to keep it by itself.
+    pub fn has_final_tools(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|tool| tool.status != TerminalStatus::Pending)
     }
 
     pub fn unique_response_ids(&self) -> usize {
@@ -1959,6 +1966,32 @@ mod tests {
                 .0
                 .is_some_and(|request| request_ids.contains(request))
         );
+    }
+
+    #[test]
+    fn only_a_finished_chat_makes_a_file_importable() {
+        let run = "run_01kbg8m2q4r6t8v9x0z2b4d706";
+        let tool = INVOCATION
+            .replace("span-root", "span-tool")
+            .replace("invoke_agent", "execute_tool")
+            .replace(
+                r#""gen_ai.agent.invocation.root":true"#,
+                r#""gen_ai.tool.name":"powershell","gen_ai.tool.call.id":"tool-a""#,
+            );
+        let running = CHAT.replace(r#""endTime":[2,0],"#, "");
+        for waiting in [
+            format!("{INVOCATION}\n{tool}\n"),
+            format!("{INVOCATION}\n{tool}\n{running}\n"),
+        ] {
+            let parsed = parse(&waiting).unwrap();
+            assert!(parsed.has_final_tools());
+            assert!(!parsed.has_final_calls());
+            let refused = parsed.events(run, "producer").unwrap_err();
+            assert!(refused.contains("(copilot_no_final_chat)"), "{refused}");
+        }
+        let finished = parse(&format!("{INVOCATION}\n{tool}\n{CHAT}\n")).unwrap();
+        assert!(finished.has_final_calls());
+        assert!(finished.events(run, "producer").is_ok());
     }
 
     #[test]

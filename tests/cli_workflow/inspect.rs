@@ -1,6 +1,6 @@
 //! Observe only what an import would publish from the same selection.
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -2047,4 +2047,210 @@ fn copilot_install_hooks_writes_a_valid_hook_file() {
     assert!(!unknown.status.success());
     assert!(!root.join("other.json").exists());
     let _ = fs::remove_dir_all(root);
+}
+
+/// One watched OTel file whose spans all belong to one session, and the Run
+/// it is imported into.
+struct Watched {
+    root: PathBuf,
+    source: PathBuf,
+}
+
+impl Watched {
+    const SESSION: &str = "session-tools-fixture";
+    const RUN: &str = "run_01kbg8m2q4r6t8v9x0z2b4e0a1";
+
+    fn new(name: &str) -> Self {
+        let root = temp_dir(name);
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        declare_datasets(&data);
+        let dir = root.join("otel");
+        fs::create_dir_all(&dir).unwrap();
+        Self {
+            source: dir.join("otel.jsonl"),
+            root,
+        }
+    }
+
+    /// An ended span of trace `trace`.
+    fn span(trace: &str, id: &str, operation: &str, attributes: Value) -> String {
+        let mut all = json!({
+            "gen_ai.operation.name": operation,
+            "gen_ai.conversation.id": Self::SESSION,
+        });
+        all.as_object_mut()
+            .unwrap()
+            .extend(attributes.as_object().unwrap().clone());
+        let mut span = json!({
+            "type": "span", "traceId": format!("trace-{trace}"), "spanId": format!("{id}-{trace}"),
+            "name": operation, "startTime": [100, 0], "endTime": [101, 0],
+            "attributes": all, "status": {"code": 0},
+            "resource": {"attributes": {"service.name": "github-copilot"}},
+            "instrumentationScope": {"name": "github.copilot"},
+        });
+        if operation != "invoke_agent" {
+            span["parentSpanId"] = json!(format!("root-{trace}"));
+        }
+        format!("{span}\n")
+    }
+
+    fn agent(trace: &str) -> String {
+        let root = json!({"gen_ai.agent.invocation.root": true});
+        Self::span(trace, "root", "invoke_agent", root)
+    }
+
+    fn chat(trace: &str) -> String {
+        let reply = json!({
+            "gen_ai.response.id": format!("call-{trace}"),
+            "gen_ai.response.finish_reasons": ["stop"],
+            "gen_ai.usage.input_tokens": 10,
+            "gen_ai.usage.output_tokens": 2,
+        });
+        Self::span(trace, "chat", "chat", reply)
+    }
+
+    fn tool(trace: &str) -> String {
+        let call = json!({
+            "gen_ai.tool.call.id": format!("tool-call-{trace}"),
+            "gen_ai.tool.name": "powershell",
+            "process.exit.code": 0,
+        });
+        Self::span(trace, "tool", "execute_tool", call)
+    }
+
+    /// The archive that holds generation `number` after its rotation.
+    fn archive(&self, number: usize) -> PathBuf {
+        self.source.with_file_name(format!("otel.{number}.jsonl"))
+    }
+
+    /// One poll, which must succeed whatever it finds.
+    fn poll(&self) {
+        let args = [
+            "--json",
+            "--data-repo",
+            "data",
+            "--repo",
+            "demo",
+            "copilot",
+            "watch",
+            "--file",
+            self.source.to_str().unwrap(),
+            "--run",
+            Self::RUN,
+            "--year-month",
+            "2026-12",
+            "--once",
+        ];
+        let out = run_art(&self.root, &self.root.join("config.json"), &args);
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// The requests and the tool calls published so far.
+    fn published(&self) -> (usize, usize) {
+        let file = self
+            .root
+            .join("data/data/v1/repos/demo/runs/2026-12")
+            .join(format!("{}.jsonl", Self::RUN));
+        let text = fs::read_to_string(file).unwrap_or_default();
+        let count = |event: &str| {
+            let event = format!("\"event_type\":\"{event}\"");
+            text.lines().filter(|line| line.contains(&event)).count()
+        };
+        (count("request_completed"), count("tool_call_completed"))
+    }
+
+    /// The offsets kept for the session, one per generation, and the
+    /// committed offset of the file.
+    fn kept(&self) -> (Vec<u64>, u64) {
+        let state = fs::read_dir(self.root.join("data/.art/copilot-watch"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let state: Value = serde_json::from_str(&fs::read_to_string(state).unwrap()).unwrap();
+        let anchor = agent_run_tracker::identity::PublicAnchor::derive(
+            agent_run_tracker::copilot::COPILOT_SESSION,
+            Self::SESSION,
+        );
+        let offsets = state["pending"][anchor.as_str()]
+            .as_array()
+            .map(|kept| {
+                kept.iter()
+                    .map(|entry| entry["offset"].as_u64().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        (offsets, state["committed_offset"].as_u64().unwrap())
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A tool call is published with a request of its session, so a round that
+/// finds only finished tools imports nothing, waits and keeps them, also when
+/// the file is rotated before the first request has finished.
+#[test]
+fn copilot_watcher_waits_while_only_tools_have_finished() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::tool);
+    let cases = [
+        // The chat of a second invocation, which is still running.
+        (
+            "watch-tools-chat-pending",
+            [agent("a"), tool("a"), chat("b")].concat(),
+            agent("b"),
+        ),
+        // No chat at all yet.
+        (
+            "watch-tools-no-chat",
+            [tool("a"), agent("a")].concat(),
+            [chat("b"), agent("b")].concat(),
+        ),
+    ];
+    for (name, waiting, finished) in cases {
+        let watched = Watched::new(name);
+        fs::write(&watched.source, &waiting).unwrap();
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.published(), (0, 0), "{name}");
+            assert_eq!(watched.kept(), (vec![0], 0), "{name}");
+        }
+
+        fs::rename(&watched.source, watched.archive(1)).unwrap();
+        fs::write(&watched.source, &finished).unwrap();
+        watched.poll();
+        assert_eq!(watched.published(), (1, 1), "{name}");
+        assert_eq!(
+            watched.kept(),
+            (Vec::new(), finished.len() as u64),
+            "{name}"
+        );
+    }
+}
+
+/// The request that issued a tool can sit in an archive that cannot be read
+/// now. The tools of the current file wait for it too.
+#[test]
+fn copilot_watcher_keeps_finished_tools_while_their_chat_is_unreadable() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::tool);
+    let watched = Watched::new("watch-tools-chat-unreadable");
+    fs::write(&watched.source, chat("a")).unwrap();
+    watched.poll();
+
+    let hidden = watched.source.with_file_name("hidden.jsonl");
+    fs::rename(&watched.source, &hidden).unwrap();
+    fs::write(&watched.source, [tool("a"), agent("a")].concat()).unwrap();
+    watched.poll();
+    assert_eq!(watched.published(), (0, 0));
+
+    fs::rename(&hidden, watched.archive(1)).unwrap();
+    fs::rename(&watched.source, watched.archive(2)).unwrap();
+    fs::write(&watched.source, [chat("b"), agent("b")].concat()).unwrap();
+    watched.poll();
+    assert_eq!(watched.published(), (2, 1));
+    assert_eq!(watched.kept().0, Vec::<u64>::new());
 }
