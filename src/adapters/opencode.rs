@@ -18,6 +18,9 @@
 //! - 范围单位是消息，按 `session_message.seq` 选中、含端点。在途的 assistant 消息
 //!   （还没有 `finish`）整条待定，`--finalize` 时才按现状发布；`pending`/`running`
 //!   的工具同样待定。
+//! - 要发布的工具项若 `data` 不是 JSON 或没有调用 ID，整个导入在写入前拒绝
+//!   （`invalid_opencode_row`）：引擎创建工具项时就写入这两者，缺少即不再是契约描述的
+//!   形状，跳过会让已发布的记录少掉调用而无从得知。待定的工具不发布，也就只计数。
 //! - 上下文压缩（compaction）**不产生请求记录**：它的消息是"操作"证据（操作级累计
 //!   用量、操作状态、应用模型、操作时间），没有独立调用证据——一次压缩可能是 0 次
 //!   （hook 直接给摘要）、1 次或多次（模板不合后的 nudge）模型调用，调用数、逐调用
@@ -151,8 +154,15 @@ impl MessageRow {
 }
 
 /// One tool item of a message, from `session_part` or inline `content[]`.
+///
+/// An item that cannot be published is kept too: the import refuses it, or
+/// counts it while it is pending, and never leaves it out in silence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ToolItem {
+    /// Whether the `data` of its row is JSON. Nothing else is known of an
+    /// item whose `data` is not.
+    readable: bool,
+    /// Empty when the item states none.
     call_id: String,
     name: String,
     status: String,
@@ -171,8 +181,9 @@ struct ToolItem {
 /// Fails before writes when the file is not an OpenCode session store of a
 /// supported generation, the session is not named or not in the store, its
 /// engine is missing or older than [`MIN_ENGINE`], two rows hold different
-/// content under one identity, or a selected message states a count that is
-/// not a number or is negative.
+/// content under one identity, a selected message states a count that is not
+/// a number or is negative, or a call to publish has no call ID or `data`
+/// that is not JSON.
 pub fn parse(
     run_id: &str,
     producer_instance_id: &str,
@@ -281,6 +292,7 @@ impl ToolItem {
     fn of_json(data: &Value) -> Self {
         let time = data.get("time");
         Self {
+            readable: true,
             call_id: text(data, "id"),
             name: text(data, "name"),
             status: data
@@ -300,9 +312,10 @@ impl ToolItem {
         }
     }
 
-    /// A part row that is not a tool: it names no record.
-    fn unusable() -> Self {
+    /// The tool item of a part row whose `data` is not JSON.
+    fn unreadable() -> Self {
         Self {
+            readable: false,
             call_id: String::new(),
             name: String::new(),
             status: String::new(),
@@ -312,9 +325,11 @@ impl ToolItem {
         }
     }
 
-    /// Whether the call may still change: it has not ended.
+    /// Whether the call may still change: it has not ended. The engine
+    /// writes `data` whole, so an item that cannot be read is no call it is
+    /// still writing.
     fn pending(&self) -> bool {
-        matches!(self.status.as_str(), "pending" | "running" | "")
+        self.readable && matches!(self.status.as_str(), "pending" | "running" | "")
     }
 }
 
@@ -341,8 +356,8 @@ fn millis(time: Option<&Value>, key: &str) -> Option<i64> {
 }
 
 /// The tool items of every published message, by message ID. A message with
-/// rows of `session_part` reads those; one without reads its inline
-/// `content[]`. The two layouts never hold the same message.
+/// tool rows in `session_part` reads those, whatever they hold; one without
+/// reads its inline `content[]`. The two layouts never hold the same message.
 fn tool_items(
     store: &Transaction<'_>,
     session: &str,
@@ -351,7 +366,7 @@ fn tool_items(
 ) -> Result<HashMap<String, Vec<ToolItem>>, String> {
     let mut out: HashMap<String, Vec<ToolItem>> = HashMap::new();
     if parts_layout {
-        let rows: Vec<(String, ToolItem)> = {
+        let rows: Vec<Option<(String, ToolItem)>> = {
             let unreadable = |err: rusqlite::Error| {
                 format!("OpenCode 会话库的行无法按契约读取: {err} (invalid_opencode_row)")
             };
@@ -361,22 +376,21 @@ fn tool_items(
                     let message_id: String = row.get(0)?;
                     let kind: String = row.get(2)?;
                     let data: String = row.get(3)?;
-                    let item = if kind == "tool" {
-                        ToolItem::of_json(&serde_json::from_str(&data).unwrap_or(Value::Null))
-                    } else {
-                        ToolItem::unusable()
-                    };
-                    Ok((message_id, item))
+                    // Text, reasoning and file parts name no record.
+                    Ok((kind == "tool").then(|| {
+                        let item = serde_json::from_str(&data).map_or_else(
+                            |_| ToolItem::unreadable(),
+                            |data| ToolItem::of_json(&data),
+                        );
+                        (message_id, item)
+                    }))
                 })
                 .map_err(unreadable)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(unreadable)?
         };
         let mut with_rows: HashSet<String> = HashSet::new();
-        for (message_id, item) in rows {
-            if item.call_id.is_empty() {
-                continue;
-            }
+        for (message_id, item) in rows.into_iter().flatten() {
             with_rows.insert(message_id.clone());
             out.entry(message_id).or_default().push(item);
         }
@@ -409,10 +423,11 @@ fn tool_items(
         items.sort_by(|a, b| a.call_id.cmp(&b.call_id));
     }
     // One call ID is one call: the same content twice is one call read
-    // twice, and different content cannot be told apart.
+    // twice, and different content cannot be told apart. Items without a
+    // call ID share no identity.
     let mut first_of: HashMap<&str, &ToolItem> = HashMap::new();
     for items in out.values() {
-        for item in items {
+        for item in items.iter().filter(|item| !item.call_id.is_empty()) {
             match first_of.entry(item.call_id.as_str()) {
                 std::collections::hash_map::Entry::Occupied(first) => {
                     if *first.get() != item {
@@ -442,7 +457,6 @@ fn inline_tools(message: &MessageRow) -> Vec<ToolItem> {
                 .iter()
                 .filter(|item| item.get("type").and_then(Value::as_str) == Some("tool"))
                 .map(ToolItem::of_json)
-                .filter(|item| !item.call_id.is_empty())
                 .collect()
         })
         .unwrap_or_default()
@@ -811,7 +825,25 @@ impl Context<'_> {
     /// One tool call of `message`, keyed by its call ID. The record binds to
     /// the request of its message; the time it states is the span from the
     /// creation of the call to its completion.
+    ///
+    /// # Errors
+    /// The engine writes a call as JSON with its ID from the moment it
+    /// creates it. A call that lacks either names no record, and leaving it
+    /// out would publish its message with a call less and nothing that says
+    /// so (`invalid_opencode_row`). The error names the `seq` of the message,
+    /// which the bounds of an import can leave out.
     fn tool(&self, message: &MessageRow, tool: &ToolItem) -> Result<EventEnvelope, String> {
+        if tool.call_id.is_empty() {
+            let defect = if tool.readable {
+                "缺少调用 ID"
+            } else {
+                "的 data 不是 JSON"
+            };
+            return Err(format!(
+                "OpenCode 会话库里消息 `{}`（seq {}）有一个工具调用{defect}，无法发布 (invalid_opencode_row)",
+                message.id, message.seq
+            ));
+        }
         let key = RecordKey::Opencode {
             native_id: tool.call_id.clone(),
             part: OpencodePart::Tool,
@@ -894,6 +926,7 @@ mod tests {
 
     fn tool(status: &str, error: Option<&str>) -> ToolItem {
         ToolItem {
+            readable: true,
             call_id: "call_1".into(),
             name: "shell".into(),
             status: status.into(),
@@ -1008,6 +1041,8 @@ mod tests {
         assert!(tool("", None).pending());
         assert!(!tool("completed", None).pending());
         assert!(!tool("error", Some("aborted")).pending());
+        // A row that is not JSON states no status that could still change.
+        assert!(!ToolItem::unreadable().pending());
     }
 
     #[test]

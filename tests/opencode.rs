@@ -1108,3 +1108,123 @@ fn opencode_refuses_what_it_cannot_read_as_the_contract_maps() {
     let error = refused(&unparsable, Some(SESSION), OcFilter::default());
     assert!(error.contains("invalid_opencode_row"), "{error}");
 }
+
+/// Coverage proof: a call of a settled message that cannot be published, for
+/// its `data` is not JSON or it states no call ID, is refused with its
+/// message named and never left out in silence. A range without the message
+/// is imported, and copied fork history is not published and so not refused.
+#[test]
+fn opencode_refuses_a_settled_call_it_cannot_identify() {
+    let fixture = Fixture::new("unidentified");
+    let row = "WHERE message_id = 'msg_fix_req_stop'";
+    let cases = [
+        (
+            "row-not-json",
+            format!("UPDATE session_part SET data = 'not json' {row} AND ordinal = 1;"),
+            "msg_fix_req_stop",
+        ),
+        // Every tool row of the message: its `content[]` does not stand in
+        // for them, and two calls without an ID are no conflict of one ID.
+        (
+            "rows-not-json",
+            format!("UPDATE session_part SET data = 'not json' {row} AND type = 'tool';"),
+            "msg_fix_req_stop",
+        ),
+        (
+            "rows-without-id",
+            format!(
+                "UPDATE session_part SET data = json_remove(data, '$.id') {row} AND type = 'tool';"
+            ),
+            "msg_fix_req_stop",
+        ),
+        (
+            "row-with-an-empty-id",
+            format!(
+                "UPDATE session_part SET data = json_set(data, '$.id', '') {row} AND ordinal = 1;"
+            ),
+            "msg_fix_req_stop",
+        ),
+        (
+            "inline-without-id",
+            "UPDATE session_message SET data = replace(data, '\"id\":\"call_fix_tool_inline\",', '') \
+             WHERE id = 'msg_fix_req_toolcalls';"
+                .to_owned(),
+            "msg_fix_req_toolcalls",
+        ),
+    ];
+    for (label, sql, message) in &cases {
+        let store = fixture.variant(label, sql);
+        let error = refused(&store, Some(SESSION), OcFilter::default());
+        assert!(error.contains("(invalid_opencode_row)"), "{label}: {error}");
+        assert!(error.contains(message), "{label}: {error}");
+        assert!(!error.contains(PLANTED), "{label}: {error}");
+
+        // The bounds decide what is published, and so what can be refused.
+        let after = OcFilter {
+            from_seq: Some(30),
+            ..OcFilter::default()
+        };
+        assert_eq!(
+            ids(&selected(&store, after).events),
+            ids(&selected(&fixture.store, after).events),
+            "{label}"
+        );
+    }
+
+    let copied = fixture.variant(
+        "copied",
+        "UPDATE session_part SET data = 'not json' WHERE message_id = 'msg_evtcopied_20';",
+    );
+    let fork = read(
+        &copied,
+        &run(9),
+        Some("ses_fixture_fork"),
+        OcFilter::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        ids(&fork.events),
+        ["msg_fix_fork_new", "call_fix_fork_tool"]
+    );
+}
+
+/// Coverage proof: a live session is imported whatever the calls still being
+/// written hold. A call of a streaming message, and one that has not ended,
+/// is pending and counted; only `--finalize`, which publishes it as it
+/// stands, refuses it.
+#[test]
+fn opencode_counts_a_live_call_it_cannot_identify_as_pending() {
+    let fixture = Fixture::new("unidentified-live");
+    let base = selected(&fixture.store, OcFilter::default());
+    let cases = [
+        (
+            "streaming-not-json",
+            "UPDATE session_part SET data = 'not json' WHERE message_id = 'msg_fix_req_pending';",
+        ),
+        (
+            "streaming-without-id",
+            "UPDATE session_part SET data = json_remove(data, '$.id') \
+             WHERE message_id = 'msg_fix_req_pending';",
+        ),
+        (
+            "running-without-id",
+            "UPDATE session_part SET data = json_remove(data, '$.id') \
+             WHERE message_id = 'msg_fix_settled_running';",
+        ),
+    ];
+    for (label, sql) in cases {
+        let store = fixture.variant(label, sql);
+        let live = selected(&store, OcFilter::default());
+        assert_eq!(live.events, base.events, "{label}");
+        assert_eq!(live.diagnostics, base.diagnostics, "{label}");
+        let error = refused(
+            &store,
+            Some(SESSION),
+            OcFilter {
+                finalize: true,
+                ..OcFilter::default()
+            },
+        );
+        assert!(error.contains("(invalid_opencode_row)"), "{label}: {error}");
+    }
+}

@@ -453,6 +453,39 @@ fn opencode_refuses_what_it_cannot_read() {
     );
 }
 
+/// A settled call without a call ID stops the preview and the import before
+/// any write, and names its message; a range without that message goes in.
+#[test]
+fn a_settled_call_without_an_id_is_refused_before_any_write() {
+    let cli = Cli::new();
+    let (_, file) = cli.start();
+    let before = fs::read_to_string(&file).unwrap();
+    let store = cli.store(
+        "store",
+        "UPDATE session_part SET data = json_remove(data, '$.id') \
+         WHERE message_id = 'msg_fix_req_stop' AND ordinal = 1;",
+    );
+    let args = [
+        "ingest",
+        "opencode",
+        "--file",
+        store.as_str(),
+        "--source-anchor",
+        SESSION,
+    ];
+    for command in [&["ingest", "inspect"][..], &["ingest"][..]] {
+        let error = validation_error(cli.art(&[command, &args[1..]].concat()));
+        assert!(error.contains("(invalid_opencode_row)"), "{error}");
+        assert!(error.contains("`msg_fix_req_stop`（seq 10）"), "{error}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    let later = cli.json(&[&args[..], &["--from-seq", "20"]].concat());
+    assert_eq!(later["events_written"], 20);
+    let out = cli.art(&["validate"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// The preview prints its diagnostics in text as well.
 #[test]
 fn text_output_names_what_the_import_leaves() {
