@@ -794,6 +794,26 @@ fn a_backup_in_a_directory_of_the_same_name_tells_nothing_of_compaction() {
     assert_eq!(calls(), vec![Value::Null]);
     cli.ingest(native.join(&file).to_str().unwrap(), None);
     assert_eq!(calls(), vec![Value::Null, json!([])]);
+    // A compaction log there that is valid JSON but no transcript: an
+    // import refuses it, and the proof cannot tell the session's calls.
+    let log = native
+        .join(SESSION)
+        .join("subagents")
+        .join("model-calls")
+        .join("calls.jsonl.record");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "{}\n").unwrap();
+    refused(
+        &cli.art(&["ingest", "claude-code", "--file", log.to_str().unwrap()]),
+        "unsupported_claude_code_log",
+    );
+    fs::write(
+        native.join(&file),
+        format!("{content}{}\n", progress("2026-12-08T10:00:02.000Z")),
+    )
+    .unwrap();
+    cli.ingest(native.join(&file).to_str().unwrap(), None);
+    assert_eq!(calls(), vec![Value::Null, json!([]), Value::Null]);
 }
 
 impl Cli {
@@ -892,10 +912,11 @@ fn a_deferred_run_is_closed_once_its_session_stops() {
         (
             &closing[0]["finalize"],
             &closing[0]["cutoff"],
+            &closing[0]["replaces_until_ms"],
             &closing[0]["pending_requests"],
             closing[0]["requests"].as_array().map(Vec::len)
         ),
-        (&json!(true), &json!(true), &json!(0), Some(2))
+        (&json!(true), &json!(true), &Value::Null, &json!(0), Some(2))
     );
     // The import before the deferral closed nothing.
     assert!(

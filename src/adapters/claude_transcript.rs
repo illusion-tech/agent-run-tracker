@@ -61,9 +61,18 @@ pub struct TranscriptFilter {
     /// The latest start point selected, inclusive.
     pub until_ms: Option<i64>,
     pub finalize: bool,
-    /// Whether `art run finalize` reads the range, closed at the cutoff of
-    /// a deferred Run: the coverage proofs say so.
-    pub cutoff: bool,
+    /// Set when `art run finalize` reads the range, closed at the cutoff of
+    /// a deferred Run: the coverage proofs say so, and name the range it
+    /// closes.
+    pub cutoff: Option<Cutoff>,
+}
+
+/// A range that `art run finalize` closes at the cutoff of a deferred Run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cutoff {
+    /// The upper bound the range had when it was imported before the
+    /// deferral, `None` for none: the range that this one replaces.
+    pub replaces_until_ms: Option<i64>,
 }
 
 /// Reject a range that ends before it starts: it selects nothing, so an

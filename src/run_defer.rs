@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_run_tracker::adapters::claude_code;
-use agent_run_tracker::adapters::claude_transcript::TranscriptFilter;
+use agent_run_tracker::adapters::claude_transcript::{Cutoff, TranscriptFilter};
 use agent_run_tracker::config::{ActiveRunLock, current_git_dir};
 use agent_run_tracker::deferred::{self, Deferred, DeferredImport, Entry};
 use agent_run_tracker::git_dir::common_git_dir;
@@ -199,7 +199,7 @@ fn starts_of<'a>(
             since_ms: selection.since_ms,
             until_ms: selection.until_ms,
             finalize: true,
-            cutoff: true,
+            cutoff: None,
         };
         if let Ok(parsed) = claude_code::parse_claude_code_range(
             run_id,
@@ -228,6 +228,7 @@ fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, C
         )));
     };
     let mut selection = import.selection;
+    let imported_until_ms = selection.until_ms;
     // The range ends where the Run's work ends, so `finalize` never infers
     // it again and a resumed session stays outside the Run.
     let bound = selection.until_ms.map_or(until, |u| u.min(until));
@@ -262,6 +263,7 @@ fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, C
         producer_id,
         source_len: bytes.len() as u64,
         source_sha256: bytes_digest(&bytes),
+        imported_until_ms,
     })
 }
 
@@ -447,10 +449,12 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
             since_ms: selection.since_ms,
             until_ms: selection.until_ms,
             finalize: true,
-            cutoff: true,
+            cutoff: Some(Cutoff {
+                replaces_until_ms: import.imported_until_ms,
+            }),
         },
         text,
-        claude_code::native_dir(Path::new(&selection.file)).as_deref(),
+        claude_code::native_transcript(Path::new(&selection.file)).as_deref(),
     )?;
     let pending = parsed.pending;
     let clean = pending.pending_requests + pending.pending_tools + pending.forced == 0;
@@ -796,6 +800,7 @@ mod tests {
             producer_id: "prod_x".into(),
             source_len: 0,
             source_sha256: String::new(),
+            imported_until_ms: None,
         }
     }
 

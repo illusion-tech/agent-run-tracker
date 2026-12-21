@@ -92,7 +92,7 @@ fn try_parse(
         since_ms,
         until_ms,
         finalize,
-        cutoff: false,
+        cutoff: None,
     };
     parse_claude_code_range(run, "prod", None, &filter, text)
 }

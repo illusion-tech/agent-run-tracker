@@ -76,11 +76,11 @@ pub fn parse_claude_code_range(
     )
 }
 
-/// As [`parse_claude_code_range`], for a transcript that the harness wrote
-/// in `transcript_dir`, as [`native_dir`] finds it: a main transcript's
-/// coverage proof states the calls of each session's compaction log there,
-/// or that it has none. Pass `None` for a copy, or a file whose place is
-/// not known.
+/// As [`parse_claude_code_range`], for the transcript `transcript` where
+/// the harness wrote it, as [`native_transcript`] finds it: a main
+/// transcript's coverage proof states the calls of its session's
+/// compaction log there, or that it has none. Pass `None` for a copy, or a
+/// file whose place is not known.
 ///
 /// # Errors
 /// As [`parse_claude_code_range`].
@@ -90,7 +90,7 @@ pub fn parse_claude_code_file(
     source_anchor: Option<&str>,
     filter: &TranscriptFilter,
     jsonl_content: &str,
-    transcript_dir: Option<&Path>,
+    transcript: Option<&Path>,
 ) -> Result<Parsed, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let mut lines: Vec<(usize, Value)> = Vec::new();
@@ -134,13 +134,16 @@ pub fn parse_claude_code_file(
         });
     }
     // A session keeps its subagent files and compaction log in a directory
-    // named after it, next to its transcript. Only a session ID of hex
-    // digits and dashes names a path. A missing log shows that the session
-    // made no compaction call only where the harness writes the session:
-    // its own directory, named after a working directory of the session, by
-    // an engine that writes the log. A copy elsewhere, even in a directory
-    // of the same name, an earlier engine, or a log that cannot be read,
-    // tells nothing.
+    // named after it, next to its transcript, `<session>.jsonl`. Only a
+    // session ID of hex digits and dashes names a path. The log's calls are
+    // known only where the harness writes the session: its own transcript
+    // in its own directory, named after a working directory of the
+    // session, with a log that `art ingest claude-code` would import; and a
+    // missing log shows that the session made no compaction call only when
+    // an engine that writes the log wrote the session. A copy elsewhere,
+    // even in a directory of the same name, another file of that
+    // directory, an earlier engine, or a log that cannot be read or would
+    // not be imported, tells nothing.
     let mut cwds: HashMap<&str, HashSet<String>> = HashMap::new();
     let mut engines: HashMap<&str, (u64, u64, u64)> = HashMap::new();
     for (_, record) in &lines {
@@ -157,14 +160,22 @@ pub fn parse_claude_code_file(
             *earliest = (*earliest).min(version);
         }
     }
-    let here = transcript_dir.and_then(dir_name);
+    let dir = transcript.and_then(Path::parent);
+    let here = dir.and_then(dir_name);
+    let own = transcript
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".jsonl"));
     let compaction_log = |session: &str| -> CompactionLog {
-        let (Some(dir), Some(name)) = (transcript_dir, here.as_deref()) else {
+        let (Some(dir), Some(name)) = (dir, here.as_deref()) else {
             return CompactionLog::Unknown;
         };
         let named = (1..=64).contains(&session.len())
             && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
-        if !named || !cwds.get(session).is_some_and(|names| names.contains(name)) {
+        if !named
+            || own != Some(session)
+            || !cwds.get(session).is_some_and(|names| names.contains(name))
+        {
             return CompactionLog::Unknown;
         }
         let path = dir
@@ -173,13 +184,23 @@ pub fn parse_claude_code_file(
             .join("model-calls")
             .join("calls.jsonl.record");
         match std::fs::read_to_string(path) {
-            Ok(text) => text
-                .lines()
-                .map(|line| line.trim_start_matches('\u{feff}').trim())
-                .filter(|line| !line.is_empty())
-                .map(serde_json::from_str::<Value>)
-                .collect::<Result<Vec<_>, _>>()
-                .map_or(CompactionLog::Unknown, CompactionLog::Read),
+            // The log as an import reads it, or nothing.
+            Ok(text) => match parse_claude_code_range(
+                run_id,
+                producer_instance_id,
+                None,
+                &TranscriptFilter::default(),
+                &text,
+            ) {
+                Ok(_) => text
+                    .lines()
+                    .map(|line| line.trim_start_matches('\u{feff}').trim())
+                    .filter(|line| !line.is_empty())
+                    .map(serde_json::from_str::<Value>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_or(CompactionLog::Unknown, CompactionLog::Read),
+                Err(_) => CompactionLog::Unknown,
+            },
             Err(err)
                 if err.kind() == std::io::ErrorKind::NotFound
                     && engines.get(session).is_some_and(|earliest| {
@@ -201,13 +222,14 @@ pub fn parse_claude_code_file(
     )
 }
 
-/// The directory that the harness wrote the session transcript `file` in,
-/// when `file` is there: a directory of the harness's `projects` directory,
-/// which is in `CLAUDE_CONFIG_DIR` when that is set and otherwise in
-/// `.claude` in the user's home. A copy anywhere else, even in a directory
-/// of the same name, is in none.
+/// The session transcript `file`, resolved, when it is where the harness
+/// wrote it: in a directory of the harness's `projects` directory, which is
+/// in `CLAUDE_CONFIG_DIR` when that is set and otherwise in `.claude` in
+/// the user's home. A copy anywhere else, even in a directory of the same
+/// name, is not; a main transcript's proof also needs the file to be named
+/// after its session.
 #[must_use]
-pub fn native_dir(file: &Path) -> Option<PathBuf> {
+pub fn native_transcript(file: &Path) -> Option<PathBuf> {
     let roots = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
         Some(config) => vec![PathBuf::from(config).join("projects")],
         None => ["HOME", "USERPROFILE"]
@@ -217,20 +239,20 @@ pub fn native_dir(file: &Path) -> Option<PathBuf> {
             .map(|home| PathBuf::from(home).join(".claude").join("projects"))
             .collect(),
     };
-    native_dir_in(file, &roots)
+    native_transcript_in(file, &roots)
 }
 
-/// As [`native_dir`], for the given `projects` directories. Links are
-/// resolved: the file is where its content is.
+/// As [`native_transcript`], for the given `projects` directories. Links
+/// are resolved: the file is where its content is.
 #[must_use]
-pub fn native_dir_in(file: &Path, projects: &[PathBuf]) -> Option<PathBuf> {
-    let dir = std::fs::canonicalize(file).ok()?.parent()?.to_path_buf();
-    let parent = dir.parent()?;
+pub fn native_transcript_in(file: &Path, projects: &[PathBuf]) -> Option<PathBuf> {
+    let file = std::fs::canonicalize(file).ok()?;
+    let parent = file.parent()?.parent()?;
     projects
         .iter()
         .filter_map(|root| std::fs::canonicalize(root).ok())
         .any(|root| root == parent)
-        .then_some(dir)
+        .then_some(file)
 }
 
 /// The name the harness gives the directory of a working directory's
