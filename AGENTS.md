@@ -28,7 +28,7 @@ git config --local --bool --get art.telemetry.enabled
 
 (If `extensions.worktreeConfig` is enabled, read and write `<git-common-dir>/config` via `--file` instead of `--local` so linked worktrees share the same consent.)
 
-- `true`: read and follow `.agents/skills/art-telemetry/SKILL.md`.
+- `true`: read and follow `.agents/skills/art-telemetry/SKILL.md`. A confirmed `true` from the [fresh-clone fallback](#fresh-clone-fallback) counts the same for this session.
 - unset (exit code `1`): apply the [fresh-clone fallback](#fresh-clone-fallback). If it gives no answer, explain what `art` collects, its privacy boundaries, and persistence, and ask the developer before enabling or initializing. Skip without asking only in an [unattended session](#unattended-sessions), and do not write `false` then.
 - `false`: skip telemetry silently.
 - invalid value or config error (any other non-zero exit code): report the error, do not overwrite the setting, skip telemetry, and continue the primary task.
@@ -41,13 +41,15 @@ Ask before substantive work begins. While the answer is pending the primary task
 
 ### Fresh-Clone Fallback
 
-Cloud and other ephemeral sessions start from a fresh clone, so the local setting is always unset there, and anything written to it ends with the clone. A developer may keep a standing answer in the environment the session runs in, such as a cloud environment's variables, by setting `AGENT_RUN_TRACKER_TELEMETRY`. Read it only when the local setting is unset:
+Cloud and other ephemeral sessions start from a fresh clone, so the local setting is always unset there, and anything written to it ends with the clone. A developer may keep a standing answer by setting `AGENT_RUN_TRACKER_TELEMETRY` in an environment of their own that the session runs in, such as their personal cloud environment's variables.
 
-- `true` or `false`: the developer's answer. Write the same value with `git config --local art.telemetry.enabled` (or the common-dir `--file`), say in your first reply that it came from `AGENT_RUN_TRACKER_TELEMETRY`, and continue as for that value.
-- not set or empty: no answer; ask as above.
-- any other value: report it, write nothing, skip telemetry, and continue the primary task.
+The variable's name only scopes it to this repository; it is no evidence of who set it, and a shared workspace, an organization template, or a reused session can pass it on. Use it only when the local setting is unset **and** you can confirm its source: the platform running the session shows the variable in an environment that belongs to the developer, not one shared by an organization, inherited from a template, or of unknown origin. If you cannot confirm that, treat it as not set. Then:
 
-The variable is specific to this repository, so setting it is an explicit answer for this repository alone. It does not relax the rule that global or system Git config never counts as opt-in, and an agent never sets it for the developer. When you ask in a session whose clone will be discarded, also tell the developer that their answer lasts only for this clone, and that setting `AGENT_RUN_TRACKER_TELEMETRY` keeps it for later sessions. `AGENT_RUN_TRACKER_TELEMETRY_PUBLISH` records the publishing preference the same way (`.agents/skills/art-telemetry/SKILL.md` §1).
+- `true` or `false`: the developer's answer, for this session only. Do not write it to the local setting. Say in your first reply that it came from `AGENT_RUN_TRACKER_TELEMETRY` and where it was set, then continue as for that value.
+- not set or empty: no answer; ask as above, or skip in an unattended session, writing nothing.
+- any other value: say that `AGENT_RUN_TRACKER_TELEMETRY` is invalid and that it accepts only `true` or `false`, without repeating its value in the conversation, logs, or records. Write nothing, do not enable telemetry, and continue the primary task.
+
+This does not relax the rule that global or system Git config never counts as opt-in, and an agent never sets the variable for the developer. When you ask in a session whose clone will be discarded, also tell the developer that their answer lasts only for this clone, and that setting `AGENT_RUN_TRACKER_TELEMETRY` in an environment of their own keeps it for later sessions. `AGENT_RUN_TRACKER_TELEMETRY_PUBLISH` records the publishing preference under the same rules (`.agents/skills/art-telemetry/SKILL.md` §1).
 
 ## Hard Boundaries
 
