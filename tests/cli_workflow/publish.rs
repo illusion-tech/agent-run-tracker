@@ -115,3 +115,330 @@ fn publish_reports_what_it_pushes() {
     assert_eq!(error["kind"], "validation");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `--via pr` where only the REST API answers, as in sessions whose proxy
+/// closes GraphQL and the `gh pr` commands built on it: a `gh` that answers
+/// only `gh api` REST calls, and an `ssh` that serves `github.com` from a
+/// local directory.
+#[cfg(unix)]
+mod rest_only {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+
+    use serde_json::Value;
+
+    use super::super::{art_bin, run_git, temp_dir};
+
+    const GH: &str = r#"#!/bin/sh
+# A gh where only the REST API answers.
+state="$FAKE_GH_STATE"
+echo "GH_HOST=$GH_HOST $*" | tr '\n' ' ' >> "$state/calls"
+echo >> "$state/calls"
+if [ "$1" != api ]; then
+  echo "gh $1: GraphQL is not available (HTTP 403)" >&2
+  exit 1
+fi
+pr='{"number":7,"html_url":"https://github.com/example/data/pull/7","auto_merge":null}'
+case "$*" in
+  *graphql*)
+    echo "gh: GraphQL is not available (HTTP 403)" >&2
+    exit 1 ;;
+  *"--method POST repos/example/data/pulls "*)
+    touch "$state/open"
+    echo "$pr" ;;
+  *"--method GET repos/example/data/pulls "*)
+    if [ -f "$state/open" ]; then echo "[$pr]"; else echo "[]"; fi ;;
+  *" repos/example/data/pulls/7")
+    echo "$pr" ;;
+  *" repos/example/data")
+    if [ -f "$state/unauthorized" ]; then
+      echo "gh: Bad credentials (HTTP 401)" >&2
+      exit 1
+    fi
+    cat "$state/repository" ;;
+  *)
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1 ;;
+esac
+"#;
+
+    const SSH: &str = r#"#!/bin/sh
+# ssh to github.com: run the Git command on the repositories of the forge.
+cd "$FAKE_FORGE" || exit 1
+for command; do :; done
+exec sh -c "$command"
+"#;
+
+    struct Forge {
+        root: PathBuf,
+        data: PathBuf,
+        remote: PathBuf,
+        state: PathBuf,
+        bin: PathBuf,
+    }
+
+    impl Forge {
+        fn new() -> Self {
+            let root = temp_dir("publish-rest-only");
+            let bin = root.join("bin");
+            let state = root.join("gh-state");
+            let forge = root.join("forge");
+            let remote = forge.join("example/data.git");
+            for dir in [&bin, &state, &remote] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            for (name, script) in [("gh", GH), ("fake-ssh", SSH)] {
+                let path = bin.join(name);
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            run_git(&remote, &["init", "--quiet", "--bare", "-b", "main"]);
+            let data = root.join("data");
+            fs::create_dir(&data).unwrap();
+            let this = Self {
+                root,
+                data,
+                remote,
+                state,
+                bin,
+            };
+            this.repository(r#"{"full_name":"example/data","permissions":{"push":true}}"#);
+            run_git(&this.data, &["init", "--quiet", "-b", "main"]);
+            for (key, value) in [
+                ("user.name", "Test Agent"),
+                ("user.email", "agent@example.com"),
+                ("commit.gpgsign", "false"),
+            ] {
+                run_git(&this.data, &["config", key, value]);
+            }
+            fs::write(this.data.join(".gitignore"), ".art-config.json\n").unwrap();
+            super::super::declare_datasets(&this.data);
+            run_git(&this.data, &["add", "-A"]);
+            run_git(&this.data, &["commit", "--quiet", "-m", "base"]);
+            run_git(
+                &this.data,
+                &["remote", "add", "origin", "git@github.com:example/data.git"],
+            );
+            let pushed = this
+                .command("git")
+                .args(["push", "--quiet", "origin", "main"])
+                .output()
+                .unwrap();
+            assert!(pushed.status.success(), "{pushed:?}");
+            this
+        }
+
+        /// A command that reaches the forge through the fake `gh` and `ssh`.
+        fn command(&self, program: &str) -> Command {
+            let mut path = OsString::from(&self.bin);
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            let mut command = Command::new(program);
+            command
+                .current_dir(&self.data)
+                // Only the fake ssh reaches the forge: no URL rewrite or
+                // credential of the environment running the tests.
+                .env("GIT_CONFIG_COUNT", "0")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("PATH", path)
+                .env("GIT_SSH_COMMAND", self.bin.join("fake-ssh"))
+                .env("GIT_SSH_VARIANT", "simple")
+                .env("FAKE_FORGE", self.root.join("forge"))
+                .env("FAKE_GH_STATE", &self.state)
+                .env("ART_CONFIG", self.data.join(".art-config.json"))
+                .env("CLAUDE_CONFIG_DIR", self.root.join(".claude-config"));
+            command
+        }
+
+        fn art(&self, lang: &str, json: bool, args: &[&str]) -> Output {
+            let mut all = vec!["--data-repo", ".", "--repo", "demo"];
+            if json {
+                all.insert(0, "--json");
+            }
+            all.extend_from_slice(args);
+            self.command(art_bin())
+                .env("ART_LANG", lang)
+                .args(all)
+                .output()
+                .unwrap()
+        }
+
+        fn json(&self, args: &[&str]) -> Value {
+            let out = self.art("en", true, args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            serde_json::from_slice(&out.stdout).unwrap()
+        }
+
+        /// A publication that fails before the push, with its stderr in
+        /// `lang`.
+        fn refused(&self, lang: &str, args: &[&str]) -> String {
+            let refs = self.remote_refs();
+            let out = self.art(lang, false, args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+            assert_eq!(self.remote_refs(), refs, "nothing is pushed");
+            String::from_utf8(out.stderr).unwrap()
+        }
+
+        fn repository(&self, answer: &str) {
+            fs::write(self.state.join("repository"), answer).unwrap();
+        }
+
+        fn remote_refs(&self) -> String {
+            run_git(
+                &self.remote,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+        }
+
+        fn calls(&self) -> String {
+            fs::read_to_string(self.state.join("calls")).unwrap_or_default()
+        }
+
+        fn ended_run(&self, task: &str) {
+            let start = [
+                "run",
+                "start",
+                "--harness",
+                "openai/codex/cli",
+                "--task",
+                task,
+            ];
+            self.json(&start);
+            self.json(&["run", "end", "--status", "succeeded"]);
+        }
+    }
+
+    impl Drop for Forge {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_pull_request_is_opened_and_reused_through_rest_alone() {
+        let forge = Forge::new();
+        let first = "gh:illusion-tech/demo#1";
+        let second = "gh:illusion-tech/demo#2";
+        forge.ended_run(first);
+        forge.ended_run(second);
+
+        let published = forge.json(&["publish", "--task", first, "--via", "pr"]);
+        assert_eq!(published["published"], true);
+        assert_eq!(published["branch"], "art/demo/task-1");
+        assert_eq!(
+            published["commit"].as_str().unwrap(),
+            run_git(&forge.remote, &["rev-parse", "art/demo/task-1"])
+        );
+        let pr = &published["pull_request"];
+        assert_eq!(pr["number"], 7);
+        assert_eq!(pr["url"], "https://github.com/example/data/pull/7");
+        assert_eq!(pr["created"], true);
+        assert_eq!(pr["auto_merge"], false);
+        // Unknown, never `false`, with the reason.
+        assert!(pr["in_merge_queue"].is_null(), "{pr}");
+        assert!(
+            pr["merge_queue_unknown"]
+                .as_str()
+                .unwrap()
+                .contains("GraphQL is not available"),
+            "{pr}"
+        );
+        let calls = forge.calls();
+        for call in calls.lines() {
+            assert!(call.starts_with("GH_HOST=github.com api "), "{call}");
+        }
+        for endpoint in [
+            "api --hostname github.com repos/example/data ",
+            "--method GET repos/example/data/pulls -f state=open -f base=main -f head=example:art/demo/task-1 ",
+            "--method POST repos/example/data/pulls -f title=data(demo): record gh:illusion-tech/demo#1 ",
+            "api graphql --hostname github.com ",
+            "api --hostname github.com repos/example/data/pulls/7 ",
+        ] {
+            assert!(calls.contains(endpoint), "{endpoint}\n{calls}");
+        }
+
+        // Published again: the open pull request is found and reused, and
+        // the text says that the merge queue is unknown.
+        for (lang, status, notice) in [
+            (
+                "en",
+                "reused, auto-merge off, merge queue unknown",
+                "Whether the pull request is in the merge queue is unknown",
+            ),
+            (
+                "zh-CN",
+                "复用，自动合并已关闭，合并队列状态未知",
+                "无法确认该 PR 是否在合并队列中",
+            ),
+        ] {
+            let out = forge.art(lang, false, &["publish", "--task", first, "--via", "pr"]);
+            assert!(out.status.success(), "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                text.contains("https://github.com/example/data/pull/7"),
+                "{text}"
+            );
+            assert!(text.contains(status), "{text}");
+            assert!(text.contains(notice), "{text}");
+        }
+        let reused = forge.json(&["publish", "--task", first, "--via", "pr"]);
+        assert_eq!(reused["published"], false);
+        assert_eq!(reused["pull_request"]["created"], false);
+        assert_eq!(reused["pull_request"]["number"], 7);
+
+        // Auto-merge needs GraphQL: refused before the push, in either
+        // language and in JSON.
+        let auto = [
+            "publish",
+            "--task",
+            second,
+            "--via",
+            "pr",
+            "--auto-merge",
+            "--merge-method",
+            "rebase",
+        ];
+        let en = forge.refused("en", &auto);
+        assert!(
+            en.contains("--auto-merge needs the GraphQL API of github.com"),
+            "{en}"
+        );
+        assert!(en.contains("Nothing was pushed"), "{en}");
+        let zh = forge.refused("zh-CN", &auto);
+        assert!(
+            zh.contains("--auto-merge 需要 github.com 的 GraphQL API"),
+            "{zh}"
+        );
+        let out = forge.art("en", true, &auto);
+        assert_eq!(out.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["kind"], "runtime");
+        assert!(
+            error["error"].as_str().unwrap().contains("GraphQL"),
+            "{error}"
+        );
+
+        // The repository check stops a publication before the push.
+        let plain = ["publish", "--task", second, "--via", "pr"];
+        forge.repository(r#"{"full_name":"example/data","permissions":{"push":false}}"#);
+        let denied = forge.refused("en", &plain);
+        assert!(
+            denied.contains("cannot push to github.com/example/data"),
+            "{denied}"
+        );
+        forge.repository(r#"{"full_name":"elsewhere/data"}"#);
+        let moved = forge.refused("en", &plain);
+        assert!(moved.contains("is now elsewhere/data on GitHub"), "{moved}");
+        fs::write(forge.state.join("unauthorized"), "").unwrap();
+        let failed = forge.refused("en", &plain);
+        assert!(
+            failed.contains("gh cannot read github.com/example/data through the GitHub REST API"),
+            "{failed}"
+        );
+        assert!(failed.contains("Bad credentials"), "{failed}");
+    }
+}

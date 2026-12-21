@@ -4948,11 +4948,17 @@ fn render_publish(report: &PublishReport, lang: Lang) {
         let state = lang.text(created);
         let status = match (pr.in_merge_queue, pr.auto_merge) {
             (Some(true), _) => msg!(lang, "queued", state = state),
-            (_, Some(true)) => msg!(lang, "auto-merge-on", state = state),
-            (_, Some(false)) => msg!(lang, "auto-merge-off", state = state),
+            (Some(false), Some(true)) => msg!(lang, "auto-merge-on", state = state),
+            (Some(false), Some(false)) => msg!(lang, "auto-merge-off", state = state),
+            // An unknown merge queue is never shown as not queued.
+            (None, Some(true)) => msg!(lang, "auto-merge-on-queue-unknown", state = state),
+            (None, Some(false)) => msg!(lang, "auto-merge-off-queue-unknown", state = state),
             _ => state,
         };
         println!("  PR      : {} ({status})", pr.url);
+        if let Some(reason) = &pr.merge_queue_unknown {
+            println!("  {}", msg!(lang, "merge-queue-unknown", reason = reason));
+        }
     }
 }
 

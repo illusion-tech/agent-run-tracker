@@ -13,7 +13,10 @@
 //!
 //! `git` pushes and [`Forge`] opens the pull request and turns on its
 //! auto-merge; [`GhCli`] calls `gh`. Both use the credentials the user
-//! already has: ART reads no token.
+//! already has: ART reads no token. [`GhCli`] finds and opens pull requests
+//! through the REST API (`gh api`), so it works where only REST is open;
+//! only auto-merge and the merge queue need GraphQL, which GitHub alone
+//! offers them through.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -89,12 +92,15 @@ pub struct PullRequest {
 }
 
 /// Whether a pull request will merge without anyone acting on it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MergeState {
     /// Auto-merge is on.
     pub auto_merge: bool,
-    /// The pull request is in the merge queue.
-    pub in_merge_queue: bool,
+    /// The pull request is in the merge queue; `None` when the forge could
+    /// not tell, which is never the same as `false`.
+    pub in_merge_queue: Option<bool>,
+    /// Why `in_merge_queue` is not known.
+    pub merge_queue_unknown: Option<String>,
 }
 
 /// Opens pull requests and turns on their auto-merge, with the login the
@@ -102,6 +108,10 @@ pub struct MergeState {
 pub trait Forge {
     /// Fails when the forge of `remote_url` cannot be used.
     fn check(&mut self, remote_url: &str) -> Result<(), String>;
+    /// Fails when auto-merge cannot be turned on through the forge of
+    /// `remote_url`. Called before anything is pushed, only when auto-merge
+    /// is asked for.
+    fn check_auto_merge(&mut self, remote_url: &str) -> Result<(), String>;
     /// The open pull request from branch `head` into `base`, if any.
     fn find_open(
         &mut self,
@@ -178,6 +188,10 @@ pub struct PullRequestReport {
     pub auto_merge: Option<bool>,
     /// Whether it is in the merge queue; `null` when that is not known.
     pub in_merge_queue: Option<bool>,
+    /// Why the forge could not tell whether it is in the merge queue, when
+    /// it read the rest of the merge state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_queue_unknown: Option<String>,
 }
 
 /// What a publication did, or would do in a dry run.
@@ -439,6 +453,9 @@ pub fn publish_watched(
     }
     if request.via == Via::Pr {
         forge.check(&remote_url).map_err(runtime)?;
+        if request.auto_merge {
+            forge.check_auto_merge(&remote_url).map_err(runtime)?;
+        }
     }
 
     let title = format!(
@@ -539,6 +556,7 @@ fn open_pull_request(
         created,
         auto_merge: None,
         in_merge_queue: None,
+        merge_queue_unknown: None,
     });
     if request.auto_merge {
         forge
@@ -548,7 +566,7 @@ fn open_pull_request(
                     report,
                     false,
                     format!(
-                        "{pushed}，{} 已开出，但未能打开自动合并（没有合并队列时须给出 --merge-method）: {err}",
+                        "{pushed}，{} 已开出，但未能打开自动合并（没有合并队列时须给出 --merge-method；GitHub 只经 GraphQL 打开自动合并）: {err}",
                         pr.url
                     ),
                 )
@@ -563,7 +581,8 @@ fn open_pull_request(
     })?;
     if let Some(reported) = report.pull_request.as_mut() {
         reported.auto_merge = Some(state.auto_merge);
-        reported.in_merge_queue = Some(state.in_merge_queue);
+        reported.in_merge_queue = state.in_merge_queue;
+        reported.merge_queue_unknown = state.merge_queue_unknown;
     }
     Ok(())
 }
@@ -1172,9 +1191,21 @@ impl GitHubRepo {
     pub fn slug(&self) -> String {
         format!("{}/{}/{}", self.host, self.owner, self.name)
     }
+
+    /// The REST path of the repository followed by `rest`.
+    fn endpoint(&self, rest: &str) -> String {
+        format!("repos/{}/{}{rest}", self.owner, self.name)
+    }
 }
 
 /// [`Forge`] through the GitHub CLI `gh`, with the login it already has.
+///
+/// The repository, its pull requests and their auto-merge are read and
+/// opened through the REST API (`gh api`), which works where GraphQL and
+/// the `gh pr` commands built on it are closed. Turning on auto-merge and
+/// reading the merge queue need GraphQL, which is the only API GitHub offers
+/// them through: without it, [`Forge::check_auto_merge`] fails before the
+/// push, and [`Forge::merge_state`] reports the merge queue as unknown.
 pub struct GhCli;
 
 impl GhCli {
@@ -1193,15 +1224,40 @@ impl GhCli {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let command = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
+        // `gh api` is named with its endpoint, other commands with their
+        // first two words.
+        let command = match args.first().map(String::as_str) {
+            Some("api") => args
+                .iter()
+                .find(|arg| *arg == "graphql" || arg.starts_with("repos/"))
+                .map_or_else(|| "api".to_owned(), |endpoint| format!("api {endpoint}")),
+            _ => args.iter().take(2).cloned().collect::<Vec<_>>().join(" "),
+        };
         Err(format!("gh {command} 失败: {}", stderr.trim()))
     }
 
+    /// The repository of a GitHub remote whose owner and name are safe in a
+    /// REST path.
     fn repo(remote_url: &str) -> Result<GitHubRepo, String> {
-        github_repo(remote_url).ok_or_else(|| {
-            format!("远端 {remote_url} 不是 GitHub 仓库；--via pr 只支持 GitHub，可改用 --via push")
-        })
+        github_repo(remote_url)
+            .filter(|repo| rest_name(&repo.owner) && rest_name(&repo.name))
+            .ok_or_else(|| {
+                format!(
+                    "远端 {remote_url} 不是 GitHub 仓库；--via pr 只支持 GitHub，可改用 --via push"
+                )
+            })
     }
+}
+
+/// Whether `part` can be an owner or a repository name on GitHub, and so
+/// one segment of a REST path that names nothing else.
+fn rest_name(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// The environment of every `gh` call: no prompts, and the host of the
@@ -1213,7 +1269,8 @@ pub fn gh_env(repo: &GitHubRepo) -> [(&'static str, String); 2] {
     ]
 }
 
-/// The `gh` arguments of each [`Forge`] operation.
+/// The `gh` arguments of each [`Forge`] operation. Every one names the host
+/// of the remote, through `--hostname` or `--repo`.
 pub mod gh_args {
     use super::{GitHubRepo, MergeMethod};
 
@@ -1221,29 +1278,34 @@ pub mod gh_args {
         args.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
-    pub fn auth_status(repo: &GitHubRepo) -> Vec<String> {
-        strings(&["auth", "status", "--hostname", &repo.host])
+    /// REST: the repository, with the permissions of the login.
+    pub fn repository(repo: &GitHubRepo) -> Vec<String> {
+        strings(&["api", "--hostname", &repo.host, &repo.endpoint("")])
     }
 
+    /// REST: the open pull requests from branch `head` of the repository
+    /// itself into `base`.
     pub fn list_open(repo: &GitHubRepo, base: &str, head: &str) -> Vec<String> {
         strings(&[
-            "pr",
-            "list",
-            "--repo",
-            &repo.slug(),
-            "--base",
-            base,
-            "--head",
-            head,
-            "--state",
-            "open",
-            "--json",
-            "number,url",
-            "--limit",
-            "10",
+            "api",
+            "--hostname",
+            &repo.host,
+            "--method",
+            "GET",
+            &repo.endpoint("/pulls"),
+            "-f",
+            "state=open",
+            "-f",
+            &format!("base={base}"),
+            "-f",
+            &format!("head={}:{head}", repo.owner),
+            "-f",
+            "per_page=10",
         ])
     }
 
+    /// REST: open a pull request from branch `head` into `base`. `-f` sends
+    /// every value as a string, as written.
     pub fn create(
         repo: &GitHubRepo,
         base: &str,
@@ -1252,21 +1314,35 @@ pub mod gh_args {
         body: &str,
     ) -> Vec<String> {
         strings(&[
-            "pr",
-            "create",
-            "--repo",
-            &repo.slug(),
-            "--base",
-            base,
-            "--head",
-            head,
-            "--title",
-            title,
-            "--body",
-            body,
+            "api",
+            "--hostname",
+            &repo.host,
+            "--method",
+            "POST",
+            &repo.endpoint("/pulls"),
+            "-f",
+            &format!("title={title}"),
+            "-f",
+            &format!("body={body}"),
+            "-f",
+            &format!("head={head}"),
+            "-f",
+            &format!("base={base}"),
         ])
     }
 
+    /// REST: one pull request, with its auto-merge.
+    pub fn pull(repo: &GitHubRepo, number: u64) -> Vec<String> {
+        strings(&[
+            "api",
+            "--hostname",
+            &repo.host,
+            &repo.endpoint(&format!("/pulls/{number}")),
+        ])
+    }
+
+    /// GraphQL (`gh pr merge` uses it): turn on auto-merge while the head is
+    /// `head_oid`.
     pub fn enable_auto_merge(
         repo: &GitHubRepo,
         number: u64,
@@ -1292,8 +1368,29 @@ pub mod gh_args {
         args
     }
 
+    pub const GRAPHQL_PROBE_QUERY: &str =
+        "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }";
+
+    /// GraphQL: whether the login can reach the repository through GraphQL,
+    /// which turning on auto-merge needs.
+    pub fn graphql_probe(repo: &GitHubRepo) -> Vec<String> {
+        strings(&[
+            "api",
+            "graphql",
+            "--hostname",
+            &repo.host,
+            "-f",
+            &format!("query={GRAPHQL_PROBE_QUERY}"),
+            "-f",
+            &format!("owner={}", repo.owner),
+            "-f",
+            &format!("name={}", repo.name),
+        ])
+    }
+
     pub const MERGE_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { isInMergeQueue autoMergeRequest { enabledAt } } } }";
 
+    /// GraphQL: the auto-merge and merge queue of a pull request.
     pub fn merge_state(repo: &GitHubRepo, number: u64) -> Vec<String> {
         strings(&[
             "api",
@@ -1312,12 +1409,106 @@ pub mod gh_args {
     }
 }
 
+/// A pull request as the REST API answers it.
+#[derive(Deserialize)]
+struct RestPull {
+    number: u64,
+    html_url: String,
+}
+
+impl From<RestPull> for PullRequest {
+    fn from(pull: RestPull) -> Self {
+        Self {
+            number: pull.number,
+            url: pull.html_url,
+        }
+    }
+}
+
+/// Check the REST answer for the repository of `repo` before anything is
+/// pushed: it is the repository the remote names, and the login may push
+/// to it where GitHub says so.
+fn check_repository(repo: &GitHubRepo, out: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Permissions {
+        push: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    struct Repository {
+        full_name: String,
+        permissions: Option<Permissions>,
+    }
+    let found: Repository = serde_json::from_str(out)
+        .map_err(|err| format!("无法解析 {} 的 REST 回应: {err}", repo.slug()))?;
+    // A renamed or moved repository answers under its new name, which the
+    // lookup of pull requests by `<owner>:<branch>` needs.
+    let named = format!("{}/{}", repo.owner, repo.name);
+    if !found.full_name.eq_ignore_ascii_case(&named) {
+        return Err(format!(
+            "远端 {} 在 GitHub 上现为 {}；请先把远端改为它现在的地址",
+            repo.slug(),
+            found.full_name
+        ));
+    }
+    if found.permissions.and_then(|p| p.push) == Some(false) {
+        return Err(format!(
+            "当前登录没有 {} 的推送权限；--via pr 不支持从 fork 发布",
+            repo.slug()
+        ));
+    }
+    Ok(())
+}
+
+/// The merge state in a GraphQL answer to [`gh_args::MERGE_STATE_QUERY`].
+/// Fails when the answer does not say whether auto-merge is on.
+fn graphql_merge_state(out: &str) -> Result<MergeState, String> {
+    let value: Value =
+        serde_json::from_str(out).map_err(|err| format!("无法解析 PR 合并状态: {err}"))?;
+    let pr = value
+        .pointer("/data/repository/pullRequest")
+        .filter(|pr| pr.is_object())
+        .ok_or_else(|| format!("PR 合并状态的回应中没有该 PR: {out}"))?;
+    let auto_merge = pr
+        .get("autoMergeRequest")
+        .ok_or_else(|| format!("PR 合并状态的回应中没有 autoMergeRequest: {out}"))?;
+    let in_merge_queue = pr.get("isInMergeQueue").and_then(Value::as_bool);
+    Ok(MergeState {
+        auto_merge: !auto_merge.is_null(),
+        in_merge_queue,
+        merge_queue_unknown: in_merge_queue
+            .is_none()
+            .then(|| "GraphQL 回应中没有 isInMergeQueue".to_owned()),
+    })
+}
+
+/// Whether auto-merge is on, in a REST answer for one pull request.
+fn rest_auto_merge(out: &str) -> Result<bool, String> {
+    let value: Value =
+        serde_json::from_str(out).map_err(|err| format!("无法解析 PR 的 REST 回应: {err}"))?;
+    value
+        .get("auto_merge")
+        .map(|auto_merge| !auto_merge.is_null())
+        .ok_or_else(|| "PR 的 REST 回应中没有 auto_merge".to_owned())
+}
+
 impl Forge for GhCli {
     fn check(&mut self, remote_url: &str) -> Result<(), String> {
         let repo = Self::repo(remote_url)?;
-        Self::run(&repo, &gh_args::auth_status(&repo))
+        let out = Self::run(&repo, &gh_args::repository(&repo))
+            .map_err(|err| format!("gh 无法经 REST API 读取 {}: {err}", repo.slug()))?;
+        check_repository(&repo, &out)
+    }
+
+    fn check_auto_merge(&mut self, remote_url: &str) -> Result<(), String> {
+        let repo = Self::repo(remote_url)?;
+        Self::run(&repo, &gh_args::graphql_probe(&repo))
             .map(drop)
-            .map_err(|err| format!("gh 未登录 {}: {err}", repo.host))
+            .map_err(|err| {
+                format!(
+                    "--auto-merge 需要 {} 的 GraphQL API，它不可用，未推送任何内容；GitHub 只经 GraphQL 打开自动合并，请在能用 GraphQL 的环境中发布，或去掉 --auto-merge: {err}",
+                    repo.host
+                )
+            })
     }
 
     fn find_open(
@@ -1328,9 +1519,9 @@ impl Forge for GhCli {
     ) -> Result<Option<PullRequest>, String> {
         let repo = Self::repo(remote_url)?;
         let out = Self::run(&repo, &gh_args::list_open(&repo, base, head))?;
-        let found: Vec<PullRequest> = serde_json::from_str(&out)
-            .map_err(|err| format!("无法解析 gh pr list 的输出: {err}"))?;
-        Ok(found.into_iter().next())
+        let found: Vec<RestPull> =
+            serde_json::from_str(&out).map_err(|err| format!("无法解析打开的 PR 列表: {err}"))?;
+        Ok(found.into_iter().next().map(PullRequest::from))
     }
 
     fn create(
@@ -1343,18 +1534,9 @@ impl Forge for GhCli {
     ) -> Result<PullRequest, String> {
         let repo = Self::repo(remote_url)?;
         let out = Self::run(&repo, &gh_args::create(&repo, base, head, title, body))?;
-        let url = out
-            .lines()
-            .map(str::trim)
-            .rfind(|line| line.starts_with("http"))
-            .ok_or_else(|| format!("gh pr create 没有输出 PR 地址: {out}"))?
-            .to_owned();
-        let number = url
-            .rsplit('/')
-            .next()
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(|| format!("无法从 {url} 读出 PR 编号"))?;
-        Ok(PullRequest { number, url })
+        let created: RestPull =
+            serde_json::from_str(&out).map_err(|err| format!("无法解析开出的 PR: {err}: {out}"))?;
+        Ok(created.into())
     }
 
     fn enable_auto_merge(
@@ -1372,21 +1554,23 @@ impl Forge for GhCli {
         .map(drop)
     }
 
+    /// Through GraphQL; where that fails, auto-merge through REST and the
+    /// merge queue as unknown, with the reason.
     fn merge_state(&mut self, remote_url: &str, pr: &PullRequest) -> Result<MergeState, String> {
         let repo = Self::repo(remote_url)?;
-        let out = Self::run(&repo, &gh_args::merge_state(&repo, pr.number))?;
-        let value: Value =
-            serde_json::from_str(&out).map_err(|err| format!("无法解析 PR 合并状态: {err}"))?;
-        let pr = value
-            .pointer("/data/repository/pullRequest")
-            .filter(|pr| pr.is_object())
-            .ok_or_else(|| format!("PR 合并状态的回应中没有该 PR: {out}"))?;
+        let graphql = Self::run(&repo, &gh_args::merge_state(&repo, pr.number))
+            .and_then(|out| graphql_merge_state(&out));
+        let graphql = match graphql {
+            Ok(state) => return Ok(state),
+            Err(err) => err,
+        };
+        let auto_merge = Self::run(&repo, &gh_args::pull(&repo, pr.number))
+            .and_then(|out| rest_auto_merge(&out))
+            .map_err(|rest| format!("GraphQL: {graphql}；REST: {rest}"))?;
         Ok(MergeState {
-            auto_merge: pr.get("autoMergeRequest").is_some_and(|req| !req.is_null()),
-            in_merge_queue: pr
-                .get("isInMergeQueue")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            auto_merge,
+            in_merge_queue: None,
+            merge_queue_unknown: Some(graphql),
         })
     }
 }
@@ -1425,7 +1609,10 @@ pub fn github_repo(url: &str) -> Option<GitHubRepo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GitHubRepo, MergeMethod, gh_args, gh_env, github_repo};
+    use super::{
+        GhCli, GitHubRepo, MergeMethod, check_repository, gh_args, gh_env, github_repo,
+        graphql_merge_state, rest_auto_merge,
+    };
 
     fn repo(host: &str, owner: &str, name: &str) -> GitHubRepo {
         GitHubRepo {
@@ -1464,6 +1651,25 @@ mod tests {
         }
     }
 
+    /// An owner or name that could change the REST path is not a GitHub
+    /// repository to `gh`.
+    #[test]
+    fn rest_paths_name_only_the_repository() {
+        assert!(GhCli::repo("git@github.com:illusion-tech/laneflow-agent-runs.git").is_ok());
+        assert!(GhCli::repo("https://github.com/o/a.b_c-d").is_ok());
+        for url in [
+            "https://github.com/o/..",
+            "https://github.com/o/.",
+            "https://github.com/o/data?per_page=1",
+            "https://github.com/o/data#x",
+            "https://github.com/o%2Fx/data",
+            "https://github.com/o/da ta",
+        ] {
+            let err = GhCli::repo(url).unwrap_err();
+            assert!(err.contains("不是 GitHub 仓库"), "{url}: {err}");
+        }
+    }
+
     /// Every `gh` call names the host of the remote, so a `GH_HOST` of
     /// another host in the user's environment cannot redirect it.
     #[test]
@@ -1482,11 +1688,12 @@ mod tests {
             at("--repo").as_deref() == Some("github.com/illusion-tech/data")
                 || at("--hostname").as_deref() == Some("github.com")
         };
-        assert!(names_host(gh_args::auth_status(&data)));
+        assert!(names_host(gh_args::repository(&data)));
         assert!(names_host(gh_args::list_open(&data, "main", "art/x")));
         assert!(names_host(gh_args::create(
             &data, "main", "art/x", "title", "body"
         )));
+        assert!(names_host(gh_args::pull(&data, 7)));
         let merge = gh_args::enable_auto_merge(&data, 7, "abc", Some(MergeMethod::Rebase));
         assert!(merge.ends_with(&[
             "--match-head-commit".to_owned(),
@@ -1494,9 +1701,126 @@ mod tests {
             "--rebase".to_owned()
         ]));
         assert!(names_host(merge));
+        let probe = gh_args::graphql_probe(&data);
+        assert!(probe.contains(&"owner=illusion-tech".to_owned()));
+        assert!(names_host(probe));
         let state = gh_args::merge_state(&data, 7);
         assert!(state.contains(&"owner=illusion-tech".to_owned()));
         assert!(state.contains(&"number=7".to_owned()));
         assert!(names_host(state));
+    }
+
+    /// The pull request calls are plain REST requests: no `gh pr` command
+    /// and no GraphQL, which an environment may close while REST is open.
+    #[test]
+    fn pull_requests_are_found_and_opened_through_rest() {
+        let data = repo("github.com", "illusion-tech", "data");
+        let rest = [
+            gh_args::repository(&data),
+            gh_args::list_open(&data, "main", "art/demo/task-1"),
+            gh_args::create(&data, "main", "art/demo/task-1", "t", "b"),
+            gh_args::pull(&data, 7),
+        ];
+        for args in &rest {
+            assert_eq!(args[0], "api", "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "graphql"), "{args:?}");
+            // `-F` would read `@file` values and convert types.
+            assert!(!args.iter().any(|arg| arg == "-F"), "{args:?}");
+        }
+        assert!(rest[0].ends_with(&["repos/illusion-tech/data".to_owned()]));
+        let list = &rest[1];
+        let after = |args: &[String], flag: &str| {
+            args.iter()
+                .position(|arg| arg == flag)
+                .map(|i| args[i + 1].clone())
+        };
+        // With fields and no method, `gh api` would POST.
+        assert_eq!(after(list, "--method").as_deref(), Some("GET"));
+        assert!(list.contains(&"repos/illusion-tech/data/pulls".to_owned()));
+        for field in [
+            "state=open",
+            "base=main",
+            "head=illusion-tech:art/demo/task-1",
+        ] {
+            assert!(list.contains(&field.to_owned()), "{list:?}");
+        }
+        let create = &rest[2];
+        assert_eq!(after(create, "--method").as_deref(), Some("POST"));
+        for field in ["title=t", "body=b", "head=art/demo/task-1", "base=main"] {
+            assert!(create.contains(&field.to_owned()), "{create:?}");
+        }
+        assert!(rest[3].ends_with(&["repos/illusion-tech/data/pulls/7".to_owned()]));
+    }
+
+    #[test]
+    fn the_repository_check_reads_its_name_and_push_access() {
+        let data = repo("github.com", "illusion-tech", "data");
+        for ok in [
+            r#"{"full_name":"illusion-tech/data","permissions":{"push":true}}"#,
+            r#"{"full_name":"Illusion-Tech/Data","permissions":{"push":true}}"#,
+            // Without permissions in the answer the push decides.
+            r#"{"full_name":"illusion-tech/data"}"#,
+            r#"{"full_name":"illusion-tech/data","permissions":{}}"#,
+        ] {
+            assert_eq!(check_repository(&data, ok), Ok(()), "{ok}");
+        }
+        let denied = check_repository(
+            &data,
+            r#"{"full_name":"illusion-tech/data","permissions":{"push":false}}"#,
+        )
+        .unwrap_err();
+        assert!(denied.contains("推送权限"), "{denied}");
+        let moved = check_repository(&data, r#"{"full_name":"other/data"}"#).unwrap_err();
+        assert!(moved.contains("other/data"), "{moved}");
+        assert!(check_repository(&data, "{}").is_err());
+        assert!(check_repository(&data, "not json").is_err());
+    }
+
+    /// The merge queue is `None`, never `false`, when the answer does not
+    /// say; auto-merge is read from either API.
+    #[test]
+    fn merge_states_never_guess_the_merge_queue() {
+        let state = graphql_merge_state(
+            r#"{"data":{"repository":{"pullRequest":{"isInMergeQueue":true,"autoMergeRequest":null}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                state.auto_merge,
+                state.in_merge_queue,
+                state.merge_queue_unknown
+            ),
+            (false, Some(true), None)
+        );
+        let state = graphql_merge_state(
+            r#"{"data":{"repository":{"pullRequest":{"isInMergeQueue":false,"autoMergeRequest":{"enabledAt":"x"}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (state.auto_merge, state.in_merge_queue),
+            (true, Some(false))
+        );
+        let state = graphql_merge_state(
+            r#"{"data":{"repository":{"pullRequest":{"autoMergeRequest":null}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(state.in_merge_queue, None);
+        assert!(state.merge_queue_unknown.is_some());
+        for unusable in [
+            r#"{"data":{"repository":{"pullRequest":null}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"isInMergeQueue":false}}}}"#,
+            "not json",
+        ] {
+            assert!(graphql_merge_state(unusable).is_err(), "{unusable}");
+        }
+        assert_eq!(
+            rest_auto_merge(r#"{"number":7,"auto_merge":null}"#),
+            Ok(false)
+        );
+        assert_eq!(
+            rest_auto_merge(r#"{"number":7,"auto_merge":{"merge_method":"rebase"}}"#),
+            Ok(true)
+        );
+        assert!(rest_auto_merge(r#"{"number":7}"#).is_err());
     }
 }
