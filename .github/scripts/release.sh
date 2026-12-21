@@ -42,6 +42,27 @@ release_archives() {
   done < <(release_targets)
 }
 
+# 打印 CHANGELOG.md 中 `## <版本>` 一节，标题各升一级；没有这一节时不打印。
+# GitHub 在 Release 中把段落里的每个换行都显示为强制换行，在仓库的 .md 文件中
+# 则当作空格，所以把段落与列表项的折行接成一行。代码块、标题、表格、引用、列表
+# 的分项与显式的强制换行（行尾两个空格或反斜杠）保持原样。
+release_notes() {
+  tr -d '\r' < CHANGELOG.md \
+    | awk -v head="## $VERSION" '
+      function flush() { if (have) print buf; have = 0; buf = "" }
+      !found || done { if ($0 == head) found = 1; next }
+      /^[ \t]*(```|~~~)/ { flush(); print; code = !code; next }
+      code { print; next }
+      /^## / { done = 1; next }
+      /^#+[ \t]/ { flush(); sub(/^###/, "##"); print; next }
+      /^[ \t]*$/ || /^[ \t]*[|>]/ { flush(); print; next }
+      /^[ \t]*([-*+]|[0-9]+[.)])[ \t]/ { flush() }
+      { if (have) sub(/^[ \t]+/, ""); buf = have ? buf " " $0 : $0; have = 1 }
+      /(  |\\)$/ { flush() }
+      END { flush() }
+    '
+}
+
 # 打包并编译两个 crate，核对将要上传的内容：只含 Git 跟踪的文件与 Cargo 生成的
 # 文件，大小在 crates.io 的上限之内。Cargo 读不了 SHA-256 格式的 Git 仓库，会
 # 收入目录里的所有文件，不看 .gitignore，也不检查未提交的改动，只有 Cargo.toml
