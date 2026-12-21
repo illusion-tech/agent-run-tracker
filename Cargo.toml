@@ -26,7 +26,9 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["ai-agent", "telemetry", "coding-agent", "git", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["/tests/"]
+# Cargo cannot read this SHA-256 repository. It ignores .gitignore and packages
+# every file it finds, including the artifacts of the release workflow.
+exclude = ["/built/", "/dist/", "/tests/"]
 
 [[bin]]
 name = "art"
