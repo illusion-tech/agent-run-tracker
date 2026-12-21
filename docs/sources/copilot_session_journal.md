@@ -1,136 +1,119 @@
 # `copilot_session_journal` (`src/adapters/copilot_session.rs`, `adapter_version = "copilot-session-0.1"`)
 
-Reader for a persisted Copilot `events.jsonl`.
+Reads the journal that GitHub Copilot persists for a session, `events.jsonl`,
+and checks it against the records that [`copilot_otel`](copilot_otel.md)
+imported. It writes no record, so it adds no request, usage or claim.
 
 ```sh
 art --json ingest inspect copilot-session --file <events.jsonl>
-
 art --json ingest copilot-session --file <events.jsonl> --run <RUN_ID>
 ```
 
-The probe reads only structured metadata needed to validate identity and
-accounting:
+## Input
 
-- `session.start` version and journal container;
-- `session.usage_record.accounting.sourceSessionId`, `sequence` and `usageId`;
-- assistant `apiCallId` correlation;
-- `session.usage_checkpoint`;
-- `session.shutdown.usageAccountingWatermarks`.
+The caller names one journal file, such as
+`~/.copilot/session-state/<session-id>/events.jsonl`. The reader never searches
+the `session-state` directory and never infers a Run or a work item from a path
+or from the active session.
 
-Prompt, transformed prompt, assistant content, tool requests, system messages,
-paths and arbitrary event payloads are not included in diagnostics.
-
-For Copilot CLI 1.0.125, the real-sample and sanitized fixture both show the
-same identifier across OTel `gen_ai.response.id`, journal accounting `usageId`
-and assistant `apiCallId`. This is generation evidence, not a permission to use
-message/event ID as a call identity in another generation.
-
-Inspect is read-only. The ingest command is reconciliation-only: it requires an
-existing Run, loads public Copilot facts from that Run and the other Run files of
-the same source anchor, verifies an OTel primary, and rejects a journal call that
-the primary cannot account for. It does not write a request, alias, field
-refinement, usage delta or claim.
-
-## Input boundary
-
-The reader accepts one session event file the user chose explicitly, such as
-`~/.copilot/session-state/<session-id>/events.jsonl`. It never scans the
-`session-state` root and picks a session, never guesses a work item from a
-directory name, never infers a Run from an active session, and never reads a
-session the user did not authorize.
-
-It also separates three concepts that are easy to conflate: the **source
-session** that produced the call or usage and decides the anchor, the
-**evidence container** that the reader happened to read, and the **parent
-invocation** that owns forwarded child evidence. A forwarded subagent record is
-keyed by the child session, never by the parent container. While Phase 0 cannot
-prove the forwarding combination, that pairing stays inspect/pending and is
-never accounted.
+A journal is a container of evidence. The session that made a call is the
+`sourceSessionId` of its usage record, and the source anchor is the digest of
+that ID. A subagent's record that was forwarded into its parent's journal
+therefore belongs to the subagent's session. `source_session_mismatches` counts
+usage records whose session is not the one that `session.start` names. A
+mismatch is not an error.
 
 ## Events read
 
-| Event | Use |
+| Event | What is read |
 | --- | --- |
-| `session.start` / `session.resume` | runtime, session and model evidence |
-| `assistant.turn_start` / `turn_end` | turn lifecycle and call correlation; not a request count |
-| `assistant.message` | message ID, tool requests, optional output tokens |
-| `tool.execution_complete` | tool call ID and terminal state |
-| `session.usage_record` | per-call tokens and accounting identity |
-| `session.compaction_complete` | compaction request usage |
-| `subagent.started` / `completed` | subagent hierarchy |
-| `session.usage_checkpoint` | cumulative accounting checkpoint |
-| `session.shutdown` | session, model and agent totals |
-| `session.task_complete` | best-effort task diagnostic |
+| `session.start` | `data.sessionId`, the container |
+| `session.usage_record` | The [accounting record](#usage-records) of one call |
+| `assistant.message` | `data.apiCallId`, `data.chunkIndex` and `data.chunkCount` |
+| `subagent.*` | `data.agentId` and `data.agentName`, to count distinct agents |
+| `session.usage_checkpoint` | Counted |
+| `session.shutdown` | Counted, with the number of keys in `data.usageAccountingWatermarks` |
+| Names that contain `abort` or `cancel`, `resume` or `fork`, `compact` or `rewind` | Counted as `aborted_events`, `resumed_events` and `compaction_events` |
 
-A `turn_start` or `turn_end` is lifecycle evidence and never a request.
-`assistant.message` is a chunk, never a call. `session.usage_checkpoint` and
-`session.shutdown` are aggregates and never a per-call delta.
+An event with a top-level `occurredAt` was copied from another session and is
+counted in `forwarded_events`. All other content, such as prompts, messages,
+tool requests, system messages and paths, reaches no diagnostic.
 
-## `session.usage_record`
+Only a usage record stands for a call. A turn event is lifecycle evidence, an
+`assistant.message` can be one of several chunks of a call, and a checkpoint or
+a shutdown holds session totals.
 
-The current runtime persists a per-call usage record. Once a journal generation
-is proven by a fixture, `usage.accounting.usageId` becomes the accounting
-identity, but only together with its namespace and source session scope:
+## Usage records
 
-```text
-usage.accounting.sourceSessionId
-usage.accounting.sequence
-usage.apiCallId
-```
+Each `session.usage_record` must state the first three fields, or the file is
+refused.
 
-An `assistant.message` joins the record only when the generation proves
-`apiCallId` is the same identity; two nearby timestamps or token tuples never
-create a join.
-
-The adapter contract states the minimum supported version, the required and
-optional fields, that the same usage ID with different content fails, how a
-sequence gap is explained, how an interrupted call declares coverage, how the
-source session maps to the evidence container, and how a failed call with
-dispatch evidence but no usage counts as one request.
-
-## Identifier roles
-
-There is no semantic-free "preferred ID" list. Each identifier has one role:
-
-| Evidence | Role |
+| Field under `data` | Use |
 | --- | --- |
-| `accounting.sourceSessionId + usageId` | verified accounting identity for a journal generation |
-| verified `apiCallId` | strong call ID across message chunks and call evidence |
-| `traceId + spanId` | OTel span observation; a call key only while OTel is the primary |
-| `logicalRequestId + attemptIndex/retryIndex` | retry and attempt grouping, not automatically a billed call |
-| `interactionId` | interaction grouping, validation only |
-| `messageId` / event ID | message or event identity, never an API call by itself |
-| provider response ID | a call alias only after the generation verifies it |
+| `usage.accounting.sourceSessionId` | The session of the call |
+| `usage.accounting.usageId` | The identity of the call in that session |
+| `usage.accounting.sequence` | Its position; the values of a session must run from 1 without a gap |
+| `apiCallIdFromUsageId` | Must be `true`: the journal states that `usageId` is the API call ID |
+| `usage.inputTokens`, `usage.outputTokens`, `usage.cacheReadTokens`, `usage.cacheWriteTokens`, `usage.reasoningTokens` | Compared with the imported request |
 
-One interaction can hold several calls and one call can hold several assistant
-message chunks, so neither an interaction ID nor a message ID generates a
-request on its own. A proven API call attempt still counts as one request when
-its usage is missing, with the usage fields unknown or lower bound.
+In Copilot CLI 1.0.125 the same identifier appears as `gen_ai.response.id` in
+the OTel file, as `usageId` in the journal and as `apiCallId` in the assistant
+message. The check rests on this identity. A message ID, an event ID, an
+interaction ID, a timestamp or equal token counts never match a call.
 
-Tool identity prefers a verified `toolCallId`. An event ID is a source-local
-fallback only when the source generation proves it names exactly one tool
-execution; it never carries a cross-channel alias. Every public
-`ingest_event_id` is produced through `RecordKey`, never formatted by hand in an
-adapter.
+## Reconciliation
 
-## Coverage
+`art ingest copilot-session` works in this order:
 
-| Situation | Handling |
+1. It reads the target Run and every record of the same session in the data
+   repository.
+2. It requires that OTel is registered as the meter of the session.
+3. It finds the imported request of each journal call by its response ID.
+4. It compares the five token fields. A field that only one side states is not a
+   conflict.
+
+The result has `events_written: 0` and the object `reconciliation`:
+
+| Field | Meaning |
 | --- | --- |
-| `turn_start` without usage | `missing_usage` |
-| a model call killed or crashed mid-flight | `interrupted_usage` |
-| an active session without shutdown | not every selected unit is incomplete; never `--finalize` a whole active source, judge coverage per selected unit |
-| only a cumulative checkpoint | `session_total_only` |
-| a shared session that started mid-Run | `uncertain_run_boundary` |
-| a tool with start but no completion | pending; after finalize, `unknown` or a declared gap |
-| an unrecognized runtime generation | refusal or explicit `unknown` |
+| `source_anchor` | The anchor of the session |
+| `journal_calls`, `matched_primary_calls` | Journal calls, all of which matched |
+| `primary_calls_without_usage` | Imported requests without a usage record in the journal |
 
-Session totals never back-derive one Run's usage unless the Run boundary matches
-the session start and shutdown exactly.
+Success shows that the imported records hold every call of this journal and
+contradict none of its token counts. It does not remove
+`otel_delivery_unconfirmed` from the records, and the journal cannot add a call
+that the OTel file misses.
 
-## Terminal state
+| Code | Cause |
+| --- | --- |
+| `invalid_copilot_session_json` | A line is not JSON |
+| `copilot_missing_usage_record` | The journal has no usage record |
+| `copilot_multiple_source_sessions` | The usage records name several sessions |
+| `copilot_usage_sequence_gap` | `sequence` has a gap |
+| `copilot_unverified_usage_identity` | A record does not state `apiCallIdFromUsageId: true` |
+| `copilot_primary_missing` | The session has no imported OTel records |
+| `copilot_primary_conflict` | The data repository holds different registrations of the session |
+| `copilot_secondary_primary_mismatch` | The registered meter is not OTel |
+| `copilot_secondary_unmatched_call` | A journal call has no imported request |
+| `copilot_reconciliation_field_conflict` | Both sides state a token field with different values |
 
-Structured terminal evidence decides the state: a usage record or an assistant
-final completion, a completed tool execution, a structured abort or cancel, or
-a session error context. A free-form error message, summary or `task_complete`
-text never decides a state on its own.
+## Inspect
+
+`art ingest inspect copilot-session` needs no Run and compares nothing. It
+reports the counts of the file in the object `phase0_copilot_session`. The
+fields that decide whether the file can be reconciled are:
+
+| Field | Requirement |
+| --- | --- |
+| `usage_records` | At least 1 |
+| `source_sessions` | 1 |
+| `usage_sequences_complete` | `true` |
+
+Inspect does not report whether every record states
+`apiCallIdFromUsageId: true`.
+
+`matched_api_call_ids`, `unmatched_usage_ids` and `unmatched_api_call_ids`
+compare the usage records with the assistant messages of the same file. They
+decide nothing. `chunked_messages`, `api_calls_with_multiple_messages` and
+`max_messages_per_api_call` show how messages split over calls.

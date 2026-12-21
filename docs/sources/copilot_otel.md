@@ -1,376 +1,318 @@
 # `copilot_otel` (`src/adapters/copilot_otel.rs`, `adapter_version = "copilot-otel-0.1"`)
 
-Reader for the flattened JSON-lines file emitted by
-GitHub Copilot's local OpenTelemetry file exporter. It targets the CLI 1.0.125
-generation and the App generation (Copilot App 2.103.3, runtime 1.0.126-4),
-which write the same flattened `span` and `metric` shape.
+Reads the JSON-lines file that the local OpenTelemetry file exporter of GitHub
+Copilot writes, one flattened `span` or `metric` object per line. It is the only
+Copilot source that writes requests and tool calls. The
+[session journal](copilot_session_journal.md) only checks what this source
+wrote.
 
 ```sh
 art --json ingest inspect copilot-otel --file <copilot-otel.jsonl>
-
-art --json ingest copilot-otel --file <copilot-otel.jsonl> --run <RUN_ID>
-
 art --json ingest copilot-otel --file <copilot-otel.jsonl> --run <RUN_ID> --session <SESSION_ID>
 ```
 
-`--session` selects one `gen_ai.conversation.id` from a file that holds
-several sessions. The App writes one append-only OTel file across its
-lifetime, so it accumulates sessions; the reader still registers exactly one
-source session per import. Without `--session` a multi-session file is
-rejected, and spans of other sessions are dropped rather than merged.
+## Capture
 
-`art ingest inspect copilot-otel` takes no `--session`. Its statistics describe
-the whole file it read, so on a multi-session App file they are not the
-preview of the session that a later `--session` import accounts. Use the
-unscoped probe to observe the file, and select the session at import time.
-
-The probe accepts mixed `span` and `metric` records with the default
-`service.name = github-copilot` and instrumentation scope `github.copilot`.
-Foreign products and other signal types are counted and ignored.
-
-For `chat` spans it verifies presence of:
-
-- source conversation ID;
-- trace/span identity;
-- `gen_ai.response.id`;
-- interaction and service-request correlation;
-- requested/resolved model presence without echoing either free-form value;
-- input, output, cache and reasoning token fields;
-- end time, finish reason, status and error/cancel evidence.
-
-For `execute_tool` spans, explicit ingest requires
-`gen_ai.tool.call.id`. `github.copilot.model_call.span_id` and
-`github.copilot.model_call.response_id`, when present, must name the same
-canonical request; a tool's parent span alone never creates that relation.
-Tool terminal state is operation-specific: end time plus `process.exit.code`,
-structured error/cancel evidence or tool span status is evaluated without
-requiring a model finish reason. A span that ends without any of that evidence
-is `unknown` and reported in `unknown_spans`, never in `error_spans`: the App
-writes `status.code = UNSET` for successful non-shell tools such as `grep`,
-`view` and `task_complete`, which carry no `process.exit.code`.
-
-The App generation (Copilot App 2.103.3, runtime 1.0.126-4) writes the same
-flattened JSONL to one append-only file that accumulates across sessions and
-carries several `service.instance.id` values. Its root `invoke_agent` span is
-exported only when the invocation ends, so a file captured mid-session holds
-`chat` and `execute_tool` spans whose trace has no root yet. Those calls and
-tools stay pending, `first_pending_offset` stops the cursor at the first such
-span, and the completed invocations of the same file still import.
-
-A subagent invocation is a separate trace whose `invoke_agent` span carries
-`gen_ai.agent.name` (for example `explore`) and no
-`gen_ai.agent.invocation.root` attribute, with `parentSpanId` pointing at the
-parent session's `execute_tool task` span. The App emits no `gen_ai.agent.id`
-and no agent instance ID, so `agent_definitions` registers the name and
-`agent_instances` stays empty. The parent `execute_tool task` span also carries
-`gen_ai.transfer.target.name` and `gen_ai.transfer.mode`.
-
-The output is a sanitized cardinality report. Raw IDs, prompt/response content,
-tool arguments/results, paths and raw attribute maps are not printed. Content
-attributes are counted so a capture-enabled file is visible as a policy
-violation candidate.
-
-Inspect remains read-only. Explicit ingest accepts one complete source session,
-requires `--run`, rejects content capture, writes the session's OTel primary
-registration atomically, and claims one root `invoke_agent` unit per trace.
-`chat` spans become immutable canonical requests. Journal data remains
-reconciliation-only. Phase 0's sanitized 1.0.125 fixture is under
-`tests/fixtures/copilot-cli-1.0.125/`.
-
-## Recognition
-
-A record is a Copilot OTel record when its resource or instrumentation scope
-names GitHub Copilot (`service.name = github-copilot`,
-`instrumentationScope.name = github.copilot`). Other products and other signal
-types are counted as foreign and ignored, never parsed as Copilot.
-
-An operation is supported when `gen_ai.operation.name` is `invoke_agent`,
-`plan`, `chat` or `execute_tool`; anything else is diagnostic only and never
-becomes a request or a tool. A request span must carry a conversation ID and a
-reproducible span ID, response ID or other stable API-call ID.
-
-## Span hierarchy
-
-```text
-invoke_agent
-  ├── chat
-  ├── execute_tool
-  ├── chat
-  └── invoke_agent [subagent]
-        ├── chat
-        └── execute_tool
-```
-
-`invoke_agent` establishes the task/user invocation boundary and the main-agent
-to subagent relation; it is never written as a per-call fact. `chat` is one
-model API call and the source of request facts. `execute_tool` is one tool
-execution and the source of tool facts.
-
-## Request field mapping
-
-| OTel evidence | ART field | Rule |
-| --- | --- | --- |
-| `gen_ai.conversation.id` | `source_anchor` | private correlation; hashed before publication |
-| `gen_ai.response.id` / verified `apiCallId` | canonical call alias | strong ID only after the generation proves it is per-call |
-| `traceId + spanId` | OTel observation ID | call-key fallback for an OTel primary; names that span only |
-| `gen_ai.request.model` | requested model | kept apart from the resolved model |
-| `gen_ai.response.model` | resolved model | the actual-model projection prefers it |
-| `gen_ai.usage.input_tokens` | `input_tokens` | Copilot input includes cache |
-| `gen_ai.usage.cache_read.input_tokens` | `cache_read_input_tokens` | subset of input |
-| `gen_ai.usage.cache_write.input_tokens` | `cache_write_input_tokens` | subset of input |
-| `gen_ai.usage.output_tokens` | `output_tokens` | includes reasoning |
-| `gen_ai.usage.reasoning.output_tokens` | `reasoning_output_tokens` | subset of output |
-| span start/end | started/ended/latency | never receiver arrival time |
-| `github.copilot.interaction_id` | private grouping evidence | never a call identity on its own |
-| `github.copilot.turn_id` | private correlation | the raw value is not published |
-| `github.copilot.request.type=compaction` | request | a real model call, never skipped |
-| span status / `error.type` / finish evidence | status | see the terminal state table |
-| `gen_ai.agent.id` | agent definition evidence | never an instance ID |
-
-Token semantics are `Input::Subsets`: cache read/write and reasoning are
-subsets, never extra terms, so they are not added to a total. `uncached_input_tokens`
-is saved only when upstream reports it directly, never derived as
-`input - cache`.
-
-The counted unit is the API call attempt that the generation proves by trace,
-dispatch or accounting evidence. A logical request, a turn and an assistant
-message never increase the request count, and one call split across message
-chunks still counts once.
-
-## Tool field mapping
-
-| OTel evidence | ART field |
-| --- | --- |
-| `gen_ai.tool.call.id` | `tool_call_id` / native ID |
-| `gen_ai.tool.name` | `tool_name` |
-| `gen_ai.tool.type` | `tool_category` |
-| span start/end | tool timing |
-| span status / `error.type` | succeeded / failed / unknown |
-| parent span | invocation hierarchy only |
-
-A parent span proves hierarchy, never that a tool belongs to one particular
-`chat`. Tool-to-request association comes from an explicit `toolCallId`, the
-assistant `toolRequests`, an API association or verified journal evidence.
-
-These attributes are content and are never read:
-
-```text
-gen_ai.input.messages
-gen_ai.output.messages
-gen_ai.system_instructions
-gen_ai.tool.definitions
-gen_ai.tool.call.arguments
-gen_ai.tool.call.result
-```
-
-## Billing fields
-
-`github.copilot.cost`, `github.copilot.nano_aiu` and premium request counts are
-never mapped to `cost_usd`. `github.copilot.cost` is a model multiplier,
-`nano_aiu` is a GitHub AI unit, and the root `invoke_agent` and a child `chat`
-can both carry `nano_aiu`, so summing both double-bills. The first release
-ignores billing values; when reconciliation needs them, a whitelisted number
-may enter `raw_usage` with `cost_usd = null`.
-
-## Terminal state
-
-A `chat` span and an `execute_tool` span use different inputs. A `chat` uses
-the start and end times, `status.code`, `error.type`, `finish_reasons` and
-structured cancel evidence. An `execute_tool` uses the end time,
-`process.exit.code`, structured error or cancel evidence and the span status;
-it never uses a model finish reason, because a tool has none.
-
-| Evidence | ART state |
-| --- | --- |
-| no end time | pending |
-| end time + explicit error | failed |
-| end time + structured cancel | cancelled |
-| end time + `status=OK` | succeeded |
-| end time + `status=UNSET` + a compatible terminal finish reason | succeeded |
-| end time + no terminal evidence | unknown |
-
-`UNSET` is neither pending nor automatically success. A "compatible terminal
-finish reason" means a non-empty `gen_ai.response.finish_reasons` array, which
-the generation treats as a completed generation; it applies to `chat` only.
-For `execute_tool`, the success and failure inputs are `process.exit.code`
-(zero is success, anything else failure), `error.type`, a structured cancel
-flag and the span status, and a missing exit code on a non-shell tool such as
-`grep` or `view` is `unknown`, never a failure.
-
-A call counts as **dispatched** when its `chat` span carries a trace and span
-identity and an end time, or when an explicit `error.type` or a non-OK status
-is recorded. Usage is not part of dispatch: a failed call that was sent still
-counts as one request with its usage unknown, while a call that was never sent
-counts zero.
-
-The signals are evaluated in a fixed order, so a span that carries several
-cannot be read two ways: an explicit error (`error.type` present, or
-`status.code = 2`) wins over everything; a structured cancel
-(`github.copilot.cancelled` or `gen_ai.cancelled` true) wins next; then
-`status.code = 1`, a non-empty `finish_reasons`, or a zero `process.exit.code`
-means success; anything else that ended is `unknown`. "Structured cancel
-evidence" is one of those two boolean attributes, never a free-text message.
-A non-OK status is any `status.code` other than `1`.
-
-## Agent hierarchy
-
-Agent definition, agent instance, agent invocation, model call and tool
-execution are separate identities. `gen_ai.agent.id` describes a definition;
-an agent instance is a concrete instantiation of one. One definition can be
-instantiated many times in parallel, so the two never merge.
-
-Without instance evidence no instance digest is produced; the record keeps an
-invocation-level relation and `instance_attribution=unknown`. A subagent never
-creates its own ART Run: it stays tree evidence of the Run that owns the
-session.
-
-## Deployment
-
-Local file mode:
+Set these variables before the session starts, both for `copilot -p` and for an
+interactive CLI session:
 
 ```text
 COPILOT_OTEL_ENABLED=true
 COPILOT_OTEL_EXPORTER_TYPE=file
-COPILOT_OTEL_FILE_EXPORTER_PATH=<private-path>\copilot-otel.jsonl
+COPILOT_OTEL_FILE_EXPORTER_PATH=<private-path>/copilot-otel.jsonl
 OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=NO_CONTENT
 ```
 
-The exporter path is what enables OTel; `COPILOT_OTEL_ENABLED` is the explicit
-switch. An enterprise Collector uses the OTLP HTTP endpoint over HTTPS and
-keeps capture disabled:
+The exporter path enables OTel, and `COPILOT_OTEL_ENABLED` is the explicit
+switch. Content capture must stay off: an import refuses a file that carries
+[content attributes](#privacy).
 
-```json
-{
-  "telemetry": {
-    "enabled": true,
-    "endpoint": "https://otel-collector.example.com",
-    "protocol": "http/protobuf",
-    "capture": {
-      "identity": false,
-      "prompts": false,
-      "responses": false,
-      "toolArguments": false,
-      "toolOutput": false,
-      "policyDetail": false
-    }
-  }
-}
-```
+The reader accepts the file exporter's flattened lines, not OTLP. The terminal
+`result.usage` of `--output-format json` is no substitute, because it holds
+fewer token fields than the OTel file.
 
-A Collector routes by `service.name` to one sink per product, so a Copilot
-adapter never receives Claude records:
+The Copilot App writes one append-only file over its lifetime, so the file
+collects several sessions and several `service.instance.id` values.
 
-```yaml
-routes:
-  - match: { service.name: github-copilot }
-    output: copilot-art.jsonl
-```
+## Recognition
 
-Collector routing is not file routing. The official file exporter can put
-traces and metrics in one file, and configuration can change the service or
-scope name, so the reader skips signals that carry no request fact, rejects or
-filters foreign products, supports a verified custom service/scope binding,
-and follows file rotation by source batch rather than file name.
+A record belongs to Copilot when both names match: the resource attribute
+`service.name` is `github-copilot`, and `instrumentationScope.name` is
+`github.copilot`. Any other record is counted in `foreign_records` and ignored,
+so an export under a custom service or scope name is not read.
 
-## Capture surfaces
-
-For `copilot -p` and an interactive CLI, enable OTel before the session starts.
-The `--output-format json` terminal `result.usage` is not a complete token
-source, because OTel and the session journal carry more fields.
-
-## Hooks
-
-A hook is a trigger, never a data source:
-
-| Hook | Use |
+| `type` of a Copilot record | Handling |
 | --- | --- |
-| `sessionStart` | establish the private session/worktree association |
-| `agentStop` | trigger an incremental preview |
-| `sessionEnd` | request a final import |
-| `notification` | optional watcher wake-up |
+| `span` | Read by its `gen_ai.operation.name` |
+| `metric` | Counted in `metrics`, not read |
+| Any other value | Counted in `unsupported_records`, not read |
 
-Hook payloads carry prompts, tool arguments and tool results, and tool hooks
-lack a stable call ID, so they cannot be joined idempotently. A hook never
-publishes, and a hook failure never changes the agent's own result.
+| `gen_ai.operation.name` | Use |
+| --- | --- |
+| `invoke_agent` | The boundary of an invocation, and the link from a subagent to its parent |
+| `chat` | One model API call: one request |
+| `execute_tool` | One tool execution: one tool call |
+| Any other value, such as `plan` | Counted in `spans`, otherwise ignored |
 
-## Redaction
+The reader checks no version. It is verified with Copilot CLI 1.0.125 and with
+Copilot App 2.103.3 (runtime 1.0.126-4), which write the same line format.
+Sanitized samples are in `tests/fixtures/copilot-cli-1.0.125/` and
+`tests/fixtures/copilot-app-1.0.126/`.
 
-The reader uses a field whitelist, never "read all JSON then delete secrets".
-Raw JSON, the full attribute map, model messages and tool payloads never reach
-a parse error, conflict message, debug log, preview or private checkpoint.
+## Session and ownership
 
-Free-form strings are constrained too: a tool name must be a verified
-non-content identifier, a custom model name keeps only its necessary raw value,
-`error.type` may stay as a short class name while the message and stack are
-dropped, any-value maps are not serialized into diagnostics, and URLs, queries
-and headers never reach publication or stderr.
+An import takes one whole source session into the Run that `--run` names. There
+are no bounds and no `--finalize`.
 
-A published record never contains a user prompt, an assistant response, a
-summary or `task_complete` text, tool arguments or results, stdout/stderr,
-system or developer instructions, absolute paths, host/account/email, tokens,
-raw error payloads or URL credentials. `check_public_redaction` remains the
-last line of defence, and fixtures carry decoys that are proven absent from
-preview, events and reports on both the success and failure paths.
+- `--session` selects one `gen_ai.conversation.id` and drops the spans of every
+  other session. Without it, a file with finished `chat` spans of several
+  sessions is refused.
+- The source anchor is the digest of `gen_ai.conversation.id`. The ID itself is
+  not published.
+- The Run is always explicit. The active Run is never used, and `--run` is
+  required.
+- One session belongs to one Run. An import of the same session into a second
+  Run fails with `record_owned_by_other_run`.
+- A session that grows can be imported again into the same Run. Records that the
+  Run already holds are skipped, and new finished invocations are added.
 
-## Coverage
+The unit that a Run claims is the root invocation: an `invoke_agent` span whose
+`gen_ai.agent.invocation.root` is `true`. Each `chat` and `execute_tool` span
+must lead to exactly one root of the same session:
 
-Coverage is never one `Completeness` value. The dimensions are call existence,
-per-field completeness, tool terminality, attribution and delivery. The report
-separates the observed request count from a request count known complete, and
-each field from exact, lower bound or missing.
+1. the root in its own trace, or
+2. for a subagent trace, the root of the parent trace. The subagent's
+   `invoke_agent` span is not a root, and its `parentSpanId` names a span of the
+   parent trace, such as the `execute_tool task` span that started it. The
+   reader follows one such step, not a chain.
 
-`Complete` requires a clear task and source boundary, a trustworthy session
-interval for the Run, complete enumeration evidence for the selected calls,
-per-field exactness or a declared lower bound, a terminal state or declared
-cancellation for every selected tool, no unexplained resume or crash gap, no
-baseline-less start from a shared session, no duplicate cross-source claim, and
-primary-meter delivery evidence over the selection.
+A subagent never makes a Run of its own. The App identifies a subagent only by
+`gen_ai.agent.name`, such as `explore`. It writes no `gen_ai.agent.id` and no
+agent instance ID, so `agent_definitions` counts the name and `agent_instances`
+does not count the subagent.
 
-`Partial` covers unprovable delivery, an interrupted call, a cumulative
-snapshot only, a selected unit or delivery still open, an unknown tool result,
-OTel disabled for part of the interval, a runtime version missing fields, and
-unconfirmed delivery even when every received record is complete. `Unknown`
-covers an unconfirmed task boundary, discontinuous source identity, an
-unrecognized session generation and unprovable work-item ownership.
+## Pending units
 
-A new gap is unusable until it is wired into `has_declared_usage_gap`, the
-coverage projection and the report. A source that stopped growing only closes
-the waiting window: it does not prove the historical export was complete and
-does not withdraw `otel_delivery_unconfirmed`, a missing call or an attribution
-gap.
+A span is pending when it has no `endTime`, or when its trace leads to no
+verified root. Copilot exports a root span only when its invocation ends, so all
+calls of a running invocation are pending. An import skips pending spans and
+writes the finished invocations of the same file. A session without any finished
+`chat` span fails with `copilot_no_final_chat`.
 
-The session, selected unit, delivery and Run lifecycles are independent. A
-session still growing does not block completing an earlier Run's selected
-unit, and `--finalize` still means only that the source stopped growing. The
-unit start point decides ownership, so a later response, tool or usage still
-belongs to the original Run even past the range upper bound.
+Inspect reports `pending_calls`, `pending_tools` and `first_pending_offset`, the
+byte offset of the first line that is still needed. The import result does not
+list them.
 
-## Known gaps
+## Request mapping
 
-| Gap | Existence | Usage | Request count |
-| --- | --- | --- | --- |
-| `missing_usage` | the call may be known | lower bound | the call count may stay known |
-| `missing_response_records` | unknown or incomplete | lower bound | unknown |
-| `otel_delivery_unconfirmed` | unconfirmed | lower bound | unknown |
-| `interrupted_usage` | one call known to start, attempt and usage incomplete | lower bound or unknown | follows the field contract |
-| `uncertain_run_boundary` | boundary unknown | attribution unknown | no exact Run count |
-| `session_total_only` | calls not enumerated | aggregate only | unknown |
-| `pending_delivery` | more evidence may arrive | provisional | provisional |
+Each finished `chat` span becomes one `request_completed` record with
+`metric_mode = delta`.
 
-## Pending recovery
+| Evidence | Field |
+| --- | --- |
+| `gen_ai.response.model`, else `gen_ai.request.model`, else `unknown` | `raw_model_id` |
+| `gen_ai.usage.input_tokens` | `input_tokens`, which includes cache reads and writes |
+| `gen_ai.usage.cache_read.input_tokens` | `cache_read_input_tokens` |
+| `gen_ai.usage.cache_write.input_tokens` | `cache_write_input_tokens` |
+| `gen_ai.usage.output_tokens` | `output_tokens`, which includes reasoning |
+| `gen_ai.usage.reasoning.output_tokens` | `reasoning_output_tokens` |
+| `startTime`, `endTime` | Start, end and `request_latency_ms` |
+| `parentSpanId` | `scope`: `run_self` when it is the root invocation, else `run_tree` |
 
-A cursor that advanced past a commit is not enough for a start or pending
-record that has not become a final fact. The watcher re-reads the file each
-round and writes public identities idempotently, produces no final fact for an
-unfinished chat or tool, and keeps the generation, the committed offset and the
-earliest pending offset in private state, advancing only after a successful
-commit. A generation change from rotation or truncation resets the offsets, and
-a restart re-reads the file and deduplicates against the public claims.
+Cache and reasoning tokens are subsets and are never added to a total. Uncached
+input is not derived. Effort stays null, because no attribute of it is read.
 
-The cursor may commit finished calls and tools but never advances past the
-earliest unfinished evidence, so a restart resumes from that watermark and
-closes the pending unit with the later completion. A rotated file keeps the
-generation and offset that still need re-reading; when the file is gone and the
-pending record cannot be rebuilt, the reader reports
-`pending_recovery_unavailable` instead of guessing an owner or a terminal
-state.
+A failed call that was sent still counts as one request, with unknown usage when
+the span states none. A compaction call is a `chat` span like any other and
+counts as a request. `github.copilot.interaction_id` can repeat over several
+calls and never identifies one.
+
+Every request is `partial` with the gap `otel_delivery_unconfirmed`: the file
+does not prove that it received every call. With this gap the totals of the Run
+are lower bounds
+([what a Run's usage counts](../architecture.md#36-what-a-runs-usage-counts)).
+
+### Status of a chat
+
+The first matching row decides.
+
+| Evidence | Status |
+| --- | --- |
+| No `endTime` | Pending |
+| `error.type`, or `status.code = 2` | `failed` |
+| `github.copilot.cancelled`, or without it `gen_ai.cancelled`, is `true` | `cancelled` |
+| `status.code = 1`, or a non-empty `gen_ai.response.finish_reasons` | `succeeded` |
+| None of these | `incomplete` |
+
+## Tool mapping
+
+Each finished `execute_tool` span becomes one `tool_call_completed` record. It
+must state `gen_ai.tool.call.id` and `gen_ai.tool.name`.
+
+| Evidence | Field |
+| --- | --- |
+| `gen_ai.tool.call.id` | The identity of the record, as a digest |
+| `gen_ai.tool.name` | `tool_name` |
+| `gen_ai.tool.type`, else `unknown` | `tool_category` |
+| `github.copilot.model_call.response_id`, `github.copilot.model_call.span_id` | `request_id` |
+| `startTime`, `endTime` | Start and end |
+
+When both `model_call` attributes name an imported request, they must name the
+same one. A parent span shows the hierarchy only and never links a tool to a
+request. A linked tool takes the scope of its request. Any other tool is
+`run_self` when its parent is the root invocation, else `run_tree`.
+
+### Status of a tool
+
+The first matching row decides. The order differs from that of a chat, and a
+finish reason has no meaning for a tool.
+
+| Evidence | Status |
+| --- | --- |
+| No `endTime` | Pending |
+| `github.copilot.cancelled`, or without it `gen_ai.cancelled`, is `true` | `cancelled` |
+| `process.exit.code` | `succeeded` when 0, else `failed` |
+| `error.type`, or `status.code = 2` | `failed` |
+| `status.code = 1` | `succeeded` |
+| None of these | `unknown`, `partial` with the gap `interrupted_usage` |
+
+The App writes `status.code = 0` (`UNSET`) and no exit code for successful tools
+that are not shell commands, such as `grep`, `view` and `task_complete`. Their
+status is therefore `unknown`, not `failed`.
+
+## Records and identity
+
+All records have the source `copilot_session` and carry digests in place of
+native IDs.
+
+| Record | One per | Content |
+| --- | --- | --- |
+| `copilot_primary` | session | OTel is the meter of the session, and the key scheme of its calls |
+| `copilot_unit_ownership` | root invocation | The Run owns this invocation |
+| `request_completed` | finished `chat` span | See [Request mapping](#request-mapping) |
+| `copilot_field_evidence` | field that a call states | Requested model, resolved model and the five token fields |
+| `copilot_call_alias` | call with a second identifier | The other identifier of the same call |
+| `tool_call_completed` | finished `execute_tool` span | See [Tool mapping](#tool-mapping) |
+
+The key scheme of a session is fixed by its first import:
+
+- `otel_trace_span_v1` is the scheme of every new session. `traceId` with
+  `spanId` identifies the call, because every call has both, even a failed one.
+  `gen_ai.response.id` becomes an alias, which the journal check uses.
+- `otel_response_id_v1` is kept for a session that is already registered with
+  it. The response ID identifies the call, and trace and span become the alias.
+  A call without a response ID fails.
+
+## Refusals
+
+| Code | Cause |
+| --- | --- |
+| `invalid_copilot_otel_json` | A line is not JSON |
+| `invalid_copilot_otel_span` | A Copilot span has no attributes |
+| `invalid_copilot_chat_span` | A `chat` span has no trace ID or span ID |
+| `copilot_content_capture` | The file carries content attributes, in any session |
+| `copilot_no_final_chat` | The selected session has no finished `chat` span, or does not exist |
+| `copilot_multiple_source_sessions` | Finished `chat` spans name several sessions, and `--session` is absent |
+| `copilot_missing_source_session` | A finished `chat` span states no `gen_ai.conversation.id` |
+| `copilot_tool_source_session_mismatch` | A finished tool belongs to another session than the calls |
+| `copilot_missing_tool_call_id`, `copilot_missing_tool_name` | A finished tool lacks the attribute |
+| `copilot_tool_request_conflict` | The two `model_call` attributes of a tool name different requests |
+| `copilot_duplicate_span_id`, `copilot_duplicate_response_id` | One ID names several calls of the file |
+| `copilot_primary_conflict` | The session is registered with another meter or key scheme |
+| `copilot_key_scheme_insufficient` | The session uses `otel_response_id_v1`, and a call has no response ID |
+
+A refused import writes nothing.
+
+## Inspect
+
+`art ingest inspect copilot-otel` takes no `--session`, no bounds and no
+`--finalize`. It describes the whole file, so for a file of several sessions it
+is not a preview of one import. It builds no records: `events`, `requests` and
+`tools` are 0, and an empty `redaction_violations` proves nothing about the
+file. The findings are in the object `phase0_copilot_otel`:
+
+| Fields | Meaning |
+| --- | --- |
+| `records`, `spans`, `metrics`, `foreign_records`, `unsupported_records` | Lines by kind |
+| `chat_spans`, `invoke_agent_spans`, `tool_spans` | Spans by operation |
+| `source_sessions` | Distinct sessions |
+| `response_id_calls`, `trace_span_fallback_calls`, `canonical_call_candidates` | Distinct response IDs, calls without one, and distinct calls |
+| `root_invocations`, `subagent_invocations`, `agent_definitions`, `agent_instances` | Invocations and distinct agents |
+| `pending_calls`, `pending_tools`, `first_pending_offset` | [Pending units](#pending-units) |
+| `error_spans`, `cancelled_spans`, `unknown_spans` | Finished chats and tools by status |
+| `repeated_interaction_ids`, `continuation_chats` | Interactions with several calls, and calls that name a previous response |
+| `content_attributes` | Content attributes in the file; an import requires 0 |
+| `calls` | Per call: status, usage, whether each identifier is present, and `model_resolution` |
+
+`model_resolution` compares the requested with the resolved model without naming
+either: `missing`, `requested_only`, `resolved_only`, `same` or `different`.
+
+## Following a growing file
+
+`art copilot watch --file <copilot-otel.jsonl> --run <RUN_ID>` imports the same
+records repeatedly. Each round reads the whole file again, imports the session
+when it has a finished unit, and then saves its state. `--once` runs a single
+round.
+
+The state is a file in `.art/copilot-watch/` of the data repository. It holds a
+digest that identifies the current file, the committed offset, the pending
+offsets of each session and the Run of each session. It is private and can be
+rebuilt: deleting it never changes a published record.
+
+- **Session.** The file must name one session, or `--hook` must name it. There
+  is no `--session` option, so a file of several sessions fails with
+  `copilot_multiple_source_sessions` without `--hook`.
+- **Owner.** A session that the state binds to another Run fails with
+  `copilot_session_owner_conflict`.
+- **Rotation.** When the file is replaced, pending units of the old file are
+  read from its archive: a file in the same directory whose name starts with the
+  same stem and whose first line is the same. If no such file can be read, the
+  watcher warns with `pending_recovery_unavailable`, keeps the entry and tries
+  again in the next round.
+- **Late root.** When the new file names no session, the session comes from the
+  archive with pending units. Several candidates fail with
+  `copilot_ambiguous_session`, and none fails with `copilot_missing_chat`.
+
+### Hooks
+
+A hook only triggers a round. It is never a source of facts, because its payload
+carries prompts, tool arguments and results, and its tool events have no stable
+call ID.
+
+`art copilot watch --hook` reads the event from standard input, takes only
+`sessionId` or `session_id` from it, and runs one round for that session. An
+event without a session ID acts like `--once`.
+
+| Code | Exit | Cause |
+| --- | --- | --- |
+| `copilot_hook_session_mismatch` | 2 | The file holds calls, but nothing of this session |
+| `copilot_hook_no_calls` | 1 | The file holds no `chat` span yet |
+
+`art copilot install-hooks --otel-file <copilot-otel.jsonl> --run <RUN_ID>`
+writes the hook configuration. The default event is `sessionEnd`, and `--event`
+names others. Every event runs the same single round.
+
+## Privacy
+
+The reader takes only the attributes it knows: identifiers, models, token
+counts, times and the evidence of a status. Prompts, responses, system
+instructions, tool definitions, tool arguments and results, error messages,
+paths and unknown attributes reach no record, diagnostic or error message. The
+[redaction gate](../architecture.md#4-redaction-gate-redactionrs) checks every
+record before it is written.
+
+An import refuses the whole file when a Copilot span or one of its events
+carries one of these content attributes:
+
+- `gen_ai.input.messages`, `gen_ai.output.messages`, and any key that ends in
+  `.input.messages` or `.output.messages`
+- `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`
+- `github.copilot.prompt`, `github.copilot.response`
+
+`gen_ai.system_instructions` and `gen_ai.tool.definitions` are not read, but
+they do not cause a refusal.
+
+Billing attributes are not read either, and `cost_usd` stays null.
+`github.copilot.cost` is a model multiplier and `github.copilot.nano_aiu` is a
+GitHub AI unit, so neither is an amount in USD. A root invocation and its calls
+can both carry `nano_aiu`, so a sum would count it twice.

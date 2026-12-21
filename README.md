@@ -2,11 +2,13 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-ART links AI coding agent runs to Git commits and work items. See which
-runs contributed to a change, which models and tool calls the logs recorded,
-and how much usage you can verify.
+ART links AI coding agent runs to Git commits and work items. It shows which
+runs contributed to a change, which models and tool calls their logs recorded,
+and how much of their usage you can verify.
 
-ART leaves missing usage unknown and never scores code quality.
+It reads the logs of Claude Code, Codex, GitHub Copilot, Antigravity, MiniMax
+Code, ZCode and OpenCode. Missing usage stays unknown, and ART never scores
+code quality.
 
 [Read a report](#read-a-report) · [Try the sample](#try-the-sample) · [Connect a project](#connect-a-project) · [Scripts and CI](#scripts-and-ci)
 
@@ -19,12 +21,10 @@ ART leaves missing usage unknown and never scores code quality.
 ## Read a report
 
 **Both runs succeeded. Why is the token total unknown?** In this
-[synthetic example][sample], the implementation run links one commit to
-`gh:example/widget#42`. The review run is missing response records.
-Only one of the two runs has complete coverage.
-
-The default Pretty report in `art 0.8.0` opens with the observed usage
-and the coverage gap.
+[synthetic example][sample], an implementation run links one commit to the work
+item `gh:example/widget#42`. The review run also succeeded, but some of its
+response records are missing, so only one of the two runs has complete
+coverage. The report opens with what was observed and what is missing:
 
 ```text
 ART  /  TASK  gh:example/widget#42   [UNCERTAIN]
@@ -38,46 +38,48 @@ RUNS ──────── 2/2 shown   ·   warnings 1/1 shown
 ✓ run_01m9t0761tqytddpqpf3y53tbg  implementation  succeeded / complete
 ```
 
-ART observed at least 1,200 input tokens and 300 output tokens. The full
-total is unknown. One of two runs has complete coverage. The fraction of
-tokens captured remains unknown. The [implementation record][implementation]
-identifies the tool behind the one reported call, `cargo_test`.
+The work item used at least 1,200 input tokens and 300 output tokens. The full
+total is unknown, and `1 / 2` counts runs, not tokens, so it does not show how
+many tokens are missing. Further down, the report counts one tool call; the
+[implementation record][implementation] names the tool, `cargo_test`.
 
 ## Try the sample
 
-Use the [sample directory][sample] from the same revision as this README.
-For a matching copy, download **Source code (zip)** from the
-[v0.8.0 release][release], extract it, and start in the directory
-containing this README.
+The sample runs locally and publishes nothing. You need no coding agent, real
+logs, Git checkout or ART settings.
 
-You need no coding agent, real logs, Git checkout or existing ART settings.
-This example runs locally and publishes nothing.
+Use the [sample directory][sample] from the same version as this README:
+download **Source code (zip)** from the [v0.9.0 release][release], extract it,
+and start in the directory that contains this README.
 
 ### Install the CLI
 
-If `art --version` prints `art 0.8.0`, [run the report](#run-the-report).
-For a fresh install, use [rustup][rustup] with the Rust 1.100.0 toolchain
-and Cargo, a native C compiler and a linker. Make sure Cargo's `bin`
-directory is on your `PATH`. To keep another ART version, add `--root`
-with a new directory to the install command and put its `bin` first on
-this shell's `PATH`.
+If `art --version` already prints a line that starts with `art 0.9.0`,
+[run the report](#run-the-report).
+
+**Prebuilt binary.** The [release][release] attaches binaries for Linux
+(`x86_64` and `aarch64`, glibc 2.35 or later), macOS on Apple silicon and
+Windows (`x86_64`). Its notes show how to verify a download with the build
+provenance attestation. Put the executable in a directory on your `PATH`.
+
+**From source.** You need [rustup][rustup] with the Rust 1.100.0 toolchain, a
+native C compiler and a linker, and Cargo's `bin` directory on your `PATH`:
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.8.0 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.9.0 --locked
 art --version
 ```
 
-Confirm `art 0.8.0` before continuing. The [release notes][release] identify
-the source commit. Your project needs no Cargo dependency. Releases after
-0.8.0 also attach prebuilt binaries with build provenance attestations; their
-release notes show how to download and verify one.
+To keep another ART version, add `--root` with a new directory to the install
+command, and put its `bin` first on the `PATH` of this shell. Your project needs
+no Cargo dependency.
 
 ### Run the report
 
-Choose one block. It copies the sample to a temporary directory and
-points ART at an unused configuration path. ART builds the report in
-memory and can create local state under `.art/` in that directory.
-After installation, the report works offline.
+Choose one block. It copies the sample to a temporary directory and points ART
+at a configuration path that does not exist there, so your own settings stay
+untouched. ART builds the report in memory, works offline, and can create local
+state under `.art/` in the temporary directory.
 
 **Linux · POSIX shell**
 
@@ -108,55 +110,55 @@ After installation, the report works offline.
 }
 ```
 
-Look for `missing_response_records` below the review run.
+Look for `missing_response_records` below the review run. Then try other
+queries in place of `report task 'gh:example/widget#42'`:
 
-- To see [Run details](docs/cli-design.md#run-details-within-a-work-item)
-  for just that review, replace `report task 'gh:example/widget#42'`
-  above with `report runs 'gh:example/widget#42' --incomplete`.
-- For an agent reading a summary, append `--compact` for named fields.
-  For the full query result, omit the text flags and use `art --json`
-  or `art --json --minify` for a single line.
-- Replace `report task` with [`report breakdown`](docs/cli-design.md#work-item-breakdown)
-  to group tokens and wall time by role. Choose `--by status`,
-  `--by harness` or `--by model` for another view. Only add `--same-clock`
-  after checking that the clocks are comparable.
-- Use [`report links`](docs/cli-design.md#repair-and-retry-evidence) to
-  check explicit repair and retry evidence. The breakdown counts overlapping
-  requests once in the linked union. This sample has no such links.
+| Question | Query |
+| --- | --- |
+| What is known about the incomplete review? | [`report runs 'gh:example/widget#42' --incomplete`](docs/cli-design.md#run-details-within-a-work-item) |
+| How do tokens and wall time split by role? | [`report breakdown 'gh:example/widget#42'`](docs/cli-design.md#work-item-breakdown), or add `--by status`, `--by harness` or `--by model` |
+| Which work repaired or retried earlier work? | [`report links 'gh:example/widget#42'`](docs/cli-design.md#repair-and-retry-evidence); this sample records none |
 
-To compare work items, try the [example cohort](examples/cohort.json)
-from the repository root.
+For an agent, append `--compact` to get a summary with named fields, or use
+`art --json` for the full result and `art --json --minify` for the same result
+on one line.
+
+To compare similar work items, run the [example cohort](examples/cohort.json)
+from the repository root:
 
 ```sh
 art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json
 ```
-The synthetic acceptance and the measured token lower bound come from
-different sources. See [comparing work items](docs/cli-design.md#comparing-work-items)
-for the evidence requirements and how shared Runs count.
+
+The cohort file supplies synthetic acceptance results, and the Runs supply a
+lower bound of the tokens spent.
+[Comparing work items](docs/cli-design.md#comparing-work-items) explains the
+evidence that a real comparison needs and how shared Runs count.
 
 ## Connect a project
 
-Check the [Adapter Guide][adapters] for supported sources and versions.
-You can [verify IDs and discover readers][identity] offline without
-opening a log. Installing ART or the [optional Agent Skill][skill]
-grants no permission to collect or publish data.
+Installing ART or the [optional Agent Skill][skill] grants no permission to
+collect or publish data. Get that permission first. Then:
 
-With permission to read candidate logs and a verified native ID, you can
-[locate a desktop session](skills/agent-run-tracker/references/locating.md)
-for MiniMax Code, Codex Desktop or Claude Code Desktop. Check the installed
-reader's `locate.supported` flag first.
+1. Check the [Adapter Guide][adapters] for the supported logs and versions. You
+   can [verify IDs and discover readers][identity] offline, without opening a
+   log.
+2. Follow the [run workflow][workflow]: confirm where the data goes, check
+   `art --json run status`, and start a Run.
+3. Find the log. For MiniMax Code, Codex Desktop and Claude Code Desktop, ART can
+   [locate the session](skills/agent-run-tracker/references/locating.md) by its
+   native ID if you may read the candidate files.
+4. [Preview the authorized range][preview], then import exactly that range.
 
-After obtaining permission to collect, follow the [run workflow][workflow].
-Confirm the destination, check `art --json run status` and [preview the
-authorized range][preview] before importing it. For an existing run,
-see [startup and recovery][recovery] or [older Windows pointers][windows].
+If a Run was left open, see [startup and recovery][recovery], or
+[older Windows pointers][windows].
 
 ## Data boundaries
 
-Raw logs stay local. ART writes selected, redacted records to the data
-repository. Run events live in JSONL. SQLite indexes can be rebuilt.
-Review the records and validate the entire data root before sharing.
-[Publication][publish] is optional and requires separate authorization.
+Raw logs stay local. ART writes selected, redacted records to a data repository:
+run events as JSONL files, and an SQLite index that it can rebuild from them at
+any time. Review the records and validate the entire data root before you share
+them. [Publication][publish] is optional and needs separate authorization.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/data-flow-dark.svg">
@@ -164,31 +166,29 @@ Review the records and validate the entire data root before sharing.
   <img src="docs/images/en/data-flow-light.svg" alt="Selected records from local logs pass through redaction into Run JSONL. Reports use these records locally. Publishing them is a separate step that requires permission.">
 </picture>
 
-The [LaneFlow telemetry contract][contract] defines the event schema and
-redaction rules. [Upgrades](docs/compatibility.md) move forward only and can
-require data migration or a cache rebuild. Read the [release notes][releases]
-before upgrading.
+The [LaneFlow telemetry contract][contract] defines the event schema and the
+redaction rules. [Upgrades](docs/compatibility.md) only move forward and can
+require a data migration, so read the [release notes][releases] first.
 
 ## Choose a display language
 
-Check `art --help` for `--lang`. Both English and Simplified Chinese are
-built into `art 0.8.0`:
+ART speaks English and Simplified Chinese:
 
 ```sh
 art --lang zh-CN report task --help
 art report task --lang=en --help
 ```
 
-Set `ART_LANG=en` or `ART_LANG=zh-CN` for a persistent preference.
-A single `--lang` overrides it. Use `--lang auto` to use system preferences
-for one invocation. ART falls back to English. Commands, flags, identifiers,
-Compact and JSON stay the same. See [language selection](docs/cli-design.md#display-language).
+Set `ART_LANG=en` or `ART_LANG=zh-CN` to keep a preference. `--lang` overrides
+it, and `--lang auto` follows the system for one invocation. Without a match,
+ART uses English. Commands, flags, identifiers, Compact and JSON output are the
+same in every language. See [language selection](docs/cli-design.md#display-language).
 
 ## Scripts and CI
 
-Use `--json` for parsing. Check the [exit code][exit] and [report fields][reports].
-A successful command can return `null` for unknown usage. Check
-`coverage_warnings` before interpreting totals.
+Parse `--json` output, and check the [exit code][exit] and the
+[report fields][reports]. A successful command can return `null` for unknown
+usage, so read `coverage_warnings` before you interpret totals.
 
 ## Documentation and help
 
@@ -204,7 +204,7 @@ A successful command can return `null` for unknown usage. Check
 [sample]: examples/first-report/data/
 [implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
 [rustup]: https://rustup.rs/
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.8.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.9.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [adapters]: docs/adapters.md
 [identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline

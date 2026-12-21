@@ -1,146 +1,227 @@
 # `codex_desktop_jsonl` (`src/adapters/codex/desktop.rs`, `adapter_version = "codex-desktop-0.1"`)
-`art ingest codex` also recognizes the native JSONL for `openai/codex/desktop`.
-Check `ingest codex --help` for ordinal options. Releases before `v0.3.0`
-predate this adapter and can silently accept a Desktop log with zero events.
 
-[Session lookup](../cli-design.md#locating-a-session) scans the authorized
-`sessions/YYYY/MM/DD/*.jsonl` layout for `session_meta.payload.id` or
-`token_usage_record.payload.session_id`, including late evidence. A thread
-ID cannot supply missing session evidence. Lookup retains the original
-prefix and checks the native records. Preview attributes cumulative usage
-using the selected ordinals. Ambiguous usage outside a tool-only range
-leaves that range available through both `--file` and `--located-stdin`,
-including after an append. Codex CLI remains an explicit file source.
+Reads the native session log (rollout) of Codex Desktop, for the harness
+`openai/codex/desktop`. It shares the command `art ingest codex` with
+[`codex_cli_jsonl`](codex_cli_jsonl.md), and the reader tells the two formats
+apart.
 
 ```sh
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
-[Preview](../cli-design.md#preview-identity-and-selection) reports
-`session_meta.payload.cli_version` when consistent. The top-level ordinals
-describe the entire log. The ordinals under `range` describe only complete
-lines inside the selection, including context. Usage summaries add no
+## Input and recognition
+
+The input is one private session file, with its earlier records. Never truncate
+or renumber it: the prefix supplies the context and the cumulative baseline.
+
+- An unrecognized nonempty log fails with `unsupported_codex_format`, and a log
+  that mixes CLI and Desktop records fails too. Both fail before any write.
+- `--execution-id` applies only to Codex CLI logs and is refused.
+- A blank file or an unfinished turn can give zero events.
+- The names of models, tools, efforts and the producer must be safe labels, or
+  the import fails. A label has at most 128 ASCII letters, digits, `.`, `_` or
+  `-`, does not start with `.` and contains neither a secret-like token nor a
+  UUID. A model can have one `provider/` prefix.
+
+[Session lookup](../cli-design.md#locating-a-session) scans the authorized
+`sessions/YYYY/MM/DD/*.jsonl` layout for `session_meta.payload.id` or
+`token_usage_record.payload.session_id`, wherever they are in the file. A thread
+ID cannot replace missing session evidence. Lookup covers this source only. A
+Codex CLI log needs `--file`.
+
+## Session and identity
+
+The source anchor is the digest of the upstream session ID, read from
+`session_meta` or from the `session_id` of a response. The session ID stays
+private.
+
+- A log without a session ID needs `--source-anchor`.
+- A `thread_id` must be consistent but never anchors a record, so a late
+  `session_meta` cannot move responses that a shorter prefix already identified.
+- A file with two session IDs fails, and so does a producer ID that equals the
+  session or thread ID.
+- A record is keyed by the source, the anchor and its ordinal. Native IDs only
+  correlate records inside the file.
+
+## Ranges
+
+Both bounds are inclusive ordinals. Without bounds the whole session is
+selected. Give separate Runs disjoint ranges.
+
+- **Position**: `ordinal` must be on every record and strictly increase, or be
+  absent from the whole file. Without it, positions start at 0 and count
+  nonblank records.
+- **Request**: a response belongs to the range that holds its first record.
+- **Tool call**: a call belongs to the range that holds the call. Its result can
+  lie beyond the upper bound.
+- **What is read**: the whole file. The prefix and the later evidence are read
+  before the selected range is projected.
+
+Preview and import report the first and last position of the log, `gap_reasons`,
+`pending_tools` and `incomplete_tail`.
+[Preview](../cli-design.md#preview-identity-and-selection) also reports the
+engine, `session_meta.payload.cli_version`, when it is consistent. The top-level
+ordinals describe the entire log. The ordinals under `range` describe the
+complete lines inside the selection, context included. Usage summaries add no
 requests to `identity.observed_models`.
 
-Use one private session file, including its earlier records. Both bounds are
-inclusive. Without bounds the entire session is eligible. Save disjoint
-ranges for separate Runs. Positions come from strictly increasing `ordinal`
-values. If the entire file lacks ordinals, positions start at zero and count
-nonblank records. Never truncate or renumber that file. Preview and import
-show the first and last positions in the log, `gap_reasons`, `pending_tools`
-and `incomplete_tail`. A blank input or an unfinished turn can yield zero
-events. An unrecognized nonempty log or a mixture of CLI and Desktop records
-fails before writes.
+### Pending tools and the last line
+
+- A call with a join key is pending until its output states a structured
+  outcome.
+- An unfinished last JSON line is reported as `incomplete_tail`.
+
+Import the growing log again with the same lower bound to complete both. Once
+the log has stopped growing, use `--finalize` on both commands. Calls without an
+outcome then become partial records, and an unfinished line fails.
+
+## Mapping
 
 | Native evidence | Stored data |
 | --- | --- |
-| `turn_context` | Configured effort and the fallback model for the matching turn. Requested and reported effort and request latency remain `null`. |
-| `token_usage_record` | One request delta per distinct response. Prefer its explicit model, recorded as written in `raw_model_id`, including a provider-qualified name such as `openai/gpt-6.2-sol`. Desktop writes one model as `gpt-…` in some records and `openai/gpt-…` in others; records of one response must agree on the model under that rule, and a replay under the other spelling keeps the record's first spelling. Input includes cache reads and writes. Output includes reasoning. Only input and output contribute to total tokens. |
-| `event_msg` with `type = token_count` | A cumulative reading of `info.total_token_usage`. The part attributable to the admitted intervals contributes to the Run usage projection. |
-| `response_item` | `function_call` and `custom_tool_call` pair with their corresponding outputs by `call_id`, even out of order. The call position selects the tool. Its result may arrive beyond the upper bound. |
-| `response_item` with `type = web_search_call` | A search is associated with its native item ID when present. A record without an ID is counted by position. The search action stays private. Its start time is unknown. |
-| `event_msg` with `type = mcp_tool_call_end` | Structured completion evidence for the matching function call. `Err` and `Ok` with `isError = true` indicate failure. Details of the result stay private. |
-| Other known native tool calls | Local shell, tool search and image generation are counted with the `unsupported_tool_type` gap. Their outcome stays unknown. |
+| `turn_context` | The configured effort and the fallback model of its turn |
+| `token_usage_record` | One request per distinct response, with a usage delta |
+| `event_msg` with `type = token_count` | A cumulative reading of `info.total_token_usage` ([Usage](#usage-of-a-range)) |
+| `response_item` with `type = function_call` or `custom_tool_call` | One tool call, joined with its output by `call_id` |
+| `response_item` with `type = web_search_call` | One tool call, keyed by its native item ID, or by position without one. The search action stays private, and the start time is unknown. |
+| `event_msg` with `type = mcp_tool_call_end` | The outcome of the matching function call. `Err`, or `Ok` with `isError = true`, is a failure. The rest of the result stays private. |
+| `local_shell_call`, `tool_search_call`, `image_generation_call` | One tool call with an unknown outcome and the gap `unsupported_tool_type` |
 
-The adapter reads the prefix and later evidence before projecting the
-selected interval. Cumulative readings and distinct responses are tracked
-separately for all five token fields. When a later reading accounts for
-overlapping responses, the adapter can attribute only the remaining growth.
-An exact cumulative reading can establish a boundary for later increments.
-The session counter spans model changes.
+### Requests
 
-Repeated response records provide evidence for one request at its first
-occurrence. That occurrence supplies the fallback context. Later copies can
-complete the attribution with explicit model or turn metadata.
-Conflicting explicit metadata fails import. A compatible later refinement
-updates the request's model and effort in SQLite independently of replay order.
-Calls and terminal results are joined before applying the selected call range,
-including results that precede their calls in the log.
+- **Tokens**: input includes cache reads and writes, and output includes
+  reasoning. Only input and output add up to the total.
+- **Model**: the explicit model of the response comes first, then the model of
+  its turn. `raw_model_id` keeps the name as written, including a provider as in
+  `openai/gpt-6.2-sol`. Desktop writes one model as `gpt-…` in some records and
+  as `openai/gpt-…` in others, and these two spellings count as the same model.
+  The record keeps the spelling that Desktop wrote first, also when it is
+  imported again under the other one.
+- **Effort and latency**: only the configured effort is known. Requested effort,
+  reported effort and request latency stay null, and every request has the gap
+  `missing_request_latency`.
+- **Repeated records**: all records of one response describe one request, at the
+  position of the first. That record supplies the fallback context. A later copy
+  can add an explicit model or turn, which updates the request's model and
+  effort in SQLite whatever the order of the replay. Copies that contradict each
+  other in model, turn or usage fail the import.
+- **Other gaps**: `missing_response_id`, `missing_model`, `missing_usage` and
+  `missing_timestamp`.
 
-In a fresh session, a field disclosed later can still use the session's zero
-at the start of the log. When a cumulative increase may belong on either side
-of a cut, both slices withhold the affected total and keep their independently
-observed responses and confirmed cumulative increments. A cache or reasoning
-lower bound also establishes a lower bound for its parent field. The parent
-uses the largest applicable bound. A summary with an `incomplete_*_tokens`
-gap reports its value for that field as an observed lower bound. Each response
-contributes its own parent lower bounds before summation. A full interval between
-readings retains confirmed input and output growth even with incomplete
-responses, after accounting for the response lower bounds already counted.
-A reading can catch up to an earlier response after an intervening snapshot.
-When an omitted field could explain the growth, a slice must cover that
-response as well as the measured interval to claim the full lower bound.
-A disclosed parent bounds its omitted subset, so a slice can still credit
-growth beyond the possible overlap. The adapter pools the measured growth
-across admitted intervals and deducts each possible response overlap once.
-A resumed source flags `missing_initial_baseline` where applicable and uses
-the same calculation for its shared overlap budget.
+### Tool calls
 
-On `ambiguous_usage_overlap`, retry with sufficient cumulative evidence and
-bounds that contain the affected usage interval. Malformed input and invalid
-usage still fail validation. A usable tool-only range can be imported even
-when earlier usage has ambiguous coverage. Before appending, the import also
-checks usage from the same upstream session across Runs of the target
-repository. The session's source anchor identifies it on any path, machine
-or producer. If later evidence invalidates a published summary or
-the import would count the same usage again, ART rejects the append before
-changing any Run record. Preview checks the source evidence. Import also
-checks the published records under the repository's Desktop import lock. It
-reprojects an earlier Run's original ranges with the new evidence and verifies
-that each published exact value still holds and each published lower bound
-is still supported. This includes admissions whose entire usage comes from
-individual responses. A new summary with only coverage gaps invalidates
-previously known request-count coverage. With no prior usage or request-count
-claim to invalidate, independent tool records can still be imported.
-A response claims one request in its source and Run even when its input and
-output token counts are zero. A tool's source and call position identify its
-owning Run. The import verifies published counters and response measurements
-when a subsequent Run selects only tools as well.
+A call and its result are joined before the range is applied, even when the
+result comes first in the log. Only a structured outcome sets the status. The
+text of a result and the generation status of the call prove no success.
 
-For a given Run and source anchor, each import joins its selected range with the
-ranges previously admitted to that Run. A `desktop_usage` record with
-`update = "delta"` appends newly admitted ranges and counter measurements.
-Measurements retain the source snapshot position and token field as responses
-arrive and attribution is recomputed. Zero increases and initial readings
-preserve evidence for later imports. A measured flat slice can report zero
-observed usage. Earlier attributed credits can be
-verified against their original measurement intervals. Records without
-`update` supply a full snapshot of admitted ranges and credits. Each revision
-includes the net usage and coverage for the resulting union. SQLite
-rebuilds use the highest revision for reported usage independently of event
-order. This also clears temporary gaps when later evidence explains the entire
-snapshot interval. Replaying the same evidence and selection reuses the same
-revision. Preview uses the supplied slice, while import can also use the target
-Run's earlier admissions.
+- Updates of one call count once, such as the later states of a web search with
+  the same item ID. Two calls with the same `call_id` fail the import.
+- A structured outcome survives a later result without one. Two outcomes that
+  contradict each other fail preview and import, even when one lies after the
+  bound.
+- A call without a known outcome has `status = unknown` with the gap
+  `unknown_tool_status`, and `art report doctor` lists its Run. Without any
+  result it also has `missing_tool_result`.
+- A result that lies before its call in time has the gap
+  `invalid_tool_interval`.
 
-A Run that declares missing usage or response records leaves task-wide coverage
-incomplete. The report preserves observed usage and request counts from recorded
-Runs. Timing and tool status gaps preserve independently known token totals.
+## Usage of a range
 
-Keep the same lower bound and source on retries. An unfinished last
-JSON line or pending tool can be completed by replaying the growing log.
-A tool with a join key stays pending if its output has no structured outcome.
-Use `--finalize` on both commands after the log stops growing. Missing
-outcomes then produce partial records. A truncated JSON line fails finalized
-imports.
+The log states usage twice: per response in `token_usage_record`, and as a
+session total in `token_count`. The session counter spans model changes. The
+adapter tracks both kinds of evidence for each of the five token fields and
+attributes to a range only what they prove:
 
-Only structured result outcomes can establish tool status. The text of a
-result and the call's generation status cannot establish success. Tool
-updates at the same native identity count once. A structured outcome
-survives a result with no outcome. Conflicting terminal evidence aborts both
-preview and import, including results after the bound.
-Unknown outcomes use `status = unknown` and appear in `report doctor`. **Upgrade
-dataset validators before sharing these records.** The public event JSON Schema
-also needs the `desktop_usage` event type and nullable `recorded_at_ms` for
-events without a source timestamp. Earlier v1 readers reject this event type
-and the unknown tool status. Existing v1 records remain readable.
+- **Overlap**: when a later reading covers responses that are already counted,
+  only the remaining growth is attributed.
+- **Boundary**: an exact reading is the boundary for later increments.
+- **Fresh session**: a session is fresh when its log starts at position 0 and
+  nothing marks it as resumed. A field that is first disclosed later can then
+  start from zero.
+- **Resumed session**: a summary has the gap `missing_initial_baseline` where
+  the start is unknown. The overlap is calculated in the same way.
+- **Cut through an increase**: when growth can belong to either side of a cut,
+  both ranges withhold the affected total. Each keeps its own responses and the
+  increments confirmed for it.
 
-Native IDs are used locally for correlation. Public event identity uses the
-source, the public source anchor and the ordinal. The anchor is a digest of
-the upstream session ID, read from `session_meta` or from a response's own
-`session_id`, so the session ID itself stays private. A `thread_id` is checked
-for consistency but never anchors records, so a late `session_meta` cannot move
-responses that a shorter prefix already identified. A log without a session ID
-needs `--source-anchor`. Session metadata, account details, messages, call arguments and result
-bodies are excluded. Source parse errors omit the raw input and filename.
+A value that is not exact is an observed lower bound, and the summary has an
+`incomplete_*_tokens` gap for the field:
+
+- A lower bound of cache or reasoning tokens is also one for the parent, input
+  or output. The parent takes the largest bound that applies. Each response adds
+  its own bounds before the sum.
+- A full interval between two readings keeps its confirmed input and output
+  growth even when responses in it are incomplete, minus the response bounds
+  already counted.
+- A reading can catch up with an earlier response after another reading. When a
+  field that the response left out can explain the growth, a range must cover
+  both the response and the interval to claim the full bound.
+- A disclosed parent limits the subset that a response left out, so a range can
+  still count the growth beyond the possible overlap.
+- The growth of all admitted intervals is pooled, and each possible overlap with
+  a response is deducted once.
+
+A summary also has the gap `missing_response_records`, and
+`unattributed_snapshot_usage` when part of the growth cannot be attributed. A
+Run with a gap for missing usage or response records leaves the coverage of the
+whole work item incomplete, and the report keeps the observed usage and request
+counts. Timing and tool status gaps do not affect known token totals.
+
+**Known limit.** Whether these readings count a compaction exactly once is not
+verified
+([#150](https://github.com/illusion-tech/agent-run-tracker/issues/150)). In
+Desktop 0.171 and 0.177, the compaction response has its own
+`token_usage_record`, while the `token_count` total does not grow at the
+compaction.
+
+## Checks before an import
+
+Preview checks the evidence of the file. An import also checks the published
+records of the same upstream session in every Run of the data repository, under
+the ingest lock. The source anchor identifies the session on any path, machine
+or producer. A refused import changes no Run.
+
+- **Published values must hold.** The import projects the original ranges of
+  earlier Runs again with the new evidence. Every published exact value must
+  still hold, and every published lower bound must still be supported. This
+  includes ranges whose usage comes only from individual responses, and imports
+  that select only tools.
+- **No usage counts twice.** Usage that another record already counts is refused
+  with `ambiguous_usage_overlap`. Try again with more cumulative evidence and
+  with bounds that contain the whole affected interval.
+- **Known request counts stay known.** A new summary that has only coverage gaps
+  invalidates a request count that was known before, so it is refused.
+- **Tools are independent.** A range of only tools can be imported while other
+  usage in the file is ambiguous, with `--file` or `--located-stdin`, also after
+  the log has grown. This holds as long as no published usage or request count
+  is invalidated.
+- **One owner.** A response claims one request for its Run even when its token
+  counts are zero. The position of a call decides which Run owns it.
+
+## `desktop_usage` records
+
+An import joins its range with the ranges of the same session that the Run
+already holds, and writes the result as a `desktop_usage` record. These records
+carry the adapter version `codex-desktop-0.3`.
+
+- `update = "delta"` appends the newly admitted ranges and counter measurements.
+  Without `update`, a record is a full snapshot of the admitted ranges and
+  credits.
+- A measurement keeps the position of its reading and its token field, so it can
+  be checked again when responses arrive and the attribution is recomputed. Zero
+  increases and first readings are kept as evidence, and a measured range
+  without growth can report zero observed usage.
+- Every revision states the net usage and the coverage of all admitted ranges.
+  SQLite uses the highest revision, whatever the order of the events. A later
+  revision can therefore clear a gap once new evidence explains the interval.
+- The same evidence and selection give the same revision again.
+
+Preview uses only the given range. An import can also use the ranges that the
+Run already holds.
+
+## Privacy
+
+Session metadata, account details, messages, call arguments and result bodies
+never reach a record. Parse errors contain neither the raw input nor the file
+name.

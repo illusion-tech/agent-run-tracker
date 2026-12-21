@@ -1,15 +1,134 @@
 # `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
-Parses Google Antigravity Desktop / CLI / IDE local JSONL transcripts (`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` or `transcript.jsonl`).
 
-[Preview](../cli-design.md#preview-identity-and-selection) reports both
-the step and creation-time bounds of selected planner responses. The
-deferred tail and later tool results cannot extend them. No reliable
-engine version is available.
+Reads the local JSONL transcripts of Google Antigravity Desktop, CLI and IDE:
+`transcript_full.jsonl` or `transcript.jsonl` in
+`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/`. A transcript
+covers one conversation, and a subagent writes a transcript of its own.
 
-- **Input token normalization**: `PLANNER_RESPONSE.input_tokens` represents uncached fresh input tokens (excluding `cache_read_tokens`). The adapter computes `input_tokens = uncached_input + cache_read_tokens + cache_write_tokens` only when `uncached_input` is present (never promoting `cache_read_tokens` into a complete `input_tokens` total when `input_tokens` is missing), preserves `None` for unsplit fields (`cache_write_input_tokens`, `reasoning_output_tokens`), and marks `completeness = partial` (`gap_reason = "missing_usage"`) whenever either `input_tokens` or `output_tokens` is unknown.
-- **Model & effort**: Keeps `PLANNER_RESPONSE.model` as written in `raw_model_id` and records no `requested_effort`. Reports take the effort from a known suffix of an unregistered name (`gemini-4-neon-medium` reports `google/gemini-4-neon[medium]`), while a registered name that ends in such a word, such as `vispark/vision-medium`, is never split (architecture section 3.4). Tracks `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>` blocks (outside `<USER_REQUEST>`) in `USER_INPUT` for `configured_effort` while preserving decimal version numbers (e.g., `Gemini 2.5 Pro (High)`); `reported_effort` remains `None`.
-- **Second-level approximate request latency**: For `PLANNER_RESPONSE` turns with `tool_calls`, derives `ended_at_ms` and `request_latency_ms` from the earliest paired `GENERIC` step start timestamp. Final text-only turns without `tool_calls` leave `ended_at_ms` / `request_latency_ms` as `None` and mark `completeness = partial` (`gap_reason = "missing_response_end_timestamp"`).
-- **In-flight tail deferral & `--finalize`**: While a transcript is still growing, a trailing `PLANNER_RESPONSE` with missing `GENERIC` tool results is deferred rather than written as an immutable `dangling_tool` (preventing content conflicts or tool double-counting on subsequent re-imports). Pass `--finalize` only when the session has ended/aborted and no further log lines will be appended.
-- **Tool calls & `ui_status`**: Pairs `PLANNER_RESPONSE.tool_calls` positionally with following `GENERIC` steps, extracts `Created At` / `Completed At` timestamps and exit status while discarding all content/args, and retains UI status tools (`update_focus`, `update_steps`) under `tool_category = "ui_status"`.
-- **Scope & long-session slicing**: Each transcript covers a single conversation (`metric_mode = delta`, `scope = run_self`; subagents write separate transcripts). `--from-step`, `--to-step`, `--since-ms`, and `--until-ms` select `PLANNER_RESPONSE` request groups (including all paired tool calls of matched requests) while preserving earlier `configured_effort` state.
-- **Stable event identity**: Anchors `ingest_event_id` to `(SOURCE_NAME, source_anchor, step_index)` and leaves `native_message_id = None` so re-imports are idempotent and multi-source imports into the same run never collide on identical step numbers. The anchor is the conversation ID from the `brain/<conversation-id>/` directory of the resolved path, so relative and absolute paths agree. An explicit `--source-anchor` must match that ID; a copied transcript outside the layout needs one.
+```sh
+art --json ingest inspect antigravity --file "$log" --from-step "$first" --to-step "$last"
+art --json ingest antigravity --file "$log" --from-step "$first" --to-step "$last"
+```
+
+## Steps
+
+Each line is a step with a `step_index`.
+
+| `type` | Use |
+| --- | --- |
+| `USER_INPUT` | Changes of the configured effort ([Model and effort](#model-and-effort)) |
+| `PLANNER_RESPONSE` | One request, and the names of the tools it calls |
+| `GENERIC` | The result of one tool call |
+| Any other type | Not read |
+
+The adapter pairs the `tool_calls` of a response by position with the `GENERIC`
+steps that directly follow it. All records have `metric_mode = delta` and
+`scope = run_self`. The transcript names no engine version, so preview reports
+none.
+
+## Identity
+
+The source anchor is the conversation ID, taken from the
+`brain/<conversation-id>/` directory of the resolved path, so relative and
+absolute paths agree. An explicit `--source-anchor` must match that ID, or the
+import fails with `source_anchor_mismatch`. A transcript copied out of this
+layout needs one, or the import fails with `missing_source_anchor`.
+
+A record is keyed by the source, the anchor and the step, and a tool call also
+by its index. The same step number in two conversations therefore gives two
+records, and a repeated import writes nothing. `native_message_id` is null,
+because the transcript has no message ID.
+
+## Requests
+
+| Evidence | Field |
+| --- | --- |
+| `created_at` of the response | `started_at_ms` |
+| Earliest start of a paired `GENERIC` step | `ended_at_ms`, and with the start `request_latency_ms` |
+| `status`: `DONE`, `COMPLETED`, `SUCCEEDED` or absent | `succeeded` |
+| `status`: `ERROR`, `FAILED` | `failed` |
+| `status`: `CANCELLED`, `CANCELED` | `cancelled` |
+| `status`: `ABORTED` | `aborted` |
+| `status`: any other value | `incomplete` |
+
+The end of a request is an approximation from timestamps of about one second. A
+response without tool calls, such as the last text of a turn, has no end and no
+latency, and has the gap `missing_response_end_timestamp`. A response without
+`created_at` has the gap `missing_timestamp`.
+
+### Usage
+
+`input_tokens` of a response counts only fresh input, without the cache:
+
+- The stored `input_tokens` is the fresh input plus `cache_read_tokens` plus
+  `cache_write_tokens`. A cache field that the response leaves out adds nothing.
+- Without the fresh input, the total stays unknown. Cache reads alone never
+  stand for it.
+- `cache_write_input_tokens` and `reasoning_output_tokens` stay null when the
+  response does not state them.
+- A request without known input or output has the gap `missing_usage`.
+
+### Model and effort
+
+`raw_model_id` keeps `model` as written, or `unknown` when it is absent.
+
+- **Configured effort**: the adapter reads the `Model Selection` change in a
+  `<USER_SETTINGS_CHANGE>` block of a `USER_INPUT`, such as
+  `Gemini 2.5 Pro (High)`. The block must come after the `<USER_REQUEST>`, so
+  text that a user pastes has no effect. The effort applies until the next
+  change, also to a range that starts later. A selection without a known effort
+  clears it.
+- **Requested and reported effort**: both stay null. Reports take the effort
+  from a known suffix of an unregistered name: `gemini-4-neon-medium` is
+  reported as `google/gemini-4-neon[medium]`. A registered name that ends in
+  such a word, such as `vispark/vision-medium`, is never split
+  ([architecture section 3.4](../architecture.md#34-model-ids-modelrs)).
+
+## Tool calls
+
+The start is the `Created At` header of the `GENERIC` step, or its `created_at`
+without one, and the end is the `Completed At` header. A call without both has
+the gap `missing_timestamp`. The adapter reads only these headers and the exit
+code, and discards the content and the arguments.
+
+| Evidence in the `GENERIC` step | Status |
+| --- | --- |
+| `status`: `CANCELLED`, `CANCELED` | `cancelled` |
+| `status`: `TIMEOUT`, `TIMED_OUT` | `timed_out` |
+| `status`: `ERROR`, `FAILED` | `failed` |
+| `Command exited with code N`, not 0, on the first line after `Completed At` | `failed` |
+| None of these | `succeeded` |
+
+| Tools | Category |
+| --- | --- |
+| `read_file`, `view_file`, `view_file_outline`, `view_code_item`, `list_dir` | `file_read` |
+| `write_file`, `edit_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content` | `file_write` |
+| `run_command`, `manage_task`, `command_status`, `send_command_input` | `shell_exec` |
+| `search_web`, `search_marketplace`, `grep_search`, `find_by_name`, `read_url_content` | `search` |
+| `invoke_subagent`, `define_subagent`, `manage_subagents`, `send_message`, `swarm`, `run_workflow` | `subagent_spawn` |
+| `call_mcp_tool`, `list_resources`, `read_resource` | `mcp_call` |
+| `update_focus`, `update_steps` | `ui_status` |
+| Any other tool | `antigravity_tool` |
+
+### Missing results
+
+- **At the end of the file**, the transcript can still be growing. A last
+  response with a missing result is deferred with all its calls, so that a later
+  import never changes a published record. `--finalize` publishes it. Use it
+  only when the session has ended and no line will follow.
+- **Before other steps**, a result can no longer arrive. The call is published
+  at once.
+
+A call that is published without a result has the status `cancelled`, no times
+and the gap `missing_tool_result`.
+
+## Ranges
+
+`--from-step` and `--to-step` select responses by `step_index`, and `--since-ms`
+and `--until-ms` by `created_at`. All bounds are inclusive and can be combined.
+A selected response brings all its tool calls, even when they lie beyond the
+upper bound. With a time bound, a response without `created_at` is not selected.
+
+[Preview](../cli-design.md#preview-identity-and-selection) reports the first and
+last selected response by step and by creation time. Deferred responses and
+later tool results do not extend these bounds.

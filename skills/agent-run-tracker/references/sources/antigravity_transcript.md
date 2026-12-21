@@ -1,24 +1,29 @@
 # Antigravity transcript JSONL
 
-`art ingest antigravity` reads an Antigravity transcript JSONL. Select
-request groups using the step or timestamp bounds recorded for this run.
+`art ingest antigravity` reads `$log`: the transcript of one conversation,
+`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`
+or `transcript.jsonl`. Pass a transcript that was copied elsewhere with
+`--source-anchor "$conversation"`; only the digest of the ID is published. A
+subagent writes a transcript of its own.
 
-For Antigravity, use the same inclusive range for both commands.
+Set `$first` and `$last` to the `step_index` of the first and the last
+`PLANNER_RESPONSE` of this Run. Both ends are inclusive, and the tool calls of a
+response follow it. To select by the creation time of the responses, use
+`--since-ms "$start" --until-ms "$end"` in both commands instead. The ranges of
+two Runs must not overlap.
 
 ```sh
 art --json ingest inspect antigravity --file "$log" --from-step "$first" --to-step "$last"
 ```
 
-Check `range.first_step` and `range.last_step` against the saved planner
-steps. The request times describe those responses. A deferred response
-can leave the last selected step earlier than the requested end.
-After verifying the active Run, import that range.
+Compare `range.first_step` and `range.last_step` with the saved steps. While the
+transcript grows, a last response without all its tool results is deferred, so
+`range.last_step` can be lower than `$last`. The transcript names no engine
+version.
 
 ```sh
 art --json ingest antigravity --file "$log" --from-step "$first" --to-step "$last"
 ```
 
-Alternatively use `--since-ms "$start" --until-ms "$end"` for inclusive
-millisecond bounds. Keep adjacent runs disjoint. While a transcript grows,
-leave pending tool results deferred. Add `--finalize` to both commands only
-after the source session has ended.
+Import the same range again to collect a deferred response. Add `--finalize` to
+both commands only after the session has ended.

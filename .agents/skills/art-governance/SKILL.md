@@ -1,15 +1,15 @@
 ---
 name: art-governance
-description: Lightweight contributor governance for agent-run-tracker: Conventional Commits, paired canonical Harness/Model and optional Agent-Run trailers, PR review thread etiquette, compatibility/i18n/user-skill synchronization, and local verification commands.
+description: "Contributor governance for agent-run-tracker: Conventional Commits, paired canonical Harness/Model and optional Agent-Run trailers, PR review threads, files to change together, local verification, and release preparation."
 ---
 
 # ART Governance
 
-Use this skill when creating Issues, writing commits, opening PRs, addressing review feedback, or changing CLI/schema/registry/adapter behavior in `agent-run-tracker`.
+Use this skill when creating Issues, writing commits, opening PRs, addressing review feedback, preparing a release, or changing CLI, schema, registry or adapter behavior in `agent-run-tracker`.
 
 ## Issue and PR Workflow
 
-- Default to one Issue per PR. Use `Closes #<issue>` in the PR body and `Refs: #<issue>` in commit trailers.
+- Default to one Issue per PR. Use `Closes #<issue>` in the PR body and `Refs: #<issue>` in commit trailers. A release PR needs no Issue.
 - Keep scope narrow and document out-of-scope items, verification results, and compatibility impact in the PR description.
 - When addressing PR review feedback:
   - Reply directly on **every** handled review thread citing the fix commit SHA and exact change.
@@ -47,7 +47,7 @@ Refs: #<issue>
 `agent-run-tracker` and `agent-run-registry` are published crates with real downstream data repositories:
 
 - Follow `docs/compatibility.md`: distinguish read-only reporting/cache compatibility for historical records from write-time and `art validate` checks.
-- When changing CLI behavior, schemas, registries, pricelists, or adapters, keep these synchronized in the same PR:
+- When a PR changes CLI behavior, schemas, registries, pricelists, or adapters, update these in the same PR:
   - `docs/` (normative docs, `docs/sources/`, `docs/registry.md`, `docs/compatibility.md`)
   - `locales/en/` and `locales/zh-CN/` (for any user-facing CLI text)
   - `skills/agent-run-tracker/` (the portable end-user Skill)
@@ -69,3 +69,14 @@ When dependencies or `Cargo.lock` change, also verify:
 ```sh
 cargo-deny --locked check advisories
 ```
+
+## Preparing a Release
+
+Merging a new workspace version to `main` starts `.github/workflows/release.yml`, which waits for a maintainer's approval in the `release` environment and then publishes both crates, the tag and the GitHub Release. The release PR contains:
+
+1. **Version**: `[workspace.package].version` and the `agent-run-registry` requirement in `Cargo.toml`, then `Cargo.lock`.
+2. **Changelog**: rename `## Unreleased` to `## <version>` and edit it for readers of the release notes: "Highlights" says what users can do, and "Upgrading" says what they must do or check. Compare it with every merged PR since the last tag, so that nothing visible to users is missing. Rules and field lists belong in `docs/`.
+3. **Pinned versions in text**: `README.md`, `README.zh-CN.md`, and `skills/agent-run-tracker/` (find them with `git grep -nF "<old version>"`).
+4. **Registries and prices**, when they are refreshed: follow `docs/registry.md`.
+
+After the release is public, move the pin in the data repository (`art-version.json`) in a PR of its own. Until then, do not publish records that only the new release can validate.

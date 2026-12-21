@@ -1,29 +1,36 @@
 # Claude Code OTel logs
 
-`art ingest claude-code-otel` reads `$log`: OTLP JSON lines of the log
-events that Claude Code exported through OpenTelemetry, as a local OTLP
-receiver wrote them.
+`art ingest claude-code-otel` reads `$log`: OTLP JSON lines of the log events
+that Claude Code exported through OpenTelemetry, as a local OTLP receiver wrote
+them.
 
-A Claude Code session whose OTel logs were captured from its start can be
-imported from them instead of its transcript, with `ingest claude-code-otel`
-and the same bounds; the file may hold several sessions, so pass the session
-ID with `--source-anchor`. Choose one source per session: once either source
-has written a record of a session, the other fails with
-`anchor_source_conflict`. A tool whose request has not arrived counts in
-`pending_tools` like any other, and `--finalize` never publishes it.
+Use this source only for a session whose logs were captured from its start.
+Choose one source per session: once this source or the
+[transcript](claude_code_transcript.md) has written a record of a session, the
+other fails with `anchor_source_conflict`.
 
-Save that ID as `$session`; only its digest is published. Take `$start` and
-`$end` as the [transcript page](claude_code_transcript.md) states them. The
-bounds select a request by the `event.timestamp` of its `api_request` event.
+The file may hold several sessions. Save the ID of this Run's session as
+`$session`; only its digest is published. Take `$start` and `$end` as the
+[transcript page](claude_code_transcript.md#set-the-bounds) states them. They
+select a request by the `event.timestamp` of its `api_request` event, which is
+when the request ended, not when it started.
 
 ```sh
 art --json ingest inspect claude-code-otel --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
 
-Check the preview's request bounds against those event timestamps.
-The engine evidence comes from `app.version`. A resource's
-`service.version` can identify a different application.
+Check the request bounds of the preview against those event timestamps. The
+engine version comes from the event attribute `app.version`. A resource's
+`service.version` can be the version of another application.
 
 ```sh
 art --json ingest claude-code-otel --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
+
+A tool whose request is not in the file counts in `pending_tools` like any other
+pending tool, and `--finalize` never publishes it. Add `--finalize` to both
+commands only after the session has ended.
+
+The totals of a Run are always lower bounds, because the file does not prove
+that every event arrived. ART adds the coverage gap `otel_delivery_unconfirmed`
+itself.

@@ -1,44 +1,83 @@
 # GitHub Copilot OTel logs
 
-`art ingest copilot-otel` reads `$log`: the flattened JSON-lines file that
-GitHub Copilot's local OpenTelemetry file exporter wrote, holding `span` and
-`metric` records.
+`art ingest copilot-otel` reads `$log`: the JSON-lines file that GitHub
+Copilot's local OpenTelemetry file exporter writes, for the CLI and the App.
 
-Enable OTel before the session starts, for the CLI with
-`COPILOT_OTEL_ENABLED=true`, `COPILOT_OTEL_EXPORTER_TYPE=file` and
-`COPILOT_OTEL_FILE_EXPORTER_PATH`, and for the App in its telemetry settings.
-Keep `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=NO_CONTENT`; a file that
-carries prompt or response content is refused.
+## Capture
 
-The App writes one append-only file across its lifetime, so it accumulates
-sessions. The reader registers exactly one source session per import, so pass
-`--session` with the `gen_ai.conversation.id` of the session you are
-accounting. Without it a multi-session file is rejected.
+Enable the exporter before the session starts. An earlier call is not in the
+file and cannot be added later. For the CLI, set:
 
-`art ingest inspect copilot-otel` takes no `--session`. Its statistics
-describe the whole file it read, so on a multi-session App file they are not
-the preview of the session a later `--session` import accounts. Use the
-unscoped probe to observe the file, and select the session at import time.
+```sh
+export COPILOT_OTEL_ENABLED=true
+export COPILOT_OTEL_EXPORTER_TYPE=file
+export COPILOT_OTEL_FILE_EXPORTER_PATH="$log"
+export OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=NO_CONTENT
+```
+
+For the App, use its telemetry settings. Keep content capture off: the import
+refuses a file that holds prompt, response or tool content.
+
+## Preview
 
 ```sh
 art --json ingest inspect copilot-otel --file "$log"
+```
 
+The preview takes no `--session` and describes the whole file. Its `events`,
+`requests` and `tools` are always 0, and an empty `redaction_violations` proves
+nothing. Read the object `phase0_copilot_otel` instead:
+
+| Field | Check |
+| --- | --- |
+| `content_attributes` | Must be 0, or the import is refused |
+| `source_sessions` | If above 1, the import needs `--session` |
+| `pending_calls`, `pending_tools` | Units that an import skips now |
+| `canonical_call_candidates`, `tool_spans` | Calls and tool executions in the file |
+
+Copilot writes the root of an invocation only when the invocation ends, so every
+call of a running invocation is pending. Import after it ends.
+
+## Import
+
+```sh
 art --json ingest copilot-otel --file "$log" --run "$run" --session "$session"
 ```
 
-The probe writes no candidate events, so the top-level request and tool
-counts and an empty `redaction_violations` do not show that the file is
-complete or free of capture. Read the `phase0_copilot_otel` object instead:
-`pending_calls` and `pending_tools` for units whose evidence has not all
-arrived, `content_attributes` for content a capture-enabled file carries,
-`canonical_call_candidates` for distinct call identities, and `tool_spans`
-for observed tool executions.
+- `--run` is required. The active Run is not used.
+- `$session` is the `gen_ai.conversation.id` of the session to account. The App
+  collects all its sessions in one file, so always pass it for the App.
+- An import takes the whole session. All of a session belongs to one Run, and an
+  import into a second Run is refused.
+- Repeat the import when the session has grown. Records already in the Run are
+  skipped.
 
-A root `invoke_agent` span is exported only when the invocation ends, so a
-file captured mid-session holds calls whose trace has no root yet, and those
-stay pending. This probe is still a whole-file observation; it cannot prove
-that one session is complete.
+The file does not prove that it holds every call. End the Run with
+`--completeness partial --gap-reason otel_delivery_unconfirmed`; its totals are
+lower bounds. A tool whose result the file does not state is recorded as
+`unknown`, which is normal for tools of the App that are not shell commands.
 
-A journal file is not a substitute: `ingest copilot-session` reconciles an
-existing OTel primary and never accounts a call on its own. Choose the OTel
-file as the source of accounting facts.
+The [session journal](copilot_session_journal.md) can check an import, but it is
+no source of usage.
+
+## Import repeatedly
+
+`art copilot watch` imports a growing file until it is stopped, and `--once`
+runs a single round:
+
+```sh
+art --json copilot watch --file "$log" --run "$run" --once
+```
+
+It has no `--session`, so a file of several sessions is refused. To import at
+the end of each session instead, print the hook configuration and review it
+before you install it:
+
+```sh
+art copilot install-hooks --otel-file "$log" --run "$run" --print
+```
+
+The same command without `--print` writes the hook file in the user's Copilot
+configuration, or in the repository with `--repo-hook`. Change either only with
+the user's permission. The hook names one fixed Run, so remove it or install it
+again when the work moves to another Run.
