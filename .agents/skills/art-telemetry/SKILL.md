@@ -28,7 +28,7 @@ If `extensions.worktreeConfig` is enabled, read and write `<git-common-dir>/conf
 | :--- | :--- |
 | `true` | Verify dogfooding prerequisites (§2), then record the Run (§3). |
 | `false` | Skip telemetry silently; do not prompt, read logs, or write records. |
-| unset (exit `1`) | Explain purpose, privacy boundaries (redacted metadata only, no prompts/paths/actual bills), and persistence (`git config --local art.telemetry.enabled`), then ask the developer. In unattended mode, skip without setting `false`. |
+| unset (exit `1`) | Apply the fresh-clone fallback (`AGENT_RUN_TRACKER_TELEMETRY`) in `AGENTS.md`. With no answer from it, explain purpose, privacy boundaries (redacted metadata only, no prompts/paths/actual bills), and persistence (`git config --local art.telemetry.enabled`; in a clone that will be discarded, `AGENT_RUN_TRACKER_TELEMETRY`), then ask the developer. Skip without setting `false` only in an unattended session as `AGENTS.md` defines it: a cloud, remote, or agent-platform session where the developer can answer is attended. |
 | invalid / error (other non-zero exit) | Report the config error, leave the config untouched, skip telemetry, and continue the primary task. |
 
 Read the publishing preference with the same `--local` (or common-dir `--file`) scope:
@@ -42,7 +42,7 @@ git config --local --get art.telemetry.publish
 | `pr` | Public data repo: preview and publish with `--via pr`. Enabling `--auto-merge` requires separate explicit authorization (§3.6). |
 | `push` | Private data repo: preview and publish with `--via push`. |
 | `local` | Keep records locally; do not call `art publish`. |
-| unset (exit `1`) | Stop before publishing and ask the developer which mode to configure locally. |
+| unset (exit `1`) | Read `AGENT_RUN_TRACKER_TELEMETRY_PUBLISH` as the fresh-clone fallback in `AGENTS.md` describes: `pr`, `push`, or `local` is the developer's answer, written back with `git config --local art.telemetry.publish` and named as the source in your reply; any other non-empty value is a config error (row below). If it is not set or empty, stop before publishing and ask the developer which mode to configure locally. |
 | invalid / error | Do not publish; report the config error and continue the primary task. |
 
 ## 2. Dogfooding Red Lines
