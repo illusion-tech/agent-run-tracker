@@ -16,6 +16,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # 发布任务只在发布新版本时生成发布说明，这里不发布，只测试并试生成。
+      - run: bash .github/scripts/release_test.sh
 
   i18n:
     name: CLI languages (${{ matrix.os }})

@@ -42,25 +42,10 @@ release_archives() {
   done < <(release_targets)
 }
 
-# 打印 CHANGELOG.md 中 `## <版本>` 一节，标题各升一级；没有这一节时不打印。
-# GitHub 在 Release 中把段落里的每个换行都显示为强制换行，在仓库的 .md 文件中
-# 则当作空格，所以把段落与列表项的折行接成一行。代码块、标题、表格、引用、列表
-# 的分项与显式的强制换行（行尾两个空格或反斜杠）保持原样。
+# 打印标准输入的 CHANGELOG.md 中 `## $VERSION` 一节，作为发布说明的正文；规则见
+# release_notes.awk。没有这一节、该节为空或含有不支持的写法时返回非零。
 release_notes() {
-  tr -d '\r' < CHANGELOG.md \
-    | awk -v head="## $VERSION" '
-      function flush() { if (have) print buf; have = 0; buf = "" }
-      !found || done { if ($0 == head) found = 1; next }
-      /^[ \t]*(```|~~~)/ { flush(); print; code = !code; next }
-      code { print; next }
-      /^## / { done = 1; next }
-      /^#+[ \t]/ { flush(); sub(/^###/, "##"); print; next }
-      /^[ \t]*$/ || /^[ \t]*[|>]/ { flush(); print; next }
-      /^[ \t]*([-*+]|[0-9]+[.)])[ \t]/ { flush() }
-      { if (have) sub(/^[ \t]+/, ""); buf = have ? buf " " $0 : $0; have = 1 }
-      /(  |\\)$/ { flush() }
-      END { flush() }
-    '
+  tr -d '\r' | awk -v head="## $VERSION" -f "${BASH_SOURCE[0]%/*}/release_notes.awk"
 }
 
 # 打包并编译两个 crate，核对将要上传的内容：只含 Git 跟踪的文件与 Cargo 生成的
