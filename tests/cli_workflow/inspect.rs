@@ -2148,6 +2148,51 @@ impl Watched {
         self.source.with_file_name(format!("otel.{number}.jsonl"))
     }
 
+    /// The invocation of a subagent whose spans have trace `trace`, started by
+    /// the tool of trace `parent`.
+    fn subagent(trace: &str, parent: &str) -> String {
+        let text = Self::span(trace, "sub", "invoke_agent", json!({}));
+        let mut span: Value = serde_json::from_str(&text).unwrap();
+        span["parentSpanId"] = json!(format!("tool-{parent}"));
+        format!("{span}\n")
+    }
+
+    /// The spans of `text`, started now instead of long ago. No earlier round
+    /// ran in the same millisecond.
+    fn started_now(text: &str) -> String {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let time = json!([now.as_secs(), now.subsec_nanos()]);
+        text.lines()
+            .map(|line| {
+                let mut span: Value = serde_json::from_str(line).unwrap();
+                span["startTime"] = time.clone();
+                span["endTime"] = time.clone();
+                format!("{span}\n")
+            })
+            .collect()
+    }
+
+    /// Where generation `number` is while the watcher cannot find it.
+    fn hidden(&self, number: usize) -> PathBuf {
+        self.source.with_file_name(format!("hidden.{number}.jsonl"))
+    }
+
+    /// Make generation `number` readable again.
+    fn restore(&self, number: usize) {
+        fs::rename(self.hidden(number), self.archive(number)).unwrap();
+    }
+
+    /// Move the current generation to `away`, start the next one with `text`
+    /// and run a round.
+    fn rotate(&self, away: PathBuf, text: &str) {
+        fs::rename(&self.source, away).unwrap();
+        fs::write(&self.source, text).unwrap();
+        self.poll();
+    }
+
     /// Run `command` on the file.
     fn run(&self, command: &[&str]) -> std::process::Output {
         let target = [
@@ -2227,6 +2272,18 @@ impl Watched {
         )
     }
 
+    /// The traces of the published requests: a chat of trace `a` states the
+    /// model `model-a`.
+    fn requests(&self) -> Vec<String> {
+        let mut traces: Vec<_> = self
+            .records("request_completed")
+            .iter()
+            .map(|request| request["raw_model_id"].as_str().unwrap()["model-".len()..].to_owned())
+            .collect();
+        traces.sort();
+        traces
+    }
+
     /// The published tools by name, each with the model of the request that
     /// its `request_id` names. A chat of trace `a` states the model `model-a`.
     fn links(&self) -> Vec<(String, Option<String>)> {
@@ -2249,15 +2306,20 @@ impl Watched {
         links
     }
 
-    /// The offsets kept for the session, one per generation, and the
-    /// committed offset of the file.
-    fn kept(&self) -> (Vec<u64>, u64) {
-        let state = fs::read_dir(self.root.join("data/.art/copilot-watch"))
+    /// The private state file of the watcher.
+    fn state_file(&self) -> PathBuf {
+        fs::read_dir(self.root.join("data/.art/copilot-watch"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .unwrap();
-        let state: Value = serde_json::from_str(&fs::read_to_string(state).unwrap()).unwrap();
+            .unwrap()
+    }
+
+    /// The offsets kept for the session, one per generation, and the
+    /// committed offset of the file.
+    fn kept(&self) -> (Vec<u64>, u64) {
+        let state = fs::read_to_string(self.state_file()).unwrap();
+        let state: Value = serde_json::from_str(&state).unwrap();
         let anchor = agent_run_tracker::identity::PublicAnchor::derive(
             agent_run_tracker::copilot::COPILOT_SESSION,
             Self::SESSION,
@@ -2399,6 +2461,210 @@ fn copilot_watcher_holds_a_tool_until_the_request_it_names_can_be_read() {
             assert_eq!(watched.links(), expected, "{name}");
             assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
         }
+    }
+}
+
+/// The root of a request can be read while the file of that request cannot. It
+/// is kept until that file is back, however many files follow, and so is each
+/// span of the chain that leads from a subagent to the root.
+#[test]
+fn copilot_watcher_keeps_the_root_of_a_request_that_cannot_be_read() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::tool);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let sub = Watched::subagent("s", "a");
+    // The first file as one round reads it, what is added to it after that
+    // round, the files that follow, and the requests of all of them.
+    let cases = [
+        (
+            "root",
+            [chat("a"), String::new()],
+            vec![[agent("a"), done("b")].concat(), done("c")],
+            "a b c",
+        ),
+        (
+            "root-before-a-pending-chat",
+            [chat("a"), String::new()],
+            vec![
+                [agent("a"), done("b"), chat("e")].concat(),
+                [agent("e"), done("c")].concat(),
+                done("d"),
+            ],
+            "a b c d e",
+        ),
+        (
+            "added-after-the-round",
+            [chat("a"), chat("x")],
+            vec![[agent("a"), agent("x"), done("b")].concat(), done("c")],
+            "a b c x",
+        ),
+        (
+            "subagent",
+            [chat("s"), String::new()],
+            vec![
+                [sub.clone(), done("b")].concat(),
+                [tool("a"), done("c")].concat(),
+                [agent("a"), done("d")].concat(),
+                done("e"),
+            ],
+            "b c d e s",
+        ),
+        (
+            "subagent-invocation-hidden",
+            [[chat("s"), sub].concat(), String::new()],
+            vec![
+                [tool("a"), done("b")].concat(),
+                [agent("a"), done("c")].concat(),
+                done("d"),
+            ],
+            "b c d s",
+        ),
+    ];
+    for (name, [first, added], files, requests) in cases {
+        let watched = Watched::new(&format!("watch-root-kept-{name}"));
+        fs::write(&watched.source, &first).unwrap();
+        watched.poll();
+        fs::write(&watched.source, [first, added].concat()).unwrap();
+        for (index, file) in files.iter().enumerate() {
+            let away = match index + 1 {
+                1 => watched.hidden(1),
+                number => watched.archive(number),
+            };
+            watched.rotate(away, file);
+        }
+        let hidden = watched.requests();
+        assert!(hidden.len() < requests.split(' ').count(), "{name}");
+
+        watched.restore(1);
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.requests().join(" "), requests, "{name}");
+            assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
+        }
+    }
+}
+
+/// The file with the root can be out of reach too, and the two files can come
+/// back in either order.
+#[test]
+fn copilot_watcher_waits_for_every_file_between_a_request_and_its_root() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::tool);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    for order in [[1, 2], [2, 1]] {
+        let watched = Watched::new(&format!("watch-chain-hidden-{}", order[0]));
+        fs::write(&watched.source, chat("s")).unwrap();
+        watched.poll();
+        let second = [Watched::subagent("s", "a"), done("b")].concat();
+        watched.rotate(watched.hidden(1), &second);
+        let third = [tool("a"), agent("a"), done("c")].concat();
+        watched.rotate(watched.hidden(2), &third);
+        watched.rotate(watched.archive(3), &done("d"));
+
+        watched.restore(order[0]);
+        watched.poll();
+        watched.rotate(watched.archive(4), &done("e"));
+        assert_eq!(watched.requests().join(" "), "b c d e");
+
+        watched.restore(order[1]);
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.requests().join(" "), "b c d e s");
+            assert_eq!(watched.kept().0, Vec::<u64>::new());
+        }
+    }
+}
+
+/// A file that is kept for a hidden one can hold a request that is published
+/// already. Its root is not read any more, and nothing waits for it.
+#[test]
+fn copilot_watcher_forgets_a_published_request_without_its_root() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let watched = Watched::new("watch-root-gone");
+    fs::write(&watched.source, chat("a")).unwrap();
+    watched.poll();
+    let second = [agent("a"), done("b")].concat();
+    watched.rotate(watched.hidden(1), &second);
+    // C starts after the first file was replaced, and ends in the third one.
+    let second = [second, Watched::started_now(&chat("c"))].concat();
+    fs::write(&watched.source, second).unwrap();
+    watched.poll();
+    for (number, text) in [(2, [agent("c"), done("d")].concat()), (3, done("e"))] {
+        watched.rotate(watched.archive(number), &Watched::started_now(&text));
+    }
+    assert_eq!(watched.requests(), ["b", "c", "d", "e"]);
+
+    watched.restore(1);
+    for _ in 0..2 {
+        watched.poll();
+        assert_eq!(watched.requests(), ["a", "b", "c", "d", "e"]);
+        assert_eq!(watched.kept().0, Vec::<u64>::new());
+    }
+}
+
+/// The state of an earlier version names only the generation and the offset,
+/// and lists a file that cannot be read after the current one.
+#[test]
+fn copilot_watcher_keeps_the_root_with_the_state_of_an_earlier_version() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let watched = Watched::new("watch-root-kept-old-state");
+    fs::write(&watched.source, chat("a")).unwrap();
+    watched.poll();
+    watched.rotate(watched.hidden(1), &[agent("a"), done("b")].concat());
+
+    let mut state: Value =
+        serde_json::from_str(&fs::read_to_string(watched.state_file()).unwrap()).unwrap();
+    let generation = state["generation"].clone();
+    for entries in state["pending"].as_object_mut().unwrap().values_mut() {
+        let entries = entries.as_array_mut().unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries.iter_mut() {
+            *entry = json!({"generation": entry["generation"], "offset": entry["offset"]});
+        }
+        let current = entries
+            .iter()
+            .position(|entry| entry["generation"] == generation)
+            .unwrap();
+        entries.swap(0, current);
+    }
+    fs::write(watched.state_file(), format!("{state}\n")).unwrap();
+
+    watched.rotate(watched.archive(2), &done("c"));
+    watched.restore(1);
+    watched.poll();
+    assert_eq!(watched.requests(), ["a", "b", "c"]);
+    assert_eq!(watched.kept().0, Vec::<u64>::new());
+}
+
+/// An archive that is lost for good is never read again. The files that follow
+/// are not kept for it, whether their own archives can be read or are lost too.
+#[test]
+fn copilot_watcher_state_does_not_grow_after_an_archive_is_lost() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    for lost in [false, true] {
+        let watched = Watched::new(&format!("watch-archive-lost-{lost}"));
+        fs::write(&watched.source, chat("lost")).unwrap();
+        watched.poll();
+        watched.rotate(
+            watched.hidden(1),
+            &[agent("lost"), chat("2"), agent("2")].concat(),
+        );
+        let mut kept = Vec::new();
+        for number in 3..=8 {
+            let away = if lost {
+                watched.hidden(number - 1)
+            } else {
+                watched.archive(number - 1)
+            };
+            let trace = number.to_string();
+            let text = Watched::started_now(&[chat(&trace), agent(&trace)].concat());
+            watched.rotate(away, &text);
+            // The current file is read whole in each round anyway.
+            kept.push(watched.kept().0.len());
+        }
+        assert_eq!(watched.requests(), ["2", "3", "4", "5", "6", "7", "8"]);
+        // The lost file, the one that holds its root, and the current one.
+        assert_eq!(kept, [3; 6], "lost: {lost}");
     }
 }
 

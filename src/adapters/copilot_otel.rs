@@ -6,6 +6,7 @@
 //! contract.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -121,6 +122,9 @@ struct Call {
     service_request: Option<String>,
     usage: NormalizedUsage,
     status: TerminalStatus,
+    /// Whether the call is pending here although the Run holds it: the text
+    /// that verified it is not read any more.
+    published: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +138,7 @@ struct Invocation {
     root: bool,
     /// Byte offset of the span's line.
     offset: u64,
+    started_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +405,8 @@ impl Parsed {
     ///
     /// A call that is published without a request stays so and waits for
     /// nothing. It is taken for the writer to compare the rest of it.
+    ///
+    /// This also looks up which pending requests the Run holds already.
     pub fn settle_tools<'r>(
         &mut self,
         incomplete: bool,
@@ -459,6 +466,14 @@ impl Parsed {
             tool.known_response = known_response;
         }
         self.tools = tools;
+        for call in &mut self.calls {
+            call.published = call.status == TerminalStatus::Pending
+                && call.conversation.as_deref().is_some_and(|session| {
+                    PublishedSession::new(session, &published)
+                        .request_of_span(&call.trace, &call.span)
+                        .is_some()
+                });
+        }
         self.registered = self
             .source_sessions()
             .into_iter()
@@ -592,9 +607,9 @@ impl Parsed {
     }
 
     /// The byte offset of every line that a later import of this text still
-    /// needs, ascending: the pending calls, the tools that are pending or that
-    /// a text without anything to import leaves, unless they are published,
-    /// and the spans that verify the invocation of each.
+    /// needs, ascending: the calls that are pending, the tools that are pending
+    /// or that a text without anything to import leaves, and the spans that
+    /// verify the invocation of each. What is published needs no later import.
     ///
     /// Used to map each of them back to the generation that holds it when the
     /// parse input was a concatenation of several generations.
@@ -603,7 +618,7 @@ impl Parsed {
         let calls = self
             .calls
             .iter()
-            .filter(|call| call.status == TerminalStatus::Pending)
+            .filter(|call| call.status == TerminalStatus::Pending && !call.published)
             .map(|call| (call.offset, call.trace.as_str()));
         let tools = self
             .tools
@@ -620,6 +635,29 @@ impl Parsed {
             }
         }
         out.into_iter().collect()
+    }
+
+    /// Whether a span on the lines of `place` had started by `time_ms`, or
+    /// states no start.
+    ///
+    /// The spans that verify another one started no later than it did.
+    pub fn has_span_started_by(&self, place: &Range<u64>, time_ms: i64) -> bool {
+        let calls = self
+            .calls
+            .iter()
+            .map(|call| (call.offset, call.started_at_ms));
+        let tools = self
+            .tools
+            .iter()
+            .map(|tool| (tool.offset, tool.started_at_ms));
+        self.invocations
+            .iter()
+            .map(|invocation| (invocation.offset, invocation.started_at_ms))
+            .chain(calls)
+            .chain(tools)
+            .any(|(offset, start)| {
+                place.contains(&offset) && start.is_none_or(|start| start <= time_ms)
+            })
     }
 
     /// The single source session of the file, or an error when it holds
@@ -1535,6 +1573,7 @@ fn parse_call(record: &Value, attrs: &serde_json::Map<String, Value>, offset: u6
             ..Default::default()
         },
         status: terminal_status(record, attrs),
+        published: false,
     })
 }
 
@@ -1559,6 +1598,7 @@ fn parse_invocation(
             .and_then(Value::as_bool)
             == Some(true),
         offset,
+        started_at_ms: time_ms(record, "startTime"),
     })
 }
 
@@ -1979,6 +2019,25 @@ mod tests {
         assert!(!public.contains("call-a"));
         assert!(!public.contains("interaction-a"));
         assert!(!public.contains("trace-a"));
+    }
+
+    #[test]
+    fn a_span_without_a_start_may_have_started_at_any_time() {
+        let raw = format!("{CHAT}\n{INVOCATION}\n");
+        let lines = [
+            0..CHAT.len() as u64,
+            CHAT.len() as u64 + 1..raw.len() as u64,
+        ];
+        let parsed = parse(&raw).unwrap();
+        let started = |parsed: &Parsed, time| {
+            lines
+                .each_ref()
+                .map(|line| parsed.has_span_started_by(line, time))
+        };
+        assert_eq!(started(&parsed, 999), [false, true]);
+        assert_eq!(started(&parsed, 1_000), [true, true]);
+        let unknown = parse(&raw.replace("startTime", "otherTime")).unwrap();
+        assert_eq!(started(&unknown, -1), [true, true]);
     }
 
     #[test]

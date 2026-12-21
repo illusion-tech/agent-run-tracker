@@ -51,6 +51,16 @@ are described on their GitHub Release pages.
   `copilot_tool_request_conflict` also when only the records of the Run show it.
   Published records do not change: a tool that was published without its request
   stays so, and no longer stops the import when the request turns up later.
+- **`art copilot watch` finds the end of an invocation in any later file.** While
+  the archive with an unfinished request could not be read, the watcher kept only
+  the current file. When that file was rotated in turn, the root span in it was
+  forgotten, and the request stayed pending without a message after its archive
+  was back. The watcher now keeps every later file with a span that had started
+  before the archive was replaced. A lost archive no longer adds an entry for
+  each file that is lost after it. The private state of an earlier version is
+  read as it is. A request that an earlier version left pending like this can
+  still be added: join its archive and the files that follow it into one file,
+  in order, and import that into the same Run with `art ingest copilot-otel`.
 - **Copilot sessions keyed by response ID take no more imports.** A session that
   is registered with `otel_response_id_v1` is refused with
   `copilot_retired_key_scheme` before any write. Its records stay readable and
