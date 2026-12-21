@@ -112,6 +112,9 @@ pub trait Forge {
     /// `remote_url`. Called before anything is pushed, only when auto-merge
     /// is asked for.
     fn check_auto_merge(&mut self, remote_url: &str) -> Result<(), String>;
+    /// Every open pull request from branch `head` of the repository itself,
+    /// into any base. Fails when it cannot list them all.
+    fn list_open_from(&mut self, remote_url: &str, head: &str) -> Result<Vec<PullRequest>, String>;
     /// The open pull request from branch `head` into `base`, if any.
     fn find_open(
         &mut self,
@@ -339,6 +342,11 @@ pub fn publish_watched(
         .map_err(|err| runtime(format!("数据仓没有远端 `{}`: {err}", request.remote)))?
         .trim()
         .to_owned();
+    if request.via == Via::Pr {
+        // The forge is asked about the repository of the fetch URL: Git
+        // must push to that repository and no other.
+        check_push_targets(top, request.remote, &remote_url)?;
+    }
     let base_branch = match request.base_branch {
         Some(branch) => branch.to_owned(),
         None => default_branch(top, request.remote)?,
@@ -455,6 +463,11 @@ pub fn publish_watched(
         forge.check(&remote_url).map_err(runtime)?;
         if request.auto_merge {
             forge.check_auto_merge(&remote_url).map_err(runtime)?;
+        }
+        // A push to a branch that already exists changes every open pull
+        // request from it, into whatever base.
+        if current_head.is_none() && matches!(lease, Some(Some(_))) {
+            check_open_before_update(request, forge, &remote_url, &branch)?;
         }
     }
 
@@ -585,6 +598,89 @@ fn open_pull_request(
         reported.merge_queue_unknown = state.merge_queue_unknown;
     }
     Ok(())
+}
+
+/// Before a push that updates `branch`, which already exists: every open
+/// pull request from it must be known not to merge on its own, unless
+/// `--auto-merge` asked for that. A merge queue that cannot be read counts
+/// as merging.
+fn check_open_before_update(
+    request: &Request<'_>,
+    forge: &mut dyn Forge,
+    remote_url: &str,
+    branch: &str,
+) -> Result<(), WriteError> {
+    let unchecked = |err: String| {
+        WriteError::Runtime(format!(
+            "无法核对分支 {branch} 的打开的 PR，未更新该分支: {err}"
+        ))
+    };
+    let mut blocked = Vec::new();
+    for pr in forge
+        .list_open_from(remote_url, branch)
+        .map_err(unchecked)?
+    {
+        let state = forge.merge_state(remote_url, &pr).map_err(unchecked)?;
+        match state.in_merge_queue {
+            None => blocked.push(format!(
+                "{}: in_merge_queue unknown ({})",
+                pr.url,
+                state.merge_queue_unknown.unwrap_or_default()
+            )),
+            Some(true) if !request.auto_merge => {
+                blocked.push(format!("{}: in_merge_queue", pr.url))
+            }
+            Some(false) if state.auto_merge && !request.auto_merge => {
+                blocked.push(format!("{}: auto_merge", pr.url))
+            }
+            Some(_) => {}
+        }
+    }
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    Err(WriteError::Runtime(format!(
+        "未更新已有分支 {branch}：{OPEN_PR_MERGES}\n- {}",
+        blocked.join("\n- ")
+    )))
+}
+
+/// The reason of [`check_open_before_update`], which `i18n` reads back.
+const OPEN_PR_MERGES: &str = "它的打开的 PR 会自行合并或无法确认，而本次没有用 --auto-merge 授权或无法确认合并队列。先在 GitHub 上关闭自动合并或移出合并队列，或确认新记录可以随之合并后加 --auto-merge；无法确认合并队列时请在能用 GraphQL 的环境中发布：";
+
+/// Every URL that `git push <remote>` pushes to must name the repository
+/// of `remote_url`, as written or as the same GitHub repository.
+fn check_push_targets(top: &Path, remote: &str, remote_url: &str) -> Result<(), WriteError> {
+    let urls = git_text(top, &["remote", "get-url", "--push", "--all", remote])
+        .map_err(|err| WriteError::Runtime(format!("无法读取远端 `{remote}` 的推送地址: {err}")))?;
+    let others: Vec<&str> = urls
+        .lines()
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && !same_repository(url, remote_url))
+        .collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(WriteError::Runtime(format!(
+        "远端 `{remote}` 推送到的仓库与它的地址 {remote_url} 不同（{}）；--via pr 只向同一个仓库推送并开 PR，请让推送地址与地址指向同一仓库",
+        others.join(", ")
+    )))
+}
+
+/// Whether two remote URLs name the same repository: equal as written, or
+/// the same GitHub repository in any form (SSH or HTTPS, case aside).
+fn same_repository(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (github_repo(a), github_repo(b)) {
+        (Some(a), Some(b)) => {
+            a.host == b.host
+                && a.owner.eq_ignore_ascii_case(&b.owner)
+                && a.name.eq_ignore_ascii_case(&b.name)
+        }
+        _ => false,
+    }
 }
 
 fn check_name(name: &str, what: &str) -> Result<(), WriteError> {
@@ -1304,6 +1400,28 @@ pub mod gh_args {
         ])
     }
 
+    /// REST: every open pull request from branch `head` of the repository
+    /// itself, into any base. [`LIST_LIMIT`] per page.
+    pub fn list_open_from(repo: &GitHubRepo, head: &str) -> Vec<String> {
+        strings(&[
+            "api",
+            "--hostname",
+            &repo.host,
+            "--method",
+            "GET",
+            &repo.endpoint("/pulls"),
+            "-f",
+            "state=open",
+            "-f",
+            &format!("head={}:{head}", repo.owner),
+            "-f",
+            &format!("per_page={LIST_LIMIT}"),
+        ])
+    }
+
+    /// The most pull requests [`list_open_from`] asks for at once.
+    pub const LIST_LIMIT: usize = 100;
+
     /// REST: open a pull request from branch `head` into `base`. `-f` sends
     /// every value as a string, as written.
     pub fn create(
@@ -1511,6 +1629,21 @@ impl Forge for GhCli {
             })
     }
 
+    fn list_open_from(&mut self, remote_url: &str, head: &str) -> Result<Vec<PullRequest>, String> {
+        let repo = Self::repo(remote_url)?;
+        let out = Self::run(&repo, &gh_args::list_open_from(&repo, head))?;
+        let found: Vec<RestPull> =
+            serde_json::from_str(&out).map_err(|err| format!("无法解析打开的 PR 列表: {err}"))?;
+        // A full page may not be all of them.
+        if found.len() >= gh_args::LIST_LIMIT {
+            return Err(format!(
+                "分支 {head} 有 {} 个以上打开的 PR，无法确认已全部列出",
+                gh_args::LIST_LIMIT
+            ));
+        }
+        Ok(found.into_iter().map(PullRequest::from).collect())
+    }
+
     fn find_open(
         &mut self,
         remote_url: &str,
@@ -1611,7 +1744,7 @@ pub fn github_repo(url: &str) -> Option<GitHubRepo> {
 mod tests {
     use super::{
         GhCli, GitHubRepo, MergeMethod, check_repository, gh_args, gh_env, github_repo,
-        graphql_merge_state, rest_auto_merge,
+        graphql_merge_state, rest_auto_merge, same_repository,
     };
 
     fn repo(host: &str, owner: &str, name: &str) -> GitHubRepo {
@@ -1649,6 +1782,31 @@ mod tests {
         ] {
             assert_eq!(github_repo(url), None, "{url}");
         }
+    }
+
+    /// A push URL counts as the repository of the fetch URL in any form of
+    /// the same GitHub repository, and otherwise only as written.
+    #[test]
+    fn push_urls_name_the_repository_of_the_fetch_url() {
+        let fetch = "https://github.com/illusion-tech/data.git";
+        for same in [
+            fetch,
+            "git@github.com:illusion-tech/data.git",
+            "ssh://git@github.com/Illusion-Tech/Data",
+            "https://user@github.com/illusion-tech/data/",
+        ] {
+            assert!(same_repository(same, fetch), "{same}");
+        }
+        for other in [
+            "git@github.com:fork/data.git",
+            "https://github.com/illusion-tech/data-fork",
+            "https://ghe.example.com/illusion-tech/data",
+            "/srv/git/data.git",
+        ] {
+            assert!(!same_repository(other, fetch), "{other}");
+        }
+        assert!(same_repository("/srv/git/data.git", "/srv/git/data.git"));
+        assert!(!same_repository("/srv/git/data.git", "/srv/git/other.git"));
     }
 
     /// An owner or name that could change the REST path is not a GitHub
@@ -1694,6 +1852,7 @@ mod tests {
             &data, "main", "art/x", "title", "body"
         )));
         assert!(names_host(gh_args::pull(&data, 7)));
+        assert!(names_host(gh_args::list_open_from(&data, "art/x")));
         let merge = gh_args::enable_auto_merge(&data, 7, "abc", Some(MergeMethod::Rebase));
         assert!(merge.ends_with(&[
             "--match-head-commit".to_owned(),
@@ -1720,6 +1879,7 @@ mod tests {
             gh_args::list_open(&data, "main", "art/demo/task-1"),
             gh_args::create(&data, "main", "art/demo/task-1", "t", "b"),
             gh_args::pull(&data, 7),
+            gh_args::list_open_from(&data, "art/demo/task-1"),
         ];
         for args in &rest {
             assert_eq!(args[0], "api", "{args:?}");
@@ -1750,6 +1910,11 @@ mod tests {
             assert!(create.contains(&field.to_owned()), "{create:?}");
         }
         assert!(rest[3].ends_with(&["repos/illusion-tech/data/pulls/7".to_owned()]));
+        // Every base: no base filter.
+        let from = &rest[4];
+        assert_eq!(after(from, "--method").as_deref(), Some("GET"));
+        assert!(from.contains(&"head=illusion-tech:art/demo/task-1".to_owned()));
+        assert!(!from.iter().any(|arg| arg.starts_with("base=")), "{from:?}");
     }
 
     #[test]

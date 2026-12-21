@@ -229,6 +229,47 @@ impl Lang {
         }) {
             return Some(msg!(self, "bad-remote", remote = remote));
         }
+        if let Some((branch, blocked)) = raw.strip_prefix("未更新已有分支 ").and_then(|s| {
+            s.split_once(
+                "：它的打开的 PR 会自行合并或无法确认，而本次没有用 --auto-merge 授权或无法确认合并队列。先在 GitHub 上关闭自动合并或移出合并队列，或确认新记录可以随之合并后加 --auto-merge；无法确认合并队列时请在能用 GraphQL 的环境中发布：\n",
+            )
+        }) {
+            return Some(format!(
+                "{}\n{blocked}",
+                msg!(self, "open-pr-merges", branch = branch)
+            ));
+        }
+        if let Some((branch, reason)) = raw
+            .strip_prefix("无法核对分支 ")
+            .and_then(|s| s.split_once(" 的打开的 PR，未更新该分支: "))
+        {
+            let reason = self.diagnostic(reason);
+            return Some(msg!(
+                self,
+                "open-pr-unchecked",
+                branch = branch,
+                reason = reason
+            ));
+        }
+        if let Some(((remote, url), targets)) = raw
+            .strip_prefix("远端 `")
+            .and_then(|s| s.split_once("` 推送到的仓库与它的地址 "))
+            .and_then(|(remote, rest)| {
+                let rest = rest.strip_suffix(
+                    "）；--via pr 只向同一个仓库推送并开 PR，请让推送地址与地址指向同一仓库",
+                )?;
+                let (url, targets) = rest.split_once(" 不同（")?;
+                Some(((remote, url), targets))
+            })
+        {
+            return Some(msg!(
+                self,
+                "push-target-differs",
+                remote = remote,
+                url = url,
+                targets = targets
+            ));
+        }
         if let Some((repo, current)) = raw
             .strip_prefix("远端 ")
             .and_then(|s| s.strip_suffix("；请先把远端改为它现在的地址"))
