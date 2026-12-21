@@ -574,6 +574,8 @@ impl TelemetryDb {
                     agent TEXT,
                     since_ms INTEGER,
                     until_ms INTEGER,
+                    cutoff INTEGER NOT NULL,
+                    replaces_until_ms INTEGER,
                     published INTEGER NOT NULL,
                     pending INTEGER NOT NULL,
                     unanswered INTEGER NOT NULL,
@@ -871,9 +873,30 @@ impl TelemetryDb {
                 -- comes from the latest import: the one that saw the most
                 -- units and published the most of them; of two such, one
                 -- that could read the log, and then one that saw a launch
-                -- still running. A subagent proof of a file that misses
-                -- part of its chain proves its requests, nothing more: no
-                -- end, no continuation, no selection.
+                -- still running; a proof at a deferred Run's cutoff, read
+                -- once the session had stopped, before any other. A
+                -- subagent proof of a file that misses part of its chain
+                -- proves its requests, nothing more: no end, no
+                -- continuation, no selection.
+                -- `art run finalize` closes each range of a deferred Run at
+                -- the Run's cutoff, and its proofs (`cutoff`) name the range
+                -- each replaces: the same file, session and lower bound in
+                -- the Run, with the upper bound it was imported with
+                -- (`replaces_until_ms`, null for none). A replaced proof
+                -- still lists the requests it published, which the Run
+                -- holds; everything else it says of its range, what was
+                -- pending or running and the launches, ends, boundaries and
+                -- calls it saw, past the cutoff too, gives way to the proof
+                -- at the cutoff. Any other range stays as it is.
+                CREATE TEMP VIEW IF NOT EXISTS transcript_current AS
+                    SELECT c.*, (c.cutoff = 0 AND EXISTS (
+                        SELECT 1 FROM transcript_coverage k
+                        WHERE k.cutoff = 1 AND k.run_id = c.run_id
+                          AND k.source_anchor = c.source_anchor AND k.file = c.file
+                          AND k.agent IS c.agent AND k.since_ms IS c.since_ms
+                          AND k.replaces_until_ms IS c.until_ms
+                    )) AS replaced
+                    FROM transcript_coverage c;
                 CREATE TEMP VIEW IF NOT EXISTS transcript_decisive AS
                     SELECT run_id, source_anchor, file, agent, since_ms, until_ms,
                            MAX(CASE WHEN pick = 1 THEN pending END) AS pending,
@@ -895,21 +918,24 @@ impl TelemetryDb {
                     FROM (
                         SELECT c.*, ROW_NUMBER() OVER (
                             PARTITION BY run_id, source_anchor, file, agent, since_ms, until_ms
-                            ORDER BY published + pending DESC, published DESC,
+                            ORDER BY cutoff DESC, published + pending DESC, published DESC,
                                      calls_known DESC, open_launches DESC, pending DESC
                         ) AS pick
-                        FROM transcript_coverage c
+                        FROM transcript_current c
+                        WHERE NOT c.replaced
                     )
                     GROUP BY run_id, source_anchor, file, agent, since_ms, until_ms;
                 -- Every digest that any proof of a file and selection lists,
                 -- but the ends that a subagent file missing part of its
-                -- chain states.
+                -- chain states, and of a replaced proof all but its
+                -- requests.
                 CREATE TEMP VIEW IF NOT EXISTS transcript_items AS
                     SELECT DISTINCT c.run_id, c.source_anchor, c.file, c.agent,
                            c.since_ms, c.until_ms, i.kind, i.digest
-                    FROM transcript_coverage c
+                    FROM transcript_current c
                     JOIN transcript_coverage_items i ON i.ingest_event_id = c.ingest_event_id
-                    WHERE NOT (i.kind = 'final' AND c.broken = 1);
+                    WHERE NOT (i.kind = 'final' AND c.broken = 1)
+                      AND (NOT c.replaced OR i.kind = 'request');
                 -- The checks of a Run with Claude Code transcript requests
                 -- that its coverage proofs do not pass
                 -- (`docs/sources/claude_code_transcript.md`, report rule).
@@ -2417,6 +2443,8 @@ impl TelemetryDb {
             CoverageProof::Main {
                 since_ms,
                 until_ms,
+                cutoff,
+                replaces_until_ms,
                 requests,
                 pending_requests,
                 unanswered_attempts,
@@ -2434,6 +2462,8 @@ impl TelemetryDb {
                     file: "main",
                     since_ms: *since_ms,
                     until_ms: *until_ms,
+                    cutoff: *cutoff,
+                    replaces_until_ms: *replaces_until_ms,
                     published: length(requests),
                     pending: count(*pending_requests),
                     unanswered: count(*unanswered_attempts),
@@ -2459,6 +2489,8 @@ impl TelemetryDb {
             CoverageProof::Subagent {
                 since_ms,
                 until_ms,
+                cutoff,
+                replaces_until_ms,
                 agent,
                 requests,
                 pending_requests,
@@ -2473,6 +2505,8 @@ impl TelemetryDb {
                     agent: Some(agent.clone()),
                     since_ms: *since_ms,
                     until_ms: *until_ms,
+                    cutoff: *cutoff,
+                    replaces_until_ms: *replaces_until_ms,
                     published: length(requests),
                     pending: count(*pending_requests),
                     broken: *broken_links > 0,
@@ -2489,6 +2523,8 @@ impl TelemetryDb {
             CoverageProof::Compaction {
                 since_ms,
                 until_ms,
+                cutoff,
+                replaces_until_ms,
                 requests,
                 pending_requests,
                 compaction_segments,
@@ -2499,6 +2535,8 @@ impl TelemetryDb {
                     file: "compaction",
                     since_ms: *since_ms,
                     until_ms: *until_ms,
+                    cutoff: *cutoff,
+                    replaces_until_ms: *replaces_until_ms,
                     published: length(requests),
                     pending: count(*pending_requests),
                     calls_known: true,
@@ -2519,9 +2557,9 @@ impl TelemetryDb {
             .execute(
                 "INSERT OR IGNORE INTO transcript_coverage (
                     ingest_event_id, run_id, source_anchor, file, agent, since_ms, until_ms,
-                    published, pending, unanswered, unrooted, open_launches, calls_known,
-                    broken, continues, engine_verified
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    cutoff, replaces_until_ms, published, pending, unanswered, unrooted,
+                    open_launches, calls_known, broken, continues, engine_verified
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     event.ingest_event_id,
                     event.run_id,
@@ -2530,6 +2568,8 @@ impl TelemetryDb {
                     row.agent,
                     row.since_ms,
                     row.until_ms,
+                    row.cutoff,
+                    row.replaces_until_ms,
                     row.published,
                     row.pending,
                     row.unanswered,
@@ -3828,6 +3868,8 @@ struct TranscriptCoverageRow {
     agent: Option<String>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    cutoff: bool,
+    replaces_until_ms: Option<i64>,
     published: i64,
     pending: i64,
     unanswered: i64,

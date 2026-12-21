@@ -66,7 +66,12 @@ are described on their GitHub Release pages.
   interactive CLI (`cli`, also when the Desktop app's terminal panel
   starts it) from 2.1.353, not an unknown one. The proofs of one file and
   selection count together, and a later launch never withdraws an
-  earlier one's end, so the order of imports never matters. Such
+  earlier one's end, so the order of imports never matters. A proof
+  that `art run finalize` writes at a deferred Run's cutoff replaces the
+  proofs of the range it closes, the one it names by file, session and
+  bounds, so a deferred Run can be complete too: the replaced proofs keep
+  the requests they published, and what they state of the rest of their
+  range, past the cutoff too, gives way to the proof at the cutoff. Such
   a Run ended as `complete` is a complete Run: its totals and request
   count are exact, and it leaves `lower_bound_runs` for `complete_runs`.
   A subagent launched in the background reports no final reply, a copy

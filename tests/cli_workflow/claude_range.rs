@@ -1043,6 +1043,308 @@ fn an_ended_run_becomes_complete_once_its_subagent_file_is_imported() {
 }
 
 impl Cli {
+    /// The doctor's lower bounds and gaps, and the summary's complete Runs.
+    fn coverage(&self) -> (Value, Value, Value) {
+        let doctor = self.json(&["report", "doctor"]);
+        let summary = self.json(&["report", "summary"]);
+        (
+            doctor["lower_bound_runs"].clone(),
+            doctor["completeness_gaps"].clone(),
+            summary["complete_runs"].clone(),
+        )
+    }
+
+    /// A session file where the harness writes it.
+    fn native(&self, lines: &[String]) -> PathBuf {
+        let dir = self
+            .root
+            .join(".claude-config")
+            .join("projects")
+            .join("-work-repo");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{SESSION}.jsonl"));
+        let content: String = at_home(lines)
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&path, content).unwrap();
+        path
+    }
+}
+
+/// Import, defer, finalize, report, rebuild: the ranges that `finalize`
+/// closes at the cutoff replace the open ones that left B pending, so the
+/// Run holds A and B, not C, and is complete; a rebuilt cache agrees.
+#[test]
+fn a_finalized_run_is_complete_by_the_proofs_finalize_writes() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ];
+    let file = cli.native(&lines);
+    let file = file.to_str().unwrap();
+    assert_eq!(cli.ingest(file, None)["pending_requests"], json!(1));
+    // The proof was recorded after the cutoff: no unit, it moves nothing.
+    let until = (T + 2_500).to_string();
+    let deferred = cli.defer(&["--until-ms", &until]);
+    assert!(deferred.status.success(), "{deferred:?}");
+    // B is answered after the cutoff, C starts after it.
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    lines.push(progress("2026-12-08T10:00:03.500Z"));
+    lines.push(api("C-req", "2026-12-08T10:00:04.000Z"));
+    lines.push(reply("C", "C-req", "2026-12-08T10:00:05.000Z"));
+    cli.native(&lines);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    assert_eq!(Cli::requests_in(&run_file), 2);
+    // The open range still states B pending; the closed one replaces it.
+    let pending: Vec<_> = main_proofs(&run_file)
+        .iter()
+        .map(|proof| (proof["until_ms"].clone(), proof["pending_requests"].clone()))
+        .collect();
+    assert_eq!(
+        pending,
+        vec![(Value::Null, json!(1)), (json!(T + 2_500), json!(0))]
+    );
+    let complete = (json!([]), json!([]), json!(1));
+    assert_eq!(cli.coverage(), complete);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(cli.coverage(), complete);
+    cli.json(&["validate"]);
+}
+
+/// A session whose request A launched subagent X, which finished, and whose
+/// request B was sent before the cutoff.
+fn launching_session() -> Vec<String> {
+    let mut launch = record("assistant", "A-a", "2026-12-08T10:00:00.000Z");
+    launch["requestRef"] = json!("A-req");
+    launch["message"] = json!({"id": "A", "model": "claude", "stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "id": "T", "name": "Agent", "input": {}}],
+        "usage": {"input_tokens": 7, "cache_read_input_tokens": 0,
+                  "cache_creation_input_tokens": 0, "output_tokens": 5}});
+    let mut result = record("user", "T-r", "2026-12-08T10:00:01.000Z");
+    result["message"] =
+        json!({"content": [{"type": "tool_result", "tool_use_id": "T", "content": "x"}]});
+    result["toolUseResult"] = json!({"agentId": "agent-x", "status": "completed",
+        "totalToolUseCount": 0, "usage": {"input_tokens": 7, "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": 0, "output_tokens": 5}});
+    vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        launch.to_string(),
+        result.to_string(),
+        progress("2026-12-08T10:00:01.500Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ]
+}
+
+/// Subagent X's file where the harness writes it: its prompt, its request
+/// and the reply that hands its result back, with the usage its launch
+/// reports, then the result of the handback.
+fn subagent_x(cli: &Cli) -> PathBuf {
+    let sidechain = |mut value: Value| {
+        value["isSidechain"] = json!(true);
+        value["agentId"] = json!("agent-x");
+        value.to_string()
+    };
+    let mut prompt = record("user", "s1", "2026-12-08T10:00:00.100Z");
+    prompt["message"] = json!({"role": "user", "content": "x"});
+    let request: Value = serde_json::from_str(&api("X-req", "2026-12-08T10:00:00.200Z")).unwrap();
+    let mut answer: Value =
+        serde_json::from_str(&reply("X", "X-req", "2026-12-08T10:00:00.500Z")).unwrap();
+    answer["parentUuid"] = json!("s1");
+    answer["message"]["content"] =
+        json!([{"type": "tool_use", "id": "X-hb", "name": "SubagentHandback", "input": {}}]);
+    let mut handed = record("user", "X-hr", "2026-12-08T10:00:00.600Z");
+    handed["parentUuid"] = json!("X-a");
+    handed["message"] =
+        json!({"content": [{"type": "tool_result", "tool_use_id": "X-hb", "content": "x"}]});
+    let lines = at_home(&[prompt, request, answer, handed].map(sidechain));
+    let dir = cli
+        .root
+        .join(".claude-config")
+        .join("projects")
+        .join("-work-repo")
+        .join(SESSION)
+        .join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent-agent-x.jsonl");
+    fs::write(
+        &path,
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    path
+}
+
+/// A subagent imported while the session ran, before the deferral, whose
+/// reply that hands its result back was still the last of its file:
+/// `finalize` reads its file again and closes its range with the main one.
+#[test]
+fn a_finalized_run_proves_a_subagent_imported_before_the_deferral() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = launching_session();
+    let file = cli.native(&lines);
+    cli.ingest(file.to_str().unwrap(), None);
+    let subagent = subagent_x(&cli);
+    assert_eq!(
+        cli.ingest(subagent.to_str().unwrap(), None)["pending_requests"],
+        json!(1)
+    );
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    lines.push(progress("2026-12-08T10:00:03.500Z"));
+    cli.native(&lines);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    // A, the subagent's request and B.
+    assert_eq!(Cli::requests_in(&run_file), 3);
+    let complete = (json!([]), json!([]), json!(1));
+    assert_eq!(cli.coverage(), complete);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(cli.coverage(), complete);
+}
+
+/// What `finalize` did not read keeps the lower bound: a subagent launched
+/// before the cutoff whose file no import read.
+#[test]
+fn a_finalized_run_keeps_its_lower_bound_for_a_subagent_it_never_read() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let mut lines = launching_session();
+    let file = cli.native(&lines);
+    cli.ingest(file.to_str().unwrap(), None);
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    lines.push(progress("2026-12-08T10:00:03.500Z"));
+    cli.native(&lines);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    let (lower, gaps, complete) = cli.coverage();
+    assert_eq!((gaps, complete), (json!([]), json!(0)));
+    assert_eq!(lower[0]["coverage_checks"], json!(["subagent_unproven"]));
+    cli.json(&["sync", "rebuild"]);
+    let (lower, _, _) = cli.coverage();
+    assert_eq!(lower[0]["coverage_checks"], json!(["subagent_unproven"]));
+}
+
+/// A range imported up to a bound past the cutoff, while B, which starts
+/// between them, was still being answered: `finalize` closes that range at
+/// the cutoff and replaces it, so the Run holds A only and is complete.
+/// Had B been written, the deferral could not cut it out.
+#[test]
+fn a_finalized_run_replaces_the_bounded_range_it_imported() {
+    let lines = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:03.000Z"),
+    ];
+    let until = (T + 2_500).to_string();
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.native(&lines);
+    let file = file.to_str().unwrap();
+    assert_eq!(
+        cli.ingest(file, Some(T + 5_000))["pending_requests"],
+        json!(1)
+    );
+    let deferred = cli.defer(&["--until-ms", &until]);
+    assert!(deferred.status.success(), "{deferred:?}");
+    let mut later = lines.clone();
+    later.push(reply("B", "B-req", "2026-12-08T10:00:03.500Z"));
+    later.push(progress("2026-12-08T10:00:04.000Z"));
+    cli.native(&later);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    assert_eq!(Cli::requests_in(&run_file), 1);
+    let replaced: Vec<_> = main_proofs(&run_file)
+        .iter()
+        .filter(|proof| proof["cutoff"] == json!(true))
+        .map(|proof| {
+            (
+                proof["until_ms"].clone(),
+                proof["replaces_until_ms"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(replaced, vec![(json!(T + 2_500), json!(T + 5_000))]);
+    let complete = (json!([]), json!([]), json!(1));
+    assert_eq!(cli.coverage(), complete);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(cli.coverage(), complete);
+    // B answered before the import is written, and the cutoff cannot move
+    // it out of the Run.
+    let cli = Cli::new();
+    cli.start();
+    let file = cli.native(&later);
+    cli.ingest(file.to_str().unwrap(), Some(T + 5_000));
+    refused(
+        &cli.defer(&["--until-ms", &until]),
+        "deferred_until_before_written",
+    );
+}
+
+/// A compaction call that the session sent after the cutoff, which the
+/// open range saw in the log while B was still being answered, is no work
+/// of the Run: `finalize` reads the range again up to the cutoff, and the
+/// Run is complete without the log.
+#[test]
+fn a_finalized_run_leaves_out_a_compaction_call_sent_after_its_cutoff() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ];
+    let file = cli.native(&lines);
+    let sent = json!({"parentUuid": null, "isSidechain": true, "agentId": "model-calls",
+        "type": "attachment", "uuid": "c-sent", "timestamp": "2026-12-08T10:00:04.000Z",
+        "sessionId": SESSION, "version": "2.1.353",
+        "attachment": {"type": "model_call", "source": "compact", "sent": {
+            "model": "claude", "output_config": {"effort": "low"},
+            "from": {"runs": [{"first": "A-a", "last": "A-a", "count": 1}], "edited": []}}}});
+    let log = file
+        .parent()
+        .unwrap()
+        .join(SESSION)
+        .join("subagents")
+        .join("model-calls")
+        .join("calls.jsonl.record");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, format!("{sent}\n")).unwrap();
+    cli.ingest(file.to_str().unwrap(), None);
+    let saw: Vec<_> = main_proofs(&run_file)
+        .iter()
+        .map(|proof| proof["compaction_calls"].as_array().map(Vec::len))
+        .collect();
+    assert_eq!(saw, vec![Some(1)]);
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    lines.push(progress("2026-12-08T10:00:03.500Z"));
+    cli.native(&lines);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    assert_eq!(Cli::requests_in(&run_file), 2);
+    let complete = (json!([]), json!([]), json!(1));
+    assert_eq!(cli.coverage(), complete);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(cli.coverage(), complete);
+}
+
+impl Cli {
     fn defer(&self, extra: &[&str]) -> std::process::Output {
         let mut args = vec!["run", "defer", "--status", "succeeded"];
         args.extend_from_slice(extra);
