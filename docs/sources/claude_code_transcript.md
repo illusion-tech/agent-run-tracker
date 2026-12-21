@@ -255,8 +255,12 @@ Every proof states its selection and what the import did with it:
   import, `null` for a bound it did not set;
 - `cutoff`: whether `art run finalize` made the import, closing a range
   of a deferred Run at the Run's cutoff, which is then `until_ms`; such a
-  proof has `finalize` too. A report reads it as the end of the open range
-  that the import before the deferral read;
+  proof has `finalize` too;
+- `replaces_until_ms`: for such an import, the upper bound of the range
+  it closes as the import before the deferral selected it, no earlier
+  than `until_ms`, and `null` when that range had none; `null` for any
+  other import. With the file, session and `since_ms`, it names the range
+  that the proof at the cutoff replaces;
 - `requests`: the request records it published for the session,
   unanswered attempts and compaction calls included, whether or not the
   Run already held them, each as the `req_` digest of its identity, so a
@@ -350,9 +354,10 @@ The import judges from the records which file it read, and adds:
     when that is set for `art` and otherwise in `.claude` in the user's
     home, named after a working directory that the session's records name,
     `cwd`, each character other than an ASCII letter or digit replaced by
-    `-` (82 of 83 transcripts observed; the other states `null`). A copy
-    elsewhere, even in a directory of the same name, is not where the
-    harness writes the session. The earliest `sent` in any
+    `-` (82 of 83 transcripts observed; the other states `null`), as the
+    file `<session>.jsonl`. A copy elsewhere, even in a directory of the
+    same name, or another file of that directory, such as a backup, is
+    not where the harness writes the session. The earliest `sent` in any
     compaction log of 83 local sessions is from 2.1.340: earlier engines
     wrote boundaries without the file. From 2.1.340 on, no session wrote a
     boundary of its own without the file, while one wrote the file for a
@@ -361,8 +366,10 @@ The import judges from the records which file it read, and adds:
     log, so it pairs with nothing in its own. It is `null` when the import
     cannot tell: a transcript read from elsewhere, such as a copy, a
     session ID other than hex digits and dashes, an earlier engine or none,
-    or a log it cannot read or would not import, such as one with a record
-    that is no valid call or a `came` whose `sent` is missing;
+    or a log it cannot read or that `art ingest claude-code` would refuse,
+    such as one with a record of another format, even valid JSON, a record
+    that is no valid call, or a `came` whose `sent` is missing. Only a log
+    the import would read states calls, or none in the selection;
   - `engines`: each entry point and engine version that the selected
     messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as
     `claude-desktop@2.1.353`; a record without a valid entry point names

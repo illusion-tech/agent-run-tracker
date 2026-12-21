@@ -4,14 +4,15 @@
 mod support;
 
 use agent_run_tracker::adapters::claude_code::{
-    native_dir_in, parse_claude_code_file, parse_claude_code_range,
+    native_transcript_in, parse_claude_code_file, parse_claude_code_range,
 };
-use agent_run_tracker::adapters::claude_transcript::{Parsed, TranscriptFilter};
+use agent_run_tracker::adapters::claude_transcript::{Cutoff, Parsed, TranscriptFilter};
 use agent_run_tracker::identity::{RecordKey, TranscriptRecord};
 use agent_run_tracker::redaction::check_raw_public_event_json;
 use agent_run_tracker::rules::record_violations;
 use agent_run_tracker::schema::{
-    CoverageProof, EventEnvelope, EventPayload, MetricScope, public_coverage_digest,
+    CoverageProof, EventEnvelope, EventPayload, MetricScope, coverage_proof_digest,
+    public_coverage_digest,
 };
 use serde_json::{Value, json};
 use support::{run, temp};
@@ -208,7 +209,7 @@ fn parse_with(
         since_ms: since.map(ms),
         until_ms: until.map(ms),
         finalize,
-        cutoff: false,
+        cutoff: None,
     };
     parse_claude_code_range(run_id, "prod", None, &filter, &log(records)).unwrap()
 }
@@ -302,6 +303,7 @@ fn main_proof(
         until_ms,
         finalize: false,
         cutoff: false,
+        replaces_until_ms: None,
         requests,
         pending_requests,
         unanswered_attempts,
@@ -608,9 +610,10 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
     let elsewhere = root.join("copy");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&elsewhere).unwrap();
+    let own = home.join(format!("{SESSION}.jsonl"));
     let text = log(&main_session());
-    let read = |dir: Option<&std::path::Path>, filter: &TranscriptFilter| {
-        let parsed = parse_claude_code_file(&run(1), "prod", None, filter, &text, dir).unwrap();
+    let read = |file: Option<&std::path::Path>, filter: &TranscriptFilter| {
+        let parsed = parse_claude_code_file(&run(1), "prod", None, filter, &text, file).unwrap();
         let event = &parsed.coverage[0];
         assert_eq!(record_violations(event), vec![]);
         match proof(event) {
@@ -621,18 +624,23 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
         }
     };
     let all = TranscriptFilter::default();
-    // Read from no directory, or from a copy elsewhere: nothing is known.
+    // Read from no place, from a copy elsewhere, or from another file of
+    // the session's directory, such as a backup: nothing is known.
     assert_eq!(read(None, &all), None);
-    assert_eq!(read(Some(&elsewhere), &all), None);
+    assert_eq!(
+        read(Some(&elsewhere.join(format!("{SESSION}.jsonl"))), &all),
+        None
+    );
+    assert_eq!(read(Some(&home.join("backup.jsonl")), &all), None);
     // Where the harness writes the session, a missing log shows no call.
-    assert_eq!(read(Some(&home), &all), Some(vec![]));
+    assert_eq!(read(Some(&own), &all), Some(vec![]));
     // Unless an engine before the log existed wrote the session.
     let mut older = main_session();
     for record in &mut older {
         record["version"] = json!("2.1.337");
     }
     let parsed =
-        parse_claude_code_file(&run(1), "prod", None, &all, &log(&older), Some(&home)).unwrap();
+        parse_claude_code_file(&run(1), "prod", None, &all, &log(&older), Some(&own)).unwrap();
     let CoverageProof::Main {
         compaction_calls, ..
     } = proof(&parsed.coverage[0])
@@ -655,16 +663,27 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
     .unwrap();
     let mut both = vec![cal("s1"), cal("s2")];
     both.sort();
-    assert_eq!(read(Some(&home), &all), Some(both));
+    assert_eq!(read(Some(&own), &all), Some(both));
     let late = TranscriptFilter {
         since_ms: Some(ms(3)),
         ..TranscriptFilter::default()
     };
-    assert_eq!(read(Some(&home), &late), Some(vec![cal("s2")]));
+    assert_eq!(read(Some(&own), &late), Some(vec![cal("s2")]));
+    // A valid log with no call in the selection shows none there.
+    let after = TranscriptFilter {
+        since_ms: Some(ms(6)),
+        ..TranscriptFilter::default()
+    };
+    assert_eq!(read(Some(&own), &after), Some(vec![]));
+    // A log of valid JSON that is no transcript, which an import refuses,
+    // tells nothing.
+    std::fs::write(&file, "{}\n").unwrap();
+    assert!(parse_claude_code_range(&run(1), "prod", None, &all, "{}\n").is_err());
+    assert_eq!(read(Some(&own), &all), None);
     // A log the import would refuse tells nothing: a `came` whose `sent` is
     // missing, alone or beside calls that pair.
     std::fs::write(&file, log(&[came("c1", "s1", Some("req_1"), 2)])).unwrap();
-    assert_eq!(read(Some(&home), &all), None);
+    assert_eq!(read(Some(&own), &all), None);
     std::fs::write(
         &file,
         log(&[
@@ -674,22 +693,25 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
         ]),
     )
     .unwrap();
-    assert_eq!(read(Some(&home), &all), None);
+    assert_eq!(read(Some(&own), &all), None);
     // A log it cannot read tells nothing.
     std::fs::write(&file, "{not json\n").unwrap();
-    assert_eq!(read(Some(&home), &all), None);
+    assert_eq!(read(Some(&own), &all), None);
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir_all(&file).unwrap();
-    assert_eq!(read(Some(&home), &all), None);
+    assert_eq!(read(Some(&own), &all), None);
 }
 
 #[test]
 fn a_cutoff_closes_a_finalized_range() {
-    // As `art run finalize` reads a range at the cutoff of a deferred Run.
+    // As `art run finalize` reads a range imported up to 200 at the cutoff
+    // of a deferred Run, 100.
     let filter = TranscriptFilter {
         until_ms: Some(ms(100)),
         finalize: true,
-        cutoff: true,
+        cutoff: Some(Cutoff {
+            replaces_until_ms: Some(ms(200)),
+        }),
         ..TranscriptFilter::default()
     };
     let parsed =
@@ -699,27 +721,74 @@ fn a_cutoff_closes_a_finalized_range() {
         let EventPayload::TranscriptCoverage { proof, .. } = &event.payload else {
             panic!("expected a coverage proof")
         };
-        assert!(matches!(proof, CoverageProof::Main { cutoff: true, .. }));
+        assert!(matches!(
+            proof,
+            CoverageProof::Main {
+                cutoff: true,
+                replaces_until_ms: Some(at),
+                ..
+            } if *at == ms(200)
+        ));
     }
-    // A cutoff without an upper bound, or without `finalize`, is invalid.
-    let mut open = parsed.coverage[0].clone();
-    if let EventPayload::TranscriptCoverage {
-        proof: CoverageProof::Main { until_ms, .. },
-        ..
-    } = &mut open.payload
-    {
-        *until_ms = None;
-    }
-    assert!(!record_violations(&open).is_empty());
-    let mut growing = parsed.coverage[0].clone();
-    if let EventPayload::TranscriptCoverage {
-        proof: CoverageProof::Main { finalize, .. },
-        ..
-    } = &mut growing.payload
-    {
-        *finalize = false;
-    }
-    assert!(!record_violations(&growing).is_empty());
+    // The proof changed, under the identity of its new content.
+    let changed = |change: &dyn Fn(&mut CoverageProof)| {
+        let mut event = parsed.coverage[0].clone();
+        if let EventPayload::TranscriptCoverage { proof, provenance } = &mut event.payload {
+            change(proof);
+            let anchor = provenance.source_anchor.clone().unwrap();
+            let digest = coverage_proof_digest(&event.run_id, &anchor, proof);
+            event.ingest_event_id = RecordKey::ClaudeTranscript(TranscriptRecord::Coverage {
+                run: event.run_id.clone(),
+                digest,
+            })
+            .encode();
+        }
+        record_violations(&event)
+    };
+    // A cutoff without an upper bound, or without `finalize`, is invalid;
+    // so is one past the bound of the range it closes, or a replaced range
+    // that no cutoff closes.
+    assert!(
+        !changed(
+            &|proof| if let CoverageProof::Main { until_ms, .. } = proof {
+                *until_ms = None;
+            }
+        )
+        .is_empty()
+    );
+    assert!(
+        !changed(
+            &|proof| if let CoverageProof::Main { finalize, .. } = proof {
+                *finalize = false;
+            }
+        )
+        .is_empty()
+    );
+    assert!(
+        !changed(&|proof| if let CoverageProof::Main {
+            replaces_until_ms, ..
+        } = proof
+        {
+            *replaces_until_ms = Some(ms(50));
+        })
+        .is_empty()
+    );
+    assert!(
+        !changed(&|proof| if let CoverageProof::Main { cutoff, .. } = proof {
+            *cutoff = false;
+        })
+        .is_empty()
+    );
+    // An open range closed at the cutoff replaces no bound.
+    assert!(
+        changed(&|proof| if let CoverageProof::Main {
+            replaces_until_ms, ..
+        } = proof
+        {
+            *replaces_until_ms = None;
+        })
+        .is_empty()
+    );
 }
 
 #[test]
@@ -736,14 +805,17 @@ fn only_the_harness_projects_directory_holds_a_session_where_it_wrote_it() {
     let file = format!("{SESSION}.jsonl");
     let roots = [projects];
     assert_eq!(
-        native_dir_in(&native.join(&file), &roots),
-        Some(std::fs::canonicalize(&native).unwrap())
+        native_transcript_in(&native.join(&file), &roots),
+        Some(std::fs::canonicalize(native.join(&file)).unwrap())
     );
     // A backup in a directory of the same name, a file below the session's
     // own directory, or a file that is not there, is in none.
-    assert_eq!(native_dir_in(&backup.join(&file), &roots), None);
-    assert_eq!(native_dir_in(&deeper.join(&file), &roots), None);
-    assert_eq!(native_dir_in(&native.join("missing.jsonl"), &roots), None);
+    assert_eq!(native_transcript_in(&backup.join(&file), &roots), None);
+    assert_eq!(native_transcript_in(&deeper.join(&file), &roots), None);
+    assert_eq!(
+        native_transcript_in(&native.join("missing.jsonl"), &roots),
+        None
+    );
 }
 
 #[test]
@@ -1032,6 +1104,7 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             until_ms: None,
             finalize: true,
             cutoff: false,
+            replaces_until_ms: None,
             agent: agt("agent-x"),
             requests: reqs(&done),
             pending_requests: 0,
@@ -1051,6 +1124,7 @@ fn a_subagent_file_proves_its_final_reply_only_when_published() {
             until_ms: None,
             finalize: false,
             cutoff: false,
+            replaces_until_ms: None,
             agent: agt("agent-x"),
             requests: reqs(&growing),
             pending_requests: 1,
@@ -1138,6 +1212,7 @@ fn a_compaction_log_proves_every_call_it_published() {
             until_ms: None,
             finalize: false,
             cutoff: false,
+            replaces_until_ms: None,
             requests: reqs(&parsed),
             pending_requests: 1,
             compaction_segments: vec![seg("R"), seg("R")],
@@ -1159,6 +1234,7 @@ fn a_compaction_log_proves_every_call_it_published() {
             until_ms: Some(ms(6)),
             finalize: false,
             cutoff: false,
+            replaces_until_ms: None,
             requests: reqs(&late),
             pending_requests: 0,
             compaction_segments: vec![seg("R")],

@@ -568,7 +568,7 @@ fn transcript_coverage_shape(
     };
     let selection = |since: &Option<i64>,
                      until: &Option<i64>,
-                     (finalize, cutoff): (&bool, &bool),
+                     (finalize, cutoff, replaces): (&bool, &bool, &Option<i64>),
                      broken: &mut Vec<&str>| {
         if let (Some(since), Some(until)) = (since, until)
             && since > until
@@ -579,6 +579,14 @@ fn transcript_coverage_shape(
         if *cutoff && (until.is_none() || !finalize) {
             broken.push("cutoff 需要 until_ms 与 finalize");
         }
+        // It closes a range at or before the bound that range had.
+        match (cutoff, replaces, until) {
+            (false, Some(_), _) => broken.push("replaces_until_ms 只属于 cutoff"),
+            (true, Some(replaces), Some(until)) if replaces < until => {
+                broken.push("replaces_until_ms 不得早于 until_ms");
+            }
+            _ => {}
+        }
     };
     match proof {
         CoverageProof::Main {
@@ -586,6 +594,7 @@ fn transcript_coverage_shape(
             until_ms,
             finalize,
             cutoff,
+            replaces_until_ms,
             requests,
             unanswered_attempts,
             launched_agents,
@@ -596,7 +605,12 @@ fn transcript_coverage_shape(
             engines,
             ..
         } => {
-            selection(since_ms, until_ms, (finalize, cutoff), &mut broken);
+            selection(
+                since_ms,
+                until_ms,
+                (finalize, cutoff, replaces_until_ms),
+                &mut broken,
+            );
             if !digests(requests, "req_") {
                 broken.push("requests 必须是升序且不重复的 req_ 摘要");
             }
@@ -635,13 +649,19 @@ fn transcript_coverage_shape(
             until_ms,
             finalize,
             cutoff,
+            replaces_until_ms,
             agent,
             requests,
             final_replies,
             continues_after_selection,
             ..
         } => {
-            selection(since_ms, until_ms, (finalize, cutoff), &mut broken);
+            selection(
+                since_ms,
+                until_ms,
+                (finalize, cutoff, replaces_until_ms),
+                &mut broken,
+            );
             if !digests(requests, "req_") {
                 broken.push("requests 必须是升序且不重复的 req_ 摘要");
             }
@@ -660,12 +680,18 @@ fn transcript_coverage_shape(
             until_ms,
             finalize,
             cutoff,
+            replaces_until_ms,
             requests,
             compaction_segments,
             calls,
             ..
         } => {
-            selection(since_ms, until_ms, (finalize, cutoff), &mut broken);
+            selection(
+                since_ms,
+                until_ms,
+                (finalize, cutoff, replaces_until_ms),
+                &mut broken,
+            );
             if !digests(requests, "req_") {
                 broken.push("requests 必须是升序且不重复的 req_ 摘要");
             }

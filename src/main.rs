@@ -2746,10 +2746,10 @@ fn read_source(
                     since_ms: selection.since_ms,
                     until_ms: selection.until_ms,
                     finalize: selection.finalize,
-                    cutoff: false,
+                    cutoff: None,
                 },
                 &text,
-                claude_code::native_dir(log.file).as_deref(),
+                claude_code::native_transcript(log.file).as_deref(),
             )
             .map_err(CliError::Validation)?;
             // The coverage proofs go with the records an import publishes;

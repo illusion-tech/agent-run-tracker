@@ -366,6 +366,10 @@ pub enum CoverageProof {
         /// Whether `art run finalize` made the import, closing a range of a
         /// deferred Run at the Run's cutoff, `until_ms`.
         cutoff: bool,
+        /// For such an import, the upper bound of the range it closes, as
+        /// the import before the deferral selected it: `null` for none, and
+        /// for any other import.
+        replaces_until_ms: Option<i64>,
         /// The request records the import published for the session,
         /// unanswered attempts included, as `req_` digests of their
         /// identities: a report checks each request of the Run against them.
@@ -416,6 +420,10 @@ pub enum CoverageProof {
         /// Whether `art run finalize` made the import, closing a range of a
         /// deferred Run at the Run's cutoff, `until_ms`.
         cutoff: bool,
+        /// For such an import, the upper bound of the range it closes, as
+        /// the import before the deferral selected it: `null` for none, and
+        /// for any other import.
+        replaces_until_ms: Option<i64>,
         /// The subagent's own ID (`agt_`).
         agent: String,
         requests: Vec<String>,
@@ -440,6 +448,10 @@ pub enum CoverageProof {
         /// Whether `art run finalize` made the import, closing a range of a
         /// deferred Run at the Run's cutoff, `until_ms`.
         cutoff: bool,
+        /// For such an import, the upper bound of the range it closes, as
+        /// the import before the deferral selected it: `null` for none, and
+        /// for any other import.
+        replaces_until_ms: Option<i64>,
         requests: Vec<String>,
         pending_requests: u64,
         /// For each answered compaction call that the import published, the

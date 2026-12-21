@@ -174,11 +174,15 @@ fn published_by_session(input: &Input<'_, '_>) -> HashMap<String, Published> {
 /// # Errors
 /// As the range selection: a selected unit without a start time.
 pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, CoverageProof)>, String> {
-    let (since_ms, until_ms, finalize, cutoff) = (
+    let (since_ms, until_ms, finalize, cutoff, replaces_until_ms) = (
         input.filter.since_ms,
         input.filter.until_ms,
         input.filter.finalize,
-        input.filter.cutoff,
+        input.filter.cutoff.is_some(),
+        input
+            .filter
+            .cutoff
+            .and_then(|cutoff| cutoff.replaces_until_ms),
     );
     let published = published_by_session(input);
     let unnamed = input.pending.get(&None).copied().unwrap_or(0);
@@ -211,6 +215,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                 until_ms,
                 finalize,
                 cutoff,
+                replaces_until_ms,
                 requests,
                 pending_requests,
                 compaction_segments: {
@@ -238,6 +243,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                 until_ms,
                 finalize,
                 cutoff,
+                replaces_until_ms,
                 agent: public_coverage_digest("agt_", agent),
                 requests,
                 pending_requests,
@@ -255,6 +261,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     until_ms,
                     finalize,
                     cutoff,
+                    replaces_until_ms,
                     requests,
                     pending_requests,
                     unanswered_attempts: done.map_or(0, |p| p.attempts),

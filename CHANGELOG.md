@@ -53,7 +53,8 @@ are described on their GitHub Release pages.
   import now writes, beside the records it publishes, one
   `transcript_coverage` record for each session of the file: counts and
   digests only, never usage, prompts or native IDs. Every proof states its
-  selection (`since_ms`, `until_ms`, `finalize`, and `cutoff` when
+  selection (`since_ms`, `until_ms`, `finalize`, and `cutoff` with
+  `replaces_until_ms`, the upper bound the range had before, when
   `art run finalize` closed it at a deferred Run's cutoff), a digest of each request
   record the import published for the session and the requests of the
   session it left pending. For the main transcript it adds the unanswered
@@ -63,12 +64,13 @@ are described on their GitHub Release pages.
   the launch reports it (usage of the final reply and tool-call count),
   the Agent calls still without a result, the segment root of each
   selected compaction boundary, whether the session compacted, the calls
-  of its compaction log in the selection (empty when the transcript sits
-  in the harness's own `projects` directory, in `CLAUDE_CONFIG_DIR` or
-  `~/.claude`, in the directory named after the session's working
-  directory, an engine from 2.1.340 wrote it and it has no log; `null`
-  when the import cannot tell, such as for a copy, even in a directory of
-  the same name, or for a log it would not import), and each entry point
+  of its compaction log in the selection (empty when the transcript is
+  the session's own `<session>.jsonl` in the harness's own `projects`
+  directory, in `CLAUDE_CONFIG_DIR` or `~/.claude`, in the directory
+  named after the session's working directory, an engine from 2.1.340
+  wrote it and it has no log; `null` when the import cannot tell, such as
+  for a copy, even in a directory of the same name, another file of that
+  directory, or a log `art ingest claude-code` would refuse), and each entry point
   with its
   engine version, `unknown` where a record names none; for a subagent
   file, its ID, the end of each launch it published (the reply that hands
