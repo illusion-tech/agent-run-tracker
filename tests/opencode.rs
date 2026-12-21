@@ -908,6 +908,122 @@ fn opencode_finalize_publishes_a_streaming_message_as_it_stands() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Coverage proof: a call whose arguments the engine is still receiving
+/// (`streaming`) has not ended. It is pending like a running one, in a
+/// message that has settled as in one that has not, until it ends.
+#[test]
+fn opencode_leaves_a_streaming_call_pending_until_it_ends() {
+    let fixture = Fixture::new("streaming-call");
+    let run_id = run(3);
+    let base = selected_for(&run_id, &fixture.store, OcFilter::default());
+    // The call of the message in flight, and the call of the settled one.
+    let store = fixture.variant("streaming", opencode_sql("call-streaming.sql"));
+    let live = selected_for(&run_id, &store, OcFilter::default());
+    assert_eq!(event_opt(&live.events, "call_fix_tool_running"), None);
+    assert_eq!(event_opt(&live.events, "call_fix_tool_pending2"), None);
+    assert_eq!(live.events, base.events);
+    assert_eq!(live.diagnostics, base.diagnostics);
+    // The same call inline in the `content[]` of a settled message, where
+    // the first engines of this source keep it.
+    let inline = fixture.variant(
+        "inline",
+        "UPDATE session_message SET data = json_set(data, '$.content[2].state', \
+         json('{\"status\":\"streaming\",\"input\":\"\"}')) WHERE id = 'msg_fix_req_toolcalls';",
+    );
+    let inline = selected_for(&run_id, &inline, OcFilter::default());
+    assert_eq!(event_opt(&inline.events, "call_fix_tool_inline"), None);
+    assert_eq!(inline.events.len(), base.events.len() - 1);
+    assert_eq!(
+        inline.diagnostics.pending_tools,
+        base.diagnostics.pending_tools + 1
+    );
+
+    // The settled message keeps its request, and its call follows once it
+    // has ended, without a conflict.
+    let ended = fixture.variant(
+        "ended",
+        &format!(
+            "{}{}",
+            opencode_sql("call-streaming.sql"),
+            opencode_sql("call-ended.sql")
+        ),
+    );
+    let complete = selected_for(&run_id, &ended, OcFilter::default());
+    let root = temp("opencode-streaming-call");
+    append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
+    append(&root, "demo", &run_id, &live.events).unwrap();
+    let more = append(&root, "demo", &run_id, &complete.events).unwrap();
+    assert_eq!((more.written, more.skipped_duplicates), (1, 23));
+    let tool = tool_of(&complete.events, "call_fix_tool_pending2");
+    assert_eq!(tool.status, ToolStatus::Succeeded);
+    let report = validate_data_repo(&root).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Coverage proof: `--finalize` publishes a `streaming` call as it does a
+/// running one: unknown, for want of its result.
+#[test]
+fn opencode_finalize_publishes_a_streaming_call_without_its_result() {
+    let fixture = Fixture::new("streaming-finalize");
+    let store = fixture.variant("streaming", opencode_sql("call-streaming.sql"));
+    let filter = OcFilter {
+        finalize: true,
+        ..OcFilter::default()
+    };
+    let finalized = selected(&store, filter);
+    for native_id in ["call_fix_tool_running", "call_fix_tool_pending2"] {
+        let tool = tool_of(&finalized.events, native_id);
+        assert_eq!(tool.status, ToolStatus::Unknown, "{native_id}");
+        assert_eq!(
+            gaps_of(tool.provenance),
+            Some("missing_tool_result"),
+            "{native_id}"
+        );
+        assert_eq!((tool.started_at_ms, tool.ended_at_ms), (None, None));
+    }
+    assert_eq!(finalized.diagnostics.pending_tools, 0);
+    assert_eq!(finalized.events, selected(&fixture.store, filter).events);
+}
+
+/// Releases up to 0.9.1 published a `streaming` call with the gap
+/// `unknown_tool_status`. Such a record stands: an import that leaves the
+/// call pending does not touch it, and one that finalizes it conflicts.
+#[test]
+fn opencode_keeps_a_streaming_call_an_earlier_release_published() {
+    let fixture = Fixture::new("streaming-published");
+    let run_id = run(3);
+    let store = fixture.variant("streaming", opencode_sql("call-streaming.sql"));
+    let finalize = OcFilter {
+        finalize: true,
+        ..OcFilter::default()
+    };
+    let mut earlier = selected_for(&run_id, &store, finalize).events;
+    for event in &mut earlier {
+        if ["call_fix_tool_running", "call_fix_tool_pending2"]
+            .contains(&event.native_event_id.as_deref().unwrap())
+        {
+            let EventPayload::ToolCallCompleted { provenance, .. } = &mut event.payload else {
+                panic!("not a tool call");
+            };
+            provenance.gap_reason = Some("unknown_tool_status".into());
+        }
+    }
+    let root = temp("opencode-streaming-published");
+    append(&root, "demo", &run_id, &[started(&run_id)]).unwrap();
+    append(&root, "demo", &run_id, &earlier).unwrap();
+
+    let live = selected_for(&run_id, &store, OcFilter::default());
+    let replay = append(&root, "demo", &run_id, &live.events).unwrap();
+    assert_eq!((replay.written, replay.skipped_duplicates), (0, 23));
+    let finalized = selected_for(&run_id, &store, finalize);
+    let conflict = append(&root, "demo", &run_id, &finalized.events).unwrap_err();
+    assert!(conflict.contains("conflicting_record"), "{conflict}");
+    let report = validate_data_repo(&root).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Coverage proof: a bound selects the messages whose `seq` it names and no
 /// other, so two adjacent Runs collect each message once.
 #[test]

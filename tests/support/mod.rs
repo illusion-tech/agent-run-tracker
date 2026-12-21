@@ -281,6 +281,9 @@ pub fn opencode_sql(name: &str) -> &'static str {
         "rows.sql" => include_str!("../fixtures/opencode-session/rows.sql"),
         "msg-settled.sql" => include_str!("../fixtures/opencode-session/msg-settled.sql"),
         "call-ended.sql" => include_str!("../fixtures/opencode-session/call-ended.sql"),
+        "call-streaming.sql" => {
+            include_str!("../fixtures/opencode-session/call-streaming.sql")
+        }
         other => panic!("no SQL file `{other}` in the OpenCode fixture"),
     }
 }
