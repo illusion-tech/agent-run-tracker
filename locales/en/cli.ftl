@@ -30,6 +30,8 @@ finalize-already-ended = Run { $run } has already ended; its deferred record is 
 finalize-ended = Run { $run } ended: { $status }, { $completeness }; { $written } records written
 pending-moved = Notice: the file changed after this import read it, so what the import left pending is not evidence for art run end. Import the range again before ending the Run.
 pending-unrecorded = Warning: the import is written, but what it left pending could not be recorded for art run end: { $error }
+copilot-recovery-unavailable = Warning: a rotated file cannot be read that has unfinished spans, or that may have grown after its last round. The watcher keeps waiting for it (pending_recovery_unavailable).
+copilot-rotated-file-refused = Warning: a rotated file has grown after its last round, but it cannot be imported and is left out: { $reason } (rotated_file_refused). Correct the file and import it with art ingest copilot-otel.
 copilot-recovery-given-up = Warning: the watcher no longer waits for { $count } of the older rotated files that cannot be read (pending_recovery_given_up). No round found a needed span in them, but they may have grown before the rotation. If a request stays pending, restore the files, join them with the later ones in order and import the result with art ingest copilot-otel.
 restored = Restored { $run } ({ $status })
 ended = Ended { $run } ({ $status }, wall={ $wall })

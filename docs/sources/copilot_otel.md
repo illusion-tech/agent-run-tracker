@@ -292,9 +292,11 @@ The state is a file in `.art/copilot-watch/` of the data repository. It holds a
 digest that identifies the current file, the committed offset and the Run of
 each session. For each session it also lists the files that a later round still
 needs: the digest of the file, the offset to read it from, when the watcher
-first found it replaced, and why it is kept. The state is private and can be
-rebuilt: deleting it never changes a published record. A state of an earlier
-version is read as it is.
+first found it replaced, and why it is kept. For [the end of a
+file](#end-of-a-file), it holds which file the last round of each session read
+and how far, and the digests of the eight files that were replaced last. The
+state is private and can be rebuilt: deleting it never changes a published
+record. A state of an earlier version is read as it is.
 
 - **Session.** The file must name one session, or `--hook` must name it. There
   is no `--session` option, so a file of several sessions fails with
@@ -304,9 +306,9 @@ version is read as it is.
 - **Rotation.** When the file is replaced, the pending units of the old file,
   and its finished tools that wait for a `chat` span, are read from its archive:
   a file in the same directory whose name starts with the same stem and whose
-  first line is the same. If no such file can be read, the watcher warns with
-  `pending_recovery_unavailable`, keeps the entry and tries again in the next
-  round.
+  first line is the same. If no such file can be read, the watcher warns once
+  with `pending_recovery_unavailable`, keeps the entry and tries again in each
+  round. [New lines](#end-of-a-file) of the old file are read from there as well.
 - **Later files.** The span that [verifies](#session-and-ownership) a unit in an
   archive that cannot be read can be in a later file: the root invocation, or
   the tool that started a subagent. The watcher cannot tell which spans these
@@ -334,8 +336,42 @@ version is read as it is.
   that is written without its request does not get it when the archive comes
   back.
 - **Late root.** When the new file names no session, the session comes from the
-  archive with pending units. Several candidates fail with
-  `copilot_ambiguous_session`, and none fails with `copilot_missing_chat`.
+  archive with pending units, or else from one with new lines of a session that
+  had a round before. Several candidates fail with `copilot_ambiguous_session`,
+  and none fails with `copilot_missing_chat`.
+
+### End of a file
+
+Lines can be added to a file between its last round and its rotation, also when
+that round had left nothing pending. The next round of a session therefore reads
+the archives of these files too:
+
+- the file that the last round of the session read, if it is longer now
+- each file that was current after that, as far as a round of any session found
+  it and it is among the eight that were replaced last
+
+The first round of a session reads all of these eight files, because the session
+can have started in one of them. Each archive is read from its start, since a new
+line can need an earlier one: a subagent can end after the invocation that
+started it. If nothing of the session is pending in it then, it is not read
+again.
+
+- **Unreadable.** The watcher waits for such a file as for one with pending
+  units, within the limit for lost archives. A file that was deleted or emptied
+  instead of moved counts as lost. The first round of a session waits only if a
+  span of the session started before the watcher found the file replaced.
+- **Unfinished line.** Nothing is added to a file after its rotation, so half a
+  line at its end stays unfinished and is left out. In the current file, such a
+  line stops the watcher with `invalid_copilot_otel_json`. That round saves no
+  state, so the next start reads the line when it is complete.
+- **Refused.** If an import would refuse such an archive, for example because it
+  [holds content](#privacy), the watcher warns once with `rotated_file_refused`
+  and goes on without it. Correct the file and import it with
+  `art ingest copilot-otel`.
+- **Not found.** No round reads a file that was created and replaced between two
+  rounds, or the new lines of a session that has no later round. Import such a
+  file with `art ingest copilot-otel`, and select the session with `--session`
+  if the file holds several.
 
 ### Hooks
 

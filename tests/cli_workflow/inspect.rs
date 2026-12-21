@@ -2226,6 +2226,29 @@ impl Watched {
         self.import(&["copilot", "watch", "--once"]);
     }
 
+    /// One round of the watcher for `session`, as its hook starts it.
+    fn hook(&self, session: &str) -> std::process::Output {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_art"))
+            .current_dir(&self.root)
+            .env("ART_CONFIG", self.root.join("config.json"))
+            .args(["--json", "--data-repo", "data", "--repo", "demo"])
+            .args(["copilot", "watch", "--hook", "--run", Self::RUN])
+            .args(["--year-month", "2026-12", "--file"])
+            .arg(&self.source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let event = json!({"sessionId": session}).to_string();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(event.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    }
+
     fn run_file(&self) -> PathBuf {
         self.root
             .join("data/data/v1/repos/demo/runs/2026-12")
@@ -2766,6 +2789,320 @@ fn copilot_watcher_state_does_not_grow_after_an_archive_is_lost() {
         }
         assert_eq!(rounds, expected, "lost: {lost}");
     }
+}
+
+/// Lines can be added to a file after its last round. The first round after the
+/// rotation reads them, whether or not the file had unfinished work, and then
+/// the file is done.
+#[test]
+fn copilot_watcher_reads_what_was_added_to_a_file_before_its_rotation() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::tool);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    // A subagent that outlives the invocation that started it.
+    let late = [Watched::subagent("s", "a"), chat("s")].concat();
+    let parent = [tool("a"), done("a")].concat();
+    // Each file as its last round reads it, what is added to it after that
+    // round, and the requests of all files.
+    let cases = [
+        (
+            "request",
+            vec![[done("a"), done("b")], [done("c"), String::new()]],
+            "a b c",
+        ),
+        (
+            "request-that-ends-later",
+            vec![
+                [done("a"), chat("b")],
+                [[agent("b"), done("c")].concat(), String::new()],
+            ],
+            "a b c",
+        ),
+        (
+            "root-of-an-older-file",
+            vec![
+                [chat("a"), String::new()],
+                [done("b"), agent("a")],
+                [done("c"), String::new()],
+            ],
+            "a b c",
+        ),
+        (
+            "every-file",
+            vec![
+                [done("a"), done("b")],
+                [done("c"), done("d")],
+                [done("e"), String::new()],
+            ],
+            "a b c d e",
+        ),
+        // The new lines need lines that were done long before.
+        (
+            "late-subagent",
+            vec![[parent.clone(), late.clone()], [done("c"), String::new()]],
+            "a c s",
+        ),
+        (
+            "late-subagent-after-a-pending-chat",
+            vec![
+                [[parent, chat("x")].concat(), late],
+                [[agent("x"), done("c")].concat(), String::new()],
+            ],
+            "a c s x",
+        ),
+    ];
+    for (name, files, requests) in cases {
+        let watched = Watched::new(&format!("watch-added-{name}"));
+        for (index, [read, added]) in files.iter().enumerate() {
+            if index == 0 {
+                fs::write(&watched.source, read).unwrap();
+                watched.poll();
+            } else {
+                watched.rotate(watched.archive(index), read);
+            }
+            watched.grow(added);
+        }
+        for _ in 0..2 {
+            assert_eq!(watched.requests().join(" "), requests, "{name}");
+            assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
+            watched.poll();
+        }
+    }
+}
+
+/// The rotated file can be out of reach at first. The watcher waits for it, and
+/// so does a tool whose request may be in it.
+#[test]
+fn copilot_watcher_waits_for_a_finished_file_that_cannot_be_read() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let watched = Watched::new("watch-added-hidden");
+    fs::write(&watched.source, done("a")).unwrap();
+    watched.poll();
+    watched.grow(&chat("b"));
+    let second = [tool("b", &["span_id"]), agent("b"), done("c")].concat();
+    watched.rotate(watched.hidden(1), &second);
+    watched.rotate(watched.archive(2), &Watched::started_now(&done("d")));
+    assert_eq!(watched.requests().join(" "), "a c d");
+    assert_eq!(watched.links(), []);
+
+    watched.restore(1);
+    for _ in 0..2 {
+        watched.poll();
+        assert_eq!(watched.requests().join(" "), "a b c d");
+        let request = Some("model-b".to_owned());
+        assert_eq!(watched.links(), [("tool-b".to_owned(), request)]);
+        assert_eq!(watched.kept().0, Vec::<u64>::new());
+    }
+}
+
+/// The sessions of one file end their rounds at different places, and one may
+/// have its first round only after the rotation.
+#[test]
+fn copilot_watcher_reads_the_end_of_a_file_for_every_session() {
+    let done = |trace: &str| [Watched::chat(trace), Watched::agent(trace)].concat();
+    let of = |session: &str, trace: &str| done(trace).replace(Watched::SESSION, session);
+    let watched = Watched::new("watch-added-sessions");
+    let round = |session: &str| {
+        let out = watched.hook(session);
+        assert!(out.status.success(), "{session}: {out:?}");
+    };
+    let first = [of("one", "a"), of("two", "b"), of("three", "c")].concat();
+    fs::write(&watched.source, first).unwrap();
+    round("one");
+    watched.grow(&[of("one", "d"), of("two", "e")].concat());
+    round("two");
+    watched.grow(&[of("one", "f"), of("two", "g")].concat());
+    assert_eq!(watched.requests().join(" "), "a b e");
+
+    fs::rename(&watched.source, watched.archive(1)).unwrap();
+    let second = [of("one", "h"), of("two", "i"), of("three", "j")].concat();
+    fs::write(&watched.source, second).unwrap();
+    for (session, requests) in [
+        ("three", "a b c e j"),
+        ("two", "a b c e g i j"),
+        ("one", "a b c d e f g h i j"),
+    ] {
+        for _ in 0..2 {
+            round(session);
+            assert_eq!(watched.requests().join(" "), requests, "{session}");
+        }
+    }
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(watched.state_file()).unwrap()).unwrap();
+    assert_eq!(state["pending"], json!({}));
+}
+
+/// Rounds of other sessions can come between the rotation and the next round of
+/// a session, and so can another rotation.
+#[test]
+fn copilot_watcher_reads_every_file_since_the_last_round_of_a_session() {
+    let done = |trace: &str| [Watched::chat(trace), Watched::agent(trace)].concat();
+    let of = |session: &str, trace: &str| done(trace).replace(Watched::SESSION, session);
+    let watched = Watched::new("watch-added-other-rounds");
+    // Whether a round for `session` says that it cannot read a file.
+    let warns = |session: &str| {
+        let out = watched.hook(session);
+        assert!(out.status.success(), "{session}: {out:?}");
+        String::from_utf8_lossy(&out.stderr).contains("(pending_recovery_unavailable)")
+    };
+    fs::write(&watched.source, of("one", "a")).unwrap();
+    assert!(!warns("one"));
+    watched.grow(&[of("one", "b"), of("two", "c")].concat());
+    for (number, traces) in [(1, ["d", "e", "f"]), (2, ["g", "h", "i"])] {
+        fs::rename(&watched.source, watched.archive(number)).unwrap();
+        let sessions = ["one", "two", "three"].into_iter().zip(traces);
+        let text: String = sessions
+            .map(|(session, trace)| of(session, trace))
+            .collect();
+        fs::write(&watched.source, text).unwrap();
+        assert!(!warns("three"));
+    }
+    assert_eq!(watched.requests().join(" "), "a f i");
+    assert!(!warns("one"));
+    assert_eq!(watched.requests().join(" "), "a b d f g i");
+    // The first round of this session.
+    assert!(!warns("two"));
+    assert_eq!(watched.requests().join(" "), "a b c d e f g h i");
+
+    // This file is lost. A session that started after that has nothing in it.
+    fs::write(&watched.source, Watched::started_now(&of("one", "j"))).unwrap();
+    assert!(warns("one"));
+    watched.grow(&Watched::started_now(&of("new", "k")));
+    assert!(!warns("new"));
+    watched.grow(&of("old", "l"));
+    assert!(warns("old"));
+    assert_eq!(watched.requests().join(" "), "a b c d e f g h i j k l");
+}
+
+/// A process that is stopped while it writes leaves half a line. It is the last
+/// one of its file and will not be completed, so it does not stop the watcher.
+#[test]
+fn copilot_watcher_reads_a_rotated_file_up_to_an_unfinished_line() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let accent = "{\"type\":\"span\",\"name\":\"\u{e9}";
+    for (name, end) in [
+        ("half", accent.as_bytes()),
+        ("half-character", &accent.as_bytes()[..accent.len() - 1]),
+        ("no-line-break", b"{}"),
+    ] {
+        // Whether the file has unfinished work when its last round ends.
+        for (read, last) in [(done("a"), "c"), (chat("a"), "a")] {
+            let watched = Watched::new(&format!("watch-added-{name}-{last}"));
+            fs::write(&watched.source, read).unwrap();
+            watched.poll();
+            let held = fs::read(&watched.source).unwrap();
+            let text = [held.as_slice(), done("b").as_bytes(), end].concat();
+            fs::write(&watched.source, text).unwrap();
+            let root = if last == "a" {
+                agent("a")
+            } else {
+                String::new()
+            };
+            watched.rotate(watched.archive(1), &[root, done("c")].concat());
+            assert_eq!(watched.requests().join(" "), "a b c", "{name}");
+            assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
+        }
+    }
+}
+
+/// What was added can be such that no import takes it. Rotating the file is the
+/// way out, so the watcher says so and goes on with the new file.
+#[test]
+fn copilot_watcher_skips_an_end_that_no_import_takes() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let content = json!({"gen_ai.input.messages": "[]"});
+    let content = Watched::span("b", "chat", "chat", content);
+    for (name, added) in [
+        ("content", [content, agent("b")].concat()),
+        ("broken", format!("{{\"type\":{}", done("b"))),
+    ] {
+        let watched = Watched::new(&format!("watch-added-refused-{name}"));
+        fs::write(&watched.source, done("a")).unwrap();
+        watched.poll();
+        watched.grow(&added);
+        let out = watched.run(&["copilot", "watch", "--once"]);
+        assert_eq!(out.status.code(), Some(2), "{name}: {out:?}");
+
+        fs::rename(&watched.source, watched.archive(1)).unwrap();
+        fs::write(&watched.source, done("c")).unwrap();
+        for warned in [true, false] {
+            let out = watched.run(&["copilot", "watch", "--once"]);
+            assert!(out.status.success(), "{name}: {out:?}");
+            let warnings = String::from_utf8_lossy(&out.stderr);
+            let code = "(rotated_file_refused)";
+            assert_eq!(warnings.contains(code), warned, "{name}: {warnings}");
+            assert_eq!(watched.requests().join(" "), "a c", "{name}");
+            assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
+        }
+    }
+}
+
+/// The new file can name no session yet. The session is then the one whose
+/// file has grown since its last round.
+#[test]
+fn copilot_watcher_reads_the_end_of_a_file_before_the_next_one_names_a_session() {
+    let done = |trace: &str| [Watched::chat(trace), Watched::agent(trace)].concat();
+    for (name, added) in [("grown", done("b")), ("complete", String::new())] {
+        let watched = Watched::new(&format!("watch-added-no-session-{name}"));
+        fs::write(&watched.source, done("a")).unwrap();
+        watched.poll();
+        watched.grow(&added);
+        fs::rename(&watched.source, watched.archive(1)).unwrap();
+        fs::write(&watched.source, "{}\n").unwrap();
+        if added.is_empty() {
+            watched.refuse("copilot_missing_chat");
+            assert_eq!(watched.requests().join(" "), "a");
+        } else {
+            watched.poll();
+            assert_eq!(watched.requests().join(" "), "a b");
+            // Everything is read now.
+            watched.refuse("copilot_missing_chat");
+        }
+    }
+}
+
+/// The state of an earlier version does not say how far its rounds had read.
+#[test]
+fn copilot_watcher_reads_the_end_of_a_file_with_the_state_of_an_earlier_version() {
+    let done = |trace: &str| [Watched::chat(trace), Watched::agent(trace)].concat();
+    let watched = Watched::new("watch-added-old-state");
+    fs::write(&watched.source, done("a")).unwrap();
+    watched.poll();
+    let mut state: Value =
+        serde_json::from_str(&fs::read_to_string(watched.state_file()).unwrap()).unwrap();
+    state.as_object_mut().unwrap().remove("read");
+    fs::write(watched.state_file(), format!("{state}\n")).unwrap();
+
+    watched.grow(&done("b"));
+    watched.rotate(watched.archive(1), &done("c"));
+    assert_eq!(watched.requests().join(" "), "a b c");
+    assert_eq!(watched.kept().0, Vec::<u64>::new());
+}
+
+/// Files can be deleted instead of moved. Nobody knows what was added to them,
+/// so the watcher waits for the last ones, and an old one is given up.
+#[test]
+fn copilot_watcher_state_does_not_grow_when_finished_files_are_lost() {
+    let done = |trace: &str| [Watched::chat(trace), Watched::agent(trace)].concat();
+    let watched = Watched::new("watch-added-lost");
+    fs::write(&watched.source, done("1")).unwrap();
+    watched.poll();
+    let mut rounds = Vec::new();
+    for number in 2..=12 {
+        let text = Watched::started_now(&done(&number.to_string()));
+        fs::write(&watched.source, text).unwrap();
+        let out = watched.run(&["copilot", "watch", "--once"]);
+        assert!(out.status.success(), "{out:?}");
+        let warnings = String::from_utf8_lossy(&out.stderr);
+        let given_up = warnings.contains("(pending_recovery_given_up)");
+        rounds.push((watched.kept().0.len(), given_up));
+    }
+    assert_eq!(watched.published().0, 12);
+    // At most eight lost files, and the current one.
+    let expected: Vec<_> = (0..11).map(|lost| (2 + lost.min(7), lost > 7)).collect();
+    assert_eq!(rounds, expected);
 }
 
 /// The wait ends when no unread archive is left that could hold the request.

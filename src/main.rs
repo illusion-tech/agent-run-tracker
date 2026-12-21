@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +49,7 @@ use agent_run_tracker::config::{
     resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::copilot::COPILOT_SESSION;
+use agent_run_tracker::copilot::watch::{self, PendingEvidence, ReadTo, Reason};
 use agent_run_tracker::deferred;
 use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::git_sync::{
@@ -3626,12 +3628,13 @@ fn watch_copilot_otel(
             }
         })
         .map_err(|err| CliError::Runtime(format!("无法解析源文件 {}: {err}", file.display())))?;
-    let state_path = agent_run_tracker::copilot::watch::state_path(&target.root, &canonical)
-        .map_err(CliError::Runtime)?;
+    let state_path = watch::state_path(&target.root, &canonical).map_err(CliError::Runtime)?;
     // Hooks of several sessions share one state file. Serialize the read,
     // update and save so one session's hook cannot overwrite another's
     // pending evidence or binding.
     let lock_path = state_path.with_extension("lock");
+    // The archives that this process has already reported as unreadable.
+    let mut missing = BTreeSet::new();
 
     loop {
         // The whole read-modify-write of one round runs under the lock. Two
@@ -3644,12 +3647,11 @@ fn watch_copilot_otel(
             std::time::Duration::from_secs(30),
         )
         .map_err(CliError::Runtime)?;
-        let mut state =
-            agent_run_tracker::copilot::watch::load(&state_path).map_err(CliError::Runtime)?;
+        let mut state = watch::load(&state_path).map_err(CliError::Runtime)?;
         let bytes = fs::read(&canonical).map_err(|err| {
             CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
         })?;
-        let generation = agent_run_tracker::copilot::watch::generation_fingerprint(&bytes);
+        let generation = watch::generation_fingerprint(&bytes);
         // The time is taken after the read, so the file that this one replaced
         // was complete by then.
         state.enter(generation.clone(), now_ms());
@@ -3689,34 +3691,52 @@ fn watch_copilot_otel(
             }
         };
         let anchor = PublicAnchor::derive(COPILOT_SESSION, &session_id).to_string();
+        let published = target.copilot_records()?;
 
         // Recover every generation that still holds unfinished evidence for
-        // this session and feed those tails together with the current file to
-        // the import. Concatenating the raw text lets a late root in a newer
-        // generation re-evaluate an older chat's terminal state, which
-        // merging already-parsed results cannot do.
+        // this session, or lines that no round has read, and feed those tails
+        // together with the current file to the import. Concatenating the raw
+        // text lets a late root in a newer generation re-evaluate an older
+        // chat's terminal state, which merging already-parsed results cannot do.
         let mut merged = String::new();
         // Each entry with the place of its text in `merged`, or `None` when the
         // archive could not be read now. Such an entry is kept, so a later
         // round retries instead of dropping the evidence.
         let mut older = Vec::new();
-        for pending in state.pending.get(&anchor).into_iter().flatten() {
-            if pending.is_in(generation.as_deref().unwrap_or_default()) {
+        let mut refused = Vec::new();
+        let held = state.pending.get(&anchor).into_iter().flatten();
+        let held = held.map(|entry| (entry.clone(), 0));
+        let unread = state.unread(&anchor).into_iter();
+        let unread = unread.map(|file| (file.entry, file.read));
+        for (entry, read) in held.chain(unread) {
+            if entry.is_in(generation.as_deref().unwrap_or_default()) {
                 continue;
             }
-            match rotated_source(&canonical, &pending.generation) {
-                Some(archive) => {
-                    let from = (pending.offset as usize).min(archive.text.len());
-                    let start = merged.len() as u64;
-                    merged.push_str(&archive.text[from..]);
-                    older.push((pending.clone(), Some(start..merged.len() as u64)));
+            let Some(archive) = rotated_source(&canonical, &entry.generation) else {
+                older.push((entry, None));
+                continue;
+            };
+            let text = archive
+                .text
+                .get(entry.offset as usize..)
+                .unwrap_or_default();
+            // Nobody waits for a unit of this file, so it must not stop the
+            // import of the others.
+            if entry.reason == Reason::Unproven {
+                match takes_added(text, read, &session_id, &target.id, |id| published.get(id)) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(reason) => {
+                        refused.push((entry, reason));
+                        continue;
+                    }
                 }
-                None => {
-                    eprintln!(
-                        "warning: 轮转前的 pending 证据暂时不可读，保留待重试 (pending_recovery_unavailable)"
-                    );
-                    older.push((pending.clone(), None));
-                }
+            }
+            let start = merged.len() as u64;
+            merged.push_str(text);
+            older.push((entry, Some(start..merged.len() as u64)));
+            if !merged.is_empty() && !merged.ends_with('\n') {
+                merged.push('\n');
             }
         }
         let current_start = merged.len() as u64;
@@ -3749,13 +3769,32 @@ fn watch_copilot_otel(
             }
         }
         parsed.retain_session(&session_id);
+        // A session that has its first round now can have started after a file
+        // was replaced. The file is then nothing to wait for.
+        let is_first = !state.bindings.contains_key(&anchor);
+        let can_be_in = |entry: &PendingEvidence| {
+            let whole = 0..snapshot.len() as u64;
+            !is_first
+                || entry
+                    .replaced_ms
+                    .is_none_or(|time| parsed.has_span_started_by(&whole, time))
+        };
+        older.retain(|(entry, place)| place.is_some() || can_be_in(entry));
+        for (entry, _) in older.iter().filter(|(_, place)| place.is_none()) {
+            if missing.insert(entry.generation.clone()) {
+                eprintln!("{}", cli.lang.message("copilot-recovery-unavailable", None));
+            }
+        }
+        for (_, reason) in refused.iter().filter(|(entry, _)| can_be_in(entry)) {
+            let warning = msg!(cli.lang, "copilot-rotated-file-refused", reason = reason);
+            eprintln!("{warning}");
+        }
         // Tools wait for the request they name, whatever else of the session
         // has finished.
         let scope = CopilotScope {
             session: Some(&session_id),
             incomplete: older.iter().any(|(_, place)| place.is_none()),
         };
-        let published = target.copilot_records()?;
         parsed.settle_tools(scope.incomplete, |id| published.get(id));
         match state.bindings.get(&anchor) {
             Some(owner) if owner != &target.id => {
@@ -3806,7 +3845,7 @@ fn watch_copilot_otel(
         let current = generation
             .as_deref()
             .map(|generation| (generation, current_start..snapshot.len() as u64));
-        let kept = agent_run_tracker::copilot::watch::retain(
+        let kept = watch::retain(
             older,
             current,
             &parsed.pending_offsets(),
@@ -3830,9 +3869,13 @@ fn watch_copilot_otel(
             .flatten()
             .find(|entry| entry.is_in(generation.as_deref().unwrap_or_default()))
             .map_or(bytes.len() as u64, |entry| entry.offset);
+        if let Some(generation) = generation {
+            let bytes = bytes.len() as u64;
+            state.read.insert(anchor, ReadTo { generation, bytes });
+        }
         // The lock covers this whole round, so the state read at the top is
         // still current and no merge is needed.
-        agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
+        watch::save(&state_path, &state).map_err(CliError::Runtime)?;
 
         if once {
             return Ok(());
@@ -3844,8 +3887,37 @@ fn watch_copilot_otel(
     }
 }
 
+/// Whether an import has to read `text`, a replaced file in which no round of
+/// `session` found an unfinished unit: whether it names the session from byte
+/// `read` on, where its last round stopped.
+///
+/// # Errors
+/// Fails when the import would refuse the file.
+fn takes_added<'r>(
+    text: &str,
+    read: u64,
+    session: &str,
+    run: &str,
+    published: impl Fn(&str) -> Option<&'r EventEnvelope>,
+) -> Result<bool, String> {
+    if text.len() as u64 <= read {
+        return Ok(false);
+    }
+    let mut parsed = copilot_otel::parse(text)?;
+    if !parsed.contains_session_from(session, read) {
+        return Ok(false);
+    }
+    parsed.retain_session(session);
+    parsed.settle_tools(true, published);
+    if parsed.is_importable() || parsed.diagnostics.content_attributes > 0 {
+        parsed.events(run, "producer")?;
+    }
+    Ok(true)
+}
+
 /// The session whose archived evidence is still pending, when the current
-/// generation names no session at all.
+/// generation names no session at all. Without one, the session that had a round
+/// before and has lines in a replaced file which that round did not read.
 ///
 /// A long invocation exports its chat spans first and its root only at the
 /// end, so a generation that holds only the late root still belongs to the
@@ -3866,24 +3938,23 @@ fn watch_copilot_otel(
 /// one plausible candidate, so the caller reports the ambiguity instead of
 /// picking the first entry.
 fn pending_session(
-    state: &agent_run_tracker::copilot::watch::WatchState,
+    state: &watch::WatchState,
     canonical: &Path,
     generation: &Option<String>,
     target_run: &str,
 ) -> Result<Option<String>, String> {
     let current = generation.as_deref().unwrap_or_default();
     let mut candidates: BTreeSet<String> = BTreeSet::new();
+    let own_anchor = |anchor: &str| {
+        let owner = state.bindings.get(anchor);
+        PublicAnchor::parse(anchor)
+            .ok()
+            .filter(|_| owner.is_none_or(|owner| owner == target_run))
+    };
     for (anchor, entries) in &state.pending {
-        let Ok(anchor) = PublicAnchor::parse(anchor) else {
+        let Some(anchor) = own_anchor(anchor) else {
             continue;
         };
-        if state
-            .bindings
-            .get(anchor.as_str())
-            .is_some_and(|owner| owner != target_run)
-        {
-            continue;
-        }
         let mut found: BTreeSet<String> = BTreeSet::new();
         for pending in entries.iter().filter(|entry| !entry.is_in(current)) {
             let Some(archive) = rotated_source(canonical, &pending.generation) else {
@@ -3899,6 +3970,26 @@ fn pending_session(
             }
         }
         candidates.extend(found);
+    }
+    if candidates.is_empty() {
+        let mut files = HashMap::new();
+        for anchor in state.read.keys().filter_map(|anchor| own_anchor(anchor)) {
+            for file in state.unread(anchor.as_str()) {
+                let parsed = files
+                    .entry(file.entry.generation)
+                    .or_insert_with_key(|generation| {
+                        let archive = rotated_source(canonical, generation)?;
+                        copilot_otel::parse(&archive.text).ok()
+                    });
+                let Some(parsed) = parsed else {
+                    continue;
+                };
+                candidates.extend(parsed.source_sessions().into_iter().filter(|session| {
+                    PublicAnchor::derive(COPILOT_SESSION, session) == anchor
+                        && parsed.contains_session_from(session, file.read)
+                }));
+            }
+        }
     }
     match candidates.len() {
         0 => Ok(None),
@@ -3938,12 +4029,19 @@ fn rotated_source(canonical: &Path, generation: &str) -> Option<Archive> {
         if name == live || !name.starts_with(&stem) {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        // The first line decides, so the other files are not read further.
+        let Ok(file) = fs::File::open(&path) else {
             continue;
         };
-        if agent_run_tracker::copilot::watch::generation_fingerprint(text.as_bytes()).as_deref()
-            == Some(generation)
+        let mut file = std::io::BufReader::new(file);
+        let mut bytes = Vec::new();
+        if file.read_until(b'\n', &mut bytes).is_err()
+            || watch::generation_fingerprint(&bytes).as_deref() != Some(generation)
+            || file.read_to_end(&mut bytes).is_err()
         {
+            continue;
+        }
+        if let Some(text) = watch::replaced_text(bytes) {
             return Some(Archive { text });
         }
     }
