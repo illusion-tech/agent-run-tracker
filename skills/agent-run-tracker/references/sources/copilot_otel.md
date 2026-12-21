@@ -51,6 +51,10 @@ art --json ingest copilot-otel --file "$log" --run "$run" --session "$session"
   import into a second Run is refused.
 - Repeat the import when the session has grown. Records already in the Run are
   skipped.
+- `copilot_retired_key_scheme` means that an early build recorded the session
+  with keys that ART no longer writes. The import fails every time, and the old
+  records stay valid. Never edit them: continue with a new Copilot session and a
+  new Run.
 
 The file does not prove that it holds every call. End the Run with
 `--completeness partial --gap-reason otel_delivery_unconfirmed`; its totals are

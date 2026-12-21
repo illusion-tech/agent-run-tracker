@@ -73,6 +73,7 @@ deferred-repo-mismatch = --repo { $repo } does not match { $recorded } in the de
 finalize-incomplete = In { $n } files or ranges of Run { $run }, the import again left units pending, found units without a terminal record, or failed; nothing is written and the Run stays open. Retry once the session stops writing, or end it as partial with --allow-partial.
 finalize-unstable = { $n } files of Run { $run } changed or could no longer be read after they were read; nothing is written and the Run stays open. Retry once the session stops writing.
 deferred-run-outside-cutoff = Run { $run } holds usage that starts after the cutoff { $until }; nothing is written and the Run stays open.
+copilot-retired-key-scheme = This Copilot session is registered with the retired key otel_response_id_v1. Its records stay readable, but nothing is added to them. Continue with a new Copilot session and a new Run.
 deferred-run-import = Run { $run } is deferred: only art run finalize imports into it.
 deferred-record-conflict = Run { $run } already has a deferred record that these options do not match. Retry with its options to complete the deferral, or close it with art run finalize --run { $run }.
 deferred-until-before-written = --until-ms { $until } precedes usage the Run already holds; a cutoff cannot take written records out of the Run.

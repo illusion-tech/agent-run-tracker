@@ -105,6 +105,7 @@ impl Lang {
                 run = fields.next()?,
                 until = fields.next()?
             ),
+            "copilot_retired_key_scheme" => self.text("copilot-retired-key-scheme"),
             "deferred_run_import" => msg!(self, "deferred-run-import", run = fields.next()?),
             "deferred_record_conflict" => {
                 msg!(self, "deferred-record-conflict", run = fields.next()?)
