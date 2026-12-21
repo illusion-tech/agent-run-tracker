@@ -274,22 +274,30 @@ in the data repository through the REST API, into any base, and stops with exit
 unless `--auto-merge` was given and it is the pull request into `base_branch`, or
 when it cannot read the merge queue. It never updates an existing branch of a
 fork, whose pull requests can be in other repositories. Its refusal is not
-permission to retry with `--auto-merge`. The query above needs GraphQL: where only
-the REST API is available it fails, and only that check of a release after 0.9.1
-can stand in for it.
+permission to retry with `--auto-merge`. The query above needs GraphQL; where
+only the REST API is available, see the next section.
 
 ### Decide whether to continue
 
-Continue only if every row holds. Otherwise stop before the push, tell the user
-what you found, and change no setting of a remote or pull request without
-permission.
+Continue only if every row holds, or the REST-only case below applies. Otherwise
+stop before the push, tell the user what you found, and change no setting of a
+remote or pull request without permission.
 
 | Check | Continue | Stop |
 | --- | --- | --- |
 | Fetch and push URLs | One of each, both of the intended repository | Several URLs, or two repositories |
-| Query | Exit code `0`, no `errors`, and `nameWithOwner` is the intended repository; or, where only REST is available, `--via pr` with a release after 0.9.1 that checks the branch itself | It fails, or names another repository |
+| Query | Exit code `0`, no `errors`, and `nameWithOwner` is the intended repository | It fails, or names another repository |
 | Pages | The last page has `hasNextPage: false`, and all pages together hold `totalCount` pull requests | A page or a pull request is missing |
 | Pull requests | None (`ref: null` means that the branch does not exist yet), or `isInMergeQueue: false` and `autoMergeRequest: null` on every one | Any is queued or has auto-merge on, unless the user has approved that this publication may merge; or a state is missing |
+
+**Where only the REST API is available**, the query fails, so the Query, Pages
+and Pull requests rows cannot hold. Only with `--via pr` and an `art` from a
+release that includes its own check (after 0.9.1) does that check, which
+`art publish` makes before the push, stand in for these three rows. The Fetch and
+push URLs row, the review of the preview and the user's approval of exactly that
+scope are still required. If `art publish` refuses, stop and tell the user; never
+add `--auto-merge` to get past it. With a release up to 0.9.1, or with
+`--via push`, nothing stands in for the query: stop.
 
 With `--via push`, the records reach `base_branch` at once, without a pull request
 of their own. If the remote is not on GitHub, this query does not apply: have the
