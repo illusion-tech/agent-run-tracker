@@ -310,10 +310,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          source .github/scripts/release.sh
           notes="$RUNNER_TEMP/notes.md"
-          tr -d '\r' < CHANGELOG.md \
-            | awk -v head="## $VERSION" '$0 == head { found = 1; next } found && /^## / { exit } found' \
-            | sed -E 's/^###/##/' > "$notes"
+          release_notes > "$notes"
           if ! grep -q '[^[:space:]]' "$notes"; then
             echo "::error::CHANGELOG.md 没有 ## $VERSION 一节，或该节为空"
             exit 1
