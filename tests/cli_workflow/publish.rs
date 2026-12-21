@@ -425,7 +425,9 @@ exec sh -c "$command"
             "{en}"
         );
         assert!(
-            en.contains("- https://github.com/example/data/pull/7: in_merge_queue unknown ("),
+            en.contains(
+                "- https://github.com/example/data/pull/7 (base main): in_merge_queue unknown ("
+            ),
             "{en}"
         );
         // The fork's pull request from a branch of the same name is not
@@ -486,21 +488,44 @@ exec sh -c "$command"
         assert!(failed.contains("Bad credentials"), "{failed}");
 
         // Git would push to another repository than the one gh is asked
-        // about: stopped before anything else.
-        run_git(
-            &forge.data,
-            &[
-                "config",
-                "remote.origin.pushurl",
-                "git@github.com:other/data.git",
-            ],
-        );
+        // about: stopped before anything else. The message names the push
+        // URL without its user part, which can hold a token, in text and in
+        // JSON.
+        let push_url = |url: &str| run_git(&forge.data, &["config", "remote.origin.pushurl", url]);
+        push_url("https://x-access-token:ghp_FAKESECRET@github.com/other/data.git?t=FAKEQUERY");
         let elsewhere = forge.refused("en", &plain);
         assert!(
             elsewhere.contains(
-                "Remote origin pushes to git@github.com:other/data.git, not to the repository of its URL git@github.com:example/data.git"
+                "Remote origin pushes to https://github.com/other/data.git, not to the repository of its URL github.com:example/data.git"
             ),
             "{elsewhere}"
+        );
+        let zh = forge.refused("zh-CN", &plain);
+        assert!(
+            zh.contains("远端 origin 推送到 https://github.com/other/data.git"),
+            "{zh}"
+        );
+        let out = forge.art("en", true, &plain);
+        assert_eq!(out.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("https://github.com/other/data.git"),
+            "{error}"
+        );
+        for text in [&elsewhere, &zh, &error.to_string()] {
+            assert!(!text.contains("FAKE"), "{text}");
+            assert!(!text.contains("x-access-token"), "{text}");
+        }
+
+        // The same repository on another port may be another server.
+        push_url("ssh://git@github.com:2222/example/data.git");
+        let port = forge.refused("en", &plain);
+        assert!(
+            port.contains("Remote origin pushes to ssh://github.com:2222/example/data.git"),
+            "{port}"
         );
     }
 }

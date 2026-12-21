@@ -116,9 +116,14 @@ pub trait Forge {
     /// is asked for.
     fn check_auto_merge(&mut self, remote_url: &str) -> Result<(), String>;
     /// Every open pull request from branch `head` of the repository itself,
-    /// into any base: not one from a branch of the same name in another
-    /// repository. Fails when it cannot list them all.
-    fn list_open_from(&mut self, remote_url: &str, head: &str) -> Result<Vec<PullRequest>, String>;
+    /// into any base, each with the name of its base branch: not one from a
+    /// branch of the same name in another repository. Fails when it cannot
+    /// list them all.
+    fn list_open_from(
+        &mut self,
+        remote_url: &str,
+        head: &str,
+    ) -> Result<Vec<(String, PullRequest)>, String>;
     /// The open pull request from branch `head` of the repository itself
     /// into `base` of it, if any. Just after a push of `head_oid`, the forge
     /// may wait briefly for the pull request to show that head.
@@ -474,7 +479,7 @@ pub fn publish_watched(
         // A push to a branch that already exists changes every open pull
         // request from it, into whatever base.
         if current_head.is_none() && matches!(lease, Some(Some(_))) {
-            check_open_before_update(request, forge, &remote_url, &branch)?;
+            check_open_before_update(request, forge, &remote_url, &branch, &base_branch)?;
         }
     }
 
@@ -623,14 +628,15 @@ fn open_pull_request(
 }
 
 /// Before a push that updates `branch`, which already exists: every open
-/// pull request from it must be known not to merge on its own, unless
-/// `--auto-merge` asked for that. A merge queue that cannot be read counts
-/// as merging.
+/// pull request from it must be known not to merge on its own. `--auto-merge`
+/// allows that only for the pull request into `base`, the one it turns
+/// auto-merge on for; a merge queue that cannot be read counts as merging.
 fn check_open_before_update(
     request: &Request<'_>,
     forge: &mut dyn Forge,
     remote_url: &str,
     branch: &str,
+    base: &str,
 ) -> Result<(), WriteError> {
     let unchecked = |err: String| {
         WriteError::Runtime(format!(
@@ -638,25 +644,22 @@ fn check_open_before_update(
         ))
     };
     let mut blocked = Vec::new();
-    for pr in forge
+    for (into, pr) in forge
         .list_open_from(remote_url, branch)
         .map_err(unchecked)?
     {
         let state = forge.merge_state(remote_url, &pr).map_err(unchecked)?;
-        match state.in_merge_queue {
-            None => blocked.push(format!(
-                "{}: in_merge_queue unknown ({})",
-                pr.url,
+        let allowed = request.auto_merge && into == base;
+        let reason = match state.in_merge_queue {
+            None => format!(
+                "in_merge_queue unknown ({})",
                 state.merge_queue_unknown.unwrap_or_default()
-            )),
-            Some(true) if !request.auto_merge => {
-                blocked.push(format!("{}: in_merge_queue", pr.url))
-            }
-            Some(false) if state.auto_merge && !request.auto_merge => {
-                blocked.push(format!("{}: auto_merge", pr.url))
-            }
-            Some(_) => {}
-        }
+            ),
+            Some(true) if !allowed => "in_merge_queue".to_owned(),
+            Some(false) if state.auto_merge && !allowed => "auto_merge".to_owned(),
+            Some(_) => continue,
+        };
+        blocked.push(format!("{} (base {into}): {reason}", pr.url));
     }
     if blocked.is_empty() {
         return Ok(());
@@ -668,40 +671,69 @@ fn check_open_before_update(
 }
 
 /// The reason of [`check_open_before_update`], which `i18n` reads back.
-const OPEN_PR_MERGES: &str = "它的打开的 PR 会自行合并或无法确认，而本次没有用 --auto-merge 授权或无法确认合并队列。先在 GitHub 上关闭自动合并或移出合并队列，或确认新记录可以随之合并后加 --auto-merge；无法确认合并队列时请在能用 GraphQL 的环境中发布：";
+const OPEN_PR_MERGES: &str = "它的打开的 PR 会自行合并或无法确认。--auto-merge 只授权合入本次基线分支的那个 PR，不授权合入其他分支的 PR，也不能代替读不到的合并队列。请先在 GitHub 上关闭自动合并或移出合并队列；新记录可以随本次基线的 PR 合并时再加 --auto-merge；读不到合并队列时请在能用 GraphQL 的环境中发布：";
 
 /// Every URL that `git push <remote>` pushes to must name the repository
-/// of `remote_url`, as written or as the same GitHub repository.
+/// of `remote_url`, as written or as the same GitHub repository at the same
+/// endpoint. The message names the URLs without what could authenticate.
 fn check_push_targets(top: &Path, remote: &str, remote_url: &str) -> Result<(), WriteError> {
     let urls = git_text(top, &["remote", "get-url", "--push", "--all", remote])
         .map_err(|err| WriteError::Runtime(format!("无法读取远端 `{remote}` 的推送地址: {err}")))?;
-    let others: Vec<&str> = urls
+    let others: Vec<String> = urls
         .lines()
         .map(str::trim)
         .filter(|url| !url.is_empty() && !same_repository(url, remote_url))
+        .map(shown_url)
         .collect();
     if others.is_empty() {
         return Ok(());
     }
     Err(WriteError::Runtime(format!(
-        "远端 `{remote}` 推送到的仓库与它的地址 {remote_url} 不同（{}）；--via pr 只向同一个仓库推送并开 PR，请让推送地址与地址指向同一仓库",
+        "远端 `{remote}` 推送到的仓库与它的地址 {} 不同（{}）；--via pr 只向同一个仓库推送并开 PR，请让推送地址与地址指向同一仓库；给出非默认端口时协议和端口也须相同",
+        shown_url(remote_url),
         others.join(", ")
     )))
 }
 
 /// Whether two remote URLs name the same repository: equal as written, or
-/// the same GitHub repository in any form (SSH or HTTPS, case aside).
+/// the same GitHub repository in any form (SSH or HTTPS, case aside) on
+/// the default port of each. A port that is not the default one of its
+/// scheme proves the same repository only with the same scheme and port.
 fn same_repository(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    match (github_repo(a), github_repo(b)) {
-        (Some(a), Some(b)) => {
+    match (remote_endpoint(a), remote_endpoint(b)) {
+        (Some((a, a_port)), Some((b, b_port))) => {
             a.host == b.host
                 && a.owner.eq_ignore_ascii_case(&b.owner)
                 && a.name.eq_ignore_ascii_case(&b.name)
+                && a_port == b_port
         }
         _ => false,
+    }
+}
+
+/// A remote URL as a message may show it: without a user part, which can
+/// hold a token, and without a query or fragment. For a URL with a scheme,
+/// everything up to the last `@` before the query goes, so a user part that
+/// Git would not even parse is not shown either.
+fn shown_url(url: &str) -> String {
+    let url = url.trim();
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest);
+        return format!("{scheme}://{rest}");
+    }
+    match url.split_once(':') {
+        // scp-like `user@host:path`
+        Some((authority, path)) if authority.contains('@') && !authority.contains('/') => {
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            format!("{host}:{path}")
+        }
+        _ => url.to_owned(),
     }
 }
 
@@ -1361,7 +1393,8 @@ impl GhCli {
             .filter(|repo| rest_name(&repo.owner) && rest_name(&repo.name))
             .ok_or_else(|| {
                 format!(
-                    "远端 {remote_url} 不是 GitHub 仓库；--via pr 只支持 GitHub，可改用 --via push"
+                    "远端 {} 不是 GitHub 仓库；--via pr 只支持 GitHub，可改用 --via push",
+                    shown_url(remote_url)
                 )
             })
     }
@@ -1629,11 +1662,11 @@ impl From<RestPull> for PullRequest {
 }
 
 /// The open pull requests from branch `head` of `repo` itself.
-fn own_open(pulls: Vec<RestPull>, repo: &GitHubRepo, head: &str) -> Vec<PullRequest> {
+fn own_open(pulls: Vec<RestPull>, repo: &GitHubRepo, head: &str) -> Vec<(String, PullRequest)> {
     pulls
         .into_iter()
         .filter(|pull| pull.head.is(repo, head))
-        .map(PullRequest::from)
+        .map(|pull| (pull.base.name.clone(), PullRequest::from(pull)))
         .collect()
 }
 
@@ -1745,7 +1778,11 @@ impl Forge for GhCli {
             })
     }
 
-    fn list_open_from(&mut self, remote_url: &str, head: &str) -> Result<Vec<PullRequest>, String> {
+    fn list_open_from(
+        &mut self,
+        remote_url: &str,
+        head: &str,
+    ) -> Result<Vec<(String, PullRequest)>, String> {
         let repo = Self::repo(remote_url)?;
         let pulls = Self::pulls(&repo, |page| gh_args::list_open_from(&repo, head, page))?;
         Ok(own_open(pulls, &repo, head))
@@ -1838,41 +1875,83 @@ impl Forge for GhCli {
 
 /// The GitHub repository of a remote URL, if it names one.
 pub fn github_repo(url: &str) -> Option<GitHubRepo> {
+    remote_endpoint(url).map(|(repo, _)| repo)
+}
+
+/// The schemes of remote URLs that name a GitHub repository, with the port
+/// each connects to when the URL names none.
+const SCHEMES: [(&str, u16); 4] = [
+    ("https://", 443),
+    ("http://", 80),
+    ("ssh://", 22),
+    ("git://", 9418),
+];
+
+/// The repository a remote URL names and the port it connects to, with its
+/// scheme, when that is not the default port of the scheme. An scp-like
+/// `user@host:owner/repo` names no port.
+fn remote_endpoint(url: &str) -> Option<(GitHubRepo, Option<(&'static str, u16)>)> {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
-    let (host, path) = if let Some(rest) = ["https://", "http://", "ssh://", "git://"]
+    let (host, port, path) = if let Some((scheme, default, rest)) = SCHEMES
         .iter()
-        .find_map(|scheme| url.strip_prefix(scheme))
+        .find_map(|&(scheme, default)| Some((scheme, default, url.strip_prefix(scheme)?)))
     {
         let (authority, path) = rest.split_once('/')?;
-        let host = authority.rsplit('@').next()?;
-        let host = host.split(':').next()?;
-        (host, path)
+        let address = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let (host, port) = split_port(address)?;
+        let port = match port {
+            Some(port) => Some(port.parse::<u16>().ok()?).filter(|port| *port != default),
+            None => None,
+        };
+        (host, port.map(|port| (scheme, port)), path)
     } else {
-        // scp-like `user@host:owner/repo`
         let (authority, path) = url.split_once(':')?;
-        if authority.contains('/') || path.starts_with('/') {
+        if authority.contains(['/', '[', ']']) || path.starts_with('/') {
             return None;
         }
-        (authority.rsplit('@').next()?, path)
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        (host, None, path)
     };
     let mut parts = path.split('/');
     let (owner, name) = (parts.next()?, parts.next()?);
     if host.is_empty() || owner.is_empty() || name.is_empty() || parts.next().is_some() {
         return None;
     }
-    Some(GitHubRepo {
+    let repo = GitHubRepo {
         host: host.to_ascii_lowercase(),
         owner: owner.to_owned(),
         name: name.to_owned(),
-    })
+    };
+    Some((repo, port))
+}
+
+/// `host[:port]`, an IPv6 host in brackets; an empty port is no port. `None`
+/// when what follows the host is not a port.
+fn split_port(address: &str) -> Option<(&str, Option<&str>)> {
+    let end = if address.starts_with('[') {
+        address.find(']')? + 1
+    } else {
+        address.find(':').unwrap_or(address.len())
+    };
+    let (host, rest) = address.split_at(end);
+    match rest.strip_prefix(':') {
+        None if rest.is_empty() => Some((host, None)),
+        Some("") => Some((host, None)),
+        Some(port) if port.bytes().all(|b| b.is_ascii_digit()) => Some((host, Some(port))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         GhCli, GitHubRepo, MergeMethod, RestPull, check_repository, exact_open, gh_args, gh_env,
-        github_repo, graphql_merge_state, own_open, rest_auto_merge, same_repository,
+        github_repo, graphql_merge_state, own_open, rest_auto_merge, same_repository, shown_url,
     };
 
     fn repo(host: &str, owner: &str, name: &str) -> GitHubRepo {
@@ -1894,9 +1973,15 @@ mod tests {
             "git@github.com:illusion-tech/data.git",
             "ssh://git@github.com/illusion-tech/data.git",
             "ssh://git@github.com:22/illusion-tech/data",
+            "ssh://git@github.com:2222/illusion-tech/data",
+            "https://github.com:/illusion-tech/data",
         ] {
             assert_eq!(github_repo(url), ours, "{url}");
         }
+        assert_eq!(
+            github_repo("ssh://git@[2001:db8::1]:2222/org/data.git"),
+            Some(repo("[2001:db8::1]", "org", "data"))
+        );
         assert_eq!(
             github_repo("https://ghe.example.com/org/data.git"),
             Some(repo("ghe.example.com", "org", "data"))
@@ -1907,13 +1992,19 @@ mod tests {
             "file:///srv/git/data.git",
             "https://github.com/illusion-tech",
             "https://github.com/a/b/c",
+            "https://github.com:x/illusion-tech/data",
+            "ssh://git@github.com:99999/illusion-tech/data",
+            "ssh://git@[2001:db8::1]x/org/data",
+            "[2001:db8::1]:org/data",
         ] {
             assert_eq!(github_repo(url), None, "{url}");
         }
     }
 
     /// A push URL counts as the repository of the fetch URL in any form of
-    /// the same GitHub repository, and otherwise only as written.
+    /// the same GitHub repository on the default ports, and otherwise only
+    /// as written: a port that is not the default one proves the same
+    /// repository only with the same scheme and port.
     #[test]
     fn push_urls_name_the_repository_of_the_fetch_url() {
         let fetch = "https://github.com/illusion-tech/data.git";
@@ -1921,6 +2012,8 @@ mod tests {
             fetch,
             "git@github.com:illusion-tech/data.git",
             "ssh://git@github.com/Illusion-Tech/Data",
+            "ssh://git@github.com:22/illusion-tech/data",
+            "https://github.com:443/illusion-tech/data",
             "https://user@github.com/illusion-tech/data/",
         ] {
             assert!(same_repository(same, fetch), "{same}");
@@ -1930,11 +2023,64 @@ mod tests {
             "https://github.com/illusion-tech/data-fork",
             "https://ghe.example.com/illusion-tech/data",
             "/srv/git/data.git",
+            "ssh://git@github.com:2222/illusion-tech/data.git",
+            "https://github.com:8443/illusion-tech/data.git",
         ] {
             assert!(!same_repository(other, fetch), "{other}");
         }
         assert!(same_repository("/srv/git/data.git", "/srv/git/data.git"));
         assert!(!same_repository("/srv/git/data.git", "/srv/git/other.git"));
+
+        // Another port of the same host may be another server: the same
+        // scheme and port are needed, whatever the slug.
+        let ghe = "ssh://git@ghe.example.com:2222/org/data.git";
+        assert!(same_repository(
+            "ssh://other@GHE.example.com:2222/Org/Data",
+            ghe
+        ));
+        for other in [
+            "ssh://git@ghe.example.com:2223/org/data.git",
+            "ssh://git@ghe.example.com/org/data.git",
+            "git@ghe.example.com:org/data.git",
+            "https://ghe.example.com:2222/org/data.git",
+            "https://ghe.example.com/org/data.git",
+        ] {
+            assert!(!same_repository(other, ghe), "{other}");
+            assert!(!same_repository(ghe, other), "{other}");
+        }
+    }
+
+    /// A URL in a message never shows what could authenticate.
+    #[test]
+    fn shown_urls_leave_out_what_could_authenticate() {
+        for (url, shown) in [
+            (
+                "https://x-access-token:ghp_FAKE@github.com/o/data.git",
+                "https://github.com/o/data.git",
+            ),
+            (
+                "https://user:pa/ss@github.com:8443/o/data",
+                "https://github.com:8443/o/data",
+            ),
+            (
+                "https://github.com/o/data.git?access_token=FAKE#FAKE",
+                "https://github.com/o/data.git",
+            ),
+            (
+                "ssh://git@github.com:2222/o/data.git",
+                "ssh://github.com:2222/o/data.git",
+            ),
+            ("git@github.com:o/data.git", "github.com:o/data.git"),
+            ("/srv/git/data.git", "/srv/git/data.git"),
+            ("C:/repos/data.git", "C:/repos/data.git"),
+        ] {
+            assert_eq!(shown_url(url), shown, "{url}");
+        }
+        let err = GhCli::repo("https://user:FAKE@example.com/a/b/c").unwrap_err();
+        assert!(
+            !err.contains("FAKE") && err.contains("example.com"),
+            "{err}"
+        );
     }
 
     /// An owner or name that could change the REST path is not a GitHub
@@ -2101,8 +2247,11 @@ mod tests {
             &data,
             branch,
         );
-        let numbers: Vec<u64> = affected.iter().map(|pr| pr.number).collect();
-        assert_eq!(numbers, [7, 9]);
+        let found: Vec<(&str, u64)> = affected
+            .iter()
+            .map(|(base, pr)| (base.as_str(), pr.number))
+            .collect();
+        assert_eq!(found, [("main", 7), ("release", 9)]);
     }
 
     #[test]

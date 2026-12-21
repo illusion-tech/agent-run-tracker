@@ -231,7 +231,7 @@ impl Lang {
         }
         if let Some((branch, blocked)) = raw.strip_prefix("未更新已有分支 ").and_then(|s| {
             s.split_once(
-                "：它的打开的 PR 会自行合并或无法确认，而本次没有用 --auto-merge 授权或无法确认合并队列。先在 GitHub 上关闭自动合并或移出合并队列，或确认新记录可以随之合并后加 --auto-merge；无法确认合并队列时请在能用 GraphQL 的环境中发布：\n",
+                "：它的打开的 PR 会自行合并或无法确认。--auto-merge 只授权合入本次基线分支的那个 PR，不授权合入其他分支的 PR，也不能代替读不到的合并队列。请先在 GitHub 上关闭自动合并或移出合并队列；新记录可以随本次基线的 PR 合并时再加 --auto-merge；读不到合并队列时请在能用 GraphQL 的环境中发布：\n",
             )
         }) {
             return Some(format!(
@@ -256,7 +256,7 @@ impl Lang {
             .and_then(|s| s.split_once("` 推送到的仓库与它的地址 "))
             .and_then(|(remote, rest)| {
                 let rest = rest.strip_suffix(
-                    "）；--via pr 只向同一个仓库推送并开 PR，请让推送地址与地址指向同一仓库",
+                    "）；--via pr 只向同一个仓库推送并开 PR，请让推送地址与地址指向同一仓库；给出非默认端口时协议和端口也须相同",
                 )?;
                 let (url, targets) = rest.split_once(" 不同（")?;
                 Some(((remote, url), targets))
