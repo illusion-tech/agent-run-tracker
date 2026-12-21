@@ -232,8 +232,10 @@ is never issued goes from `streaming` straight to `error`. Two cases leave a
 - The engine stopped while the arguments arrived. The message has not settled
   either. When the session resumes, the engine ends the call with `aborted`.
 - OpenCode 2.0.0 can settle a message without ending a call whose arguments never
-  became complete. It ends the call when the session runs again. 2.5.1 and 2.6.4
-  end such a call before they settle the message, but leave one that 2.0.0 left.
+  became complete. It ends the call when the session runs again, unless a
+  compaction has completed since: the call then stays `streaming`, and only
+  `--finalize` publishes it. 2.5.1 and 2.6.4 end such a call before they settle
+  the message, but leave one that 2.0.0 left.
 
 An import skips pending units. A later import of the same range publishes the
 messages that have settled and the calls that have ended since.
