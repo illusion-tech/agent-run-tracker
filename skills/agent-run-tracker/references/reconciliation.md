@@ -198,21 +198,18 @@ which is not a pass. Local validation does not grant permission to share.
 ### Preview the publication
 
 Publish a task after its Runs ended and its PR or task record was synced. Take
-`$via` (`pr` or `push`) from project policy. Fetch the remote of the data
-repository, then preview. The preview itself fetches and writes nothing:
+`$via` (`pr` or `push`) from project policy. The preview fetches and writes
+nothing:
 
 ```sh
-git -C "$data" fetch origin
 art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via" --dry-run
 ```
 
-Do not publish yet. Check the result:
+Do not publish yet. Set `$remote` and `$branch` to the `remote` and `branch` of
+the result, and check:
 
-- `base_current` must be `true`. Otherwise the remote has moved: fetch and
-  preview again.
-- `remote`, `base_branch` and `branch` name the destination. Check that the push
-  URL of the remote is the intended data repository
-  (`git -C "$data" remote get-url --push origin`).
+- `base_current` must be `true`. Otherwise the remote has moved: run
+  `git -C "$data" fetch "$remote"` and preview again.
 - `files` must hold only what you mean to publish. `--task` selects every Run
   linked to the task, including Runs shared with other tasks, and the PR, task
   and link records; `--run <RUN_ID>` selects one Run file.
@@ -222,39 +219,66 @@ Do not publish yet. Check the result:
 If every file is `unchanged`, the baseline already holds the records and there is
 nothing to publish.
 
+### Check where the push goes
+
+`art publish` looks up pull requests in the repository of the first fetch URL, but
+Git pushes to every push URL of the remote. List them all:
+
+```sh
+git -C "$data" remote get-url --all "$remote"
+git -C "$data" remote get-url --push --all "$remote"
+```
+
+Each command must print exactly one URL, and both must name the intended data
+repository. Without `--all`, Git shows only the first URL. Set `$owner` and
+`$name` to that repository.
+
 ### Check the affected pull requests
 
 `art publish` pushes first and looks at the pull request afterwards. Leaving out
 `--auto-merge` does not turn off auto-merge that is already on, so the push alone
 can get the records merged. Reading the state after the push is too late.
 
-With `--via pr`, set `$branch` to the `branch` of the preview, and `$owner` and
-`$name` to the GitHub repository of the remote. List every open pull request of
-that branch (for a host other than github.com, add `--hostname`):
+List every open pull request whose head is `$branch`, with either `$via`. For a
+host other than github.com, add `--hostname`:
 
 ```sh
-gh api graphql -f owner="$owner" -f name="$name" -f branch="$branch" -f query='
-  query($owner: String!, $name: String!, $branch: String!) {
+gh api graphql --paginate -f owner="$owner" -f name="$name" -f ref="refs/heads/$branch" -f query='
+  query($owner: String!, $name: String!, $ref: String!, $endCursor: String) {
     repository(owner: $owner, name: $name) {
-      pullRequests(headRefName: $branch, states: OPEN, first: 100) {
-        nodes { number url baseRefName isCrossRepository isInMergeQueue autoMergeRequest { enabledAt } }
+      nameWithOwner
+      ref(qualifiedName: $ref) {
+        associatedPullRequests(states: OPEN, first: 100, after: $endCursor) {
+          totalCount
+          pageInfo { hasNextPage endCursor }
+          nodes { number url baseRefName isInMergeQueue autoMergeRequest { enabledAt } }
+        }
       }
     }
   }'
 ```
 
-- The push updates every pull request listed, whatever its `baseRefName`, except
-  those with `isCrossRepository: true`, which come from a fork. ART itself reports
-  only the one into `base_branch`.
-- **Stop before pushing** if `autoMergeRequest` is not null or `isInMergeQueue` is
-  `true` on any of them, unless the user has approved that this publication may
-  merge. Do not change either setting without permission.
-- **Stop as well** if the query fails or does not show the state. An unknown state
-  is not a safe one.
-- An empty list means that the publication will open a pull request.
+The query starts from the branch, so it also finds pull requests into another
+branch, into the upstream repository of a fork, or into another fork. `gh pr list`
+and `art publish` do not: they see only pull requests into this repository, and
+ART only those into `base_branch`. `--paginate` prints one JSON object per page.
 
-With `--via push` there is no pull request: the records reach `base_branch` at
-once.
+### Decide whether to continue
+
+Continue only if every row holds. Otherwise stop before the push, tell the user
+what you found, and change no setting of a remote or pull request without
+permission.
+
+| Check | Continue | Stop |
+| --- | --- | --- |
+| Fetch and push URLs | One of each, both of the intended repository | Several URLs, or two repositories |
+| Query | Exit code `0`, no `errors`, and `nameWithOwner` is the intended repository | It fails, or names another repository |
+| Pages | The last page has `hasNextPage: false`, and all pages together hold `totalCount` pull requests | A page or a pull request is missing |
+| Pull requests | None (`ref: null` means that the branch does not exist yet), or `isInMergeQueue: false` and `autoMergeRequest: null` on every one | Any is queued or has auto-merge on, unless the user has approved that this publication may merge; or a state is missing |
+
+With `--via push`, the records reach `base_branch` at once, without a pull request
+of their own. If the remote is not on GitHub, this query does not apply: have the
+user confirm which merge requests the push would update.
 
 ### Publish after approval
 
@@ -291,10 +315,10 @@ token.
   retrying.
 - **Exit `1`**: read the JSON on stderr. `published: true` or a `commit` means
   that the push happened, and `pull_request` holds what is known.
-  - If `pull_request` is absent, check the
-    [affected pull requests](#check-the-affected-pull-requests) and publish
-    again. That pushes nothing new while the files are the same, and opens or
-    reuses the pull request.
+  - If `pull_request` is absent, repeat the checks from
+    [where the push goes](#check-where-the-push-goes) on, then publish again.
+    That pushes nothing new while the files are the same, and opens or reuses the
+    pull request.
   - With `pull_request_unknown: true`, first check the open pull requests of the
     branch.
   - A failed push that names the branch means that another publication landed

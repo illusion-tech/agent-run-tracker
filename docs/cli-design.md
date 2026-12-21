@@ -1539,14 +1539,21 @@ the head of the pull request is still the commit of this publication
   of the unit merges as well once its checks pass.
 - Without `--auto-merge`, the setting of a reused pull request stays as it is.
   ART pushes before it looks up the pull request, so the push alone can get the
-  records merged when auto-merge is already on. Before you publish records that
-  need a review, check every open pull request of the branch and turn auto-merge
-  off with `gh pr merge --disable-auto`.
+  records merged when auto-merge is already on. It looks only for a pull request
+  into the baseline branch of the same repository, while the push also updates
+  pull requests from the branch into another branch or repository. Before you
+  publish records that need a review,
+  [check all of them](../skills/agent-run-tracker/references/reconciliation.md#check-the-affected-pull-requests)
+  and turn auto-merge off with `gh pr merge --disable-auto`.
 - A data repository with a merge queue needs no `--merge-method`. Without a
   queue, give one, or the pull request stays open without auto-merge and the
   command exits with code `1`.
 - The rules of the data repository decide whether and when the pull request
   merges.
+
+**Remote.** ART takes the repository of the pull request from the first fetch URL
+of the remote, and `git push` sends the commit to every push URL. ART does not
+compare the two, so give the remote one URL for both.
 
 **Login.** `git` and `gh` use the login you already have; ART reads no token.
 `--via pr` supports GitHub remotes only and needs `gh`, installed and logged in
