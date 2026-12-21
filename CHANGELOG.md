@@ -30,8 +30,10 @@ are described on their GitHub Release pages.
   `conflicting_record`. An import now also finds the request among the records
   of the Run, so a tool can be imported after the file of its request is gone,
   and without another request beside it. A tool waits while its request has not
-  finished or may be in an archive that cannot be read. **Impact:** a tool whose
-  two `model_call` attributes name different requests is refused with
+  finished or may be in an archive that cannot be read. A tool names a span of
+  its own trace, so two traces of a session may use one span ID; such a file was
+  refused with `copilot_duplicate_span_id`. **Impact:** a tool whose two
+  `model_call` attributes name different requests is refused with
   `copilot_tool_request_conflict` also when only the records of the Run show it.
   Published records do not change: a tool that was published without its request
   stays so, and no longer stops the import when the request turns up later.

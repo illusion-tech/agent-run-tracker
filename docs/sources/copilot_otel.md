@@ -181,11 +181,12 @@ pending.
 | Not found, and [an archive cannot be read now](#following-a-growing-file) | Is pending until the archive has been read |
 | Not found otherwise | Is written without `request_id`, unless the other attribute leads to a request |
 
-A `span_id` is looked up in the trace of the tool. Both key schemes of a session
-are supported. When the two attributes lead to different requests, the import
-fails with `copilot_tool_request_conflict`, whether the file or the Run shows
-it. A tool call that was published without a request stays without one, also
-when its request turns up later in a file or in the Run. Every other change of a
+A span ID is unique only within its trace, so a `span_id` names a span of the
+tool's own trace. Both key schemes of a session are supported. When the two
+attributes lead to different requests, the import fails with
+`copilot_tool_request_conflict`, whether the file or the Run shows it. A tool
+call that was published without a request stays without one, also when its
+request turns up later in a file or in the Run. Every other change of a
 published tool call fails with `conflicting_record`.
 
 ### Status of a tool
@@ -243,7 +244,7 @@ The key scheme of a session is fixed by its first import:
 | `copilot_tool_source_session_mismatch` | A finished tool belongs to another session than the calls |
 | `copilot_missing_tool_call_id`, `copilot_missing_tool_name` | A finished tool lacks the attribute |
 | `copilot_tool_request_conflict` | The two `model_call` attributes of a tool name different requests |
-| `copilot_duplicate_span_id`, `copilot_duplicate_response_id` | One ID names several calls of the file |
+| `copilot_duplicate_span_id`, `copilot_duplicate_response_id` | One span of a trace, or one response ID, names several calls of the file |
 | `copilot_primary_conflict` | The session is registered with another meter or key scheme |
 | `copilot_key_scheme_insufficient` | The session uses `otel_response_id_v1`, and a call has no response ID |
 

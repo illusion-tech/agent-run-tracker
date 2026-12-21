@@ -415,7 +415,9 @@ impl Parsed {
             };
             let span = tool.model_call_span.as_deref();
             let response = tool.model_call_response.as_deref();
-            let span_here = span.and_then(|span| here(&|call| call.span == span));
+            // A span ID is unique only within its trace.
+            let span_here =
+                span.and_then(|span| here(&|call| call.trace == tool.trace && call.span == span));
             let response_here = response
                 .and_then(|response| here(&|call| call.response.as_deref() == Some(response)));
             let known = tool
@@ -916,8 +918,8 @@ impl Parsed {
         ));
 
         let mut owned_units = BTreeSet::new();
-        let mut calls_by_span: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
-        let mut calls_by_response: BTreeMap<String, (String, MetricScope)> = BTreeMap::new();
+        let mut calls_by_span: BTreeMap<(&str, &str), Request> = BTreeMap::new();
+        let mut calls_by_response: BTreeMap<String, Request> = BTreeMap::new();
         for call in &final_calls {
             let Some(invocation) = self.owning_root(&call.trace, call.conversation.as_deref())
             else {
@@ -1027,7 +1029,7 @@ impl Parsed {
                 },
             ));
             if let Some(existing) =
-                calls_by_span.insert(call.span.clone(), (request_id.clone(), scope))
+                calls_by_span.insert((&call.trace, &call.span), (request_id.clone(), scope))
                 && existing != (request_id.clone(), scope)
             {
                 return Err(
@@ -1129,7 +1131,7 @@ impl Parsed {
             let from_span = tool
                 .model_call_span
                 .as_deref()
-                .and_then(|span| calls_by_span.get(span))
+                .and_then(|span| calls_by_span.get(&(tool.trace.as_str(), span)))
                 .or(tool.known_span.as_ref());
             let from_response = tool
                 .model_call_response
@@ -1256,8 +1258,7 @@ impl<'p, 'r, F: Fn(&str) -> Option<&'r EventEnvelope>> PublishedSession<'p, F> {
         }
     }
 
-    /// A span ID is unique within its trace, so it names the call of the
-    /// tool's own trace.
+    /// A tool names a span of its own trace: a span ID is unique only there.
     fn request_of_span(&self, trace: &str, span: &str) -> Option<Request> {
         self.request(
             CopilotCallKey::otel_trace_span(
