@@ -1,6 +1,6 @@
 {
   "source": "https://models.dev/models.json?type=all",
-  "retrieved_at": "2026-12-19T18:53:24Z",
+  "retrieved_at": "2026-12-21T03:35:58Z",
   "canonical_ids": [
     "abacusai/dracarys-llama-3.1-70b-instruct",
     "abacusai/smaug-flash",
@@ -88,6 +88,7 @@
     "alibaba/qwen4-max",
     "alibaba/qwq-32b",
     "alibaba/qwq-plus",
+    "allenai/molmo3-4b",
     "allenai/olmocr-2-7b",
     "amazon/ergo-1.0",
     "amazon/nova-2-lite",
@@ -599,6 +600,7 @@
     "poolside/laguna-s-2.1",
     "poolside/laguna-xs-2.1",
     "poolside/laguna-xs.2",
+    "prime-intellect/intellect-4",
     "prism-ml/ternary-bonsai-27b",
     "quiverai/arrow-2",
     "quiverai/arrow-2-telos",
@@ -703,6 +705,7 @@
     "xai/grok-imagine-video-1.5-lite",
     "xai/grok-tts",
     "xai/grok-voice-transcribe-2.0",
+    "xiaofengalg/mechvl-4b-rl",
     "xiaomi/mimo-v2-flash",
     "xiaomi/mimo-v2-omni",
     "xiaomi/mimo-v2-pro",
