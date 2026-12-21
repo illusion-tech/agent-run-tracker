@@ -368,8 +368,17 @@ The import judges from the records which file it read, and adds:
     session ID other than hex digits and dashes, an earlier engine or none,
     or a log it cannot read or that `art ingest claude-code` would refuse,
     such as one with a record of another format, even valid JSON, a record
-    that is no valid call, or a `came` whose `sent` is missing. Only a log
-    the import would read states calls, or none in the selection;
+    that is no valid call, or a `came` whose `sent` is missing. Nor does a
+    log that the import would read but that is not the session's
+    compaction log: one with a record other than a call (`model_call`
+    attachment) or a `user` record of the log, a record without
+    `agentId = model-calls` and `isSidechain = true`, a record of another
+    session, or no call at all, such as a transcript or another session's
+    log in its place. Only the session's own log states calls, or none in
+    the selection. The log only grows: when `art run finalize` reads a
+    range again, a log that no longer holds each call that the Run's
+    earlier main proofs of the session saw, or that has gone, has been
+    moved or replaced, and the proof at the cutoff states `null`;
   - `engines`: each entry point and engine version that the selected
     messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as
     `claude-desktop@2.1.353`; a record without a valid entry point names
