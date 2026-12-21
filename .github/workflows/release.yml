@@ -19,16 +19,15 @@ name: Release
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
 # crates.io 上的版本不能撤回重传，所以上传之前先核对两个包的内容与大小：在
 # assemble 中（维护者批准之前）一次，在发布任务的工作区中再一次。
-# 改动本文件、.github/scripts/release.sh、Cargo.toml（含版本号）、build.rs 或工具
-# 链（rust-toolchain.toml、setup-rust）的 PR 也运行构建与打包，不生成证明，也不
-# 发布。
+# 改动本文件、.github/scripts/、Cargo.toml（含版本号）、build.rs 或工具链
+# （rust-toolchain.toml、setup-rust）的 PR 也运行构建与打包，不生成证明，也不发布。
 on:
   push:
     branches: [main]
   pull_request:
     paths:
       - .github/workflows/release.yml
-      - .github/scripts/release.sh
+      - .github/scripts/**
       - .github/actions/setup-rust/**
       - Cargo.toml
       - build.rs
@@ -312,11 +311,7 @@ jobs:
           set -euo pipefail
           source .github/scripts/release.sh
           notes="$RUNNER_TEMP/notes.md"
-          release_notes > "$notes"
-          if ! grep -q '[^[:space:]]' "$notes"; then
-            echo "::error::CHANGELOG.md 没有 ## $VERSION 一节，或该节为空"
-            exit 1
-          fi
+          release_notes < CHANGELOG.md > "$notes"
           cat >> "$notes" <<NOTES
 
           ## Installation
