@@ -42,6 +42,37 @@ release_archives() {
   done < <(release_targets)
 }
 
+# 打包并编译两个 crate，核对将要上传的内容：只含 Git 跟踪的文件与 Cargo 生成的
+# 文件，大小在 crates.io 的上限之内。Cargo 读不了 SHA-256 格式的 Git 仓库，会
+# 收入目录里的所有文件，不看 .gitignore，也不检查未提交的改动，只有 Cargo.toml
+# 的 exclude 有效；所以要在放好全部产物的工作区里运行。不符时返回非零。
+release_packages() {
+  local crate root file files extra size status=0
+  # 上限 10 MiB 按整个上传请求计算，给元数据留出余量。
+  local limit=$((9 * 1024 * 1024))
+  cargo package --locked --workspace || return 1
+  while read -r crate root; do
+    file="target/package/$crate-$VERSION.crate"
+    files="$(tar -tzf "$file" | sed "s|^$crate-$VERSION/||")" || return 1
+    size="$(wc -c < "$file")" || return 1
+    extra="$(
+      LC_ALL=C comm -23 \
+        <(grep -vxE '\.cargo_vcs_info\.json|Cargo\.toml\.orig|Cargo\.lock' <<< "$files" | LC_ALL=C sort) \
+        <(git -C "$root" -c core.quotePath=false ls-files | LC_ALL=C sort)
+    )" || return 1
+    if [[ -n "$extra" ]]; then
+      echo "::error::$crate 的包含有 Git 没有跟踪的文件：$(tr '\n' ' ' <<< "$extra")" >&2
+      status=1
+    fi
+    if ((size > limit)); then
+      echo "::error::$crate 的包有 $size 字节，超过 $limit" >&2
+      status=1
+    fi
+    echo "$crate $VERSION: $(wc -l <<< "$files") files, $size bytes"
+  done <<< $'agent-run-registry registry\nagent-run-tracker .'
+  return "$status"
+}
+
 # 核对 id 为 $1 的 Release：附件恰好是各归档与 SHA256SUMS，都已上传完成，
 # 摘要与 dist/ 中的同名文件一致。不符时列出差异（- 应有，+ 实有）并返回
 # 非零，不删除任何附件。

@@ -17,8 +17,11 @@ name: Release
 # 须全部为 OK；再对每个归档运行发布说明中的 `gh attestation verify`。发现问题
 # 由维护者处理。
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
-# 改动本文件、.github/scripts/release.sh、build.rs 或工具链（rust-toolchain.toml、
-# setup-rust）的 PR 也运行构建与打包，不生成证明，也不发布。
+# crates.io 上的版本不能撤回重传，所以上传之前先核对两个包的内容与大小：在
+# assemble 中（维护者批准之前）一次，在发布任务的工作区中再一次。
+# 改动本文件、.github/scripts/release.sh、Cargo.toml（含版本号）、build.rs 或工具
+# 链（rust-toolchain.toml、setup-rust）的 PR 也运行构建与打包，不生成证明，也不
+# 发布。
 on:
   push:
     branches: [main]
@@ -27,6 +30,7 @@ on:
       - .github/workflows/release.yml
       - .github/scripts/release.sh
       - .github/actions/setup-rust/**
+      - Cargo.toml
       - build.rs
       - rust-toolchain.toml
   workflow_dispatch:
@@ -196,6 +200,14 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS
           if-no-files-found: error
+      # 此时工作区里有与发布任务相同的 dist/，包不合格就停在维护者批准之前。
+      - uses: ./.github/actions/setup-rust
+      - name: Check the packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .github/scripts/release.sh
+          release_packages
 
   publish:
     name: Publish v${{ needs.plan.outputs.version }}
@@ -331,7 +343,15 @@ jobs:
           \`\`\`
           NOTES
 
-      # 只在本次上传时检查与测试。
+      # 只在本次上传时检查与测试。先核对两个包：它们从这个工作区上传，而
+      # `agent-run-registry` 一旦上传，主包再被拒收就只能换版本重发。
+      - name: Check the packages
+        if: steps.published.outputs.tracker == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .github/scripts/release.sh
+          release_packages
       - uses: ./.github/actions/install-cargo-deny
         if: steps.published.outputs.tracker == 'false'
       - if: steps.published.outputs.tracker == 'false'
