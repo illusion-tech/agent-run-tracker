@@ -39,7 +39,7 @@ Refs: #<issue>
 ```
 
 - If either actual identity is unavailable/uncertain or an observed model is not yet in the released registry, **omit the entire `Harness:` / `Model:` pair** (and omit `Agent-Run:` from the commit trailer rather than inventing a `Model:`). Never substitute a nearby brand, UI label, family name, or directory name; record which field was unknown or unregistered in the PR description/receipt instead.
-- `Agent-Run:` is optional and used only when the commit genuinely belongs to a Run and local `art.telemetry.enabled` is `true` (see `.agents/skills/art-telemetry/SKILL.md`).
+- `Agent-Run:` is optional and used only when the commit genuinely belongs to a Run and telemetry is enabled for the session: local `art.telemetry.enabled` is `true`, or the `AGENTS.md` fresh-clone fallback gave a confirmed `true` (see `.agents/skills/art-telemetry/SKILL.md`).
 - Never record volatile aggregates (tokens, latency, cost, or `Effort:`) in commit messages.
 
 ## Compatibility and Synchronization

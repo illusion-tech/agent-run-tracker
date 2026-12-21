@@ -28,7 +28,7 @@ If `extensions.worktreeConfig` is enabled, read and write `<git-common-dir>/conf
 | :--- | :--- |
 | `true` | Verify dogfooding prerequisites (§2), then record the Run (§3). |
 | `false` | Skip telemetry silently; do not prompt, read logs, or write records. |
-| unset (exit `1`) | Apply the fresh-clone fallback (`AGENT_RUN_TRACKER_TELEMETRY`) in `AGENTS.md`. With no answer from it, explain purpose, privacy boundaries (redacted metadata only, no prompts/paths/actual bills), and persistence (`git config --local art.telemetry.enabled`; in a clone that will be discarded, `AGENT_RUN_TRACKER_TELEMETRY`), then ask the developer. Skip without setting `false` only in an unattended session as `AGENTS.md` defines it: a cloud, remote, or agent-platform session where the developer can answer is attended. |
+| unset (exit `1`) | Apply the fresh-clone fallback (`AGENT_RUN_TRACKER_TELEMETRY`) in `AGENTS.md`: only a value whose source you confirmed as the developer's own environment counts, for this session only and never written to the local config; then act as the matching row. With no answer from it, explain purpose, privacy boundaries (redacted metadata only, no prompts/paths/actual bills), and persistence (`git config --local art.telemetry.enabled`; in a clone that will be discarded, `AGENT_RUN_TRACKER_TELEMETRY` in the developer's own environment), then ask the developer. Skip without setting `false` only in an unattended session as `AGENTS.md` defines it: a cloud, remote, or agent-platform session where the developer can answer is attended. |
 | invalid / error (other non-zero exit) | Report the config error, leave the config untouched, skip telemetry, and continue the primary task. |
 
 Read the publishing preference with the same `--local` (or common-dir `--file`) scope:
@@ -42,7 +42,7 @@ git config --local --get art.telemetry.publish
 | `pr` | Public data repo: preview and publish with `--via pr`. Enabling `--auto-merge` requires separate explicit authorization (§3.6). |
 | `push` | Private data repo: preview and publish with `--via push`. |
 | `local` | Keep records locally; do not call `art publish`. |
-| unset (exit `1`) | Read `AGENT_RUN_TRACKER_TELEMETRY_PUBLISH` as the fresh-clone fallback in `AGENTS.md` describes: `pr`, `push`, or `local` is the developer's answer, written back with `git config --local art.telemetry.publish` and named as the source in your reply; any other non-empty value is a config error (row below). If it is not set or empty, stop before publishing and ask the developer which mode to configure locally. |
+| unset (exit `1`) | Read `AGENT_RUN_TRACKER_TELEMETRY_PUBLISH` under the fresh-clone fallback rules in `AGENTS.md`: only when its source is confirmed as the developer's own environment does `pr`, `push`, or `local` count as their mode preference, for this session only, not written to the local config and named as the source in your reply. It authorizes no publish by itself. Any other non-empty value from a confirmed source is a config error (row below): name the variable and the allowed values without repeating its value. If it is not set, empty, or of unconfirmed source, stop before publishing and ask the developer which mode to configure locally. |
 | invalid / error | Do not publish; report the config error and continue the primary task. |
 
 ## 2. Dogfooding Red Lines
