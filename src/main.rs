@@ -3071,36 +3071,22 @@ fn ingest_log_inner(
                     "Run `{run_id}` 已推迟收尾，只能由 art run finalize 导入 (deferred_run_import)"
                 )));
             }
-            if let Some(parsed) = copilot_parsed.as_mut()
-                && let Some((primary, anchor)) = events
-                    .iter()
-                    .find(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
-                    .and_then(|event| {
-                        let anchor = PublicAnchor::parse(event.source_anchor()?).ok()?;
-                        Some((event.ingest_event_id.clone(), anchor))
-                    })
-            {
-                let existing = txn.records_with_anchor(COPILOT_SESSION, anchor.as_str())?;
-                // A growing session reuses the scheme it already registered,
-                // here or in another Run: reselecting per batch would conflict
-                // with the registration. One of another meter is left for the
-                // writer to refuse.
-                let scheme = match txn.record(&primary).map(|event| &event.payload) {
-                    Some(EventPayload::CopilotPrimary {
-                        primary_meter: agent_run_tracker::copilot::PrimaryMeter::Otel,
-                        key_scheme,
-                        ..
-                    }) => Some(*key_scheme),
-                    _ => copilot_otel::Parsed::existing_key_scheme(&existing, &anchor)
-                        .map_err(CliError::Validation)?,
-                };
+            if let Some(parsed) = copilot_parsed.as_mut() {
                 // The records under the lock decide, not those read before it.
                 parsed.settle_tools(copilot.incomplete, |id| txn.record(id));
                 events = parsed
-                    .events_with_key_scheme(run_id, &effective_producer_id, scheme)
+                    .events(run_id, &effective_producer_id)
                     .map_err(CliError::Validation)?;
-                copilot_otel::Parsed::reconcile_existing_primary(&mut events, &existing)
-                    .map_err(CliError::Validation)?;
+                if let Some(anchor) = events
+                    .iter()
+                    .find(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
+                    .and_then(EventEnvelope::source_anchor)
+                    .map(str::to_owned)
+                {
+                    let existing = txn.records_with_anchor(COPILOT_SESSION, &anchor)?;
+                    copilot_otel::Parsed::reconcile_existing_primary(&mut events, &existing)
+                        .map_err(CliError::Validation)?;
+                }
             }
             if let Some(diagnostics) = codex.as_mut()
                 && diagnostics.source == Some(codex::DESKTOP_SOURCE)

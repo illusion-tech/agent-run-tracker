@@ -182,11 +182,10 @@ pending.
 | Not found otherwise | Is written without `request_id`, unless the other attribute leads to a request |
 
 A span ID is unique only within its trace, so a `span_id` names a span of the
-tool's own trace. Both key schemes of a session are supported. When the two
-attributes lead to different requests, the import fails with
-`copilot_tool_request_conflict`, whether the file or the Run shows it. A tool
-call that was published without a request stays without one, also when its
-request turns up later in a file or in the Run. Every other change of a
+tool's own trace. When the two attributes lead to different requests, the import
+fails with `copilot_tool_request_conflict`, whether the file or the Run shows
+it. A tool call that was published without a request stays without one, also
+when its request turns up later in a file or in the Run. Every other change of a
 published tool call fails with `conflicting_record`.
 
 ### Status of a tool
@@ -221,14 +220,15 @@ native IDs.
 | `copilot_call_alias` | call with a second identifier | The other identifier of the same call |
 | `tool_call_completed` | finished `execute_tool` span | See [Tool mapping](#tool-mapping) |
 
-The key scheme of a session is fixed by its first import:
+The first import of a session registers its key scheme, `otel_trace_span_v1`:
+`traceId` with `spanId` identifies the call, because every call has both, even a
+failed one. `gen_ai.response.id` becomes an alias, which the journal check uses.
 
-- `otel_trace_span_v1` is the scheme of every new session. `traceId` with
-  `spanId` identifies the call, because every call has both, even a failed one.
-  `gen_ai.response.id` becomes an alias, which the journal check uses.
-- `otel_response_id_v1` is kept for a session that is already registered with
-  it. The response ID identifies the call, and trace and span become the alias.
-  A call without a response ID fails.
+`otel_response_id_v1`, with the response ID as the key, is retired. Only builds
+before 0.9.1, the first release with this source, registered a session with it.
+ART still reads and validates such records and never rewrites them, but every
+import of such a session fails with `copilot_retired_key_scheme` before it
+writes anything. Continue with a new Copilot session and a new Run.
 
 ## Refusals
 
@@ -246,7 +246,7 @@ The key scheme of a session is fixed by its first import:
 | `copilot_tool_request_conflict` | The two `model_call` attributes of a tool name different requests |
 | `copilot_duplicate_span_id`, `copilot_duplicate_response_id` | One span of a trace, or one response ID, names several calls of the file |
 | `copilot_primary_conflict` | The session is registered with another meter or key scheme |
-| `copilot_key_scheme_insufficient` | The session uses `otel_response_id_v1`, and a call has no response ID |
+| `copilot_retired_key_scheme` | The session is registered with [`otel_response_id_v1`](#records-and-identity) |
 
 A refused import writes nothing.
 

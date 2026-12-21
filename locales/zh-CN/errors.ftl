@@ -73,6 +73,7 @@ deferred-repo-mismatch = --repo { $repo } 与待收尾记录的 { $recorded } �
 finalize-incomplete = Run { $run } 有 { $n } 个文件或区间补导后仍有未完成项、没有终态的记录或读取失败，未写入任何记录，Run 保持未结束；请在会话停止写入后重试，或加 --allow-partial 以 partial 结束。
 finalize-unstable = Run { $run } 有 { $n } 个文件在读取后有变化或已无法读取，未写入任何记录，Run 保持未结束；请在会话停止写入后重试。
 deferred-run-outside-cutoff = Run { $run } 含截点 { $until } 之后开始的用量，未写入任何记录，Run 保持未结束。
+copilot-retired-key-scheme = 该 Copilot 会话以已停用的键 otel_response_id_v1 登记。已有记录仍可读取，但不再追加。请用新的 Copilot 会话和新的 Run 继续采集。
 deferred-run-import = Run { $run } 已推迟收尾，只能由 art run finalize 导入。
 deferred-record-conflict = Run { $run } 已有待收尾记录，本次参数与之不符；按原参数重试以完成推迟，或用 art run finalize --run { $run } 收尾。
 deferred-until-before-written = --until-ms { $until } 早于 Run 已写入的用量，截点不能把已写入的记录移出 Run。

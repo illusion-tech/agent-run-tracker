@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_run_tracker::adapters::copilot_otel;
-use agent_run_tracker::copilot::KeyScheme;
 use serde_json::{Value, json};
 
 use super::{declare_datasets, init_empty_repo, run_art, temp_dir};
@@ -2181,15 +2180,14 @@ impl Watched {
             .join(format!("{}.jsonl", Self::RUN))
     }
 
-    /// Publish `texts`, each read on its own, in a session that is registered
-    /// with `scheme`.
-    fn publish(&self, texts: &[String], scheme: KeyScheme) {
+    /// Publish `texts`, each read on its own.
+    fn publish(&self, texts: &[String]) {
         let mut seen = std::collections::BTreeSet::new();
         let mut lines = String::new();
         for text in texts {
             let events = copilot_otel::parse(text)
                 .unwrap()
-                .events_with_key_scheme(Self::RUN, "producer", Some(scheme))
+                .events(Self::RUN, "producer")
                 .unwrap();
             for event in events {
                 if seen.insert(event.ingest_event_id.clone()) {
@@ -2488,8 +2486,6 @@ fn copilot_watcher_keeps_the_request_of_a_tool_after_its_archive_is_done() {
     }
 }
 
-const SCHEMES: [KeyScheme; 2] = [KeyScheme::OtelTraceSpanV1, KeyScheme::OtelResponseIdV1];
-
 /// The request a tool names can be in the Run already when the tool is first
 /// read, and its file is gone. The Run holds the link then, not another
 /// request that happens to finish.
@@ -2506,18 +2502,16 @@ fn copilot_watcher_links_a_tool_first_read_after_its_request_was_imported() {
         (&["response_id"], agent("a"), 1),
         (&["span_id", "response_id"], [agent("a"), other].concat(), 2),
     ];
-    for scheme in SCHEMES {
-        for (index, (by, rest, requests)) in cases.iter().enumerate() {
-            let name = format!("watch-tool-link-late-{scheme:?}-{index}");
-            let watched = Watched::new(&name);
-            watched.publish(&[[chat("a"), agent("a")].concat()], scheme);
-            fs::write(&watched.source, [tool("a", by), rest.clone()].concat()).unwrap();
-            for _ in 0..2 {
-                watched.poll();
-                assert_eq!(watched.published(), (*requests, 1), "{name}");
-                assert_eq!(watched.links(), links, "{name}");
-                assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
-            }
+    for (index, (by, rest, requests)) in cases.iter().enumerate() {
+        let name = format!("watch-tool-link-late-{index}");
+        let watched = Watched::new(&name);
+        watched.publish(&[[chat("a"), agent("a")].concat()]);
+        fs::write(&watched.source, [tool("a", by), rest.clone()].concat()).unwrap();
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.published(), (*requests, 1), "{name}");
+            assert_eq!(watched.links(), links, "{name}");
+            assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
         }
     }
 }
@@ -2532,7 +2526,7 @@ fn a_copilot_tool_of_a_published_session_needs_no_request_beside_it() {
         &["ingest", "copilot-otel"],
     ] {
         let watched = Watched::new(&format!("watch-tool-alone-{}", command[0]));
-        watched.publish(&[[chat("a"), agent("a")].concat()], SCHEMES[0]);
+        watched.publish(&[[chat("a"), agent("a")].concat()]);
         let lost = Watched::linked_tool("b", &["span_id"]);
         fs::write(
             &watched.source,
@@ -2591,13 +2585,11 @@ fn copilot_watcher_refuses_a_tool_whose_attributes_name_two_published_requests()
         vec![[requests.clone(), linked].concat()],
         vec![alone, requests],
     ];
-    for scheme in SCHEMES {
-        for (index, published) in published.iter().enumerate() {
-            let watched = Watched::new(&format!("watch-tool-link-torn-{scheme:?}-{index}"));
-            watched.publish(published, scheme);
-            fs::write(&watched.source, [torn.clone(), agent("a")].concat()).unwrap();
-            watched.refuse("copilot_tool_request_conflict");
-        }
+    for (index, published) in published.iter().enumerate() {
+        let watched = Watched::new(&format!("watch-tool-link-torn-{index}"));
+        watched.publish(published);
+        fs::write(&watched.source, [torn.clone(), agent("a")].concat()).unwrap();
+        watched.refuse("copilot_tool_request_conflict");
     }
 }
 
@@ -2657,15 +2649,13 @@ fn a_copilot_tool_names_a_span_of_its_own_trace() {
             vec![own_a],
         ),
     ];
-    for scheme in SCHEMES {
-        for (index, (published, file, links)) in cases.iter().enumerate() {
-            let watched = Watched::new(&format!("watch-tool-link-twin-{scheme:?}-{index}"));
-            watched.publish(std::slice::from_ref(*published), scheme);
-            fs::write(&watched.source, [file, &roots].map(String::as_str).concat()).unwrap();
-            for _ in 0..2 {
-                watched.poll();
-                assert_eq!(watched.links(), *links, "{scheme:?} {index}");
-            }
+    for (index, (published, file, links)) in cases.iter().enumerate() {
+        let watched = Watched::new(&format!("watch-tool-link-twin-{index}"));
+        watched.publish(std::slice::from_ref(*published));
+        fs::write(&watched.source, [file, &roots].map(String::as_str).concat()).unwrap();
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.links(), *links, "{index}");
         }
     }
 }
@@ -2720,33 +2710,140 @@ fn copilot_watcher_leaves_a_tool_that_was_published_without_its_request() {
     let unlinked = [("tool-a".to_owned(), None)];
     let running = chat("a").replace(r#""endTime":[101,0],"#, "");
     let attributes: [&[&str]; 3] = [&["span_id"], &["response_id"], &["span_id", "response_id"]];
-    for scheme in SCHEMES {
-        for by in attributes {
-            let watched = Watched::new(&format!("watch-unlinked-{scheme:?}-{}", by.join("-")));
-            let file = [tool("a", by), agent("a"), chat("b"), agent("b")].concat();
-            watched.publish(std::slice::from_ref(&file), scheme);
+    for by in attributes {
+        let watched = Watched::new(&format!("watch-unlinked-{}", by.join("-")));
+        let file = [tool("a", by), agent("a"), chat("b"), agent("b")].concat();
+        watched.publish(std::slice::from_ref(&file));
 
-            // The request follows in the same file, first while it runs.
-            for (rest, requests) in [(&running, 1), (&chat("a"), 2)] {
-                fs::write(&watched.source, [file.clone(), rest.clone()].concat()).unwrap();
-                for _ in 0..2 {
-                    watched.poll();
-                    assert_eq!(watched.published(), (requests, 1), "{scheme:?} {by:?}");
-                    assert_eq!(watched.links(), unlinked, "{scheme:?} {by:?}");
-                }
+        // The request follows in the same file, first while it runs.
+        for (rest, requests) in [(&running, 1), (&chat("a"), 2)] {
+            fs::write(&watched.source, [file.clone(), rest.clone()].concat()).unwrap();
+            for _ in 0..2 {
+                watched.poll();
+                assert_eq!(watched.published(), (requests, 1), "{by:?}");
+                assert_eq!(watched.links(), unlinked, "{by:?}");
             }
-            // The request is in the Run and no longer in the file.
-            fs::write(&watched.source, &file).unwrap();
-            watched.poll();
-            assert_eq!(watched.published(), (2, 1), "{scheme:?} {by:?}");
-            assert_eq!(watched.links(), unlinked, "{scheme:?} {by:?}");
+        }
+        // The request is in the Run and no longer in the file.
+        fs::write(&watched.source, &file).unwrap();
+        watched.poll();
+        assert_eq!(watched.published(), (2, 1), "{by:?}");
+        assert_eq!(watched.links(), unlinked, "{by:?}");
 
-            let changed = file.replace(r#""process.exit.code":0"#, r#""process.exit.code":1"#);
-            assert_ne!(changed, file);
-            for rest in [String::new(), chat("a")] {
-                fs::write(&watched.source, [changed.clone(), rest].concat()).unwrap();
-                watched.refuse("conflicting_record");
+        let changed = file.replace(r#""process.exit.code":0"#, r#""process.exit.code":1"#);
+        assert_ne!(changed, file);
+        for rest in [String::new(), chat("a")] {
+            fs::write(&watched.source, [changed.clone(), rest].concat()).unwrap();
+            watched.refuse("conflicting_record");
+        }
+    }
+}
+
+/// Records of a session that an early build registered with response IDs as
+/// its keys. ART reads them and adds nothing to them.
+const RETIRED_KEY: &str = include_str!("../fixtures/copilot-retired-key/run.jsonl");
+
+#[test]
+fn a_copilot_session_with_the_retired_key_scheme_takes_no_import() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let own = Watched::linked_tool("a", &["span_id", "response_id"]);
+    // Another span of the published response, which the retired scheme takes
+    // for the same request.
+    let again = chat("a").replace(r#""spanId":"chat-a""#, r#""spanId":"chat-again""#);
+    assert_ne!(again, chat("a"));
+    let files = [
+        // The published records again, a request more, and only a tool.
+        [chat("a"), own.clone(), agent("a")].concat(),
+        [chat("b"), agent("b")].concat(),
+        [own.clone(), agent("a")].concat(),
+        [again, own, agent("a")].concat(),
+    ];
+    let other_run = "run_01kbg8m2q4r6t8v9x0z2b4e0a2";
+    for (index, file) in files.iter().enumerate() {
+        for holder in [Watched::RUN, other_run] {
+            let watched = Watched::new(&format!("watch-retired-key-{index}-{holder}"));
+            let records = watched.run_file().with_file_name(format!("{holder}.jsonl"));
+            let before = RETIRED_KEY.replace(Watched::RUN, holder);
+            fs::create_dir_all(records.parent().unwrap()).unwrap();
+            fs::write(&records, &before).unwrap();
+            fs::write(&watched.source, file).unwrap();
+            // A tool of a session that this Run does not hold waits.
+            let waits = index == 2 && holder == other_run;
+            for command in [
+                &["copilot", "watch", "--once"][..],
+                &["ingest", "copilot-otel"],
+            ] {
+                let out = watched.run(command);
+                let error = String::from_utf8_lossy(&out.stderr);
+                if !waits {
+                    assert_eq!(out.status.code(), Some(2), "{index} {holder}: {out:?}");
+                    assert!(error.contains("copilot_retired_key_scheme"), "{error}");
+                }
+                assert_eq!(fs::read_to_string(&records).unwrap(), before);
+                assert_eq!(watched.run_file().exists(), holder == Watched::RUN);
             }
         }
     }
+}
+
+#[test]
+fn records_with_the_retired_copilot_key_scheme_stay_readable() {
+    let watched = Watched::new("watch-retired-key-read");
+    fs::create_dir_all(watched.run_file().parent().unwrap()).unwrap();
+    fs::write(watched.run_file(), RETIRED_KEY).unwrap();
+
+    // The refusal says how to go on, in both languages.
+    fs::write(
+        &watched.source,
+        [Watched::chat("b"), Watched::agent("b")].concat(),
+    )
+    .unwrap();
+    for (lang, hint) in [
+        ("en", "a new Copilot session"),
+        ("zh-CN", "新的 Copilot 会话"),
+    ] {
+        let source = watched.source.to_str().unwrap();
+        let args = [
+            "--lang",
+            lang,
+            "--data-repo",
+            "data",
+            "--repo",
+            "demo",
+            "ingest",
+            "copilot-otel",
+            "--file",
+            source,
+            "--run",
+            Watched::RUN,
+            "--year-month",
+            "2026-12",
+        ];
+        let out = run_art(&watched.root, &watched.root.join("config.json"), &args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(hint), "{error}");
+        assert_eq!(
+            error.matches("copilot_retired_key_scheme").count(),
+            1,
+            "{error}"
+        );
+    }
+
+    let global = ["--data-repo", "data", "--repo", "demo"];
+    let validated = json_at(&watched.root, &[&global[..], &["validate"]].concat());
+    assert_eq!(
+        validated["events_checked"],
+        RETIRED_KEY.lines().count(),
+        "{validated}"
+    );
+    let summary = json_at(
+        &watched.root,
+        &[&global[..], &["report", "summary"]].concat(),
+    );
+    assert_eq!(summary["total_requests"], 1, "{summary}");
+    assert_eq!(
+        watched.links(),
+        [("tool-a".to_owned(), Some("model-a".to_owned()))]
+    );
 }

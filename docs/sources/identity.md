@@ -48,9 +48,11 @@ transcript.
   ([`opencode_session_store`](opencode_session_store.md#forks)).
 - **Copilot OTel**: the first import of a session registers OTel as its meter
   and fixes the key scheme of its calls, so an ID that arrives later becomes an
-  alias and never rekeys a call. Identities hold digests, so the records state
-  no native ID. Both Copilot sources use the source name `copilot_session` in
-  identities and anchors ([`copilot_otel`](copilot_otel.md)).
+  alias and never rekeys a call. A session with the retired scheme
+  `otel_response_id_v1` stays readable and takes no import. Identities hold
+  digests, so the records state no native ID. Both Copilot sources use the
+  source name `copilot_session` in identities and anchors
+  ([`copilot_otel`](copilot_otel.md)).
 - **Copilot journal**: the reader publishes no request fact. It reconciles an
   existing OTel primary
   ([`copilot_session_journal`](copilot_session_journal.md)).

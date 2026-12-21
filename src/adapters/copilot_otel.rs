@@ -186,9 +186,9 @@ pub struct Parsed {
     tools: Vec<ToolExecution>,
     agent_definitions: BTreeSet<String>,
     agent_instances: BTreeSet<String>,
-    /// Whether the Run already holds this session, so that it can take a tool
-    /// without a request beside it.
-    registered: bool,
+    /// The sessions of this text that the Run already holds, with their key
+    /// scheme. Such a session can take a tool without a request beside it.
+    registered: BTreeMap<String, KeyScheme>,
 }
 
 impl Parsed {
@@ -373,11 +373,13 @@ impl Parsed {
     /// failing the run.
     pub fn is_importable(&self) -> bool {
         self.has_final_calls()
-            || (self.registered
-                && self
-                    .tools
-                    .iter()
-                    .any(|tool| tool.status != TerminalStatus::Pending))
+            || self.tools.iter().any(|tool| {
+                tool.status != TerminalStatus::Pending
+                    && tool
+                        .conversation
+                        .as_ref()
+                        .is_some_and(|session| self.registered.contains_key(session))
+            })
     }
 
     /// Decide for every tool whether an import can take it now, and with which
@@ -458,8 +460,13 @@ impl Parsed {
         }
         self.tools = tools;
         self.registered = self
-            .unique_source_session()
-            .is_ok_and(|session| PublishedSession::new(&session, &published).is_registered());
+            .source_sessions()
+            .into_iter()
+            .filter_map(|session| {
+                let scheme = PublishedSession::new(&session, &published).key_scheme()?;
+                Some((session, scheme))
+            })
+            .collect();
         self.recompute();
     }
 
@@ -521,6 +528,9 @@ impl Parsed {
         let Some((meter, scheme)) = held else {
             return Ok(());
         };
+        if scheme == KeyScheme::OtelResponseIdV1 {
+            return Err(retired_key_scheme());
+        }
         let EventPayload::CopilotPrimary {
             primary_meter,
             key_scheme,
@@ -776,52 +786,6 @@ impl Parsed {
         }
     }
 
-    /// The key scheme already registered for `anchor`, when one exists.
-    ///
-    /// # Errors
-    /// Rejects malformed existing JSONL or an inconsistent registration.
-    pub fn existing_key_scheme(
-        existing_run_files: &[String],
-        anchor: &PublicAnchor,
-    ) -> Result<Option<KeyScheme>, String> {
-        let mut held: Option<KeyScheme> = None;
-        for contents in existing_run_files {
-            for (line, raw) in contents.lines().enumerate() {
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                let existing: EventEnvelope = serde_json::from_str(raw).map_err(|err| {
-                    format!("已有 Copilot Run 文件第 {} 行无法解析: {err}", line + 1)
-                })?;
-                let EventPayload::CopilotPrimary {
-                    key_scheme,
-                    provenance,
-                    ..
-                } = &existing.payload
-                else {
-                    continue;
-                };
-                let Some(existing_anchor) = &provenance.source_anchor else {
-                    return Err("已有 Copilot primary 缺少 source_anchor".into());
-                };
-                if existing_anchor != anchor.as_str() {
-                    continue;
-                }
-                match held {
-                    None => held = Some(*key_scheme),
-                    Some(previous) if previous != *key_scheme => {
-                        return Err(
-                            "同一 session 的公开 primary registration 不一致 (copilot_primary_conflict)"
-                                .into(),
-                        );
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        Ok(held)
-    }
-
     /// Build the canonical accounting events of one explicit OTel import.
     ///
     /// This reader requires one source session and one verified root
@@ -829,10 +793,9 @@ impl Parsed {
     /// currently active Run: the caller supplies the explicit Run and the
     /// writer atomically claims every unit start.
     ///
-    /// `existing_key_scheme` is the scheme already registered for the source
-    /// session, when one exists. Reusing it is what keeps a growing log
-    /// importable: a later batch may hold a call without a response ID, and
-    /// reselecting the scheme per batch would conflict with the registration.
+    /// `traceId` with `spanId` identifies a call, the only identity that every
+    /// legal call has: a failed one may lack a response ID. A session that is
+    /// registered with the retired response-ID scheme takes no import.
     ///
     /// # Errors
     /// Rejects multiple sessions, content capture, missing source identity,
@@ -841,19 +804,6 @@ impl Parsed {
         &self,
         run_id: &str,
         producer_instance_id: &str,
-    ) -> Result<Vec<EventEnvelope>, String> {
-        self.events_with_key_scheme(run_id, producer_instance_id, None)
-    }
-
-    /// Build the events, reusing a key scheme the session already registered.
-    ///
-    /// # Errors
-    /// See [`Parsed::events`].
-    pub fn events_with_key_scheme(
-        &self,
-        run_id: &str,
-        producer_instance_id: &str,
-        existing_key_scheme: Option<KeyScheme>,
     ) -> Result<Vec<EventEnvelope>, String> {
         if self.diagnostics.content_attributes != 0 {
             return Err("Copilot OTel 文件启用了内容捕获，显式导入拒绝处理敏感属性 (copilot_content_capture)".into());
@@ -888,12 +838,11 @@ impl Parsed {
             None => self.unique_source_session()?,
         };
         let source_session = source_session.as_str();
+        if self.registered.get(source_session) == Some(&KeyScheme::OtelResponseIdV1) {
+            return Err(retired_key_scheme());
+        }
         let anchor = PublicAnchor::derive(COPILOT_SESSION, source_session);
-        // A session can grow, and a legal request may lack a response ID (a
-        // failed call still has a trace and span). The first registration
-        // therefore uses the trace/span scheme, the only one that covers every
-        // legal request, and a later batch reuses it instead of reselecting.
-        let key_scheme = existing_key_scheme.unwrap_or(KeyScheme::OtelTraceSpanV1);
+        let key_scheme = KeyScheme::OtelTraceSpanV1;
         let registration = PrimaryRegistration::new(anchor.clone(), PrimaryMeter::Otel, key_scheme)
             .map_err(|err| err.to_string())?;
 
@@ -958,21 +907,8 @@ impl Parsed {
                 ));
             }
 
-            let call_key = match key_scheme {
-                KeyScheme::OtelResponseIdV1 => {
-                    let response = call.response.as_deref().ok_or(
-                        "Copilot chat 已登记 response-ID scheme，但该请求缺少 response ID (copilot_key_scheme_insufficient)",
-                    )?;
-                    CopilotCallKey::otel_response(&registration, response)
-                }
-                KeyScheme::OtelTraceSpanV1 => {
-                    CopilotCallKey::otel_trace_span(&registration, &call.trace, &call.span)
-                }
-                KeyScheme::JournalAccountingV1 => {
-                    unreachable!("OTel import cannot select a non-OTel key scheme")
-                }
-            }
-            .map_err(|err| err.to_string())?;
+            let call_key = CopilotCallKey::otel_trace_span(&registration, &call.trace, &call.span)
+                .map_err(|err| err.to_string())?;
             let record = RecordKey::Copilot {
                 anchor: anchor.clone(),
                 record: CopilotRecord::Call {
@@ -1072,22 +1008,10 @@ impl Parsed {
                 push_numeric_evidence(&mut events, &evidence_target, field, value);
             }
 
-            let alias = match key_scheme {
-                KeyScheme::OtelResponseIdV1 => {
-                    CallAlias::trace_span(&anchor, &call.trace, &call.span)
-                }
-                KeyScheme::OtelTraceSpanV1 => {
-                    if let Some(response) = call.response.as_deref() {
-                        CallAlias::response_id(&anchor, response)
-                    } else {
-                        continue;
-                    }
-                }
-                KeyScheme::JournalAccountingV1 => {
-                    unreachable!("OTel import cannot select a non-OTel alias")
-                }
-            }
-            .map_err(|err| err.to_string())?;
+            let Some(response) = call.response.as_deref() else {
+                continue;
+            };
+            let alias = CallAlias::response_id(&anchor, response).map_err(|err| err.to_string())?;
             events.push(event(
                 run_id,
                 RecordKey::Copilot {
@@ -1235,8 +1159,11 @@ impl<'p, 'r, F: Fn(&str) -> Option<&'r EventEnvelope>> PublishedSession<'p, F> {
         (self.published)(&key.encode()).map(|event| &event.payload)
     }
 
-    fn is_registered(&self) -> bool {
-        self.record(CopilotRecord::Primary).is_some()
+    fn key_scheme(&self) -> Option<KeyScheme> {
+        match self.record(CopilotRecord::Primary)? {
+            EventPayload::CopilotPrimary { key_scheme, .. } => Some(*key_scheme),
+            _ => None,
+        }
     }
 
     fn tool(&self, tool_call_id: &str) -> Published {
@@ -1260,56 +1187,47 @@ impl<'p, 'r, F: Fn(&str) -> Option<&'r EventEnvelope>> PublishedSession<'p, F> {
 
     /// A tool names a span of its own trace: a span ID is unique only there.
     fn request_of_span(&self, trace: &str, span: &str) -> Option<Request> {
-        self.request(
-            CopilotCallKey::otel_trace_span(
-                &self.registration(KeyScheme::OtelTraceSpanV1)?,
-                trace,
-                span,
-            )
-            .ok(),
-            CallAlias::trace_span(&self.anchor, trace, span).ok(),
+        let registration = PrimaryRegistration::new(
+            self.anchor.clone(),
+            PrimaryMeter::Otel,
+            KeyScheme::OtelTraceSpanV1,
         )
+        .ok()?;
+        let call = CopilotCallKey::otel_trace_span(&registration, trace, span).ok()?;
+        self.request(call.digest().as_str())
     }
 
     fn request_of_response(&self, response: &str) -> Option<Request> {
-        self.request(
-            CopilotCallKey::otel_response(
-                &self.registration(KeyScheme::OtelResponseIdV1)?,
-                response,
-            )
-            .ok(),
-            CallAlias::response_id(&self.anchor, response).ok(),
-        )
+        let alias = CallAlias::response_id(&self.anchor, response).ok()?;
+        let alias = CopilotRecord::Alias {
+            alias: alias.digest().as_str().to_owned(),
+        };
+        match self.record(alias)? {
+            EventPayload::CopilotCallAlias { call_digest, .. } => self.request(call_digest),
+            _ => None,
+        }
     }
 
-    fn registration(&self, scheme: KeyScheme) -> Option<PrimaryRegistration> {
-        PrimaryRegistration::new(self.anchor.clone(), PrimaryMeter::Otel, scheme).ok()
+    fn request(&self, call: &str) -> Option<Request> {
+        let call = CopilotRecord::Call {
+            call: call.to_owned(),
+        };
+        match self.record(call)? {
+            EventPayload::RequestCompleted {
+                request_id,
+                provenance,
+                ..
+            } => Some((request_id.clone(), provenance.scope)),
+            _ => None,
+        }
     }
+}
 
-    /// The request that is published under `key`, or to which `alias` leads.
-    /// The scheme of the session decides which of the two its records hold.
-    fn request(&self, key: Option<CopilotCallKey>, alias: Option<CallAlias>) -> Option<Request> {
-        let aliased = alias.and_then(|alias| {
-            let alias = CopilotRecord::Alias {
-                alias: alias.digest().as_str().to_owned(),
-            };
-            match self.record(alias)? {
-                EventPayload::CopilotCallAlias { call_digest, .. } => Some(call_digest.clone()),
-                _ => None,
-            }
-        });
-        key.map(|key| key.digest().as_str().to_owned())
-            .into_iter()
-            .chain(aliased)
-            .find_map(|call| match self.record(CopilotRecord::Call { call })? {
-                EventPayload::RequestCompleted {
-                    request_id,
-                    provenance,
-                    ..
-                } => Some((request_id.clone(), provenance.scope)),
-                _ => None,
-            })
-    }
+/// Early builds keyed the calls of a session by response ID. Such records stay
+/// readable, and no import adds to them.
+fn retired_key_scheme() -> String {
+    "该 Copilot 会话以已停用的键 otel_response_id_v1 登记。已有记录仍可读取，但不再追加。请用新的 Copilot 会话和新的 Run 继续采集 (copilot_retired_key_scheme)"
+        .into()
 }
 
 fn event(run_id: &str, key: RecordKey, payload: EventPayload) -> EventEnvelope {

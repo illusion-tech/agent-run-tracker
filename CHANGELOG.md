@@ -37,6 +37,12 @@ are described on their GitHub Release pages.
   `copilot_tool_request_conflict` also when only the records of the Run show it.
   Published records do not change: a tool that was published without its request
   stays so, and no longer stops the import when the request turns up later.
+- **Copilot sessions keyed by response ID take no more imports.** A session that
+  is registered with `otel_response_id_v1` is refused with
+  `copilot_retired_key_scheme` before any write. Its records stay readable and
+  valid. **Impact:** none for sessions that 0.9.1 registered, which use
+  `otel_trace_span_v1`. Only earlier development builds wrote the old scheme. To
+  go on after one of them, use a new Copilot session and a new Run.
 
 ## 0.9.1
 
