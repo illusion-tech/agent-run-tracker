@@ -2549,6 +2549,15 @@ impl Selection {
     }
 }
 
+/// The part of a Copilot OTel file that one import takes.
+#[derive(Clone, Copy)]
+struct CopilotScope<'a> {
+    session: &'a str,
+    /// Whether an archive of this session could not be read now, so that a
+    /// missing request may still come back.
+    incomplete: bool,
+}
+
 /// One upstream log, as its source reads it for a preview or an import.
 struct SourceLog<'a> {
     adapter: CliAdapterKind,
@@ -2712,7 +2721,7 @@ fn read_source(
     codex_usage: CodexUsage,
     snapshot: Option<&str>,
     publishing: Option<&Held>,
-    session: Option<&str>,
+    copilot: Option<CopilotScope<'_>>,
 ) -> Result<SourceOutput, CliError> {
     let read = || {
         if let Some(text) = snapshot {
@@ -2807,8 +2816,11 @@ fn read_source(
         }
         CliAdapterKind::CopilotOtel => {
             let mut parsed = copilot_otel::parse(&read()?).map_err(CliError::Validation)?;
-            if let Some(session) = session {
-                parsed.retain_session(session);
+            if let Some(scope) = copilot {
+                parsed.retain_session(scope.session);
+                if scope.incomplete {
+                    parsed.hold_unlinked_tools();
+                }
             }
             let events = if publishing.is_some() {
                 parsed
@@ -2944,7 +2956,12 @@ fn ingest_log(
     cfg: &UserConfig,
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
-    ingest_log_inner(log, target, session, None, cwd, cfg, cli)
+    // The caller names one file, and no other one is known to be missing.
+    let copilot = session.map(|session| CopilotScope {
+        session,
+        incomplete: false,
+    });
+    ingest_log_inner(log, target, copilot, None, cwd, cfg, cli)
 }
 
 /// Import one log, optionally from a prepared snapshot instead of the file.
@@ -2954,7 +2971,7 @@ fn ingest_log(
 fn ingest_log_inner(
     log: SourceLog<'_>,
     (run, year_month, producer_id): (Option<String>, Option<String>, Option<String>),
-    session: Option<&str>,
+    copilot: Option<CopilotScope<'_>>,
     snapshot: Option<&str>,
     cwd: &Path,
     cfg: &UserConfig,
@@ -2994,7 +3011,7 @@ fn ingest_log_inner(
         CodexUsage::Defer,
         snapshot,
         Some(&held),
-        session,
+        copilot,
     )?;
     let filter = log.selection.desktop();
     // What this import leaves pending is recorded for `art run end` in two
@@ -3053,6 +3070,11 @@ fn ingest_log_inner(
                 }
                 copilot_otel::Parsed::reconcile_existing_primary(&mut events, &existing)
                     .map_err(CliError::Validation)?;
+                if let Some(parsed) = &copilot_parsed {
+                    parsed
+                        .keep_published_requests(&mut events, |id| txn.record(id))
+                        .map_err(CliError::Validation)?;
+                }
             }
             if let Some(diagnostics) = codex.as_mut()
                 && diagnostics.source == Some(codex::DESKTOP_SOURCE)
@@ -3735,6 +3757,15 @@ fn watch_copilot_otel(
             }
         }
         parsed.retain_session(&session_id);
+        // A tool can name a request whose archive cannot be read now. It
+        // waits for that request, whatever else of the session has finished.
+        let scope = CopilotScope {
+            session: &session_id,
+            incomplete: !unreadable.is_empty(),
+        };
+        if scope.incomplete {
+            parsed.hold_unlinked_tools();
+        }
         match state.bindings.get(&anchor) {
             Some(owner) if owner != &target.id => {
                 return Err(CliError::Validation(
@@ -3760,11 +3791,7 @@ fn watch_copilot_otel(
         // not yet is a normal mid-session state, and so is one whose tools
         // have finished before any chat span has. Skip the import this round
         // and keep the pending watermark instead of failing the watcher.
-        let importable = parsed.has_final_calls();
-        // Finished tools that this round read and did not import. No pending
-        // offset covers them or the root that verifies them.
-        let held_tools = !importable && parsed.has_final_tools();
-        if importable {
+        if parsed.has_final_calls() {
             // The same verified snapshot and the same verified session the
             // check used are imported, so the check, the import and the
             // cursor never disagree.
@@ -3775,7 +3802,7 @@ fn watch_copilot_otel(
                     Some(target.month.clone()),
                     producer_id.clone(),
                 ),
-                Some(&session_id),
+                Some(scope),
                 Some(&snapshot),
                 cwd,
                 cfg,
@@ -3783,29 +3810,11 @@ fn watch_copilot_otel(
             )?;
         }
 
-        // Map every still-pending offset back to the generation that holds it
-        // and the physical byte offset inside that generation's own file.
+        // Map every line that a later round still needs back to the generation
+        // that holds it and its physical byte offset inside that file.
         // A recovered tail starts at `from` in that file, so the original
         // offset is `from` plus the offset inside the tail.
         let mut new_entries: Vec<agent_run_tracker::copilot::watch::PendingEvidence> = Vec::new();
-        if held_tools {
-            // Keep every generation from where this round read it, so that a
-            // later round imports the tools with the first finished chat
-            // even after a rotation. These entries come before those of the
-            // pending offsets, and the first one of a generation stands.
-            new_entries.extend(segments.iter().map(|(generation, from, _, _)| {
-                agent_run_tracker::copilot::watch::PendingEvidence {
-                    generation: generation.clone(),
-                    offset: *from as u64,
-                }
-            }));
-            new_entries.extend(generation.iter().map(|generation| {
-                agent_run_tracker::copilot::watch::PendingEvidence {
-                    generation: generation.clone(),
-                    offset: 0,
-                }
-            }));
-        }
         for offset in parsed.pending_offsets() {
             if offset >= current_start as u64 {
                 new_entries.push(agent_run_tracker::copilot::watch::PendingEvidence {
@@ -3856,15 +3865,13 @@ fn watch_copilot_otel(
         } else {
             state.pending.insert(anchor.clone(), unique);
         }
-        state.committed_offset = if held_tools {
-            0
-        } else {
-            current_parsed
-                .pending_offsets_by_session()
-                .get(session_id.as_str())
-                .copied()
-                .unwrap_or(bytes.len() as u64)
-        };
+        state.committed_offset = state
+            .pending
+            .get(&anchor)
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.is_in(generation.as_deref().unwrap_or_default()))
+            .map_or(bytes.len() as u64, |entry| entry.offset);
         // The lock covers this whole round, so the state read at the top is
         // still current and no merge is needed.
         agent_run_tracker::copilot::watch::save(&state_path, &state).map_err(CliError::Runtime)?;
