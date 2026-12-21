@@ -5,247 +5,77 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.9.0
 
-- **Full commit OIDs in links** (#155). `art run link-commit --oid` used to
-  record the OID as given, so a link made with an abbreviation never
-  matched the full OIDs that `art sync pr` maps, and `art report doctor`
-  listed it as unresolved for good. In a worktree of the repository where
-  the Run is active, the one whose active pointer names it or, with
-  `--run`, a linked worktree that shares its Git directory, `--oid` is now
-  resolved with `git rev-parse --verify <OID>^{commit}` in either object
-  format, and the full OID of the commit is recorded. A name that no commit of the
-  repository has (`unknown_commit`) or an abbreviation of several
-  (`ambiguous_oid`) is refused with exit code `2`; a full OID is checked
-  the same way. Anywhere else only a full SHA-1 (40) or SHA-256 (64)
-  hexadecimal OID is accepted, in lowercase: an abbreviation is refused
-  outside a Git repository or where `git` cannot run
-  (`abbreviated_oid_outside_repository`) and in any other repository
-  (`abbreviated_oid_unconfirmed_repository`): another clone or a fork of
-  the repository, which shares its history, a Run that has ended, even
-  where `run end --run` kept its pointer, one active nowhere, or a data
-  repository other than the one the pointer names, which may hold no
-  record of the Run, and
-  wherever `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` or
-  `GIT_ALTERNATE_OBJECT_DIRECTORIES` points Git at objects that the Git
-  directories holding the pointers do not show. Anything other than 4 to 64
-  hexadecimal digits fails with `invalid_oid`. A refused `--oid` writes
-  nothing; the default, `HEAD`, is unchanged.
-- **Recorded abbreviations resolve through PR evidence** (#155). Links
-  that an earlier release recorded with an abbreviated OID are not
-  rewritten. When the cache loads the repository, such a link resolves to
-  the one commit of all PR records that starts with it, when that commit
-  has a full OID, its `Agent-Run:` trailer names the link's Run or the
-  link names its PR, it belongs to the PR the link names if any, and the
-  abbreviation has at least 7 hexadecimal digits. In the cache the link
-  then takes the full OID, so a Run that linked a commit short and again
-  in full counts it once. Doctor lists any other abbreviated link with
-  the reason `abbreviated_oid: no single PR commit attributed to this Run
-  or to the linked PR starts with it`, where it used to give none. A PR
-  mapping matches links only by a full OID: one that holds an
-  abbreviation no longer resolves a link that holds the same string, and
-  instead of matching nothing, a full OID that an earlier release recorded
-  in upper case now matches its commit, since the cache compares full
-  OIDs in lowercase; records keep the case they were written in. Until
-  the pinned release of a data repository moves past this one, its
-  `link-commit` still records `--oid` as given.
-- **Complete Claude Code transcript Runs** (#145). Reports now drop
-  `transcript_unrecorded_calls` from a Run whose Claude Code transcript
-  coverage proofs pass every check: nothing pending in any selection,
-  every transcript request of the Run listed by a proof of the Run, no
-  unanswered attempt, no launch still running, every subagent its
-  requests launched imported whole into the Run with the same bounds and
-  every launch of it ended at the reply that hands its result back, with
-  the usage and tool-call count the launch reports, or past the Run's
-  upper bound with the rest imported up to that reply in any Run, the
-  compaction log read where the harness writes the session and each of
-  its calls in a selection imported into the Run, every compaction
-  boundary matched by an answered call of the same session in any Run,
-  and only measured entry points on every main proof with
-  requests: `sdk-cli` from 2.1.352, and `claude-desktop` and the
-  interactive CLI (`cli`, also when the Desktop app's terminal panel
-  starts it) from 2.1.353, not an unknown one. The proofs of one file and
-  selection count together, and a later launch never withdraws an
-  earlier one's end, so the order of imports never matters. A proof
-  that `art run finalize` writes at a deferred Run's cutoff replaces the
-  proofs of the range it closes, the one it names by file, session and
-  bounds, each of them when the range was imported with several upper
-  bounds, so a deferred Run can be complete too: the replaced proofs keep
-  the requests they published, and what they state of the rest of their
-  range, past the cutoff too, gives way to the proof at the cutoff. When
-  the compaction log was gone at `art run finalize`, importing the main
-  transcript and the log again up to the cutoff, once it is back, settles
-  its calls: the proof of such an import states `after_cutoff`, and any
-  import into a Run now states `null` for a log that lost a call the Run
-  saw. Such a Run ended as `complete` is a complete Run: its totals and
-  request count are exact, and it leaves `lower_bound_runs` for
-  `complete_runs`.
-  A subagent launched in the background reports no final reply, a copy
-  of a transcript cannot show its session's compaction log, and a copy
-  that lacks part of a subagent's file proves nothing of it, so such Runs
-  stay lower bounds. Report results change for existing Runs only
-  once their files are imported again with this release; Runs without
-  proofs, including every Run imported before it, keep the lower bound as
-  before, and nothing published is rewritten. `art report doctor` adds
-  `coverage_checks` to a Run that keeps the gap
-  (`coverage_proof_missing`, `selection_pending`, `requests_unproven`,
-  `unanswered_attempt`, `subagent_unproven`, `compaction_unproven`,
-  `compaction_unmatched`, `engine_unverified`) and shows examples under
-  `Transcript checks`, which count as no item. Other sources keep their
-  gaps. The derived SQLite cache rebuilds automatically from layout 27 to
-  28.
-- **Transcript coverage proofs** (#145). Each `art ingest claude-code`
-  import now writes, beside the records it publishes, one
-  `transcript_coverage` record for each session of the file: counts and
-  digests only, never usage, prompts or native IDs. Every proof states its
-  selection (`since_ms`, `until_ms`, `finalize`, and `cutoff` with
-  `replaces_until_ms`, the upper bound the range had before, when
-  `art run finalize` closed it at a deferred Run's cutoff), a digest of each request
-  record the import published for the session and the requests of the
-  session it left pending. For the main transcript it adds the unanswered
-  attempts among them, digests of the subagents that selected requests
-  launched, of each of their launches numbered by its place among that
-  subagent's launches and, for each launch that finished, of its end as
-  the launch reports it (usage of the final reply and tool-call count),
-  the Agent calls still without a result, the segment root of each
-  selected compaction boundary, whether the session compacted, the calls
-  of its compaction log in the selection (empty when the transcript is
-  the session's own `<session>.jsonl` in the harness's own `projects`
-  directory, in `CLAUDE_CONFIG_DIR` or `~/.claude`, in the directory
-  named after the session's working directory, an engine from 2.1.340
-  wrote it and it has no log; `null` when the import cannot tell, such as
-  for a copy, even in a directory of the same name, another file of that
-  directory, a log `art ingest claude-code` would refuse, a file in its
-  place that is not the session's compaction log, such as a transcript or
-  another session's log, or, when `art run finalize` reads the range
-  again, a log that no longer holds a call the Run saw in it), and each
-  entry point with its engine version, `unknown` where a record names none; for a subagent
-  file, its ID, the end of each launch it published (the reply that hands
-  the result back, numbered by its place, with the tool calls up to it),
-  the records whose parent the file lacks, and whether a request of the
-  file starts after the selection; for the compaction log, the segment
-  root of each answered call, once per call, and each call it published.
-  `art validate`
-  checks each kind for its own fields. Its identity names the Run and the
-  digest of its content, so the same import of the same content writes
-  nothing, while `events_written` counts a new proof, so an import that
-  only leaves units pending now reports one record written. A preview
-  writes and reports none. `art run finalize` reads each range where its
-  file is and writes its proofs with its records, counted in
-  `events_written`. This is a schema change: `art validate` of
-  earlier releases rejects the new event type, so a data repository moves
-  its pinned release to this one before it publishes a Run that holds
-  one. The definition of a Run's usage, Agent work calls only, is in
-  `docs/architecture.md` section 3.6.
-- **Uncollected tail** (#134). A Run that imports its own Claude Code
-  session ends while the request that runs the import is still in flight.
-  Preview and import now report `pending_tail_only`, true when everything
-  pending belongs to the last request of the file, and an import into a
-  Run that has not ended records what it left pending for each file and
-  range in the Git directory of its worktree (`<git-dir>/art/pending/`,
-  never published, removed when the Run ends or its pointer is cleared),
-  confirmed only after the import commits, for the mark that import made,
-  and bound to the content it read; both steps run under the Run's write
-  lock, and an import whose file changed after it read it leaves its
-  selection stale until it is imported again. A record that cannot be
-  marked before the commit stops the import. Such a
-  Run ends with `--completeness partial --gap-reason uncollected_tail`,
-  which `art run end` checks against those records while the Run's file is
-  locked: it refuses the reason without `partial`, without a recorded
-  import, while a record is unconfirmed or was read at an earlier content
-  of its file, when nothing is pending, or when anything pending is not the
-  tail of its file. `run_ended` records it as
-  `missing_response_records,uncollected_tail`, so a release that does not
-  know the tail, such as 0.8.0, still leaves the exact totals unknown.
-- **Pending units refuse a complete end** (#134). `art run end` now refuses,
-  with exit code `2`, to end a Run while the records of its worktree hold
-  pending units or an unconfirmed record, unless it ends as `partial` with
-  `missing_response_records` (`pending_units_at_end`). It used to end the
-  Run with no warning. A gap reason of `uncollected_tail` without
-  `partial` is refused before any Run is resolved.
-- **Lower bounds apart from gaps** (#134). `art report doctor` lists in
-  `lower_bound_runs`, apart from `completeness_gaps`, the Runs that miss
-  nothing but lower bounds: ended as `complete`, or as `partial` with a
-  reason, and with no reason in their effective coverage other than
-  `transcript_unrecorded_calls`, `otel_delivery_unconfirmed` or
-  `uncollected_tail` with its `missing_response_records`, read as recorded:
-  `art run restore` copies a declared reason unchecked. Every Claude Code
-  transcript Run without another gap
-  moves there. They count as no doctor item; `--compact` adds
-  `lower_bound=<N>` to the doctor row, and `art report summary` adds
-  `lower_bound_runs`. Scripts that read every partial Run from
-  `completeness_gaps` read both arrays now. Existing records are not
-  changed; a Run ended as `missing_response_records` before this release
-  stays among the gaps.
-- **Deferred end** (#135). `art run defer` ends nothing yet: it records
-  what the active Run needs to be closed after its session stops writing,
-  in the Git common directory of the repository
-  (`<git-common-dir>/art/deferred/`, never published), closes every
-  recorded range at a cutoff, checks that each file still begins with the
-  content its import read, which must name its session, and binds it to the file's length and SHA-256,
-  and releases the worktree's pointer. `art run finalize --run <RUN_ID>`,
-  from any worktree of the repository, imports every recorded range again
-  with `--finalize` from the bound file and writes them with the end in one
-  transaction, ending the Run as `complete` only when nothing is left
-  pending or without a terminal record; otherwise it writes nothing and the
-  Run stays open, or ends as `partial` with `missing_response_records`
-  under `--allow-partial`. Until then `art ingest` into the Run fails.
-  `art run deferred` lists the waiting Runs. Only Runs that hold nothing
-  but Claude Code transcript imports can be deferred, and only `finalize`
-  ends one as `complete`: `art run end` ends a deferred Run as `partial` or
-  `unknown`. The pending records of each import now also keep its producer
-  and source anchor and the length of the content read, and their locks,
-  like the deferred records', are operating-system file locks that a crash
-  does not leave held.
-- **Inverted time range** (#135). Imports and previews of Claude Code
-  transcripts and OTel logs now reject `--since-ms` after `--until-ms`
-  (`inverted_range`) instead of selecting nothing. Published records are
-  not affected.
-- **Runs without an end in doctor** (#135). `art report doctor` lists in
-  `open_runs` the Runs that started more than a day before the report and
-  have no end, each counted as an item; `--compact` adds `open=<N>` to the
-  doctor row after `lower_bound`.
-- **Prebuilt binaries** (#139). Each GitHub Release attaches `art` for
-  Linux on `x86_64` and `aarch64` (glibc 2.35 or later), macOS on Apple
-  silicon and Windows on `x86_64`, each as `.tar.gz` (`.zip` for Windows)
-  and as `.tar.zst`, with their SHA-256 digests in `SHA256SUMS`. The
-  release workflow builds them from the release commit before it publishes
-  anything, and GitHub attests each archive and the executable in it, which
-  `gh attestation verify` checks. The release notes show how.
-  `cargo binstall agent-run-tracker` installs it, or builds from source
-  where there is no archive. Other systems, such as Intel Macs, install from
-  source with `cargo install`.
-- **Pinned release** (#138). `art report doctor`, `art run start` and
-  `art publish` compare this build with the release that the data
-  repository pins in `art-version.json`, read from the default branch of
-  its remote (`origin`, or its only remote) or, for a publication, from its
-  baseline commit before anything is pushed. A build of another version or
-  commit, one with changed inputs, or one from a Cargo package that Cargo
-  did not download from crates.io gets a note with the command that
-  installs the pinned release, and `art_pin` in the JSON; so does a data
-  repository whose remote's default branch cannot be read. No command is
-  refused. `art report doctor`
-  always reports `art_pin`, and counts it as an item when the build does
-  not match.
-- **Build origin** (#137). `art --version` now tells builds of the same
-  version apart. After the version it prints the commit and its UTC date,
-  such as `(0fc14f4 2026-12-18)`, adds `-dirty` when a build input differs
-  from that commit, and prints `(crates.io)` for a build of the package
-  that Cargo downloaded from crates.io, `(registry)` for one from another
-  registry, such as a mirror, `(package)` for a build of another package,
-  such as a local `cargo package`, or `(source unknown)` otherwise. `art version` and `art --json version` list
-  the details. The values are self-reported and do not prove provenance.
-  Scripts that compare the whole `art --version` line with `art <VERSION>`
-  need to match its prefix instead.
-- **Model registry**. The [models.dev](https://models.dev/models.json?type=all)
-  snapshot adds 20 IDs, bringing the total to 736. It includes
-  `google/gemini-helium`, which Antigravity reports as `gemini-helium-high`
-  for the execution turns of Plan+Execute runs (#130). All existing IDs and
-  aliases remain available. Projects that check model IDs must upgrade their
-  registry dependency to recognize the new IDs.
+### Highlights
+
+- **GitHub Copilot** (#94, #95, #153). ART reads the local OpenTelemetry
+  file that Copilot CLI and the Copilot App write.
+  `art ingest copilot-otel --file <FILE> --run <RUN>` imports the requests
+  and tool calls of one session. The App appends every session to one file,
+  so select one with `--session <ID>`.
+  `art copilot watch` follows a growing file, and
+  `art copilot install-hooks` writes a hook that collects once when a
+  session ends. `art ingest copilot-session` checks the journal of a session
+  against what the OTel import recorded and writes nothing. Every command
+  takes an explicit `--run`: ART never infers the Run. The readers are
+  verified with CLI 1.0.125 and App runtime 1.0.126-4. Copilot cloud tasks
+  are not supported.
+- **Exact totals for Claude Code transcripts** (#145). Until now, every Run
+  imported from a transcript was a lower bound, because a transcript does
+  not show whether requests are missing. Each import now also writes a
+  coverage proof: counts and digests of the requests, subagents, compactions
+  and engine versions it saw, never usage, prompts or native IDs. When a
+  Run ended as `complete` and its proofs pass every check, its totals are
+  exact. Otherwise `art report doctor` names the failed checks in
+  `coverage_checks`. The measured entry points are `sdk-cli` from 2.1.352,
+  and Claude Code Desktop and the interactive CLI from 2.1.353. A Run's usage
+  covers the calls that do the agent's work: the main loop, subagents and
+  compactions. It leaves out auxiliary calls such as session titles, prompt
+  suggestions and permission checks.
+- **End a Run after its session stops** (#135). A Run that imports its own
+  session ends while its last request is still in flight. `art run defer`
+  now records what is needed to close the Run and frees the worktree. Once
+  the session has stopped writing, `art run finalize --run <RUN_ID>` imports
+  the rest and ends the Run, as `complete` if nothing is missing.
+  `art run deferred` lists the Runs that still wait. This works for Runs that
+  hold only Claude Code transcript imports.
+- **Lower bounds apart from gaps** (#134). `art report doctor` lists Runs
+  whose totals are only lower bounds in `lower_bound_runs`, and keeps
+  `completeness_gaps` for Runs that miss records. A Run that ends while only
+  its last request is pending can say so with
+  `--completeness partial --gap-reason uncollected_tail`, which ART checks
+  against the recorded imports.
+- **Prebuilt binaries** (#139). Each GitHub Release attaches `art` for Linux
+  on `x86_64` and `aarch64` (glibc 2.35 or later), macOS on Apple silicon and
+  Windows on `x86_64`, with SHA-256 digests and GitHub build provenance
+  attestations. `cargo binstall agent-run-tracker` installs them, and builds
+  from source on other systems, such as Intel Macs.
+- **Build origin and pinned release** (#137, #138). `art --version` shows the
+  commit and date of the build, or that Cargo built it from crates.io.
+  `art report doctor`, `art run start` and `art publish` compare the build
+  with the release that the data repository pins in `art-version.json` and
+  report a mismatch in `art_pin`. They warn and never refuse to run.
+- **Full commit IDs in links** (#155). `art run link-commit --oid` resolves an
+  abbreviated commit ID to the full one, so the link matches the commits that
+  `art sync pr` records. Where ART cannot confirm the repository, such as in
+  another clone or after the Run has ended, it accepts only a full ID.
+  Abbreviations recorded by earlier releases resolve through the PR records
+  when exactly one commit fits.
+- **More prices**. The public reference pricelist `2026-12-21` covers 24
+  models instead of four. It adds Claude Fable 5.1, Sonnet 5.5 and Haiku 5.5,
+  the GPT-6 family, Gemini Carbon, Helium and Hydrogen, MiniMax M4 Highspeed
+  and M3.1 Flash, and four GLM-5.3 and GLM-5.4 models. Prices of the models
+  already listed have not changed. Where a vendor charges more for long
+  prompts, the estimate uses the base rate, and the entry says so (#130).
+- **Model and harness registries**. The
+  [models.dev](https://models.dev/models.json?type=all) snapshot of 2026-12-21
+  adds 23 model IDs, bringing the total to 739. The harness registry adds
+  `github/copilot/cli`. All existing IDs and aliases remain available.
 
   - `abacusai/smaug-flash`
   - `affine/affine-i-9b`
+  - `allenai/molmo3-4b`
   - `anthropic/claude-mythos-5-2`
   - `ath-maas/ovisocr3`
   - `bytedance-seed/coze-2.2-turbo`
@@ -257,20 +87,60 @@ are described on their GitHub Release pages.
   - `mistral/mistral-5-flash`
   - `mistral/mistral-5-nano`
   - `paddlepaddle/paddleocr-vl-1.6`
+  - `prime-intellect/intellect-4`
   - `sensenova/sensenova-6.9-flash`
   - `stepfun/stepaudio-3-chat`
   - `substrate-ai/orion-plus-27.1`
   - `tether/visionpsy2-850m`
   - `typesafe/jev-1.16.0`
+  - `xiaofengalg/mechvl-4b-rl`
   - `xiaomi/mimo-v2.6-pro-mopd`
   - `xiaomi/xiaomi-ocr-0`
-- **Public reference pricelist** `2026-12-19`. Price `google/gemini-helium`
-  from 2026-12-18 at the Gemini API standard paid-tier rates: $1.50 input,
-  $0.075 cache read and $7.50 output per 1M tokens. Like other Gemini 4
-  models, its cache writes cost 1.0x input until 2027-01-12 and 1.25x
-  ($1.875) from then on. Reports now recompute these requests read-only
-  instead of listing the model under `unregistered_models` and
-  `pricing_gaps` (#130).
+
+### Upgrading
+
+- **Move the data repository first.** Validators of earlier releases reject
+  the coverage proofs that every Claude Code transcript import now writes
+  (`transcript_coverage`) and the Copilot records. Before you publish a Run
+  collected with 0.9.0, update `art-version.json`, or whatever sets the
+  release your CI validates with.
+- **Existing records need no change.** ART rebuilds its derived SQLite cache
+  from layout 24 to 28. A Claude Code Run imported by an earlier release stays
+  a lower bound until you import its files again with 0.9.0 and the original
+  bounds.
+- **Reports can differ for the same records.** Requests of newly priced
+  models now have a cost estimate, and Runs move from `completeness_gaps` to
+  `lower_bound_runs`. Scripts that read every partial Run need both arrays.
+  `art report doctor --compact` adds `lower_bound=<N>` and `open=<N>`, and
+  `open_runs` lists Runs without an end that started more than a day ago.
+- **Some commands refuse what they used to accept**, with exit code `2`:
+  - `art run end` refuses to end a Run while its imports hold pending records
+    (`pending_units_at_end`), unless it ends as `partial` with
+    `missing_response_records` or, when only the last request is pending,
+    `uncollected_tail`.
+  - `art run link-commit --oid` refuses an ID that names no commit or several
+    (`unknown_commit`, `ambiguous_oid`), that is not hexadecimal
+    (`invalid_oid`), or that is abbreviated where ART cannot confirm the
+    repository (`abbreviated_oid_outside_repository`,
+    `abbreviated_oid_unconfirmed_repository`).
+  - Claude Code imports and previews refuse `--since-ms` after `--until-ms`
+    (`inverted_range`).
+- **`art --version` prints more than the version**, for example
+  `art 0.9.0 (crates.io)`. Match the prefix `art 0.9.0`, or read
+  `art --json version`.
+- **Rust clients** that match `EventPayload` exhaustively need to handle the
+  new Copilot and `TranscriptCoverage` variants.
+- Use `art` and `agent-run-registry` 0.9.0 together, and install the
+  [matching Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.9.0/skills/agent-run-tracker)
+  with its entire `references/` directory.
+
+### Known limits
+
+- Whether the cumulative counters of Codex include compaction calls is not
+  verified, so the totals of a Codex Run that compacted its context may leave
+  those calls out (#150).
+- A command that is killed can leave a lock file behind, which you then have to
+  remove by hand once no `art` process is running (#154).
 
 ## 0.8.0
 
