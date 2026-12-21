@@ -70,9 +70,11 @@ are described on their GitHub Release pages.
   named after the session's working directory, an engine from 2.1.340
   wrote it and it has no log; `null` when the import cannot tell, such as
   for a copy, even in a directory of the same name, another file of that
-  directory, or a log `art ingest claude-code` would refuse), and each entry point
-  with its
-  engine version, `unknown` where a record names none; for a subagent
+  directory, a log `art ingest claude-code` would refuse, a file in its
+  place that is not the session's compaction log, such as a transcript or
+  another session's log, or, when `art run finalize` reads the range
+  again, a log that no longer holds a call the Run saw in it), and each
+  entry point with its engine version, `unknown` where a record names none; for a subagent
   file, its ID, the end of each launch it published (the reply that hands
   the result back, numbered by its place, with the tool calls up to it),
   the records whose parent the file lacks, and whether a request of the

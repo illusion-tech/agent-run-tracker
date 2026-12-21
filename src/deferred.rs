@@ -68,11 +68,13 @@ pub struct DeferredImport {
     /// `source_len` bytes differ, such as a replaced or truncated file.
     pub source_len: u64,
     pub source_sha256: String,
-    /// The upper bound the range had when it was imported, before the
-    /// deferral closed it at the cutoff: `finalize` names the range its
-    /// proofs replace. Absent for none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub imported_until_ms: Option<i64>,
+    /// The upper bounds the range had when it was imported, `null` for
+    /// none, before the deferral closed it at the cutoff: imports of the
+    /// same file with other bounds can close to the same range, and
+    /// `finalize` names each range its proofs replace. Absent in a record
+    /// of an earlier release, read as one open range.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_until_ms: Vec<Option<i64>>,
 }
 
 fn dir(common_dir: &Path) -> PathBuf {
@@ -267,7 +269,7 @@ mod tests {
                 producer_id: "prod_x".into(),
                 source_len: 3,
                 source_sha256: "s".into(),
-                imported_until_ms: None,
+                imported_until_ms: Vec::new(),
             }],
         }
     }

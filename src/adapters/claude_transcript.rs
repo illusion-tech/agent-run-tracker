@@ -52,6 +52,39 @@ pub const VERIFIED_ENTRIES: &[(&str, (u64, u64, u64))] = &[
 /// session that compacted has no log, so a missing log tells nothing.
 pub const COMPACTION_LOG_SINCE: (u64, u64, u64) = (2, 1, 340);
 
+/// Whether `records` are a compaction log of `session` as the harness
+/// writes one: every record a call (`model_call` attachment) or a `user`
+/// record of the log, `agentId = model-calls` and `isSidechain = true`,
+/// naming `session`, with at least one call. A transcript, another
+/// session's log or an empty file is none.
+#[must_use]
+pub fn is_compaction_log_of(records: &[Value], session: &str) -> bool {
+    let mut calls = 0_usize;
+    for record in records {
+        if record["sessionId"] != session
+            || record["agentId"] != "model-calls"
+            || record["isSidechain"] != true
+        {
+            return false;
+        }
+        if record["type"] == "attachment" && record["attachment"]["type"] == "model_call" {
+            calls += 1;
+        } else if record["type"] != "user" {
+            return false;
+        }
+    }
+    calls > 0
+}
+
+/// The `cal_` digests of every call of `session` in a compaction log,
+/// whatever its start; `None` when the import would not read the log.
+#[must_use]
+pub fn compaction_calls_of(records: &[Value], session: &str) -> Option<Vec<String>> {
+    compact::calls_of(records, session, &TranscriptFilter::default())
+        .ok()
+        .flatten()
+}
+
 /// Which requests an import selects, and whether the file has stopped
 /// growing.
 #[derive(Clone, Copy, Debug, Default)]

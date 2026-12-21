@@ -84,7 +84,9 @@ copy adds no duplicate requests. Import the main transcript from where the
 harness wrote it, its own `<session>.jsonl` under
 `$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`: only there can its
 coverage proof state that the session made no compaction call. A copy,
-even in a directory of the same name, or a backup beside it, cannot.
+even in a directory of the same name, or a backup beside it, cannot. Leave
+the session's compaction log where the harness wrote it until the Run is
+finalized: a log that was moved, replaced or emptied tells nothing.
 
 Without bounds, drop both options from both commands.
 

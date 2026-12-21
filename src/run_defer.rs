@@ -4,7 +4,7 @@
 //! the same transaction, and `art run deferred` lists the records of the
 //! repository.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -263,7 +263,7 @@ fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, C
         producer_id,
         source_len: bytes.len() as u64,
         source_sha256: bytes_digest(&bytes),
-        imported_until_ms,
+        imported_until_ms: vec![imported_until_ms],
     })
 }
 
@@ -369,13 +369,20 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
             "--until-ms `{until}` 早于 Run 已写入的用量，截点不能把已写入的记录移出 Run (deferred_until_before_written)"
         )));
     }
+    // Imports of one file with other upper bounds can close to the same
+    // range: it is read once, and replaces each of them.
     for import in recorded {
         let bound = bind(&id, import, until)?;
-        if !imports
-            .iter()
-            .any(|known| known.selection == bound.selection)
+        match imports
+            .iter_mut()
+            .find(|known| known.selection == bound.selection)
         {
-            imports.push(bound);
+            Some(known) => {
+                known.imported_until_ms.extend(bound.imported_until_ms);
+                known.imported_until_ms.sort_unstable();
+                known.imported_until_ms.dedup();
+            }
+            None => imports.push(bound),
         }
     }
     let record = Deferred {
@@ -430,8 +437,14 @@ struct Read {
 
 /// Read and parse one recorded range from its bound file, writing nothing.
 /// The file is read where it is, as an import reads it, so that a main
-/// transcript's proof can state its session's compaction calls.
-fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
+/// transcript's proof can state its session's compaction calls, as long as
+/// the log still holds each call the Run's proofs saw in it (`seen`). The
+/// range writes one set of proofs for each range it replaces.
+fn read_range(
+    run_id: &str,
+    import: &DeferredImport,
+    seen: &HashMap<String, BTreeSet<String>>,
+) -> Result<Read, String> {
     let selection = &import.selection;
     let bytes =
         fs::read(&selection.file).map_err(|err| format!("读取 {} 失败: {err}", selection.file))?;
@@ -441,21 +454,34 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
     }
     let text =
         std::str::from_utf8(&bytes).map_err(|_| format!("{} 不是 UTF-8 文本", selection.file))?;
-    let parsed = claude_code::parse_claude_code_file(
-        run_id,
-        &import.producer_id,
-        selection.source_anchor.as_deref(),
-        &TranscriptFilter {
-            since_ms: selection.since_ms,
-            until_ms: selection.until_ms,
-            finalize: true,
-            cutoff: Some(Cutoff {
-                replaces_until_ms: import.imported_until_ms,
-            }),
-        },
-        text,
-        claude_code::native_transcript(Path::new(&selection.file)).as_deref(),
-    )?;
+    let transcript = claude_code::native_transcript(Path::new(&selection.file));
+    let parse = |replaces_until_ms: Option<i64>| {
+        claude_code::parse_claude_code_at_cutoff(
+            run_id,
+            &import.producer_id,
+            selection.source_anchor.as_deref(),
+            &TranscriptFilter {
+                since_ms: selection.since_ms,
+                until_ms: selection.until_ms,
+                finalize: true,
+                cutoff: Some(Cutoff { replaces_until_ms }),
+            },
+            text,
+            transcript.as_deref(),
+            seen,
+        )
+    };
+    // A record of an earlier release names no bound: one open range.
+    let replaced: &[Option<i64>] = if import.imported_until_ms.is_empty() {
+        &[None]
+    } else {
+        &import.imported_until_ms
+    };
+    let parsed = parse(replaced[0])?;
+    let mut coverage = parsed.coverage;
+    for bound in &replaced[1..] {
+        coverage.extend(parse(*bound)?.coverage);
+    }
     let pending = parsed.pending;
     let clean = pending.pending_requests + pending.pending_tools + pending.forced == 0;
     let row = json!({
@@ -465,7 +491,7 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
         "unterminated": pending.forced,
     });
     let mut events = parsed.events;
-    events.extend(parsed.coverage);
+    events.extend(coverage);
     Ok(Read {
         events,
         starts: parsed.starts,
@@ -473,6 +499,32 @@ fn read_range(run_id: &str, import: &DeferredImport) -> Result<Read, String> {
         row,
         clean,
     })
+}
+
+/// The compaction calls that the main transcript proofs of a Run file saw
+/// in their sessions' logs, by session anchor.
+fn seen_calls(contents: &str) -> HashMap<String, BTreeSet<String>> {
+    let mut seen: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for line in contents.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if record["event_type"] != "transcript_coverage" || record["file"] != "main" {
+            continue;
+        }
+        let (Some(anchor), Some(calls)) = (
+            record
+                .pointer("/provenance/source_anchor")
+                .and_then(Value::as_str),
+            record["compaction_calls"].as_array(),
+        ) else {
+            continue;
+        };
+        seen.entry(anchor.to_owned())
+            .or_default()
+            .extend(calls.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    seen
 }
 
 /// The files of `reads` that no longer hold the bytes that were read.
@@ -561,6 +613,8 @@ pub(super) fn finalize(
         }
         return Ok(());
     }
+    // The compaction calls that the Run's proofs saw, by session.
+    let seen = seen_calls(txn.contents());
     let mut rows = Vec::new();
     let mut reads = Vec::new();
     let mut open = 0_usize;
@@ -572,7 +626,7 @@ pub(super) fn finalize(
             "since_ms": selection.since_ms,
             "until_ms": selection.until_ms,
         });
-        match read_range(run_id, import) {
+        match read_range(run_id, import, &seen) {
             Ok(read) => {
                 if !read.clean {
                     open += 1;
@@ -800,7 +854,7 @@ mod tests {
             producer_id: "prod_x".into(),
             source_len: 0,
             source_sha256: String::new(),
-            imported_until_ms: None,
+            imported_until_ms: Vec::new(),
         }
     }
 

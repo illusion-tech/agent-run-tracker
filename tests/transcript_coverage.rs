@@ -4,7 +4,8 @@
 mod support;
 
 use agent_run_tracker::adapters::claude_code::{
-    native_transcript_in, parse_claude_code_file, parse_claude_code_range,
+    native_transcript_in, parse_claude_code_at_cutoff, parse_claude_code_file,
+    parse_claude_code_range,
 };
 use agent_run_tracker::adapters::claude_transcript::{Cutoff, Parsed, TranscriptFilter};
 use agent_run_tracker::identity::{RecordKey, TranscriptRecord};
@@ -15,6 +16,7 @@ use agent_run_tracker::schema::{
     public_coverage_digest,
 };
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
 use support::{run, temp};
 
 const SESSION: &str = "00000000-0000-4000-8000-0000000000aa";
@@ -680,6 +682,23 @@ fn a_main_proof_states_what_it_knows_of_the_compaction_log() {
     std::fs::write(&file, "{}\n").unwrap();
     assert!(parse_claude_code_range(&run(1), "prod", None, &all, "{}\n").is_err());
     assert_eq!(read(Some(&own), &all), None);
+    // Nor does a file that an import reads but that is not the session's
+    // compaction log: a transcript, another session's log, or nothing.
+    let main = log(&main_session());
+    assert!(parse_claude_code_range(&run(1), "prod", None, &all, &main).is_ok());
+    std::fs::write(&file, &main).unwrap();
+    assert_eq!(read(Some(&own), &all), None);
+    let elsewhere: Vec<Value> = [sent("s1", "R", 1), came("c1", "s1", Some("req_1"), 2)]
+        .into_iter()
+        .map(|mut record| {
+            record["sessionId"] = json!("00000000-0000-4000-8000-0000000000bb");
+            record
+        })
+        .collect();
+    std::fs::write(&file, log(&elsewhere)).unwrap();
+    assert_eq!(read(Some(&own), &all), None);
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(read(Some(&own), &all), None);
     // A log the import would refuse tells nothing: a `came` whose `sent` is
     // missing, alone or beside calls that pair.
     std::fs::write(&file, log(&[came("c1", "s1", Some("req_1"), 2)])).unwrap();
@@ -789,6 +808,60 @@ fn a_cutoff_closes_a_finalized_range() {
         })
         .is_empty()
     );
+}
+
+#[test]
+fn a_log_at_the_cutoff_holds_every_call_the_run_saw() {
+    let root = temp("coverage-cutoff-log");
+    let home = root.join(PROJECT_DIR);
+    let calls = home.join(SESSION).join("subagents").join("model-calls");
+    std::fs::create_dir_all(&calls).unwrap();
+    let own = home.join(format!("{SESSION}.jsonl"));
+    let file = calls.join("calls.jsonl.record");
+    let text = log(&main_session());
+    let filter = TranscriptFilter {
+        until_ms: Some(ms(100)),
+        finalize: true,
+        cutoff: Some(Cutoff::default()),
+        ..TranscriptFilter::default()
+    };
+    let anchor = |parsed: &Parsed| match &parsed.coverage[0].payload {
+        EventPayload::TranscriptCoverage { provenance, .. } => {
+            provenance.source_anchor.clone().unwrap()
+        }
+        _ => panic!("expected a coverage proof"),
+    };
+    let first = parse_claude_code_file(&run(1), "prod", None, &filter, &text, Some(&own)).unwrap();
+    // An earlier proof of the Run saw s1 and s2 in the log.
+    let seen = HashMap::from([(anchor(&first), BTreeSet::from([cal("s1"), cal("s2")]))]);
+    let read = || {
+        let parsed =
+            parse_claude_code_at_cutoff(&run(1), "prod", None, &filter, &text, Some(&own), &seen)
+                .unwrap();
+        match proof(&parsed.coverage[0]) {
+            CoverageProof::Main {
+                compaction_calls, ..
+            } => compaction_calls.clone(),
+            _ => panic!("expected a main proof"),
+        }
+    };
+    let both = log(&[
+        sent("s1", "R", 1),
+        came("c1", "s1", Some("req_1"), 2),
+        sent("s2", "R", 150),
+    ]);
+    std::fs::write(&file, &both).unwrap();
+    // It still holds both, the one past the cutoff too.
+    assert_eq!(read(), Some(vec![cal("s1")]));
+    // Moved away, or replaced by one without s2: it tells nothing.
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(read(), None);
+    std::fs::write(
+        &file,
+        log(&[sent("s1", "R", 1), came("c1", "s1", Some("req_1"), 2)]),
+    )
+    .unwrap();
+    assert_eq!(read(), None);
 }
 
 #[test]

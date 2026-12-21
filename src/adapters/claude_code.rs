@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::claude_transcript::{CompactionLog, Parsed, TranscriptFilter};
@@ -92,6 +92,54 @@ pub fn parse_claude_code_file(
     jsonl_content: &str,
     transcript: Option<&Path>,
 ) -> Result<Parsed, String> {
+    parse_file(
+        run_id,
+        producer_instance_id,
+        source_anchor,
+        filter,
+        jsonl_content,
+        transcript,
+        None,
+    )
+}
+
+/// As [`parse_claude_code_file`], for a range that `art run finalize`
+/// closes at a deferred Run's cutoff. `seen` holds, by session anchor, the
+/// compaction calls that the Run's earlier proofs saw in the session's log:
+/// the log only grows, so one that no longer holds each of them, or has
+/// gone, has been moved or replaced, and tells nothing.
+///
+/// # Errors
+/// As [`parse_claude_code_range`].
+pub fn parse_claude_code_at_cutoff(
+    run_id: &str,
+    producer_instance_id: &str,
+    source_anchor: Option<&str>,
+    filter: &TranscriptFilter,
+    jsonl_content: &str,
+    transcript: Option<&Path>,
+    seen: &HashMap<String, BTreeSet<String>>,
+) -> Result<Parsed, String> {
+    parse_file(
+        run_id,
+        producer_instance_id,
+        source_anchor,
+        filter,
+        jsonl_content,
+        transcript,
+        Some(seen),
+    )
+}
+
+fn parse_file(
+    run_id: &str,
+    producer_instance_id: &str,
+    source_anchor: Option<&str>,
+    filter: &TranscriptFilter,
+    jsonl_content: &str,
+    transcript: Option<&Path>,
+    seen: Option<&HashMap<String, BTreeSet<String>>>,
+) -> Result<Parsed, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let mut lines: Vec<(usize, Value)> = Vec::new();
     let mut offset = 0;
@@ -138,12 +186,13 @@ pub fn parse_claude_code_file(
     // session ID of hex digits and dashes names a path. The log's calls are
     // known only where the harness writes the session: its own transcript
     // in its own directory, named after a working directory of the
-    // session, with a log that `art ingest claude-code` would import; and a
-    // missing log shows that the session made no compaction call only when
-    // an engine that writes the log wrote the session. A copy elsewhere,
-    // even in a directory of the same name, another file of that
-    // directory, an earlier engine, or a log that cannot be read or would
-    // not be imported, tells nothing.
+    // session, with a log that `art ingest claude-code` would import and
+    // that is the session's compaction log; and a missing log shows that
+    // the session made no compaction call only when an engine that writes
+    // the log wrote the session. A copy elsewhere, even in a directory of
+    // the same name, another file of that directory, an earlier engine, a
+    // transcript or another session's log in its place, or a log that
+    // cannot be read or would not be imported, tells nothing.
     let mut cwds: HashMap<&str, HashSet<String>> = HashMap::new();
     let mut engines: HashMap<&str, (u64, u64, u64)> = HashMap::new();
     for (_, record) in &lines {
@@ -166,7 +215,7 @@ pub fn parse_claude_code_file(
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".jsonl"));
-    let compaction_log = |session: &str| -> CompactionLog {
+    let read_log = |session: &str| -> CompactionLog {
         let (Some(dir), Some(name)) = (dir, here.as_deref()) else {
             return CompactionLog::Unknown;
         };
@@ -198,6 +247,10 @@ pub fn parse_claude_code_file(
                     .filter(|line| !line.is_empty())
                     .map(serde_json::from_str::<Value>)
                     .collect::<Result<Vec<_>, _>>()
+                    .ok()
+                    .filter(|records| {
+                        super::claude_transcript::is_compaction_log_of(records, session)
+                    })
                     .map_or(CompactionLog::Unknown, CompactionLog::Read),
                 Err(_) => CompactionLog::Unknown,
             },
@@ -210,6 +263,39 @@ pub fn parse_claude_code_file(
                 CompactionLog::Absent
             }
             Err(_) => CompactionLog::Unknown,
+        }
+    };
+    let compaction_log = |session: &str| -> CompactionLog {
+        let log = read_log(session);
+        let Some(seen) = seen else {
+            return log;
+        };
+        let mut resolver =
+            super::AnchorResolver::new(super::claude_transcript::SOURCE_NAME, source_anchor);
+        let anchor = resolver
+            .observe(session)
+            .and_then(|()| resolver.public())
+            .ok();
+        let Some(expected) = anchor
+            .and_then(|anchor| seen.get(anchor.as_str()))
+            .filter(|calls| !calls.is_empty())
+        else {
+            return log;
+        };
+        let held: BTreeSet<String> = match &log {
+            CompactionLog::Read(records) => {
+                super::claude_transcript::compaction_calls_of(records, session)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            }
+            CompactionLog::Absent => BTreeSet::new(),
+            CompactionLog::Unknown => return log,
+        };
+        if expected.is_subset(&held) {
+            log
+        } else {
+            CompactionLog::Unknown
         }
     };
     super::claude_transcript::parse_with_logs(

@@ -816,6 +816,109 @@ fn a_backup_in_a_directory_of_the_same_name_tells_nothing_of_compaction() {
     assert_eq!(calls(), vec![Value::Null, json!([]), Value::Null]);
 }
 
+/// The session's transcript where the harness writes it.
+fn native_file(cli: &Cli, lines: &[String]) -> PathBuf {
+    let dir = cli
+        .root
+        .join(".claude-config")
+        .join("projects")
+        .join("-work-repo");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{SESSION}.jsonl"));
+    let content: String = at_home(lines)
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&path, content).unwrap();
+    path
+}
+
+/// Imports of one file with two upper bounds close to the same range at
+/// the cutoff: `finalize` reads it once and replaces each of them.
+#[test]
+fn finalize_replaces_each_bound_a_range_was_imported_with() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:03.000Z"),
+    ];
+    let file = native_file(&cli, &lines);
+    let file = file.to_str().unwrap();
+    cli.ingest(file, Some(T + 5_000));
+    cli.ingest(file, Some(T + 6_000));
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(cli.deferred_record(&run)).unwrap()).unwrap();
+    assert_eq!(
+        (
+            &record["imports"].as_array().map(Vec::len),
+            &record["imports"][0]["imported_until_ms"]
+        ),
+        (&Some(1), &json!([T + 5_000, T + 6_000]))
+    );
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.500Z"));
+    lines.push(progress("2026-12-08T10:00:04.000Z"));
+    native_file(&cli, &lines);
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    let mut replaced: Vec<_> = main_proofs(&run_file)
+        .iter()
+        .filter(|proof| proof["cutoff"] == json!(true))
+        .map(|proof| proof["replaces_until_ms"].clone())
+        .collect();
+    replaced.sort_by_key(|bound| bound.as_i64());
+    assert_eq!(replaced, vec![json!(T + 5_000), json!(T + 6_000)]);
+}
+
+/// A compaction log that the import before the deferral read, and that is
+/// gone when `finalize` reads the range again, tells nothing: the log only
+/// grows, so a call the Run saw in it is never denied by a missing file.
+#[test]
+fn finalize_cannot_take_a_moved_log_for_no_call() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut lines = vec![
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+        api("B-req", "2026-12-08T10:00:02.000Z"),
+    ];
+    let file = native_file(&cli, &lines);
+    let sent = json!({"parentUuid": null, "isSidechain": true, "agentId": "model-calls",
+        "type": "attachment", "uuid": "c-sent", "timestamp": "2026-12-08T10:00:01.500Z",
+        "sessionId": SESSION, "version": "2.1.353",
+        "attachment": {"type": "model_call", "source": "compact", "sent": {
+            "model": "claude", "output_config": {"effort": "low"},
+            "from": {"runs": [{"first": "A-a", "last": "A-a", "count": 1}], "edited": []}}}});
+    let log = file
+        .parent()
+        .unwrap()
+        .join(SESSION)
+        .join("subagents")
+        .join("model-calls")
+        .join("calls.jsonl.record");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, format!("{sent}\n")).unwrap();
+    cli.ingest(file.to_str().unwrap(), None);
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    fs::remove_file(&log).unwrap();
+    lines.push(reply("B", "B-req", "2026-12-08T10:00:03.000Z"));
+    lines.push(progress("2026-12-08T10:00:03.500Z"));
+    native_file(&cli, &lines);
+    cli.json(&["run", "finalize", "--run", &run]);
+    let calls: Vec<_> = main_proofs(&run_file)
+        .iter()
+        .map(|proof| (proof["cutoff"].clone(), proof["compaction_calls"].clone()))
+        .map(|(cutoff, calls)| (cutoff, calls.as_array().map(Vec::len)))
+        .collect();
+    assert_eq!(calls, vec![(json!(false), Some(1)), (json!(true), None)]);
+}
+
 impl Cli {
     fn defer(&self, extra: &[&str]) -> std::process::Output {
         let mut args = vec!["run", "defer", "--status", "succeeded"];
