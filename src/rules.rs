@@ -568,7 +568,7 @@ fn transcript_coverage_shape(
     };
     let selection = |since: &Option<i64>,
                      until: &Option<i64>,
-                     (finalize, cutoff, replaces): (&bool, &bool, &Option<i64>),
+                     (finalize, cutoff, replaces, after): (&bool, &bool, &Option<i64>, &bool),
                      broken: &mut Vec<&str>| {
         if let (Some(since), Some(until)) = (since, until)
             && since > until
@@ -578,6 +578,10 @@ fn transcript_coverage_shape(
         // The cutoff of a deferred Run closes a range that finalize read.
         if *cutoff && (until.is_none() || !finalize) {
             broken.push("cutoff 需要 until_ms 与 finalize");
+        }
+        // A later import reads such a range again, with its upper bound.
+        if *after && (*cutoff || until.is_none()) {
+            broken.push("after_cutoff 需要 until_ms，且不与 cutoff 同时成立");
         }
         // It closes a range at or before the bound that range had.
         match (cutoff, replaces, until) {
@@ -595,6 +599,7 @@ fn transcript_coverage_shape(
             finalize,
             cutoff,
             replaces_until_ms,
+            after_cutoff,
             requests,
             unanswered_attempts,
             launched_agents,
@@ -608,7 +613,7 @@ fn transcript_coverage_shape(
             selection(
                 since_ms,
                 until_ms,
-                (finalize, cutoff, replaces_until_ms),
+                (finalize, cutoff, replaces_until_ms, after_cutoff),
                 &mut broken,
             );
             if !digests(requests, "req_") {
@@ -650,6 +655,7 @@ fn transcript_coverage_shape(
             finalize,
             cutoff,
             replaces_until_ms,
+            after_cutoff,
             agent,
             requests,
             final_replies,
@@ -659,7 +665,7 @@ fn transcript_coverage_shape(
             selection(
                 since_ms,
                 until_ms,
-                (finalize, cutoff, replaces_until_ms),
+                (finalize, cutoff, replaces_until_ms, after_cutoff),
                 &mut broken,
             );
             if !digests(requests, "req_") {
@@ -681,6 +687,7 @@ fn transcript_coverage_shape(
             finalize,
             cutoff,
             replaces_until_ms,
+            after_cutoff,
             requests,
             compaction_segments,
             calls,
@@ -689,7 +696,7 @@ fn transcript_coverage_shape(
             selection(
                 since_ms,
                 until_ms,
-                (finalize, cutoff, replaces_until_ms),
+                (finalize, cutoff, replaces_until_ms, after_cutoff),
                 &mut broken,
             );
             if !digests(requests, "req_") {

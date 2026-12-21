@@ -8,10 +8,10 @@
 
 use serde_json::Value;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::claude_transcript::{CompactionLog, Parsed, TranscriptFilter};
+use super::claude_transcript::{CompactionLog, Held, Parsed, TranscriptFilter};
 use crate::schema::EventEnvelope;
 
 /// Parse a whole Claude Code session transcript.
@@ -92,53 +92,32 @@ pub fn parse_claude_code_file(
     jsonl_content: &str,
     transcript: Option<&Path>,
 ) -> Result<Parsed, String> {
-    parse_file(
+    parse_claude_code_into(
         run_id,
         producer_instance_id,
         source_anchor,
         filter,
         jsonl_content,
         transcript,
-        None,
+        &Held::default(),
     )
 }
 
-/// As [`parse_claude_code_file`], for a range that `art run finalize`
-/// closes at a deferred Run's cutoff. `seen` holds, by session anchor, the
-/// compaction calls that the Run's earlier proofs saw in the session's log:
-/// the log only grows, so one that no longer holds each of them, or has
-/// gone, has been moved or replaced, and tells nothing.
+/// As [`parse_claude_code_file`], for an import into a Run whose coverage
+/// proofs already state `held`: the compaction calls they saw, which the
+/// session's log still has to hold, and the ranges that `art run finalize`
+/// closed at the Run's cutoff, whose later imports say so in their proofs.
 ///
 /// # Errors
 /// As [`parse_claude_code_range`].
-pub fn parse_claude_code_at_cutoff(
+pub fn parse_claude_code_into(
     run_id: &str,
     producer_instance_id: &str,
     source_anchor: Option<&str>,
     filter: &TranscriptFilter,
     jsonl_content: &str,
     transcript: Option<&Path>,
-    seen: &HashMap<String, BTreeSet<String>>,
-) -> Result<Parsed, String> {
-    parse_file(
-        run_id,
-        producer_instance_id,
-        source_anchor,
-        filter,
-        jsonl_content,
-        transcript,
-        Some(seen),
-    )
-}
-
-fn parse_file(
-    run_id: &str,
-    producer_instance_id: &str,
-    source_anchor: Option<&str>,
-    filter: &TranscriptFilter,
-    jsonl_content: &str,
-    transcript: Option<&Path>,
-    seen: Option<&HashMap<String, BTreeSet<String>>>,
+    held: &Held,
 ) -> Result<Parsed, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let mut lines: Vec<(usize, Value)> = Vec::new();
@@ -215,7 +194,7 @@ fn parse_file(
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".jsonl"));
-    let read_log = |session: &str| -> CompactionLog {
+    let compaction_log = |session: &str| -> CompactionLog {
         let (Some(dir), Some(name)) = (dir, here.as_deref()) else {
             return CompactionLog::Unknown;
         };
@@ -265,39 +244,6 @@ fn parse_file(
             Err(_) => CompactionLog::Unknown,
         }
     };
-    let compaction_log = |session: &str| -> CompactionLog {
-        let log = read_log(session);
-        let Some(seen) = seen else {
-            return log;
-        };
-        let mut resolver =
-            super::AnchorResolver::new(super::claude_transcript::SOURCE_NAME, source_anchor);
-        let anchor = resolver
-            .observe(session)
-            .and_then(|()| resolver.public())
-            .ok();
-        let Some(expected) = anchor
-            .and_then(|anchor| seen.get(anchor.as_str()))
-            .filter(|calls| !calls.is_empty())
-        else {
-            return log;
-        };
-        let held: BTreeSet<String> = match &log {
-            CompactionLog::Read(records) => {
-                super::claude_transcript::compaction_calls_of(records, session)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect()
-            }
-            CompactionLog::Absent => BTreeSet::new(),
-            CompactionLog::Unknown => return log,
-        };
-        if expected.is_subset(&held) {
-            log
-        } else {
-            CompactionLog::Unknown
-        }
-    };
     super::claude_transcript::parse_with_logs(
         run_id,
         producer_instance_id,
@@ -305,6 +251,7 @@ fn parse_file(
         filter,
         &lines,
         &compaction_log,
+        held,
     )
 }
 

@@ -261,6 +261,11 @@ Every proof states its selection and what the import did with it:
   than `until_ms`, and `null` when that range had none; `null` for any
   other import. With the file, session and `since_ms`, it names the range
   that the proof at the cutoff replaces;
+- `after_cutoff`: `true` when another import read a range that the Run
+  already held closed at its cutoff: before it read the file, the Run had
+  a proof with `cutoff` of the same file, session and bounds. Absent
+  otherwise. Proofs carry no time, so this tells such an import from one
+  before the deferral with the same bounds;
 - `requests`: the request records it published for the session,
   unanswered attempts and compaction calls included, whether or not the
   Run already held them, each as the `req_` digest of its identity, so a
@@ -375,10 +380,13 @@ The import judges from the records which file it read, and adds:
     `agentId = model-calls` and `isSidechain = true`, a record of another
     session, or no call at all, such as a transcript or another session's
     log in its place. Only the session's own log states calls, or none in
-    the selection. The log only grows: when `art run finalize` reads a
-    range again, a log that no longer holds each call that the Run's
-    earlier main proofs of the session saw, or that has gone, has been
-    moved or replaced, and the proof at the cutoff states `null`;
+    the selection. The log only grows: when an import or `art run
+    finalize` reads the transcript into a Run, a log that no longer holds
+    each call that the Run's main proofs of the session saw, whatever
+    their bounds, or that has gone, has been moved or replaced, and the
+    proof states `null`. So does one of a range whose proof at the cutoff
+    states `null` when there is no log: that nothing is there now does
+    not show what could not be read then;
   - `engines`: each entry point and engine version that the selected
     messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as
     `claude-desktop@2.1.353`; a record without a valid entry point names
@@ -439,8 +447,12 @@ boundaries and compaction calls it saw, gives way to the proof at the
 cutoff, read once the session had stopped and up to where the Run ends,
 since what starts after the cutoff is no work of the Run. A proof at the
 cutoff whose compaction log moved or lost a call the Run saw states
-`null`, so the Run keeps its lower bound (`compaction_unproven`). Any
-other range of the session stays as it is, such as one with another
+`null`, so the Run keeps its lower bound (`compaction_unproven`). A later
+import of the closed range (`after_cutoff`), even with the bound that
+range had before, is not replaced: it counts beside the proof at the
+cutoff, by the same order. Whichever of them could tell the compaction
+calls settles them, since the range was over by then, and each call it
+saw still has to be in the Run. Any other range of the session stays as it is, such as one with another
 lower bound, or one imported with `--finalize` and an upper bound beside
 an open range. A subagent proof whose file misses part of its chain
 (`broken_links`) proves its requests and nothing more: no end, no
@@ -482,7 +494,10 @@ proof adds nothing to the Run.
   session's compaction log (`compaction_calls` is `null`), as for a
   transcript read from a copy; or a call that a main proof saw in the log
   is in no compaction proof of the same session in the Run, such as one
-  the log held only after an earlier import of it.
+  the log held only after an earlier import of it. For a deferred Run
+  whose log was gone at `art run finalize`, put the log back and import
+  the main transcript and the log into the Run with its `since_ms` and
+  the cutoff as `--until-ms`.
 - `compaction_unmatched`: a boundary segment of a main proof is in no
   compaction proof of the same session, imported into any Run, since a
   precomputed call can fall in an earlier range than its boundary; or a

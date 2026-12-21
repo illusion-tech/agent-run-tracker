@@ -76,15 +76,6 @@ pub fn is_compaction_log_of(records: &[Value], session: &str) -> bool {
     calls > 0
 }
 
-/// The `cal_` digests of every call of `session` in a compaction log,
-/// whatever its start; `None` when the import would not read the log.
-#[must_use]
-pub fn compaction_calls_of(records: &[Value], session: &str) -> Option<Vec<String>> {
-    compact::calls_of(records, session, &TranscriptFilter::default())
-        .ok()
-        .flatten()
-}
-
 /// Which requests an import selects, and whether the file has stopped
 /// growing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -106,6 +97,116 @@ pub struct Cutoff {
     /// The upper bound the range had when it was imported before the
     /// deferral, `None` for none: the range that this one replaces.
     pub replaces_until_ms: Option<i64>,
+}
+
+/// The range one coverage proof read: the session's anchor, the file, the
+/// subagent's `agt_` digest and the bounds.
+type ProofRange = (String, String, Option<String>, Option<i64>, Option<i64>);
+
+/// What a Run's coverage proofs already state, for an import into it.
+#[derive(Clone, Debug, Default)]
+pub struct Held {
+    /// By session anchor, the compaction calls that the proofs of its main
+    /// transcript saw in its log.
+    seen: HashMap<String, HashSet<String>>,
+    /// Each range that `art run finalize` closed at the Run's cutoff, and
+    /// whether each proof of it could tell the session's compaction calls.
+    closed: HashMap<ProofRange, bool>,
+}
+
+impl Held {
+    /// What the proofs among the records of a Run file state.
+    #[must_use]
+    pub fn read(contents: &str) -> Self {
+        let mut held = Self::default();
+        for line in contents.lines() {
+            let Ok(record) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if record["event_type"] != "transcript_coverage" {
+                continue;
+            }
+            let (Some(anchor), Some(file)) = (
+                record
+                    .pointer("/provenance/source_anchor")
+                    .and_then(Value::as_str),
+                record["file"].as_str(),
+            ) else {
+                continue;
+            };
+            let calls = record["compaction_calls"].as_array();
+            if record["cutoff"] == true {
+                let range = (
+                    anchor.to_owned(),
+                    file.to_owned(),
+                    record["agent"].as_str().map(str::to_owned),
+                    record["since_ms"].as_i64(),
+                    record["until_ms"].as_i64(),
+                );
+                *held.closed.entry(range).or_insert(true) &= calls.is_some();
+            }
+            if let Some(calls) = calls {
+                held.seen
+                    .entry(anchor.to_owned())
+                    .or_default()
+                    .extend(calls.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+        }
+        held
+    }
+
+    /// Whether the Run holds the range closed at its cutoff: `None` when it
+    /// does not, else whether the proofs there could tell the compaction
+    /// calls.
+    fn closed(
+        &self,
+        anchor: &PublicAnchor,
+        file: &str,
+        agent: Option<&str>,
+        filter: &TranscriptFilter,
+    ) -> Option<bool> {
+        let range = (
+            anchor.to_string(),
+            file.to_owned(),
+            agent.map(str::to_owned),
+            filter.since_ms,
+            filter.until_ms,
+        );
+        self.closed.get(&range).copied()
+    }
+
+    /// What `log`, the compaction log of `session` as an import with
+    /// `filter` finds it now, still tells beside what the Run knows. The log
+    /// only grows: one that lost a call that the Run saw was moved or
+    /// replaced, and tells nothing. Nor does a missing log for a range whose
+    /// proof at the cutoff could not tell the calls: whatever hid them then
+    /// is not shown to be gone.
+    #[must_use]
+    pub fn still(
+        &self,
+        log: CompactionLog,
+        (session, anchor): (&str, &PublicAnchor),
+        filter: &TranscriptFilter,
+    ) -> CompactionLog {
+        let calls = match &log {
+            CompactionLog::Unknown => return log,
+            CompactionLog::Absent if self.closed(anchor, "main", None, filter) == Some(false) => {
+                return CompactionLog::Unknown;
+            }
+            CompactionLog::Absent => Vec::new(),
+            CompactionLog::Read(records) => {
+                compact::calls_of(records, session, &TranscriptFilter::default())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            }
+        };
+        let holds = self
+            .seen
+            .get(anchor.as_str())
+            .is_none_or(|seen| seen.iter().all(|call| calls.contains(call)));
+        if holds { log } else { CompactionLog::Unknown }
+    }
 }
 
 /// Reject a range that ends before it starts: it selects nothing, so an
@@ -460,6 +561,7 @@ pub fn parse_with_filter(
         filter,
         lines,
         &|_| CompactionLog::Unknown,
+        &Held::default(),
     )
 }
 
@@ -476,7 +578,8 @@ pub enum CompactionLog {
 }
 
 /// As [`parse_with_filter`], where `compaction_log` tells what the import
-/// knows of each session's compaction log, for the coverage proof.
+/// knows of each session's compaction log, for the coverage proof, and
+/// `held` what the proofs of the Run already state.
 ///
 /// # Errors
 /// As [`parse_with_filter`].
@@ -487,6 +590,7 @@ pub fn parse_with_logs(
     filter: &TranscriptFilter,
     lines: &[(usize, Value)],
     compaction_log: &dyn Fn(&str) -> CompactionLog,
+    held: &Held,
 ) -> Result<Parsed, String> {
     let finalize = filter.finalize;
     let records: Vec<&Value> = lines.iter().map(|(_, value)| value).collect();
@@ -810,6 +914,7 @@ pub fn parse_with_logs(
         compactions: compaction.then_some((&segments, &calls)),
         requests_after,
         compaction_log,
+        held,
     })?
     .into_iter()
     .map(|(anchor, proof)| ctx.coverage(&anchor, proof))

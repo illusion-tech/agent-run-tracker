@@ -370,6 +370,11 @@ pub enum CoverageProof {
         /// the import before the deferral selected it: `null` for none, and
         /// for any other import.
         replaces_until_ms: Option<i64>,
+        /// Whether the Run already held a proof that `art run finalize` made
+        /// at its cutoff of the same range when another import read it
+        /// again. Absent when it did not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        after_cutoff: bool,
         /// The request records the import published for the session,
         /// unanswered attempts included, as `req_` digests of their
         /// identities: a report checks each request of the Run against them.
@@ -424,6 +429,11 @@ pub enum CoverageProof {
         /// the import before the deferral selected it: `null` for none, and
         /// for any other import.
         replaces_until_ms: Option<i64>,
+        /// Whether the Run already held a proof that `art run finalize` made
+        /// at its cutoff of the same range when another import read it
+        /// again. Absent when it did not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        after_cutoff: bool,
         /// The subagent's own ID (`agt_`).
         agent: String,
         requests: Vec<String>,
@@ -452,6 +462,11 @@ pub enum CoverageProof {
         /// the import before the deferral selected it: `null` for none, and
         /// for any other import.
         replaces_until_ms: Option<i64>,
+        /// Whether the Run already held a proof that `art run finalize` made
+        /// at its cutoff of the same range when another import read it
+        /// again. Absent when it did not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        after_cutoff: bool,
         requests: Vec<String>,
         pending_requests: u64,
         /// For each answered compaction call that the import published, the

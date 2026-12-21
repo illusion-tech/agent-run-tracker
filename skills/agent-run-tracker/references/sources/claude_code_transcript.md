@@ -100,7 +100,11 @@ harness wrote it, its own `<session>.jsonl` under
 coverage proof state that the session made no compaction call. A copy,
 even in a directory of the same name, or a backup beside it, cannot. Leave
 the session's compaction log where the harness wrote it until the Run is
-finalized: a log that was moved, replaced or emptied tells nothing.
+finalized: a log that was moved, replaced or emptied tells nothing. If it
+was gone at `art run finalize` and `coverage_checks` lists
+`compaction_unproven`, put it back, then import the main transcript and
+the log with `--run "$run"`, the same `--since-ms` and the cutoff of
+`art run defer` as `--until-ms`.
 
 Without bounds, drop both options from both commands.
 

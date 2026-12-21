@@ -376,7 +376,7 @@ fn validate(snapshot: &mut Snapshot, layout: Layout, anchor: &str) -> Result<()>
         crate::INSPECT_PRODUCER,
         CodexUsage::Defer,
         Some(&snapshot.text),
-        false,
+        None,
         None,
     )
     .map_err(|_| Error::InvalidLog)?;
