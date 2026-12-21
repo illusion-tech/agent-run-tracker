@@ -27,6 +27,13 @@ art --json ingest opencode --file "$store" --source-anchor "$session" --from-seq
 A pending message or call is not published. Import the same range again after it
 has ended. Add `--finalize` to both commands only after the session has ended.
 
+`invalid_opencode_row` means that the store holds something OpenCode does not
+write, such as a call without an ID. Nothing is written, and the same import
+fails again. Never change the store. If the error names a message with its
+`seq`, the rest can still be imported: tell the user, and with their consent
+import the ranges before and after that `seq`. The message and all its calls are
+then missing from the Run.
+
 The totals of a Run are always lower bounds:
 
 - The store does not state the provider's input usage or the source of a cost,

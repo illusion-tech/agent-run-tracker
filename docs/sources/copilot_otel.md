@@ -97,7 +97,8 @@ A span is pending when it has no `endTime`, or when its trace leads to no
 verified root. Copilot exports a root span only when its invocation ends, so all
 calls of a running invocation are pending. An import skips pending spans and
 writes the finished invocations of the same file. A session without any finished
-`chat` span fails with `copilot_no_final_chat`.
+`chat` span fails with `copilot_no_final_chat`, also when some of its tools have
+finished. [The watcher](#following-a-growing-file) waits instead.
 
 Inspect reports `pending_calls`, `pending_tools` and `first_pending_offset`, the
 byte offset of the first line that is still needed. The import result does not
@@ -251,8 +252,14 @@ either: `missing`, `requested_only`, `resolved_only`, `same` or `different`.
 
 `art copilot watch --file <copilot-otel.jsonl> --run <RUN_ID>` imports the same
 records repeatedly. Each round reads the whole file again, imports the session
-when it has a finished unit, and then saves its state. `--once` runs a single
-round.
+when it has a finished `chat` span, and then saves its state. `--once` runs a
+single round.
+
+A round without a finished `chat` span imports nothing and succeeds; only
+[`--hook`](#hooks) fails when the file has no `chat` span at all. Tools can finish
+first: the request that issued them may belong to a file that cannot be read
+now, or be missing. The watcher keeps the files that hold these tools and imports
+them together with the first finished `chat` span of the session.
 
 The state is a file in `.art/copilot-watch/` of the data repository. It holds a
 digest that identifies the current file, the committed offset, the pending
@@ -264,11 +271,12 @@ rebuilt: deleting it never changes a published record.
   `copilot_multiple_source_sessions` without `--hook`.
 - **Owner.** A session that the state binds to another Run fails with
   `copilot_session_owner_conflict`.
-- **Rotation.** When the file is replaced, pending units of the old file are
-  read from its archive: a file in the same directory whose name starts with the
-  same stem and whose first line is the same. If no such file can be read, the
-  watcher warns with `pending_recovery_unavailable`, keeps the entry and tries
-  again in the next round.
+- **Rotation.** When the file is replaced, the pending units of the old file,
+  and its finished tools that wait for a `chat` span, are read from its archive:
+  a file in the same directory whose name starts with the same stem and whose
+  first line is the same. If no such file can be read, the watcher warns with
+  `pending_recovery_unavailable`, keeps the entry and tries again in the next
+  round.
 - **Late root.** When the new file names no session, the session comes from the
   archive with pending units. Several candidates fail with
   `copilot_ambiguous_session`, and none fails with `copilot_missing_chat`.

@@ -52,11 +52,22 @@ store; `art run start` declares it.
 | `unsupported_engine_version` | The version is older than 2.0.0 or does not start with three numbers |
 | `missing_source_anchor` | `--source-anchor` is absent |
 | `source_anchor_mismatch` | The store has no session with this ID |
-| `invalid_opencode_row` | The `data` of a message is not JSON, a published message has an empty ID, or one of its token counts is not a non-negative integer |
+| `invalid_opencode_row` | The `data` of a message is not JSON, a published message has an empty ID, one of its token counts is not a non-negative integer, or a published call has no call ID or `data` that is not JSON |
 | `conflicting_record` | Two rows have the same ID and different content |
 
-Every refusal happens before any write. A tool item without a call ID, or whose
-`data` is not JSON, is skipped without an error or a count.
+Every refusal happens before any write.
+
+The engine writes a tool item as JSON with its call ID from the moment it
+creates it (`message-updater.ts`). An item without either cannot be published,
+and leaving it out would publish its message with a call less and nothing that
+says so. The import is refused instead, and the error names the message and its
+`seq`. Bounds that leave this message out import the rest of the session
+([Ranges](#ranges)).
+
+This applies only to a call that the import would publish. A live session is not
+refused for a call that is still [pending](#completion): it is counted in
+`pending_tools`, whatever it holds. `data` that is not JSON states no status, so
+such a call is pending only while its message is.
 
 ## Session
 
@@ -360,9 +371,12 @@ that must never reach a record. The tests require:
 - **Forks**: none of the copied messages, with and without tools, and every
   message that the fork added.
 - **Completion**: nothing from a streaming message until it settles, and a
-  settled message without its running call until the call has ended.
+  settled message without its running call until the call has ended; both also
+  when the pending call has no call ID.
 - **Ranges**: two adjacent Runs collect each message once.
 - **Sessions**: `subagent_session` for a child session.
-- **Refusals**: `unsupported_opencode_generation`, `unsupported_opencode_store`
-  and `source_anchor_mismatch`.
+- **Refusals**: `unsupported_opencode_generation`, `unsupported_opencode_store`,
+  `source_anchor_mismatch`, and `invalid_opencode_row` for a settled call without
+  a call ID, in both layouts, or whose `data` is not JSON, but not for one in
+  copied fork history or outside the bounds.
 - **Privacy**: no planted text, no session ID and no other member in any record.
