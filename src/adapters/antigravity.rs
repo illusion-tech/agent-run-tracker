@@ -1,5 +1,5 @@
 //! Google Antigravity Desktop / CLI / IDE 本地转录日志适配器
-//! (`adapter_version = "antigravity-transcript-0.1"`)。
+//! (`adapter_version = "antigravity-transcript-0.2"`)。
 //!
 //! 输入格式：`<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`
 //! （同时兼容紧凑版 `transcript.jsonl`）。
