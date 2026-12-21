@@ -310,14 +310,23 @@ version is read as it is.
 - **Later files.** The span that [verifies](#session-and-ownership) a unit in an
   archive that cannot be read can be in a later file: the root invocation, or
   the tool that started a subagent. The watcher cannot tell which spans these
-  are, but each of them had started when the archive was replaced. Until every
-  archive can be read, it therefore also keeps each later file with a span of
-  the session whose `startTime` is not after the time at which the watcher first
-  found the archive replaced. The current file is kept too, because it can still
-  grow. Files that hold only newer spans are dropped once they are rotated, so
-  an archive that is lost for good does not add one file after another. When the
-  archive of such a file cannot be read either, the watcher waits for it only if
-  a round has already found a span in it that may be needed.
+  are, also because the archive can have grown after its last round, but each of
+  them had started when the archive was replaced. Until every archive can be
+  read, it therefore also keeps the current file, and each later file with a
+  span of the session whose `startTime` is not after the time at which the
+  watcher first found such an archive replaced. This compares the clock of
+  Copilot with that of `art`. A span without a `startTime` counts as one from
+  before.
+- **Lost archives.** A lost archive does not keep the later files whose archives
+  can be read and whose spans all have a newer `startTime`. Later files that
+  cannot be read are waited for as well, because each can have grown after its
+  last round. Of those in which no round found a span that may be needed, a
+  session waits for the eight most recent. When it gives up an older one, the
+  watcher warns with `pending_recovery_given_up`. If a request then stays
+  pending, restore the files, join them with the later ones in order and import
+  the result with `art ingest copilot-otel`. Not limited are the entries of lost
+  archives with pending units of their own, and of files with spans that state
+  no `startTime`.
 - **Missing request.** While such an archive cannot be read, a finished tool
   whose [request](#request-of-a-tool) is not found is held, whatever else of the
   session is imported. If the archive is lost for good, import the current file

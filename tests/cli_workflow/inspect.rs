@@ -2185,6 +2185,13 @@ impl Watched {
         fs::rename(self.hidden(number), self.archive(number)).unwrap();
     }
 
+    /// Add `text` to the current generation. No round reads it there unless
+    /// the test runs one.
+    fn grow(&self, text: &str) {
+        let held = fs::read_to_string(&self.source).unwrap();
+        fs::write(&self.source, held + text).unwrap();
+    }
+
     /// Move the current generation to `away`, start the next one with `text`
     /// and run a round.
     fn rotate(&self, away: PathBuf, text: &str) {
@@ -2573,6 +2580,85 @@ fn copilot_watcher_waits_for_every_file_between_a_request_and_its_root() {
     }
 }
 
+/// A file can grow between its last round and its rotation, and then be out of
+/// reach. That it held no needed span until then does not mean that it holds
+/// none, so the watcher waits for it.
+#[test]
+fn copilot_watcher_waits_for_a_file_that_grew_after_its_last_round() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let new = |trace: &str| Watched::started_now(&done(trace));
+    for order in [[1, 3], [3, 1]] {
+        let watched = Watched::new(&format!("watch-root-unread-{}", order[0]));
+        fs::write(&watched.source, chat("a")).unwrap();
+        watched.poll();
+        watched.rotate(watched.hidden(1), &done("b"));
+        // The third file holds only newer spans when it is read.
+        watched.rotate(watched.archive(2), &new("c"));
+        watched.grow(&agent("a"));
+        watched.rotate(watched.hidden(3), &new("d"));
+        watched.rotate(watched.archive(4), &new("e"));
+
+        for number in order {
+            assert_eq!(watched.requests().join(" "), "b c d e");
+            watched.restore(number);
+            watched.poll();
+        }
+        watched.poll();
+        assert_eq!(watched.requests().join(" "), "a b c d e");
+        assert_eq!(watched.kept().0, Vec::<u64>::new());
+    }
+}
+
+/// It waits for such a file also when everything it knows of is published.
+#[test]
+fn copilot_watcher_waits_for_a_grown_file_after_the_rest_is_published() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let new = |trace: &str| Watched::started_now(&done(trace));
+    let watched = Watched::new("watch-rest-published");
+    fs::write(&watched.source, chat("a")).unwrap();
+    watched.poll();
+    watched.rotate(watched.hidden(1), &[agent("a"), done("b")].concat());
+    watched.grow(&new("x"));
+    watched.rotate(watched.hidden(2), &new("c"));
+    watched.restore(1);
+    watched.poll();
+    watched.rotate(watched.archive(3), &new("d"));
+
+    watched.restore(2);
+    watched.poll();
+    assert_eq!(watched.requests().join(" "), "a b c d x");
+    assert_eq!(watched.kept().0, Vec::<u64>::new());
+}
+
+/// What a hidden file holds beyond its last round can need a later file, too.
+#[test]
+fn copilot_watcher_keeps_the_root_of_a_request_that_no_round_has_read() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let new = |trace: &str| Watched::started_now(&done(trace));
+    let watched = Watched::new("watch-request-unread");
+    fs::write(&watched.source, chat("a")).unwrap();
+    watched.poll();
+    watched.rotate(watched.hidden(1), &[agent("a"), done("b")].concat());
+    // The invocation of X starts first, and its root is exported last.
+    let root = Watched::started_now(&agent("x"));
+    watched.grow(&Watched::started_now(&chat("x")));
+    watched.rotate(watched.hidden(2), &[root, new("c")].concat());
+    watched.rotate(watched.archive(3), &new("d"));
+    watched.rotate(watched.archive(4), &new("e"));
+    assert_eq!(watched.requests().join(" "), "b c d e");
+
+    watched.restore(1);
+    watched.restore(2);
+    for _ in 0..2 {
+        watched.poll();
+        assert_eq!(watched.requests().join(" "), "a b c d e x");
+        assert_eq!(watched.kept().0, Vec::<u64>::new());
+    }
+}
+
 /// A file that is kept for a hidden one can hold a request that is published
 /// already. Its root is not read any more, and nothing waits for it.
 #[test]
@@ -2637,7 +2723,8 @@ fn copilot_watcher_keeps_the_root_with_the_state_of_an_earlier_version() {
 }
 
 /// An archive that is lost for good is never read again. The files that follow
-/// are not kept for it, whether their own archives can be read or are lost too.
+/// are not kept for it when their archives can be read. When these are lost
+/// too, the watcher waits for a few of them and says when it gives one up.
 #[test]
 fn copilot_watcher_state_does_not_grow_after_an_archive_is_lost() {
     let (agent, chat) = (Watched::agent, Watched::chat);
@@ -2649,22 +2736,34 @@ fn copilot_watcher_state_does_not_grow_after_an_archive_is_lost() {
             watched.hidden(1),
             &[agent("lost"), chat("2"), agent("2")].concat(),
         );
-        let mut kept = Vec::new();
-        for number in 3..=8 {
+        let mut rounds = Vec::new();
+        for number in 3..=13 {
             let away = if lost {
                 watched.hidden(number - 1)
             } else {
                 watched.archive(number - 1)
             };
+            fs::rename(&watched.source, away).unwrap();
             let trace = number.to_string();
             let text = Watched::started_now(&[chat(&trace), agent(&trace)].concat());
-            watched.rotate(away, &text);
+            fs::write(&watched.source, text).unwrap();
+            let out = watched.run(&["--lang", "en", "copilot", "watch", "--once"]);
+            assert!(out.status.success(), "{out:?}");
+            let warnings = String::from_utf8_lossy(&out.stderr);
             // The current file is read whole in each round anyway.
-            kept.push(watched.kept().0.len());
+            let given_up = warnings.contains("(pending_recovery_given_up)");
+            rounds.push((watched.kept().0.len(), given_up));
         }
-        assert_eq!(watched.requests(), ["2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(watched.published().0, 12);
         // The lost file, the one that holds its root, and the current one.
-        assert_eq!(kept, [3; 6], "lost: {lost}");
+        let mut expected = vec![(3, false); 11];
+        if lost {
+            // At most eight more: 4 to 11 entries, and then one goes each time.
+            for (index, round) in expected.iter_mut().enumerate() {
+                *round = (3 + index.min(8), index > 8);
+            }
+        }
+        assert_eq!(rounds, expected, "lost: {lost}");
     }
 }
 
