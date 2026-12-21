@@ -381,7 +381,14 @@ fn recorded_abbreviations_resolve_only_to_an_attributed_unique_commit() {
                 ),
                 // Not a full OID, so no commit.
                 mapping("aaaaaaab12", mine, Some(&"a".repeat(40)), None),
+                mapping(&oid("abcdef1", '2'), mine, Some(&"3".repeat(40)), None),
             ],
+        ),
+        (
+            3,
+            // A string that a link holds too names no commit, with no
+            // evidence that ties it to the link.
+            vec![mapping("bbbbbbb12", None, Some(&"b".repeat(40)), None)],
         ),
         (
             2,
@@ -405,6 +412,7 @@ fn recorded_abbreviations_resolve_only_to_an_attributed_unique_commit() {
     }
     let full = "7".repeat(40);
     let one = oid("1111111", 'a');
+    let upper = oid("abcdef1", '2').to_ascii_uppercase();
     let mut text = fs::read_to_string(&file).unwrap();
     for (original, pr) in [
         // Linked short, then again in full, as #155 found.
@@ -419,6 +427,10 @@ fn recorded_abbreviations_resolve_only_to_an_attributed_unique_commit() {
         ("8888888", None),
         ("9999999", None),
         ("aaaaaaa", None),
+        ("bbbbbbb12", None),
+        // An earlier writer kept a full OID in upper case.
+        (upper.as_str(), None),
+        ("abcdef1", None),
     ] {
         let event = json!({
             "schema_version": 3, "ingest_event_id": format!("art_cli:{run}:commit:{original}"),
@@ -467,13 +479,15 @@ fn recorded_abbreviations_resolve_only_to_an_attributed_unique_commit() {
             // The commit's trailer names another Run.
             (json!("9999999"), Value::Null, abbreviated.clone()),
             // Only an abbreviated mapping starts with it.
-            (json!("aaaaaaa"), Value::Null, abbreviated),
+            (json!("aaaaaaa"), Value::Null, abbreviated.clone()),
+            // The same abbreviation in a PR record is no evidence.
+            (json!("bbbbbbb12"), Value::Null, abbreviated),
         ]
     );
-    // The short and the full link of one commit count once; the Run file
-    // keeps both as recorded.
+    // The short and the full link of one commit count once, whatever the
+    // case of the full one; the Run file keeps them as recorded.
     let runs = w.json(&w.work, &["run", "list"]);
-    assert_eq!(runs[0]["commit_count"], 10, "{runs}");
+    assert_eq!(runs[0]["commit_count"], 12, "{runs}");
     assert_eq!(fs::read(&file).unwrap(), recorded);
 }
 

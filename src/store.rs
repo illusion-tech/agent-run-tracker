@@ -1,5 +1,6 @@
 //! JSONL 事实源写入与本地派生 SQLite（`telemetry.db`）幂等归并查询。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1689,6 +1690,12 @@ impl TelemetryDb {
                 link_role,
                 unresolved_reason,
             } => {
+                // Git reads hexadecimal digits of either case alike, and an
+                // earlier writer recorded `--oid` as given: the cache keys a
+                // full OID in lowercase, as PR records hold it, so links of
+                // one commit count once.
+                let original_oid = crate::commit_oid::normalize_full_oid(original_oid)
+                    .map_or(Cow::Borrowed(original_oid.as_str()), Cow::Owned);
                 self.conn
                     .execute(
                         "INSERT INTO commit_links (
@@ -2259,13 +2266,21 @@ impl TelemetryDb {
             ],
         )
         .map_err(|err| format!("写入 PR 评审记录失败: {err}"))?;
+        // Only a full OID names one commit. A mapping that holds anything
+        // else matches nothing here, even a link that holds the same
+        // string: an abbreviation resolves only through
+        // [`Self::resolve_abbreviated_links`], which asks for PR evidence.
         for mapping in &record.commit_mappings {
+            let Some(original_oid) = crate::commit_oid::normalize_full_oid(&mapping.original_oid)
+            else {
+                continue;
+            };
             tx.execute(
                 "UPDATE commit_links
                  SET main_oid = ?2, pr_number = ?3, unresolved_reason = ?4
                  WHERE original_oid = ?1",
                 params![
-                    mapping.original_oid,
+                    original_oid,
                     mapping.main_oid,
                     pr_number,
                     mapping.unresolved_reason,
@@ -2282,8 +2297,9 @@ impl TelemetryDb {
     /// prefix alone proves nothing: a link resolves only to a commit that
     /// PR evidence ties to it, either its `Agent-Run:` trailer naming the
     /// link's Run (`primary_run_id`) or its PR being the one the link
-    /// names. That commit must have a full OID, be the only one across all
-    /// PR records that starts with the abbreviation, and the abbreviation
+    /// names. That commit must have a full OID, compared in lowercase, be
+    /// the only one across all PR records that starts with the
+    /// abbreviation, and the abbreviation
     /// must have at least [`ABBREVIATED_LINK_MIN`] hexadecimal digits. Any
     /// other abbreviated link stays unresolved, with
     /// [`ABBREVIATED_LINK_UNRESOLVED`] unless it already holds a reason.
@@ -2294,7 +2310,8 @@ impl TelemetryDb {
     /// never joined, even when they landed as one.
     ///
     /// It needs every PR record at once, so it runs when the repository is
-    /// loaded, after them; [`Self::apply_pr_sync`] matches full OIDs only.
+    /// loaded, after them; [`Self::apply_pr_sync`] matches full OIDs only,
+    /// and the cache holds every full OID in lowercase.
     fn resolve_abbreviated_links(
         conn: &Connection,
         records: &[PrSyncRecord],
@@ -2318,11 +2335,10 @@ impl TelemetryDb {
         let mappings: Vec<_> = records
             .iter()
             .flat_map(|record| {
-                record
-                    .commit_mappings
-                    .iter()
-                    .filter(|m| crate::commit_oid::is_full_oid(&m.original_oid))
-                    .map(|m| (record.pr_number as i64, m))
+                record.commit_mappings.iter().filter_map(|m| {
+                    crate::commit_oid::normalize_full_oid(&m.original_oid)
+                        .map(|full| (record.pr_number as i64, full, m))
+                })
             })
             .collect();
         let fail = |err: rusqlite::Error| format!("回填缩写提交关联失败: {err}");
@@ -2331,19 +2347,19 @@ impl TelemetryDb {
                 continue;
             }
             let prefix = original_oid.to_ascii_lowercase();
-            let mut found = mappings.iter().filter(|(_, m)| {
-                m.original_oid.len() > prefix.len() && m.original_oid.starts_with(&prefix)
-            });
+            let mut found = mappings
+                .iter()
+                .filter(|(_, full, _)| full.len() > prefix.len() && full.starts_with(&prefix));
             let resolved = match (found.next(), found.next()) {
-                (Some(&(pr, mapping)), None) if prefix.len() >= ABBREVIATED_LINK_MIN => {
+                (Some((pr, full, mapping)), None) if prefix.len() >= ABBREVIATED_LINK_MIN => {
                     let attributed = mapping.primary_run_id.as_deref() == Some(run_id.as_str());
-                    let named = linked_pr == Some(pr);
-                    ((attributed || named) && linked_pr.is_none_or(|linked| linked == pr))
-                        .then_some((pr, mapping))
+                    let named = linked_pr == Some(*pr);
+                    ((attributed || named) && linked_pr.is_none_or(|linked| linked == *pr))
+                        .then_some((*pr, full, mapping))
                 }
                 _ => None,
             };
-            let Some((pr, mapping)) = resolved else {
+            let Some((pr, full, mapping)) = resolved else {
                 // Forty digits that abbreviate nothing are a full SHA-1 OID.
                 if prefix.len() != crate::commit_oid::SHA1_HEX {
                     conn.execute(
@@ -2358,7 +2374,7 @@ impl TelemetryDb {
             let joined = conn
                 .query_row(
                     "SELECT 1 FROM commit_links WHERE run_id = ?1 AND original_oid = ?2",
-                    params![run_id, mapping.original_oid],
+                    params![run_id, full],
                     |_| Ok(()),
                 )
                 .optional()
@@ -2378,7 +2394,7 @@ impl TelemetryDb {
                     params![
                         run_id,
                         original_oid,
-                        mapping.original_oid,
+                        full,
                         mapping.main_oid,
                         pr,
                         mapping.unresolved_reason
@@ -2395,6 +2411,8 @@ impl TelemetryDb {
         run_id: &str,
         original_oid: &str,
     ) -> Result<(Option<String>, Option<String>), String> {
+        let original_oid = crate::commit_oid::normalize_full_oid(original_oid)
+            .map_or(Cow::Borrowed(original_oid), Cow::Owned);
         self.conn
             .query_row(
                 "SELECT main_oid, unresolved_reason FROM commit_links WHERE run_id = ?1 AND original_oid = ?2",
