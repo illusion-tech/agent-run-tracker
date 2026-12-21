@@ -122,7 +122,9 @@ run with the `missing_response_records` gap shown there and collect the
 range later. When the only pending records are the request that runs the
 import in this session, every such report shows `pending_tail_only: true`:
 end with `uncollected_tail` instead, as shown there, or defer the end with
-`art run defer` and close it after the session with `art run finalize`. Set `--until-ms` to
+`art run defer` and close it after the session with `art run finalize`; import
+every subagent file and the compaction log into the Run before deferring, since
+`finalize` reads again only the ranges imported before. Set `--until-ms` to
 when the Run's work stops, never to the moment of the import: a bound before
 the import leaves out the requests after it with no pending count to show
 it.

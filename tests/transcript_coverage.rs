@@ -1513,13 +1513,40 @@ fn import_with(db: &mut Store, n: u8, records: &[Value], bounds: Bounds, finaliz
         finalize,
         cutoff: None,
     };
+    import_filtered(db, n, records, &filter);
+}
+
+/// Import `records` into Run 1 as `art run finalize` does at the cutoff,
+/// the upper bound of `bounds`, closing the range imported before with the
+/// upper bound `replaces`.
+fn close(db: &mut Store, records: &[Value], (since, until): Bounds, replaces: Option<u32>) {
+    let filter = TranscriptFilter {
+        since_ms: since.map(ms),
+        until_ms: until.map(ms),
+        finalize: true,
+        cutoff: Some(Cutoff {
+            replaces_until_ms: replaces.map(ms),
+        }),
+    };
+    import_filtered(db, 1, records, &filter);
+}
+
+/// The clean session, its subagent's file and its compaction log, closed
+/// at the cutoff as their ranges imported without an upper bound.
+fn finalize_all(db: &mut Store, bounds: Bounds) {
+    for records in [clean_session(), subagent_file(), compaction_log("R")] {
+        close(db, &records, bounds, None);
+    }
+}
+
+fn import_filtered(db: &mut Store, n: u8, records: &[Value], filter: &TranscriptFilter) {
     let lines: Vec<(usize, Value)> = records.iter().cloned().enumerate().collect();
     let log = db.log.clone();
     let found = |_: &str| match &log {
         Some(records) => CompactionLog::Read(records.clone()),
         None => CompactionLog::Unknown,
     };
-    let parsed = parse_with_logs(&run(n), "prod", None, &filter, &lines, &found).unwrap();
+    let parsed = parse_with_logs(&run(n), "prod", None, filter, &lines, &found).unwrap();
     let mut events = parsed.events;
     events.extend(parsed.coverage);
     db.ingest(events);
@@ -1893,6 +1920,103 @@ fn a_launch_still_running_keeps_the_lower_bound() {
     import(&mut db, 1, &clean_session(), (None, Some(7)));
     import(&mut db, 1, &subagent_file(), (None, Some(7)));
     assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_range_closed_at_a_cutoff_ends_the_open_one() {
+    // Imported without bounds while D was still being answered.
+    let open = |db: &mut Store| {
+        import_with(db, 1, &clean_session()[..9], WHOLE, false);
+        import_with(db, 1, &subagent_file(), WHOLE, false);
+        import_with(db, 1, &compaction_log("R"), WHOLE, false);
+    };
+    // The subagent's reply that hands its result back is the last of its
+    // file: only `--finalize` publishes it.
+    let growing = checks(&["selection_pending", "subagent_unproven"]);
+    let mut db = store();
+    open(&mut db);
+    assert_eq!(verdict(&db, 1), growing);
+    // Imported again up to a bound with `--finalize`, as anyone may beside
+    // the open range of the same Run, it ends nothing.
+    let bound = (None, Some(12));
+    import_all(&mut db, bound);
+    assert_eq!(verdict(&db, 1), growing);
+    // Closed at the cutoff by `art run finalize`, in either order.
+    finalize_all(&mut db, bound);
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db.rebuilt(), 1), None);
+    let mut db = store();
+    finalize_all(&mut db, bound);
+    open(&mut db);
+    assert_eq!(verdict(&db, 1), None);
+    // Another lower bound is another range: it ends nothing.
+    let mut db = store();
+    open(&mut db);
+    finalize_all(&mut db, (Some(1), Some(12)));
+    assert_eq!(verdict(&db, 1), growing);
+    // What the open range showed still holds: a request it published that
+    // no proof at the cutoff lists.
+    let mut db = store();
+    import_with(&mut db, 1, &clean_session(), WHOLE, false);
+    import_with(&mut db, 1, &subagent_file(), WHOLE, false);
+    import_with(&mut db, 1, &compaction_log("R"), WHOLE, false);
+    finalize_all(&mut db, (None, Some(8)));
+    assert_eq!(verdict(&db, 1), None);
+}
+
+#[test]
+fn a_range_closed_at_a_cutoff_replaces_the_bounded_range_it_names() {
+    // Imported up to 12 while D, which starts at 10, was still being
+    // answered: the Run deferred at 8 leaves D out.
+    let bounded = (None, Some(12));
+    let imported = |db: &mut Store| {
+        import_with(db, 1, &clean_session()[..9], bounded, false);
+        import_with(db, 1, &subagent_file(), bounded, false);
+        import_with(db, 1, &compaction_log("R"), bounded, false);
+    };
+    let cutoff = (None, Some(8));
+    let mut db = store();
+    imported(&mut db);
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&["selection_pending", "subagent_unproven"])
+    );
+    for records in [clean_session(), subagent_file(), compaction_log("R")] {
+        close(&mut db, &records, cutoff, Some(12));
+    }
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db.rebuilt(), 1), None);
+    // Closing a range it does not name, the open one, replaces nothing.
+    let mut db = store();
+    imported(&mut db);
+    finalize_all(&mut db, cutoff);
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&["selection_pending", "subagent_unproven"])
+    );
+}
+
+#[test]
+fn a_call_seen_past_the_cutoff_is_no_work_of_the_run() {
+    // The open range saw compaction call s1, sent at 8, in the session's
+    // log, while C was still being answered; the Run deferred at 7 leaves
+    // the call out, and no import read the log.
+    let mut db = store();
+    import_with(&mut db, 1, &clean_session()[..5], WHOLE, false);
+    import_with(&mut db, 1, &subagent_file(), WHOLE, false);
+    assert_eq!(
+        verdict(&db, 1),
+        checks(&[
+            "compaction_unproven",
+            "selection_pending",
+            "subagent_unproven"
+        ])
+    );
+    let cutoff = (None, Some(7));
+    close(&mut db, &clean_session(), cutoff, None);
+    close(&mut db, &subagent_file(), cutoff, None);
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db.rebuilt(), 1), None);
 }
 
 #[test]
