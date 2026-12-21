@@ -450,10 +450,13 @@ mod pricelist {
         assert_eq!(pl.unit(), "per_1m_tokens");
         for model in [
             "anthropic/claude-fable-5-2",
+            "anthropic/claude-haiku-5-5",
             "anthropic/claude-opus-5-5",
             "google/gemini-4-neon",
             "google/gemini-helium",
             "minimax/MiniMax-M4",
+            "openai/gpt-6.3-astra",
+            "zhipuai/glm-5.4",
         ] {
             assert!(models.contains(model), "{model}");
             assert!(pl.timeline(model).is_some(), "{model}");
@@ -475,6 +478,19 @@ mod pricelist {
         assert!(pl.lookup("google/gemini-helium", "2026-12-17").is_none());
         let minimax = pl.lookup("minimax/MiniMax-M4", "2026-12-03").unwrap();
         assert_eq!(minimax.entry.cache_write, None);
+        // Anthropic lowered the cache-read price of Sonnet 5.5 on 2026-10-07
+        // and changed nothing else.
+        let before = pl.lookup("anthropic/claude-sonnet-5-5", "2026-10-06");
+        let after = pl.lookup("anthropic/claude-sonnet-5-5", "2026-10-07");
+        let (before, after) = (before.unwrap().entry, after.unwrap().entry);
+        assert_eq!(before.cache_read, Some(0.2));
+        assert_eq!(after.cache_read, Some(0.1));
+        assert_eq!(
+            (before.input, before.cache_write, before.output),
+            (after.input, after.cache_write, after.output)
+        );
+        // A price is never assumed before the day it took effect.
+        assert!(pl.lookup("openai/gpt-6.3-astra", "2026-12-10").is_none());
     }
 
     #[test]

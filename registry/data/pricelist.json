@@ -1,14 +1,27 @@
 {
   "schema_version": 1,
-  "pricelist_version": "2026-12-19",
+  "pricelist_version": "2026-12-21",
   "currency": "USD",
   "unit": "per_1m_tokens",
   "note": "Public API reference unit prices in USD per 1M tokens. Subscription harness runs recomputed from this pricelist remain cost_basis=pricelist_recomputed, not billed_actual.",
   "models": {
+    "anthropic/claude-fable-5-1": [
+      {
+        "effective_date": "2026-09-01",
+        "checked_at": "2026-12-21",
+        "input": 10.0,
+        "cache_read": 0.25,
+        "cache_write": 12.5,
+        "output": 50.0,
+        "tier": "standard_5m_cache",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes."
+      }
+    ],
     "anthropic/claude-fable-5-2": [
       {
         "effective_date": "2026-12-03",
-        "checked_at": "2026-12-18",
+        "checked_at": "2026-12-21",
         "input": 8.0,
         "cache_read": 0.2,
         "cache_write": 10.0,
@@ -18,10 +31,23 @@
         "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes."
       }
     ],
+    "anthropic/claude-haiku-5-5": [
+      {
+        "effective_date": "2026-10-07",
+        "checked_at": "2026-12-21",
+        "input": 0.1,
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+        "output": 0.5,
+        "tier": "standard_5m_cache_up_to_100k",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes. Rates for prompts up to 100,000 tokens; longer prompts cost 5x in every category, which this entry does not apply."
+      }
+    ],
     "anthropic/claude-opus-5-5": [
       {
         "effective_date": "2026-12-03",
-        "checked_at": "2026-12-18",
+        "checked_at": "2026-12-21",
         "input": 4.0,
         "cache_read": 0.2,
         "cache_write": 5.0,
@@ -31,65 +57,319 @@
         "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes."
       }
     ],
-    "google/gemini-4-neon": [
+    "anthropic/claude-sonnet-5-5": [
       {
-        "effective_date": "2026-12-03",
-        "checked_at": "2026-12-18",
-        "input": 3.0,
-        "cache_read": 0.15,
-        "cache_write": 3.0,
-        "output": 15.0,
+        "effective_date": "2026-09-28",
+        "checked_at": "2026-12-21",
+        "input": 2.0,
+        "cache_read": 0.2,
+        "cache_write": 2.5,
+        "output": 10.0,
+        "tier": "standard_5m_cache",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes. Cache reads cost 0.1x input until 2026-10-07."
+      },
+      {
+        "effective_date": "2026-10-07",
+        "checked_at": "2026-12-21",
+        "input": 2.0,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "output": 10.0,
+        "tier": "standard_5m_cache",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "notes": "Standard API list prices; cache_write uses 5-minute TTL rate (1.25x input) because Claude transcripts do not split 5m vs 1h cache writes."
+      }
+    ],
+    "google/gemini-4-carbon": [
+      {
+        "effective_date": "2026-11-10",
+        "checked_at": "2026-12-21",
+        "input": 4.0,
+        "cache_read": 0.2,
+        "cache_write": 4.0,
+        "output": 20.0,
         "tier": "standard",
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
-        "notes": "Standard Gemini Developer API pricing (<=200k context); before 2027-01-12 context caching writes are billed at 1.0x standard input ($3.00/1M), output includes thinking tokens."
+        "source": "https://aistudio.google.com/docs/pricing",
+        "notes": "Standard Gemini Developer API paid-tier pricing; before 2027-01-12 context caching writes are billed at 1.0x standard input ($4.00/1M), output includes thinking tokens."
       },
       {
         "effective_date": "2027-01-12",
-        "checked_at": "2026-12-18",
-        "input": 3.0,
-        "cache_read": 0.15,
-        "cache_write": 3.75,
-        "output": 15.0,
+        "checked_at": "2026-12-21",
+        "input": 4.0,
+        "cache_read": 0.2,
+        "cache_write": 5.0,
+        "output": 20.0,
         "tier": "standard",
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
-        "notes": "Standard Gemini Developer API pricing (<=200k context); from 2027-01-12 context caching writes are billed at 1.25x standard input ($3.75/1M), output includes thinking tokens."
+        "source": "https://aistudio.google.com/docs/pricing",
+        "notes": "Standard Gemini Developer API paid-tier pricing; from 2027-01-12 context caching writes are billed at 1.25x standard input ($5.00/1M), output includes thinking tokens."
       }
     ],
-    "google/gemini-helium": [
+    "google/gemini-4-hydrogen": [
       {
-        "effective_date": "2026-12-18",
-        "checked_at": "2026-12-19",
+        "effective_date": "2026-11-12",
+        "checked_at": "2026-12-21",
         "input": 1.5,
         "cache_read": 0.075,
         "cache_write": 1.5,
         "output": 7.5,
         "tier": "standard",
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
-        "notes": "Standard Gemini Developer API paid-tier pricing from the 2026-12-18 GA release; before 2027-01-12 context caching writes are billed at 1.0x standard input ($1.50/1M), output includes thinking tokens."
+        "source": "https://aistudio.google.com/docs/pricing",
+        "notes": "Standard Gemini Developer API paid-tier pricing; before 2027-01-12 context caching writes are billed at 1.0x standard input ($1.50/1M), output includes thinking tokens."
       },
       {
         "effective_date": "2027-01-12",
-        "checked_at": "2026-12-19",
+        "checked_at": "2026-12-21",
         "input": 1.5,
         "cache_read": 0.075,
         "cache_write": 1.875,
         "output": 7.5,
         "tier": "standard",
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "source": "https://aistudio.google.com/docs/pricing",
+        "notes": "Standard Gemini Developer API paid-tier pricing; from 2027-01-12 context caching writes are billed at 1.25x standard input ($1.875/1M), output includes thinking tokens."
+      }
+    ],
+    "google/gemini-4-neon": [
+      {
+        "effective_date": "2026-12-03",
+        "checked_at": "2026-12-21",
+        "input": 3.0,
+        "cache_read": 0.15,
+        "cache_write": 3.0,
+        "output": 15.0,
+        "tier": "standard",
+        "source": "https://aistudio.google.com/docs/pricing",
+        "notes": "Standard Gemini Developer API pricing; before 2027-01-12 context caching writes are billed at 1.0x standard input ($3.00/1M), output includes thinking tokens."
+      },
+      {
+        "effective_date": "2027-01-12",
+        "checked_at": "2026-12-21",
+        "input": 3.0,
+        "cache_read": 0.15,
+        "cache_write": 3.75,
+        "output": 15.0,
+        "tier": "standard",
+        "source": "https://aistudio.google.com/docs/pricing",
+        "notes": "Standard Gemini Developer API pricing; from 2027-01-12 context caching writes are billed at 1.25x standard input ($3.75/1M), output includes thinking tokens."
+      }
+    ],
+    "google/gemini-helium": [
+      {
+        "effective_date": "2026-12-18",
+        "checked_at": "2026-12-21",
+        "input": 1.5,
+        "cache_read": 0.075,
+        "cache_write": 1.5,
+        "output": 7.5,
+        "tier": "standard",
+        "source": "https://aistudio.google.com/docs/pricing",
+        "notes": "Standard Gemini Developer API paid-tier pricing from the 2026-12-18 GA release; before 2027-01-12 context caching writes are billed at 1.0x standard input ($1.50/1M), output includes thinking tokens."
+      },
+      {
+        "effective_date": "2027-01-12",
+        "checked_at": "2026-12-21",
+        "input": 1.5,
+        "cache_read": 0.075,
+        "cache_write": 1.875,
+        "output": 7.5,
+        "tier": "standard",
+        "source": "https://aistudio.google.com/docs/pricing",
         "notes": "Standard Gemini Developer API paid-tier pricing; gemini-helium is listed among the Gemini 4 models, whose context caching writes are billed at 1.25x standard input ($1.875/1M) from 2027-01-12, output includes thinking tokens."
+      }
+    ],
+    "minimax/MiniMax-M3.1-Flash": [
+      {
+        "effective_date": "2026-10-19",
+        "checked_at": "2026-12-21",
+        "input": 0.15,
+        "cache_read": 0.015,
+        "cache_write": null,
+        "output": 0.6,
+        "tier": "standard",
+        "source": "https://platform.minimax.io/docs/pricing/overview",
+        "notes": "Standard MiniMax M3.1 Flash pay-as-you-go API pricing; automatic prompt caching has no separate published per-token cache_write rate (null)."
       }
     ],
     "minimax/MiniMax-M4": [
       {
         "effective_date": "2026-12-03",
-        "checked_at": "2026-12-18",
+        "checked_at": "2026-12-21",
         "input": 0.8,
         "cache_read": 0.05,
         "cache_write": null,
         "output": 3.1,
         "tier": "standard",
-        "source": "https://platform.minimax.io/docs/pricing/pay-as-you-go",
+        "source": "https://platform.minimax.io/docs/pricing/overview",
         "notes": "Standard MiniMax M4 pay-as-you-go API pricing; automatic prompt caching has no separate published per-token cache_write rate (null)."
+      }
+    ],
+    "minimax/MiniMax-M4-Highspeed": [
+      {
+        "effective_date": "2026-12-14",
+        "checked_at": "2026-12-21",
+        "input": 1.6,
+        "cache_read": 0.1,
+        "cache_write": null,
+        "output": 6.2,
+        "tier": "standard",
+        "source": "https://platform.minimax.io/docs/pricing/overview",
+        "notes": "Standard MiniMax M4 Highspeed pay-as-you-go API pricing; automatic prompt caching has no separate published per-token cache_write rate (null)."
+      }
+    ],
+    "openai/gpt-6-astra": [
+      {
+        "effective_date": "2026-09-03",
+        "checked_at": "2026-12-21",
+        "input": 10.0,
+        "cache_read": 1.0,
+        "cache_write": 12.5,
+        "output": 50.0,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "openai/gpt-6-luna": [
+      {
+        "effective_date": "2026-09-22",
+        "checked_at": "2026-12-21",
+        "input": 0.1,
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+        "output": 0.5,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "openai/gpt-6-sol": [
+      {
+        "effective_date": "2026-09-22",
+        "checked_at": "2026-12-21",
+        "input": 2.0,
+        "cache_read": 0.2,
+        "cache_write": 2.5,
+        "output": 10.0,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "openai/gpt-6.1-sol": [
+      {
+        "effective_date": "2026-09-29",
+        "checked_at": "2026-12-21",
+        "input": 2.0,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "output": 10.0,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "openai/gpt-6.1-terra": [
+      {
+        "effective_date": "2026-10-26",
+        "checked_at": "2026-12-21",
+        "input": 1.0,
+        "cache_read": 0.05,
+        "cache_write": 1.25,
+        "output": 5.0,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "openai/gpt-6.2-astra": [
+      {
+        "effective_date": "2026-11-17",
+        "checked_at": "2026-12-21",
+        "input": 8.0,
+        "cache_read": 0.4,
+        "cache_write": 10.0,
+        "output": 40.0,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "openai/gpt-6.2-sol": [
+      {
+        "effective_date": "2026-11-17",
+        "checked_at": "2026-12-21",
+        "input": 2.0,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "output": 10.0,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "openai/gpt-6.3-astra": [
+      {
+        "effective_date": "2026-12-11",
+        "checked_at": "2026-12-21",
+        "input": 8.0,
+        "cache_read": 0.4,
+        "cache_write": 10.0,
+        "output": 40.0,
+        "tier": "standard_30m_cache_up_to_272k",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "notes": "Standard processing list prices; cache_write uses the 30-minute retention rate (1.25x input). Rates for requests up to 272,000 input tokens; longer requests cost 2x for input and cache and 1.5x for output, which this entry does not apply."
+      }
+    ],
+    "zhipuai/glm-5.3": [
+      {
+        "effective_date": "2026-08-25",
+        "checked_at": "2026-12-21",
+        "input": 1.4,
+        "cache_read": 0.26,
+        "cache_write": null,
+        "output": 4.4,
+        "tier": "standard",
+        "source": "https://docs.z.ai/guides/overview/pricing",
+        "notes": "Standard Z.AI pay-as-you-go API pricing in USD; automatic caching has no published per-token cache_write rate (null)."
+      }
+    ],
+    "zhipuai/glm-5.3-flash": [
+      {
+        "effective_date": "2026-12-21",
+        "checked_at": "2026-12-21",
+        "input": 0.15,
+        "cache_read": 0.03,
+        "cache_write": null,
+        "output": 0.5,
+        "tier": "standard",
+        "source": "https://docs.z.ai/guides/overview/pricing",
+        "notes": "Standard Z.AI pay-as-you-go API pricing in USD; automatic caching has no published per-token cache_write rate (null). Effective from the day it was checked: the rates were lower at release."
+      }
+    ],
+    "zhipuai/glm-5.3-flashx": [
+      {
+        "effective_date": "2026-09-19",
+        "checked_at": "2026-12-21",
+        "input": 0.37,
+        "cache_read": 0.075,
+        "cache_write": null,
+        "output": 1.25,
+        "tier": "standard",
+        "source": "https://docs.z.ai/guides/overview/pricing",
+        "notes": "Standard Z.AI pay-as-you-go API pricing in USD; automatic caching has no published per-token cache_write rate (null)."
+      }
+    ],
+    "zhipuai/glm-5.4": [
+      {
+        "effective_date": "2026-12-02",
+        "checked_at": "2026-12-21",
+        "input": 1.4,
+        "cache_read": 0.26,
+        "cache_write": null,
+        "output": 4.4,
+        "tier": "standard",
+        "source": "https://docs.z.ai/guides/overview/pricing",
+        "notes": "Standard Z.AI pay-as-you-go API pricing in USD; automatic caching has no published per-token cache_write rate (null)."
       }
     ]
   }
