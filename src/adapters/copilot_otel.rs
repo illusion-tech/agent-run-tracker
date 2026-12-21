@@ -810,11 +810,8 @@ impl Parsed {
                     && invocation.conversation.as_deref() == conversation
             })
             .collect();
-        if let [only] = roots.as_slice() {
-            return Some(only);
-        }
-        if !roots.is_empty() {
-            return None;
+        if let [first, others @ ..] = roots.as_slice() {
+            return is_one_span(first, others).then_some(first);
         }
         let (parent_trace, _) = self.parent_line(trace)?;
         let parent_roots: Vec<&Invocation> = self
@@ -827,8 +824,8 @@ impl Parsed {
             })
             .collect();
         match parent_roots.as_slice() {
-            [only] => Some(only),
-            _ => None,
+            [first, others @ ..] => is_one_span(first, others).then_some(first),
+            [] => None,
         }
     }
 
@@ -1274,6 +1271,12 @@ impl<'p, 'r, F: Fn(&str) -> Option<&'r EventEnvelope>> PublishedSession<'p, F> {
 fn retired_key_scheme() -> String {
     "该 Copilot 会话以已停用的键 otel_response_id_v1 登记。已有记录仍可读取，但不再追加。请用新的 Copilot 会话和新的 Run 继续采集 (copilot_retired_key_scheme)"
         .into()
+}
+
+/// Whether the roots of a trace are one span, which a text can state twice when
+/// it consists of several files.
+fn is_one_span(first: &Invocation, others: &[&Invocation]) -> bool {
+    others.iter().all(|other| other.span == first.span)
 }
 
 fn event(run_id: &str, key: RecordKey, payload: EventPayload) -> EventEnvelope {
@@ -1947,6 +1950,14 @@ mod tests {
         );
         assert_eq!(parsed.diagnostics.calls[0].usage.input_tokens, Some(10));
         assert_eq!(parsed.diagnostics.content_attributes, 0);
+    }
+
+    #[test]
+    fn a_root_that_a_text_states_twice_is_one_root() {
+        let final_calls = |lines: &[&str]| parse(&lines.join("\n")).unwrap().has_final_calls();
+        assert!(final_calls(&[CHAT, INVOCATION, CHAT, INVOCATION]));
+        let other = INVOCATION.replace("span-root", "span-other");
+        assert!(!final_calls(&[CHAT, INVOCATION, &other]));
     }
 
     #[test]
