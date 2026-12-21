@@ -290,6 +290,11 @@ impl Lang {
         {
             return Some(msg!(self, "gh-no-push", repo = repo));
         }
+        if let Some(repo) = raw.strip_suffix(
+            " 是 fork，或 GitHub 没有说明它不是 fork：fork 分支的 PR 可以开在其他仓库，它的 PR 列表看不到，所以只在不是 fork 的仓库中更新已有分支",
+        ) {
+            return Some(msg!(self, "gh-fork-unchecked", repo = repo));
+        }
         if let Some((host, reason)) = raw.strip_prefix("--auto-merge 需要 ").and_then(|s| {
             s.split_once(
                 " 的 GraphQL API，它不可用，未推送任何内容；GitHub 只经 GraphQL 打开自动合并，请在能用 GraphQL 的环境中发布，或去掉 --auto-merge: ",
