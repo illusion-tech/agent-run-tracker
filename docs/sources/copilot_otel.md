@@ -96,8 +96,8 @@ does not count the subagent.
 A span is pending when it has no `endTime`, or when its trace leads to no
 verified root. Copilot exports a root span only when its invocation ends, so all
 calls of a running invocation are pending. A tool can also be pending
-[for the request it names](#request-of-a-tool). An import skips pending spans and
-writes the finished invocations of the same file.
+[for the request it names](#request-of-a-tool). An import skips pending spans
+and writes the finished invocations of the same file.
 
 A session that the Run does not hold yet needs a finished `chat` span. Without
 one the import fails with `copilot_no_final_chat`, also when some of its tools
@@ -169,8 +169,9 @@ hierarchy only and never links a tool to a request.
 ### Request of a tool
 
 A published tool call never changes, so a tool is written only when the request
-it names cannot be found any better later. For each `model_call` attribute, the
-first matching row decides.
+it names cannot be found any better later. The first matching row decides for
+each `model_call` attribute. If one of the two keeps the tool pending, it is
+pending.
 
 | The named request | The tool |
 | --- | --- |
@@ -178,13 +179,14 @@ first matching row decides.
 | A request of this session in the same Run | Is linked to it. Neither the file of that request nor the root of the tool has to be here |
 | A pending `chat` span of the file | Is pending until that span has ended |
 | Not found, and [an archive cannot be read now](#following-a-growing-file) | Is pending until the archive has been read |
-| Not found otherwise | Is written without `request_id` |
+| Not found otherwise | Is written without `request_id`, unless the other attribute leads to a request |
 
 A `span_id` is looked up in the trace of the tool. Both key schemes of a session
 are supported. When the two attributes lead to different requests, the import
-fails with `copilot_tool_request_conflict`, whether the file or the Run shows it.
-A tool call that was published without a request stays without one, also when the
-Run gets that request later.
+fails with `copilot_tool_request_conflict`, whether the file or the Run shows
+it. A tool call that was published without a request stays without one, also
+when its request turns up later in a file or in the Run. Every other change of a
+published tool call fails with `conflicting_record`.
 
 ### Status of a tool
 
@@ -303,10 +305,10 @@ rebuilt: deleting it never changes a published record.
   round.
 - **Missing request.** While such an archive cannot be read, a finished tool
   whose [request](#request-of-a-tool) is not found is held, whatever else of the
-  session is imported. Written without its request, it would conflict with the
-  archive once that is back. If the archive is lost for good, import the current
-  file with `art ingest copilot-otel`, which does not wait. Do so only then: if
-  the archive does come back, the watcher fails with `conflicting_record`.
+  session is imported. If the archive is lost for good, import the current file
+  with `art ingest copilot-otel`, which does not wait. Do so only then: a tool
+  that is written without its request does not get it when the archive comes
+  back.
 - **Late root.** When the new file names no session, the session comes from the
   archive with pending units. Several candidates fail with
   `copilot_ambiguous_session`, and none fails with `copilot_missing_chat`.

@@ -154,6 +154,7 @@ struct ToolExecution {
     /// text does not hold it as finished.
     known_span: Option<Request>,
     known_response: Option<Request>,
+    published: Published,
     started_at_ms: Option<i64>,
     ended_at_ms: Option<i64>,
     /// Whether the trace leads to a verified root in this text.
@@ -166,6 +167,15 @@ struct ToolExecution {
 
 /// The `request_id` of a request and its scope, which its tools take.
 type Request = (String, MetricScope);
+
+/// What the Run holds of a tool call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Published {
+    #[default]
+    No,
+    WithRequest,
+    WithoutRequest,
+}
 
 /// A parsed file whose raw identifiers remain private to the reader.
 #[derive(Clone, Debug, Default)]
@@ -373,18 +383,21 @@ impl Parsed {
     /// Decide for every tool whether an import can take it now, and with which
     /// request.
     ///
-    /// A published call never changes, so a tool is taken only once the
-    /// request it names cannot be found any better later. `published` looks a
-    /// record of the Run up by its `ingest_event_id`. `incomplete` states that
-    /// a part of the session cannot be read now and may come back. For each
-    /// name, in this order:
+    /// A published call never changes, so a tool is taken only once neither of
+    /// the names it states can be settled any better later. `published` looks
+    /// a record of the Run up by its `ingest_event_id`. `incomplete` states
+    /// that a part of the session cannot be read now and may come back. For
+    /// each name, in this order:
     ///
     /// 1. A finished call of this text is the request.
     /// 2. A request that the Run holds under this name is the request. Its
     ///    file need not be here, and neither does the root of the tool.
     /// 3. A call of this text that has not finished will be: the tool waits.
     /// 4. Otherwise the request is missing. The tool waits while the text is
-    ///    incomplete, and is taken without a request when it is not.
+    ///    incomplete, and is taken without this name when it is not.
+    ///
+    /// A call that is published without a request stays so and waits for
+    /// nothing. It is taken for the writer to compare the rest of it.
     pub fn settle_tools<'r>(
         &mut self,
         incomplete: bool,
@@ -409,30 +422,30 @@ impl Parsed {
                 .conversation
                 .as_deref()
                 .map(|session| PublishedSession::new(session, &published));
-            let (known_span, known_response) = known.map_or((None, None), |known| {
-                let by_span = span
-                    .filter(|_| span_here != Some(true))
-                    .and_then(|span| known.request_of_span(&tool.trace, span));
-                let by_response = response
-                    .filter(|_| response_here != Some(true))
-                    .and_then(|response| known.request_of_response(response));
-                let agree = match (&by_span, &by_response) {
-                    (Some(left), Some(right)) => left.0 == right.0,
-                    _ => true,
-                };
-                // A call that was published without a request stays so.
-                if agree && known.holds_unlinked(tool.tool_call_id.as_deref()) {
-                    (None, None)
-                } else {
-                    (by_span, by_response)
-                }
-            });
-            let waits = (span_here == Some(false) && known_span.is_none())
-                || (response_here == Some(false) && known_response.is_none());
+            let known_span = span
+                .filter(|_| span_here != Some(true))
+                .zip(known.as_ref())
+                .and_then(|(span, known)| known.request_of_span(&tool.trace, span));
+            let known_response = response
+                .filter(|_| response_here != Some(true))
+                .zip(known.as_ref())
+                .and_then(|(response, known)| known.request_of_response(response));
+            let open = |here: Option<bool>, known: &Option<Request>| match here {
+                Some(true) => false,
+                Some(false) => known.is_none(),
+                None => known.is_none() && incomplete,
+            };
+            let waits = (span.is_some() && open(span_here, &known_span))
+                || (response.is_some() && open(response_here, &known_response));
             let is_known = known_span.is_some() || known_response.is_some();
-            let is_here = span_here == Some(true) || response_here == Some(true);
-            let missing = (span.is_some() || response.is_some()) && !is_known && !is_here;
-            let taken = !waits && (is_known || (tool.verified && !(missing && incomplete)));
+            tool.published = known
+                .zip(tool.tool_call_id.as_deref())
+                .map_or(Published::No, |(known, id)| known.tool(id));
+            let taken = if tool.published == Published::WithoutRequest {
+                tool.verified
+            } else {
+                !waits && (tool.verified || is_known)
+            };
             tool.status = if taken {
                 tool.ended
             } else {
@@ -567,9 +580,9 @@ impl Parsed {
     }
 
     /// The byte offset of every line that a later import of this text still
-    /// needs, ascending: the pending calls and tools, the finished tools of a
-    /// text that is not importable yet, and the spans that verify the
-    /// invocation of each.
+    /// needs, ascending: the pending calls, the tools that are pending or that
+    /// a text without anything to import leaves, unless they are published,
+    /// and the spans that verify the invocation of each.
     ///
     /// Used to map each of them back to the generation that holds it when the
     /// parse input was a concatenation of several generations.
@@ -583,6 +596,7 @@ impl Parsed {
         let tools = self
             .tools
             .iter()
+            .filter(|tool| tool.published == Published::No)
             .filter(|tool| !importable || tool.status == TerminalStatus::Pending)
             .map(|tool| (tool.offset, tool.trace.as_str()));
         let mut out = BTreeSet::new();
@@ -1130,7 +1144,9 @@ impl Parsed {
                         .into(),
                 );
             }
-            let relation = from_response.or(from_span);
+            let relation = from_response
+                .or(from_span)
+                .filter(|_| tool.published != Published::WithoutRequest);
             let scope = if let Some((_, scope)) = relation {
                 *scope
             } else {
@@ -1221,23 +1237,23 @@ impl<'p, 'r, F: Fn(&str) -> Option<&'r EventEnvelope>> PublishedSession<'p, F> {
         self.record(CopilotRecord::Primary).is_some()
     }
 
-    /// Whether the tool call is published and names no request.
-    fn holds_unlinked(&self, tool_call_id: Option<&str>) -> bool {
-        let Some(key) =
-            tool_call_id.and_then(|id| CopilotToolKey::tool_call(&self.anchor, id).ok())
-        else {
-            return false;
+    fn tool(&self, tool_call_id: &str) -> Published {
+        let Ok(key) = CopilotToolKey::tool_call(&self.anchor, tool_call_id) else {
+            return Published::No;
         };
         let tool = CopilotRecord::Tool {
             tool: key.digest().as_str().to_owned(),
         };
-        matches!(
-            self.record(tool),
+        match self.record(tool) {
             Some(EventPayload::ToolCallCompleted {
-                request_id: None,
+                request_id: Some(_),
                 ..
-            })
-        )
+            }) => Published::WithRequest,
+            Some(EventPayload::ToolCallCompleted {
+                request_id: None, ..
+            }) => Published::WithoutRequest,
+            _ => Published::No,
+        }
     }
 
     /// A span ID is unique within its trace, so it names the call of the
@@ -1652,6 +1668,7 @@ fn parse_tool(
             .map(str::to_owned),
         known_span: None,
         known_response: None,
+        published: Published::No,
         started_at_ms: time_ms(record, "startTime"),
         ended_at_ms: time_ms(record, "endTime"),
         verified: false,
@@ -2313,6 +2330,37 @@ mod tests {
             refused.contains("(copilot_tool_request_conflict)"),
             "{refused}"
         );
+    }
+
+    /// A tool can be read again when the root of its invocation is gone. A
+    /// watcher keeps its line only while the call is not published.
+    #[test]
+    fn a_published_tool_without_its_root_needs_no_later_round() {
+        let raw = include_str!("../../tests/fixtures/copilot-cli-1.0.125/tool-otel.jsonl");
+        let lines = |spans: &[&str]| -> String {
+            let named = |line: &&str| {
+                spans
+                    .iter()
+                    .any(|span| line.contains(&format!(r#""spanId":"{span}""#)))
+            };
+            raw.split_inclusive('\n').filter(named).collect()
+        };
+        let first = lines(&[
+            "span-agent-fixture",
+            "span-tool-fixture",
+            "span-chat-two-fixture",
+        ]);
+        let published = parse(&first)
+            .unwrap()
+            .events("run_01kbg8m2q4r6t8v9x0z2b4d706", "producer")
+            .unwrap();
+        let mut parsed = parse(&lines(&["span-tool-fixture"])).unwrap();
+        assert_eq!(parsed.pending_offsets(), [0]);
+        parsed.settle_tools(false, |id| {
+            published.iter().find(|event| event.ingest_event_id == id)
+        });
+        assert_eq!(parsed.diagnostics.pending_tools, 1);
+        assert_eq!(parsed.pending_offsets(), Vec::<u64>::new());
     }
 
     #[test]

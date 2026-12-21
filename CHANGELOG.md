@@ -34,7 +34,7 @@ are described on their GitHub Release pages.
   two `model_call` attributes name different requests is refused with
   `copilot_tool_request_conflict` also when only the records of the Run show it.
   Published records do not change: a tool that was published without its request
-  stays so.
+  stays so, and no longer stops the import when the request turns up later.
 
 ## 0.9.1
 
