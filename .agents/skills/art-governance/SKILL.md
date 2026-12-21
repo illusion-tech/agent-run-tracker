@@ -79,6 +79,6 @@ Merging a new workspace version to `main` starts `.github/workflows/release.yml`
 3. **Pinned versions in text**: `README.md`, `README.zh-CN.md`, and `skills/agent-run-tracker/` (find them with `git grep -nF "<old version>"`).
 4. **Registries and prices**, when they are refreshed: follow `docs/registry.md`.
 
-Approving the release PR does not approve the release. After the workflow has run, check the release at the commit that landed on `main`: both crates on crates.io, the tag, the eight archives, `SHA256SUMS`, and the build provenance attestations. If publishing stopped halfway, resume the same workflow run on the same commit.
+Approving the release PR does not approve the release. After the workflow has run, check the release at the commit that landed on `main`: both crates on crates.io, the tag, the eight archives, `SHA256SUMS`, and the build provenance attestations. If publishing stopped halfway, resume the same workflow run on the same commit. crates.io never takes a version twice, so if that commit cannot be released as it is, fix the cause and release the next patch version of both crates.
 
 Only then move the pin in the data repository (`art-version.json`), in a PR of its own. Until then, do not publish records that only the new release can validate.

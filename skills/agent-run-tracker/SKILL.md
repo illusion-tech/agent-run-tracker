@@ -57,7 +57,7 @@ one line.
 
 ## Check or install the CLI
 
-This Skill targets `art 0.9.0`. Use the CLI and the Skill of the same release
+This Skill targets `art 0.9.1`. Use the CLI and the Skill of the same release
 or reviewed revision. With another version, check that `--help` of a command
 lists an option before you use it. Never start a Run to test an ID.
 
@@ -94,7 +94,7 @@ release workflow built from the release commit. GitHub attests each archive
 and the executable in it, which proves where a binary came from.
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.9.0
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.9.1
 ```
 
 This installs only the attached executable. It fails where there is none, such
@@ -118,7 +118,7 @@ cannot run, the match is not confirmed. A verified executable reports `source`
 From crates.io:
 
 ```sh
-cargo install agent-run-tracker --version 0.9.0 --locked
+cargo install agent-run-tracker --version 0.9.1 --locked
 art --version
 ```
 
