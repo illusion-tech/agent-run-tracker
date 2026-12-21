@@ -1,37 +1,49 @@
 # Codex Desktop native session JSONL
 
-For `openai/codex/desktop`, [locate the session](../locating.md) within
-an authorized `sessions` root. Verify the session ID independently of
-the thread ID. Keep the complete file for the bounded preview.
+`art ingest codex` reads `$log`: the native session file of Codex Desktop, for
+`openai/codex/desktop`. It is not the event log of Codex CLI, which has
+[its own page](codex_cli_jsonl.md).
 
-`art ingest codex` reads a Codex Desktop native session JSONL. Keep the
-whole file private. Select this Run by inclusive ordinal bounds. The prefix
-supplies context and the cumulative baseline.
+If `art ingest codex --help` does not list `--from-ordinal`, the build is older
+than `v0.3.0` and does not support this source. It can accept the file and
+import nothing, so update it first.
 
-A desktop session file need not match a CLI export. Releases before `v0.3.0`
-predate Codex Desktop support. Check `art ingest codex --help` for
-`--from-ordinal` before using it.
+[Locate the session](../locating.md) within an authorized `sessions` root.
+Verify the session ID on its own; it is not the thread ID. Keep the whole file,
+and keep it private: the records before this Run supply the context and the
+cumulative baseline.
 
-For Codex Desktop, save the first position of this Run and its last position.
-Keep adjacent ranges disjoint. Ordinals start at zero in an unnumbered file
-and count nonblank records. Never use a native session ID as an ART identifier.
+Set `$first` and `$last` to the first and the last position of this Run. Both
+ends are inclusive. A position is the `ordinal` of a record. In a file without
+ordinals, positions start at 0 and count nonblank records. The ranges of two
+Runs must not overlap. Never use the native session ID as an ART ID.
 
 ```sh
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
-Require `identity.source = codex_desktop_jsonl`. Compare
-`range.first_ordinal` and `range.last_ordinal` with the saved positions.
-The top-level ordinals describe the whole log. The engine version can
-come from `session_meta.payload.cli_version`. Check `gap_reasons` and
-`usage_summaries` separately from requests. After verifying ownership, import.
+| Field | Check |
+| --- | --- |
+| `identity.source` | Must be `codex_desktop_jsonl` |
+| `identity.harness_version` | Comes from `session_meta.payload.cli_version`, when it is consistent |
+| `range.first_ordinal`, `range.last_ordinal` | Must match the saved positions. The top-level ordinals describe the whole file. |
+| `usage_summaries` | Summaries of the cumulative usage, which are not requests |
+| `gap_reasons` | Known gaps of the selection |
+| `pending_tools`, `incomplete_tail` | Calls without an outcome, and a last line that is still being written |
 
 ```sh
 art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
-Repeat with the original prefix and lower bound to capture pending tools.
-Results after the upper bound can still complete selected calls. Recheck
-`pending_tools` and `incomplete_tail`. Use `--finalize` only on a stopped log.
-Record partial coverage when evidence is missing. Check that the dataset
-validator accepts unknown tool status before publishing.
+To collect pending calls, import the grown file again with the same lower bound.
+A result after the upper bound still completes a selected call. Add `--finalize`
+to both commands only when the log has stopped growing.
+
+On `ambiguous_usage_overlap`, the usage at a bound cannot be divided, or a
+record already counts it. Try again when the file holds later evidence, with
+bounds that contain the whole affected interval. Keep the ranges disjoint, and
+never import the same usage twice.
+
+When evidence is missing, end the Run as partial. It is not verified whether the
+cumulative usage of Codex counts a context compaction exactly once, so treat the
+totals of a range with a compaction as unverified.

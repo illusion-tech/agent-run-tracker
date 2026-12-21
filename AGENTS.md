@@ -1,9 +1,9 @@
 # Agent Instructions
 
-This repository uses a single source of truth for agent contributor guidance.
+Guidance for agents lives in two places, for two audiences:
 
-- **`.agents/skills/`** holds **repo-internal development skills** for contributors working on `agent-run-tracker` itself. Do not duplicate them into tool-specific copies.
-- **`skills/agent-run-tracker/`** holds the **portable end-user Skill** distributed alongside releases for consumers using `art` in other repositories.
+- **`.agents/skills/`**: internal skills for contributors who develop `agent-run-tracker` itself. Do not duplicate them into tool-specific copies.
+- **`skills/agent-run-tracker/`**: the portable Skill for users of `art` in other repositories, distributed with each release.
 
 ## Read First
 
@@ -15,8 +15,8 @@ This repository uses a single source of truth for agent contributor guidance.
 
 ## Repo-Internal Skills
 
-- `.agents/skills/art-governance/SKILL.md` — commit attribution, review thread replies, compatibility/i18n/user-skill synchronization, and local verification checks.
-- `.agents/skills/art-telemetry/SKILL.md` — optional dogfooded `art` telemetry for `agent-run-tracker` development (dataset `agent-run-tracker` on `illusion-tech/laneflow-agent-runs`).
+- `.agents/skills/art-governance/SKILL.md`: commits and attribution, pull requests and review replies, what to change together, local checks, and releases.
+- `.agents/skills/art-telemetry/SKILL.md`: optional `art` telemetry of our own development (dataset `agent-run-tracker` on `illusion-tech/laneflow-agent-runs`).
 
 ## Telemetry Opt-In Check
 

@@ -1,134 +1,152 @@
 # Claude Code session transcript
 
-For `anthropic/claude-code/desktop`, [locate the primary transcript](../locating.md)
-within an authorized `projects` root. Inspect subagent files and mixed-ID
-forks manually. For continuations choose the first new request after
-inherited history even when the new ID covers every record.
+`art ingest claude-code` reads `$log`, one file of a Claude Code session at a
+time. A session can have several files, each previewed and imported on its own.
+Files written by an engine older than 2.1.335 are refused.
 
-For `art ingest claude-code`, check these files under the authorized
-`~/.claude/projects/<project>/` directory. Preview and import each separately.
+## Find the files
 
-- `<session>.jsonl` holds the main transcript.
-- `<session>/subagents/agent-*.jsonl` holds individual subagents.
-- `<session>/subagents/model-calls/calls.jsonl.record` holds compactions
-  when present. The earliest observed engine is 2.1.340. Sessions compacted
-  only on 2.1.337 or earlier had no such file. Check for it explicitly.
+The files are in a project directory under `$CLAUDE_CONFIG_DIR/projects`, or
+under `~/.claude/projects` when that variable is not set:
 
-Before sharing compaction records, upgrade the data repository's readers
-and validator to a version that supports them. The same holds for the
-coverage proof (`transcript_coverage`) that every import of these files
-writes beside its records: an import that only leaves units pending still
-writes one and reports it in `events_written`, and importing the same
-file with other bounds writes another.
+| File | Holds |
+| --- | --- |
+| `<session>.jsonl` | The main transcript |
+| `<session>/subagents/agent-*.jsonl` | One subagent each |
+| `<session>/subagents/model-calls/calls.jsonl.record` | The compaction log, first observed on engine 2.1.340. Look for it explicitly |
 
-Choose either these files or OTel for a session. Keep inclusive millisecond
-bounds when a session spans Runs. Transcript totals stay lower bounds until
-the Run's coverage proofs pass every check: import the main transcript,
-every subagent file and the compaction log from where the harness wrote
-them, whole, with the same bounds, even when a file selects nothing, and
-import each again with the same bounds once nothing in it is pending. A
-copy of the main transcript cannot show that its session made no
-compaction call, and a copy that lacks part of a subagent's file proves
-nothing of that subagent. Import each file once per Run with one set of
-bounds; an overlap proves nothing more. Finalize a subagent file only
-after the subagent has handed its result back; a subagent still working
-past the Run's upper bound passes once its file is imported with the same
-bounds and the next Run imports the rest up to its final reply. A launch
-whose result is not written yet, or a resumed subagent whose latest
-launch has not ended, keeps the lower bound until the main transcript and
-the subagent file are imported again. `art report doctor` lists the
-checks a Run misses in `coverage_checks`.
+- For `anthropic/claude-code/desktop`,
+  [locate the main transcript](../locating.md) within an authorized `projects`
+  root. Lookup does not return the other files; look for them beside it. Check a
+  fork that names another session ID by hand.
+- Read the files where Claude Code wrote them. A copy or a backup of the main
+  transcript cannot show whether the session made a compaction call, so the Run
+  keeps lower bounds. Leave the compaction log in place until the Run is
+  finalized.
+- Import a session either from these files or from its
+  [OTel logs](claude_code_otlp.md), never from both.
 
-For a Claude Code session transcript, inspect without an execution ID. If
-the session served only this Run, no bounds are needed. If it also serves an
-earlier or a later Run, save this Run's bounds for each file. Adjacent Runs
-share one boundary: the earlier Run's `$end` is the later Run's `$start`
-minus one.
+Before you share the records, move the ART version that the data repository
+checks with to 0.9.0 or later. Validators before 0.8.0 reject compaction
+records, and those before 0.9.0 reject the coverage proofs
+(`transcript_coverage`) that every import writes.
 
-- `$start` is the start of the first request of this task, from the
-  transcript, the starting log boundary noted before `art run start`:
-  - the `timestamp` of the user prompt that began the task, when the task
-    has a prompt of its own;
-  - otherwise, such as when one prompt asks for several tasks with a Run
-    each, the start of the task's first request as verified in the
-    transcript. Use the `timestamp` of its `api-request`, or of the earliest
-    message record when it has none. For a compaction use the `sent`
-    record's `timestamp`. A shared prompt's time would select the earlier
-    task's requests too.
+## Set the bounds
 
-  That request often runs `art run start` itself, so it starts before
-  `started_at_ms`. Use `started_at_ms` only after confirming that ART
-  started before the task's first request.
+If the session served only this Run, use no bounds. If it also serves an earlier
+or a later Run, save this Run's `$start` and `$end`, in Unix milliseconds, and
+use them for every file. Both ends are inclusive. A request belongs to the Run
+whose range holds its start, whenever its reply and tool results are written.
 
-  When the task continues in a new session after the context ran out, the
-  new file begins with records carried over from the previous session,
-  which keep their original times. Import the previous session's file
-  with its own bounds, and the new file from the `timestamp` of the first
-  prompt the new file writes itself, never from the task's first prompt.
-- `$end` is the next Run's `$start` minus one, or when this Run's work in
-  the session stopped if no task follows yet.
+`$start` is the start of the first request of this task. Note it before
+`art run start`:
 
-A request belongs to the Run whose range holds its start, whenever its
-reply and tool results are written. A lower bound set too late drops the
-task's first requests without any pending count to show it, so stop if the
-task's first request cannot be told apart from the previous task's.
+- If the task has a prompt of its own, use the `timestamp` of that prompt.
+- Otherwise, such as when one prompt asks for several tasks with a Run each, use
+  the start of the task's first request, verified in the transcript: the
+  `timestamp` of its `api-request`, or of its earliest message record when it
+  has none. For a compaction call, use the `timestamp` of the `sent` record. The
+  time of a shared prompt would also select the requests of the earlier task.
+- If the task continues in a new session after the context ran out, the new file
+  begins with records carried over from the previous session, which keep their
+  original times. Import the previous session's file with its own bounds. Import
+  the new file from the `timestamp` of the first prompt that it writes itself.
+
+The first request often runs `art run start` itself, so it starts before
+`started_at_ms`. Use `started_at_ms` only after you confirm that ART started
+before the first request. A lower bound that is too late drops requests without
+any pending count to show it, so stop if you cannot tell the first request from
+the previous task's.
+
+`$end` is the next Run's `$start` minus one. If no task follows yet, use the
+time at which this Run's work in the session stops, never the moment of the
+import: requests after the bound are left out, and no pending count shows them.
+
+## Preview and import
 
 ```sh
 art --json ingest inspect claude-code --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
-Compare the preview's first and last request times with the selected
-starts. The engine version comes from the selected requests' records.
-Omit it at Run start when the records disagree or supply no version.
-
-A growing Claude Code transcript publishes its last message and open tools
-only with `--finalize`; add it to both commands only after the session has
-stopped writing to the file.
+Compare `range.first_request_at_ms` and `range.last_request_at_ms` with the
+starts you selected. The engine version comes from the records of the selected
+requests; if they disagree or name none, omit `--harness-version` at the start
+of the Run.
 
 ```sh
 art --json ingest claude-code --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
-Repeat both commands with `$log` set to each authorized subagent file and
-the compaction log when present. A compaction belongs to the range holding
-its `sent` time even if `came` arrives later. A lone `sent` stays pending
-even with `--finalize`. Repeat the same bounds once `came` arrives. For an
-ended Run add `--run "$run"` to target that Run. Replaying a file or its
-copy adds no duplicate requests. Import the main transcript from where the
-harness wrote it, its own `<session>.jsonl` under
-`$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`: only there can its
-coverage proof state that the session made no compaction call. A copy,
-even in a directory of the same name, or a backup beside it, cannot. Leave
-the session's compaction log where the harness wrote it until the Run is
-finalized: a log that was moved, replaced or emptied tells nothing. If it
-was gone at `art run finalize` and `coverage_checks` lists
-`compaction_unproven`, put it back, then import the main transcript and
-the log with `--run "$run"`, the same `--since-ms` and the cutoff of
-`art run defer` as `--until-ms`.
+1. Import the main transcript, then set `$log` to each subagent file and to the
+   compaction log and repeat both commands with the same bounds, even when a
+   file selects nothing. Without bounds, drop both options from both commands.
+2. Import each file with one set of bounds per Run. An overlapping range adds
+   nothing.
+3. For a Run that has ended, add `--run "$run"` to the import, and
+   `--year-month "$month"` when its month is not the current one.
+4. Add `--finalize` to both commands only after the session has stopped writing
+   the file, and for a subagent file only after the subagent has handed its
+   result back.
 
-Without bounds, drop both options from both commands.
+Repeating an import adds no duplicate requests. It can still add to
+`events_written`: an import with other bounds, or of a file that has grown, can
+write a new coverage proof even when it publishes nothing else.
 
-Each Claude Code preview and import reports `pending_requests` and
-`pending_tools`: requests in the range whose reply is not complete, and
-tools without a result yet or whose request is not yet published, even when
-the result is written. An attempt that got no response is complete and does
-not count once Claude Code has written the next request of the session,
-whatever that one sends; releases up to `v0.5.1` require that it sends the
-same request again, and count the attempt until `--finalize` otherwise. A
-count speaks only for that file and range. Keep the last count of every file
-and range imported into this Run, and import the same file with the same
-bounds again after the pending records are written.
-When [ending the run](../ingestion.md#finish-once), declare complete
-coverage only if every file and range has reported zero since its last
-nonzero count. If any still reports pending records, for example because the
-session has moved on to the next task before a reply was written, end the
-run with the `missing_response_records` gap shown there and collect the
-range later. When the only pending records are the request that runs the
-import in this session, every such report shows `pending_tail_only: true`:
-end with `uncollected_tail` instead, as shown there, or defer the end with
-`art run defer` and close it after the session with `art run finalize`; import
-every subagent file and the compaction log into the Run before deferring, since
-`finalize` reads again only the ranges imported before. Set `--until-ms` to
-when the Run's work stops, never to the moment of the import: a bound before
-the import leaves out the requests after it with no pending count to show
-it.
+## Follow up on pending records
+
+Preview and import report what the range selects but cannot publish yet:
+
+- `pending_requests` counts requests whose reply is not complete. An attempt
+  that got no response stays pending until Claude Code writes the next request
+  of the same agent.
+- `pending_tools` counts tools without a result, or whose request is not
+  published yet.
+- A compaction call belongs to the range that holds its `sent` record and stays
+  pending until its `came` record is written, even with `--finalize`.
+
+A count speaks only for its file and range. Keep the last count of every file
+and range imported into this Run, and import the same file with the same bounds
+again once the pending records are written.
+
+To [end the Run](../ingestion.md#finish-once), use the last counts:
+
+- Every file and range reports zero: declare complete coverage.
+- The only pending records are the request that runs the import in this session,
+  so every such count shows `pending_tail_only: true`: end with
+  `uncollected_tail`, or [defer the end](../ingestion.md#defer-the-end) and
+  close it with `art run finalize` after the session. Import every subagent file
+  and the compaction log before you defer, because `finalize` reads again only
+  the ranges that were imported.
+- Anything else is pending, for example because the session moved on to the next
+  task before a reply was written: end with `missing_response_records` and
+  collect the range later.
+
+## Reach exact totals
+
+The totals of a transcript Run are lower bounds until ART can prove from the
+imports that the Run holds every request of the agent, its subagents and its
+compactions. To get there, import the main transcript, every subagent file and
+the compaction log, each whole, from where Claude Code wrote it and with the
+same bounds, and import each again with these bounds until nothing in it is
+pending. The proof also needs an engine that ART has verified: `-p` from
+2.1.352, or Desktop and the interactive CLI from 2.1.353.
+
+If a Run keeps lower bounds, `art --json report doctor` lists the reasons in
+`coverage_checks`:
+
+| Check | Action |
+| --- | --- |
+| `coverage_proof_missing`, `requests_unproven` | Import the main transcript and the other files again into the Run, with its bounds |
+| `selection_pending` | Import the file again with the same bounds once its pending records are written |
+| `subagent_unproven` | Import the whole file of each launched subagent after it handed its result back, and the main transcript again once it holds the result of the launch. If the subagent works on past `$end`, import its file with this Run's bounds; the check passes once the next Run has imported the rest up to the final reply |
+| `compaction_unproven` | Import the main transcript from where Claude Code wrote it, and the compaction log, with the same bounds |
+| `compaction_unmatched` | Import the compaction log with the bounds of the Run in which the call was sent |
+| `unanswered_attempt`, `engine_unverified` | None. The Run keeps its lower bounds |
+
+A Run also keeps them when a subagent was launched in the background or when
+part of a subagent's file is lost.
+
+If the compaction log was gone at `art run finalize` and the check is
+`compaction_unproven`, put the log back. Then import the main transcript and the
+log with `--run "$run"`, the same `--since-ms` and the cutoff of `art run defer`
+as `--until-ms`.

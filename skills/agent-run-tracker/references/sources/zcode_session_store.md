@@ -1,28 +1,36 @@
 # ZCode session store
 
-`art ingest zcode` reads a ZCode session store (`<data-dir>/db/db.sqlite`),
-opened read-only. Select this Run by inclusive millisecond bounds on the
-start of each turn. A turn that is still open publishes nothing until the
-engine ends it, so the totals of the Run stay lower bounds.
+`art ingest zcode` reads `$store`: the SQLite database in which ZCode keeps
+every session of the user, `<data-dir>/db/db.sqlite`. It opens the file
+read-only. Keep the file private.
 
-For ZCode, the source is the session store itself: one SQLite database
-that holds every session of the user, so keep the file private.
-`--source-anchor` names the session to import and is required; only its
-digest is published. Save the start time of the prompt that began this
-Run's first and last turn. The bounds select whole turns by that start,
-both inclusive, and a request with no turn is selected by its own start.
-A turn that is still open is counted in `open_turns` and publishes nothing
-until the engine ends it, so import the same range again later; add
-`--finalize` to both commands only after the session has ended.
+Set `$session` to the ID of the session to import. It is required, and only its
+digest is published. Set `$start` and `$end` to the times, in Unix milliseconds,
+of the prompts that began the first and the last turn of this Run. Both ends are
+inclusive. The bounds select whole turns by that time, and a request without a
+turn by its own start.
 
 ```sh
 art --json ingest inspect zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
 
-Check `range.first_turn_at_ms` and `range.last_turn_at_ms` against the
-verified turn starts. The engine evidence comes from the selected
-session's `session.version`.
+| Field | Check |
+| --- | --- |
+| `range.first_turn_at_ms`, `range.last_turn_at_ms` | Must match the verified starts of the turns |
+| `open_turns`, `pending_tools` | Turns that have not ended, and calls without a final result |
+| `question_wait_ms` | The waits for a person's answer. A value can include a wait for a free execution slot, so check it before you declare it with `art run end --known-wait-ms`. |
+| `unreconciled_turns` | Turns whose rows differ from the engine's own total. This changes no record. |
 
 ```sh
 art --json ingest zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
+
+An open turn is not published. Import the same range again after it has ended.
+Add `--finalize` to both commands only after the session has ended.
+
+A subagent is a session of its own. Import it into its own Run, started with
+`art run start --parent`.
+
+The totals of a Run are always lower bounds, because the store does not prove
+that it holds every request. ART adds the coverage gap
+`transcript_unrecorded_calls` itself.

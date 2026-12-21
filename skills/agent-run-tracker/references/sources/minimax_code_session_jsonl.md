@@ -1,41 +1,41 @@
 # MiniMax Code session log
 
-For `minimax/minimax-code/desktop`, [locate the session](../locating.md)
-only within the authorized `v2/sessions` root. One sibling manifest must
-confirm the ID. A missing or broken manifest requires manual verification.
+`art ingest mcode` reads `$log`: the log of one MiniMax Code session,
+`<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<session>/messages.jsonl`.
 
-`art ingest mcode` reads a MiniMax Code session log
-(`<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<session>/messages.jsonl`). Select
-this Run by inclusive millisecond bounds on the creation time of each
-request. The log holds the replies of one session only, so the totals of the
-process stay lower bounds.
+For `minimax/minimax-code/desktop`, [locate the session](../locating.md) only
+within the authorized `v2/sessions` root. The sibling `manifest.json` must
+confirm the session ID; if it is missing or broken, verify the session by hand.
+With `--source-anchor`, ART also checks an ID against the manifest. It does not
+publish the ID.
 
-For MiniMax Code, save the creation time (`message.timestamp`) of this Run's
-first and last request from the session log. The bounds select requests by
-that creation time, both inclusive, and the tool calls a selected request
-announced follow it. Every record is keyed by the upstream ID that survives a
-rewrite of the history — a request by its `responseId`, a tool by its
-`toolCallId` — so a log that grows, is rebuilt by compaction or is inherited
-by a fork keeps the identity of the records already imported.
+Set `$start` and `$end` to the creation times, `message.timestamp`, of the first
+and the last request of this Run. Both ends are inclusive. The tool calls that a
+request announced follow it, even when their results are later.
 
 ```sh
 art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
-Require `identity.source` to be `minimax_code_session_jsonl`. Check
-`range.first_request_at_ms` and `range.last_request_at_ms` against the
-verified task boundary. A later tool result follows its request.
-`identity.observed_models` can show `MiniMax-M4` resolving to
-`minimax/MiniMax-M4`. The API protocol says nothing about the model or
-engine version. Leave `--harness-version` out when evidence is missing.
-
-Check the adjacent `manifest.json` for the session ID when available.
-ART checks an explicit anchor against that ID and keeps it private.
-Recheck `incomplete_tail` after the next complete line. Each preview
-and import reports `pending_tools` for calls
-that were announced but have no result yet. While the session grows, leave
-them deferred; add `--finalize` to both commands only after it has ended.
+| Field | Check |
+| --- | --- |
+| `identity.source` | Must be `minimax_code_session_jsonl` |
+| `identity.observed_models` | `MiniMax-M4`, for example, resolves to `minimax/MiniMax-M4` |
+| `identity.harness_version` | Always null, because the log does not name the engine version. Leave out `--harness-version` at `art run start` without other evidence. |
+| `range.first_request_at_ms`, `range.last_request_at_ms` | Must match the verified boundary of the task |
+| `pending_tools` | Calls without a result, which are not published |
+| `incomplete_tail` | `true` while the last line is being written. Preview again when it is complete. |
 
 ```sh
 art --json ingest mcode --file "$log" --since-ms "$start" --until-ms "$end"
 ```
+
+Import the same range again when pending calls have ended. Add `--finalize` to
+both commands only after the session has ended.
+
+An import can be repeated safely. A log that grows, is rebuilt by a compaction
+or is inherited by a fork keeps the identity of its records.
+
+The totals of a Run are always lower bounds, because the log does not hold every
+call of the process. ART adds the coverage gap `transcript_unrecorded_calls`
+itself.

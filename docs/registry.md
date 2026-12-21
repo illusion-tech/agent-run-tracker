@@ -1,21 +1,27 @@
 # Harness and Model Registries
 
-ART carries two registries of canonical IDs: one of harnesses and one of
-models. They are the one source of these IDs for `art` and for every project
-that checks them, such as LaneFlow's `Harness` / `Model` commit trailers. No
-consumer keeps a registry or registrations of its own.
+ART carries two registries of canonical IDs, one of harnesses and one of
+models, and a list of public reference prices for the models. They are the one
+source of this data for `art` and for every project that checks IDs, such as
+LaneFlow's `Harness` / `Model` commit trailers. No consumer keeps a registry or
+registrations of its own.
 
 An ID that a person or an agent declares is never free text: it must be
 registered, exactly as the registry spells it. A case variant, a display name,
-an alias or a hint is never accepted in its place, and a check never rewrites
-a value; it can only point to candidates that the declarer must verify.
+an alias or a hint is never accepted in its place. A check never rewrites a
+value; it can only point to candidates that the declarer must verify.
 
-The registries are `registry/data/harness-registry.json` and
-`registry/data/model-registry.json`, in the `agent-run-registry` crate of
-this repository. They are versioned with ART, embedded in the build and read
-without network access, so every check of one release sees the same data. A
-registration reaches a consumer through the next ART release that the
-consumer adopts.
+The data belongs to the `agent-run-registry` crate of this repository:
+
+| File in `registry/data/` | Content |
+| --- | --- |
+| `harness-registry.json` | [Harness IDs](#2-harness-registry) and hints |
+| `model-registry.json` | [Model IDs](#3-model-registry) and aliases |
+| `pricelist.json` | [Public reference prices](#4-public-reference-pricelist-pricelistjson) |
+
+The files are versioned with ART, embedded in the build and read without network
+access, so every check of one release sees the same data. A registration or a
+price reaches a consumer through the next ART release that the consumer adopts.
 
 ## 1. Where IDs Are Checked
 
@@ -37,22 +43,23 @@ art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
 art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
 ```
 
-The first example finds a harness hint and a model short name. Check the
-actual session before using the exact spellings in the second example.
-Both commands accept either option alone. Neither needs a worktree, ART
-configuration, a data repository or a network connection. Compare
-`registry_version` with the release pinned by the consuming project.
+`lookup` finds candidates, here from a harness hint and a model short name.
+`check` accepts only exact IDs. Verify the actual session before you use a
+candidate. Both commands accept either option alone, and neither needs a
+worktree, ART configuration, a data repository or a network connection. Compare
+`registry_version` with the release that the consuming project pins.
 
-Harness lookup also returns `harness.adapters`. Each key is a candidate
-ID and each value lists the readers shipped for that entry point, possibly
-none. This hint comes from the CLI's [capability query](cli-design.md#log-ingestion-art-ingest).
-It never affects registration or probes the local machine.
+- Only the match `exact` is valid for a declaration.
+- `lookup` reports all strict suggestions in ID order. Where an alias also
+  matches a short name, the reason is `alias` and both sets of IDs are included.
+- Without suggestions, `lookup` can search a fragment of an ID or of a harness
+  display name. A fragment of a family name never selects a model.
+- For harnesses, `harness.adapters` lists the readers that this build ships for
+  each candidate ID, possibly none. It comes from the
+  [capability query](cli-design.md#log-ingestion-art-ingest). It neither affects
+  registration nor probes the local machine.
 
-Only `exact` is valid for a declaration. Lookup reports all strict
-suggestions in ID order. Where an alias also matches a short name, the
-reason is `alias` and both sets of IDs are included. Without suggestions,
-lookup can search a fragment of an ID or harness display name. A fragment
-of a family name never selects a model. See the [CLI output](cli-design.md#registry).
+See the [CLI output](cli-design.md#registry).
 
 ## 2. Harness Registry
 
@@ -191,33 +198,62 @@ Data source: [models.dev](https://github.com/anomalyco/models.dev) (MIT).
 
 ## 4. Public Reference Pricelist (`pricelist.json`)
 
-The bundled pricelist in `registry/data/pricelist.json` provides public API
-reference unit prices (`USD` per 1M tokens) as an ecosystem-wide single source of
-truth alongside the harness and model registries.
+The pricelist holds the public API list prices of models, in USD per 1M tokens.
+Reports use it to estimate the cost of requests whose log states none
+(`cost_basis = pricelist_recomputed`). The estimate is a common reference, not a
+bill: subscription use is never charged at these rates.
 
 ### 4.1 Schema and Semantics
 
-- Top-level fields (`deny_unknown_fields`): `schema_version` (`1`),
-  `pricelist_version` (unique version identifier string, e.g. `2026-12-18`),
-  `currency` (`"USD"`), `unit` (`"per_1m_tokens"`), `note`, and a non-empty
-  `models` map.
-- Keys in `models` must be registered canonical model IDs from `ModelRegistry`.
-  Tool-specific prefixes, aliases, and effort suffixes (`gemini-4-neon-medium`)
-  are resolved beforehand via `model::canonical`.
-- Each model maps to a non-empty array of dated entries with strictly increasing
-  UTC `effective_date` (`YYYY-MM-DD`) values:
-  `input`, `cache_read`, `cache_write`, `output` (`Option<f64>`), `tier`,
-  `source` (`https://...` with valid host), `checked_at` (`YYYY-MM-DD`), and
-  optional `notes`.
-- **Free vs unknown (`0.0` vs `null`)**: `0.0` explicitly records a category that
-  is published as free (`$0.00 / 1M`), whereas `null` records an unknown or
-  unpublished per-token rate and never acts as `0.0` when pricing non-zero usage.
+The top level holds `schema_version` (`1`), `pricelist_version` (a unique
+identifier, by convention the date of the update, such as `2026-12-21`),
+`currency` (`"USD"`), `unit` (`"per_1m_tokens"`), `note` and a non-empty `models`
+map. Unknown fields are errors.
+
+Each key of `models` is a registered canonical model ID. ART resolves tool
+prefixes, aliases and effort suffixes, such as `gemini-4-neon-medium`, before it
+looks up a price. Each value is a non-empty list of dated entries:
+
+| Field | Meaning |
+| --- | --- |
+| `effective_date` | First UTC day (`YYYY-MM-DD`) of the price. Dates strictly increase within a model. |
+| `input`, `cache_read`, `cache_write`, `output` | USD per 1M tokens, or `null`. `input` is the rate of uncached input, and `output` includes reasoning tokens. |
+| `tier` | Label of the public rate that the entry uses, such as `standard`. |
+| `source` | HTTPS address of the vendor's price page. |
+| `checked_at` | Day on which the entry was last compared with its source. |
+| `notes` | Optional. The assumptions behind the entry. |
+
+- **Free or unknown.** `0.0` records a category that the vendor publishes as
+  free. `null` records a rate that is unknown or unpublished, and never counts as
+  zero for nonzero usage.
+- **One rate per category.** An entry has no conditions. Where a vendor charges
+  by prompt length, processing speed or cache lifetime, the entry holds the
+  standard rate for short prompts and the shortest listed cache lifetime. `tier`
+  and `notes` name what is left out, so the estimate of a long prompt can be too
+  low.
+- **No guess before the first date.** A request older than the first entry of its
+  model has no price.
 
 ### 4.2 Consumers and Lookup
 
-Call `agent_run_registry::pricelist()` (`PricelistRegistry::lookup(model, date)`
-or `PricelistRegistry::timeline(model)`), or inspect interactively via
-`art registry pricelist [--model <MODEL>] [--date <YYYY-MM-DD>]`.
+In Rust, call `agent_run_registry::pricelist()`, then `lookup(model, date)` for
+the entry in effect on a day or `timeline(model)` for all entries. On the command
+line, use `art registry pricelist [--model <MODEL>] [--date <YYYY-MM-DD>]`.
+
+### 4.3 Adding or Updating Prices
+
+1. Read the price on the vendor's own page. Use the vendor's API price, not the
+   price of a reseller, and compare it with the first-party provider in the
+   models.dev catalog.
+2. For a new model, set `effective_date` to the first day for which a dated source
+   shows this price: the vendor's changelog or, failing that, the commit that
+   added the price to models.dev. Without such a source, use the day you checked.
+3. For a changed price, append an entry with its own `effective_date`. Never edit
+   the price of an earlier entry unless it was wrong, because that changes the
+   estimates of past requests.
+4. For an unchanged price, update `checked_at`, and `source` if the page moved.
+5. Set `pricelist_version`, run `cargo test --locked -p agent-run-registry` and
+   open a pull request.
 
 ## 5. Integrity
 
@@ -231,17 +267,17 @@ Loading a registry fails, and so does every check that needs it, when:
 - a local model registration has no source;
 - a hint or an alias is malformed, duplicated, collides with a registered ID
   or names an unregistered one;
-- the pricelist has an invalid `schema_version`/`currency`/`unit`, empty
-  `models`, an unregistered model key, invalid/non-increasing `effective_date`,
-  invalid `checked_at`, negative/non-finite unit price, or malformed
-  `tier`/`source` (including hostless HTTPS URLs).
+- the pricelist has another `schema_version`, `currency` or `unit`, no models, an
+  unregistered or repeated model, an `effective_date` that is invalid or does not
+  increase, an invalid `checked_at`, a price that is negative or not finite, or a
+  malformed `tier` or `source`, such as an HTTPS address without a host.
 
 The registry tests load all bundled registries, so a pull request that breaks
 one fails before release. A consumer that cannot load a registry fails closed.
 
 ## 6. Releases and Consumers
 
-A registry change ships in an ART release, versioned with `art`; a change
-of the registries alone can be a patch release. A consumer pins the release
-it uses, so its local checks and its CI see the same registries. A new ID
-is usable once the consumer adopts a release that holds it.
+A registry or price change ships in an ART release, versioned with `art`. A
+change of this data alone can be a patch release. A consumer pins the release it
+uses, so its local checks and its CI see the same data. A new ID is usable once
+the consumer adopts a release that holds it.
