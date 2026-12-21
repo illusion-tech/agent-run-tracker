@@ -2,6 +2,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use agent_run_tracker::adapters::copilot_otel;
+use agent_run_tracker::copilot::KeyScheme;
 use serde_json::{Value, json};
 
 use super::{declare_datasets, init_empty_repo, run_art, temp_dir};
@@ -2122,18 +2124,22 @@ impl Watched {
 
     /// A tool that names the chat of its trace in each attribute of `by`.
     fn linked_tool(trace: &str, by: &[&str]) -> String {
+        let named = |name: &str| by.contains(&name).then_some(trace);
+        Self::tool_naming(trace, named("span_id"), named("response_id"))
+    }
+
+    /// A tool that names the span of one chat and the response of another.
+    fn tool_naming(trace: &str, span: Option<&str>, response: Option<&str>) -> String {
         let mut call = json!({
             "gen_ai.tool.call.id": format!("linked-call-{trace}"),
             "gen_ai.tool.name": format!("tool-{trace}"),
             "process.exit.code": 0,
         });
-        for name in by {
-            let chat = match *name {
-                "span_id" => format!("chat-{trace}"),
-                "response_id" => format!("call-{trace}"),
-                other => panic!("unknown attribute {other}"),
-            };
-            call[format!("github.copilot.model_call.{name}")] = json!(chat);
+        if let Some(chat) = span {
+            call["github.copilot.model_call.span_id"] = json!(format!("chat-{chat}"));
+        }
+        if let Some(chat) = response {
+            call["github.copilot.model_call.response_id"] = json!(format!("call-{chat}"));
         }
         Self::span(trace, "linked", "execute_tool", call)
     }
@@ -2143,8 +2149,8 @@ impl Watched {
         self.source.with_file_name(format!("otel.{number}.jsonl"))
     }
 
-    /// Import the file with `command`, which must succeed whatever it finds.
-    fn import(&self, command: &[&str]) {
+    /// Run `command` on the file.
+    fn run(&self, command: &[&str]) -> std::process::Output {
         let target = [
             "--file",
             self.source.to_str().unwrap(),
@@ -2155,7 +2161,12 @@ impl Watched {
         ];
         let global = ["--json", "--data-repo", "data", "--repo", "demo"];
         let args = [&global, command, &target].concat();
-        let out = run_art(&self.root, &self.root.join("config.json"), &args);
+        run_art(&self.root, &self.root.join("config.json"), &args)
+    }
+
+    /// Import the file with `command`, which must succeed whatever it finds.
+    fn import(&self, command: &[&str]) {
+        let out = self.run(command);
         assert!(out.status.success(), "{out:?}");
     }
 
@@ -2164,13 +2175,29 @@ impl Watched {
         self.import(&["copilot", "watch", "--once"]);
     }
 
+    fn run_file(&self) -> PathBuf {
+        self.root
+            .join("data/data/v1/repos/demo/runs/2026-12")
+            .join(format!("{}.jsonl", Self::RUN))
+    }
+
+    /// Publish `text` in a session that is registered with `scheme`.
+    fn publish(&self, text: &str, scheme: KeyScheme) {
+        let events = copilot_otel::parse(text)
+            .unwrap()
+            .events_with_key_scheme(Self::RUN, "producer", Some(scheme))
+            .unwrap();
+        let lines: String = events
+            .iter()
+            .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
+            .collect();
+        fs::create_dir_all(self.run_file().parent().unwrap()).unwrap();
+        fs::write(self.run_file(), lines).unwrap();
+    }
+
     /// The published records of one type.
     fn records(&self, event: &str) -> Vec<Value> {
-        let file = self
-            .root
-            .join("data/data/v1/repos/demo/runs/2026-12")
-            .join(format!("{}.jsonl", Self::RUN));
-        fs::read_to_string(file)
+        fs::read_to_string(self.run_file())
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -2433,4 +2460,134 @@ fn copilot_watcher_keeps_the_request_of_a_tool_after_its_archive_is_done() {
         assert_eq!(watched.links(), links, "{by:?}");
         assert_eq!(watched.kept(), (Vec::new(), second.len() as u64), "{by:?}");
     }
+}
+
+const SCHEMES: [KeyScheme; 2] = [KeyScheme::OtelTraceSpanV1, KeyScheme::OtelResponseIdV1];
+
+/// The request a tool names can be in the Run already when the tool is first
+/// read, and its file is gone. The Run holds the link then, not another
+/// request that happens to finish.
+#[test]
+fn copilot_watcher_links_a_tool_first_read_after_its_request_was_imported() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let links = [("tool-a".to_owned(), Some("model-a".to_owned()))];
+    let other = [chat("b"), agent("b")].concat();
+    let cases: [(&[&str], String, usize); 4] = [
+        // The tool is exported after the root of its invocation.
+        (&["span_id"], String::new(), 1),
+        (&["response_id"], other.clone(), 2),
+        // The new file holds the root as well.
+        (&["response_id"], agent("a"), 1),
+        (&["span_id", "response_id"], [agent("a"), other].concat(), 2),
+    ];
+    for scheme in SCHEMES {
+        for (index, (by, rest, requests)) in cases.iter().enumerate() {
+            let name = format!("watch-tool-link-late-{scheme:?}-{index}");
+            let watched = Watched::new(&name);
+            watched.publish(&[chat("a"), agent("a")].concat(), scheme);
+            fs::write(&watched.source, [tool("a", by), rest.clone()].concat()).unwrap();
+            for _ in 0..2 {
+                watched.poll();
+                assert_eq!(watched.published(), (*requests, 1), "{name}");
+                assert_eq!(watched.links(), links, "{name}");
+                assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
+            }
+        }
+    }
+}
+
+/// A session that the Run holds already takes a tool without a request beside
+/// it, whether the tool names none or one that is in no file.
+#[test]
+fn a_copilot_tool_of_a_published_session_needs_no_request_beside_it() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    for command in [
+        &["copilot", "watch", "--once"][..],
+        &["ingest", "copilot-otel"],
+    ] {
+        let watched = Watched::new(&format!("watch-tool-alone-{}", command[0]));
+        watched.publish(&[chat("a"), agent("a")].concat(), SCHEMES[0]);
+        let lost = Watched::linked_tool("b", &["span_id"]);
+        fs::write(
+            &watched.source,
+            [Watched::tool("b"), lost, agent("b")].concat(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            watched.import(command);
+            assert_eq!(watched.published(), (1, 2), "{command:?}");
+            let links = [("powershell".to_owned(), None), ("tool-b".to_owned(), None)];
+            assert_eq!(watched.links(), links, "{command:?}");
+        }
+    }
+}
+
+/// A request that is in the file and has not ended will have a record. The
+/// tool that names it waits, whatever else has finished.
+#[test]
+fn a_copilot_tool_waits_for_a_request_of_its_file_that_has_not_ended() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let running = chat("a").replace(r#""endTime":[101,0],"#, "");
+    assert_ne!(running, chat("a"));
+    for by in [&["span_id"][..], &["response_id"]] {
+        let watched = Watched::new(&format!("watch-tool-link-running-{}", by.join("-")));
+        let waiting = [agent("a"), running.clone(), tool("a", by)].concat();
+        let waiting = [waiting, chat("b"), agent("b")].concat();
+        fs::write(&watched.source, &waiting).unwrap();
+        watched.import(&["ingest", "copilot-otel"]);
+        assert_eq!(watched.published(), (1, 0), "{by:?}");
+        watched.poll();
+        assert_eq!(watched.published(), (1, 0), "{by:?}");
+        assert_eq!(watched.kept(), (vec![0], 0), "{by:?}");
+
+        fs::write(&watched.source, [waiting, chat("a")].concat()).unwrap();
+        for _ in 0..2 {
+            watched.poll();
+            assert_eq!(watched.published(), (2, 1), "{by:?}");
+            let link = ("tool-a".to_owned(), Some("model-a".to_owned()));
+            assert_eq!(watched.links(), [link], "{by:?}");
+        }
+    }
+}
+
+/// The two attributes of a tool must name one request, also when the Run and
+/// not the file shows that they do not.
+#[test]
+fn copilot_watcher_refuses_a_tool_whose_attributes_name_two_published_requests() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let requests = [chat("a"), agent("a"), chat("c"), agent("c")].concat();
+    let linked = Watched::linked_tool("a", &["span_id", "response_id"]);
+    let torn = Watched::tool_naming("a", Some("a"), Some("c"));
+    let published = [requests.clone(), [requests, linked].concat()];
+    for scheme in SCHEMES {
+        for (index, published) in published.iter().enumerate() {
+            let name = format!("watch-tool-link-torn-{scheme:?}-{index}");
+            let watched = Watched::new(&name);
+            watched.publish(published, scheme);
+            let before = fs::read(watched.run_file()).unwrap();
+            fs::write(&watched.source, [torn.clone(), agent("a")].concat()).unwrap();
+            let out = watched.run(&["copilot", "watch", "--once"]);
+            assert_eq!(out.status.code(), Some(2), "{name}: {out:?}");
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(error.contains("copilot_tool_request_conflict"), "{error}");
+            assert_eq!(fs::read(watched.run_file()).unwrap(), before, "{name}");
+        }
+    }
+}
+
+/// A call that was published without its request stays as it is, and the file
+/// that holds it can still be read again.
+#[test]
+fn copilot_watcher_leaves_a_tool_that_was_published_without_its_request() {
+    let (agent, chat, tool) = (Watched::agent, Watched::chat, Watched::linked_tool);
+    let watched = Watched::new("watch-tool-link-unlinked");
+    let file = [tool("a", &["span_id"]), agent("a"), chat("b"), agent("b")].concat();
+    fs::write(&watched.source, &file).unwrap();
+    watched.poll();
+    fs::write(&watched.source, [chat("a"), agent("a")].concat()).unwrap();
+    watched.import(&["ingest", "copilot-otel"]);
+    fs::write(&watched.source, &file).unwrap();
+    watched.poll();
+    assert_eq!(watched.published(), (2, 1));
+    assert_eq!(watched.links(), [("tool-a".to_owned(), None)]);
 }

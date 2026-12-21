@@ -23,15 +23,18 @@ are described on their GitHub Release pages.
   import and stopped with `copilot_no_final_chat`. It now waits for the next
   round, and it keeps the finished tools, also when the file is rotated, until it
   imports them with the first finished request. `art ingest copilot-otel` still
-  refuses such a file.
-- **`art copilot watch` keeps the request of a tool across rotated files.** When
-  a file was rotated between a request and the tool it issued, the watcher could
-  stop in every later round with `conflicting_record`. It published the tool
-  without its request while the archive could not be read, or read the tool again
-  after the archive was done. A tool now waits while an archive that may hold its
-  request cannot be read, and a repeated import keeps the request that the
-  published call states. Published records do not change: a tool that was
-  published without its request stays so.
+  refuses such a file, unless the Run already holds the session.
+- **Copilot tools keep their request across rotated files.** When a file was
+  rotated between a request and the tool it issued, `art copilot watch` could
+  publish the tool without its request, or stop in every later round with
+  `conflicting_record`. An import now also finds the request among the records
+  of the Run, so a tool can be imported after the file of its request is gone,
+  and without another request beside it. A tool waits while its request has not
+  finished or may be in an archive that cannot be read. **Impact:** a tool whose
+  two `model_call` attributes name different requests is refused with
+  `copilot_tool_request_conflict` also when only the records of the Run show it.
+  Published records do not change: a tool that was published without its request
+  stays so.
 
 ## 0.9.1
 
