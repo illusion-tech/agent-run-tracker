@@ -2619,11 +2619,12 @@ fn copilot_watcher_waits_for_a_grown_file_after_the_rest_is_published() {
     let watched = Watched::new("watch-rest-published");
     fs::write(&watched.source, chat("a")).unwrap();
     watched.poll();
-    watched.rotate(watched.hidden(1), &[agent("a"), done("b")].concat());
+    watched.rotate(watched.hidden(1), &done("b"));
     watched.grow(&new("x"));
-    watched.rotate(watched.hidden(2), &new("c"));
+    watched.rotate(watched.hidden(2), &[agent("a"), new("c")].concat());
     watched.restore(1);
     watched.poll();
+    assert_eq!(watched.requests().join(" "), "a b c");
     watched.rotate(watched.archive(3), &new("d"));
 
     watched.restore(2);
