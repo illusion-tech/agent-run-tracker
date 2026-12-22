@@ -42,6 +42,13 @@ pub struct WatchState {
     /// its last round.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced: Vec<Replaced>,
+    /// How far each source session has read the files that were replaced.
+    ///
+    /// A process keeps the file it opened, so it goes on writing to a file that
+    /// was renamed. A session therefore looks again at a file that is longer
+    /// than stated here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archives: BTreeMap<String, Vec<ReadTo>>,
 }
 
 /// A generation that is no longer the current one.
@@ -77,6 +84,10 @@ pub struct Unread {
     pub entry: PendingEvidence,
     /// How many bytes of it the session has read.
     pub read: u64,
+    /// Whether the session has read the file since it was replaced. It then only
+    /// needs the file if that is longer than [`read`](Self::read) now, and does
+    /// not wait for one that is gone.
+    pub again: bool,
 }
 
 /// Unfinished evidence of one session in one file generation.
@@ -90,8 +101,10 @@ pub struct PendingEvidence {
     pub offset: u64,
     /// When a round first found another generation in place of this one.
     ///
-    /// Every line of this one had been written by then, so each of its spans
-    /// had started, and so had every span that verifies one of them.
+    /// The spans of this one that other files verify had started by then, and so
+    /// had the spans that verify them. Lines that are written later come from a
+    /// process that still has this file open, and it writes all of its spans
+    /// here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_ms: Option<i64>,
     /// Why the entry is kept, as of the last round that read the generation.
@@ -194,42 +207,88 @@ impl WatchState {
         self.replaced.retain(|file| file.generation != current);
         let surplus = self.replaced.len().saturating_sub(MAX_REPLACED);
         self.replaced.drain(..surplus);
+        // A file that is back in place is read as the current one, and the older
+        // ones are not looked at any more.
+        let (replaced, read) = (&self.replaced, &self.read);
+        self.archives.retain(|session, files| {
+            files.retain(|file| {
+                let is_last = |read: &ReadTo| read.generation == file.generation;
+                file.generation != current
+                    && (replaced.iter().any(|it| it.generation == file.generation)
+                        || read.get(session).is_some_and(is_last))
+            });
+            !files.is_empty()
+        });
         self.generation = generation;
     }
 
+    /// Whether any round has read the watched file before.
+    pub fn is_known(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// How far `session` has read `generation` since that was replaced, or
+    /// `None` if it has not.
+    pub fn archive_read(&self, session: &str, generation: &str) -> Option<u64> {
+        let mut files = self.archives.get(session)?.iter();
+        files
+            .find(|file| file.generation == generation)
+            .map(|file| file.bytes)
+    }
+
+    /// Record that `session` has read the first `bytes` bytes of `generation`,
+    /// which was replaced.
+    pub fn read_archive(&mut self, session: &str, generation: String, bytes: u64) {
+        let files = self.archives.entry(session.to_owned()).or_default();
+        files.retain(|file| file.generation != generation);
+        files.push(ReadTo { generation, bytes });
+    }
+
     /// The replaced generations that can hold lines which no round of `session`
-    /// has read, oldest first: the one that its last round read, and those that
-    /// were current after it. One with an entry is not among them.
+    /// has read, oldest first: the one that its last round read, those that were
+    /// current after it, and those that it has read since they were replaced,
+    /// because each of them can still grow. One with an entry is not among them.
     pub fn unread(&self, session: &str) -> Vec<Unread> {
         let own = self.read.get(session);
-        if own.is_some_and(|own| self.generation.as_ref() == Some(&own.generation)) {
-            return Vec::new();
-        }
+        let is_done = own.is_some_and(|own| self.generation.as_ref() == Some(&own.generation));
         let is_own = |file: &Replaced| own.is_some_and(|own| own.generation == file.generation);
         let place = self.replaced.iter().position(is_own);
         // The file of the last round can be older than all that are listed.
-        let older = own.filter(|_| place.is_none()).map(|own| Replaced {
-            generation: own.generation.clone(),
-            replaced_ms: self
-                .replaced
-                .first()
-                .map_or(i64::MAX, |file| file.replaced_ms),
-            bytes: own.bytes,
-        });
+        let older = own
+            .filter(|_| place.is_none() && !is_done)
+            .map(|own| Replaced {
+                generation: own.generation.clone(),
+                replaced_ms: self
+                    .replaced
+                    .first()
+                    .map_or(i64::MAX, |file| file.replaced_ms),
+                bytes: own.bytes,
+            });
+        let older = older.into_iter().map(|file| (file, true));
+        let listed = self.replaced.iter().enumerate();
+        let listed = listed.map(|(at, file)| (file.clone(), !is_done && at >= place.unwrap_or(0)));
         let held = self.pending.get(session).map_or(&[][..], Vec::as_slice);
         older
-            .into_iter()
-            .chain(self.replaced[place.unwrap_or(0)..].iter().cloned())
-            .filter(|file| !held.iter().any(|entry| entry.is_in(&file.generation)))
-            .map(|file| Unread {
-                read: own.filter(|_| is_own(&file)).map_or(0, |own| own.bytes),
-                entry: PendingEvidence {
-                    generation: file.generation,
-                    offset: 0,
-                    replaced_ms: Some(file.replaced_ms),
-                    reason: Reason::Unproven,
-                    bytes: file.bytes,
-                },
+            .chain(listed)
+            .filter(|(file, _)| !held.iter().any(|entry| entry.is_in(&file.generation)))
+            .filter_map(|(file, is_new)| {
+                let again = self.archive_read(session, &file.generation);
+                let read = match again {
+                    Some(read) => read,
+                    None if is_new => own.filter(|_| is_own(&file)).map_or(0, |own| own.bytes),
+                    None => return None,
+                };
+                Some(Unread {
+                    read,
+                    again: again.is_some(),
+                    entry: PendingEvidence {
+                        generation: file.generation,
+                        offset: 0,
+                        replaced_ms: Some(file.replaced_ms),
+                        reason: Reason::Unproven,
+                        bytes: file.bytes.max(again.unwrap_or(0)),
+                    },
+                })
             })
             .collect()
     }
@@ -425,8 +484,9 @@ pub fn archive(mut copies: Vec<Vec<u8>>, bytes: u64) -> Archive {
 
 /// The text of a replaced file, or `None` when it is not UTF-8.
 ///
-/// Nothing is added to such a file any more. Half a line at its end, which a
-/// process leaves that is stopped while it writes, is not part of the text.
+/// Half a line at its end is not part of the text. A process that was stopped
+/// while it wrote leaves it, and one that still writes to the file completes it,
+/// which a later round finds.
 fn replaced_text(mut bytes: Vec<u8>) -> Option<String> {
     let last = bytes
         .iter()
@@ -608,6 +668,89 @@ mod tests {
         state.enter(Some("18".into()), 50);
         let listed: Vec<_> = state.replaced.iter().map(|file| &file.generation).collect();
         assert_eq!(listed, ["11", "12", "13", "14", "15", "16", "17", "19"]);
+    }
+
+    #[test]
+    fn a_file_that_was_read_after_its_replacement_is_looked_at_again() {
+        let unread = |state: &WatchState, session: &str| -> Vec<(String, u64, bool, u64)> {
+            let files = state.unread(session).into_iter();
+            files
+                .map(|file| {
+                    let bytes = file.entry.bytes;
+                    (file.entry.generation, file.read, file.again, bytes)
+                })
+                .collect()
+        };
+        let read = |state: &mut WatchState, bytes: u64| {
+            let generation = state.generation.clone().unwrap();
+            state
+                .read
+                .insert("one".into(), ReadTo { generation, bytes });
+        };
+        let mut state = WatchState::default();
+        assert!(!state.is_known());
+        state.enter(Some("a".into()), 10);
+        assert!(state.is_known());
+        read(&mut state, 5);
+
+        // The file was renamed, and there is no other one yet.
+        state.enter(None, 20);
+        assert_eq!(unread(&state, "one"), [("a".into(), 5, false, 5)]);
+        state.read_archive("one", "a".into(), 6);
+        state.read_archive("one", "a".into(), 8);
+        assert_eq!(state.archive_read("one", "a"), Some(8));
+        assert_eq!(unread(&state, "one"), [("a".into(), 8, true, 8)]);
+        // Another session has not read it.
+        assert_eq!(state.archive_read("two", "a"), None);
+        assert_eq!(unread(&state, "two"), [("a".into(), 0, false, 5)]);
+
+        // It can still grow when the session is in the next file.
+        state.enter(Some("b".into()), 30);
+        read(&mut state, 3);
+        let a = ("a".to_owned(), 8, true, 8);
+        assert_eq!(unread(&state, "one"), std::slice::from_ref(&a));
+        state.enter(Some("c".into()), 40);
+        assert_eq!(unread(&state, "one"), [a, ("b".into(), 3, false, 3)]);
+        // What the session waits for is not among them.
+        let held = entry("a", 0, Some(20), Reason::Pending);
+        state.pending.insert("one".into(), vec![held]);
+        assert_eq!(unread(&state, "one"), [("b".into(), 3, false, 3)]);
+        state.pending.clear();
+
+        // A file that is back in place grows as the current one. What was read
+        // of it before does not count when it is replaced again.
+        state.enter(Some("a".into()), 50);
+        assert_eq!(state.archives, BTreeMap::new());
+        read(&mut state, 9);
+        state.enter(Some("d".into()), 60);
+        assert_eq!(unread(&state, "one"), [("a".into(), 9, false, 9)]);
+    }
+
+    #[test]
+    fn a_session_forgets_the_files_that_are_not_listed_any_more() {
+        let mut state = WatchState::default();
+        for number in 0..20 {
+            state.enter(Some(number.to_string()), number);
+            for file in state.unread("one") {
+                state.read_archive("one", file.entry.generation, 1);
+            }
+            let generation = number.to_string();
+            let place = ReadTo {
+                generation,
+                bytes: 1,
+            };
+            state.read.insert("one".into(), place);
+        }
+        assert_eq!(state.archives["one"].len(), MAX_REPLACED);
+        // The one that its last round read is never forgotten.
+        state.enter(None, 20);
+        state.read_archive("one", "19".into(), 2);
+        for number in 20..40 {
+            state.enter(Some(number.to_string()), number);
+        }
+        assert_eq!(state.archives["one"].len(), 1);
+        let first = &state.unread("one")[0];
+        assert_eq!((first.read, first.again), (2, true));
     }
 
     #[test]
@@ -834,6 +977,13 @@ mod tests {
                 replaced_ms: 9,
                 bytes: 7,
             }],
+            archives: BTreeMap::from([(
+                "src_a".into(),
+                vec![ReadTo {
+                    generation: "gen-0".into(),
+                    bytes: 7,
+                }],
+            )]),
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path).unwrap(), state);

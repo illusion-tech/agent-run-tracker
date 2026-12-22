@@ -79,6 +79,23 @@ are described on their GitHub Release pages.
   when it begins to wait instead of in every round. Published records do not
   change. Requests that an earlier version lost can still be added: import the
   archive into the same Run with `art ingest copilot-otel`.
+- **`art copilot watch` follows a renamed file that still grows.** A Copilot
+  process keeps the file it opened: after a rename it goes on writing to the
+  renamed file, and only the next process creates a new one. The watcher read
+  such a file once after the rename at most, so later requests in it were lost,
+  without a message once the session went on in the new file. Each round now
+  reads a rotated file again when it has become longer, among the eight that
+  were replaced last, also when only half a line at its end was completed.
+  Without `--hook`, it does so for every session that had a round for the Run
+  before, not only for the one that the current file names, and prints one
+  result for each. While no file had the watched name, every round failed, and a
+  watcher without `--once` stopped with exit code `1`. It now reads the renamed
+  file and waits for the new one. **Impact:** once a round has read the file, a
+  missing file and one that names no session yet are no errors any more, so a
+  round that used to fail with `copilot_missing_chat` succeeds.
+  `copilot_hook_session_mismatch` and `copilot_hook_no_calls` no longer occur
+  for a session that a round has accepted. Published records do not change.
+  Requests that an earlier version lost can be added as described above.
 - **`art copilot watch` checks which rotated file it reads.** It used to read the
   first file by name whose first line matched, so a copy from before the rotation
   could hide the rest of the archive. It now reads the longest file if the others
