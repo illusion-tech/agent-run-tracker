@@ -230,11 +230,11 @@ git -C "$data" remote get-url --push --all "$remote"
 ```
 
 Each command must print exactly one URL, and both must name the intended data
-repository. Without `--all`, Git shows only the first URL. Set `$owner` and
-`$name` to that repository. With `--via pr`, `art` 0.10.0 and later also checks
-them itself before anything is fetched: it stops unless every URL is HTTPS at
-the default port or SSH and every push URL names the repository of the fetch
-URL.
+repository. Without `--all`, Git shows only the first URL. For a repository on
+GitHub, set `$host` (such as `github.com`), `$owner` and `$name` from these URLs.
+With `--via pr`, `art` 0.10.0 and later also checks the URLs itself before
+anything is fetched: it stops unless every URL is HTTPS at the default port or
+SSH and every push URL names the repository of the fetch URL.
 
 ### Check the affected pull requests
 
@@ -242,11 +242,12 @@ A push to a branch updates every open pull request from it. Leaving out
 `--auto-merge` does not turn off auto-merge that is already on, so the push alone
 can get the records merged. Reading the state after the push is too late.
 
-List every open pull request whose head is `$branch`, with either `$via`. For a
-host other than github.com, add `--hostname`:
+List every open pull request whose head is `$branch`, with either `$via`. Always
+give `--hostname`, also for github.com: without it, `gh` asks the host in
+`GH_HOST` when that is set, which can hold another repository of the same name:
 
 ```sh
-gh api graphql --paginate -f owner="$owner" -f name="$name" -f ref="refs/heads/$branch" -f query='
+gh api graphql --hostname "$host" --paginate -f owner="$owner" -f name="$name" -f ref="refs/heads/$branch" -f query='
   query($owner: String!, $name: String!, $ref: String!, $endCursor: String) {
     repository(owner: $owner, name: $name) {
       nameWithOwner
@@ -297,20 +298,25 @@ stands in for these three rows only if all of these hold:
 
 - You publish with `--via pr` and `art` 0.10.0 or later.
 - The data repository is not a fork and has no forks, so no other repository can
-  have a pull request from the branch. Check this before you ask for approval; for a
-  host other than github.com, add `--hostname`:
+  have a pull request from the branch:
 
   ```sh
-  gh api "repos/$owner/$name" --jq '{fork, forks_count, network_count}'
+  gh api --hostname "$host" "repos/$owner/$name" \
+    --jq '{full_name, fork, forks_count, network_count}'
   ```
 
-  `fork` must be `false`, and `forks_count` and `network_count` must both be `0`.
+  `full_name` must be `$owner/$name`, letter case aside, `fork` must be `false`,
+  and `forks_count` and `network_count` must both be `0`.
+- You make that check twice: before you ask for approval, and again after the
+  approval, right before each `art publish`, retries included. A fork can appear in
+  between. The second check shortens that time but does not remove it.
 
 If one does not hold, the call fails, or a value is missing or `null`, nothing
-stands in for the query: stop. The Fetch and push URLs row, the review of the
-preview and the user's approval of exactly that scope are still required. If
-`art publish` refuses, stop and tell the user; never add `--auto-merge` to get
-past it.
+stands in for the query: stop, also when the user has already approved. Go on only
+where GraphQL is available, from the [preview](#preview-the-publication) and with a
+new approval. The Fetch and push URLs row, the review of the preview and the user's
+approval of exactly that scope are still required. If `art publish` refuses, stop
+and tell the user; never add `--auto-merge` to get past it.
 
 With `--via push`, the records reach `base_branch` at once, without a pull request
 of their own. If the remote is not on GitHub, this query does not apply: have the
@@ -322,7 +328,9 @@ Tell the user the destination, `$via`, the files and Runs, and the affected pull
 requests with their state, and publish only after they approve exactly that.
 Permission to update a pull request covers neither a merge nor auto-merge. Add
 `--auto-merge` only if it was approved too, and `--merge-method` only where the
-data repository has no merge queue.
+data repository has no merge queue. Where only the REST API is available, first
+repeat the check for forks [above](#decide-whether-to-continue), here and before
+every retry.
 
 ```sh
 art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via"
