@@ -107,8 +107,8 @@ user which one is whole, and to move the others to another directory.
 The warning `rotated_file_refused` means that a rotated file cannot be imported,
 for example because it holds content. The watcher goes on with the other files
 and holds the tools that may name a request in this one. Tell the user the stated
-reason. Once the file is corrected in place, with its first line as it was, the
-next round reads it.
+reason. Once the file is corrected in place, with its other lines as they were,
+the next round reads it.
 
 It has no `--session`, so a file of several sessions is refused. To import at
 the end of each session instead, print the hook configuration and review it

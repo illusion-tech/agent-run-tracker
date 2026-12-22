@@ -2185,6 +2185,39 @@ impl Watched {
         fs::rename(self.hidden(number), self.archive(number)).unwrap();
     }
 
+    /// The chat and the root of trace `trace` in `session`.
+    fn done(session: &str, trace: &str) -> String {
+        let text = Self::chat(trace) + &Self::agent(trace);
+        text.replace(Self::SESSION, session)
+    }
+
+    /// A file of session `two` after two that were renamed. The second one has a
+    /// tool of session `one` that waits, because the first one is away: only that
+    /// can show that the request of the tool is nowhere.
+    fn with_waiting_tool(name: &str) -> Self {
+        let watched = Self::new(name);
+        fs::write(&watched.source, Self::done("three", "k")).unwrap();
+        watched.poll();
+        let tool = Self::linked_tool("t", &["span_id"]) + &Self::agent("t");
+        let tool = tool.replace(Self::SESSION, "one") + &Self::done("one", "p");
+        watched.rotate(watched.hidden(1), &tool);
+        watched.rotate(watched.archive(2), &Self::done("two", "x"));
+        watched
+    }
+
+    /// Leave only those of the first two generations beside the current file that
+    /// are not in `away`.
+    fn hide(&self, away: &[usize]) {
+        for number in [1, 2] {
+            let (there, hidden) = (self.archive(number), self.hidden(number));
+            match (away.contains(&number), there.exists()) {
+                (true, true) => fs::rename(there, hidden).unwrap(),
+                (false, false) => fs::rename(hidden, there).unwrap(),
+                _ => {}
+            }
+        }
+    }
+
     /// Add `text` to the current generation. No round reads it there unless
     /// the test runs one.
     fn grow(&self, text: &str) {
@@ -3467,47 +3500,71 @@ fn copilot_watcher_follows_a_session_that_stays_in_a_renamed_file() {
 }
 
 /// A copy from before the rename has less than a round has read of the renamed
-/// file. While that is away, the copy does not take its place.
+/// file. While that is away, the copy does not take its place, also if the file
+/// got a line after that which no import takes.
 #[test]
 fn copilot_watcher_does_not_go_back_to_a_shorter_copy_of_a_renamed_file() {
     let (agent, chat) = (Watched::agent, Watched::chat);
     let done = |trace: &str| [chat(trace), agent(trace)].concat();
     let content = json!({"gen_ai.input.messages": "private"});
     let content = Watched::span("p", "chat", "chat", content);
-    for refused in [false, true] {
-        let watched = Watched::new(&format!("watch-renamed-backup-{refused}"));
+    let refused: [(&str, &[u8]); 4] = [
+        ("nothing", b""),
+        ("content", content.as_bytes()),
+        ("json", b"{]\n"),
+        ("text", b"{\"a\":\"\xc3\"}\n"),
+    ];
+    let add = |path: &Path, line: &[u8]| {
+        let held = fs::read(path).unwrap();
+        fs::write(path, [&held, line].concat()).unwrap();
+    };
+    // Whether the request was read before the rename or after it.
+    for (is_before, (name, refused)) in [true, false]
+        .map(|it| refused.map(|line| (it, line)))
+        .concat()
+    {
+        let name = format!("{name}-{is_before}");
+        let watched = Watched::new(&format!("watch-renamed-backup-{name}"));
         fs::write(&watched.source, done("a")).unwrap();
         watched.poll();
         let backup = watched.source.with_file_name("otel.backup.jsonl");
         fs::copy(&watched.source, backup).unwrap();
-        watched.rotate(watched.archive(1), &done("z"));
-        append(&watched.archive(1), &chat("b"));
-        assert_eq!(watched.warnings(), "");
-        let (kept, whole) = (watched.kept().0, fs::read(watched.archive(1)).unwrap());
-        assert_eq!(kept, [done("a").len() as u64]);
-        if refused {
-            // It can only be read up to here again when it is corrected.
-            append(&watched.archive(1), &content);
-            assert!(watched.warnings().contains("(rotated_file_refused)"));
+        let whole = [done("a"), chat("b")].concat();
+        if is_before {
+            append(&watched.source, &chat("b"));
+            watched.poll();
+            add(&watched.source, refused);
+            watched.rotate(watched.archive(1), &done("z"));
+        } else {
+            watched.rotate(watched.archive(1), &done("z"));
+            append(&watched.archive(1), &chat("b"));
+            assert_eq!(watched.warnings(), "", "{name}");
+            assert_eq!(watched.kept().0, [done("a").len() as u64], "{name}");
+            add(&watched.archive(1), refused);
+        }
+        // It can only be read up to there again when it is corrected.
+        for _ in 0..2 {
+            let warnings = watched.warnings();
+            let is_refused = warnings.contains("(rotated_file_refused)");
+            assert_eq!(is_refused, !refused.is_empty(), "{name}: {warnings}");
         }
 
         fs::rename(watched.archive(1), watched.hidden(1)).unwrap();
         for _ in 0..2 {
-            assert!(watched.warnings().contains("(rotated_file_ambiguous)"));
-            assert_eq!(watched.requests().join(" "), "a z");
-            assert_eq!(
-                watched.kept().0.len(),
-                2,
-                "the archive and the current file"
-            );
+            let warnings = watched.warnings();
+            let waits = warnings.contains("(rotated_file_ambiguous)");
+            assert!(waits, "{name}: {warnings}");
+            assert_eq!(watched.requests().join(" "), "a z", "{name}");
+            // The archive and the current file.
+            assert_eq!(watched.kept().0.len(), 2, "{name}");
         }
         fs::write(watched.hidden(1), whole).unwrap();
         watched.restore(1);
         append(&watched.archive(1), &agent("b"));
         for _ in 0..2 {
-            assert_eq!(watched.warnings(), "");
-            assert_eq!(watched.requests().join(" "), "a b z");
-            assert_eq!(watched.kept().0, Vec::<u64>::new());
+            assert_eq!(watched.warnings(), "", "{name}");
+            assert_eq!(watched.requests().join(" "), "a b z", "{name}");
+            assert_eq!(watched.kept().0, Vec::<u64>::new(), "{name}");
         }
     }
 }
@@ -3539,6 +3596,91 @@ fn copilot_watcher_reads_a_renamed_file_that_was_corrected_to_less() {
     fs::write(watched.archive(1), of("one", "a") + &of("one", "b")).unwrap();
     round("");
     assert_eq!(watched.requests().join(" "), "a b");
+}
+
+/// A session with nothing to import yet does not mind a wrong line of another
+/// one either. Of what it has read, the corrected file then has the part before
+/// that line, which a copy from before does not have.
+#[test]
+fn copilot_watcher_waits_for_the_sound_part_of_a_renamed_file() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let content = json!({"gen_ai.input.messages": "private".repeat(500)});
+    let content = Watched::span("p", "chat", "chat", content).replace(Watched::SESSION, "two");
+    let watched = Watched::new("watch-renamed-sound-part");
+    let round = |code: &str| {
+        let out = watched.hook(Watched::SESSION);
+        assert!(out.status.success(), "{out:?}");
+        let warnings = String::from_utf8(out.stderr).unwrap();
+        assert!(warnings.contains(code), "{code}: {warnings}");
+        assert_eq!(code.is_empty(), warnings.is_empty(), "{warnings}");
+    };
+    fs::write(&watched.source, "{}\n").unwrap();
+    let backup = watched.source.with_file_name("otel.backup.jsonl");
+    fs::copy(&watched.source, backup).unwrap();
+    append(&watched.source, &(chat("b") + &content));
+    round("");
+    fs::rename(&watched.source, watched.archive(1)).unwrap();
+    fs::write(&watched.source, chat("z") + &agent("z")).unwrap();
+    for _ in 0..2 {
+        round("(rotated_file_refused)");
+    }
+    fs::rename(watched.archive(1), watched.hidden(1)).unwrap();
+    for _ in 0..2 {
+        round("(rotated_file_ambiguous)");
+    }
+    fs::write(
+        watched.archive(1),
+        ["{}\n", &chat("b"), &agent("b")].concat(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        round("");
+        assert_eq!(watched.requests().join(" "), "b z");
+        assert_eq!(watched.kept().0, Vec::<u64>::new());
+    }
+}
+
+/// The same line can be corrected before a round finds it in the renamed file.
+/// What the session had read of the file is no measure for its length then, also
+/// not for a session that has not read it.
+#[test]
+fn copilot_watcher_reads_a_file_that_was_corrected_right_after_its_rename() {
+    let content = json!({"gen_ai.input.messages": "private".repeat(500)});
+    let content = Watched::span("p", "chat", "chat", content).replace(Watched::SESSION, "two");
+    let watched = Watched::new("watch-renamed-corrected-first");
+    let sound = Watched::chat("b") + &Watched::done("three", "c");
+    fs::write(&watched.source, sound.clone() + &content).unwrap();
+    let round = |session: &str, requests: &str| {
+        let out = watched.hook(session);
+        assert!(out.status.success(), "{session}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{session}");
+        assert_eq!(watched.requests().join(" "), requests, "{session}");
+    };
+    round(Watched::SESSION, "");
+    fs::rename(&watched.source, watched.archive(1)).unwrap();
+    let sound = sound + &Watched::agent("b");
+    fs::write(watched.archive(1), &sound).unwrap();
+    round(Watched::SESSION, "b");
+    round("three", "b c");
+
+    // The line can come after the rename as well.
+    append(&watched.archive(1), &content);
+    round("three", "b c");
+    fs::write(watched.archive(1), sound + &Watched::done("three", "d")).unwrap();
+    round("three", "b c d");
+
+    // Or it takes the place of lines that were read.
+    let (first, last) = (Watched::chat("b"), Watched::done("three", "e"));
+    fs::write(
+        watched.archive(1),
+        [&first, &content, &last].map(String::as_str).concat(),
+    )
+    .unwrap();
+    let out = watched.hook("three");
+    let warnings = String::from_utf8_lossy(&out.stderr);
+    assert!(warnings.contains("(rotated_file_refused)"), "{warnings}");
+    fs::write(watched.archive(1), first + &last).unwrap();
+    round("three", "b c d e");
 }
 
 /// A process can end in the middle of a line. The file does not change after
@@ -3607,57 +3749,95 @@ fn copilot_watcher_does_not_read_an_unchanged_renamed_file_again() {
 /// when the current file is of another session.
 #[test]
 fn copilot_watcher_goes_on_with_a_session_when_its_file_is_back() {
-    let (agent, chat) = (Watched::agent, Watched::chat);
-    let named = |session: &str, text: String| text.replace(Watched::SESSION, session);
-    let of = |session: &str, trace: &str| named(session, chat(trace) + &agent(trace));
-    let next = |watched: &Watched, number: usize, text: String| {
-        fs::rename(&watched.source, watched.archive(number)).unwrap();
-        fs::write(&watched.source, text).unwrap();
-        watched.poll();
-    };
-    // Only the session of the current file reports that it waits. Nothing has
-    // changed for the other one.
-    let waits_once = |watched: &Watched| {
-        let warnings = watched.warnings();
-        let waits = warnings.matches("(pending_recovery_unavailable)").count();
-        assert_eq!(waits, 1, "{warnings}");
-    };
-
+    let named = |text: String| text.replace(Watched::SESSION, "one");
     // The request is in the first file, and its root in the second one.
     let watched = Watched::new("watch-back-request");
-    fs::write(&watched.source, named("one", chat("a"))).unwrap();
+    fs::write(&watched.source, named(Watched::chat("a"))).unwrap();
     watched.poll();
-    next(&watched, 1, of("one", "p"));
+    watched.rotate(watched.archive(1), &Watched::done("one", "p"));
     fs::rename(watched.archive(1), watched.hidden(1)).unwrap();
-    append(&watched.source, &named("one", agent("a")));
+    append(&watched.source, &named(Watched::agent("a")));
     watched.poll();
-    next(&watched, 2, of("two", "x"));
-    waits_once(&watched);
+    watched.rotate(watched.archive(2), &Watched::done("two", "x"));
+    // Only the session of the current file reports that it waits. Nothing has
+    // changed for the other one.
+    let warnings = watched.warnings();
+    let waits = warnings.matches("(pending_recovery_unavailable)").count();
+    assert_eq!(waits, 1, "{warnings}");
     assert_eq!(watched.requests().join(" "), "p x");
     watched.restore(1);
     for _ in 0..2 {
         assert_eq!(watched.warnings(), "");
         assert_eq!(watched.requests().join(" "), "a p x");
     }
+}
 
-    // The file only shows that the request of a tool is nowhere. It does not
-    // name the session.
-    let watched = Watched::new("watch-back-tool");
-    fs::write(&watched.source, of("three", "k")).unwrap();
-    watched.poll();
-    fs::rename(&watched.source, watched.hidden(1)).unwrap();
-    let tool = [Watched::linked_tool("t", &["span_id"]), agent("t")].concat();
-    fs::write(&watched.source, named("one", tool) + &of("one", "p")).unwrap();
-    watched.poll();
-    next(&watched, 2, of("two", "x"));
-    waits_once(&watched);
-    assert_eq!(watched.links(), []);
-    watched.restore(1);
-    for _ in 0..2 {
-        assert_eq!(watched.warnings(), "");
-        assert_eq!(watched.links(), [("tool-t".to_owned(), None)]);
+/// The files that a session needs together can come back one after the other,
+/// each as it was. None of them is enough for a round of the session.
+#[test]
+fn copilot_watcher_goes_on_with_a_session_when_its_last_file_is_back() {
+    // The files that are away after each round.
+    let orders: [&[&[usize]]; 5] = [
+        &[&[]],
+        &[&[1, 2], &[2], &[]],
+        &[&[1, 2], &[1], &[]],
+        &[&[2], &[]],
+        &[&[1, 2], &[2], &[1], &[1, 2], &[2], &[]],
+    ];
+    for (number, order) in orders.into_iter().enumerate() {
+        let watched = Watched::with_waiting_tool(&format!("watch-back-in-turn-{number}"));
+        for away in order {
+            assert_eq!(watched.links(), [], "{order:?}: {away:?}");
+            watched.hide(away);
+            watched.poll();
+        }
+        for _ in 0..2 {
+            assert_eq!(watched.links(), [("tool-t".to_owned(), None)], "{order:?}");
+            assert_eq!(watched.requests().join(" "), "k p x", "{order:?}");
+            assert_eq!(watched.warnings(), "", "{order:?}");
+        }
     }
-    assert_eq!(watched.requests().join(" "), "k p x");
+}
+
+/// While a session waits, no round searches the same files for it again, and it
+/// has no round of its own when a file was only away for a while.
+#[test]
+fn copilot_watcher_does_not_search_unchanged_files_for_a_session_again() {
+    let watched = Watched::with_waiting_tool("watch-back-searched");
+    // Each session that has a round says that it waits.
+    let waiting = || {
+        let warnings = watched.warnings();
+        warnings.matches("(pending_recovery_unavailable)").count()
+    };
+    for away in [&[1][..], &[1, 2], &[1]] {
+        watched.hide(away);
+        assert_eq!(waiting(), 1, "the session of the current file: {away:?}");
+    }
+
+    // The first file does not name the session, and the second one is away.
+    watched.hide(&[2]);
+    assert_eq!(waiting(), 0);
+    let file = watched.archive(1);
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    let whole = fs::read_to_string(&file).unwrap();
+    let (first, second) = whole.split_once('\n').unwrap();
+    let named = second.trim_end().replace("three", "one");
+    let named = format!("{first}\n{named:0$}\n", second.len() - 1);
+    assert_eq!(named.len(), whole.len());
+    let replace = |text: &str| {
+        fs::write(&file, text).unwrap();
+        let file = fs::File::options().write(true).open(&file).unwrap();
+        file.set_modified(modified).unwrap();
+    };
+    // A search would find the session now.
+    replace(&named);
+    for _ in 0..2 {
+        assert_eq!(waiting(), 0);
+    }
+    replace(&whole);
+    watched.hide(&[]);
+    assert_eq!(watched.warnings(), "");
+    assert_eq!(watched.links(), [("tool-t".to_owned(), None)]);
 }
 
 /// The renamed file of a session can become unusable while the current file is of

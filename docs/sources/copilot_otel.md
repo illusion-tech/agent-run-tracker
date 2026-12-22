@@ -327,7 +327,8 @@ state of an earlier version is read as it is.
   [holds content](#privacy), the watcher warns with `rotated_file_refused` and
   goes on with the other files. It waits as for a file that cannot be read,
   because a tool may name a request in it. Correct the archive in place and leave
-  its first line as it is; the next round then reads it.
+  its other lines as they are; the next round then reads it. Until then, a copy
+  that lacks sound lines which a round has read does not take its place.
 - **Later files.** The span that [verifies](#session-and-ownership) a unit in an
   archive that cannot be read can be in a later file: the root invocation, or
   the tool that started a subagent. The watcher cannot tell which spans these
@@ -392,7 +393,8 @@ started it.
 - **Other sessions.** Without `--hook`, a round imports the session of the
   current file first, and then each other session that had a round for the same
   Run before, if one of these files has new lines of it, or if a file that it
-  waits for is back or was corrected. It prints one result per session.
+  waits for is back or was corrected. If it waits for several files, they can
+  come back in any order. It prints one result per session.
 - **Read before.** The watcher does not wait for a file that the session has
   read since its rotation and that has nothing pending, so such a file can be
   deleted once the process that wrote it has ended. Lines that are added to a

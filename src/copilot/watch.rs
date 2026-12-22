@@ -69,7 +69,8 @@ pub const MAX_REPLACED: usize = 8;
 pub struct ReadTo {
     /// Fingerprint of the generation that the round read.
     pub generation: String,
-    /// The length of its file then.
+    /// The length of its file then, without what has to be corrected. See
+    /// [`sound_part`].
     pub bytes: u64,
 }
 
@@ -84,18 +85,19 @@ pub type Copy = (u64, i64);
 pub struct Seen {
     pub generation: String,
     /// How many bytes the session has read, up to the end of the last whole
-    /// line, or `None` if it has not read the file since it was replaced.
+    /// line, or `None` if it has not read the file since it was replaced. What
+    /// has to be corrected does not count. See [`sound_part`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<u64>,
     /// The files that started like this generation, sorted, also if none of them
     /// could be used. Half a line at the end counts for their length.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<Copy>,
-    /// The files in which a round of another session found nothing for this one.
-    /// They do not start a round of this session again, but its next round still
-    /// reads them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub searched: Vec<Copy>,
+    /// The files that a round of another session found since then, when all files
+    /// that this session needs had nothing for it. They do not start a round of
+    /// this session again, but its next round still reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searched: Option<Vec<Copy>>,
 }
 
 /// A replaced generation that no round of a session needed anything of, but that
@@ -112,8 +114,8 @@ pub struct Unread {
     pub again: bool,
     /// The files that the last round of the session found of it.
     pub copies: Vec<Copy>,
-    /// The files in which another round has searched for the session since then.
-    pub searched: Vec<Copy>,
+    /// The files that a round of another session has found since then.
+    pub searched: Option<Vec<Copy>>,
 }
 
 impl Unread {
@@ -127,6 +129,12 @@ impl Unread {
     /// session has not read.
     pub fn has_grown(&self, now: &[Copy]) -> bool {
         self.has_changed(now) && now.iter().any(|(bytes, _)| *bytes > self.read)
+    }
+
+    /// The files that the last round of any session found of the generation, when
+    /// it looked for what this session needs.
+    pub fn last_found(&self) -> &[Copy] {
+        self.searched.as_ref().unwrap_or(&self.copies)
     }
 }
 
@@ -151,8 +159,8 @@ pub struct PendingEvidence {
     #[serde(default, skip_serializing_if = "Reason::is_pending")]
     pub reason: Reason,
     /// The least length of the archive: that of the file in the last round of
-    /// any session before it was replaced. 0 if that is not known, or if the
-    /// archive has to be corrected before an import takes it.
+    /// any session before it was replaced, or 0 if that is not known. What has
+    /// to be corrected does not count. See [`sound_part`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub bytes: u64,
 }
@@ -289,13 +297,13 @@ impl WatchState {
     /// replaced.
     pub fn found_archive(&mut self, session: &str, generation: &str, copies: Vec<Copy>) {
         let seen = self.seen_mut(session, generation);
-        (seen.copies, seen.searched) = (copies, Vec::new());
+        (seen.copies, seen.searched) = (copies, None);
     }
 
-    /// Record in which files of `generation` a round of another session has
-    /// searched for `session`.
+    /// Record which files of `generation` a round of another session found, when
+    /// all files that `session` needs had nothing for it.
     pub fn searched_archive(&mut self, session: &str, generation: &str, copies: Vec<Copy>) {
-        self.seen_mut(session, generation).searched = copies;
+        self.seen_mut(session, generation).searched = Some(copies);
     }
 
     fn seen_mut(&mut self, session: &str, generation: &str) -> &mut Seen {
@@ -556,8 +564,8 @@ pub enum Archive {
     Found(String),
     /// No file has its first line, or one cannot be read.
     Missing,
-    /// The file is not UTF-8.
-    NotText,
+    /// The file is not UTF-8. This is the text before the first line that is not.
+    NotText(String),
     /// Files have its first line, but none is known to be the whole one.
     Ambiguous,
 }
@@ -577,23 +585,52 @@ pub fn archive(mut copies: Vec<Vec<u8>>, bytes: u64) -> Archive {
     if (whole.len() as u64) < bytes || !copies.iter().all(|copy| whole.starts_with(copy)) {
         return Archive::Ambiguous;
     }
-    replaced_text(whole).map_or(Archive::NotText, Archive::Found)
+    replaced_text(whole)
 }
 
-/// The text of a replaced file, or `None` when it is not UTF-8.
+/// The text of a replaced file.
 ///
 /// Half a line at its end is not part of the text. A process that was stopped
 /// while it wrote leaves it, and one that still writes to the file completes it,
 /// which a later round finds.
-fn replaced_text(mut bytes: Vec<u8>) -> Option<String> {
-    let last = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |at| at + 1);
+fn replaced_text(mut bytes: Vec<u8>) -> Archive {
+    let whole_lines = |bytes: &[u8]| {
+        let last = bytes.iter().rposition(|byte| *byte == b'\n');
+        last.map_or(0, |at| at + 1)
+    };
+    let last = whole_lines(&bytes);
     if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes[last..]).is_err() {
         bytes.truncate(last);
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes).map_or_else(
+        |err| {
+            let text = &err.as_bytes()[..err.utf8_error().valid_up_to()];
+            let text = &text[..whole_lines(text)];
+            Archive::NotText(String::from_utf8_lossy(text).into_owned())
+        },
+        Archive::Found,
+    )
+}
+
+/// How many of the first `bytes` bytes of `text` a file still has after it was
+/// corrected: its lines up to there, if an import `takes` them, or else those
+/// before the first one that it does not take.
+///
+/// Only these count as read. A session does not mind a wrong line of another one
+/// as long as it has nothing to import, and the corrected file can be shorter.
+pub fn sound_part(text: &str, bytes: u64, takes: impl Fn(&str) -> bool) -> u64 {
+    let ends = text.match_indices('\n').map(|(at, _)| at);
+    let ends: Vec<_> = ends
+        .chain([text.len()])
+        .take_while(|end| *end as u64 <= bytes)
+        .collect();
+    let is_sound = |end: &usize| takes(&text[..*end]);
+    // Mostly, all of them are sound.
+    let sound = match ends.last() {
+        Some(last) if is_sound(last) => ends.len(),
+        _ => ends.partition_point(is_sound),
+    };
+    sound.checked_sub(1).map_or(0, |last| ends[last] as u64)
 }
 
 /// The generation fingerprint of a file: its first line, or `None` if empty.
@@ -887,7 +924,7 @@ mod tests {
             read: 5,
             again: true,
             copies: copies.to_vec(),
-            searched: Vec::new(),
+            searched: None,
         };
         let (short, whole) = ((5, 1), (7, 2));
         for (before, now, has_changed, has_grown) in [
@@ -971,7 +1008,34 @@ mod tests {
         ] {
             assert_eq!(find(&[bytes], bytes.len() as u64), found(text));
         }
-        assert_eq!(find(&[b"{\"a\":\"\xc3\"}\n{}\n"], 0), Archive::NotText);
+        for (bytes, text) in [
+            (&b"{\"a\":\"\xc3\"}\n{}\n"[..], ""),
+            (b"{}\n[]\n{\"a\":\"\xc3\"}\n{}\n", "{}\n[]\n"),
+        ] {
+            assert_eq!(find(&[bytes], 0), Archive::NotText(text.into()));
+        }
+    }
+
+    #[test]
+    fn a_corrected_file_has_the_lines_before_the_first_wrong_one() {
+        let part = |text: &str, bytes: u64| {
+            let sound = sound_part(text, bytes, |part| !part.contains('x'));
+            // It stays the same when the file is refused again.
+            assert_eq!(sound_part(text, sound, |part| !part.contains('x')), sound);
+            sound
+        };
+        // The wrong line was added after the last round.
+        for (bytes, sound) in [(0, 0), (2, 2), (3, 2), (5, 5), (6, 5)] {
+            assert_eq!(part("{}\n[]\nx\n{}\n", bytes), sound, "{bytes}");
+        }
+        // It was read, but it did not matter to the session then.
+        for bytes in [7, 8, 11] {
+            assert_eq!(part("{}\n[]\nx\n{}\n", bytes), 5, "{bytes}");
+        }
+        assert_eq!(part("x\n{}\n", 5), 0);
+        // The last line need not have an end yet.
+        assert_eq!(part("{}\n[]", 5), 5);
+        assert_eq!(part("", 0), 0);
     }
 
     #[test]
@@ -1137,7 +1201,7 @@ mod tests {
                     generation: "older".into(),
                     read: Some(7),
                     copies: vec![(7, 1), (9, 2)],
-                    searched: vec![(8, 3)],
+                    searched: Some(vec![(8, 3)]),
                 }],
             )]),
         };
