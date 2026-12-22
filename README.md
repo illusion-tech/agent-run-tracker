@@ -2,164 +2,249 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-ART links AI coding agent runs to Git commits and work items. It shows which
-runs contributed to a change, which models and tool calls their logs recorded,
-and how much of their usage you can verify.
+One issue. An AI coding agent researched it, implemented it, then reworked the
+pull request through six rounds of review. How many tokens did that take? Which
+run produced the commits? And how much of this can you verify?
 
-It reads the logs of Claude Code, Codex, GitHub Copilot, Antigravity, MiniMax
-Code, ZCode and OpenCode. Missing usage stays unknown, and ART never scores
-code quality.
-
-[Read a report](#read-a-report) · [Try the sample](#try-the-sample) · [Connect a project](#connect-a-project) · [Scripts and CI](#scripts-and-ci)
+ART is a command-line tool that answers these questions from the agent's local
+logs. It links every run to its Git commits and to the issue or pull request it
+worked on. When a log is missing something, the report says so instead of
+filling the gap with an estimate.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/overview-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/en/overview-light.svg">
-  <img src="docs/images/en/overview-light.svg" alt="ART links agent logs and a Git commit to issue 42. The report shows one run with complete coverage and one with partial coverage.">
+  <img src="docs/images/en/overview-light.svg" alt="ART combines the logs of two Claude Code runs, 8 Git commits and issue #135 into a work item report: at least 109 million tokens, an estimated cost of at least 35.47 USD, 6 rework rounds, and gaps in the logs.">
 </picture>
 
-## Read a report
+We track the development of ART with ART. This is the real report for
+[#135][issue135], the issue that added a way to finish a Run after its session
+has ended. The picture leaves out 5 lines, such as the price source; the text
+version below it is complete.
 
-**Both runs succeeded. Why is the token total unknown?** In this
-[synthetic example][sample], an implementation run links one commit to the work
-item `gh:example/widget#42`. The review run also succeeded, but some of its
-response records are missing, so only one of the two runs has complete
-coverage. The report opens with what was observed and what is missing:
+<img src="docs/images/en/report.svg" alt="ART report in a terminal: issue #135 has two Runs, both succeeded with gaps in their records. The token total is unknown; 108,959,823 input and 415,511 output tokens were observed, with an estimated cost of 35.4727098 USD and 6 rework rounds.">
+
+<details>
+<summary>Complete report as text</summary>
 
 ```text
-ART  /  TASK  gh:example/widget#42   [UNCERTAIN]
-Coverage        1 / 2 runs complete  ·  0 failed or cancelled
+ART  /  TASK  gh:illusion-tech/agent-run-tracker#135   [UNCERTAIN]
+Coverage        0 / 2 runs complete  ·  0 failed or cancelled
 Tokens          unknown total
-Observed        1,200 input tokens  ·  300 output tokens
+Observed        108,959,823 input tokens  ·  415,511 output tokens
 
-RUNS ──────── 2/2 shown   ·   warnings 1/1 shown
-! run_01m9t077rddcfmcdtb0rk6btyv  review          succeeded / partial
-  └─ missing_response_records
-✓ run_01m9t0761tqytddpqpf3y53tbg  implementation  succeeded / complete
+RUNS ──────── 2/2 shown   ·   warnings 2/2 shown
+! run_01ma8vcbf2rcxby4d6x7cas3mv  research        succeeded / partial
+  └─ missing_response_records,transcript_unrecorded_calls
+! run_01ma8wnnyc9xk96zgys4ssmnyf  implementation  succeeded / partial
+  └─ missing_response_records,missing_response,transcript_unrecorded_calls
+
+ACTIVITY ──────── 1 run without commits
+Requests        unknown total  ·  per-request latency unknown
+Records         429 single-request  ·  0 snapshots  ·  0 run-level
+Estimated cost  unknown USD total  ·  35.4727098 USD observed
+Cost basis      pricelist_recomputed  ·  2026-12-22
+Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-22  ·  registry 0.10.0
+Pricing gaps    incomplete_usage
+Model           anthropic/claude-opus-5-5[xhigh]  ·  411 records
+Model           anthropic/claude-opus-5-5[high]  ·  18 records
+Tools           426 calls  ·  426 attempts  ·  1,704,018 ms cumulative
+                1,699,798 ms active union
+PR rework       0 zero rounds  ·  1 reworked  ·  0 unknown  ·  6 observed rounds
 ```
 
-The work item used at least 1,200 input tokens and 300 output tokens. The full
-total is unknown, and `1 / 2` counts runs, not tokens, so it does not show how
-many tokens are missing. Further down, the report counts one tool call; the
-[implementation record][implementation] names the tool, `cargo_test`.
+</details>
 
-## Try the sample
+What it tells you:
 
-The sample runs locally and publishes nothing. You need no coding agent, real
-logs, Git checkout or ART settings.
+- **Who did what.** One research run made no commits. One implementation run
+  made 8, and its pull request went through 6 rounds of rework.
+- **What it used.** At least 109 million tokens, about 99% of them cache reads.
+  At public API prices that is at least 35.47 USD, which is an estimate and not
+  an actual bill.
+- **How far to trust it.** The logs of both runs have gaps, so the total is
+  "unknown" and the report gives only the lower bound it can verify. The reasons
+  are listed under each run.
 
-Use the [sample directory][sample] from the same version as this README:
-download **Source code (zip)** from the [v0.10.0 release][release], extract it,
-and start in the directory that contains this README.
+ART supports [Claude Code, Codex, GitHub Copilot, Antigravity, MiniMax Code, ZCode and OpenCode](#supported-tools).
+It checks records and does not judge code quality.
 
-### Install the CLI
+[Install](#install) · [Try it](#try-it) · [Use it in your project](#use-it-in-your-project) · [Supported tools](#supported-tools) · [Data and privacy](#data-and-privacy)
 
-If `art --version` already prints a line that starts with `art 0.10.0`,
-[run the report](#run-the-report).
+## Install
 
-**Prebuilt binary.** The [release][release] attaches binaries for Linux
-(`x86_64` and `aarch64`, glibc 2.35 or later) and Windows (`x86_64`). Its notes
-show how to verify a download with the build provenance attestation. Put the
-executable in a directory on your `PATH`.
+**Download a binary.** The [v0.10.0 release][release] has executables for
+Windows (`x86_64`) and Linux (`x86_64` and `aarch64`, glibc 2.35 or later).
+Extract one into a directory on your `PATH`. The release notes show how to
+verify the download.
 
-**From source.** This also works on macOS and other systems. You need
-[rustup][rustup] with the Rust 1.100.0 toolchain, a native C compiler and a
-linker, and Cargo's `bin` directory on your `PATH`:
+**Install the same binary with cargo-binstall:**
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.10.0 --locked
-art --version
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.10.0
 ```
 
-To keep another ART version, add `--root` with a new directory to the install
-command, and put its `bin` first on the `PATH` of this shell. Your project needs
-no Cargo dependency.
-
-### Run the report
-
-Choose one block. It copies the sample to a temporary directory and points ART
-at a configuration path that does not exist there, so your own settings stay
-untouched. ART builds the report in memory, works offline, and can create local
-state under `.art/` in the temporary directory.
-
-**Linux · POSIX shell**
+**Build from source, on macOS and other systems.** You need Rust 1.100.0 or
+later, a C compiler and a linker:
 
 ```sh
-(
-    set -eu
-    box=$(mktemp -d)
-    cp -R examples/first-report/data "$box/"
-    export ART_CONFIG="$box/config.json"
-    art --data-repo "$box" --repo demo report task 'gh:example/widget#42'
-)
+cargo install agent-run-tracker --version 0.10.0 --locked
 ```
 
-**Windows · PowerShell 7.4 or later**
+ART is ready when `art --version` prints a line that starts with `art 0.10.0`.
 
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $box = [IO.Directory]::CreateTempSubdirectory('art-').FullName
-    Copy-Item -LiteralPath ./examples/first-report/data -Destination $box -Recurse
-    $previous = $env:ART_CONFIG
-    try {
-        $env:ART_CONFIG = Join-Path $box 'config.json'
-        art --data-repo $box --repo demo report task 'gh:example/widget#42'
-    } finally {
-        $env:ART_CONFIG = $previous
-    }
-}
+## Try it
+
+You can generate the report above on your own computer. The records of ART's
+development are public in the [laneflow-agent-runs][runs] data repository. Clone
+it and run the query:
+
+```sh
+git clone --depth 1 https://github.com/illusion-tech/laneflow-agent-runs.git
+art --lang en --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-Look for `missing_response_records` below the review run. Then try other
-queries in place of `report task 'gh:example/widget#42'`:
+The repository uses the SHA-256 object format, which old versions of Git cannot
+clone; download the ZIP from GitHub instead. After that, the report needs no
+network and reads none of your logs. The cost may differ slightly once the price
+list is updated.
+
+Replace `report task` in the command to see more:
 
 | Question | Query |
 | --- | --- |
-| What is known about the incomplete review? | [`report runs 'gh:example/widget#42' --incomplete`](docs/cli-design.md#run-details-within-a-work-item) |
-| How do tokens and wall time split by role? | [`report breakdown 'gh:example/widget#42'`](docs/cli-design.md#work-item-breakdown), or add `--by status`, `--by harness` or `--by model` |
-| Which work repaired or retried earlier work? | [`report links 'gh:example/widget#42'`](docs/cli-design.md#repair-and-retry-evidence); this sample records none |
+| How long did each Run take, and what did it commit and read from the cache? | [`report runs`](docs/cli-design.md#run-details-within-a-work-item), with `--incomplete` at the end |
+| Where did the tokens and the cost go? | [`report breakdown`](docs/cli-design.md#work-item-breakdown), by role unless you add `--by model`, `--by harness` or `--by status` |
 
-For an agent, append `--compact` to get a summary with named fields, or use
-`art --json` for the full result and `art --json --minify` for the same result
-on one line.
+You can also [compare similar work items](docs/cli-design.md#comparing-work-items)
+by what they used and whether they were accepted.
 
-To compare similar work items, run the [example cohort](examples/cohort.json)
-from the repository root:
+## Use it in your project
 
-```sh
-art --repo demo --data-repo examples/first-report report compare --cohort examples/cohort.json
+Three terms first:
+
+- **Run**: one stretch of agent work, from `art run start` to `art run end`.
+- **Work item**: what the Run works on, a GitHub issue or pull request, written
+  `gh:<owner>/<repo>#<number>`.
+- **Data repository**: the directory that holds the records, outside your
+  project. A plain directory is enough on one computer. Make it a Git repository
+  to share it with your team.
+
+The example uses the Claude Code CLI and a project named `example/widget`.
+Replace the paths and names with your own.
+
+### Set up the data repository (once)
+
+Create a directory, and in it a file `data/v1/datasets.json` that says which
+GitHub repository the `widget` records belong to:
+
+```json
+{
+  "schema_version": 1,
+  "datasets": {
+    "widget": { "work_items": "gh:example/widget" }
+  }
+}
 ```
 
-The cohort file supplies synthetic acceptance results, and the Runs supply a
-lower bound of the tokens spent.
-[Comparing work items](docs/cli-design.md#comparing-work-items) explains the
-evidence that a real comparison needs and how shared Runs count.
+ART never creates this file for you. Without it, `art run start` fails with
+`dataset_undeclared`.
 
-## Connect a project
+Then make the directory your default data repository. Use an absolute path. This
+replaces any defaults you already have:
 
-Installing ART or the [optional Agent Skill][skill] grants no permission to
-collect or publish data. Get that permission first. Then:
+```sh
+art init --data-repo /path/to/agent-runs --repo widget
+```
 
-1. Check the [Adapter Guide][adapters] for the supported logs and versions. You
-   can [verify IDs and discover readers][identity] offline, without opening a
-   log.
-2. Follow the [run workflow][workflow]: confirm where the data goes, check
-   `art --json run status`, and start a Run.
-3. Find the log. For MiniMax Code, Codex Desktop and Claude Code Desktop, ART can
-   [locate the session](skills/agent-run-tracker/references/locating.md) by its
-   native ID if you may read the candidate files.
-4. [Preview the authorized range][preview], then import exactly that range.
+### Record a Run
 
-If a Run was left open, see [startup and recovery][recovery], or
-[older Windows pointers][windows].
+Run these commands in a Git worktree of your project. A worktree can have only
+one active Run, so use a separate worktree for parallel work.
 
-## Data boundaries
+1. Start the Run, then open a **new** Claude Code session for the work:
 
-Raw logs stay local. ART writes selected, redacted records to a data repository:
-run events as JSONL files, and an SQLite index that it can rebuild from them at
-any time. Review the records and validate the entire data root before you share
-them. [Publication][publish] is optional and needs separate authorization.
+   ```sh
+   art run start --task 'gh:example/widget#42' --harness anthropic/claude-code/cli
+   ```
+
+2. After each commit, link it to the Run:
+
+   ```sh
+   art run link-commit
+   ```
+
+3. When the work is done and you have left the session, find its log, usually
+   `~/.claude/projects/<project>/<session ID>.jsonl`. Preview it first, which
+   writes nothing:
+
+   ```sh
+   art ingest inspect claude-code --file /path/to/session.jsonl --finalize
+   ```
+
+4. If the number of requests and the model look right, import it. `--finalize`
+   says that the log will not grow any more, so never use it while the session
+   is still open:
+
+   ```sh
+   art ingest claude-code --file /path/to/session.jsonl --finalize
+   ```
+
+5. End the Run and read the report:
+
+   ```sh
+   art run end --status succeeded
+   art report task 'gh:example/widget#42'
+   ```
+
+Common cases:
+
+- **The session used subagents or compacted its context.** Those logs are in
+  separate files. [Import each one][claude].
+- **One session did several tasks.** [Limit the time range][claude] of the
+  import to leave out the other work.
+- **The report says `partial`.** ART cannot yet prove that the log holds every
+  request, so the usage is a lower bound. `art report doctor` lists the reasons.
+- **The log is incomplete, or you did not import one.** End the Run with
+  `--completeness partial --gap-reason missing_usage`; the default is
+  `complete`.
+- **A Run was left open.** See [startup and recovery][recovery].
+
+With the [Agent Skill][skill], your coding agent can follow the same steps
+itself.
+
+## Supported tools
+
+| Tool | Log | Import command |
+| --- | --- | --- |
+| Claude Code | Session transcript | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
+| Claude Code | OpenTelemetry logs, instead of the transcript | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
+| Codex CLI | Event log | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
+| Codex Desktop | Session log | [`art ingest codex`](docs/sources/codex_desktop_jsonl.md) |
+| GitHub Copilot CLI and App | OpenTelemetry file, enabled before the session starts | [`art ingest copilot-otel`](docs/sources/copilot_otel.md) |
+| Antigravity | Local transcript | [`art ingest antigravity`](docs/sources/antigravity_transcript.md) |
+| MiniMax Code | Session log | [`art ingest mcode`](docs/sources/minimax_code_session_jsonl.md) |
+| ZCode | Session database | [`art ingest zcode`](docs/sources/zcode_session_store.md) |
+| OpenCode | Session database | [`art ingest opencode`](docs/sources/opencode_session_store.md) |
+
+Supported versions, log locations and range options differ, so read the page of
+your tool before you import. To find the identifier for `--harness`:
+
+```sh
+art registry lookup --harness "Codex"
+```
+
+## Data and privacy
+
+- **Raw logs stay local.** ART writes only selected, redacted records to the data
+  repository. It stores no prompts, replies or tool arguments.
+- **Records are plain files.** Runs are JSONL that you can read and review.
+  SQLite is only an index, and ART can rebuild it at any time.
+- **You decide what to publish.** Importing and reporting upload nothing. Only
+  [`art publish`][publish] pushes records to a remote.
+- **Get permission first.** Installing ART or the Skill does not authorize anyone
+  to collect or publish logs. Before you share records, review them and run
+  `art validate`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/data-flow-dark.svg">
@@ -168,58 +253,45 @@ them. [Publication][publish] is optional and needs separate authorization.
 </picture>
 
 The [LaneFlow telemetry contract][contract] defines the event schema and the
-redaction rules. [Upgrades](docs/compatibility.md) only move forward and can
-require a data migration, so read the [release notes][releases] first.
+redaction rules.
 
-## Choose a display language
+## More
 
-ART speaks English and Simplified Chinese:
-
-```sh
-art --lang zh-CN report task --help
-art report task --lang=en --help
-```
-
-Set `ART_LANG=en` or `ART_LANG=zh-CN` to keep a preference. `--lang` overrides
-it, and `--lang auto` follows the system for one invocation. Without a match,
-ART uses English. Commands, flags, identifiers, Compact and JSON output are the
-same in every language. See [language selection](docs/cli-design.md#display-language).
-
-## Scripts and CI
-
-Parse `--json` output, and check the [exit code][exit] and the
-[report fields][reports]. A successful command can return `null` for unknown
-usage, so read `coverage_warnings` before you interpret totals.
+- **Scripts and CI**: use `art --json` for the complete result, and check the
+  [exit code][exit]. A successful command can still return `null` for unknown
+  usage, so read [`coverage_warnings`][reports] before you interpret totals.
+- **For agents**: add `--compact` to a report command for a shorter summary.
+- **Display language**: ART follows your system. Choose another
+  [language][language] with `--lang zh-CN` or `ART_LANG=zh-CN`.
+- **Upgrades**: data only migrates forward. Read the [release notes][releases]
+  and the [compatibility policy](docs/compatibility.md) first.
 
 ## Documentation and help
 
-- [CLI reference][cli] · [Configuration and cache selection][config]
-- [Build from a reviewed commit][build] · [Install the Skill][skill] · [Symposium][symposium]
-- [Harness and model IDs](docs/registry.md) · [Architecture and commit mapping](docs/architecture.md)
-- [Get help or report a problem][issues]. Keep private logs and credentials out of issues.
+- [CLI reference][cli] · [Configuration][config] · [Adapter guide](docs/adapters.md)
+- [Architecture and commit mapping](docs/architecture.md) · [Tool and model IDs](docs/registry.md)
+- [Build from a reviewed commit][build]
+
+If something goes wrong, [open an issue][issues]. Keep private logs and
+credentials out of it.
 
 ## License
 
 [Apache License 2.0](LICENSE)
 
-[sample]: examples/first-report/data/
-[implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
-[rustup]: https://rustup.rs/
+[issue135]: https://github.com/illusion-tech/agent-run-tracker/issues/135
+[runs]: https://github.com/illusion-tech/laneflow-agent-runs
 [release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.10.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
-[adapters]: docs/adapters.md
-[identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline
-[skill]: skills/agent-run-tracker/references/installation.md
-[workflow]: skills/agent-run-tracker/SKILL.md#bind-the-worktree-and-destination
-[preview]: docs/cli-design.md#preview-identity-and-selection
+[claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
 [recovery]: docs/cli-design.md#startup-and-failure-recovery
-[windows]: docs/cli-design.md#recover-an-older-windows-pointer
+[skill]: skills/agent-run-tracker/references/installation.md
 [publish]: docs/cli-design.md#publication-art-publish
 [contract]: https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md
-[reports]: docs/cli-design.md#reporting--diagnostics-art-report
 [exit]: docs/cli-design.md#5-exit-code-contract
+[reports]: docs/cli-design.md#reporting--diagnostics-art-report
+[language]: docs/cli-design.md#display-language
 [cli]: docs/cli-design.md#4-command-tree
 [config]: docs/cli-design.md#2-global-options--configuration-precedence
 [build]: skills/agent-run-tracker/SKILL.md#check-or-install-the-cli
-[symposium]: skills/agent-run-tracker/references/installation.md#optional-symposium-distribution
 [issues]: https://github.com/illusion-tech/agent-run-tracker/issues
