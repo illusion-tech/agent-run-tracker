@@ -10,9 +10,11 @@ are described on their GitHub Release pages.
 - **Publishing where only the REST API is available.** The portable Skill let the
   check of `art publish --via pr` stand in for the GraphQL query of the affected
   pull requests, but that check sees only pull requests in the data repository,
-  not one from it into one of its forks. The Skill now asks first for proof
-  through the REST API that the data repository is not a fork and has no forks,
-  and otherwise stops. The behavior of `art` does not change.
+  not one from it into one of its forks. The Skill now asks for proof through the
+  REST API that the data repository is not a fork and has no forks, before the
+  approval and again right before each publication, and otherwise stops. Its `gh`
+  commands always name the host, so `GH_HOST` cannot send them to another one. The
+  behavior of `art` does not change.
 
 ## 0.10.0
 
