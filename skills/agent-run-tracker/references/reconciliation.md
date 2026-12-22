@@ -496,7 +496,10 @@ recreate the pointer, or use `run end --run` as a fallback: an explicit end also
 leaves the pointer in place. The one exception is a Run that ART itself reports as
 `interrupted_start`: its start was killed before the Run became active, so no work
 was recorded under it. End it with the reported ID and month:
-`art run end --run <run_id> --year-month <year_month> --status cancelled`.
+`art run end --run <run_id> --year-month <year_month> --status cancelled`. If the
+report has `unverified`, ART could not read the record. Keep the ID, make
+`jsonl_path` readable, and end the Run only if the record is there. ART reports
+such a Run once.
 
 If the local clock is earlier than the saved start, wait for it to catch up.
 Before you retry, verify that the pointer still matches and that no end was
@@ -522,13 +525,13 @@ hand. For a lock, act on the code of the error:
 
 - `lock_held`: another process is writing. Wait for it, and then repeat the
   command.
-- `lock_unverified`: ART cannot tell whether the holder has exited. The lock file
-  comes from ART 0.10.0 or earlier, or from another system such as WSL. Ask the
-  owner of the worktree to verify that no writer is running before the named file
-  is removed.
+- `lock_unverified`: ART cannot tell whether the holder has exited. The holder can
+  be ART 0.10.0 or earlier, ART on another system such as WSL, or ART that writes
+  the same records through another data repository directory. Ask the owner of the
+  worktree to verify that no writer is running before the named file is removed.
 
-ART takes over the lock of a killed process by itself. Repeat the command, and
-remove nothing.
+In all other cases ART takes over the lock of a killed process by itself. Repeat
+the command, and remove nothing.
 
 For an old Windows pointer such as `C:records`, return to the original directory
 on that drive, and verify that the saved path resolves to the approved absolute

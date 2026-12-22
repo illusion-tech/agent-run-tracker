@@ -93,6 +93,13 @@ impl Fingerprint {
     }
 }
 
+/// The volume and file identity of an open file. Empty where the platform has
+/// none.
+pub(crate) fn file_identity(file: &File) -> std::io::Result<Vec<u8>> {
+    let (id, _) = platform_identity(file, &file.metadata()?)?;
+    Ok(id)
+}
+
 #[cfg(unix)]
 fn platform_identity(_: &File, meta: &fs::Metadata) -> std::io::Result<(Vec<u8>, i64)> {
     use std::os::unix::fs::MetadataExt;

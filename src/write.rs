@@ -700,15 +700,14 @@ pub fn acquire_run_write_lock(
 
 /// Lock the PR and link records of the dataset in `dir`.
 ///
-/// One guard serves the whole data repository: two dataset names can lead to
-/// one directory through links, and separate guards would let one holder take
-/// over the lock of the other. A writer waits for the guard, so that writes
-/// to different datasets still do not refuse each other.
+/// One guard serves the whole data repository, because two dataset names can
+/// lead to one directory through links. A writer waits for the guard, so that
+/// writes to different datasets still do not refuse each other.
 pub(crate) fn metadata_lock(root: &Path, dir: &Path) -> Result<SingleWriterLock, String> {
     SingleWriterLock::with_guard(
         &dir.join(".art-metadata.lock"),
         &local_state_dir(root)?.join("metadata.lock"),
-        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(10),
     )
 }
 

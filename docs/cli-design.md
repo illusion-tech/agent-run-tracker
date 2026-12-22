@@ -393,7 +393,16 @@ lock that a process still holds, and refuses in two cases with exit code `1`:
 | Code | Meaning |
 | --- | --- |
 | `lock_held` | Another process holds the lock. Retry when it has finished. |
-| `lock_unverified` | The lock file belongs to ART 0.10.0 or earlier, or to ART on another system that reaches the same files, such as WSL. ART cannot tell whether its holder has exited. Check the running processes, the pointer and the JSONL. Delete the named file only after you have confirmed that no ART process is writing. |
+| `lock_unverified` | ART cannot tell whether the holder of the lock file has exited. Check the running processes, the pointer and the JSONL. Delete the named file only after you have confirmed that no ART process is writing. |
+
+A lock file is unverified if it comes from:
+
+- ART 0.10.0 or earlier;
+- ART on another system that reaches the same files, such as WSL;
+- ART that writes the same records through
+  [another data repository directory](#linked-record-directories);
+- a process killed while it took a lock on a file system without hard links,
+  which leaves an empty file.
 
 A start that was killed after it wrote the Run and before it published the
 pointer leaves an open Run that no pointer names. The next command that takes
@@ -403,6 +412,12 @@ the pointer lock reports it once. Start prints a note on stderr, also with
 active Run, adds it to its error. ART keeps the record. Nothing was recorded
 under this Run, so end it with
 `art run end --run <RUN_ID> --year-month <YYYY-MM> --status cancelled`.
+
+If ART cannot read the record at that moment, for example because the disk of
+the data repository is not mounted, it reports the Run all the same and gives
+the reason, in JSON as `unverified`. Whether the start wrote the record is then
+unknown. Keep the ID, and check `jsonl_path` when it is readable again: the lock
+file that named the Run is gone.
 
 Never bypass a live lock or discard a damaged pointer.
 

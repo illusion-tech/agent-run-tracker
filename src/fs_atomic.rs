@@ -18,32 +18,24 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Version of the mark that a release with recoverable locks writes.
 const LOCK_MARK: u32 = 1;
 
-/// The content of a lock file whose holder also holds an operating-system
-/// file lock, its guard. Releases up to 0.10.0 write `pid=<n>` instead and
-/// hold no guard.
+/// The content of a lock file whose holder also holds a guard, an
+/// operating-system file lock. Releases up to 0.10.0 write `pid=<n>` instead
+/// and hold no guard.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LockMark {
     art_lock: u32,
-    /// Windows and WSL reach the same files but do not see each other's file
-    /// locks, so a guard proves nothing about a holder on another system.
     os: String,
+    /// The identity of the guard file. `None` where the file system states
+    /// none: such a lock file is never taken over.
+    guard: Option<String>,
     pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<serde_json::Value>,
 }
 
 impl LockMark {
-    fn new(note: Option<serde_json::Value>) -> Self {
-        Self {
-            art_lock: LOCK_MARK,
-            os: std::env::consts::OS.to_owned(),
-            pid: std::process::id(),
-            note,
-        }
-    }
-
-    /// The mark in the lock file at `path`, if a process of this system wrote
-    /// it. Any other content, an empty file included, is no mark.
+    /// The mark in the lock file at `path`. Any other content, an empty file
+    /// included, is no mark.
     fn read(path: &Path) -> std::io::Result<Option<Self>> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Ok(None);
@@ -52,14 +44,74 @@ impl LockMark {
         fs::File::open(path)?
             .take(64 * 1024)
             .read_to_end(&mut bytes)?;
-        Ok(serde_json::from_slice::<Self>(&bytes)
-            .ok()
-            .filter(|mark| mark.art_lock == LOCK_MARK && mark.os == std::env::consts::OS))
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+}
+
+/// What the holder of a guard writes into lock files and accepts in them.
+#[derive(Clone, Debug)]
+struct Owner {
+    /// Windows and WSL reach the same files but do not see each other's file
+    /// locks, so a guard proves nothing about a holder on another system.
+    os: String,
+    guard: Option<String>,
+    guard_path: PathBuf,
+}
+
+impl Owner {
+    fn new(guard_path: &Path, guard: &fs::File) -> Self {
+        let identity = crate::catalog::file_identity(guard).unwrap_or_default();
+        let hex: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
+        Self {
+            os: std::env::consts::OS.to_owned(),
+            guard: (!hex.is_empty()).then_some(hex),
+            guard_path: guard_path.to_path_buf(),
+        }
     }
 
-    fn line(&self) -> Result<String, String> {
-        let text = serde_json::to_string(self).map_err(|err| format!("序列化锁标记失败: {err}"))?;
+    /// Whether the guard held here is the one that the holder of a lock file
+    /// with this mark held. Two data repositories can reach one record
+    /// directory through links and still have a guard each.
+    fn proves(&self, mark: &LockMark) -> bool {
+        mark.art_lock == LOCK_MARK
+            && mark.os == self.os
+            && self.guard.is_some()
+            && mark.guard == self.guard
+    }
+
+    fn mark(&self, note: Option<serde_json::Value>) -> Result<String, String> {
+        let text = serde_json::to_string(&LockMark {
+            art_lock: LOCK_MARK,
+            os: self.os.clone(),
+            guard: self.guard.clone(),
+            pid: std::process::id(),
+            note,
+        })
+        .map_err(|err| format!("序列化锁标记失败: {err}"))?;
         Ok(format!("{text}\n"))
+    }
+}
+
+/// The content of a lock file before it takes its place. Each has a name of
+/// its own, because a process on another system can stage one for the same
+/// lock at the same time.
+struct Stage(PathBuf);
+
+impl Stage {
+    fn write(guard_path: &Path, text: &str) -> Result<Self, String> {
+        let mut id = [0_u8; 8];
+        getrandom::fill(&mut id).map_err(|err| format!("生成随机数失败: {err}"))?;
+        let path = suffixed(guard_path, &format!(".{:016x}.new", u64::from_le_bytes(id)));
+        if !create_lock_file(&path, text)? {
+            return Err(format!("临时文件 {} 已存在", path.display()));
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -68,14 +120,13 @@ impl LockMark {
 /// The existence of the lock file keeps out releases up to 0.10.0 and
 /// processes on another system. Its holder also holds a guard, an
 /// operating-system file lock that ends with the process. A lock file left by
-/// a killed process is therefore taken over: it carries a [`LockMark`], and
-/// whoever holds the guard knows that no process on this system holds the
-/// lock. A lock file without a mark of this system is never taken over.
+/// a killed process is therefore taken over: its [`LockMark`] names the guard,
+/// and whoever holds that guard on the same system knows that no process holds
+/// the lock. Any other lock file is never taken over.
 #[derive(Debug)]
 pub struct SingleWriterLock {
     path: PathBuf,
-    /// Where a new lock file is written before it takes its place.
-    stage: Option<PathBuf>,
+    owner: Option<Owner>,
     interrupted: Option<serde_json::Value>,
     /// Dropped after the lock file is removed.
     _guard: Option<ProcessLock>,
@@ -87,8 +138,8 @@ impl SingleWriterLock {
     ///
     /// # Errors
     /// Fails with `lock_held` when another process holds the lock, and with
-    /// `lock_unverified` when the lock file may belong to an earlier release
-    /// or to another system.
+    /// `lock_unverified` when a lock file is there whose holder this guard
+    /// says nothing about.
     pub fn acquire(lock_path: &Path) -> Result<Self, String> {
         Self::with_guard(
             lock_path,
@@ -99,29 +150,39 @@ impl SingleWriterLock {
 
     /// Take the lock with a guard elsewhere, waiting up to `wait` for the
     /// guard. The directory of the lock file must exist.
-    pub(crate) fn with_guard(
+    ///
+    /// # Errors
+    /// As [`Self::acquire`].
+    pub fn with_guard(
         lock_path: &Path,
         guard_path: &Path,
         wait: std::time::Duration,
     ) -> Result<Self, String> {
         let guard =
             ProcessLock::acquire_within(guard_path, wait)?.ok_or_else(|| lock_held(lock_path))?;
-        Self::place(lock_path, suffixed(guard_path, ".new"), Some(guard))
+        let owner = Owner::new(guard_path, &guard.file);
+        Self::place(lock_path, owner, Some(guard), |from, to| {
+            fs::hard_link(from, to)
+        })
     }
 
     /// Take the lock of one Run file in a data repository whose ingest lock
     /// the caller holds until this lock is dropped. The ingest lock is the
-    /// guard of every Run lock, so the marked ones of other Runs in the same
-    /// directory have no holder either. They are removed, because a Run whose
-    /// start was killed is not written again.
+    /// guard. Lock files of other Runs in the same directory that name it have
+    /// no holder either, and are removed, because a Run whose start was killed
+    /// is not written again.
     pub(crate) fn under_ingest_lock(lock_path: &Path, ingest: &IngestLock) -> Result<Self, String> {
-        let lock = Self::place(lock_path, suffixed(&ingest.path, ".new"), None)?;
+        let owner = Owner::new(&ingest.path, &ingest.file);
+        let lock = Self::place(lock_path, owner.clone(), None, |from, to| {
+            fs::hard_link(from, to)
+        })?;
         let siblings = lock_path.parent().and_then(|dir| fs::read_dir(dir).ok());
         for entry in siblings.into_iter().flatten().flatten() {
             let path = entry.path();
             if entry.file_name().to_string_lossy().ends_with(".jsonl.lock")
                 && Some(entry.file_name().as_os_str()) != lock_path.file_name()
-                && LockMark::read(&path).is_ok_and(|mark| mark.is_some())
+                && LockMark::read(&path)
+                    .is_ok_and(|mark| mark.is_some_and(|mark| owner.proves(&mark)))
             {
                 let _ = fs::remove_file(path);
             }
@@ -138,30 +199,37 @@ impl SingleWriterLock {
         }
         Ok(Self {
             path: lock_path.to_path_buf(),
-            stage: None,
+            owner: None,
             interrupted: None,
             _guard: None,
         })
     }
 
     /// Create the lock file, or take over the one that an interrupted process
-    /// left. The caller holds the guard, so nobody else writes `stage`.
-    fn place(lock_path: &Path, stage: PathBuf, guard: Option<ProcessLock>) -> Result<Self, String> {
-        let interrupted = if create_marked(&stage, lock_path)? {
+    /// left. The caller holds the guard of `owner`.
+    fn place(
+        lock_path: &Path,
+        owner: Owner,
+        guard: Option<ProcessLock>,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Self, String> {
+        let interrupted = if create_marked(&owner, lock_path, link)? {
             None
         } else {
             let mark = LockMark::read(lock_path).map_err(|err| match err.kind() {
-                // An earlier release just released it.
+                // Its holder just released it.
                 ErrorKind::NotFound => lock_held(lock_path),
                 _ => format!("读取锁文件 {} 失败: {err}", lock_path.display()),
             })?;
-            // The file stays as it is, so no other release can slip in and
-            // the note is kept until it is replaced or the lock released.
-            mark.ok_or_else(|| lock_unverified(lock_path))?.note
+            // The file stays as it is, so nobody can slip in, and the note is
+            // kept until it is replaced or the lock released.
+            mark.filter(|mark| owner.proves(mark))
+                .ok_or_else(|| lock_unverified(lock_path))?
+                .note
         };
         Ok(Self {
             path: lock_path.to_path_buf(),
-            stage: Some(stage),
+            owner: Some(owner),
             interrupted,
             _guard: guard,
         })
@@ -170,15 +238,18 @@ impl SingleWriterLock {
     /// Record in the lock file what the holder is about to do. The next
     /// holder reads it with [`Self::interrupted`] if this one is killed.
     pub(crate) fn note(&self, note: serde_json::Value) -> Result<(), String> {
-        let stage = self
-            .stage
-            .as_deref()
-            .ok_or("锁没有持有证明，不能写入标记")?;
-        write_stage(stage, &LockMark::new(Some(note)).line()?)?;
-        fs::rename(stage, &self.path).map_err(|err| {
-            let _ = fs::remove_file(stage);
-            format!("更新锁文件 {} 失败: {err}", self.path.display())
-        })
+        self.note_by(note, |from, to| fs::rename(from, to))
+    }
+
+    fn note_by(
+        &self,
+        note: serde_json::Value,
+        rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        let owner = self.owner.as_ref().ok_or("锁没有持有证明，不能写入标记")?;
+        let stage = Stage::write(&owner.guard_path, &owner.mark(Some(note))?)?;
+        rename(&stage.0, &self.path)
+            .map_err(|err| format!("更新锁文件 {} 失败: {err}", self.path.display()))
     }
 
     /// The note of the killed process whose lock file was taken over.
@@ -203,38 +274,21 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Write the content of a lock file before it takes its place.
-fn write_stage(stage: &Path, text: &str) -> Result<(), String> {
-    // Removed first: it can still be linked to the lock file that a killed
-    // process was creating.
-    match fs::remove_file(stage) {
-        Err(err) if err.kind() != ErrorKind::NotFound => {
-            return Err(format!("清理 {} 失败: {err}", stage.display()));
-        }
-        _ => {}
-    }
-    fs::write(stage, text).map_err(|err| format!("写入 {} 失败: {err}", stage.display()))
-}
-
 /// Publish a marked lock file in one step, so that a process killed here
 /// leaves no file without a mark. `false` means that the file exists.
-fn create_marked(stage: &Path, lock_path: &Path) -> Result<bool, String> {
-    create_marked_by(stage, lock_path, |from, to| fs::hard_link(from, to))
-}
-
-fn create_marked_by(
-    stage: &Path,
+fn create_marked(
+    owner: &Owner,
     lock_path: &Path,
     link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<bool, String> {
-    let text = LockMark::new(None).line()?;
-    write_stage(stage, &text)?;
-    let linked = link(stage, lock_path);
-    let _ = fs::remove_file(stage);
-    match linked {
+    let text = owner.mark(None)?;
+    let stage = Stage::write(&owner.guard_path, &text)?;
+    match link(&stage.0, lock_path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
-        // Not every file system has hard links.
+        // Without hard links, or between two mounts, the file exists for a
+        // moment before its mark does. A process killed in that moment leaves
+        // an empty file, which nobody takes over.
         Err(_) => create_lock_file(lock_path, &text),
     }
 }
@@ -264,9 +318,16 @@ fn lock_held(path: &Path) -> String {
 
 fn lock_unverified(path: &Path) -> String {
     format!(
-        "检测到并发写入冲突：锁文件 `{}` 可能属于 art 0.10.0 或更早版本，或属于另一系统（如 WSL）中的 art，无法确认其持有者已退出；请先确认没有 art 进程在写入，再删除该文件并重试 (lock_unverified)",
+        "检测到并发写入冲突：无法确认锁文件 `{}` 的持有者已退出。它可能属于 art 0.10.0 或更早版本、另一系统（如 WSL）中的 art，或经另一个数据仓目录写入的 art；在不支持硬链接的文件系统上，取锁时被强制结束也会留下空的锁文件。请先确认没有 art 进程在写入，再删除该文件并重试 (lock_unverified)",
         path.display()
     )
+}
+
+/// The stable code of an error of [`SingleWriterLock`], if it is a conflict.
+pub(crate) fn lock_code(err: &str) -> Option<&'static str> {
+    ["lock_held", "lock_unverified"]
+        .into_iter()
+        .find(|code| err.ends_with(&format!(" ({code})")))
 }
 
 /// 将完整字节内容写入同目录临时文件并原子替换目标路径。
@@ -535,52 +596,195 @@ fn write_bytes_atomic_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{LockMark, SingleWriterLock, create_marked_by, replace_verified};
+    use super::{
+        IngestLock, LockMark, Owner, ProcessLock, SingleWriterLock, lock_code, replace_verified,
+    };
     use std::fs;
+    use std::path::{Path, PathBuf};
 
-    #[test]
-    fn a_lock_file_is_never_seen_without_its_mark() {
+    fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(crate::run_id::generate_run_id().unwrap());
         fs::create_dir(&dir).unwrap();
-        let (lock, stage) = (dir.join("a.lock"), dir.join("a.lock.guard.new"));
-        let marked = || LockMark::read(&lock).unwrap().is_some();
-        let names = || {
-            let mut names: Vec<_> = fs::read_dir(&dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            names.sort();
-            names
-        };
-        // A file system without hard links.
-        let unsupported = |_: &_, _: &_| Err(std::io::ErrorKind::Unsupported.into());
-        assert!(create_marked_by(&stage, &lock, unsupported).unwrap());
-        assert!(marked());
-        assert!(!create_marked_by(&stage, &lock, unsupported).unwrap());
-        assert_eq!(names(), ["a.lock"]);
+        dir
+    }
 
-        // Killed after the link, before the staged name was removed: writing
-        // the next mark must not empty the lock file through that name.
-        fs::hard_link(&lock, &stage).unwrap();
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn code(result: Result<SingleWriterLock, String>) -> &'static str {
+        lock_code(&result.unwrap_err()).unwrap()
+    }
+
+    /// Windows and WSL can both hold the guard of one lock, because neither
+    /// sees the file lock of the other. They even see one guard file.
+    #[test]
+    fn two_systems_never_hold_one_lock() {
+        let dir = temp_dir();
+        let lock = dir.join("a.lock");
+        let owner = |os: &str| Owner {
+            os: os.to_owned(),
+            guard: Some("01".to_owned()),
+            guard_path: dir.join("a.lock.guard"),
+        };
+        let holder = || LockMark::read(&lock).unwrap().unwrap();
+        type Link = fn(&Path, &Path) -> std::io::Result<()>;
+        let hard_link: Link = |from, to| fs::hard_link(from, to);
+        for link in [hard_link, unsupported] {
+            // Both have staged their mark when the first one places its own.
+            let mut wsl = None;
+            let windows = SingleWriterLock::place(&lock, owner("windows"), None, |from, to| {
+                let mut placed = None;
+                wsl = Some(SingleWriterLock::place(
+                    &lock,
+                    owner("linux"),
+                    None,
+                    |wsl_from, wsl_to| {
+                        placed = Some(fs::hard_link(from, to));
+                        link(wsl_from, wsl_to)
+                    },
+                ));
+                placed.unwrap()
+            })
+            .unwrap();
+            assert_eq!(code(wsl.unwrap()), "lock_unverified");
+            assert_eq!(holder().os, "windows");
+
+            // The other one tries again while the holder replaces its mark.
+            windows
+                .note_by(serde_json::json!({"step": 1}), |from, to| {
+                    let wsl = SingleWriterLock::place(&lock, owner("linux"), None, link);
+                    assert_eq!(code(wsl), "lock_unverified");
+                    fs::rename(from, to)
+                })
+                .unwrap();
+            assert_eq!(
+                (holder().os.as_str(), holder().note),
+                ("windows", Some(serde_json::json!({"step": 1})))
+            );
+            drop(windows);
+
+            // The other one is done before the first one places its mark.
+            let mut wsl = None;
+            let windows = SingleWriterLock::place(&lock, owner("windows"), None, |from, to| {
+                wsl = Some(SingleWriterLock::place(
+                    &lock,
+                    owner("linux"),
+                    None,
+                    hard_link,
+                ));
+                link(from, to)
+            });
+            assert_eq!(code(windows), "lock_unverified");
+            assert_eq!(holder().os, "linux");
+            drop(wsl.unwrap().unwrap());
+            assert_eq!(names(&dir), [] as [&str; 0]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two data repositories can reach one record directory through links, and
+    /// still have an ingest lock each.
+    #[test]
+    fn a_lock_is_only_taken_over_with_the_guard_of_its_holder() {
+        let dir = temp_dir();
+        let (one, other) = (dir.join(".r1.jsonl.lock"), dir.join(".r2.jsonl.lock"));
+        let wait = std::time::Duration::from_millis(50);
+        let ingest = |root: &str| IngestLock::acquire(&dir.join(root), wait).unwrap();
+        let (a, b) = (ingest("a"), ingest("b"));
+        let held = SingleWriterLock::under_ingest_lock(&one, &a).unwrap();
+        let mark = fs::read(&one).unwrap();
+        assert_eq!(
+            code(SingleWriterLock::under_ingest_lock(&one, &b)),
+            "lock_unverified"
+        );
+        // Nor does a write to another Run remove it.
+        drop(SingleWriterLock::under_ingest_lock(&other, &b).unwrap());
+        assert_eq!(fs::read(&one).unwrap(), mark);
+        drop(held);
+        drop(SingleWriterLock::under_ingest_lock(&one, &b).unwrap());
+
+        // Left by a killed process: only its own data repository proves that.
+        fs::write(&one, &mark).unwrap();
+        assert_eq!(
+            code(SingleWriterLock::under_ingest_lock(&one, &b)),
+            "lock_unverified"
+        );
+        drop(SingleWriterLock::under_ingest_lock(&other, &b).unwrap());
+        assert!(one.exists());
+        drop(SingleWriterLock::under_ingest_lock(&other, &a).unwrap());
+        assert!(!one.exists());
+        fs::write(&one, &mark).unwrap();
+        drop(SingleWriterLock::under_ingest_lock(&one, &a).unwrap());
+        assert_eq!(names(&dir), ["a", "b"]);
+
+        // Where a file has no identity, nothing is taken over.
+        let unknown = Owner {
+            guard: None,
+            ..Owner::new(&dir.join("a"), &a.file)
+        };
+        fs::write(&one, unknown.mark(None).unwrap()).unwrap();
+        let again =
+            SingleWriterLock::place(&one, unknown, None, |from, to| fs::hard_link(from, to));
+        assert_eq!(code(again), "lock_unverified");
+        drop((a, b));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_mark_of_a_killed_holder_is_kept_until_its_successor_is_done() {
+        let dir = temp_dir();
+        let lock = dir.join("a.lock");
         let held = SingleWriterLock::acquire(&lock).unwrap();
-        assert!(marked() && held.interrupted().is_none());
+        assert!(held.interrupted().is_none());
         held.note(serde_json::json!({"step": 1})).unwrap();
         let left = fs::read(&lock).unwrap();
-        assert!(SingleWriterLock::acquire(&lock).is_err());
+        assert_eq!(code(SingleWriterLock::acquire(&lock)), "lock_held");
         assert_eq!(fs::read(&lock).unwrap(), left);
         drop(held);
-        assert_eq!(names(), ["a.lock.guard"]);
-
-        // The note of a killed holder stays until its successor is done.
-        fs::write(&lock, &left).unwrap();
+        assert_eq!(names(&dir), ["a.lock.guard"]);
         for _ in 0..2 {
+            fs::write(&lock, &left).unwrap();
             let next = SingleWriterLock::acquire(&lock).unwrap();
             assert_eq!(next.interrupted(), Some(&serde_json::json!({"step": 1})));
             assert_eq!(fs::read(&lock).unwrap(), left);
             drop(next);
             assert!(!lock.exists());
-            fs::write(&lock, &left).unwrap();
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Without hard links the lock file exists before its mark does. What a
+    /// kill in between leaves could belong to anyone, and the error says so.
+    #[test]
+    fn without_hard_links_a_kill_can_leave_a_lock_that_stays() {
+        let dir = temp_dir();
+        let lock = dir.join("a.lock");
+        let guard = ProcessLock::try_acquire(&dir.join("a.lock.guard"), "busy").unwrap();
+        let owner = Owner::new(&dir.join("a.lock.guard"), &guard.file);
+        let take = || SingleWriterLock::place(&lock, owner.clone(), None, unsupported);
+        let held = take().unwrap();
+        let mark = fs::read(&lock).unwrap();
+        drop(held);
+        // Killed after the mark was written.
+        fs::write(&lock, &mark).unwrap();
+        drop(take().unwrap());
+        assert!(!lock.exists());
+        // Killed before.
+        fs::write(&lock, "").unwrap();
+        let refused = take().unwrap_err();
+        assert_eq!(lock_code(&refused), Some("lock_unverified"));
+        assert!(refused.contains("硬链接"), "{refused}");
+        assert_eq!(fs::read(&lock).unwrap(), b"");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -612,7 +816,7 @@ pub const PROCESS_LOCK_GRACE: std::time::Duration = std::time::Duration::from_mi
 /// is held, in this process as in another.
 #[derive(Debug)]
 pub struct ProcessLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl ProcessLock {
@@ -651,7 +855,7 @@ impl ProcessLock {
         let deadline = std::time::Instant::now() + wait;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(Self { _file: file })),
+                Ok(()) => return Ok(Some(Self { file })),
                 Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -675,7 +879,7 @@ impl ProcessLock {
 pub struct IngestLock {
     path: PathBuf,
     owner: std::thread::ThreadId,
-    _file: fs::File,
+    file: fs::File,
 }
 
 /// Lock files held by threads of this process.
@@ -743,7 +947,7 @@ impl IngestLock {
         Ok(Self {
             path,
             owner: me,
-            _file: file,
+            file,
         })
     }
 

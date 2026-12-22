@@ -1204,7 +1204,9 @@ fn run() -> ExitCode {
     // This also covers failures before dispatch, such as a broken config.
     let result = execute(cli, lang).map_err(|err| match (private_error, err) {
         (_, CliError::Links(code)) => match code {
-            "read_failed" | "write_conflict" | "lock_unverified" => CliError::Runtime(code.into()),
+            "read_failed" | "write_conflict" | "lock_held" | "lock_unverified" => {
+                CliError::Runtime(code.into())
+            }
             _ => CliError::Validation(code.into()),
         },
         (Some("compare_query_failed"), CliError::Validation(code)) => {
@@ -1646,6 +1648,16 @@ fn linked_tasks(path: &Path) -> Result<Vec<String>, CliError> {
 
 /// What to do with a Run that a killed `art run start` left without a pointer.
 fn interrupted_start_text(lang: Lang, found: &InterruptedStart) -> String {
+    if let Some(reason) = &found.unverified {
+        return msg!(
+            lang,
+            "interrupted-start-unverified",
+            id = found.run_id,
+            month = found.year_month,
+            path = found.jsonl_path.display(),
+            reason = reason
+        );
+    }
     msg!(
         lang,
         "interrupted-start",
