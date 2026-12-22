@@ -385,10 +385,26 @@ and retry only after you have fixed the cause and confirmed that the record is
 gone and the worktree idle. If the removal failed, keep the reported record
 for recovery.
 
-An interrupted process can leave a lock, or a record without a pointer. The
-owner of the worktree checks running processes, the pointer and the JSONL
-before clearing a stale lock. Never bypass a live lock or discard a damaged
-pointer.
+Repeat a command that was killed. The next command takes over a lock that the
+killed process left
+([architecture section 6.8](architecture.md#lock-files)). It never takes over a
+lock that a process still holds, and refuses in two cases with exit code `1`:
+
+| Code | Meaning |
+| --- | --- |
+| `lock_held` | Another process holds the lock. Retry when it has finished. |
+| `lock_unverified` | The lock file belongs to ART 0.10.0 or earlier, or to ART on another system that reaches the same files, such as WSL. ART cannot tell whether its holder has exited. Check the running processes, the pointer and the JSONL. Delete the named file only after you have confirmed that no ART process is writing. |
+
+A start that was killed after it wrote the Run and before it published the
+pointer leaves an open Run that no pointer names. The next command that takes
+the pointer lock reports it once. Start prints a note on stderr, also with
+`--quiet`; with `--json`, it adds `interrupted_start` with `run_id`,
+`year_month` and `jsonl_path`. A command that fails, such as an end without an
+active Run, adds it to its error. ART keeps the record. Nothing was recorded
+under this Run, so end it with
+`art run end --run <RUN_ID> --year-month <YYYY-MM> --status cancelled`.
+
+Never bypass a live lock or discard a damaged pointer.
 
 Releases before `v0.3.0` do not honor the worktree lock and can replace a
 pointer without warning. Do not mix them with later releases in one worktree.
@@ -679,6 +695,9 @@ art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>]
 - Start reports a build that does not match the
   [pinned release](#pinned-release) before it writes the Run; `--json` adds
   `art_pin`.
+- Start also reports a Run that an earlier start left without a pointer when it
+  was killed; `--json` adds `interrupted_start`
+  ([failure recovery](#startup-and-failure-recovery)).
 
 #### Show the active Run
 
@@ -931,10 +950,9 @@ the Run open, with or without `--allow-partial`.
   remove the record once the Run has ended.
 - **Locks.** The lock of the record is an operating-system file lock, released
   when its holder exits. While one process holds it, a second `finalize` or an
-  end of the Run fails at once. A lock file left by a crash blocks nothing. The
-  pointer lock and the Run file lock behave as for every other command: an
-  interrupted process can
-  [leave them behind](#startup-and-failure-recovery).
+  end of the Run fails at once. The pointer lock and the Run file lock behave as
+  for [every other command](#startup-and-failure-recovery). After a crash, run
+  the same command again.
 - **Publication.** `finalize` never publishes. A trigger that should publish
   runs `art publish` afterwards.
 

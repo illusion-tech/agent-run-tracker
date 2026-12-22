@@ -151,7 +151,7 @@ impl DataRepo {
             CatalogError::Invalid(message) => WriteError::Validation(message),
             other => runtime(other.message()),
         })?;
-        let run = OpenRun::open(&self.root, target, mode)?;
+        let run = OpenRun::open(&self.root, target, mode, &lock)?;
         // A Run has one file: a new file is never opened beside another of
         // the same Run, in any repository or month.
         if !run.existed
@@ -208,18 +208,26 @@ struct OpenRun {
 }
 
 impl OpenRun {
-    /// Open a Run file under its file lock and read its records.
-    fn open(root: &Path, target: RunRef<'_>, mode: RunOpen) -> Result<Self, WriteError> {
+    /// Open a Run file under its file lock and read its records. `ingest` is
+    /// the ingest lock of `root`; it proves that a Run lock left by a killed
+    /// process has no holder.
+    fn open(
+        root: &Path,
+        target: RunRef<'_>,
+        mode: RunOpen,
+        ingest: &IngestLock,
+    ) -> Result<Self, WriteError> {
         let path = resolve_run_file(root, target.repo, target.month, target.run_id)
             .map_err(WriteError::Validation)?;
         let lock_path = lock_for_run(&path, target.run_id);
-        let lock = match mode {
-            RunOpen::Existing => SingleWriterLock::in_existing_dir(&lock_path)
-                .map_err(|err| runtime(format!("{err}，请核对数据仓分支与 Run 锁")))?,
-            RunOpen::Create | RunOpen::CreateOrAppend => {
-                SingleWriterLock::acquire(&lock_path).map_err(runtime)?
-            }
-        };
+        // 追加已有记录时，不能为了取锁而重建已移走的数据目录。
+        if mode != RunOpen::Existing
+            && let Some(dir) = lock_path.parent()
+        {
+            fs::create_dir_all(dir)
+                .map_err(|err| runtime(format!("创建目录 {} 失败: {err}", dir.display())))?;
+        }
+        let lock = SingleWriterLock::under_ingest_lock(&lock_path, ingest).map_err(runtime)?;
         let unavailable = |err: std::io::Error| {
             runtime(format!(
                 "原始记录 {} 不可用，请核对数据仓分支后重试: {err}",
@@ -648,6 +656,14 @@ pub fn resolve_run_file(
     Ok(file)
 }
 
+/// Whether a Run file already holds its end.
+pub fn run_has_ended(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|record| record["event_type"] == "run_ended")
+    })
+}
+
 fn lock_for_run(path: &Path, run_id: &str) -> PathBuf {
     path.with_file_name(format!(".{run_id}.jsonl.lock"))
 }
@@ -665,7 +681,10 @@ pub fn run_write_lock_path(
     )
 }
 
-/// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入立即拒绝。
+/// 获取单个 Run JSONL 文件的单写者锁；同一 Run 并发写入被拒绝。
+///
+/// 供不经 [`DataRepo`] 写入的调用方使用。它不持有数据仓的 `ingest.lock`，所以进程被强制
+/// 结束后留下的锁文件不会被接管，须手动核对并删除。
 pub fn acquire_run_write_lock(
     data_repo_root: &Path,
     repo_name: &str,
@@ -673,7 +692,24 @@ pub fn acquire_run_write_lock(
     run_id: &str,
 ) -> Result<SingleWriterLock, String> {
     let path = resolve_run_file(data_repo_root, repo_name, year_month, run_id)?;
-    SingleWriterLock::acquire(&lock_for_run(&path, run_id))
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|err| format!("创建目录 {} 失败: {err}", dir.display()))?;
+    }
+    SingleWriterLock::without_guard(&lock_for_run(&path, run_id))
+}
+
+/// Lock the PR and link records of the dataset in `dir`.
+///
+/// One guard serves the whole data repository: two dataset names can lead to
+/// one directory through links, and separate guards would let one holder take
+/// over the lock of the other. A writer waits for the guard, so that writes
+/// to different datasets still do not refuse each other.
+pub(crate) fn metadata_lock(root: &Path, dir: &Path) -> Result<SingleWriterLock, String> {
+    SingleWriterLock::with_guard(
+        &dir.join(".art-metadata.lock"),
+        &local_state_dir(root)?.join("metadata.lock"),
+        std::time::Duration::from_secs(30),
+    )
 }
 
 fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String> {
@@ -714,7 +750,7 @@ pub fn write_pr_sync_file(
     let prs = Section::Prs.dir(data_repo_root, &dir)?;
     let path = pr_file_path(&prs, record.pr_number);
     check_record_destination(data_repo_root, &path)?;
-    let _guard = SingleWriterLock::in_existing_dir(&dir.join(".art-metadata.lock"))?;
+    let _guard = metadata_lock(data_repo_root, &dir)?;
     let original = previous_pr(data_repo_root, &path)?;
     crate::store::links::check_pr(data_repo_root, &dir, record, original.as_deref())
         .map_err(str::to_owned)?;

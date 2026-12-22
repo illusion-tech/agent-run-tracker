@@ -1,6 +1,6 @@
 //! Serialize PR updates and link batches in one dataset. Dry runs write nothing.
 use super::{Evidence, Record, Result, Source, TelemetryDb, Totals, check_link_task, path_for};
-use crate::fs_atomic::{SingleWriterLock, replace_verified};
+use crate::fs_atomic::replace_verified;
 use crate::layout::{self, ReadLayout, Section, check_record_destination};
 use crate::schema::PrSyncRecord;
 use serde::Serialize;
@@ -95,10 +95,13 @@ pub fn sync_links(
     let _guard = if dry_run {
         None
     } else {
-        Some(
-            SingleWriterLock::in_existing_dir(&dir.join(".art-metadata.lock"))
-                .map_err(|_| "write_conflict")?,
-        )
+        Some(crate::write::metadata_lock(root, &dir).map_err(|err| {
+            if err.ends_with(" (lock_unverified)") {
+                "lock_unverified"
+            } else {
+                "write_conflict"
+            }
+        })?)
     };
     let tasks = Section::Tasks
         .dir(root, &dir)

@@ -161,11 +161,19 @@ fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {
     Ok(Some(active))
 }
 
+/// A Run that a killed `art run start` recorded without activating it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InterruptedStart {
+    pub run_id: String,
+    pub year_month: String,
+    pub jsonl_path: PathBuf,
+}
+
 /// 串行化同一工作树的活动指针变更。先取本锁，再取 Run 文件锁。
 #[derive(Debug)]
 pub struct ActiveRunLock {
     path: PathBuf,
-    _lock: SingleWriterLock,
+    lock: SingleWriterLock,
 }
 
 impl ActiveRunLock {
@@ -173,9 +181,43 @@ impl ActiveRunLock {
     pub fn acquire(cwd: &Path) -> Result<Self, String> {
         let path = active_run_path(cwd)?;
         let lock = SingleWriterLock::acquire(&path.with_extension("json.lock")).map_err(|err| {
+            // 锁冲突已说明处理办法，错误码保持在末尾。
+            if let Some((text, code)) = err.rsplit_once(" (lock_") {
+                return format!("{text}；归属用 `art run status` 核对 (lock_{code}");
+            }
             format!("{err}。检查工作树写权限和并发进程，再用 `art run status` 核对归属")
         })?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self { path, lock })
+    }
+
+    /// Record in the lock file which Run is about to be written. Until the
+    /// pointer is published, nothing else in the worktree names that Run.
+    ///
+    /// # Errors
+    /// Returns a lock file that cannot be replaced; nothing is written then.
+    pub fn announce(&self, active: &ActiveRun) -> Result<(), String> {
+        let note =
+            serde_json::to_value(active).map_err(|err| format!("序列化活动运行失败: {err}"))?;
+        self.lock.note(note)
+    }
+
+    /// The open Run that the killed holder of this lock had announced and
+    /// recorded, if no pointer names a Run. `None` also when the record was
+    /// removed, moved or ended since.
+    pub fn interrupted_start(&self) -> Option<InterruptedStart> {
+        let run: ActiveRun = serde_json::from_value(self.lock.interrupted()?.clone()).ok()?;
+        if self.load().ok()?.is_some() {
+            return None;
+        }
+        let jsonl_path =
+            crate::write::resolve_run_file(&run.data_repo, &run.repo, &run.year_month, &run.run_id)
+                .ok()?;
+        let ended = crate::write::run_has_ended(&fs::read_to_string(&jsonl_path).ok()?);
+        (!ended).then_some(InterruptedStart {
+            run_id: run.run_id,
+            year_month: run.year_month,
+            jsonl_path,
+        })
     }
 
     /// 读取加锁时定位的指针，避免再次解析 Git 目录。

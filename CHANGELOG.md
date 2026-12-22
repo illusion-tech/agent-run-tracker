@@ -30,6 +30,33 @@ are described on their GitHub Release pages.
   approval and again right before each publication, and otherwise stops. Its `gh`
   commands always name the host, so `GH_HOST` cannot send them to another one. The
   behavior of `art` does not change.
+- **Commands work again after a killed process** (#154). A process that was killed
+  while it wrote left its lock file, and later commands that needed the lock failed
+  until someone deleted the file by hand. This affected the active pointer, Run
+  files, the user configuration, and PR and link records. The next command now
+  takes such a lock over. It still refuses a lock that a process holds
+  (`lock_held`).
+- **An interrupted start is reported** (#154). If `art run start` is killed after
+  it wrote the Run and before the Run became active, the next `run start`, `run
+  end`, `run defer` or `run clear-ended` in the worktree names the leftover Run.
+  `art run start --json` adds it as `interrupted_start`. ART does not delete the
+  record.
+
+### Upgrading
+
+- **Published records need no change.** Releases up to 0.10.0 and this one respect
+  each other's locks, and can be used in turn in one worktree and one data
+  repository.
+- **A lock file that 0.10.0 or an earlier release left still needs you.** ART
+  cannot tell whether its holder has exited, and refuses it with
+  `lock_unverified`. Confirm that no ART process is writing, and delete the file
+  that the error names. The same applies between Windows and WSL.
+- **0.10.0 does not take over a lock** that a killed process of this release left.
+  Run a command of this release there first, or delete the file as before.
+- **PR and link writes wait** up to 30 seconds for another such write in the same
+  data repository. A second write to the same dataset used to fail at once.
+- ART now also needs file locks in the directory of the user configuration, as it
+  already did in the data repository and the Git directory.
 
 ## 0.10.0
 
