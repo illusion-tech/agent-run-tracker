@@ -51,10 +51,11 @@ art --json ingest copilot-otel --file "$log" --run "$run" --session "$session"
   import into a second Run is refused.
 - Repeat the import when the session has grown. Records already in the Run are
   skipped.
-- `copilot_retired_key_scheme` means that an early build recorded the session
-  with keys that ART no longer writes. The import fails every time, and the old
-  records stay valid. Never edit them: continue with a new Copilot session and a
-  new Run.
+- `copilot_retired_key_scheme` means that the session is registered with
+  `otel_response_id_v1`, a key scheme that only early builds wrote. Their
+  sessions with another scheme are not affected. The import fails every time, and
+  the old records stay valid. Never edit them: continue with a new Copilot
+  session and a new Run.
 
 The file does not prove that it holds every call. End the Run with
 `--completeness partial --gap-reason otel_delivery_unconfirmed`; its totals are
@@ -72,6 +73,15 @@ runs a single round:
 ```sh
 art --json copilot watch --file "$log" --run "$run" --once
 ```
+
+Use the same release of `art` for every round of a file, in hooks and scheduled
+rounds too. ART 0.9.1 drops what later releases add to the private state of the
+watcher, and requests that Copilot then adds to a rotated file can be lost
+without a warning. To upgrade, stop the running watchers of the old release,
+upgrade the `art` that each hook and scheduled round runs, and only then run the
+first round of the new one. A hook that ART installed runs the `art` on the
+`PATH`. If two releases have already taken turns, import the rotated files into
+the same Run with `art ingest copilot-otel`.
 
 A round succeeds without importing anything until a request of the session has
 finished. Tools that finished earlier are imported with it.

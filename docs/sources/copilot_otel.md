@@ -299,8 +299,15 @@ file](#end-of-a-file), it holds which file the last round of each session read
 and how far, the digests and lengths of the eight files that were replaced last,
 and what the last round of each session found of a replaced file: how far it
 read the whole lines, and the length and time of change of each copy. The state
-is private and can be rebuilt: deleting it never changes a published record. A
-state of an earlier version is read as it is.
+is private and can be rebuilt: deleting it never changes a published record.
+
+A state of an earlier version is read as it is. An earlier version, however, does
+not keep what a later one added. ART 0.9.1 writes back only the digest of the
+current file, the committed offset, the Run of each session, and the digest and
+offset of each file that is still needed. The next round of a later version then
+cannot tell that a rotated file has grown, and gives no warning. Never let two
+versions write the state of one file in turn: stop the older one everywhere, in
+hooks and scheduled rounds too, before the first round of the newer one.
 
 - **Session.** The file must name one session, or `--hook` must name it. There
   is no `--session` option, so a file of several sessions fails with

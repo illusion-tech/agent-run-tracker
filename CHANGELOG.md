@@ -41,8 +41,10 @@ are described on their GitHub Release pages.
   models has changed. The [models.dev](https://models.dev/models.json?type=all)
   snapshot of 2026-12-22 adds nine model IDs, bringing the total to 748. Reports
   now also recognize the names that GitHub Copilot uses for Claude models, such
-  as `claude-opus-5.6` for `anthropic/claude-opus-5-6`, and can estimate the
-  cost of their requests. All existing IDs and aliases remain available.
+  as `claude-opus-5.6` for `anthropic/claude-opus-5-6`. A name alone gives no
+  cost estimate: that also needs a price of the model and the usage of the
+  request. The pricelist has no price for Claude Opus 4.8, Sonnet 4.6 and Haiku
+  4.5. All existing IDs and aliases remain available.
 
   - `alibaba/qwen-audio-3.1-understanding`
   - `anthropic/claude-opus-5-6`
@@ -57,11 +59,12 @@ are described on their GitHub Release pages.
 ### Upgrading
 
 - **Published records need no change**, and the layout of the derived SQLite
-  cache stays the same. Copilot Runs with Claude models can now show a cost
-  estimate that was missing before. ART 0.9.1 can read and validate records that
-  0.10.0 writes, but it does not know the new model IDs, aliases and prices.
-  Publishers that install the release that the data repository pins in
-  `art-version.json` get these changes once the pin moves to 0.10.0.
+  cache stays the same. Reports on Copilot Runs now give Claude models their
+  registered IDs, and can show a cost estimate that was missing before where the
+  model has a price. ART 0.9.1 can read and validate records that 0.10.0 writes,
+  but it does not know the new model IDs, aliases and prices. Publishers that
+  install the release that the data repository pins in `art-version.json` get
+  these changes once the pin moves to 0.10.0.
 - **`art publish --via pr` refuses more**, with exit code `1` and nothing
   pushed.
   [Publication](https://github.com/illusion-tech/agent-run-tracker/blob/v0.10.0/docs/cli-design.md#publication-art-publish)
@@ -78,6 +81,18 @@ are described on their GitHub Release pages.
 - **Scripts that read the JSON of `art publish`** must expect `null` in
   `pull_request.in_merge_queue` when the merge queue could not be read. It used
   to be `false`. `pull_request.merge_queue_unknown` gives the reason.
+- **Move every `art copilot watch` of a file to 0.10.0 together.** Both releases
+  keep the private state of the watcher in the same file, and a round of 0.9.1
+  drops what 0.10.0 added to it. Requests that Copilot then adds to a rotated
+  file can be lost without a warning.
+  - First stop the watchers of 0.9.1 that are still running. Then upgrade the
+    `art` that your hooks, scheduled tasks and manual `--once` calls run. An
+    installed hook runs the `art` on the `PATH` and does not have to be
+    installed again.
+  - Only then run a round with 0.10.0. It takes over the state that 0.9.1 left.
+    Do not run 0.9.1 on that file again.
+  - If both releases have already taken turns, import the rotated files into the
+    same Run with `art ingest copilot-otel`.
 - **Keep rotated Copilot files** beside the current file until the Copilot
   processes that wrote them have ended and the watcher has had a round after
   that. A file that was deleted instead of moved now causes the warning
@@ -95,8 +110,11 @@ are described on their GitHub Release pages.
 - **Two more cases fail an import** with exit code `2`. A Copilot tool whose two
   `model_call` attributes name different requests is refused with
   `copilot_tool_request_conflict` also when only the records of the Run show it.
-  A Copilot session that a development build before 0.9.1 registered is refused
-  with `copilot_retired_key_scheme`; go on with a new session and a new Run.
+  A Copilot session that is registered with the retired key scheme
+  `otel_response_id_v1` is refused with `copilot_retired_key_scheme`; go on with
+  a new session and a new Run. Only some development builds before 0.9.1 used
+  that scheme. Sessions with `otel_trace_span_v1` are not affected, whichever
+  build registered them.
 - **OpenCode sessions that imported before can now fail.** That is the case if a
   session holds a call without an ID or with invalid data, or if `--finalize`
   meets a `streaming` call that an earlier release published
