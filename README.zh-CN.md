@@ -36,18 +36,18 @@ RUNS ──────── 2/2 shown   ·   warnings 1/1 shown
 
 示例只在本地运行，不会发布数据。无需安装编程助手、准备真实日志、克隆 Git 仓库或预先配置 ART。
 
-请使用与本页同一版本的[示例数据][sample]：在 [v0.9.1 发布页][release]下载 **Source code (zip)**，解压后进入本页所在的目录。
+请使用与本页同一版本的[示例数据][sample]：在 [v0.10.0 发布页][release]下载 **Source code (zip)**，解压后进入本页所在的目录。
 
 ### 安装命令行工具
 
-如果 `art --version` 的输出以 `art 0.9.1` 开头，可以直接[生成报告](#生成报告)。
+如果 `art --version` 的输出以 `art 0.10.0` 开头，可以直接[生成报告](#生成报告)。
 
 **预编译程序。** [发布页][release]提供 Linux（`x86_64` 和 `aarch64`，需要 glibc 2.35 或更高版本）、搭载 Apple 芯片的 macOS 和 Windows（`x86_64`）的可执行文件。发行说明介绍了如何用构建来源证明验证下载的文件。验证后，把可执行文件放到 `PATH` 中的目录。
 
 **从源码安装。** 需要通过 [rustup][rustup] 安装 Rust 1.100.0 工具链，准备本机 C 编译器和链接器，并把 Cargo 的 `bin` 目录加入 `PATH`：
 
 ```sh
-cargo +1.100.0 install agent-run-tracker --version 0.9.1 --locked
+cargo +1.100.0 install agent-run-tracker --version 0.10.0 --locked
 art --version
 ```
 
@@ -167,7 +167,7 @@ Token 数        总量 未知
 [sample]: examples/first-report/data/
 [implementation]: examples/first-report/data/v1/repos/demo/runs/2026-12/run_01m9t0761tqytddpqpf3y53tbg.jsonl
 [rustup]: https://rustup.rs/
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.9.1
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.10.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [adapters]: docs/adapters.md
 [identity]: skills/agent-run-tracker/SKILL.md#check-identity-offline

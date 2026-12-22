@@ -18,7 +18,7 @@ every command.
    select by token count, timestamps or output order alone. If the relationship
    is verified but its scope is uncertain, record it as `unmeasured`.
 2. **Prepare a private batch** outside the data tree, following the
-   [link contract](https://github.com/illusion-tech/agent-run-tracker/blob/v0.9.1/docs/cli-design.md#repair-and-retry-evidence).
+   [link contract](https://github.com/illusion-tech/agent-run-tracker/blob/v0.10.0/docs/cli-design.md#repair-and-retry-evidence).
    Name an explicit review ID and round, or an independent review Run. A retry
    needs a distinct previous Run. Keep the source and the decision separate.
    Leave out comments, private paths, prompts and usage totals.
@@ -231,7 +231,7 @@ git -C "$data" remote get-url --push --all "$remote"
 
 Each command must print exactly one URL, and both must name the intended data
 repository. Without `--all`, Git shows only the first URL. Set `$owner` and
-`$name` to that repository. With `--via pr`, a release after 0.9.1 also checks
+`$name` to that repository. With `--via pr`, `art` 0.10.0 and later also checks
 them itself before anything is fetched: it stops unless every URL is HTTPS at
 the default port or SSH and every push URL names the repository of the fetch
 URL.
@@ -264,10 +264,10 @@ gh api graphql --paginate -f owner="$owner" -f name="$name" -f ref="refs/heads/$
 The query starts from the branch, so it also finds pull requests into another
 branch, into the upstream repository of a fork, or into another fork. `gh pr list`
 and `art publish` do not: they see only pull requests into this repository, and
-ART up to 0.9.1 only those into `base_branch`. `--paginate` prints one JSON object
+ART before 0.10.0 only those into `base_branch`. `--paginate` prints one JSON object
 per page.
 
-With `--via pr`, a release after 0.9.1 makes a check of its own before it pushes
+With `--via pr`, `art` 0.10.0 and later makes a check of its own before it pushes
 to a branch that already exists. It lists every open pull request from the branch
 in the data repository through the REST API, into any base, and stops with exit
 `1` and nothing pushed when one has auto-merge on or is in the merge queue,
@@ -290,14 +290,13 @@ remote or pull request without permission.
 | Pages | The last page has `hasNextPage: false`, and all pages together hold `totalCount` pull requests | A page or a pull request is missing |
 | Pull requests | None (`ref: null` means that the branch does not exist yet), or `isInMergeQueue: false` and `autoMergeRequest: null` on every one | Any is queued or has auto-merge on, unless the user has approved that this publication may merge; or a state is missing |
 
-**Where only the REST API is available**, the query fails, so the Query, Pages
-and Pull requests rows cannot hold. Only with `--via pr` and an `art` from a
-release that includes its own check (after 0.9.1) does that check, which
-`art publish` makes before the push, stand in for these three rows. The Fetch and
-push URLs row, the review of the preview and the user's approval of exactly that
-scope are still required. If `art publish` refuses, stop and tell the user; never
-add `--auto-merge` to get past it. With a release up to 0.9.1, or with
-`--via push`, nothing stands in for the query: stop.
+**Where only the REST API is available**, the query fails, so the Query, Pages and
+Pull requests rows cannot hold. Only with `--via pr` and `art` 0.10.0 or later
+does the check that `art publish` makes before the push stand in for these three
+rows. The Fetch and push URLs row, the review of the preview and the user's
+approval of exactly that scope are still required. If `art publish` refuses, stop
+and tell the user; never add `--auto-merge` to get past it. With a release before
+0.10.0, or with `--via push`, nothing stands in for the query: stop.
 
 With `--via push`, the records reach `base_branch` at once, without a pull request
 of their own. If the remote is not on GitHub, this query does not apply: have the
@@ -351,7 +350,7 @@ token.
   - After the push, a pull request that shows another head than `commit` means
     that GitHub had not caught up or someone pushed meanwhile. Publish again,
     which checks it once more.
-  - Before the push, a release after 0.9.1 may stop on a URL of the remote, a
+  - Before the push, `art` 0.10.0 and later may stop on a URL of the remote, a
     fork, the repository check of `gh`, or an open pull request that would merge
     on its own or whose merge queue cannot be read. Fix the cause or ask the
     user; never add `--auto-merge` to get past it without approval.

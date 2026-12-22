@@ -1328,8 +1328,8 @@ command to one round. `--hook` reads the event JSON from stdin and imports the
 session that the event names. The cursor stops at the earliest pending span, so
 an invocation whose root span has not been exported yet is not skipped. A round
 that finds nothing to import exits with code `0`, also while no file has the
-watched name after a rename. A tool waits while the request
-it names has not finished or may be in an archive that cannot be read now.
+watched name after a rename. A tool waits while the request it names has not
+finished or may be in an archive that cannot be read now.
 
 Rounds that share a file are serialized by a lock. A round waits for it up to 30
 seconds and releases it before the pause between rounds. The private state in
@@ -1566,7 +1566,7 @@ its place.
   merge queue would merge. Turn auto-merge off with `gh pr merge --disable-auto`
   or take the pull request out of the queue, or give `--auto-merge` for the pull
   request into the baseline branch once the records may merge with it.
-- Releases up to 0.9.1 push without that check and look only for a pull
+- Releases before 0.10.0 push without that check and look only for a pull
   request into the baseline branch. With them, before you publish records that
   need a review,
   [check every pull request of the branch](../skills/agent-run-tracker/references/reconciliation.md#check-the-affected-pull-requests).
