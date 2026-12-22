@@ -58,12 +58,13 @@ If `art --version` already prints a line that starts with `art 0.10.0`,
 [run the report](#run-the-report).
 
 **Prebuilt binary.** The [release][release] attaches binaries for Linux
-(`x86_64` and `aarch64`, glibc 2.35 or later), macOS on Apple silicon and
-Windows (`x86_64`). Its notes show how to verify a download with the build
-provenance attestation. Put the executable in a directory on your `PATH`.
+(`x86_64` and `aarch64`, glibc 2.35 or later) and Windows (`x86_64`). Its notes
+show how to verify a download with the build provenance attestation. Put the
+executable in a directory on your `PATH`.
 
-**From source.** You need [rustup][rustup] with the Rust 1.100.0 toolchain, a
-native C compiler and a linker, and Cargo's `bin` directory on your `PATH`:
+**From source.** This also works on macOS and other systems. You need
+[rustup][rustup] with the Rust 1.100.0 toolchain, a native C compiler and a
+linker, and Cargo's `bin` directory on your `PATH`:
 
 ```sh
 cargo +1.100.0 install agent-run-tracker --version 0.10.0 --locked

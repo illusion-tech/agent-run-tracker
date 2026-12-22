@@ -42,9 +42,9 @@ RUNS ──────── 2/2 shown   ·   warnings 1/1 shown
 
 如果 `art --version` 的输出以 `art 0.10.0` 开头，可以直接[生成报告](#生成报告)。
 
-**预编译程序。** [发布页][release]提供 Linux（`x86_64` 和 `aarch64`，需要 glibc 2.35 或更高版本）、搭载 Apple 芯片的 macOS 和 Windows（`x86_64`）的可执行文件。发行说明介绍了如何用构建来源证明验证下载的文件。验证后，把可执行文件放到 `PATH` 中的目录。
+**预编译程序。** [发布页][release]提供 Linux（`x86_64` 和 `aarch64`，需要 glibc 2.35 或更高版本）和 Windows（`x86_64`）的可执行文件。发行说明介绍了如何用构建来源证明验证下载的文件。验证后，把可执行文件放到 `PATH` 中的目录。
 
-**从源码安装。** 需要通过 [rustup][rustup] 安装 Rust 1.100.0 工具链，准备本机 C 编译器和链接器，并把 Cargo 的 `bin` 目录加入 `PATH`：
+**从源码安装。** 也适用于 macOS 和其他系统。需要通过 [rustup][rustup] 安装 Rust 1.100.0 工具链，准备本机 C 编译器和链接器，并把 Cargo 的 `bin` 目录加入 `PATH`：
 
 ```sh
 cargo +1.100.0 install agent-run-tracker --version 0.10.0 --locked
