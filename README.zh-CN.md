@@ -6,15 +6,19 @@
 
 ART 是一个命令行工具，从编程助手的本地日志中整理出答案，并把每次运行与 Git 提交、issue 或 PR 对应起来。日志里缺了什么，报告会直接写明，不会用估算值补上。
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/zh-CN/overview-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/zh-CN/overview-light.svg">
   <img src="docs/images/zh-CN/overview-light.svg" alt="ART 把两次 Claude Code 运行的日志、8 次 Git 提交和 issue #135 汇成一份工作项报告：Token 至少 1.09 亿，估算费用至少 35.47 美元，评审返工 6 轮，日志记录有缺口。">
 </picture>
+</p>
 
 ART 自己的开发也用 ART 记录。下面是 [#135][issue135] 的真实报告，这个 issue 为 ART 加上了“会话结束后再收尾 Run”的功能。图中省略了价格来源等 5 行，完整内容见图下的文字版。
 
+<p align="center">
 <img src="docs/images/zh-CN/report.svg" alt="终端中的 ART 报告：issue #135 有两次 Run，都成功但记录有缺口；Token 总量未知，已观测输入 108,959,823、输出 415,511；估算费用已观测 35.4727098 美元；PR 返工 6 轮。">
+</p>
 
 <details>
 <summary>完整的文字版报告</summary>
@@ -202,11 +206,13 @@ art registry lookup --harness "Codex"
 - **发布由你决定。** 导入和生成报告都不会上传数据，只有 [`art publish`][publish] 会把记录推送到远端。
 - **先取得许可。** 安装 ART 或 Skill 不等于获准采集或发布日志。共享之前，请审阅记录并运行 `art validate`。
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/zh-CN/data-flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/zh-CN/data-flow-light.svg">
   <img src="docs/images/zh-CN/data-flow-light.svg" alt="本地日志、ART 的筛选与脱敏、JSONL 运行记录和本地报告都在你的电脑上。保留 Token 数、模型、工具名称、时间和状态；不写入提示词、回复正文、工具参数和本机路径。只有运行 art publish 时，记录才会推送到共享数据仓。">
 </picture>
+</p>
 
 事件结构和脱敏规则由 [LaneFlow 遥测契约][contract]定义。
 
