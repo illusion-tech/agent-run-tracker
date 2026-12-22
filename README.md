@@ -11,18 +11,22 @@ logs. It links every run to its Git commits and to the issue or pull request it
 worked on. When a log is missing something, the report says so instead of
 filling the gap with an estimate.
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/overview-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/en/overview-light.svg">
   <img src="docs/images/en/overview-light.svg" alt="ART combines the logs of two Claude Code runs, 8 Git commits and issue #135 into a work item report: at least 109 million tokens, an estimated cost of at least 35.47 USD, 6 rework rounds, and gaps in the logs.">
 </picture>
+</p>
 
 We track the development of ART with ART. This is the real report for
 [#135][issue135], the issue that added a way to finish a Run after its session
 has ended. The picture leaves out 5 lines, such as the price source; the text
 version below it is complete.
 
+<p align="center">
 <img src="docs/images/en/report.svg" alt="ART report in a terminal: issue #135 has two Runs, both succeeded with gaps in their records. The token total is unknown; 108,959,823 input and 415,511 output tokens were observed, with an estimated cost of 35.4727098 USD and 6 rework rounds.">
+</p>
 
 <details>
 <summary>Complete report as text</summary>
@@ -258,11 +262,13 @@ art registry lookup --harness "Codex"
   to collect or publish logs. Before you share records, review them and run
   `art validate`.
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/data-flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/en/data-flow-light.svg">
   <img src="docs/images/en/data-flow-light.svg" alt="Local logs, the selection and redaction by ART, the JSONL run records and the local report all stay on your computer. ART keeps token counts, models, tool names, times and statuses, and stores no prompts, replies, tool arguments or local paths. Records reach the shared data repository only when you run art publish.">
 </picture>
+</p>
 
 The [LaneFlow telemetry contract][contract] defines the event schema and the
 redaction rules.
