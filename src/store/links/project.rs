@@ -192,7 +192,7 @@ impl Evidence {
         match &link.scope {
             Scope::Run {} => digest(&(
                 anchor,
-                info.missing_usage,
+                info.binding_missing_usage,
                 info.started_at_ms,
                 info.ended_at_ms,
                 info.row.wall_time_ms,

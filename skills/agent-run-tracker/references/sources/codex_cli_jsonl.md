@@ -24,4 +24,8 @@ and are refused here.
 art --json ingest codex --file "$log" --execution-id "$exec"
 ```
 
-It is not verified whether the cumulative usage includes context compactions.
+Codex CLI 0.179.0 counted local summarization but omitted remote compaction
+from `turn.completed`, even on resume. Stdout cannot prove full coverage.
+ART adds `codex_compaction_unverified` to Runs with CLI readings and reports
+observed lower bounds. Do not add a guessed amount or import another source
+over the same work.

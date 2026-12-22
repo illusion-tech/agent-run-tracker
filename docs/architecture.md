@@ -255,8 +255,8 @@ settled record ownership and replay.
   usage.
 - **Missing records.** Every field of a Run's tree is unknown when the Run
   declares missing usage records, holds records of a retired source (section
-  6.7), or has the gap `transcript_unrecorded_calls` or
-  `otel_delivery_unconfirmed`. The lower bounds stay.
+  6.7), or has a gap of `codex_compaction_unverified`,
+  `transcript_unrecorded_calls` or `otel_delivery_unconfirmed`. The lower bounds stay.
 - **Contradictions.** Every Run is checked against the constraints that hold
   for every source. An exact value below a proven lower bound, which tree
   records and child records of different sources can produce together, is
@@ -330,8 +330,11 @@ the second (2 or 3, 1 or 3). With a zero or missing baseline and with ordered,
 tied or absent times, this gives 24 evidence sets. Each is queried for either
 Run alone and for both together, 72 reports in all. For each field on its own
 (section 6.3), the reference tries both orders that fit the field and its
-times, and every integer baseline that the first reading allows. All reports
-match it:
+times, and every integer baseline that the first reading allows. The table
+and examples below describe counter attribution in a fully covered synthetic
+control. The same readings from real CLI event formats have identical observed
+lower bounds in all 72 reports. Their complete Run totals remain unknown
+because stdout cannot prove compaction coverage (section 3.6).
 
 | Field | Undetermined | Exact and reported | Exact but omitted | Lower bound shortfall |
 | --- | ---: | ---: | ---: | --- |
@@ -697,12 +700,12 @@ same for every source. What the records prove depends on the source:
 - **Codex.** A Desktop thread writes a `token_usage_record` for each of its
   responses, the response of a compaction included, and the record's
   `thread_token_usage` counts it. ART reads these records beside the cumulative
-  readings of the thread
-  ([`codex_desktop_jsonl`](sources/codex_desktop_jsonl.md)). In local rollouts
-  of Desktop 0.171 and 0.177, the `token_count` reading (`total_token_usage`)
-  does not grow at a compaction, though the compaction response has its own
-  record. Whether the cumulative usage of Codex CLI (`turn.completed`) includes
-  compactions is not verified.
+  readings of the thread. A [matched compaction between flat readings](sources/codex_desktop_jsonl.md#context-compaction)
+  counts once and cannot absorb later ordinary growth. In
+  [CLI 0.179.0](sources/codex_cli_jsonl.md#context-compaction), `turn.completed`
+  counts local summarization but can omit remote compaction without a visible
+  marker. Every Run with a CLI reading has `codex_compaction_unverified`.
+  A precise counter share still gives only a lower bound on Agent work.
 - **Claude Code session transcript.** In measurements on `sdk-cli` 2.1.352 and
   on `claude-desktop` and the interactive CLI (`cli`) 2.1.353, the transcript
   files held every main-loop, subagent and compaction request that OTel

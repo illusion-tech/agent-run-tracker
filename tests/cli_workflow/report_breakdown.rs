@@ -129,7 +129,8 @@ fn default_role_all_views_and_projected_partial_evidence() {
     assert!(pretty.contains("≥1,500") && !pretty.contains('%'));
     let c = view(&["--compact"]);
     assert!(
-        c.contains("observed_tokens=1500") && c.contains("role=implementation runs=1 tokens=1500")
+        c.contains("observed_tokens=1500")
+            && c.contains("role=implementation runs=1 tokens=unknown observed_tokens=1500")
     );
     for s in [pretty, c] {
         assert!(s.contains("missing_response_records") && s.contains("clock_unverified"));
@@ -198,7 +199,7 @@ fn pr_only_failure_and_review_do_not_price_repairs_or_retries() {
         assert_eq!(b["failed_or_cancelled_runs"], 1);
         assert_eq!(b["no_commit_runs"], 1);
         assert_eq!(b["by"]["status"]["groups"][0]["key"], outcome);
-        assert_eq!(b["by"]["status"]["groups"][0]["tokens"], 1500);
+        assert_eq!(b["by"]["status"]["groups"][0]["observed_tokens"], 1500);
         assert_eq!(b["pr_rework"], only["pr_rework"]);
         assert!(b["retry_tokens"].is_null() && b["retry_wall_ms"].is_null());
         assert_eq!(b["rework_retry_evidence"], "no_links_in_run_details");
@@ -263,9 +264,10 @@ fn zero_tokens_never_form_a_percentage_denominator() {
     }
     put(&d, IMPL, &rows);
     let report = read(&d, TASK, &["--by", "all"]);
-    assert_eq!(report["tokens"], 0);
-    assert_eq!(report["by"]["role"]["attributed_tokens"], 0);
-    assert_eq!(report["by"]["model"]["unattributed_tokens"], 0);
+    assert!(report["tokens"].is_null());
+    assert_eq!(report["observed_tokens"], 0);
+    assert_eq!(report["by"]["role"]["observed_attributed_tokens"], 0);
+    assert_eq!(report["by"]["model"]["observed_unattributed_tokens"], 0);
     let text = output(&d, &["report", "breakdown", TASK, "--by", "all"]);
     assert!(!text.contains('%'), "{text}");
 }

@@ -95,7 +95,7 @@ fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
     assert_eq!(j["request_count_known"], false);
     assert_eq!(j["observed_input_tokens"], 1200);
     assert!(
-        c.contains("complete_runs=1/2 uncertain=true")
+        c.contains("complete_runs=0/2 uncertain=true")
             && c.contains("total=unknown input=unknown output=unknown")
     );
     assert!(
@@ -122,6 +122,11 @@ fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
     assert!(c.contains("model_records=1 (may include snapshots)"));
     assert!(p.contains("may include snapshots"));
     let (j, c, p) = views(&d, "doctor");
+    assert_eq!(j["lower_bound_runs"][0]["run_id"], IMPL);
+    assert_eq!(
+        j["lower_bound_runs"][0]["gap_reason"],
+        "codex_compaction_unverified"
+    );
     assert!(j["unresolved_commits"][0]["unresolved_reason"].is_null());
     assert!(c.contains("reason=unknown") && p.contains("reason unknown"));
     assert!(c.contains("missing_rework=0 unregistered=0"));
@@ -157,10 +162,11 @@ fn empty_zero_and_shared_are_different_even_without_individual_requests() {
     put(&d, IMPL, &(lines.join("\n") + "\n"));
     let (j, c, p) = views(&d, "task");
     assert_eq!(j["shared_runs"], 1);
-    assert_eq!(j["total_tokens"], 0);
-    assert!(c.contains("total=0 input=0 output=0") && c.contains("count=unknown"));
+    assert!(j["total_tokens"].is_null());
+    assert_eq!(j["observed_input_tokens"], 0);
+    assert!(c.contains("input_tokens=0 output_tokens=0") && c.contains("count=unknown"));
     assert!(c.contains("per_task=whole global=once") && c.contains("shared=true"));
-    assert!(p.contains("0 total") && p.contains("whole per task, once globally"));
+    assert!(p.contains("0 input tokens") && p.contains("whole per task, once globally"));
     let (j, c, _) = views(&d, "summary");
     assert_eq!(j["total_tasks"], 2);
     assert!(c.contains("tasks=2 unique_runs=1"));
@@ -245,10 +251,10 @@ fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
     }
     let (j, c, p) = views(&d, "task");
     assert_eq!(j["runs"].as_array().unwrap().len(), 100);
-    assert_eq!(j["coverage_warnings"].as_array().unwrap().len(), 99);
+    assert_eq!(j["coverage_warnings"].as_array().unwrap().len(), 100);
     assert_eq!(c.lines().filter(|line| line.starts_with("Run ")).count(), 3);
-    assert!(c.contains("shown=3/100") && c.contains("shown=2/99"));
-    assert!(p.contains("3/100 shown") && p.contains("warnings 2/99 shown"));
+    assert_eq!(c.matches("shown=3/100").count(), 2, "{c}");
+    assert!(p.contains("3/100 shown") && p.contains("warnings 3/100 shown"));
     let rare = "run_01m9t077rddcfmcdtb0r000098";
     for text in [&c, &p] {
         assert!(text.find(rare).unwrap() < text.find(IMPL).unwrap());
@@ -259,10 +265,10 @@ fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
     }
     let (j, c, p) = views(&d, "doctor");
     assert_eq!(j["completeness_gaps"].as_array().unwrap().len(), 99);
-    assert!(c.contains("items=100 coverage=99 lower_bound=0 open=0 unresolved=1"));
+    assert!(c.contains("items=100 coverage=99 lower_bound=1 open=0 unresolved=1"));
     for text in [&c, &p] {
         assert!(text.contains(rare) && text.contains(IMPL));
-        assert!(text.contains("2/99") && text.contains("--json"));
+        assert!(text.contains("2/99") && text.contains("--json"), "{text}");
         assert!(!text.contains("failed"));
     }
     assert_eq!(

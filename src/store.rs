@@ -264,6 +264,7 @@ pub struct PrReworkGap {
 /// Gaps that only make a Run's totals lower bounds: the source cannot prove
 /// that it holds every call, or the tail of the session was not collected.
 const LOWER_BOUND_REASONS: &[&str] = &[
+    "codex_compaction_unverified",
     "transcript_unrecorded_calls",
     "otel_delivery_unconfirmed",
     crate::pending_state::UNCOLLECTED_TAIL,
@@ -271,7 +272,7 @@ const LOWER_BOUND_REASONS: &[&str] = &[
 
 /// Whether a Run that is not complete misses nothing but lower bounds: it
 /// was ended as complete, or as partial with a gap reason, and every reason
-/// of its coverage is one of [`LOWER_BOUND_REASONS`], or
+/// of its coverage is one of `LOWER_BOUND_REASONS`, or
 /// `missing_response_records` beside `uncollected_tail`, which says that the
 /// missing responses are only the tail. A Run ended as unknown, or as
 /// partial without a reason, has a gap. The reasons are read as recorded:
@@ -1077,6 +1078,11 @@ impl TelemetryDb {
                         UNION ALL
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness), NULL
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
+                        UNION ALL
+                        -- A remote compaction and no compaction can produce
+                        -- identical CLI events, even on the next exec resume.
+                        SELECT DISTINCT run_id, 'codex_compaction_unverified', NULL
+                        FROM projected_requests WHERE source = 'codex_cli_jsonl'
                         UNION ALL
                         -- A MiniMax Code session log, and a ZCode or OpenCode
                         -- session store, does not prove that it holds every

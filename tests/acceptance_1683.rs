@@ -445,7 +445,7 @@ fn gate2_persistence_atomic_locks_and_fault_injection_on_existing_run() {
     );
     assert!(out.status.success());
     let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(summary["input_tokens"], 285);
+    assert_eq!(summary["observed_input_tokens"], 285);
 }
 
 /// 门槛 3A：Codex 累计基线（120→150→165=45）、缺初始基线（观测 15、总量未知）、重复/乱序不加量、
@@ -556,10 +556,15 @@ fn gate3_codex_baselines_missing_baseline_out_of_order_tools_and_missing_ts() {
     assert_eq!(s_tools.tool_logical_calls, 1);
     assert_eq!(s_tools.complete_runs, 0, "缺失时间戳的 Run 不得报 complete");
     assert!(s_tools.uncertain_coverage);
-    assert_eq!(s_tools.input_tokens, Some(200));
-    assert_eq!(s_tools.cache_read_input_tokens, Some(80));
-    assert_eq!(s_tools.cache_write_input_tokens, Some(20));
-    assert_eq!(s_tools.reasoning_output_tokens, Some(15));
+    assert_eq!(s_tools.input_tokens, None);
+    assert_eq!(s_tools.observed_input_tokens, Some(200));
+    let rows = db2
+        .run_details("gh:illusion-tech/laneflow#2", None)
+        .unwrap();
+    let observed = rows[0].direct.tokens.observed.as_ref().unwrap();
+    assert_eq!(observed.cache_read_input_tokens, Some(80));
+    assert_eq!(observed.cache_write_input_tokens, Some(20));
+    assert_eq!(observed.reasoning_output_tokens, Some(15));
     assert_eq!(s_tools.single_model_requests, 0);
     assert_eq!(s_tools.cumulative_turn_snapshots, 1);
 }

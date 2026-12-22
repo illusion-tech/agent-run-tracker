@@ -99,6 +99,11 @@ struct Counts {
 }
 
 #[derive(Deserialize)]
+struct Compacted {
+    compaction_response_id: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
 struct McpEnd {
     call_id: String,
     result: McpResult,
@@ -236,6 +241,7 @@ pub(super) struct Rollout<'a> {
     context: Context,
     contexts: HashMap<String, Context>,
     response_ids: HashMap<String, usize>,
+    compactions: Vec<String>,
     responses: Vec<ObservedResponse>,
     calls: BTreeMap<ToolKey, Call>,
     tool_results: Vec<ToolResult>,
@@ -268,6 +274,7 @@ impl<'a> Rollout<'a> {
             context: Context::default(),
             contexts: HashMap::new(),
             response_ids: HashMap::new(),
+            compactions: Vec::new(),
             responses: Vec::new(),
             calls: BTreeMap::new(),
             tool_results: Vec::new(),
@@ -342,6 +349,14 @@ impl<'a> Rollout<'a> {
                 }
             }
             "token_usage_record" => self.response(at, decode(payload, ordinal)?)?,
+            "compacted" => {
+                // Older markers may have no usable ID. They supply no usage.
+                if let Some(serde_json::Value::String(id)) =
+                    decode::<Compacted>(payload, ordinal)?.compaction_response_id
+                {
+                    self.compactions.push(id);
+                }
+            }
             "event_msg" => self.message(at, decode(payload, ordinal)?, payload)?,
             "response_item" => self.item(at, decode(payload, ordinal)?)?,
             _ => {}
@@ -820,6 +835,11 @@ impl<'a> Rollout<'a> {
             Err(_) => {}
         }
         self.settle_tool_results()?;
+        for id in &self.compactions {
+            if let Some(&index) = self.response_ids.get(id) {
+                self.totals.compaction(self.responses[index].at.ordinal);
+            }
+        }
         for response in &self.responses {
             let event = self.request_event(response)?;
             if self.filter.includes(response.at.ordinal) {

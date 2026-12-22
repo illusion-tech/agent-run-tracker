@@ -7,6 +7,18 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Codex compaction ([#150](https://github.com/illusion-tech/agent-run-tracker/issues/150)).**
+  CLI 0.179.0 can omit a remote compaction from `turn.completed` without
+  reporting it on stdout. Reports now flag every Run with CLI readings as
+  `codex_compaction_unverified`, including previously published Runs. Their
+  observed usage stays available, but complete totals and costs can become
+  unknown. Existing v1 link bindings remain valid. Desktop already counted
+  identified compaction responses once when response detail was complete.
+  On import, a matched compaction between flat readings no longer hides later
+  counter growth when another response record is missing. Rebuilding published
+  Desktop records alone cannot recover that growth. Neither change rewrites
+  published data or requires a schema migration.
+
 - **Publishing where only the REST API is available.** The portable Skill let the
   check of `art publish --via pr` stand in for the GraphQL query of the affected
   pull requests, but that check sees only pull requests in the data repository,

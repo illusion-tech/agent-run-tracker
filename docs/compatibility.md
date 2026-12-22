@@ -40,6 +40,13 @@ supported range stay unsupported.
 
 ## Published records keep their meaning
 
+Reports can refine coverage without changing a stored reading. For example,
+[Codex CLI counters](sources/codex_cli_jsonl.md#context-compaction) retain
+their observed increments and v1 link bindings, while their Run totals now
+reflect the risk of omitted remote compactions. Rebuilding a Desktop Run uses
+only its published records. A compaction marker and unrecorded growth in the
+original rollout cannot be recovered from those records alone.
+
 The Run files of a data repository are append-only: a record is never rewritten,
 and `art validate --base` refuses a change that would rewrite one. When a release
 retires a format, its published records stay as they are. ART still reads a record

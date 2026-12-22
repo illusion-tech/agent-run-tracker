@@ -120,6 +120,92 @@ const INSPECT: &[&str] = &["ingest", "inspect", "codex", "--file", "private.json
 const IMPORT: &[&str] = &["ingest", "codex", "--file", "private.jsonl"];
 const TASK: &[&str] = &["report", "task", DEMO];
 
+// The compacted marker follows the response. The next token_count describes
+// the smaller context in last_token_usage, with no growth in the total.
+const REMOTE_COMPACTION: &str = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
+{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"first","usage":{"input_tokens":100,"output_tokens":10}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10}}}}
+{"ordinal":3,"type":"token_usage_record","payload":{"response_id":"SECRET-compact","usage":{"input_tokens":70,"output_tokens":8}}}
+{"ordinal":4,"type":"compacted","payload":{"compaction_response_id":"SECRET-compact"}}
+{"ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10},"last_token_usage":{"total_tokens":33}}}}"#;
+
+#[test]
+fn remote_compaction_counts_once_across_ranges_and_repeated_responses() {
+    let test = Desktop::new();
+    let next = r#"{"ordinal":6,"type":"token_usage_record","payload":{"response_id":"next","usage":{"input_tokens":30,"output_tokens":4}}}
+{"ordinal":7,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130,"output_tokens":14}}}}
+{"ordinal":8,"type":"token_usage_record","payload":{"response_id":"SECRET-compact","usage":{"input_tokens":70,"output_tokens":8}}}"#;
+    test.write(&format!("{REMOTE_COMPACTION}\n{next}"));
+    assert_eq!(test.json(INSPECT)["usage_summaries"], 0);
+    for (first, last, total) in [(3, 5, 78), (6, 8, 112), (0, 2, 222)] {
+        let out = import_ordinals(&test, first, last);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(test.rebuilt()["total_tokens"], total);
+    }
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+    assert_eq!(test.rebuilt()["single_model_requests"], 3);
+    assert!(
+        !fs::read_to_string(&test.run)
+            .unwrap()
+            .contains("SECRET-compact")
+    );
+}
+
+#[test]
+fn a_marker_alone_does_not_prove_the_response_is_outside_the_counter() {
+    let growth = r#"{"ordinal":6,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":170,"output_tokens":18}}}}"#;
+    for source in [
+        // A matching response already included in the next reading.
+        format!(
+            "{}\n{growth}",
+            REMOTE_COMPACTION
+                .lines()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        // A different response whose usage arrives one reading late.
+        format!(
+            "{}\n{growth}",
+            REMOTE_COMPACTION.replace(
+                r#""compaction_response_id":"SECRET-compact""#,
+                r#""compaction_response_id":"other""#
+            )
+        ),
+    ] {
+        let test = Desktop::new();
+        test.write(&source);
+        assert_eq!(test.json(INSPECT)["usage_summaries"], 0);
+        test.json(IMPORT);
+        assert_eq!(test.rebuilt()["total_tokens"], 188);
+    }
+}
+
+#[test]
+fn compaction_does_not_consume_later_growth_without_response_detail() {
+    let test = Desktop::new();
+    let source = REMOTE_COMPACTION
+        .replace(r#""output_tokens":10"#, r#""output_tokens":10,"cached_input_tokens":20,"cache_write_input_tokens":2,"reasoning_output_tokens":4"#)
+        .replace(r#""output_tokens":8"#, r#""output_tokens":8,"cached_input_tokens":40,"cache_write_input_tokens":4,"reasoning_output_tokens":3"#);
+    test.write(&source);
+    test.json(IMPORT);
+    assert_eq!(test.rebuilt()["total_tokens"], 188);
+    let next = r#"{"ordinal":6,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130,"output_tokens":14,"cached_input_tokens":25,"cache_write_input_tokens":3,"reasoning_output_tokens":6}}}}"#;
+    test.write(&format!("{source}\n{next}"));
+    assert_eq!(test.json(INSPECT)["usage_summaries"], 1);
+    test.json(IMPORT);
+    let report = test.rebuilt();
+    assert_eq!(report["observed_input_tokens"], 200);
+    assert_eq!(report["observed_output_tokens"], 22);
+    assert_eq!(report["total_tokens"], 222, "{report}");
+    assert_eq!(report["cache_read_input_tokens"], 65);
+    assert_eq!(report["cache_write_input_tokens"], 7);
+    assert_eq!(report["reasoning_output_tokens"], 9);
+    assert_eq!(report["single_model_requests"], 2);
+    assert_eq!(report["request_count_known"], false);
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+}
+
 fn options<'a>(cmd: &[&'a str], flags: &[&'a str]) -> Vec<&'a str> {
     [cmd, flags].concat()
 }

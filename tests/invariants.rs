@@ -162,11 +162,14 @@ fn codex_jsonl_reimport_and_item_lifecycle_are_idempotent() {
 
     let summary = db.task_summary(task_id).unwrap();
     // 累计快照求差：第 1 轮 5000/900，第 2 轮增量 3000/500，合计 8000/1400 -> total 9400
-    assert_eq!(summary.input_tokens, Some(8000));
-    assert_eq!(summary.cache_read_input_tokens, Some(3000));
-    assert_eq!(summary.output_tokens, Some(1400));
-    assert_eq!(summary.reasoning_output_tokens, Some(350));
-    assert_eq!(summary.total_tokens, Some(9400));
+    assert_eq!(summary.observed_input_tokens, Some(8000));
+    assert_eq!(summary.observed_output_tokens, Some(1400));
+    assert_eq!(summary.total_tokens, None);
+    let rows = db.run_details(task_id, None).unwrap();
+    let observed = rows[0].direct.tokens.observed.as_ref().unwrap();
+    assert_eq!(observed.cache_read_input_tokens, Some(3000));
+    assert_eq!(observed.reasoning_output_tokens, Some(350));
+    assert_eq!(observed.total_tokens, Some(9400));
     // item_0 的 completed 没有被当作 started 重复丢弃
     assert_eq!(summary.tool_logical_calls, 1);
     assert_eq!(summary.tool_cumulative_time_ms, 1000);

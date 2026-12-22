@@ -59,7 +59,14 @@ fn the_same_task_totals_preserve_different_role_shares_and_intervals() {
         let mut db = TelemetryDb::open_in_memory().unwrap();
         db.ingest_events(&events).unwrap();
         let full = db.task_summary(&t).unwrap();
-        assert_eq!(full.total_tokens, Some(10_000));
+        assert_eq!(full.total_tokens, None);
+        assert_eq!(
+            (full.observed_input_tokens, full.observed_output_tokens),
+            (Some(8000), Some(2000))
+        );
+        let doctor = db.doctor_report().unwrap();
+        assert_eq!(doctor.lower_bound_runs.len(), 2);
+        assert!(doctor.completeness_gaps.is_empty());
         assert_eq!(&full, baseline.get_or_insert_with(|| full.clone()));
         let rows = db.run_details(&t, None).unwrap();
         assert_eq!(rows.len(), 2);
@@ -67,9 +74,11 @@ fn the_same_task_totals_preserve_different_role_shares_and_intervals() {
             assert_eq!(rows[i].run, full.runs[i]);
             assert_eq!(rows[i].harness_id, "openai/codex/cli");
             let usage = &rows[i].direct;
-            assert_eq!(usage.tokens.exact.total_tokens, Some(tokens));
-            assert_eq!(usage.tokens.exact.input_tokens, Some(tokens * 4 / 5));
-            assert_eq!(usage.tokens.exact.output_tokens, Some(tokens / 5));
+            assert_eq!(usage.tokens.exact.total_tokens, None);
+            let observed = usage.tokens.observed.as_ref().unwrap();
+            assert_eq!(observed.total_tokens, Some(tokens));
+            assert_eq!(observed.input_tokens, Some(tokens * 4 / 5));
+            assert_eq!(observed.output_tokens, Some(tokens / 5));
             assert_eq!(usage.models[0].kind, RecordKind::Snapshot);
             assert!(usage.models[0].tokens.is_none());
             assert!(rows[i].tree_records.is_none());
@@ -101,7 +110,16 @@ fn filter_does_not_reset_counters_or_disclose_unrelated_runs() {
     assert_eq!(details.len(), 1);
     assert_eq!(details[0].run.task_ids, [task(1), task(2)]);
     assert!(details[0].run.shared);
-    assert_eq!(details[0].direct.tokens.exact.total_tokens, Some(15));
+    assert_eq!(
+        details[0]
+            .direct
+            .tokens
+            .observed
+            .as_ref()
+            .unwrap()
+            .total_tokens,
+        Some(15)
+    );
     assert_eq!(details[0].direct.tokens.exact.reasoning_output_tokens, None);
     assert_eq!(details, db.run_details(&task(1), Some(&b)).unwrap());
     assert!(db.run_details(&task(2), Some(&a)).unwrap().is_empty());
@@ -132,11 +150,10 @@ fn zero_missing_and_a_missing_counter_baseline_are_distinct() {
     db.ingest_events(&events).unwrap();
     let rows = db.run_details(&task(1), None).unwrap();
     assert_eq!(rows[0].run.wall_time_ms, Some(0));
-    assert_eq!(rows[0].direct.tokens.exact.total_tokens, Some(0));
-    assert_eq!(rows[0].direct.tokens.exact.reasoning_output_tokens, Some(0));
-    if let Some(observed) = &rows[0].direct.tokens.observed {
-        assert_eq!(observed.reasoning_output_tokens, Some(0));
-    }
+    assert_eq!(rows[0].direct.tokens.exact.total_tokens, None);
+    let zero = rows[0].direct.tokens.observed.as_ref().unwrap();
+    assert_eq!(zero.total_tokens, Some(0));
+    assert_eq!(zero.reasoning_output_tokens, Some(0));
     assert_eq!(rows[1].run.wall_time_ms, None);
     assert_eq!(rows[1].ended_at_ms, None);
     assert!(rows[1].direct.tokens.exact.total_tokens.is_none());
@@ -186,12 +203,18 @@ fn reopening_a_cached_zero_share_does_not_require_rewriting_the_counter() {
 
     let db = TelemetryDb::open(&path).unwrap();
     let summary = db.task_summary(&task(2)).unwrap();
-    assert_eq!(summary.output_tokens, Some(0));
-    assert_eq!(summary.reasoning_output_tokens, Some(0));
-    assert_eq!(summary.total_tokens, Some(3));
+    assert_eq!(summary.observed_output_tokens, Some(0));
+    assert_eq!(summary.observed_input_tokens, Some(3));
+    assert_eq!(summary.total_tokens, None);
     let detail = db.run_details(&task(2), None).unwrap();
     assert_eq!(
-        detail[0].direct.tokens.exact.reasoning_output_tokens,
+        detail[0]
+            .direct
+            .tokens
+            .observed
+            .as_ref()
+            .unwrap()
+            .reasoning_output_tokens,
         Some(0)
     );
     drop(db);
@@ -383,7 +406,7 @@ fn the_cache_and_reasoning_parts_do_not_inflate_usage() {
     db.ingest_events(&parse_codex_jsonl(&other, Some("X"), "prod", None, "1", log).unwrap())
         .unwrap();
     let rows = db.run_details(&task(3), None).unwrap();
-    let actual = &rows[0].direct.tokens.exact;
+    let actual = rows[0].direct.tokens.observed.as_ref().unwrap();
     assert_eq!(actual.total_tokens, Some(57));
     assert_eq!(actual.cache_read_input_tokens, Some(25));
     assert_eq!(actual.reasoning_output_tokens, Some(5));

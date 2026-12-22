@@ -44,6 +44,7 @@ record already counts it. Try again when the file holds later evidence, with
 bounds that contain the whole affected interval. Keep the ranges disjoint, and
 never import the same usage twice.
 
-When evidence is missing, end the Run as partial. It is not verified whether the
-cumulative usage of Codex counts a context compaction exactly once, so treat the
-totals of a range with a compaction as unverified.
+A compaction response counts once at its first record. When its ID matches
+the marker and the surrounding counter readings are flat, it cannot offset
+later growth. A marker alone supplies no usage. When evidence is missing,
+end the Run as partial.

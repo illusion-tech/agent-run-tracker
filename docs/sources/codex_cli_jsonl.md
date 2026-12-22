@@ -35,7 +35,8 @@ when that output is replayed or copied. Only its digest is published.
 
 ## Usage
 
-`turn.completed` states the cumulative usage of the session, not of one turn.
+ART treats the usage of `turn.completed` in each `exec` or `exec resume`
+output as a reading of the thread counter. It need not cover every model call.
 The record has `metric_mode = cumulative_snapshot`, `scope = session_total` and
 a `CounterStreamKey` of `(source, source_anchor, counter_start_time)`.
 [Counter attribution](../architecture.md#63-counter-identity-and-attribution)
@@ -60,9 +61,47 @@ The latency of the record runs from `turn.started` to `turn.completed`. An
 without a timestamp has the gap `missing_timestamp`, and a record that upstream
 marks as resumed has `missing_initial_baseline`.
 
-**Known limit.** Whether the `turn.completed` totals include compaction calls is
-not verified: they were not measured with a compaction
-([#150](https://github.com/illusion-tech/agent-run-tracker/issues/150)).
+### Context compaction
+
+Codex CLI 0.179.0 included **local summarization** in `turn.completed` and
+omitted **remote compaction v2**. The remote run and a control without
+compaction had identical usage and no distinguishing compaction event in
+stdout. A subsequent `exec resume` still omitted the same 756 tokens.
+
+For [#150](https://github.com/illusion-tech/agent-run-tracker/issues/150), we
+ran the Windows CLI with `exec --json` in an empty directory, an isolated
+`CODEX_HOME` and a loopback Responses API stub. These are synthetic counts.
+The first response called a tool and the second finished the turn. With a
+100,000-token context window, changing `model_auto_compact_token_limit` from
+50,000 to 20,000 triggered compaction between them. The provider name
+`OpenAI` selected remote v2. The stub answered `compaction_trigger` with a
+compaction item and saw it in the next request. With the name `Local` the CLI
+instead requested a text summary.
+
+| Reading | Input | Cached input | Output | Reasoning | Input + output |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First ordinary response | 25,100 | 8,000 | 111 | 11 | 25,211 |
+| Compaction response in either mode | 713 | 103 | 43 | 7 | 756 |
+| Second ordinary response | 3,100 | 1,000 | 25 | 5 | 3,125 |
+| Control or remote `turn.completed` | 28,200 | 9,000 | 136 | 16 | 28,336 |
+| Local `turn.completed` or remote rollout `thread_token_usage` | 28,913 | 9,103 | 179 | 23 | 29,092 |
+
+One more ordinary response with the second response's usage brought the
+remote thread to 32,217 tokens. The resumed CLI reported 31,461. Cached input
+and reasoning are subsets, so neither is added again.
+
+In this version the [CLI event processor](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L691-L749)
+sums positive field increments from thread notifications, starting from zero
+in a new process. [Local summarization](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/compact.rs#L970-L987)
+updates the usage counter. [Remote v2](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/compact_remote_v2.rs#L518-L558)
+records the response separately and [recomputes context usage](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/compact_remote_v2_installation.rs#L314)
+when installing the summary. This measurement covers those paths and version.
+
+Reports therefore give every Run with a CLI reading the effective gap
+`codex_compaction_unverified`, including historical Runs. The gap means that
+stdout cannot prove full coverage. It does not assert that compaction occurred.
+Counter attribution, including across Runs, still determines the observed
+lower bounds. ART adds no synthetic request or estimated compaction amount.
 
 ## Tool calls
 

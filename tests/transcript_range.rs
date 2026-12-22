@@ -500,7 +500,11 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
     assert!(empty.events.is_empty());
     append(&root, "demo", &claude, &[ended(&claude, None)]).unwrap();
     let s = report(&root, &task(9));
-    assert_eq!(s.output_tokens, Some(3));
+    assert_eq!(s.observed_output_tokens, Some(3));
+    assert_eq!(
+        s.runs.iter().filter(|run| run.gap_reason.is_some()).count(),
+        1
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

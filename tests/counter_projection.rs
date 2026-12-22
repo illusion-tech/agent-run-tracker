@@ -80,6 +80,29 @@ fn runs() -> (String, String) {
     )
 }
 
+#[test]
+fn cli_counters_cannot_prove_remote_compaction_coverage() {
+    let (id, _) = runs();
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    // CLI 0.179.0 produced this same reading with and without remote compaction.
+    db.ingest_events(&[
+        started(&id),
+        linked(&id, &task(1)),
+        reading(&id, "exec", Some(10), Some(28200), 136),
+    ])
+    .unwrap();
+    let summary = db.task_summary(&task(1)).unwrap();
+    assert_eq!(summary.observed_input_tokens, Some(28200));
+    assert_eq!(summary.observed_output_tokens, Some(136));
+    assert_eq!(summary.total_tokens, None);
+    assert_eq!(summary.cumulative_turn_snapshots, 1);
+    assert!(!summary.request_count_known);
+    assert_eq!(
+        summary.runs[0].gap_reason.as_deref(),
+        Some("codex_compaction_unverified")
+    );
+}
+
 /// Observed (input, output) of tasks `a` and `b` after projecting `batches`.
 fn project(batches: &[Vec<EventEnvelope>], reopen: bool) -> [(Option<u64>, Option<u64>); 2] {
     let dir = temp("project");
@@ -401,8 +424,8 @@ fn a_fresh_start_does_not_depend_on_record_spelling() {
         let summary = db.task_summary(&task(1)).unwrap();
         assert_eq!(summary.observed_input_tokens, Some(10), "{fresh}");
         assert_eq!(summary.observed_output_tokens, Some(2), "{fresh}");
-        assert_eq!(summary.input_tokens, Some(10), "{fresh}");
-        assert_eq!(summary.output_tokens, Some(2), "{fresh}");
+        assert_eq!(summary.input_tokens, None, "{fresh}");
+        assert_eq!(summary.output_tokens, None, "{fresh}");
     }
 }
 
@@ -524,7 +547,12 @@ fn a_context_candidate_blocks_the_joint_total_until_it_is_known_to_be_later() {
         db.load_repo_dir(&local).unwrap();
         db.task_summary(&task(1)).unwrap()
     };
-    assert_eq!(query().total_tokens, Some(3));
+    let joint = query();
+    assert_eq!(
+        (joint.observed_input_tokens, joint.observed_output_tokens),
+        (Some(2), Some(1))
+    );
+    assert_eq!(joint.total_tokens, None);
     append_events_to_run_file(
         &data,
         "other",
@@ -588,7 +616,12 @@ fn a_context_candidate_blocks_the_joint_total_until_it_is_known_to_be_later() {
         later.push('\n');
     }
     std::fs::write(file, later).unwrap();
-    assert_eq!(query().total_tokens, Some(3));
+    let joint = query();
+    assert_eq!(
+        (joint.observed_input_tokens, joint.observed_output_tokens),
+        (Some(2), Some(1))
+    );
+    assert_eq!(joint.total_tokens, None);
     std::fs::remove_dir_all(data).unwrap();
 }
 
@@ -629,7 +662,7 @@ fn unreadable_context_keeps_readable_evidence_and_leaves_a_lower_bound() {
         db.task_summary(&task(2)).unwrap()
     };
     let readable = summary();
-    assert_eq!(readable.input_tokens, Some(5));
+    assert_eq!(readable.input_tokens, None);
     assert_eq!(readable.observed_input_tokens, Some(5));
     let assert_lower_bound = |label: &str| {
         let summary = summary();
