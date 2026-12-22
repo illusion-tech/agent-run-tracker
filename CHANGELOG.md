@@ -65,6 +65,11 @@ are described on their GitHub Release pages.
   but it does not know the new model IDs, aliases and prices. Publishers that
   install the release that the data repository pins in `art-version.json` get
   these changes once the pin moves to 0.10.0.
+- **No prebuilt binary for macOS.** Releases now attach `art` only for Linux and
+  Windows. On a Mac, install it from source with
+  `cargo install agent-run-tracker --version 0.10.0 --locked`. The macOS binary
+  of 0.9.1 stays available. If you need one of a later release, open an
+  [issue](https://github.com/illusion-tech/agent-run-tracker/issues).
 - **`art publish --via pr` refuses more**, with exit code `1` and nothing
   pushed.
   [Publication](https://github.com/illusion-tech/agent-run-tracker/blob/v0.10.0/docs/cli-design.md#publication-art-publish)

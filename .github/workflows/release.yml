@@ -12,8 +12,8 @@ name: Release
 # 公开的 Release，不再核对它的附件，包括本流程之前没有附件的历史 Release；
 # 工作流也从不改动公开的 Release。需要复核时只读核对：
 # `gh release download v<版本> -D <目录>`，确认目录中恰好是 plan 所列每个目标的
-# tar.gz（Windows 为 zip）与 tar.zst，再加 SHA256SUMS，共 9 个文件；在该目录中
-# 运行 `grep -v / SHA256SUMS | sha256sum -c`（不加 --ignore-missing），8 个归档
+# tar.gz（Windows 为 zip）与 tar.zst，再加 SHA256SUMS，共 7 个文件；在该目录中
+# 运行 `grep -v / SHA256SUMS | sha256sum -c`（不加 --ignore-missing），6 个归档
 # 须全部为 OK；再对每个归档运行发布说明中的 `gh attestation verify`。发现问题
 # 由维护者处理。
 # crates.io 上两个包的可信发布配置都须指向本文件 `release.yml` 与环境 `release`。
@@ -82,13 +82,13 @@ jobs:
             release=true
           fi
           # 发布的目标与各自的原生 runner：构建矩阵、打包与发布前的核对都从这里取。
-          # Linux 在最旧的可用 runner 上构建，产物要求 glibc 2.35 及以上；macOS 只
-          # 构建 Apple 芯片，Intel Mac 从源码安装。
+          # Linux 在最旧的可用 runner 上构建，产物要求 glibc 2.35 及以上。macOS 从
+          # 源码安装：0.10.0 起不提供它的二进制，有人需要时再加回
+          # `aarch64-apple-darwin`（runner `macos-26`），并改发布说明与安装文档。
           targets="$(jq -c . <<'JSON'
           [
             {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-22.04"},
             {"target": "aarch64-unknown-linux-gnu", "runner": "ubuntu-22.04-arm"},
-            {"target": "aarch64-apple-darwin", "runner": "macos-26"},
             {"target": "x86_64-pc-windows-msvc", "runner": "windows-2025", "exe": ".exe"}
           ]
           JSON
@@ -316,7 +316,7 @@ jobs:
 
           ## Installation
 
-          The archives below hold \`art\` for Linux (glibc 2.35 or later), macOS on Apple silicon and Windows, each as \`.tar.gz\` (\`.zip\` for Windows) and as the smaller \`.tar.zst\`, which holds the same files; \`SHA256SUMS\` lists their SHA-256 digests and those of the executables in them. The release workflow built each one from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to, and GitHub attests this. Verify a downloaded archive, or an extracted or installed executable, before using it:
+          The archives below hold \`art\` for Linux (glibc 2.35 or later) and Windows, each as \`.tar.gz\` (\`.zip\` for Windows) and as the smaller \`.tar.zst\`, which holds the same files; \`SHA256SUMS\` lists their SHA-256 digests and those of the executables in them. The release workflow built each one from commit \`$GITHUB_SHA\`, which the \`$TAG\` tag points to, and GitHub attests this. Verify a downloaded archive, or an extracted or installed executable, before using it:
 
           \`\`\`bash
           gh attestation verify "\$file" --repo $GITHUB_REPOSITORY \\
@@ -324,7 +324,7 @@ jobs:
             --source-digest $GITHUB_SHA
           \`\`\`
 
-          \`cargo binstall --strategies crate-meta-data agent-run-tracker@$VERSION\` installs the executable from these archives and nothing else: on another target, or before this release is public, it fails. It checks no attestation, so verify the installed file as above. On other systems, such as Intel Macs, or to build from source instead:
+          \`cargo binstall --strategies crate-meta-data agent-run-tracker@$VERSION\` installs the executable from these archives and nothing else: on another target, or before this release is public, it fails. It checks no attestation, so verify the installed file as above. On macOS and other systems, or to build from source instead:
 
           \`\`\`bash
           cargo install agent-run-tracker --version $VERSION --locked

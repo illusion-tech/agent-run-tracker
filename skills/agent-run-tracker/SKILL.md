@@ -97,10 +97,11 @@ and the executable in it, which proves where a binary came from.
 cargo binstall --strategies crate-meta-data agent-run-tracker@0.10.0
 ```
 
-This installs only the attached executable. It fails where there is none, such
-as on another target or before the release is public. Without `--strategies`,
-it may build from source instead. It checks no attestation, so verify the
-installed file against the pinned commit `$commit`:
+This installs only the attached executable. Releases attach one for Linux
+(`x86_64` and `aarch64`, glibc 2.35 or later) and Windows (`x86_64`). Where
+there is none, such as on macOS or before the release is public, the command
+fails. Without `--strategies`, it may build from source instead. It checks no
+attestation, so verify the installed file against the pinned commit `$commit`:
 
 ```sh
 gh attestation verify "$(command -v art)" --repo illusion-tech/agent-run-tracker \
