@@ -78,9 +78,12 @@ finished. Tools that finished earlier are imported with it.
 
 Each round also reads what was added to a rotated file after its last round. To
 rotate a file, move it to a name in the same directory that starts with the same
-stem, such as `otel.1.jsonl` for `otel.jsonl`, and do not delete it before the
-next round of each of its sessions. Keep copies of it in another directory. A
-file that is created and rotated between two rounds is not found: import it with
+stem, such as `otel.1.jsonl` for `otel.jsonl`. A running Copilot process goes on
+writing to the renamed file, and only the next process creates a new one. The
+watcher reads both and waits while there is no new file. Do not delete a rotated
+file before its processes have ended and each of its sessions has had a round
+after that. Keep copies of it in another directory. A file that is created and
+rotated between two rounds is not found: import it with
 `art ingest copilot-otel`.
 
 The warning `pending_recovery_unavailable` means that a rotated file cannot be

@@ -54,8 +54,9 @@ so an export under a custom service or scope name is not read.
 | `execute_tool` | One tool execution: one tool call |
 | Any other value, such as `plan` | Counted in `spans`, otherwise ignored |
 
-The reader checks no version. It is verified with Copilot CLI 1.0.125 and with
-Copilot App 2.103.3 (runtime 1.0.126-4), which write the same line format.
+The reader checks no version. It is verified with Copilot CLI 1.0.125 and
+1.0.129 and with Copilot App 2.103.3 (runtime 1.0.126-4), which write the same
+line format.
 Sanitized samples are in `tests/fixtures/copilot-cli-1.0.125/` and
 `tests/fixtures/copilot-app-1.0.126/`.
 
@@ -281,8 +282,9 @@ records repeatedly. Each round reads the whole file again, imports the session
 when it has [something to import](#pending-units), and then saves its state.
 `--once` runs a single round.
 
-A round without anything to import succeeds; only [`--hook`](#hooks) fails when
-the file has no `chat` span at all. Tools of a new session can finish before its
+A round without anything to import succeeds. The first round needs a file that
+names a session. With [`--hook`](#hooks), so does the first round of each
+session. Tools of a new session can finish before its
 first `chat` span: the request that issued them may belong to a file that cannot
 be read now, or be missing. The watcher keeps the lines of these tools and of
 the spans that verify them, and imports the tools together with the first
@@ -294,8 +296,8 @@ each session. For each session it also lists the files that a later round still
 needs: the digest of the file, the offset to read it from, when the watcher
 first found it replaced, and why it is kept. For [the end of a
 file](#end-of-a-file), it holds which file the last round of each session read
-and how far, and the digests and lengths of the eight files that were replaced
-last. The state is private and can be rebuilt: deleting it never changes a
+and how far, the digests and lengths of the eight files that were replaced last,
+and how far each session has read them since. The state is private and can be rebuilt: deleting it never changes a
 published record. A state of an earlier version is read as it is.
 
 - **Session.** The file must name one session, or `--hook` must name it. There
@@ -351,38 +353,54 @@ published record. A state of an earlier version is read as it is.
   back.
 - **Late root.** When the new file names no session, the session comes from the
   archive with pending units, or else from one with new lines of a session that
-  had a round before. Several candidates fail with `copilot_ambiguous_session`,
-  and none fails with `copilot_missing_chat`.
+  had a round before. Several candidates fail with `copilot_ambiguous_session` if
+  the new file has any line. With none, the round has nothing to import.
+- **No current file.** Copilot creates the next file only when its next process
+  starts. Until then no file has the watched name, and a round reads the archives
+  alone. In the first round, a missing file is an error with exit code `1`, and
+  one that names no session fails with `copilot_missing_chat`.
 
 ### End of a file
 
 Lines can be added to a file between its last round and its rotation, also when
-that round had left nothing pending. The next round of a session therefore reads
-the archives of these files too:
+that round had left nothing pending. They can be added after the rotation too: a
+Copilot process keeps the file it opened, so it goes on writing to a renamed
+file until it ends, while a later process writes to the new one. Each round of a
+session therefore reads the archives of these files too:
 
 - the file that the last round of the session read, if it is longer now
 - each file that was current after that, as far as a round of any session found
   it and it is among the eight that were replaced last
+- each of these files that the session has read since the rotation, whenever it
+  is longer than it was then
 
 The first round of a session reads all of these eight files, because the session
 can have started in one of them. Each archive is read from its start, since a new
 line can need an earlier one: a subagent can end after the invocation that
-started it. If nothing of the session is pending in it then, it is not read
-again.
+started it.
 
 - **Unreadable.** The watcher waits for such a file as for one with pending
   units, within the limit for lost archives. A file that was deleted or emptied
   instead of moved counts as lost. This holds for the first round of a session
   too, however late the spans in the other files start: they do not tell when the
   session did.
-- **Unfinished line.** Nothing is added to a file after its rotation, so half a
-  line at its end stays unfinished and is left out. In the current file, such a
+- **Other sessions.** Without `--hook`, a round imports the session of the
+  current file first, and then each other session that had a round for the same
+  Run before and has new lines in one of these files. It prints one result per
+  session.
+- **Read before.** The watcher does not wait for a file that the session has
+  read since its rotation and that has nothing pending, so such a file can be
+  deleted once the process that wrote it has ended. Lines that are added to a
+  file after eight newer ones were replaced are not found.
+- **Unfinished line.** Half a line at the end of a rotated file is left out. If
+  the process completes it, a later round reads it. In the current file, such a
   line stops the watcher with `invalid_copilot_otel_json`. That round saves no
   state, so the next start reads the line when it is complete.
 - **Not found.** No round reads a file that was created and replaced between two
-  rounds, or the new lines of a session that has no later round. Import such a
-  file with `art ingest copilot-otel`, and select the session with `--session`
-  if the file holds several.
+  rounds. With `--hook`, the new lines of a session without a later round are not
+  read either, and without `--hook`, those of a session that starts in a file
+  after its rotation. Import such a file with `art ingest copilot-otel`, and
+  select the session with `--session` if the file holds several.
 
 ### Hooks
 
@@ -396,8 +414,11 @@ event without a session ID acts like `--once`.
 
 | Code | Exit | Cause |
 | --- | --- | --- |
-| `copilot_hook_session_mismatch` | 2 | The file holds calls, but nothing of this session |
-| `copilot_hook_no_calls` | 1 | The file holds no `chat` span yet |
+| `copilot_hook_session_mismatch` | 2 | The files hold calls, but nothing of this session |
+| `copilot_hook_no_calls` | 1 | The files hold no `chat` span yet |
+
+Both apply only until a round has accepted the session. After that, a round that
+finds nothing of it succeeds: the session can still be in a renamed file.
 
 `art copilot install-hooks --otel-file <copilot-otel.jsonl> --run <RUN_ID>`
 writes the hook configuration. The default event is `sessionEnd`, and `--event`

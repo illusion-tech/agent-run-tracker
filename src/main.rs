@@ -49,7 +49,7 @@ use agent_run_tracker::config::{
     resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::copilot::COPILOT_SESSION;
-use agent_run_tracker::copilot::watch::{self, Archive, PendingEvidence, ReadTo, Reason};
+use agent_run_tracker::copilot::watch::{self, Archive, PendingEvidence, ReadTo, Reason, Unread};
 use agent_run_tracker::deferred;
 use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::git_sync::{
@@ -3619,23 +3619,31 @@ fn watch_copilot_otel(
     };
     let once = once || hook;
     let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
-    let canonical = fs::canonicalize(file)
-        .or_else(|_| {
-            if file.is_absolute() {
-                Ok(file.to_path_buf())
-            } else {
-                env::current_dir().map(|cwd| cwd.join(file))
-            }
-        })
-        .map_err(|err| CliError::Runtime(format!("无法解析源文件 {}: {err}", file.display())))?;
+    // The file can be missing between its rename and the start of the next
+    // process. Its path, which names the state, must be the same then.
+    let in_directory = |_| {
+        let parent = file.parent().filter(|dir| !dir.as_os_str().is_empty());
+        let directory = fs::canonicalize(parent.unwrap_or(Path::new(".")))?;
+        let name = file.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(directory.join(name))
+    };
+    let canonical =
+        fs::canonicalize(file)
+            .or_else(in_directory)
+            .map_err(|err: std::io::Error| {
+                CliError::Runtime(format!("无法解析源文件 {}: {err}", file.display()))
+            })?;
     let state_path = watch::state_path(&target.root, &canonical).map_err(CliError::Runtime)?;
     // Hooks of several sessions share one state file. Serialize the read,
     // update and save so one session's hook cannot overwrite another's
     // pending evidence or binding.
     let lock_path = state_path.with_extension("lock");
-    // The archives that the last round waited for. A later round only reports
-    // the others.
-    let mut reported = BTreeSet::new();
+    // The archives that the last round of each session waited for. A later round
+    // only reports the others.
+    let mut reported = HashMap::new();
+    // The sessions that are still to be read after the one of the current file,
+    // because they go on in a file that was replaced. A hook names its session.
+    let mut others = BTreeSet::new();
 
     loop {
         // The whole read-modify-write of one round runs under the lock. Two
@@ -3649,12 +3657,20 @@ fn watch_copilot_otel(
         )
         .map_err(CliError::Runtime)?;
         let mut state = watch::load(&state_path).map_err(CliError::Runtime)?;
-        let bytes = fs::read(&canonical).map_err(|err| {
-            CliError::Runtime(format!("读取 {} 失败: {err}", canonical.display()))
-        })?;
+        let is_known = state.is_known();
+        let bytes = match fs::read(&canonical) {
+            Ok(bytes) => bytes,
+            // Copilot keeps the file that it opened. After a rename, the next
+            // file only comes with the next process.
+            Err(err) if is_known && err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                let path = canonical.display();
+                return Err(CliError::Runtime(format!("读取 {path} 失败: {err}")));
+            }
+        };
         let generation = watch::generation_fingerprint(&bytes);
         // The time is taken after the read, so the file that this one replaced
-        // was complete by then.
+        // had been renamed by then.
         state.enter(generation.clone(), now_ms());
         let raw = String::from_utf8(bytes.clone())
             .map_err(|_| CliError::Validation("Copilot OTel 文件不是 UTF-8 文本".into()))?;
@@ -3666,8 +3682,10 @@ fn watch_copilot_otel(
         // A current generation that names several sessions is an error, not
         // a fallback: silently switching to an archived session would drop
         // the spans that are actually present.
-        let session_id = match &hook_session {
-            Some(session) => session.clone(),
+        let other = others.pop_first();
+        let is_other = other.is_some();
+        let session_id = match hook_session.clone().or(other) {
+            Some(session) => session,
             None => {
                 let current = current_parsed.source_sessions();
                 match current.len() {
@@ -3675,14 +3693,28 @@ fn watch_copilot_otel(
                         .into_iter()
                         .next()
                         .expect("the preceding check proves one session"),
-                    0 => pending_session(&state, &canonical, &generation, &target.id)
+                    0 => match pending_session(&state, &canonical, &generation, &target.id)
                         .map_err(CliError::Validation)?
-                        .ok_or_else(|| {
-                            CliError::Validation(
+                    {
+                        Some(session) => session,
+                        // The next file is still to come, or its first lines
+                        // name no session yet.
+                        None if is_known => {
+                            watch::save(&state_path, &state).map_err(CliError::Runtime)?;
+                            if once {
+                                return Ok(());
+                            }
+                            drop(_lock);
+                            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+                            continue;
+                        }
+                        None => {
+                            return Err(CliError::Validation(
                                 "OTel 文件没有可识别的 source session，归档也无待恢复证据 (copilot_missing_chat)"
                                     .into(),
-                            )
-                        })?,
+                            ));
+                        }
+                    },
                     many => {
                         return Err(CliError::Validation(format!(
                             "当前 Copilot OTel 代含 {many} 个 source session，一次只导入一个 (copilot_multiple_source_sessions)"
@@ -3708,18 +3740,33 @@ fn watch_copilot_otel(
         let held = state.pending.get(&anchor).into_iter().flatten();
         let held = held.map(|entry| (entry.clone(), 0));
         let unread = state.unread(&anchor).into_iter();
-        let unread = unread.map(|file| (file.entry, file.read));
-        for (mut entry, read) in held.chain(unread) {
+        let unread = unread
+            .filter(has_new_lines(&canonical))
+            .map(|file| (file.entry, file.read));
+        let mut files: Vec<_> = held.chain(unread).collect();
+        files.sort_by_key(|(entry, _)| entry.replaced_ms.unwrap_or(i64::MAX));
+        for (mut entry, read) in files {
             if entry.is_in(generation.as_deref().unwrap_or_default()) {
                 continue;
             }
             let wait = match rotated_source(&canonical, &entry) {
                 Archive::Found(archive) => {
+                    let bytes = archive.len() as u64;
+                    let before = state.archive_read(&anchor, &entry.generation);
+                    if before.is_none_or(|before| before < bytes) {
+                        // What was added can need a line that was done before
+                        // it, such as the root of a late subagent.
+                        entry.offset = 0;
+                    }
                     let text = archive.get(entry.offset as usize..).unwrap_or_default();
                     // A file in which no round found an unfinished unit is of
                     // use only for lines that the session has not read.
                     let from = (entry.reason == Reason::Unproven).then_some(read);
-                    match takes(text, from, &session_id, &target.id, |id| published.get(id)) {
+                    let takes = takes(text, from, &session_id, &target.id, |id| published.get(id));
+                    if takes.is_ok() {
+                        state.read_archive(&anchor, entry.generation.clone(), bytes);
+                    }
+                    match takes {
                         Ok(true) => {
                             let start = merged.len() as u64;
                             merged.push_str(text);
@@ -3745,8 +3792,8 @@ fn watch_copilot_otel(
             waiting.insert((entry.generation.clone(), wait));
             older.push((entry, None));
         }
-        report_waiting(cli.lang, waiting.difference(&reported));
-        reported = waiting;
+        let before = reported.insert(anchor.clone(), waiting.clone());
+        report_waiting(cli.lang, waiting.difference(&before.unwrap_or_default()));
         let current_start = merged.len() as u64;
         merged.push_str(&raw);
         // The verified immutable snapshot is what the session check, the
@@ -3758,10 +3805,13 @@ fn watch_copilot_otel(
             // A multi-session file holds the hook's session alongside
             // others, so the whole-file match cannot answer on its own:
             // accept the session when it is present, and only reject when
-            // the file holds chat spans of another session alone.
+            // the file holds chat spans of another session alone. A session
+            // that had a round before can still be in a renamed file, which
+            // need not have anything new.
             match parsed.session_matches(session) {
                 Some(true) => {}
                 Some(false) if parsed.contains_session(session) => {}
+                _ if state.bindings.contains_key(&anchor) => {}
                 Some(false) => {
                     return Err(CliError::Validation(
                         "hook sessionId 与 OTel 文件的 source session 不一致，拒绝导入错误文件 (copilot_hook_session_mismatch)"
@@ -3850,13 +3900,14 @@ fn watch_copilot_otel(
         } else {
             state.pending.insert(anchor.clone(), kept.entries);
         }
-        state.committed_offset = state
-            .pending
-            .get(&anchor)
-            .into_iter()
-            .flatten()
-            .find(|entry| entry.is_in(generation.as_deref().unwrap_or_default()))
-            .map_or(bytes.len() as u64, |entry| entry.offset);
+        if !is_other {
+            let entries = state.pending.get(&anchor).into_iter().flatten();
+            state.committed_offset = entries
+                .filter(|entry| entry.is_in(generation.as_deref().unwrap_or_default()))
+                .map(|entry| entry.offset)
+                .next()
+                .unwrap_or(bytes.len() as u64);
+        }
         if let Some(generation) = generation {
             let bytes = bytes.len() as u64;
             state.read.insert(anchor, ReadTo { generation, bytes });
@@ -3865,6 +3916,13 @@ fn watch_copilot_otel(
         // still current and no merge is needed.
         watch::save(&state_path, &state).map_err(CliError::Runtime)?;
 
+        if hook_session.is_none() && !is_other {
+            others = grown_sessions(&state, &canonical, &target.id);
+            others.remove(&session_id);
+        }
+        if !others.is_empty() {
+            continue;
+        }
         if once {
             return Ok(());
         }
@@ -3932,6 +3990,58 @@ fn takes<'r>(
     Ok(true)
 }
 
+/// The anchor of a session that no other Run than `target_run` owns.
+fn own_anchor(state: &watch::WatchState, target_run: &str, anchor: &str) -> Option<PublicAnchor> {
+    let owner = state.bindings.get(anchor);
+    PublicAnchor::parse(anchor)
+        .ok()
+        .filter(|_| owner.is_none_or(|owner| owner == target_run))
+}
+
+/// The sessions that had a round before and have lines in a replaced file which
+/// no round of theirs has read.
+fn grown_sessions(
+    state: &watch::WatchState,
+    canonical: &Path,
+    target_run: &str,
+) -> BTreeSet<String> {
+    let current = state.generation.as_deref().unwrap_or_default();
+    let mut sessions = BTreeSet::new();
+    let mut parsed = HashMap::new();
+    let has_new_lines = has_new_lines(canonical);
+    for key in state.read.keys() {
+        let Some(anchor) = own_anchor(state, target_run, key) else {
+            continue;
+        };
+        let held = state.pending.get(key).into_iter().flatten();
+        let held = held.filter(|entry| !entry.is_in(current)).map(|entry| {
+            let read = state.archive_read(key, &entry.generation);
+            Unread {
+                entry: entry.clone(),
+                read: read.unwrap_or(0),
+                again: read.is_some(),
+            }
+        });
+        for file in held.chain(state.unread(key)).filter(&has_new_lines) {
+            let generation = file.entry.generation.clone();
+            let parsed = parsed.entry(generation).or_insert_with(|| {
+                match rotated_source(canonical, &file.entry) {
+                    Archive::Found(text) => copilot_otel::parse(&text).ok(),
+                    Archive::Missing | Archive::Ambiguous => None,
+                }
+            });
+            let Some(parsed) = parsed else {
+                continue;
+            };
+            sessions.extend(parsed.source_sessions().into_iter().filter(|session| {
+                PublicAnchor::derive(COPILOT_SESSION, session) == anchor
+                    && parsed.contains_session_from(session, file.read)
+            }));
+        }
+    }
+    sessions
+}
+
 /// The session whose archived evidence is still pending, when the current
 /// generation names no session at all. Without one, the session that had a round
 /// before and has lines in a replaced file which that round did not read.
@@ -3953,7 +4063,8 @@ fn takes<'r>(
 /// # Errors
 /// Fails with `copilot_ambiguous_session` when the archives hold more than
 /// one plausible candidate, so the caller reports the ambiguity instead of
-/// picking the first entry.
+/// picking the first entry. Without a current generation there is nothing to
+/// assign, so any candidate will do: each one with new lines has its turn.
 fn pending_session(
     state: &watch::WatchState,
     canonical: &Path,
@@ -3962,14 +4073,8 @@ fn pending_session(
 ) -> Result<Option<String>, String> {
     let current = generation.as_deref().unwrap_or_default();
     let mut candidates: BTreeSet<String> = BTreeSet::new();
-    let own_anchor = |anchor: &str| {
-        let owner = state.bindings.get(anchor);
-        PublicAnchor::parse(anchor)
-            .ok()
-            .filter(|_| owner.is_none_or(|owner| owner == target_run))
-    };
     for (anchor, entries) in &state.pending {
-        let Some(anchor) = own_anchor(anchor) else {
+        let Some(anchor) = own_anchor(state, target_run, anchor) else {
             continue;
         };
         let mut found: BTreeSet<String> = BTreeSet::new();
@@ -3989,29 +4094,12 @@ fn pending_session(
         candidates.extend(found);
     }
     if candidates.is_empty() {
-        let mut files = HashMap::new();
-        for anchor in state.read.keys().filter_map(|anchor| own_anchor(anchor)) {
-            for file in state.unread(anchor.as_str()) {
-                let generation = file.entry.generation.clone();
-                let parsed = files.entry(generation).or_insert_with(|| {
-                    match rotated_source(canonical, &file.entry) {
-                        Archive::Found(text) => copilot_otel::parse(&text).ok(),
-                        Archive::Missing | Archive::Ambiguous => None,
-                    }
-                });
-                let Some(parsed) = parsed else {
-                    continue;
-                };
-                candidates.extend(parsed.source_sessions().into_iter().filter(|session| {
-                    PublicAnchor::derive(COPILOT_SESSION, session) == anchor
-                        && parsed.contains_session_from(session, file.read)
-                }));
-            }
-        }
+        candidates = grown_sessions(state, canonical, target_run);
     }
     match candidates.len() {
         0 => Ok(None),
         1 => Ok(candidates.pop_first()),
+        _ if generation.is_none() => Ok(candidates.pop_first()),
         _ => Err(
             "归档中存在多个可恢复的 source session，无法确定当前迟到 root 属于哪一个 (copilot_ambiguous_session)"
                 .into(),
@@ -4026,24 +4114,8 @@ fn pending_session(
 /// one read for the session decision, the concatenation and the offset
 /// write-back instead of re-opening the path.
 fn rotated_source(canonical: &Path, entry: &PendingEvidence) -> Archive {
-    let names = canonical.parent().zip(canonical.file_stem());
-    let Some((dir, stem)) = names else {
-        return Archive::Missing;
-    };
-    let stem = stem.to_string_lossy();
-    let Ok(files) = fs::read_dir(dir) else {
-        return Archive::Missing;
-    };
     let mut copies = Vec::new();
-    for path in files.flatten().map(|file| file.path()) {
-        let is_beside = path.file_name() != canonical.file_name()
-            && path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(&*stem));
-        let is_other = || fs::metadata(&path).is_ok_and(|data| !data.is_file());
-        if !is_beside || is_other() {
-            continue;
-        }
+    for path in rotated_files(canonical) {
         match copy_of(&path, &entry.generation) {
             Ok(copy) => copies.extend(copy),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -4054,17 +4126,81 @@ fn rotated_source(canonical: &Path, entry: &PendingEvidence) -> Archive {
     watch::archive(copies, entry.bytes)
 }
 
+/// The files beside the current one whose names start with the same stem.
+fn rotated_files(canonical: &Path) -> Vec<PathBuf> {
+    let names = canonical.parent().zip(canonical.file_stem());
+    let Some((dir, stem)) = names else {
+        return Vec::new();
+    };
+    let stem = stem.to_string_lossy();
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .map(|file| file.path())
+        .filter(|path| {
+            let is_beside = path.file_name() != canonical.file_name()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&*stem));
+            is_beside && !fs::metadata(path).is_ok_and(|data| !data.is_file())
+        })
+        .collect()
+}
+
+/// Whether a replaced file can have lines that the session has not read: it has
+/// not read the file since it was replaced, or the file is longer now. Only the
+/// first lines of the files are read for this, and only if it is needed.
+fn has_new_lines(canonical: &Path) -> impl Fn(&Unread) -> bool {
+    let lengths = std::cell::LazyCell::new(move || {
+        let mut lengths = HashMap::new();
+        for path in rotated_files(canonical) {
+            let Ok(copy) = open_copy(&path) else {
+                continue;
+            };
+            if let Some(generation) = copy.generation {
+                let longest = lengths.entry(generation).or_insert(0);
+                *longest = copy.length.max(*longest);
+            }
+        }
+        lengths
+    });
+    move |file| {
+        let is_longer = |length: &u64| *length > file.read;
+        !file.again || lengths.get(&file.entry.generation).is_some_and(is_longer)
+    }
+}
+
+/// A file of which only the first line has been read.
+struct Opened {
+    generation: Option<String>,
+    first: Vec<u8>,
+    rest: std::io::BufReader<fs::File>,
+    length: u64,
+}
+
+fn open_copy(path: &Path) -> std::io::Result<Opened> {
+    let file = fs::File::open(path)?;
+    // The length that the directory lists can be old while the file is open.
+    let length = file.metadata()?.len();
+    let mut rest = std::io::BufReader::new(file);
+    let mut first = Vec::new();
+    rest.read_until(b'\n', &mut first)?;
+    Ok(Opened {
+        generation: watch::generation_fingerprint(&first),
+        first,
+        rest,
+        length,
+    })
+}
+
 /// The content of the file at `path` if its first line is that of `generation`.
 /// Other files are not read further.
 fn copy_of(path: &Path, generation: &str) -> std::io::Result<Option<Vec<u8>>> {
-    let mut file = std::io::BufReader::new(fs::File::open(path)?);
-    let mut bytes = Vec::new();
-    file.read_until(b'\n', &mut bytes)?;
-    if watch::generation_fingerprint(&bytes).as_deref() != Some(generation) {
+    let mut copy = open_copy(path)?;
+    if copy.generation.as_deref() != Some(generation) {
         return Ok(None);
     }
-    file.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    copy.rest.read_to_end(&mut copy.first)?;
+    Ok(Some(copy.first))
 }
 
 fn handle_ingest(
