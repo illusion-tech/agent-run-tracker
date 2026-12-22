@@ -1547,7 +1547,11 @@ since the fetch rejects the push; run the command again.
   requests in other repositories, which a branch of a fork can have, so ART
   never updates an existing branch when GitHub reports the data repository as
   a fork or does not say that it is none. A new branch, and a branch that
-  already holds the files, need no such check.
+  already holds the files, need no such check. ART does not detect a pull
+  request from the data repository into one of its own forks: where the data
+  repository has forks,
+  [check every pull request of the branch](../skills/agent-run-tracker/references/reconciliation.md#check-the-affected-pull-requests)
+  before you publish.
 
 **Auto-merge.** `--auto-merge`, with `--via pr` only, turns on auto-merge while
 the head of the pull request is still the commit of this publication

@@ -5,6 +5,15 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+- **Publishing where only the REST API is available.** The portable Skill let the
+  check of `art publish --via pr` stand in for the GraphQL query of the affected
+  pull requests, but that check sees only pull requests in the data repository,
+  not one from it into one of its forks. The Skill now asks first for proof
+  through the REST API that the data repository is not a fork and has no forks,
+  and otherwise stops. The behavior of `art` does not change.
+
 ## 0.10.0
 
 ### Highlights

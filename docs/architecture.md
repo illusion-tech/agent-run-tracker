@@ -1744,7 +1744,9 @@ branch, and the open pull request of that branch is reused.
   it is turned on for, and one whose merge queue cannot be read stops the push
   either way. A fork can have pull requests from its branches in other
   repositories of its network, which its list does not show, so an existing
-  branch of a fork is never updated.
+  branch of a fork is never updated. A repository that is not a fork can have
+  such pull requests in its own forks. ART does not detect these; finding them
+  is part of the review before a publication.
 - **The branch's own pull request** is one whose head is that branch of the
   repository itself, never one of the same name in a fork, and the one reused
   or opened must show the commit pushed.

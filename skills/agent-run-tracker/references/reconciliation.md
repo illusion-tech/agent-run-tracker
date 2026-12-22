@@ -238,7 +238,7 @@ URL.
 
 ### Check the affected pull requests
 
-`art publish` pushes first and looks at the pull request afterwards. Leaving out
+A push to a branch updates every open pull request from it. Leaving out
 `--auto-merge` does not turn off auto-merge that is already on, so the push alone
 can get the records merged. Reading the state after the push is too late.
 
@@ -273,9 +273,10 @@ in the data repository through the REST API, into any base, and stops with exit
 `1` and nothing pushed when one has auto-merge on or is in the merge queue,
 unless `--auto-merge` was given and it is the pull request into `base_branch`, or
 when it cannot read the merge queue. It never updates an existing branch of a
-fork, whose pull requests can be in other repositories. Its refusal is not
-permission to retry with `--auto-merge`. The query above needs GraphQL; where
-only the REST API is available, see the next section.
+fork, whose pull requests can be in other repositories. It does not see a pull
+request from the data repository into one of its forks; the query above does. A
+refusal is not permission to retry with `--auto-merge`. The query needs GraphQL;
+where only the REST API is available, see the next section.
 
 ### Decide whether to continue
 
@@ -291,12 +292,25 @@ remote or pull request without permission.
 | Pull requests | None (`ref: null` means that the branch does not exist yet), or `isInMergeQueue: false` and `autoMergeRequest: null` on every one | Any is queued or has auto-merge on, unless the user has approved that this publication may merge; or a state is missing |
 
 **Where only the REST API is available**, the query fails, so the Query, Pages and
-Pull requests rows cannot hold. Only with `--via pr` and `art` 0.10.0 or later
-does the check that `art publish` makes before the push stand in for these three
-rows. The Fetch and push URLs row, the review of the preview and the user's
-approval of exactly that scope are still required. If `art publish` refuses, stop
-and tell the user; never add `--auto-merge` to get past it. With a release before
-0.10.0, or with `--via push`, nothing stands in for the query: stop.
+Pull requests rows cannot hold. The check that `art publish` makes before the push
+stands in for these three rows only if all of these hold:
+
+- You publish with `--via pr` and `art` 0.10.0 or later.
+- The data repository is not a fork and has no forks, so no other repository can
+  have a pull request from the branch. Check this before you ask for approval; for a
+  host other than github.com, add `--hostname`:
+
+  ```sh
+  gh api "repos/$owner/$name" --jq '{fork, forks_count, network_count}'
+  ```
+
+  `fork` must be `false`, and `forks_count` and `network_count` must both be `0`.
+
+If one does not hold, the call fails, or a value is missing or `null`, nothing
+stands in for the query: stop. The Fetch and push URLs row, the review of the
+preview and the user's approval of exactly that scope are still required. If
+`art publish` refuses, stop and tell the user; never add `--auto-merge` to get
+past it.
 
 With `--via push`, the records reach `base_branch` at once, without a pull request
 of their own. If the remote is not on GitHub, this query does not apply: have the
