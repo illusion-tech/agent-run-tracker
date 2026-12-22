@@ -42,13 +42,10 @@ pub struct WatchState {
     /// its last round.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced: Vec<Replaced>,
-    /// How far each source session has read the files that were replaced.
-    ///
-    /// A process keeps the file it opened, so it goes on writing to a file that
-    /// was renamed. A session therefore looks again at a file that is longer
-    /// than stated here.
+    /// What the last round of each source session found of the files that were
+    /// replaced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub archives: BTreeMap<String, Vec<ReadTo>>,
+    pub archives: BTreeMap<String, Vec<Seen>>,
 }
 
 /// A generation that is no longer the current one.
@@ -76,6 +73,31 @@ pub struct ReadTo {
     pub bytes: u64,
 }
 
+/// The length of a file and when it was last changed, in nanoseconds.
+pub type Copy = (u64, i64);
+
+/// What the last round of a session found of a generation that was replaced.
+///
+/// A process keeps the file it opened, so it goes on writing to a file that was
+/// renamed. A session looks at the file again when it has changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub generation: String,
+    /// How many bytes the session has read, up to the end of the last whole
+    /// line, or `None` if it has not read the file since it was replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<u64>,
+    /// The files that started like this generation, sorted, also if none of them
+    /// could be used. Half a line at the end counts for their length.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<Copy>,
+    /// The files in which a round of another session found nothing for this one.
+    /// They do not start a round of this session again, but its next round still
+    /// reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searched: Vec<Copy>,
+}
+
 /// A replaced generation that no round of a session needed anything of, but that
 /// can have grown after the last one, or that none has read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +110,24 @@ pub struct Unread {
     /// needs the file if that is longer than [`read`](Self::read) now, and does
     /// not wait for one that is gone.
     pub again: bool,
+    /// The files that the last round of the session found of it.
+    pub copies: Vec<Copy>,
+    /// The files in which another round has searched for the session since then.
+    pub searched: Vec<Copy>,
+}
+
+impl Unread {
+    /// Whether the files of the generation, `now`, are there and others than the
+    /// last round of the session found.
+    pub fn has_changed(&self, now: &[Copy]) -> bool {
+        !now.is_empty() && self.copies != now
+    }
+
+    /// Whether the files of the generation, `now`, can have lines that the
+    /// session has not read.
+    pub fn has_grown(&self, now: &[Copy]) -> bool {
+        self.has_changed(now) && now.iter().any(|(bytes, _)| *bytes > self.read)
+    }
 }
 
 /// Unfinished evidence of one session in one file generation.
@@ -208,13 +248,15 @@ impl WatchState {
         let surplus = self.replaced.len().saturating_sub(MAX_REPLACED);
         self.replaced.drain(..surplus);
         // A file that is back in place is read as the current one, and the older
-        // ones are not looked at any more.
-        let (replaced, read) = (&self.replaced, &self.read);
+        // ones are not looked at any more, unless the session waits for them.
+        let (replaced, read, pending) = (&self.replaced, &self.read, &self.pending);
         self.archives.retain(|session, files| {
+            let held = pending.get(session).map_or(&[][..], Vec::as_slice);
             files.retain(|file| {
                 let is_last = |read: &ReadTo| read.generation == file.generation;
                 file.generation != current
                     && (replaced.iter().any(|it| it.generation == file.generation)
+                        || held.iter().any(|entry| entry.is_in(&file.generation))
                         || read.get(session).is_some_and(is_last))
             });
             !files.is_empty()
@@ -227,21 +269,71 @@ impl WatchState {
         *self != Self::default()
     }
 
+    fn seen(&self, session: &str, generation: &str) -> Option<&Seen> {
+        let mut files = self.archives.get(session)?.iter();
+        files.find(|file| file.generation == generation)
+    }
+
     /// How far `session` has read `generation` since that was replaced, or
     /// `None` if it has not.
     pub fn archive_read(&self, session: &str, generation: &str) -> Option<u64> {
-        let mut files = self.archives.get(session)?.iter();
-        files
-            .find(|file| file.generation == generation)
-            .map(|file| file.bytes)
+        self.seen(session, generation)?.read
     }
 
-    /// Record that `session` has read the first `bytes` bytes of `generation`,
-    /// which was replaced.
-    pub fn read_archive(&mut self, session: &str, generation: String, bytes: u64) {
+    /// Record how far `session` has read `generation`, which was replaced.
+    pub fn read_archive(&mut self, session: &str, generation: &str, read: Option<u64>) {
+        self.seen_mut(session, generation).read = read;
+    }
+
+    /// Record which files a round of `session` found of `generation`, which was
+    /// replaced.
+    pub fn found_archive(&mut self, session: &str, generation: &str, copies: Vec<Copy>) {
+        let seen = self.seen_mut(session, generation);
+        (seen.copies, seen.searched) = (copies, Vec::new());
+    }
+
+    /// Record in which files of `generation` a round of another session has
+    /// searched for `session`.
+    pub fn searched_archive(&mut self, session: &str, generation: &str, copies: Vec<Copy>) {
+        self.seen_mut(session, generation).searched = copies;
+    }
+
+    fn seen_mut(&mut self, session: &str, generation: &str) -> &mut Seen {
         let files = self.archives.entry(session.to_owned()).or_default();
-        files.retain(|file| file.generation != generation);
-        files.push(ReadTo { generation, bytes });
+        let place = files.iter().position(|file| file.generation == generation);
+        let place = place.unwrap_or_else(|| {
+            files.push(Seen {
+                generation: generation.to_owned(),
+                ..Seen::default()
+            });
+            files.len() - 1
+        });
+        &mut files[place]
+    }
+
+    /// The replaced generations with an entry of `session`. Each is needed as a
+    /// whole. A file that is shorter than what the session has read of it is not
+    /// the archive, but for example a copy from before the replacement.
+    pub fn held(&self, session: &str) -> Vec<Unread> {
+        let current = self.generation.as_deref().unwrap_or_default();
+        let entries = self.pending.get(session).into_iter().flatten();
+        entries
+            .filter(|entry| !entry.is_in(current))
+            .map(|entry| {
+                let seen = self.seen(session, &entry.generation).cloned();
+                let seen = seen.unwrap_or_default();
+                let read = seen.read;
+                let mut entry = entry.clone();
+                entry.bytes = entry.bytes.max(entry.offset).max(read.unwrap_or(0));
+                Unread {
+                    entry,
+                    read: 0,
+                    again: read.is_some(),
+                    copies: seen.copies,
+                    searched: seen.searched,
+                }
+            })
+            .collect()
     }
 
     /// The replaced generations that can hold lines which no round of `session`
@@ -272,7 +364,9 @@ impl WatchState {
             .chain(listed)
             .filter(|(file, _)| !held.iter().any(|entry| entry.is_in(&file.generation)))
             .filter_map(|(file, is_new)| {
-                let again = self.archive_read(session, &file.generation);
+                let seen = self.seen(session, &file.generation).cloned();
+                let seen = seen.unwrap_or_default();
+                let again = seen.read;
                 let read = match again {
                     Some(read) => read,
                     None if is_new => own.filter(|_| is_own(&file)).map_or(0, |own| own.bytes),
@@ -281,6 +375,8 @@ impl WatchState {
                 Some(Unread {
                     read,
                     again: again.is_some(),
+                    copies: seen.copies,
+                    searched: seen.searched,
                     entry: PendingEvidence {
                         generation: file.generation,
                         offset: 0,
@@ -458,8 +554,10 @@ pub fn state_path(data_root: &Path, source: &Path) -> Result<PathBuf, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Archive {
     Found(String),
-    /// No file has its first line, or the file is not UTF-8.
+    /// No file has its first line, or one cannot be read.
     Missing,
+    /// The file is not UTF-8.
+    NotText,
     /// Files have its first line, but none is known to be the whole one.
     Ambiguous,
 }
@@ -479,7 +577,7 @@ pub fn archive(mut copies: Vec<Vec<u8>>, bytes: u64) -> Archive {
     if (whole.len() as u64) < bytes || !copies.iter().all(|copy| whole.starts_with(copy)) {
         return Archive::Ambiguous;
     }
-    replaced_text(whole).map_or(Archive::Missing, Archive::Found)
+    replaced_text(whole).map_or(Archive::NotText, Archive::Found)
 }
 
 /// The text of a replaced file, or `None` when it is not UTF-8.
@@ -696,8 +794,8 @@ mod tests {
         // The file was renamed, and there is no other one yet.
         state.enter(None, 20);
         assert_eq!(unread(&state, "one"), [("a".into(), 5, false, 5)]);
-        state.read_archive("one", "a".into(), 6);
-        state.read_archive("one", "a".into(), 8);
+        state.read_archive("one", "a", Some(6));
+        state.read_archive("one", "a", Some(8));
         assert_eq!(state.archive_read("one", "a"), Some(8));
         assert_eq!(unread(&state, "one"), [("a".into(), 8, true, 8)]);
         // Another session has not read it.
@@ -732,7 +830,7 @@ mod tests {
         for number in 0..20 {
             state.enter(Some(number.to_string()), number);
             for file in state.unread("one") {
-                state.read_archive("one", file.entry.generation, 1);
+                state.read_archive("one", &file.entry.generation, Some(1));
             }
             let generation = number.to_string();
             let place = ReadTo {
@@ -744,13 +842,69 @@ mod tests {
         assert_eq!(state.archives["one"].len(), MAX_REPLACED);
         // The one that its last round read is never forgotten.
         state.enter(None, 20);
-        state.read_archive("one", "19".into(), 2);
+        state.read_archive("one", "19", Some(2));
         for number in 20..40 {
             state.enter(Some(number.to_string()), number);
         }
         assert_eq!(state.archives["one"].len(), 1);
         let first = &state.unread("one")[0];
         assert_eq!((first.read, first.again), (2, true));
+    }
+
+    #[test]
+    fn a_file_that_a_session_waits_for_is_not_shorter_than_what_it_has_read() {
+        let mut state = WatchState::default();
+        state.enter(Some("a".into()), 0);
+        let mut older = entry("a", 4, None, Reason::Pending);
+        older.replaced_ms = Some(1);
+        let kept = vec![older, entry("b", 0, None, Reason::Pending)];
+        state.pending.insert("one".into(), kept);
+        // It is older than all files that are listed.
+        for number in 0..20 {
+            state.enter(Some(number.to_string()), number);
+            state.read_archive("two", "a", Some(5));
+            let held = state.held("one");
+            let read = (number > 0).then_some(9);
+            assert_eq!(held[0].entry.bytes, read.unwrap_or(4), "{number}");
+            assert_eq!((held[0].read, held[0].again), (0, read.is_some()));
+            state.read_archive("one", "a", Some(9));
+        }
+        assert_eq!(state.archives["one"].len(), 1);
+        // The current file is not among them.
+        state.enter(Some("b".into()), 30);
+        let held: Vec<_> = state.held("one").into_iter().collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].entry.generation, "a");
+        // What was read of it does not count any more after its correction.
+        state.read_archive("one", "a", None);
+        assert_eq!(state.held("one")[0].entry.bytes, 4);
+    }
+
+    #[test]
+    fn a_file_has_changed_when_other_copies_are_there() {
+        let file = |copies: &[Copy]| Unread {
+            entry: entry("a", 0, Some(1), Reason::Pending),
+            read: 5,
+            again: true,
+            copies: copies.to_vec(),
+            searched: Vec::new(),
+        };
+        let (short, whole) = ((5, 1), (7, 2));
+        for (before, now, has_changed, has_grown) in [
+            (&[][..], &[][..], false, false),
+            (&[whole], &[], false, false),
+            (&[whole], &[whole], false, false),
+            (&[], &[whole], true, true),
+            (&[], &[short], true, false),
+            (&[short], &[whole], true, true),
+            // Corrected without another length, or a wrong copy is gone.
+            (&[(7, 1)], &[whole], true, true),
+            (&[short, whole], &[whole], true, true),
+        ] {
+            let file = file(before);
+            let found = (file.has_changed(now), file.has_grown(now));
+            assert_eq!(found, (has_changed, has_grown), "{before:?} {now:?}");
+        }
     }
 
     #[test]
@@ -817,7 +971,7 @@ mod tests {
         ] {
             assert_eq!(find(&[bytes], bytes.len() as u64), found(text));
         }
-        assert_eq!(find(&[b"{\"a\":\"\xc3\"}\n{}\n"], 0), Archive::Missing);
+        assert_eq!(find(&[b"{\"a\":\"\xc3\"}\n{}\n"], 0), Archive::NotText);
     }
 
     #[test]
@@ -978,10 +1132,12 @@ mod tests {
                 bytes: 7,
             }],
             archives: BTreeMap::from([(
-                "src_a".into(),
-                vec![ReadTo {
-                    generation: "gen-0".into(),
-                    bytes: 7,
+                "src".into(),
+                vec![Seen {
+                    generation: "older".into(),
+                    read: Some(7),
+                    copies: vec![(7, 1), (9, 2)],
+                    searched: vec![(8, 3)],
                 }],
             )]),
         };

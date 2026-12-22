@@ -297,8 +297,10 @@ needs: the digest of the file, the offset to read it from, when the watcher
 first found it replaced, and why it is kept. For [the end of a
 file](#end-of-a-file), it holds which file the last round of each session read
 and how far, the digests and lengths of the eight files that were replaced last,
-and how far each session has read them since. The state is private and can be rebuilt: deleting it never changes a
-published record. A state of an earlier version is read as it is.
+and what the last round of each session found of a replaced file: how far it
+read the whole lines, and the length and time of change of each copy. The state
+is private and can be rebuilt: deleting it never changes a published record. A
+state of an earlier version is read as it is.
 
 - **Session.** The file must name one session, or `--hook` must name it. There
   is no `--session` option, so a file of several sessions fails with
@@ -315,11 +317,12 @@ published record. A state of an earlier version is read as it is.
   the archive as well.
 - **Copies.** Of several files with the same first line, the longest is the
   archive if each of the others, however short, is a beginning of it, such as a
-  copy from before the rotation. If they differ, or if all are shorter than what a
-  round has read, the watcher warns with `rotated_file_ambiguous` and waits as for
-  a file that cannot be read. Leave only the whole file there. A single copy that
-  has all that was read cannot be told from the archive while the archive itself
-  is missing, so keep copies in another directory.
+  copy from before the rotation. If they differ, or if all are shorter than what
+  a round has read, the watcher warns with `rotated_file_ambiguous` and waits as
+  for a file that cannot be read. That includes what a round has read since the
+  rotation. Leave only the whole file there. A single copy that has all that was
+  read cannot be told from the archive while the archive itself is missing, so
+  keep copies in another directory.
 - **Refused.** If an import would refuse the archive, for example because it
   [holds content](#privacy), the watcher warns with `rotated_file_refused` and
   goes on with the other files. It waits as for a file that cannot be read,
@@ -356,8 +359,10 @@ published record. A state of an earlier version is read as it is.
   had a round before. Several candidates fail with `copilot_ambiguous_session` if
   the new file has any line. With none, the round has nothing to import.
 - **No current file.** Copilot creates the next file only when its next process
-  starts. Until then no file has the watched name, and a round reads the archives
-  alone. In the first round, a missing file is an error with exit code `1`, and
+  starts. Until then no file has the watched name, and a round reads the
+  archives alone. If the watched path is a link, the state belongs to the file
+  it names, whether or not that exists, and the archives are those beside that
+  file. In the first round, a missing file is an error with exit code `1`, and
   one that names no session fails with `copilot_missing_chat`.
 
 ### End of a file
@@ -372,7 +377,7 @@ session therefore reads the archives of these files too:
 - each file that was current after that, as far as a round of any session found
   it and it is among the eight that were replaced last
 - each of these files that the session has read since the rotation, whenever it
-  is longer than it was then
+  has changed and is longer than the whole lines that were read
 
 The first round of a session reads all of these eight files, because the session
 can have started in one of them. Each archive is read from its start, since a new
@@ -386,16 +391,17 @@ started it.
   session did.
 - **Other sessions.** Without `--hook`, a round imports the session of the
   current file first, and then each other session that had a round for the same
-  Run before and has new lines in one of these files. It prints one result per
-  session.
+  Run before, if one of these files has new lines of it, or if a file that it
+  waits for is back or was corrected. It prints one result per session.
 - **Read before.** The watcher does not wait for a file that the session has
   read since its rotation and that has nothing pending, so such a file can be
   deleted once the process that wrote it has ended. Lines that are added to a
   file after eight newer ones were replaced are not found.
-- **Unfinished line.** Half a line at the end of a rotated file is left out. If
-  the process completes it, a later round reads it. In the current file, such a
-  line stops the watcher with `invalid_copilot_otel_json`. That round saves no
-  state, so the next start reads the line when it is complete.
+- **Unfinished line.** Half a line at the end of a rotated file is left out, and
+  is no reason to read an unchanged file again. If the process completes it, a
+  later round reads it. In the current file, such a line stops the watcher with
+  `invalid_copilot_otel_json`. That round saves no state, so the next start
+  reads the line when it is complete.
 - **Not found.** No round reads a file that was created and replaced between two
   rounds. With `--hook`, the new lines of a session without a later round are not
   read either, and without `--hook`, those of a session that starts in a file
