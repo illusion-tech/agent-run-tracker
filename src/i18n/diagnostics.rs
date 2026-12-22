@@ -49,6 +49,12 @@ impl Lang {
                 }
                 hint
             }
+            "data_repo_unavailable" => msg!(
+                self,
+                "data-repo-unavailable",
+                path = fields.next()?,
+                dataset = fields.next()?
+            ),
             "lock_held" => msg!(self, "lock-held", path = fields.next()?),
             "lock_unverified" => msg!(self, "lock-unverified", path = fields.next()?),
             "run_without_work_item" => self.text("missing-work-item"),

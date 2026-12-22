@@ -33,6 +33,7 @@ missing-run = 当前工作树没有活动 Run，请先运行 art run start 或�
 no-current-run = 当前工作树没有活动 Run，请用 art run status 核对。
 interrupted-start = 上一次 art run start 写下 { $id } 后被中断，没有激活它。记录仍在 { $path }。不再需要时，用 art run end --run { $id } --year-month { $month } --status cancelled 结束它。
 interrupted-start-unverified = 上一次 art run start 在激活 { $id } 之前被中断。暂时读不到 { $path }，无法确认记录是否已写入：{ $reason }。请记下这个 ID，等文件可读后核对。若记录存在而不再需要，用 art run end --run { $id } --year-month { $month } --status cancelled 结束它。
+data-repo-unavailable = 数据仓 { $path } 中没有数据集 { $dataset } 的声明，请核对磁盘是否已挂载
 no-oid = 无法确定提交 OID，请传入 --oid。
 invalid-oid = --oid { $oid } 不是提交 OID：需要 4 到 64 位十六进制字符。
 unknown-commit = 当前 Git 仓库没有名为 { $oid } 的提交，请在含该提交的仓库内关联。

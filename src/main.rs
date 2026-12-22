@@ -1655,7 +1655,7 @@ fn interrupted_start_text(lang: Lang, found: &InterruptedStart) -> String {
             id = found.run_id,
             month = found.year_month,
             path = found.jsonl_path.display(),
-            reason = reason
+            reason = lang.diagnostic(reason)
         );
     }
     msg!(

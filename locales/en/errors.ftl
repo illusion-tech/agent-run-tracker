@@ -33,6 +33,7 @@ missing-run = No active Run. Start one with art run start or pass --run <RUN_ID>
 no-current-run = No active Run in this worktree. Check art run status.
 interrupted-start = The last art run start was interrupted after it recorded { $id } and before it activated the Run. The record is still at { $path }. If you do not need it, end it with art run end --run { $id } --year-month { $month } --status cancelled.
 interrupted-start-unverified = The last art run start was interrupted before it activated { $id }. The record at { $path } cannot be read, so ART cannot tell whether it was written: { $reason }. Keep this ID, and check the file when it is readable again. If the record is there and you do not need it, end it with art run end --run { $id } --year-month { $month } --status cancelled.
+data-repo-unavailable = the data repository { $path } does not declare the dataset { $dataset }; check that its disk is mounted
 no-oid = Cannot determine the commit OID. Pass --oid.
 invalid-oid = --oid { $oid } is not a commit OID: give 4 to 64 hexadecimal characters.
 unknown-commit = This Git repository has no commit named { $oid }. Link it from a repository that has the commit.

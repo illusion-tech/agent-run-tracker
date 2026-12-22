@@ -426,12 +426,33 @@ fn an_interrupted_start_is_reported_even_if_its_record_cannot_be_read() {
     assert_eq!(reported(), Value::Null);
     fs::rename(&away, &run_file).unwrap();
 
-    // The whole data repository is not there, such as an unmounted disk.
+    // The whole data repository is not there. The mount point of an unmounted
+    // disk is an empty directory, or holds something else.
     let data = cli.root.join("data");
     fs::rename(&data, &away).unwrap();
-    let found = reported();
-    assert_eq!(found["run_id"], json!(id));
-    assert!(found["unverified"].is_string(), "{found}");
+    let unavailable = || {
+        let found = reported();
+        assert_eq!(found["run_id"], json!(id));
+        let reason = found["unverified"].as_str().unwrap();
+        assert!(reason.ends_with("(data_repo_unavailable)"), "{found}");
+    };
+    unavailable();
+    fs::create_dir(&data).unwrap();
+    unavailable();
+    for (lang, says) in [("en", "disk is mounted"), ("zh-CN", "磁盘是否已挂载")] {
+        interrupt();
+        let (_, text) = cli.text(lang, &end);
+        assert!(text.contains(&id) && text.contains(says), "{text}");
+    }
+    fs::create_dir_all(data.join("data/v1")).unwrap();
+    let declaration = data.join("data/v1/datasets.json");
+    let other =
+        r#"{"schema_version":1,"datasets":{"other":{"work_items":"gh:illusion-tech/other"}}}"#;
+    fs::write(&declaration, other).unwrap();
+    unavailable();
+    fs::write(&declaration, "{").unwrap();
+    assert!(reported()["unverified"].is_string());
+    fs::remove_dir_all(&data).unwrap();
     fs::rename(&away, &data).unwrap();
 
     assert_eq!(reported().get("unverified"), None);
