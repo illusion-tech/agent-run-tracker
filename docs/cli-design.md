@@ -413,11 +413,13 @@ active Run, adds it to its error. ART keeps the record. Nothing was recorded
 under this Run, so end it with
 `art run end --run <RUN_ID> --year-month <YYYY-MM> --status cancelled`.
 
-If ART cannot read the record at that moment, for example because the disk of
-the data repository is not mounted, it reports the Run all the same and gives
-the reason, in JSON as `unverified`. Whether the start wrote the record is then
-unknown. Keep the ID, and check `jsonl_path` when it is readable again: the lock
-file that named the Run is gone.
+If ART cannot read the record at that moment, it reports the Run all the same
+and gives the reason, in JSON as `unverified`. A missing file counts as never
+written only if the data repository still declares the dataset. Otherwise, as at
+the empty mount point of an unmounted disk, the reason is
+`data_repo_unavailable`. Whether the start wrote the record is then unknown.
+Keep the ID, and check `jsonl_path` when it is readable again: the lock file
+that named the Run is gone.
 
 Never bypass a live lock or discard a damaged pointer.
 

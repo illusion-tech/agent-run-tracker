@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::fs_atomic::{SingleWriterLock, lock_code, write_bytes_atomic};
 use crate::run_id::generate_run_id;
 use crate::schema::RunRole;
+use crate::work_item::{Datasets, dataset_violation};
 
 /// 用户级默认配置。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -207,9 +208,11 @@ impl ActiveRunLock {
     }
 
     /// The Run that the killed holder of this lock had announced, if no
-    /// pointer names a Run. `None` when its record was never written or has
-    /// ended. A record that cannot be read now is reported with the reason:
-    /// this lock file is the only place that names the Run.
+    /// pointer names a Run. `None` when its record has ended or was never
+    /// written. A missing file proves the latter only in a data repository
+    /// that still declares the dataset, as the start required: the mount point
+    /// of an unmounted disk is an empty directory. Anything else is reported
+    /// with the reason, because only this lock file names the Run.
     pub fn interrupted_start(&self) -> Option<InterruptedStart> {
         let run: ActiveRun = serde_json::from_value(self.lock.interrupted()?.clone()).ok()?;
         if !matches!(self.load(), Ok(None)) {
@@ -217,20 +220,23 @@ impl ActiveRunLock {
         }
         let (root, repo, month, id) = (&run.data_repo, &run.repo, &run.year_month, &run.run_id);
         let mut jsonl_path = crate::write::run_file_path(root, repo, month, id);
-        let read = if root.is_dir() {
-            crate::write::resolve_run_file(root, repo, month, id).map(|path| {
-                jsonl_path = path;
-                fs::read_to_string(&jsonl_path)
-            })
-        } else {
-            Err(format!("数据仓 {} 不可用", root.display()))
-        };
-        let unverified = match read {
-            Ok(Ok(text)) if crate::write::run_has_ended(&text) => return None,
-            Ok(Ok(_)) => None,
-            Ok(Err(err)) if err.kind() == ErrorKind::NotFound => return None,
-            Ok(Err(err)) => Some(err.to_string()),
-            Err(err) => Some(err),
+        let read = crate::write::resolve_run_file(root, repo, month, id).map(|path| {
+            jsonl_path = path;
+            fs::read_to_string(&jsonl_path)
+        });
+        let declared = Datasets::load(root)
+            .map(|datasets| dataset_violation(datasets.as_ref(), repo).is_none());
+        let unverified = match (read, declared) {
+            (Ok(Ok(text)), _) if crate::write::run_has_ended(&text) => return None,
+            (Ok(Ok(_)), _) => None,
+            (_, Ok(false)) => Some(format!(
+                "数据仓 `{}` 中没有数据集 `{repo}` 的声明，请核对磁盘是否已挂载 (data_repo_unavailable)",
+                root.display()
+            )),
+            (_, Err(err)) => Some(err),
+            (Ok(Err(err)), Ok(true)) if err.kind() == ErrorKind::NotFound => return None,
+            (Ok(Err(err)), Ok(true)) => Some(err.to_string()),
+            (Err(err), Ok(true)) => Some(err),
         };
         Some(InterruptedStart {
             run_id: run.run_id,
