@@ -93,6 +93,7 @@ struct Evidence {
     observed: Fields,
     exact: [bool; FIELD_COUNT],
     source: Source,
+    outside_counter: bool,
 }
 
 impl Evidence {
@@ -383,6 +384,31 @@ pub(super) struct Totals {
 }
 
 impl Totals {
+    /// Remote compaction has a response but leaves the context counter
+    /// unchanged. Local summarization can advance it like a normal response.
+    /// Require matching response identity (checked by the caller) and flat
+    /// readings immediately around that response in the usage stream.
+    pub(super) fn compaction(&mut self, ordinal: u64) {
+        let Ok(index) = self
+            .evidence
+            .binary_search_by_key(&ordinal, |ev| ev.ordinal)
+        else {
+            return;
+        };
+        if index == 0 || index + 1 == self.evidence.len() {
+            return;
+        }
+        let before = &self.evidence[index - 1];
+        let after = &self.evidence[index + 1];
+        if before.source == Source::Snapshot
+            && after.source == Source::Snapshot
+            && before.observed[..2].iter().all(Option::is_some)
+            && before.observed == after.observed
+        {
+            self.evidence[index].outside_counter = true;
+        }
+    }
+
     pub(super) fn response(&mut self, ordinal: u64, usage: NormalizedUsage) -> Result<(), String> {
         self.record(ordinal, usage, Source::Response)
     }
@@ -421,6 +447,7 @@ impl Totals {
             },
             exact: exact.map(|count| count.is_some()),
             source,
+            outside_counter: false,
         });
         Ok(())
     }
@@ -651,7 +678,10 @@ impl Totals {
         let mut bounded_responses: Option<OrdinalRange> = None;
         let mut unbounded_responses: Option<OrdinalRange> = None;
 
-        for ev in &self.evidence {
+        // Independent responses still belong to their first ordinal for
+        // ownership, replay and reporting. Only overlap excludes them.
+        let counter_evidence = || self.evidence.iter().filter(|ev| !ev.outside_counter);
+        for ev in counter_evidence() {
             let amount = ev.observed[field];
             if ev.source == Source::Response {
                 if !ev.exact[field] {
@@ -695,9 +725,7 @@ impl Totals {
                 if unresolved_at_baseline {
                     // Every observable response could overlap the counter
                     // increase, including responses published after a reading.
-                    result.overlap_budget[field] = self
-                        .evidence
-                        .iter()
+                    result.overlap_budget[field] = counter_evidence()
                         .filter(|ev| ev.source == Source::Response)
                         .map(|ev| ev.response_overlap(field, parent))
                         .try_fold(0, add)?;
@@ -828,7 +856,7 @@ impl Totals {
                 .then(|| (total - baseline).checked_sub(detailed))
                 .flatten();
             let selected_usage = || {
-                self.evidence.iter().any(|ev| {
+                counter_evidence().any(|ev| {
                     ev.ordinal >= first.first
                         && ev.ordinal <= last.max(late)
                         && ranges.iter().any(|range| range.includes(ev.ordinal))

@@ -1762,7 +1762,9 @@ the `Doctor` row holds `items` and the counts in the third column:
 
 - **Lower bounds.** A Run that is not complete belongs to `lower_bound_runs`
   when it was ended as `complete`, or as `partial` with a gap reason, and when
-  every reason of its effective coverage is `transcript_unrecorded_calls`,
+  every reason of its effective coverage is
+  [`codex_compaction_unverified`](sources/codex_cli_jsonl.md#context-compaction),
+  `transcript_unrecorded_calls`,
   `otel_delivery_unconfirmed` or `uncollected_tail`, with the
   `missing_response_records` that `uncollected_tail` qualifies. A Run ended as
   `unknown`, or as `partial` without a reason, stays among the gaps. Reasons

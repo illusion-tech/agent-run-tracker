@@ -18,6 +18,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use support::{append, linked, message, repo_dir, run, started, started_under, task, temp};
 
+// CLI stdout cannot establish coverage of remote compactions. To keep
+// testing *exact* counter attribution independently, also feed the same
+// readings to the store as a synthetic, fully covered stream. Use positional
+// record identities for this control. The Desktop adapter itself emits deltas.
+fn covered_counter(events: &[EventEnvelope]) -> TelemetryDb {
+    let mut control = events.to_vec();
+    for (i, event) in control.iter_mut().enumerate() {
+        support::cover_reading(event, i as u64);
+    }
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&control).unwrap();
+    db
+}
+
 // Use a clean JSONL rebuild as the comparison point for the whole public
 // report, including every warning. Expected numbers come from the inputs,
 // never from this rebuild. Exercise one-record batches and a replay on disk.
@@ -75,7 +89,37 @@ fn reports(events: &[EventEnvelope], tasks: &[u32]) -> Vec<TaskSummary> {
         assert_eq!(report.observed_run_api_duration_ms, None);
         assert_eq!(report.run_api_duration_ms, None);
     }
-    reference
+    if reference.iter().all(|r| r.cumulative_turn_snapshots == 0) {
+        return reference;
+    }
+    // Replay and rebuild above always exercise the unmodified adapter output.
+    let covered = query(&covered_counter(events));
+    // An entirely undisclosed field stays unknown in the CLI report,
+    // even when the fully covered control fills it with zero.
+    let mut input = false;
+    let mut output = false;
+    for event in events {
+        if let EventPayload::RequestCompleted { usage, .. } = &event.payload {
+            input |= usage.input_tokens.is_some()
+                || usage.cache_read_input_tokens.is_some()
+                || usage.cache_write_input_tokens.is_some();
+            output |= usage.output_tokens.is_some() || usage.reasoning_output_tokens.is_some();
+        }
+    }
+    for (cli, control) in reference.iter().zip(&covered) {
+        assert_eq!(
+            cli.observed_input_tokens,
+            control.observed_input_tokens.filter(|_| input)
+        );
+        assert_eq!(
+            cli.observed_output_tokens,
+            control.observed_output_tokens.filter(|_| output)
+        );
+        if cli.cumulative_turn_snapshots > 0 {
+            request_gap(cli, "codex_compaction_unverified");
+        }
+    }
+    covered
 }
 
 // Only the extra permutation check allows a one-step f64 difference in
@@ -554,7 +598,7 @@ impl CounterChecks {
         assert_eq!(self.unknown, [36, 36]);
         assert_eq!(self.unknown_totals, 42);
         eprintln!(
-            "Codex: 72 reports, {:?} indeterminate fields, {} indeterminate totals, all exact values and lower bounds matched",
+            "Codex: 72 CLI lower bounds and fully covered controls, {:?} indeterminate counter fields, {} indeterminate counter totals",
             self.unknown, self.unknown_totals
         );
     }
@@ -635,8 +679,7 @@ fn joint_counter_growth_needs_every_candidate_but_not_every_reader() {
     );
     assert!(joint.uncertain_coverage && gaps(joint, "ambiguous_counter_order"));
 
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(&events).unwrap();
+    let db = covered_counter(&events);
     for run in db.run_details(&task(2), None).unwrap() {
         assert_eq!(run.direct.tokens.exact.total_tokens, None);
         assert_eq!(run.direct.tokens.observed.unwrap().total_tokens, Some(0));
@@ -815,8 +858,7 @@ fn check_joint_totals(events: &[EventEnvelope], lower: u64, exact: Option<u64>, 
     assert_eq!(r.observed_output_tokens, Some(lower));
     assert_eq!(gaps(&r, "usage_field_conflict"), conflict);
 
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    db.ingest_events(events).unwrap();
+    let db = covered_counter(events);
     let split = db.task_breakdown(&task(1), By::All, false).unwrap();
     assert_eq!(split.amount.tokens, r.total_tokens);
     assert_eq!(
@@ -1094,8 +1136,7 @@ fn known_counter_categories_and_independent_field_baselines() {
         assert_eq!(gaps(&r, "已根据推理量"), exact.is_some());
         check_unmeasured_cost(&r);
 
-        let mut db = TelemetryDb::open_in_memory().unwrap();
-        db.ingest_events(&events).unwrap();
+        let db = covered_counter(&events);
         let rows = db.run_details(&task(1), None).unwrap();
         let detail = &rows[0].direct;
         assert!(detail.missing_initial_baseline);
@@ -1147,8 +1188,7 @@ fn equal_reasoning_groups_do_not_depend_on_execution_ids() {
                 assert_eq!(r.output_tokens, expected);
                 assert_eq!(r.total_tokens, expected.map(|n| n + 6));
                 assert_eq!(r.reasoning_output_tokens, Some(reasoning));
-                let mut db = TelemetryDb::open_in_memory().unwrap();
-                db.ingest_events(&events).unwrap();
+                let db = covered_counter(&events);
                 let rows = db.run_details(&task(1), None).unwrap();
                 let detail = &rows[0].direct.tokens;
                 assert_eq!(detail.exact.output_tokens, expected);

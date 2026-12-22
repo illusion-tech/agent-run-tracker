@@ -64,7 +64,7 @@ fn localized_summary_retains_unknown_versus_observed_and_columns() {
         (
             zh,
             [
-                "2 次 Run 中有 1 次记录完整",
+                "2 次 Run 中有 0 次记录完整",
                 "总量 未知",
                 "输入 1,200 Token  ·  输出 300 Token",
             ],
@@ -72,7 +72,7 @@ fn localized_summary_retains_unknown_versus_observed_and_columns() {
         (
             en,
             [
-                "1 / 2 runs",
+                "0 / 2 runs",
                 "unknown total",
                 "1,200 input tokens  ·  300 output tokens",
             ],

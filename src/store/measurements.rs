@@ -15,8 +15,9 @@ use crate::pricing::{self, CostBasisKey, PricingGap, RecordCostOutcome};
 use crate::schema::{NormalizedUsage, has_declared_usage_gap};
 use crate::usage::{self, Bounds};
 
-/// An incomplete latency measurement alone need not invalidate token counts.
-pub(super) fn missing_usage(declared: Option<&str>, effective: Option<&str>) -> bool {
+/// Keep the v1 whole-Run link digest stable when report coverage changes.
+/// This predates the CLI compaction check. Timing gaps do not affect usage.
+pub(super) fn binding_missing_usage(declared: Option<&str>, effective: Option<&str>) -> bool {
     has_declared_usage_gap(declared)
         || effective.is_some_and(|reasons| {
             reasons.split(',').any(|gap| {

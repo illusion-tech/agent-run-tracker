@@ -52,7 +52,7 @@ fn a_context_reading_that_breaks_the_rules_is_not_used_as_a_baseline() {
     let (root, a) = data();
     let valid = report(&root);
     assert_eq!(
-        (valid.input_tokens, valid.output_tokens),
+        (valid.observed_input_tokens, valid.observed_output_tokens),
         (Some(5), Some(1))
     );
     // The reading names a counter owned by another session than its own.

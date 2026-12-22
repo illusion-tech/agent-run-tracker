@@ -123,7 +123,7 @@ fn distinct_durations_order_intersection_and_unbounded_matches() {
         .map(|r| r["wall_time_ms"].as_u64().unwrap())
         .collect();
     assert_eq!(times, [0, 1, 2, 98]);
-    assert_eq!(read(&d, TASK, &["--incomplete"])["matched_runs"], 98);
+    assert_eq!(read(&d, TASK, &["--incomplete"])["matched_runs"], 99);
     assert_eq!(
         read(&d, TASK, &["--incomplete", "--failed-or-cancelled"])["matched_runs"],
         3
@@ -181,13 +181,13 @@ fn shared_and_absent_runs_and_cache_refresh() {
     for task in [TASK, second] {
         let b = super::breakdown::read(&d, task, &[]);
         assert_eq!(b["shared_runs"], 1);
-        assert_eq!(b["by"]["role"]["groups"][0]["tokens"], 1500);
+        assert_eq!(b["by"]["role"]["groups"][0]["observed_tokens"], 1500);
     }
     let shared = read(&d, second, &["--run", IMPL]);
     assert_eq!(shared["runs"], read(&d, TASK, &["--run", IMPL])["runs"]);
     assert_eq!(shared["runs"][0]["task_ids"], json!([TASK, second]));
     assert_eq!(
-        shared["runs"][0]["direct"]["tokens"]["exact"]["total_tokens"],
+        shared["runs"][0]["direct"]["tokens"]["observed"]["total_tokens"],
         1500
     );
     for flag in ["--compact", "--pretty"] {
@@ -240,30 +240,35 @@ fn unknown_is_not_zero_and_role_token_shares_remain_visible() {
         }
         let full: Value =
             serde_json::from_str(&output(&d, &["--json", "report", "task", TASK])).unwrap();
-        assert_eq!(full["total_tokens"], 10000);
+        assert!(full["total_tokens"].is_null());
+        assert_eq!(full["observed_input_tokens"], 8000);
         let b = super::breakdown::read(&d, TASK, &["--by", "all"]);
         assert_eq!(b["tokens"], full["total_tokens"]);
+        assert_eq!(b["observed_tokens"], 10000);
         let views = &b["by"];
-        assert_eq!(views["role"]["groups"][0]["tokens"], impl_total);
-        assert_eq!(views["role"]["groups"][1]["tokens"], review_total);
+        assert_eq!(views["role"]["groups"][0]["observed_tokens"], impl_total);
+        assert_eq!(views["role"]["groups"][1]["observed_tokens"], review_total);
         for key in ["role", "harness", "status"] {
-            assert_eq!(views[key]["attributed_tokens"], 10000);
-            assert_eq!(views[key]["unattributed_tokens"], 0);
+            assert_eq!(views[key]["observed_attributed_tokens"], 10000);
+            assert!(views[key]["unattributed_tokens"].is_null());
         }
-        assert_eq!(views["model"]["attributed_tokens"], 0);
-        assert_eq!(views["model"]["unattributed_tokens"], 10000);
-        assert_eq!(views["model"]["reason"], "snapshot_only");
+        assert!(views["model"]["attributed_tokens"].is_null());
+        assert_eq!(views["model"]["observed_unattributed_tokens"], 10000);
+        assert_eq!(views["model"]["reason"], "incomplete_evidence");
         assert!(views["model"]["groups"][0]["tokens"].is_null());
         let pretty = output(&d, &["report", "breakdown", TASK]);
-        assert!(pretty.contains(&format!("{:.1}%", impl_total as f64 / 100.0)));
+        assert!(!pretty.contains('%'), "{pretty}");
         for (id, n) in [(IMPL, impl_total), (REVIEW, review_total)] {
             let detail = read(&d, TASK, &["--run", id]);
             let direct = &detail["runs"][0]["direct"];
-            assert_eq!(direct["tokens"]["exact"]["total_tokens"], n);
+            assert_eq!(direct["tokens"]["observed"]["total_tokens"], n);
             assert_eq!(direct["models"][0]["kind"], "snapshot");
             assert!(direct["models"][0]["tokens"].is_null());
             let c = output(&d, &["report", "runs", TASK, "--run", id, "--compact"]);
-            assert!(c.contains(&format!("scope=direct total={n} ")) && c.contains("kind=snapshot"));
+            assert!(
+                c.contains(&format!("scope=direct observed_total={n} "))
+                    && c.contains("kind=snapshot")
+            );
         }
     }
     let d = fixture();

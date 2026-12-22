@@ -54,6 +54,7 @@ fn read(d: &Path, c: &Value) -> Value {
 fn emit(d: &Path, n: usize, items: &[usize], tokens: u64, status: &str) {
     let id = format!("run_01m9t077rddcfmcdtb0r{n:06}");
     let mut start = json!(started(&id));
+    start["harness_id"] = json!("openai/codex/desktop");
     start["role"] = json!(if items.len() > 1 {
         "review"
     } else {
@@ -65,16 +66,16 @@ fn emit(d: &Path, n: usize, items: &[usize], tokens: u64, status: &str) {
     for t in items {
         events.push(json!(linked(&id, &task(*t))).to_string());
     }
-    let mut record = json!(thread_reading(
+    let mut record = thread_reading(
         &id,
         &id,
         &id,
         (BASE + 10) as i64,
         tokens / 5 * 4,
-        tokens / 5
-    ));
-    record["recorded_at_ms"] = json!(BASE + 10);
-    events.push(record.to_string());
+        tokens / 5,
+    );
+    crate::support::cover_reading(&mut record, 1);
+    events.push(json!(record).to_string());
     if status != "open" {
         let line = sample(IMPL).replace(IMPL, &id);
         let mut end: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
@@ -359,9 +360,9 @@ fn one_counter_stream_across_tasks_uses_projected_deltas_and_each_pr_once() {
     pr(&d, 3, 43, Some(2));
     pr(&d, 4, 44, Some(3));
     let r = read(&d, &c);
-    assert_eq!(r["groups"][0]["included"]["tokens"], 150);
-    assert_eq!(r["groups"][1]["included"]["tokens"], 120);
-    assert_eq!(r["all"]["included"]["tokens"], 270);
+    assert_eq!(r["groups"][0]["included"]["observed_tokens"], 150);
+    assert_eq!(r["groups"][1]["included"]["observed_tokens"], 120);
+    assert_eq!(r["all"]["included"]["observed_tokens"], 270);
     assert_eq!(
         r["all"]["pr_rework"],
         json!({"zero_round_prs":1,"unknown_prs":1,"reworked_prs":1,"observed_rounds":2})
@@ -370,7 +371,7 @@ fn one_counter_stream_across_tasks_uses_projected_deltas_and_each_pr_once() {
     c["members"][1]["start_ms"] = json!(BASE + 330_000);
     let r = read(&d, &c);
     assert_eq!(r["all"]["included"]["observed_tokens"], 150);
-    assert_eq!(r["outside"]["tokens"], 120);
+    assert_eq!(r["outside"]["observed_tokens"], 120);
     assert_eq!(r["warnings"], json!(["different_follow_up"]));
     assert!(r["groups"][1]["per_accepted"].is_null());
 }
@@ -456,8 +457,16 @@ fn tree_reading(d: &Path, id: &str, parent: Option<&str>) {
     for line in sample(IMPL).replace(IMPL, id).lines() {
         let mut e: Value = serde_json::from_str(line).unwrap();
         match e["event_type"].as_str().unwrap() {
-            "run_started" => e["parent_run_id"] = json!(parent),
-            "request_completed" => e["provenance"]["scope"] = json!("run_tree"),
+            "run_started" => {
+                e["parent_run_id"] = json!(parent);
+                e["harness_id"] = json!("openai/codex/desktop");
+            }
+            "request_completed" => {
+                let mut record = serde_json::from_value(e).unwrap();
+                crate::support::cover_reading(&mut record, 1);
+                e = json!(record);
+                e["provenance"]["scope"] = json!("run_tree");
+            }
             _ => {}
         }
         events.push_str(&format!("{e}\n"));
@@ -525,7 +534,7 @@ fn tree_totals_distinguish_empty_children_from_missing_usage() {
             json!({"runs":1,"tokens":null,"observed_tokens":null})
         );
         assert_eq!(row["observed"][0]["role"], "implementation");
-        assert_eq!(row["observed"][0]["harness"], "openai/codex/cli");
+        assert_eq!(row["observed"][0]["harness"], "openai/codex/desktop");
         assert!(row["observed"][0]["model"].is_null());
         assert_eq!(row["tree_observed"][0]["model"], "openai/gpt-5.4");
     }
@@ -788,7 +797,7 @@ fn empty_cohort_is_empty_even_when_the_cache_already_contains_another_run() {
     let d = fixture();
     let mut c = cohort(&["A"], vec![member(42, "A", 240)]);
     put(&d, IMPL, &sample(IMPL));
-    assert_eq!(read(&d, &c)["all"]["included"]["tokens"], 1500);
+    assert_eq!(read(&d, &c)["all"]["included"]["observed_tokens"], 1500);
     c["members"] = json!([]);
     let r = read(&d, &c);
     assert_eq!(r["all"]["linked_runs"], 0);
@@ -802,7 +811,7 @@ fn late_evidence_rejects_the_snapshot_and_rolls_back_the_cache() {
     let d = fixture();
     let c = cohort(&["A"], vec![member(42, "A", 240)]);
     put(&d, IMPL, &sample(IMPL));
-    assert_eq!(read(&d, &c)["all"]["included"]["tokens"], 1500);
+    assert_eq!(read(&d, &c)["all"]["included"]["observed_tokens"], 1500);
     put(
         &d,
         REVIEW,

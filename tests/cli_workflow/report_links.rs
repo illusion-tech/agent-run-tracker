@@ -639,10 +639,10 @@ fn unmetered_items_do_not_change_resumed_output_or_invalidate_old_links() {
         ingest_counter(&d);
         let task = read(&d, &["report", "task", TASK]);
         assert_eq!(task["observed_output_tokens"], 3);
-        assert_eq!(task["output_tokens"], 3);
-        assert_eq!(task["reasoning_output_tokens"], 1);
-        assert_eq!(task["total_tokens"], 9);
-        check_v1_binding(&d, repair(B), binding, "tokens", 9);
+        assert!(task["output_tokens"].is_null());
+        assert!(task["reasoning_output_tokens"].is_null());
+        assert!(task["total_tokens"].is_null());
+        check_v1_binding(&d, repair(B), binding, "observed_tokens", 9);
     }
 }
 
@@ -664,20 +664,20 @@ fn repeated_output_without_reasoning_preserves_the_first_growth_after_rebuild() 
     ingest_counter(&d);
     let task = read(&d, &["report", "task", TASK]);
     assert_eq!(task["observed_output_tokens"], 3);
-    assert_eq!(task["output_tokens"], 3);
-    assert_eq!(task["total_tokens"], 9);
-    assert_eq!(task["reasoning_output_tokens"], 1);
+    assert!(task["output_tokens"].is_null());
+    assert!(task["total_tokens"].is_null());
+    assert!(task["reasoning_output_tokens"].is_null());
     let runs = read(&d, &["report", "runs", TASK, "--run", B]);
-    let exact = &runs["runs"][0]["direct"]["tokens"]["exact"];
-    assert_eq!(exact["output_tokens"], 3);
-    assert_eq!(exact["total_tokens"], 9);
-    assert_eq!(exact["reasoning_output_tokens"], 1);
+    let observed = &runs["runs"][0]["direct"]["tokens"]["observed"];
+    assert_eq!(observed["output_tokens"], 3);
+    assert_eq!(observed["total_tokens"], 9);
+    assert_eq!(observed["reasoning_output_tokens"], 1);
     // dd9661d bound the original three readings. This also rebuilds proof.db.
     check_v1_binding(
         &d,
         repair(B),
         "55705f2de0d7433fee700c857609350ac66c9f12b4c8db7aede805a0b2f0fb35",
-        "tokens",
+        "observed_tokens",
         9,
     );
     assert_eq!(
@@ -710,7 +710,7 @@ fn v1_binding_keeps_the_projection_when_the_first_counter_share_becomes_exact() 
         &d,
         repair(B),
         "1635c5e47a7e5cae1af6fafa2ad766cc74c6395b6b78089b41c8b0071d6b79cf",
-        "tokens",
+        "observed_tokens",
         9,
     );
     let report = read(&d, &["report", "links", TASK, "--run", B]);
@@ -791,9 +791,10 @@ fn v1_bindings_distinguish_disclosed_and_inferred_reasoning_zeros() {
         ),
     ] {
         set_reading(value);
-        check_v1_binding(&d, repair(IMPL), binding, "tokens", 1200);
+        check_v1_binding(&d, repair(IMPL), binding, "observed_tokens", 1200);
         assert_eq!(
-            read(&d, &["report", "task", TASK])["reasoning_output_tokens"],
+            read(&d, &["report", "runs", TASK, "--run", IMPL])["runs"][0]["direct"]["tokens"]["observed"]
+                ["reasoning_output_tokens"],
             0
         );
         set_reading(replacement);

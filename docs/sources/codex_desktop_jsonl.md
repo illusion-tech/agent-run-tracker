@@ -168,12 +168,32 @@ Run with a gap for missing usage or response records leaves the coverage of the
 whole work item incomplete, and the report keeps the observed usage and request
 counts. Timing and tool status gaps do not affect known token totals.
 
-**Known limit.** Whether these readings count a compaction exactly once is not
-verified
-([#150](https://github.com/illusion-tech/agent-run-tracker/issues/150)). In
-Desktop 0.171 and 0.177, the compaction response has its own
-`token_usage_record`, while the `token_count` total does not grow at the
-compaction.
+### Context compaction
+
+A compaction response counts once at its first `token_usage_record`. The
+adapter matches `compacted.compaction_response_id` to `response_id` privately.
+If the immediately preceding and following usage observations are both
+`token_count` readings with known input and output and identical values for
+all tracked fields, this response is outside the counter. It consumes none of
+the later growth, even across range boundaries. A marker alone adds no request.
+Without a match or those flat readings the ordinary overlap rules still apply.
+Neither `last_token_usage` nor `thread_token_usage` adds a second charge.
+
+For example, an ordinary response of 100 input and 10 output is followed by a
+compaction of 70 and 8. The counter stays at 100 and 10. When it reaches 130
+and 14, the Run has observed 200 and 22. If the intervening ordinary response
+is available it supplies the extra 30 and 4. Otherwise a summary supplies the
+same growth with `missing_response_records`. The request count then stays
+unknown.
+
+The [original observations](https://github.com/illusion-tech/agent-run-tracker/issues/150)
+on Desktop 0.171 and 0.177 were checked against three more threads on 0.177.1
+and 0.178.0-alpha.5. Each of ten matched compactions increased
+`thread_token_usage` by its own usage and left the first following
+`token_count.info.total_token_usage` unchanged. Across 2,017 subsequent
+readings, the latter counter matched the sum of distinct responses excluding
+the matched compactions, including in a thread with eight compactions.
+Markers without a matching response were excluded from this check.
 
 ## Checks before an import
 

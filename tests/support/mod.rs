@@ -391,3 +391,30 @@ pub fn root_page(file: &Path, name: &str) -> u64 {
         )
         .unwrap()
 }
+
+/// Synthetic fully covered counter for testing attribution separately from
+/// CLI coverage. Use positional IDs. Real Desktop imports emit deltas.
+pub fn cover_reading(event: &mut EventEnvelope, ordinal: u64) {
+    use agent_run_tracker::identity::{CODEX_DESKTOP, DesktopRecord};
+
+    if let EventPayload::RequestCompleted {
+        request_id,
+        provenance,
+        counter_stream: Some(stream),
+        ..
+    } = &mut event.payload
+    {
+        let RecordKey::CodexCli { anchor, .. } = RecordKey::decode(&event.ingest_event_id).unwrap()
+        else {
+            panic!("expected a CLI reading");
+        };
+        let key = RecordKey::CodexDesktop {
+            anchor,
+            record: DesktopRecord::Position(ordinal),
+        };
+        event.ingest_event_id = key.encode();
+        *request_id = key.entity(&event.run_id);
+        provenance.source = CODEX_DESKTOP.into();
+        stream.source = CODEX_DESKTOP.into();
+    }
+}

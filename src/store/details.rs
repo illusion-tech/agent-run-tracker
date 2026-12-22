@@ -240,6 +240,8 @@ pub(super) struct RunInfo {
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
     pub missing_usage: bool,
+    /// The v1 link digest predates the CLI compaction coverage check.
+    pub binding_missing_usage: bool,
 }
 
 impl TelemetryDb {
@@ -354,15 +356,21 @@ impl TelemetryDb {
                     let task_ids = split_task_ids(row.get(1)?);
                     let gap_reason: Option<String> = row.get(5)?;
                     let declared: Option<String> = row.get(11)?;
+                    let binding_missing_usage = measurements::binding_missing_usage(
+                        declared.as_deref(),
+                        gap_reason.as_deref(),
+                    );
                     Ok(RunInfo {
                         parent_run_id: row.get(12)?,
                         harness_id: row.get(8)?,
                         started_at_ms: row.get(9)?,
                         ended_at_ms: row.get(10)?,
-                        missing_usage: measurements::missing_usage(
-                            declared.as_deref(),
-                            gap_reason.as_deref(),
-                        ),
+                        binding_missing_usage,
+                        missing_usage: binding_missing_usage
+                            || super::declares_gap(
+                                gap_reason.as_deref(),
+                                "codex_compaction_unverified",
+                            ),
                         row: RunListRow {
                             run_id: row.get(0)?,
                             shared: task_ids.len() > 1,

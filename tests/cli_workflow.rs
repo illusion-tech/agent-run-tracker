@@ -395,8 +395,9 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 1);
-    assert_eq!(task_json["input_tokens"], 1000);
-    assert_eq!(task_json["output_tokens"], 300);
+    assert!(task_json["total_tokens"].is_null());
+    assert_eq!(task_json["observed_input_tokens"], 1000);
+    assert_eq!(task_json["observed_output_tokens"], 300);
     assert_eq!(task_json["tool_logical_calls"], 1);
     assert_eq!(task_json["effort_distribution"]["openai/gpt-5.4[high]"], 1);
 
@@ -409,8 +410,10 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     assert!(out.status.success());
     let task_text = String::from_utf8_lossy(&out.stdout);
     assert!(task_text.starts_with("Task       | id=gh:illusion-tech/demo#42"));
-    assert!(task_text.contains("total=1300 input=1000 output=300"));
-    assert!(task_text.contains("coverage=partial gap=missing_timestamp"));
+    assert!(task_text.contains("input_tokens=1000 output_tokens=300"));
+    assert!(
+        task_text.contains("coverage=partial gap=codex_compaction_unverified,missing_timestamp")
+    );
 
     let out = run_art(&git_repo, &config_path, &["--json", "report", "summary"]);
     assert!(out.status.success());
@@ -429,7 +432,7 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     );
     assert_eq!(
         doctor_json["completeness_gaps"][0]["gap_reason"],
-        "missing_timestamp"
+        "codex_compaction_unverified,missing_timestamp"
     );
     assert_eq!(summary_json["complete_runs"], task_json["complete_runs"]);
     assert_eq!(
@@ -639,8 +642,8 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
         .unwrap();
     let rebuilt_summary = fresh.task_summary(&task).unwrap();
 
-    assert_eq!(incremental_summary.input_tokens, Some(1_600));
-    assert_eq!(incremental_summary.output_tokens, Some(450));
+    assert_eq!(incremental_summary.observed_input_tokens, Some(1_600));
+    assert_eq!(incremental_summary.observed_output_tokens, Some(450));
     assert_eq!(incremental_summary, rebuilt_summary);
 }
 
@@ -905,7 +908,7 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 2);
     // 120 (run 1) + 165 (run 2); the explicit producer re-import adds nothing.
-    assert_eq!(task_json["input_tokens"], 285);
+    assert_eq!(task_json["observed_input_tokens"], 285);
 }
 
 #[test]
@@ -1092,7 +1095,7 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 1);
-    assert_eq!(task_json["input_tokens"], 285);
+    assert_eq!(task_json["observed_input_tokens"], 285);
 
     // 4. The producer never enters identity: reusing prod_a for log_165 replays
     //    log_165's own records as duplicates.
@@ -1376,7 +1379,7 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 1);
-    assert_eq!(task_json["input_tokens"], 165);
+    assert_eq!(task_json["observed_input_tokens"], 165);
 }
 
 #[test]
