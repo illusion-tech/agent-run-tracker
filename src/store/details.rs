@@ -367,10 +367,9 @@ impl TelemetryDb {
                         ended_at_ms: row.get(10)?,
                         binding_missing_usage,
                         missing_usage: binding_missing_usage
-                            || super::declares_gap(
-                                gap_reason.as_deref(),
-                                "codex_compaction_unverified",
-                            ),
+                            || ["codex_compaction_unverified", "missing_compaction_response"]
+                                .iter()
+                                .any(|reason| super::declares_gap(gap_reason.as_deref(), reason)),
                         row: RunListRow {
                             run_id: row.get(0)?,
                             shared: task_ids.len() > 1,

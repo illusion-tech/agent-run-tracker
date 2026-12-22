@@ -45,7 +45,10 @@ Reports can refine coverage without changing a stored reading. For example,
 their observed increments and v1 link bindings, while their Run totals now
 reflect the risk of omitted remote compactions. Rebuilding a Desktop Run uses
 only its published records. A compaction marker and unrecorded growth in the
-original rollout cannot be recovered from those records alone.
+original rollout cannot be recovered from those records alone. New imports
+persist `missing_compaction_response` on the existing Desktop usage revision,
+including when it carries no usage. Older readers may omit that gap. Use a
+reader that recognizes it to assess complete totals and request counts.
 
 The Run files of a data repository are append-only: a record is never rewritten,
 and `art validate --base` refuses a change that would rewrite one. When a release

@@ -248,7 +248,16 @@ impl Diagnostics {
         let ranges = include_admission(previous, current);
         let credits = source.measurements(first, &ranges);
         let projected = source.project_ranges(first, &ranges)?;
-        let totals::UsageBounds { usage, gaps } = projected.bounds()?;
+        let totals::UsageBounds { usage, mut gaps } = projected.bounds()?;
+        // Check all admitted ranges on every revision. A new slice cannot
+        // clear an older gap, but a response anywhere in the grown file can.
+        if self
+            .missing_compactions
+            .iter()
+            .any(|&ordinal| ranges.iter().any(|range| range.includes(ordinal)))
+        {
+            gaps.insert("missing_compaction_response");
+        }
         if let Some(previous) = previous {
             check_published_measurements(source, previous, &credits)?;
             let attributed = previous

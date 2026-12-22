@@ -175,9 +175,22 @@ adapter matches `compacted.compaction_response_id` to `response_id` privately.
 If the immediately preceding and following usage observations are both
 `token_count` readings with known input and output and identical values for
 all tracked fields, this response is outside the counter. It consumes none of
-the later growth, even across range boundaries. A marker alone adds no request.
-Without a match or those flat readings the ordinary overlap rules still apply.
+the later growth, even across range boundaries. A matched response without
+those flat readings follows the ordinary overlap rules.
 Neither `last_token_usage` nor `thread_token_usage` adds a second charge.
+
+The adapter looks for the response in the **whole file** before applying
+the range. If a nonblank ID has no matching record, only Runs whose imported
+ranges include the marker have the gap `missing_compaction_response`. A marker with no usable
+ID may describe retention without a model call and adds no such gap.
+
+The gap persists in the latest `desktop_usage` revision even if it carries
+no usage. Reports retain observed lower bounds and leave full tokens, cost
+and request count unknown, even if the Run was declared complete. No request
+or zero amount is inferred. Later imports recheck every admitted range.
+When the response appears the gap can clear, and only the range containing
+the first response record counts the request. Published claims still have
+to pass the revision checks below.
 
 For example, an ordinary response of 100 input and 10 output is followed by a
 compaction of 70 and 8. The counter stays at 100 and 10. When it reaches 130
@@ -194,6 +207,13 @@ and 0.178.0-alpha.5. Each of ten matched compactions increased
 readings, the latter counter matched the sum of distinct responses excluding
 the matched compactions, including in a thread with eight compactions.
 Markers without a matching response were excluded from this check.
+We tested them separately with Codex CLI 0.179.0 and the
+[loopback setup](codex_cli_jsonl.md#context-compaction). A remote compaction
+completed [without usage](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-api/src/sse/responses.rs#L1106-L1148).
+The CLI installed the summary and wrote its ID but
+[no usage record](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/session/mod.rs#L6514-L6527).
+The cumulative reading stayed at 25,211. The two ordinary responses supplied
+28,336 tokens in all, a lower bound on the work.
 
 ## Checks before an import
 

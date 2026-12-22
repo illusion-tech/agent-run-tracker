@@ -2455,7 +2455,14 @@ fn record_counts(events: &[EventEnvelope]) -> (usize, usize, usize) {
     let mut child_tools = 0usize;
     for event in events {
         match &event.payload {
-            EventPayload::RequestCompleted { .. } => requests += 1,
+            // Only the legacy Desktop summary uses a request envelope.
+            // Coverage revisions can describe growth without adding one.
+            EventPayload::RequestCompleted { provenance, .. }
+                if provenance.source != codex::DESKTOP_SOURCE
+                    || provenance.scope != MetricScope::RunSelf =>
+            {
+                requests += 1
+            }
             EventPayload::ToolCallCompleted {
                 parent_tool_call_id,
                 ..
@@ -4657,10 +4664,7 @@ fn handle_ingest(
             if snapshot.is_some() && !violations.is_empty() {
                 return Err(locate::Error::Redaction.into());
             }
-            let (mut requests, tools, child_tools) = record_counts(&events);
-            if let Some(diag) = &diagnostics {
-                requests -= diag.usage_summaries;
-            }
+            let (requests, tools, child_tools) = record_counts(&events);
             let report = inspect::describe(
                 &log,
                 diagnostics.as_ref(),
