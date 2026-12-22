@@ -13,7 +13,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_atomic::{SingleWriterLock, write_bytes_atomic};
+use crate::fs_atomic::{SingleWriterLock, lock_code, write_bytes_atomic};
 use crate::run_id::generate_run_id;
 use crate::schema::RunRole;
 
@@ -161,12 +161,16 @@ fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {
     Ok(Some(active))
 }
 
-/// A Run that a killed `art run start` recorded without activating it.
+/// A Run that a killed `art run start` left without a pointer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InterruptedStart {
     pub run_id: String,
     pub year_month: String,
     pub jsonl_path: PathBuf,
+    /// Why the record could not be read. It is then unknown whether the start
+    /// wrote it before it was killed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
 /// 串行化同一工作树的活动指针变更。先取本锁，再取 Run 文件锁。
@@ -182,8 +186,9 @@ impl ActiveRunLock {
         let path = active_run_path(cwd)?;
         let lock = SingleWriterLock::acquire(&path.with_extension("json.lock")).map_err(|err| {
             // 锁冲突已说明处理办法，错误码保持在末尾。
-            if let Some((text, code)) = err.rsplit_once(" (lock_") {
-                return format!("{text}；归属用 `art run status` 核对 (lock_{code}");
+            if let Some(code) = lock_code(&err) {
+                let text = err.trim_end_matches(&format!(" ({code})"));
+                return format!("{text}；归属用 `art run status` 核对 ({code})");
             }
             format!("{err}。检查工作树写权限和并发进程，再用 `art run status` 核对归属")
         })?;
@@ -201,22 +206,37 @@ impl ActiveRunLock {
         self.lock.note(note)
     }
 
-    /// The open Run that the killed holder of this lock had announced and
-    /// recorded, if no pointer names a Run. `None` also when the record was
-    /// removed, moved or ended since.
+    /// The Run that the killed holder of this lock had announced, if no
+    /// pointer names a Run. `None` when its record was never written or has
+    /// ended. A record that cannot be read now is reported with the reason:
+    /// this lock file is the only place that names the Run.
     pub fn interrupted_start(&self) -> Option<InterruptedStart> {
         let run: ActiveRun = serde_json::from_value(self.lock.interrupted()?.clone()).ok()?;
-        if self.load().ok()?.is_some() {
+        if !matches!(self.load(), Ok(None)) {
             return None;
         }
-        let jsonl_path =
-            crate::write::resolve_run_file(&run.data_repo, &run.repo, &run.year_month, &run.run_id)
-                .ok()?;
-        let ended = crate::write::run_has_ended(&fs::read_to_string(&jsonl_path).ok()?);
-        (!ended).then_some(InterruptedStart {
+        let (root, repo, month, id) = (&run.data_repo, &run.repo, &run.year_month, &run.run_id);
+        let mut jsonl_path = crate::write::run_file_path(root, repo, month, id);
+        let read = if root.is_dir() {
+            crate::write::resolve_run_file(root, repo, month, id).map(|path| {
+                jsonl_path = path;
+                fs::read_to_string(&jsonl_path)
+            })
+        } else {
+            Err(format!("数据仓 {} 不可用", root.display()))
+        };
+        let unverified = match read {
+            Ok(Ok(text)) if crate::write::run_has_ended(&text) => return None,
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) if err.kind() == ErrorKind::NotFound => return None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(err) => Some(err),
+        };
+        Some(InterruptedStart {
             run_id: run.run_id,
             year_month: run.year_month,
             jsonl_path,
+            unverified,
         })
     }
 

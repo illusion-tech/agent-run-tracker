@@ -910,11 +910,39 @@ fn the_metadata_lock_of_a_killed_writer_is_taken_over() {
     let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(diag["error"], "lock_unverified");
     assert_eq!(fs::read_to_string(&lock).unwrap(), "pid=1\n");
-    let mark = json!({"art_lock": 1, "os": std::env::consts::OS, "pid": 1});
-    fs::write(&lock, format!("{mark}\n")).unwrap();
+    fs::remove_file(&lock).unwrap();
+    let guard = d.join(".art/metadata.lock");
+    let hold = || {
+        let wait = std::time::Duration::from_secs(5);
+        agent_run_tracker::fs_atomic::SingleWriterLock::with_guard(&lock, &guard, wait).unwrap()
+    };
+    let held = hold();
+    let mark = fs::read(&lock).unwrap();
+    // A live writer is waited for, and after a while reported.
+    std::thread::scope(|scope| {
+        let json = scope.spawn(|| cli(&d, &sync_links));
+        let text = scope.spawn(|| cli(&d, &sync_links[1..]));
+        let (json, text) = (json.join().unwrap(), text.join().unwrap());
+        assert_eq!((json.status.code(), text.status.code()), (Some(1), Some(1)));
+        let diag: Value = serde_json::from_slice(&json.stderr).unwrap();
+        assert_eq!(
+            (&diag["error"], &diag["kind"]),
+            (&json!("lock_held"), &json!("runtime"))
+        );
+        let text = String::from_utf8_lossy(&text.stderr).into_owned();
+        assert!(text.contains("Another art process"), "{text}");
+    });
+    assert_eq!(fs::read(&lock).unwrap(), mark);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(update);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
+        waiting.join().unwrap().unwrap();
+    });
+    fs::write(&lock, &mark).unwrap();
     update().unwrap();
     assert!(!lock.exists());
-    fs::write(&lock, format!("{mark}\n")).unwrap();
+    fs::write(&lock, &mark).unwrap();
     sync(&d, &claim, &[]);
     assert!(!lock.exists());
     assert_eq!(

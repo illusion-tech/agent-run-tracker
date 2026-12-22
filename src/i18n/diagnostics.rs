@@ -13,6 +13,7 @@ impl Lang {
             "invalid_cohort" => Some("invalid-cohort"),
             "undeclared_dataset" | "invalid_dataset" => Some("undeclared-dataset"),
             "write_conflict" => Some("write-conflict"),
+            "lock_held" => Some("links-lock-held"),
             "lock_unverified" => Some("links-lock-unverified"),
             "read_failed" => Some("read-failed"),
             _ => None,
