@@ -241,7 +241,7 @@ pub(super) struct Rollout<'a> {
     context: Context,
     contexts: HashMap<String, Context>,
     response_ids: HashMap<String, usize>,
-    compactions: Vec<String>,
+    compactions: Vec<(u64, String)>,
     responses: Vec<ObservedResponse>,
     calls: BTreeMap<ToolKey, Call>,
     tool_results: Vec<ToolResult>,
@@ -353,8 +353,9 @@ impl<'a> Rollout<'a> {
                 // Older markers may have no usable ID. They supply no usage.
                 if let Some(serde_json::Value::String(id)) =
                     decode::<Compacted>(payload, ordinal)?.compaction_response_id
+                    && !id.trim().is_empty()
                 {
-                    self.compactions.push(id);
+                    self.compactions.push((ordinal, id));
                 }
             }
             "event_msg" => self.message(at, decode(payload, ordinal)?, payload)?,
@@ -828,6 +829,10 @@ impl<'a> Rollout<'a> {
             Err(err)
                 if !self.responses.is_empty()
                     || !self.calls.is_empty()
+                    || self
+                        .compactions
+                        .iter()
+                        .any(|(ordinal, _)| self.filter.includes(*ordinal))
                     || !self.snapshots.is_empty() =>
             {
                 return Err(err);
@@ -835,9 +840,11 @@ impl<'a> Rollout<'a> {
             Err(_) => {}
         }
         self.settle_tool_results()?;
-        for id in &self.compactions {
+        for (ordinal, id) in &self.compactions {
             if let Some(&index) = self.response_ids.get(id) {
                 self.totals.compaction(self.responses[index].at.ordinal);
+            } else {
+                diag.missing_compactions.push(*ordinal);
             }
         }
         for response in &self.responses {
@@ -849,7 +856,15 @@ impl<'a> Rollout<'a> {
                 diag.desktop_requests.insert(response.at.ordinal, event);
             }
         }
-        if !defer_usage {
+        diag.first_ordinal = self.first;
+        diag.last_ordinal = self.last;
+        // A standalone read also needs a coverage record when a response
+        // is missing, even if there is no residual snapshot usage to emit.
+        let needs_coverage = diag
+            .missing_compactions
+            .iter()
+            .any(|&n| self.filter.includes(n));
+        if !defer_usage && !needs_coverage {
             let projection = self.totals.project(self.first.unwrap_or(0), self.filter)?;
             diag.snapshot_audit = projection.audit;
             for summary in projection.summaries {
@@ -880,8 +895,6 @@ impl<'a> Rollout<'a> {
                 )?);
             }
         }
-        diag.first_ordinal = self.first;
-        diag.last_ordinal = self.last;
         diag.preview = std::mem::take(&mut self.preview);
         for (key, call) in &self.calls {
             if self.filter.includes(call.at.ordinal) {
@@ -893,7 +906,7 @@ impl<'a> Rollout<'a> {
                 }
             }
         }
-        for ev in events {
+        for ev in events.iter() {
             let provenance = match &ev.payload {
                 EventPayload::RequestCompleted { provenance, .. } => {
                     diag.usage_summaries += usize::from(provenance.scope == MetricScope::RunSelf);
@@ -907,8 +920,14 @@ impl<'a> Rollout<'a> {
                     .extend(reasons.split(',').map(str::to_owned));
             }
         }
-        if defer_usage {
+        if defer_usage || needs_coverage {
             diag.desktop_totals = Some(self.totals);
+            if !defer_usage
+                && let Some(revision) =
+                    diag.prepare_desktop_usage(self.filter, self.run, "", events)?
+            {
+                events.push(revision);
+            }
         }
         Ok(())
     }

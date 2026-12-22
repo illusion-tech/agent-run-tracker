@@ -15,9 +15,12 @@ are described on their GitHub Release pages.
   unknown. Existing v1 link bindings remain valid. Desktop already counted
   identified compaction responses once when response detail was complete.
   On import, a matched compaction between flat readings no longer hides later
-  counter growth when another response record is missing. Rebuilding published
-  Desktop records alone cannot recover that growth. Neither change rewrites
-  published data or requires a schema migration.
+  counter growth when another response record is missing. A selected marker
+  whose nonblank ID has no matching response now leaves
+  `missing_compaction_response`. Totals, cost and request count remain unknown
+  even if the counter did not grow. Rebuilding older published Desktop records
+  alone cannot recover omitted growth or markers. These changes never rewrite
+  published data or require a schema migration.
 
 - **Publishing where only the REST API is available.** The portable Skill let the
   check of `art publish --via pr` stand in for the GraphQL query of the affected

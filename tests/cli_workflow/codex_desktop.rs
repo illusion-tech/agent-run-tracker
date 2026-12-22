@@ -154,31 +154,239 @@ fn remote_compaction_counts_once_across_ranges_and_repeated_responses() {
 #[test]
 fn a_marker_alone_does_not_prove_the_response_is_outside_the_counter() {
     let growth = r#"{"ordinal":6,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":170,"output_tokens":18}}}}"#;
-    for source in [
+    for (source, missing) in [
         // A matching response already included in the next reading.
-        format!(
-            "{}\n{growth}",
+        (
             REMOTE_COMPACTION
                 .lines()
                 .take(5)
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n"),
+            false,
         ),
         // A different response whose usage arrives one reading late.
-        format!(
-            "{}\n{growth}",
+        (
             REMOTE_COMPACTION.replace(
                 r#""compaction_response_id":"SECRET-compact""#,
-                r#""compaction_response_id":"other""#
-            )
+                r#""compaction_response_id":"other""#,
+            ),
+            true,
         ),
     ] {
         let test = Desktop::new();
-        test.write(&source);
+        test.write(&format!("{source}\n{growth}"));
         assert_eq!(test.json(INSPECT)["usage_summaries"], 0);
         test.json(IMPORT);
-        assert_eq!(test.rebuilt()["total_tokens"], 188);
+        let report = test.rebuilt();
+        assert_eq!(report["observed_input_tokens"], 170);
+        assert_eq!(report["observed_output_tokens"], 18);
+        assert_eq!(
+            report["total_tokens"],
+            if missing {
+                Value::Null
+            } else {
+                Value::from(188)
+            }
+        );
+        assert_eq!(report["request_count_known"], !missing);
     }
+}
+
+const MISSING_COMPACTION: &str = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
+{"ordinal":1,"timestamp_ms":1797975600000,"type":"token_usage_record","payload":{"model":"gpt-6-astra","response_id":"first","usage":{"input_tokens":100,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":10}}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10}}}}
+{"ordinal":3,"type":"compacted","payload":{"compaction_response_id":"SECRET-missing"}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10}}}}
+{"ordinal":5,"timestamp_ms":1797975601000,"type":"token_usage_record","payload":{"model":"gpt-6-astra","response_id":"next","usage":{"input_tokens":30,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":4}}}
+{"ordinal":6,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130,"output_tokens":14}}}}"#;
+
+#[test]
+fn missing_compaction_keeps_only_observed_usage_after_a_complete_end() {
+    let test = Desktop::new();
+    test.write(MISSING_COMPACTION);
+    let preview = test.json(INSPECT);
+    test.json(IMPORT);
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+    test.json(&[
+        "run",
+        "end",
+        "--status",
+        "succeeded",
+        "--completeness",
+        "complete",
+    ]);
+    for report in [test.json(TASK), test.rebuilt()] {
+        assert_eq!(report["observed_input_tokens"], 130);
+        assert_eq!(report["observed_output_tokens"], 14);
+        assert_eq!(report["single_model_requests"], 2);
+        assert_eq!(report["run_level_usage_summaries"], 0);
+        assert!(report["total_tokens"].is_null(), "{report}");
+        assert!(report["estimated_cost_usd"].is_null());
+        assert!(report["observed_estimated_cost_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(report["request_count_known"], false);
+        assert!(
+            report["runs"][0]["gap_reason"]
+                .as_str()
+                .unwrap()
+                .contains("missing_compaction_response")
+        );
+    }
+    assert_eq!(preview["requests"], 2);
+    assert_eq!(preview["usage_summaries"], 0);
+    assert!(
+        preview["gap_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from("missing_compaction_response"))
+    );
+    assert!(!preview.to_string().contains("SECRET-missing"));
+    let events = test.events();
+    assert!(!format!("{events:?}").contains("SECRET-missing"));
+    let usage = events
+        .iter()
+        .find(|e| e["event_type"] == "desktop_usage")
+        .unwrap();
+    assert!(usage["usage"].is_null());
+    assert_eq!(
+        usage["provenance"]["gap_reason"],
+        "missing_compaction_response"
+    );
+}
+
+#[test]
+fn missing_compaction_follows_admitted_ranges_and_late_evidence() {
+    let test = Desktop::new();
+    test.write(MISSING_COMPACTION);
+    let admit = |first, last| {
+        let out = import_ordinals(&test, first, last);
+        assert!(out.status.success(), "{out:?}");
+        test.rebuilt()
+    };
+    // The response is missing, but neither selected range owns the marker.
+    assert_eq!(admit(0, 2)["total_tokens"], 110);
+    assert_eq!(admit(4, 6)["total_tokens"], 144);
+    let preview = test.json(&options(
+        INSPECT,
+        &["--from-ordinal", "3", "--to-ordinal", "3"],
+    ));
+    assert_eq!(preview["requests"], 0);
+    assert_eq!(preview["usage_summaries"], 0);
+    assert_eq!(
+        preview["gap_reasons"],
+        serde_json::json!(["missing_compaction_response"])
+    );
+    for report in [admit(3, 3), admit(4, 6)] {
+        assert!(report["total_tokens"].is_null());
+        assert_eq!(report["request_count_known"], false);
+        assert_eq!(report["single_model_requests"], 2);
+        assert_eq!(report["observed_input_tokens"], 130);
+    }
+    // The full file resolves the marker before selecting the new slice.
+    // Admission of the response itself remains tied to its own ordinal.
+    let late = r#"{"ordinal":7,"type":"token_usage_record","payload":{"response_id":"SECRET-missing","usage":{"input_tokens":70,"output_tokens":8}}}"#;
+    test.write(&format!("{MISSING_COMPACTION}\n{late}"));
+    let resolved = admit(3, 3);
+    assert_eq!(resolved["total_tokens"], 144);
+    assert_eq!(resolved["single_model_requests"], 2);
+    assert_eq!(resolved["request_count_known"], true);
+    assert!(!resolved.to_string().contains("missing_compaction_response"));
+    assert_eq!(admit(7, 7)["total_tokens"], 222);
+    assert_eq!(test.json(IMPORT)["events_written"], 0);
+    assert_eq!(test.json(TASK), test.rebuilt());
+}
+
+#[test]
+fn missing_compaction_with_snapshot_growth_does_not_invent_a_request() {
+    let test = Desktop::new();
+    let source = MISSING_COMPACTION
+        .lines()
+        .filter(|s| !s.contains("token_usage_record"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    test.write(&source);
+    let preview = test.json(INSPECT);
+    assert_eq!(preview["requests"], 0);
+    assert!(preview["usage_summaries"].as_u64().unwrap() > 0);
+    test.json(IMPORT);
+    let report = test.rebuilt();
+    assert_eq!(report["observed_input_tokens"], 130);
+    assert_eq!(report["observed_output_tokens"], 14);
+    assert_eq!(report["single_model_requests"], 0);
+    assert!(report["total_tokens"].is_null());
+    assert!(
+        report["runs"][0]["gap_reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing_compaction_response")
+    );
+    assert!(
+        !test
+            .events()
+            .iter()
+            .any(|e| e["event_type"] == "request_completed")
+    );
+}
+
+#[test]
+fn compacted_without_a_usable_id_does_not_imply_an_unrecorded_call() {
+    for marker in [
+        r#"{}"#,
+        r#"{"compaction_response_id":null}"#,
+        r#"{"compaction_response_id":""}"#,
+        r#"{"compaction_response_id":" "}"#,
+    ] {
+        let test = Desktop::new();
+        test.write(
+            &MISSING_COMPACTION.replace(r#"{"compaction_response_id":"SECRET-missing"}"#, marker),
+        );
+        test.json(IMPORT);
+        let report = test.rebuilt();
+        assert_eq!(report["total_tokens"], 144);
+        assert_eq!(report["request_count_known"], true);
+    }
+}
+
+#[test]
+fn missing_compaction_withholds_an_otherwise_exact_cost() {
+    // Output-only usage is exactly priceable without an uncached-input field.
+    let source = MISSING_COMPACTION
+        .replace(r#""input_tokens":100"#, r#""input_tokens":0"#)
+        .replace(r#""input_tokens":30"#, r#""input_tokens":0"#)
+        .replace(r#""input_tokens":130"#, r#""input_tokens":0"#);
+    let test = Desktop::new();
+    test.write(&source);
+    for (first, last) in [(0, 2), (4, 6)] {
+        assert!(import_ordinals(&test, first, last).status.success());
+    }
+    let exact = test.rebuilt()["estimated_cost_usd"].clone();
+    assert!(exact.as_f64().unwrap() > 0.0);
+    assert!(import_ordinals(&test, 3, 3).status.success());
+    let partial = test.rebuilt();
+    assert!(partial["estimated_cost_usd"].is_null());
+    assert_eq!(partial["observed_estimated_cost_usd"], exact);
+}
+
+#[test]
+fn missing_compaction_in_a_marker_only_run_does_not_taint_another_run() {
+    let mut test = Desktop::new();
+    test.write(MISSING_COMPACTION);
+    assert!(import_ordinals(&test, 3, 3).status.success());
+    test.json(&["run", "end", "--status", "succeeded"]);
+    let empty = test.rebuilt();
+    assert_eq!(empty["single_model_requests"], 0);
+    assert_eq!(empty["run_level_usage_summaries"], 0);
+    assert!(empty["observed_input_tokens"].is_null());
+    assert!(empty["observed_output_tokens"].is_null());
+    assert_eq!(
+        empty["runs"][0]["gap_reason"],
+        "missing_compaction_response"
+    );
+    test.start_task_run(NEXT);
+    assert!(import_ordinals(&test, 4, 6).status.success());
+    let other = test.json(&["report", "task", NEXT]);
+    assert_eq!(other["total_tokens"], 34);
+    assert_eq!(other["request_count_known"], true);
+    assert_eq!(test.rebuilt(), empty);
 }
 
 #[test]

@@ -255,7 +255,7 @@ settled record ownership and replay.
   usage.
 - **Missing records.** Every field of a Run's tree is unknown when the Run
   declares missing usage records, holds records of a retired source (section
-  6.7), or has a gap of `codex_compaction_unverified`,
+  6.7), or has a gap of `missing_compaction_response`, `codex_compaction_unverified`,
   `transcript_unrecorded_calls` or `otel_delivery_unconfirmed`. The lower bounds stay.
 - **Contradictions.** Every Run is checked against the constraints that hold
   for every source. An exact value below a proven lower bound, which tree
@@ -701,7 +701,9 @@ same for every source. What the records prove depends on the source:
   responses, the response of a compaction included, and the record's
   `thread_token_usage` counts it. ART reads these records beside the cumulative
   readings of the thread. A [matched compaction between flat readings](sources/codex_desktop_jsonl.md#context-compaction)
-  counts once and cannot absorb later ordinary growth. In
+  counts once and cannot absorb later ordinary growth. A marker with a
+  nonblank response ID missing from the entire file leaves the admitting
+  Run with `missing_compaction_response`, even without a usage summary. In
   [CLI 0.179.0](sources/codex_cli_jsonl.md#context-compaction), `turn.completed`
   counts local summarization but can omit remote compaction without a visible
   marker. Every Run with a CLI reading has `codex_compaction_unverified`.

@@ -1076,6 +1076,11 @@ impl TelemetryDb {
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason, request_id
                         FROM projected_requests WHERE completeness != 'complete'
                         UNION ALL
+                        -- A coverage-only Desktop revision has no summary row
+                        -- in projected_requests. Its gap still applies to the Run.
+                        SELECT run_id, gap_reason, NULL FROM desktop_usage
+                        WHERE NOT has_summary AND gap_reason IS NOT NULL
+                        UNION ALL
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness), NULL
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
                         UNION ALL

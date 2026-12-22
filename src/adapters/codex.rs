@@ -154,6 +154,9 @@ pub struct Diagnostics {
     snapshot_audit: Option<totals::SnapshotAudit>,
     #[serde(skip)]
     desktop_totals: Option<totals::Totals>,
+    /// Only marker positions survive the private, whole-file response join.
+    #[serde(skip)]
+    missing_compactions: Vec<u64>,
     #[serde(skip)]
     desktop_tool_ordinals: BTreeSet<u64>,
     #[serde(skip)]
