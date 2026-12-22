@@ -1,6 +1,6 @@
 {
   "source": "https://models.dev/models.json?type=all",
-  "retrieved_at": "2026-12-21T03:35:58Z",
+  "retrieved_at": "2026-12-22T17:02:44Z",
   "canonical_ids": [
     "abacusai/dracarys-llama-3.1-70b-instruct",
     "abacusai/smaug-flash",
@@ -13,6 +13,7 @@
     "aion-labs/aion-rp-llama-3.1-8b",
     "aisingapore/gemma-sea-lion-v4-27b-it",
     "aleph-alpha/kolibri-1",
+    "alibaba/qwen-audio-3.1-understanding",
     "alibaba/qwen-flash",
     "alibaba/qwen-image-2.1",
     "alibaba/qwen-max",
@@ -125,6 +126,7 @@
     "anthropic/claude-opus-4-8",
     "anthropic/claude-opus-5",
     "anthropic/claude-opus-5-5",
+    "anthropic/claude-opus-5-6",
     "anthropic/claude-sonnet-4-0",
     "anthropic/claude-sonnet-4-20250514",
     "anthropic/claude-sonnet-4-5",
@@ -132,6 +134,7 @@
     "anthropic/claude-sonnet-4-6",
     "anthropic/claude-sonnet-5",
     "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-sonnet-5-6",
     "apodex/apodex-1.1-mini",
     "arcee-ai/trinity-large-preview",
     "arcee-ai/trinity-large-thinking",
@@ -146,6 +149,9 @@
     "baidu/ernie-4.5-21b-a3b",
     "baidu/ernie-4.5-300b-a47b",
     "baidu/ernie-4.5-vl-424b-a47b",
+    "baidu/ernie-5.5-flash-preview",
+    "baidu/ernie-light-dt-1.0",
+    "baidu/unlimited-svg",
     "black-forest-labs/flux-1-dev",
     "black-forest-labs/flux-1-kontext-dev",
     "black-forest-labs/flux-1-schnell",
@@ -322,6 +328,7 @@
     "inclusionai/ring-2.6-1t",
     "inference-net/schematron-v2-small",
     "inference-net/schematron-v2-turbo",
+    "kwaipilot/kat-coder-v2.5-dev",
     "levanto/levanto-sage-v1.4",
     "lightonai/lightonocr-2-1b",
     "lightonai/lightonocr-3-0.8b",
@@ -460,6 +467,7 @@
     "moonshotai/kimi-k3",
     "moonshotai/kimi-k3.1-pro",
     "moonshotai/kimi-k3.1-pro-highspeed",
+    "moonshotai/kimi-k3.2-flash",
     "morph/morph-v3-fast",
     "morph/morph-v3-large",
     "motif-technologies/motif-3",
@@ -601,6 +609,7 @@
     "poolside/laguna-xs-2.1",
     "poolside/laguna-xs.2",
     "prime-intellect/intellect-4",
+    "prism-ml/ternary-bonsai-2.5-27b",
     "prism-ml/ternary-bonsai-27b",
     "quiverai/arrow-2",
     "quiverai/arrow-2-telos",
@@ -745,9 +754,54 @@
   "local_models": [],
   "aliases": [
     {
+      "alias": "claude-fable-5.1",
+      "canonical_id": "anthropic/claude-fable-5-1",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
+      "alias": "claude-fable-5.2",
+      "canonical_id": "anthropic/claude-fable-5-2",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
+      "alias": "claude-haiku-4.5",
+      "canonical_id": "anthropic/claude-haiku-4-5",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
+      "alias": "claude-haiku-5.5",
+      "canonical_id": "anthropic/claude-haiku-5-5",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
+      "alias": "claude-opus-4.8",
+      "canonical_id": "anthropic/claude-opus-4-8",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
       "alias": "claude-opus-5.5",
       "canonical_id": "anthropic/claude-opus-5-5",
       "source": "https://models.dev/models/anthropic/claude-opus-5-5/"
+    },
+    {
+      "alias": "claude-opus-5.6",
+      "canonical_id": "anthropic/claude-opus-5-6",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
+      "alias": "claude-sonnet-4.6",
+      "canonical_id": "anthropic/claude-sonnet-4-6",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
+      "alias": "claude-sonnet-5.5",
+      "canonical_id": "anthropic/claude-sonnet-5-5",
+      "source": "https://models.dev/catalog.json?type=all"
+    },
+    {
+      "alias": "claude-sonnet-5.6",
+      "canonical_id": "anthropic/claude-sonnet-5-6",
+      "source": "https://models.dev/catalog.json?type=all"
     },
     {
       "alias": "Grok 4.7",
