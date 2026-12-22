@@ -5,157 +5,119 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.10.0
 
-- **OpenCode calls that cannot be published are refused.** A tool call without a
-  call ID, or whose `data` is not JSON, used to be left out of
-  `art ingest opencode` and its preview without an error or a count. Both now
-  fail with `invalid_opencode_row` and exit code `2` before any write, and name
-  the message and its `seq`. Calls that are still pending are counted in
-  `pending_tools` as before, now including such calls, so importing a live
-  session is not affected. **Impact:** a session that holds such a call no longer
-  imports as a whole, also when an earlier release imported it. Bounds that leave
-  its message out import the rest. Published records and `art validate` do not
-  change. OpenCode writes every call as JSON with its ID, and no call of the
-  measured store lacks either.
-- **OpenCode calls that are still `streaming` are pending.** OpenCode creates a
-  call with this status while its arguments arrive. `art ingest opencode` did not
-  know it: it published such a call of a settled message at once, as `unknown`
-  with the gap `unknown_tool_status`, and every later import of that message
-  failed with `conflicting_record` once the call had ended. The call now counts in
-  `pending_tools` until it ends, and `--finalize` publishes it with the gap
-  `missing_tool_result`, as it does a `running` call. **Impact:** published
-  records do not change and stay valid, and the adapter version stays
-  `opencode-session-store-0.1`: it is part of what a repeated import compares, so
-  a new one would make every published OpenCode record conflict. If an earlier
-  release published a `streaming` call and the store still holds it as such, an
-  import with `--finalize` now fails with `conflicting_record` before any write;
-  bounds that leave its message out import the rest. No call of the measured store
-  is `streaming`.
-- **`art copilot watch` waits for the first finished request.** When tools of a
-  session had finished and none of its `chat` spans had, the watcher tried to
-  import and stopped with `copilot_no_final_chat`. It now waits for the next
-  round, and it keeps the finished tools, also when the file is rotated, until it
-  imports them with the first finished request. `art ingest copilot-otel` still
-  refuses such a file, unless the Run already holds the session.
-- **Copilot tools keep their request across rotated files.** When a file was
-  rotated between a request and the tool it issued, `art copilot watch` could
-  publish the tool without its request, or stop in every later round with
-  `conflicting_record`. An import now also finds the request among the records
-  of the Run, so a tool can be imported after the file of its request is gone,
-  and without another request beside it. A tool waits while its request has not
-  finished or may be in an archive that cannot be read. A tool names a span of
-  its own trace, so two traces of a session may use one span ID; such a file was
-  refused with `copilot_duplicate_span_id`. **Impact:** a tool whose two
+### Highlights
+
+- **Publish without GraphQL** (#159). `art publish --via pr` now finds, opens
+  and reads pull requests through GitHub's REST API, so it also works in cloud
+  sessions and other environments that close GraphQL. Only `--auto-merge` and
+  the state of the merge queue still need GraphQL, because GitHub offers them
+  nowhere else.
+- **No unexpected merges when a branch is updated** (#159). A push to an
+  existing branch adds the new records to every open pull request from it.
+  `art publish --via pr` now looks at all of them first, and pushes nothing if
+  one could merge the records on its own because auto-merge is on or it is in
+  the merge queue. It also checks that every address of the remote names the
+  same repository, and never takes a pull request from a fork for its own.
+- **Copilot files that are rotated** (#163, #166, #167, #168).
+  `art copilot watch` could lose requests, or stop, when the file of Copilot was
+  renamed or replaced. It now reads the lines that were added after its last
+  round, also while a running Copilot process still writes to the renamed file,
+  and finds the request of a tool and the end of an invocation in any of the
+  files. If it cannot read a rotated file, or cannot tell which copy is whole,
+  it warns, imports the rest and waits for that file. It also waits for the
+  first finished request of a session instead of stopping with
+  `copilot_no_final_chat`.
+- **OpenCode tool calls are complete or refused** (#163, #165). An import used
+  to leave out a tool call without an ID, or with data that is not JSON, and did
+  not say so. It now stops with `invalid_opencode_row` and names the OpenCode
+  message that holds the call. A call whose arguments are still arriving
+  (`streaming`) now counts in `pending_tools`. Once its message had settled, it
+  used to be published as `unknown`, and every import after the call had ended
+  failed.
+- **Prices and models**. The public reference pricelist `2026-12-22` adds Claude
+  Opus 5.6 and Claude Sonnet 5.6 and now covers 26 models. No price of the other
+  models has changed. The [models.dev](https://models.dev/models.json?type=all)
+  snapshot of 2026-12-22 adds nine model IDs, bringing the total to 748. Reports
+  now also recognize the names that GitHub Copilot uses for Claude models, such
+  as `claude-opus-5.6` for `anthropic/claude-opus-5-6`, and can estimate the
+  cost of their requests. All existing IDs and aliases remain available.
+
+  - `alibaba/qwen-audio-3.1-understanding`
+  - `anthropic/claude-opus-5-6`
+  - `anthropic/claude-sonnet-5-6`
+  - `baidu/ernie-5.5-flash-preview`
+  - `baidu/ernie-light-dt-1.0`
+  - `baidu/unlimited-svg`
+  - `kwaipilot/kat-coder-v2.5-dev`
+  - `moonshotai/kimi-k3.2-flash`
+  - `prism-ml/ternary-bonsai-2.5-27b`
+
+### Upgrading
+
+- **Published records need no change**, and the layout of the derived SQLite
+  cache stays the same. Copilot Runs with Claude models can now show a cost
+  estimate that was missing before. ART 0.9.1 can read and validate records that
+  0.10.0 writes, but it does not know the new model IDs, aliases and prices.
+  Publishers that install the release that the data repository pins in
+  `art-version.json` get these changes once the pin moves to 0.10.0.
+- **`art publish --via pr` refuses more**, with exit code `1` and nothing
+  pushed.
+  [Publication](https://github.com/illusion-tech/agent-run-tracker/blob/v0.10.0/docs/cli-design.md#publication-art-publish)
+  has the complete rules.
+  - It does not update a branch with an open pull request that has auto-merge on
+    or is in the merge queue, unless you give `--auto-merge` and it is the pull
+    request into the baseline branch. If the merge queue cannot be read, it does
+    not update a branch that has an open pull request.
+  - It does not update an existing branch of a data repository that is a fork.
+  - Every URL of the remote must use SSH, or HTTPS at the default port. Every
+    push URL must name the repository of the fetch URL, and GitHub must still
+    know the repository under that name.
+  - `--auto-merge` stops before the push where GraphQL is not available.
+- **Scripts that read the JSON of `art publish`** must expect `null` in
+  `pull_request.in_merge_queue` when the merge queue could not be read. It used
+  to be `false`. `pull_request.merge_queue_unknown` gives the reason.
+- **Keep rotated Copilot files** beside the current file until the Copilot
+  processes that wrote them have ended and the watcher has had a round after
+  that. A file that was deleted instead of moved now causes the warning
+  `pending_recovery_unavailable`. New warnings are `pending_recovery_given_up`,
+  `rotated_file_ambiguous` and `rotated_file_refused`; the
+  [Skill](https://github.com/illusion-tech/agent-run-tracker/blob/v0.10.0/skills/agent-run-tracker/references/sources/copilot_otel.md)
+  says what to do about each.
+- **Requests that the watcher of 0.9.1 lost** can still be added. Import the
+  rotated file into the same Run with `art ingest copilot-otel`. If a request
+  stays pending, join the file and those that followed it into one, in order,
+  and import that. A tool that was published without its request stays so.
+- **`art copilot watch` reports differently.** Without `--hook`, a round can
+  import several sessions of the Run and prints one result for each. Once a
+  round has read the file, a missing file is no longer an error.
+- **Two more cases fail an import** with exit code `2`. A Copilot tool whose two
   `model_call` attributes name different requests is refused with
   `copilot_tool_request_conflict` also when only the records of the Run show it.
-  Published records do not change: a tool that was published without its request
-  stays so, and no longer stops the import when the request turns up later.
-- **`art copilot watch` finds the end of an invocation in any later file.** While
-  the archive with an unfinished request could not be read, the watcher kept only
-  the current file. When that file was rotated in turn, the root span in it was
-  forgotten, and the request stayed pending without a message after its archive
-  was back. The watcher now keeps every later file with a span that had started
-  before the archive was replaced, or that states no start. Files with newer
-  spans only are dropped once they are rotated and can be read. Files that cannot
-  be read used to add an entry each for good. Of those without a known needed
-  span, a session now waits for the eight most recent, and the new warning
-  `pending_recovery_given_up` reports each older one that it gives up. The
-  private state of an earlier version is read as it is. A request that an earlier
-  version left pending like this can still be added: join its archive and the
-  files that follow it into one file, in order, and import that into the same Run
-  with `art ingest copilot-otel`.
-- **`art copilot watch` reads the end of a rotated file.** Lines that Copilot
-  added to a file after its last round were lost without a message when the file
-  was rotated before the next one, unless the file had unfinished requests. This
-  was most likely with `--hook` and `--once`, and for a session that had its
-  first round only after the rotation. The next round of each session now also
-  reads the archives of the files since its last round, up to the eight that were
-  replaced last. If such an archive cannot be read, the watcher waits for it,
-  within the limit of eight above. Half a line at the end of a rotated file no
-  longer stops the watcher. A file that was created and replaced between two
-  rounds is still not found. **Impact:** a file that is deleted instead of moved
-  now causes the warning `pending_recovery_unavailable`, which a watcher gives
-  when it begins to wait instead of in every round. Published records do not
-  change. Requests that an earlier version lost can still be added: import the
-  archive into the same Run with `art ingest copilot-otel`.
-- **`art copilot watch` follows a renamed file that still grows.** A Copilot
-  process keeps the file it opened: after a rename it goes on writing to the
-  renamed file, and only the next process creates a new one. The watcher read
-  such a file once after the rename at most, so later requests in it were lost,
-  without a message once the session went on in the new file. Each round now
-  reads a rotated file again when it has become longer, among the eight that
-  were replaced last, also when only half a line at its end was completed.
-  Without `--hook`, it does so for every session that had a round for the Run
-  before, not only for the one that the current file names, and prints one
-  result for each. A session that waits for such a file goes on when that is
-  back or was corrected. While no file had the watched name, every round failed,
-  and a watcher without `--once` stopped with exit code `1`. It now reads the
-  renamed file and waits for the new one. **Impact:** once a round has read the
-  file, a missing file and one that names no session yet are no errors any more,
-  so a round that used to fail with `copilot_missing_chat` succeeds.
-  `copilot_hook_session_mismatch` and `copilot_hook_no_calls` no longer occur
-  for a session that a round has accepted. Published records do not change.
-  Requests that an earlier version lost can be added as described above.
-- **`art copilot watch` checks which rotated file it reads.** It used to read the
-  first file by name whose first line matched, so a copy from before the rotation
-  could hide the rest of the archive. It now reads the longest file if the others
-  are beginnings of it. If they differ, or all are shorter than what was read,
-  the new warning `rotated_file_ambiguous` asks to leave only the whole file, and
-  the watcher waits. An archive that an import would refuse, for example for its
-  content, no longer stops every round: the new warning `rotated_file_refused`
-  gives the reason, the other files are imported, and a tool whose request may be
-  in that archive waits until it is corrected.
-- **Copilot sessions keyed by response ID take no more imports.** A session that
-  is registered with `otel_response_id_v1` is refused with
-  `copilot_retired_key_scheme` before any write. Its records stay readable and
-  valid. **Impact:** none for sessions that 0.9.1 registered, which use
-  `otel_trace_span_v1`. Only earlier development builds wrote the old scheme. To
-  go on after one of them, use a new Copilot session and a new Run.
-- **Pull requests through the REST API** (#159). `art publish --via pr` no
-  longer needs GraphQL or the `gh pr` commands built on it, so it works in
-  sessions that may call only GitHub's REST API. Before the push it reads
-  `gh api repos/<owner>/<repo>` instead of `gh auth status`, which could
-  call a token that REST accepts invalid: a repository that GitHub reports
-  under another name stops the publication until the remote names its
-  current address, and so does, for a push or for auto-merge, a login
-  that GitHub says cannot push. A retry that pushes nothing needs no push
-  access. Pull requests are found with `GET /repos/<owner>/<repo>/pulls`
-  and opened with `POST`, whose answer gives the number and address
-  directly. Every page is read, and only a pull request whose head is the
-  branch of the repository itself counts: one from a branch of the same
-  name in a fork, which `gh pr list --head` took for the branch's own, is
-  never reused. The pull request reused or opened must show the commit
-  just pushed; one that still shows another head after about seven
-  seconds fails with exit code `1` after the push, without auto-merge.
-  Only auto-merge and the merge queue still need GraphQL, the only API
-  GitHub offers them through: `--auto-merge` makes a GraphQL request
-  before the push and, where it fails, exits `1` with nothing pushed.
-  Where GraphQL cannot be read, `auto_merge` is read through REST and
-  `pull_request.in_merge_queue` is `null`, no longer `false`, with the
-  reason in the new `pull_request.merge_queue_unknown`.
-- **Checks before a publication updates a branch** (#159). A push to a
-  branch that already exists used to give its new records to any open pull
-  request from it, which merged them on its own when auto-merge was on.
-  Now `--via pr` first lists every open pull request from the branch in
-  the data repository, into any base: one with auto-merge on or in the
-  merge queue stops the publication with exit code `1` and nothing pushed,
-  unless it is the pull request into the baseline branch and
-  `--auto-merge` is given, and so does one whose merge queue cannot be
-  read. An existing branch of a data repository that GitHub reports as a
-  fork is not updated, since its pull requests can be in other
-  repositories. Before anything is fetched, every fetch and push URL of
-  the remote must be HTTPS at the default port or SSH, since `gh` reads
-  the API only at the default HTTPS endpoint of the host, and every push
-  URL must name the repository of the fetch URL. Error messages no longer
-  show a remote URL with its user part, query or fragment. For the
-  library, `Forge` gains `check_auto_merge` and `list_open_from`, which
-  gives each pull request with its base, `Forge::check` takes whether
-  push access is needed, `Forge::find_open` takes the commit pushed,
-  `PullRequest` gains `head_sha`, and `MergeState::in_merge_queue` is an
-  `Option<bool>` with the reason in `merge_queue_unknown`. Publishers
-  that keep to the pinned release of a data repository still need GraphQL
-  until the pin moves to a release with this change.
+  A Copilot session that a development build before 0.9.1 registered is refused
+  with `copilot_retired_key_scheme`; go on with a new session and a new Run.
+- **OpenCode sessions that imported before can now fail.** That is the case if a
+  session holds a call without an ID or with invalid data, or if `--finalize`
+  meets a `streaming` call that an earlier release published
+  (`conflicting_record`). Bounds that leave its message out import the rest. ART
+  has met neither case in a real session.
+- **Rust clients** that implement `publish::Forge` need to add
+  `check_auto_merge` and `list_open_from` and adapt `check` and `find_open`.
+  `PullRequest` has a new field `head_sha`, and `MergeState::in_merge_queue` is
+  an `Option<bool>`. The types in `copilot::watch` have changed as well.
+- Use `art` and `agent-run-registry` 0.10.0 together, and install the [matching
+  Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.10.0/skills/agent-run-tracker)
+  with its entire `references/` directory.
+
+### Known limits
+
+- `art copilot watch` does not find a file that Copilot created and that was
+  replaced between two rounds. Import such a file with
+  `art ingest copilot-otel`.
+- As in 0.9.1, the totals of a Codex Run that compacted its context may leave
+  out the compaction calls (#150), and a command that is killed can leave a lock
+  file behind (#154).
 
 ## 0.9.1
 
