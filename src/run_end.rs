@@ -21,8 +21,8 @@ use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn};
 use serde_json::json;
 
 use super::{
-    ActiveWrite, CliError, GlobalOpts, active_data_root, check_active_month, format_ms, now_ms,
-    require_utf8_path, resolve_run_target,
+    ActiveWrite, CliError, GlobalOpts, active_data_root, check_active_month, format_ms,
+    no_current_run, now_ms, require_utf8_path, resolve_run_target,
 };
 
 pub(super) struct Outcome {
@@ -178,12 +178,7 @@ pub(super) fn explicit(
 pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(), CliError> {
     // 与 start 同序加锁，直到核验、可能的追加和指针清理都完成。
     let tree = ActiveRunLock::acquire(cwd)?;
-    let active = tree.load()?.ok_or_else(|| {
-        cli.error_text(
-            "no-current-run",
-            "当前工作树没有活动 Run，请用 art run status 核对",
-        )
-    })?;
+    let active = tree.load()?.ok_or_else(|| no_current_run(cli, &tree))?;
     let id = &active.run_id;
     validate_run_id(id).map_err(CliError::Validation)?;
     let (outcome, month) = match action {

@@ -890,3 +890,35 @@ fn stale_bindings_fail_validation_and_require_explicit_revocation() {
     );
     assert_eq!(read(&d, &["validate", "."])["ok"], true);
 }
+
+/// Links and PR updates share one lock per dataset. A writer that was killed
+/// blocks no later one; a lock file that an earlier release may hold does.
+#[test]
+fn the_metadata_lock_of_a_killed_writer_is_taken_over() {
+    let d = setup();
+    let lock = d.join("data/v1/repos/demo/.art-metadata.lock");
+    let pr: agent_run_tracker::schema::PrSyncRecord =
+        serde_json::from_slice(&fs::read(d.join(PR)).unwrap()).unwrap();
+    let update = || agent_run_tracker::write::write_pr_sync_file(&d, "demo", &pr);
+    let claim = batch(json!([repair(IMPL)]));
+    fs::write(&lock, "pid=1\n").unwrap();
+    assert!(update().unwrap_err().ends_with("(lock_unverified)"));
+    write(&d, "batch.json", &claim);
+    let sync_links = ["--json", "sync", "links", "--file", "batch.json"];
+    let out = cli(&d, &sync_links);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["error"], "lock_unverified");
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "pid=1\n");
+    let mark = json!({"art_lock": 1, "os": std::env::consts::OS, "pid": 1});
+    fs::write(&lock, format!("{mark}\n")).unwrap();
+    update().unwrap();
+    assert!(!lock.exists());
+    fs::write(&lock, format!("{mark}\n")).unwrap();
+    sync(&d, &claim, &[]);
+    assert!(!lock.exists());
+    assert_eq!(
+        fs::read_to_string(d.join(".art/.gitignore")).unwrap(),
+        "*\n"
+    );
+}

@@ -13,6 +13,7 @@ impl Lang {
             "invalid_cohort" => Some("invalid-cohort"),
             "undeclared_dataset" | "invalid_dataset" => Some("undeclared-dataset"),
             "write_conflict" => Some("write-conflict"),
+            "lock_unverified" => Some("links-lock-unverified"),
             "read_failed" => Some("read-failed"),
             _ => None,
         };
@@ -47,6 +48,8 @@ impl Lang {
                 }
                 hint
             }
+            "lock_held" => msg!(self, "lock-held", path = fields.next()?),
+            "lock_unverified" => msg!(self, "lock-unverified", path = fields.next()?),
             "run_without_work_item" => self.text("missing-work-item"),
             "uncollected_tail_not_partial" => self.text("uncollected-tail-not-partial"),
             "deferred_uncollected_tail" => self.text("deferred-uncollected-tail"),

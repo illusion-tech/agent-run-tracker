@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::{init_empty_repo, run_art, temp_dir};
 
 /// 2026-12-08T10:00:00Z.
-const T: i64 = 1_796_724_000_000;
+pub(super) const T: i64 = 1_796_724_000_000;
 
 fn record(kind: &str, uuid: &str, time: &str) -> Value {
     json!({"type": kind, "sessionId": "S", "uuid": uuid, "parentUuid": null,
@@ -35,31 +35,31 @@ fn progress(time: &str) -> String {
         .to_string()
 }
 
-struct Cli {
-    root: PathBuf,
+pub(super) struct Cli {
+    pub(super) root: PathBuf,
 }
 
 impl Cli {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = temp_dir("claude-range");
         init_empty_repo(&root);
         super::declare_datasets(&root.join("data"));
         Self { root }
     }
 
-    fn art(&self, args: &[&str]) -> std::process::Output {
+    pub(super) fn art(&self, args: &[&str]) -> std::process::Output {
         let mut all = vec!["--data-repo", "data", "--repo", "demo", "--json"];
         all.extend_from_slice(args);
         run_art(&self.root, &self.root.join("config.json"), &all)
     }
 
-    fn json(&self, args: &[&str]) -> Value {
+    pub(super) fn json(&self, args: &[&str]) -> Value {
         let out = self.art(args);
         assert!(out.status.success(), "{args:?}: {out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    fn start(&self) -> (String, PathBuf) {
+    pub(super) fn start(&self) -> (String, PathBuf) {
         let started = self.json(&[
             "run",
             "start",
@@ -74,7 +74,7 @@ impl Cli {
         )
     }
 
-    fn write(&self, lines: &[String]) -> String {
+    pub(super) fn write(&self, lines: &[String]) -> String {
         let path = self.root.join("session.jsonl");
         fs::write(
             &path,
@@ -433,7 +433,7 @@ impl Cli {
         self.art(&args)
     }
 
-    fn ingest(&self, file: &str, until: Option<i64>) -> Value {
+    pub(super) fn ingest(&self, file: &str, until: Option<i64>) -> Value {
         let until = until.map(|t| t.to_string());
         let mut args = vec!["ingest", "claude-code", "--file", file];
         if let Some(until) = &until {
@@ -442,7 +442,7 @@ impl Cli {
         self.json(&args)
     }
 
-    fn pending_record(&self, run: &str) -> PathBuf {
+    pub(super) fn pending_record(&self, run: &str) -> PathBuf {
         self.root
             .join(".git/art/pending")
             .join(format!("{run}.json"))
@@ -1481,13 +1481,13 @@ fn a_finalized_run_leaves_out_a_compaction_call_sent_after_its_cutoff() {
 }
 
 impl Cli {
-    fn defer(&self, extra: &[&str]) -> std::process::Output {
+    pub(super) fn defer(&self, extra: &[&str]) -> std::process::Output {
         let mut args = vec!["run", "defer", "--status", "succeeded"];
         args.extend_from_slice(extra);
         self.art(&args)
     }
 
-    fn deferred_record(&self, run: &str) -> PathBuf {
+    pub(super) fn deferred_record(&self, run: &str) -> PathBuf {
         self.root
             .join(".git/art/deferred")
             .join(format!("{run}.json"))
@@ -1777,7 +1777,7 @@ fn an_ended_run_waits_for_no_finalize() {
 }
 
 /// The lines of a session whose last request has no answer yet.
-fn unanswered() -> Vec<String> {
+pub(super) fn unanswered() -> Vec<String> {
     vec![
         api("A-req", "2026-12-08T09:59:58.000Z"),
         reply("A", "A-req", "2026-12-08T10:00:00.000Z"),

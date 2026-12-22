@@ -17,12 +17,12 @@ use agent_run_tracker::identity::CLAUDE_TRANSCRIPT;
 use agent_run_tracker::pending_state::{self, ImportPending, Selection};
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{Completeness, EventEnvelope, RunStatus};
-use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, WriteError};
+use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, WriteError, run_has_ended};
 use serde_json::{Value, json};
 
 use super::{
-    ActiveWrite, CliError, GlobalOpts, active_data_root, bytes_digest, format_ms, now_ms, run_end,
-    run_has_ended,
+    ActiveWrite, CliError, GlobalOpts, active_data_root, bytes_digest, format_ms, no_current_run,
+    now_ms, run_end,
 };
 
 /// How a deferred Run is to end, as `art run defer` takes it.
@@ -285,12 +285,7 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
         ));
     }
     let tree = ActiveRunLock::acquire(cwd)?;
-    let active = tree.load()?.ok_or_else(|| {
-        cli.error_text(
-            "no-current-run",
-            "当前工作树没有活动 Run，请用 art run status 核对",
-        )
-    })?;
+    let active = tree.load()?.ok_or_else(|| no_current_run(cli, &tree))?;
     let id = active.run_id.clone();
     validate_run_id(&id).map_err(CliError::Validation)?;
     let root = active_data_root(cwd, cli, &active, ActiveWrite::Finish)?;

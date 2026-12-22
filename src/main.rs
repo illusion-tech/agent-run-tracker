@@ -45,9 +45,9 @@ use agent_run_tracker::commit_oid::{
     Checkout, OidError, object_store_redirected, resolve_commit_oid,
 };
 use agent_run_tracker::config::{
-    ActiveRun, ActiveRunLock, UserConfig, active_runs_in_repository, configured_data_repo,
-    current_head_oid, load_active_run, load_user_config, persist_producer_id, resolve_data_repo,
-    resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
+    ActiveRun, ActiveRunLock, InterruptedStart, UserConfig, active_runs_in_repository,
+    configured_data_repo, current_head_oid, load_active_run, load_user_config, persist_producer_id,
+    resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::copilot::COPILOT_SESSION;
 use agent_run_tracker::copilot::watch::{self, Archive, PendingEvidence, ReadTo, Reason, Unread};
@@ -80,7 +80,7 @@ use agent_run_tracker::work_item::{
     Datasets, dataset_violation, parse_work_item, work_item_violation,
 };
 use agent_run_tracker::write::{
-    CommitReport, DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file,
+    CommitReport, DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file, run_has_ended,
     write_pr_sync_file, write_task_closure_file,
 };
 
@@ -1204,7 +1204,7 @@ fn run() -> ExitCode {
     // This also covers failures before dispatch, such as a broken config.
     let result = execute(cli, lang).map_err(|err| match (private_error, err) {
         (_, CliError::Links(code)) => match code {
-            "read_failed" | "write_conflict" => CliError::Runtime(code.into()),
+            "read_failed" | "write_conflict" | "lock_unverified" => CliError::Runtime(code.into()),
             _ => CliError::Validation(code.into()),
         },
         (Some("compare_query_failed"), CliError::Validation(code)) => {
@@ -1644,12 +1644,48 @@ fn linked_tasks(path: &Path) -> Result<Vec<String>, CliError> {
         .collect())
 }
 
+/// What to do with a Run that a killed `art run start` left without a pointer.
+fn interrupted_start_text(lang: Lang, found: &InterruptedStart) -> String {
+    msg!(
+        lang,
+        "interrupted-start",
+        id = found.run_id,
+        month = found.year_month,
+        path = found.jsonl_path.display()
+    )
+}
+
+/// Add an interrupted start to the JSON of a failure. The lock file that
+/// named it is gone when the command ends, so this is its last report.
+fn with_interrupted_start(err: CliError, found: &InterruptedStart) -> CliError {
+    let found = json!({ "interrupted_start": found });
+    match err {
+        CliError::Runtime(text) => CliError::Detailed(WriteError::Runtime(text), found),
+        CliError::Validation(text) => CliError::Detailed(WriteError::Validation(text), found),
+        err => err,
+    }
+}
+
+/// The error of a command that needs the active Run of an idle worktree.
+fn no_current_run(cli: &GlobalOpts, tree: &ActiveRunLock) -> CliError {
+    let error = cli.error_text(
+        "no-current-run",
+        "当前工作树没有活动 Run，请用 art run status 核对",
+    );
+    match tree.interrupted_start() {
+        Some(found) if cli.json => with_interrupted_start(error.into(), &found),
+        Some(found) => format!("{error} {}", interrupted_start_text(cli.lang, &found)).into(),
+        None => error.into(),
+    }
+}
+
 fn persist_run_start(
     cli: &GlobalOpts,
     worktree: &ActiveRunLock,
     active: &ActiveRun,
     events: &[EventEnvelope],
 ) -> Result<(PathBuf, PathBuf), CliError> {
+    worktree.announce(active)?;
     let repo = DataRepo::new(&active.data_repo);
     let mut txn = repo.begin(
         RunRef {
@@ -1734,102 +1770,119 @@ fn handle_run(
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
             worktree.require_idle()?;
-            let requested = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
-            let repo = repo_key(
-                &repos_dir(&requested),
-                &resolve_repo_name(cli.repo.as_deref(), cfg),
-            )?;
-            // Refuse an unusable path, an undeclared dataset or a work item
-            // before anything is created.
-            check_start_root(&requested)?;
-            check_dataset(&requested, &repo, &tasks)?;
-            let data_repo = prepare_start_root(&requested)?;
-            let run_id = generate_run_id()?;
-            let started_at_ms = now_ms();
-            let ym = year_month.unwrap_or_else(|| utc_year_month(started_at_ms));
-            let base_oid = current_head_oid(cwd);
-            let run_role: RunRole = role.into();
+            // Read before this start announces its own Run in the lock file, and
+            // told even if it fails, because the lock is released either way.
+            let interrupted = worktree.interrupted_start();
+            if let Some(found) = interrupted.as_ref().filter(|_| !cli.json) {
+                let notice = interrupted_start_text(cli.lang, found);
+                eprintln!("{}", msg!(cli.lang, "notice", notice = notice));
+            }
+            let start = || -> Result<(), CliError> {
+                let requested =
+                    run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
+                let repo = repo_key(
+                    &repos_dir(&requested),
+                    &resolve_repo_name(cli.repo.as_deref(), cfg),
+                )?;
+                // Refuse an unusable path, an undeclared dataset or a work item
+                // before anything is created.
+                check_start_root(&requested)?;
+                check_dataset(&requested, &repo, &tasks)?;
+                let data_repo = prepare_start_root(&requested)?;
+                let run_id = generate_run_id()?;
+                let started_at_ms = now_ms();
+                let ym = year_month.unwrap_or_else(|| utc_year_month(started_at_ms));
+                let base_oid = current_head_oid(cwd);
+                let run_role: RunRole = role.into();
 
-            let event = EventEnvelope {
-                schema_version: EVENT_SCHEMA_VERSION,
-                ingest_event_id: RecordKey::ArtCli {
-                    run: run_id.clone(),
-                    event: ArtCliEvent::RunStarted,
-                }
-                .encode(),
-                native_event_id: None,
-                run_id: run_id.clone(),
-                recorded_at_ms: Some(started_at_ms),
-                payload: EventPayload::RunStarted {
-                    parent_run_id: parent,
+                let event = EventEnvelope {
+                    schema_version: EVENT_SCHEMA_VERSION,
+                    ingest_event_id: RecordKey::ArtCli {
+                        run: run_id.clone(),
+                        event: ArtCliEvent::RunStarted,
+                    }
+                    .encode(),
+                    native_event_id: None,
+                    run_id: run_id.clone(),
+                    recorded_at_ms: Some(started_at_ms),
+                    payload: EventPayload::RunStarted {
+                        parent_run_id: parent,
+                        role: run_role,
+                        harness_id: harness.clone(),
+                        harness_version: harness_version.clone(),
+                        base_oid: base_oid.clone(),
+                        service_tier: None,
+                        started_at_ms,
+                        provenance: Provenance {
+                            source: "art_cli".to_string(),
+                            producer_instance_id: run_id.clone(),
+                            source_anchor: None,
+                            metric_mode: MetricMode::Delta,
+                            scope: MetricScope::RunSelf,
+                            completeness: Completeness::Complete,
+                            gap_reason: None,
+                            adapter_version: env!("CARGO_PKG_VERSION").to_string(),
+                        },
+                    },
+                };
+
+                let mut events = vec![event];
+                events.extend(tasks.iter().map(|task| task_linked(&run_id, task)));
+                let active = ActiveRun {
+                    run_id: run_id.clone(),
                     role: run_role,
                     harness_id: harness.clone(),
-                    harness_version: harness_version.clone(),
-                    base_oid: base_oid.clone(),
-                    service_tier: None,
+                    harness_version,
                     started_at_ms,
-                    provenance: Provenance {
-                        source: "art_cli".to_string(),
-                        producer_instance_id: run_id.clone(),
-                        source_anchor: None,
-                        metric_mode: MetricMode::Delta,
-                        scope: MetricScope::RunSelf,
-                        completeness: Completeness::Complete,
-                        gap_reason: None,
-                        adapter_version: env!("CARGO_PKG_VERSION").to_string(),
-                    },
-                },
-            };
+                    year_month: ym,
+                    repo,
+                    data_repo,
+                };
+                // Told before the Run is written; it never stops the start.
+                let pin = pin::check_remote_head(&active.data_repo, &version::build().local());
+                if !cli.json && !cli.quiet {
+                    print_pin_notice(&pin, cli.lang);
+                }
+                let (jsonl_path, ctx_path) = persist_run_start(cli, &worktree, &active, &events)?;
 
-            let mut events = vec![event];
-            events.extend(tasks.iter().map(|task| task_linked(&run_id, task)));
-            let active = ActiveRun {
-                run_id: run_id.clone(),
-                role: run_role,
-                harness_id: harness.clone(),
-                harness_version,
-                started_at_ms,
-                year_month: ym,
-                repo,
-                data_repo,
+                if cli.json {
+                    let mut value = json!({
+                        "ok": true,
+                        "run_id": run_id,
+                        "task_ids": tasks,
+                        "base_oid": base_oid,
+                        "jsonl_path": jsonl_path,
+                        "trailer": format!("Agent-Run: {run_id}"),
+                    });
+                    if pin.needs_notice() {
+                        value["art_pin"] = json!(pin);
+                    }
+                    if let Some(found) = &interrupted {
+                        value["interrupted_start"] = json!(found);
+                    }
+                    println!("{value}");
+                } else if !cli.quiet {
+                    println!("{}", msg!(cli.lang, "started", run = run_id));
+                    for task in &tasks {
+                        cli.lang.field("task", 9, task);
+                    }
+                    if tasks.is_empty() {
+                        cli.lang.field("task", 9, cli.lang.text("no-task"));
+                    }
+                    cli.lang.field("harness", 9, harness);
+                    if let Some(ref oid) = base_oid {
+                        cli.lang.field("base-oid", 9, oid);
+                    }
+                    cli.lang.field("context", 9, ctx_path.display());
+                    cli.lang
+                        .field("trailer", 9, format_args!("Agent-Run: {run_id}"));
+                }
+                Ok(())
             };
-            // Told before the Run is written; it never stops the start.
-            let pin = pin::check_remote_head(&active.data_repo, &version::build().local());
-            if !cli.json && !cli.quiet {
-                print_pin_notice(&pin, cli.lang);
-            }
-            let (jsonl_path, ctx_path) = persist_run_start(cli, &worktree, &active, &events)?;
-
-            if cli.json {
-                let mut value = json!({
-                    "ok": true,
-                    "run_id": run_id,
-                    "task_ids": tasks,
-                    "base_oid": base_oid,
-                    "jsonl_path": jsonl_path,
-                    "trailer": format!("Agent-Run: {run_id}"),
-                });
-                if pin.needs_notice() {
-                    value["art_pin"] = json!(pin);
-                }
-                println!("{value}");
-            } else if !cli.quiet {
-                println!("{}", msg!(cli.lang, "started", run = run_id));
-                for task in &tasks {
-                    cli.lang.field("task", 9, task);
-                }
-                if tasks.is_empty() {
-                    cli.lang.field("task", 9, cli.lang.text("no-task"));
-                }
-                cli.lang.field("harness", 9, harness);
-                if let Some(ref oid) = base_oid {
-                    cli.lang.field("base-oid", 9, oid);
-                }
-                cli.lang.field("context", 9, ctx_path.display());
-                cli.lang
-                    .field("trailer", 9, format_args!("Agent-Run: {run_id}"));
-            }
-            Ok(())
+            start().map_err(|err| match (&interrupted, cli.json) {
+                (Some(found), true) => with_interrupted_start(err, found),
+                _ => err,
+            })
         }
 
         RunCommand::Status => {
@@ -2685,14 +2738,6 @@ fn run_is_open(contents: &str, run_id: &str) -> bool {
         }
     }
     started
-}
-
-/// Whether a Run file already holds its end.
-fn run_has_ended(contents: &str) -> bool {
-    contents.lines().any(|line| {
-        serde_json::from_str::<serde_json::Value>(line)
-            .is_ok_and(|record| record["event_type"] == "run_ended")
-    })
 }
 
 /// What a source read from a log: its events and what it reports beside them.

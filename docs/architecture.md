@@ -1478,8 +1478,46 @@ ignores itself through its own `.gitignore`, and nothing in it is published.
 - **`ingest.lock`** serializes write transactions. It is an operating-system
   file lock, released when its process exits, even after a crash, so a stale
   lock file never blocks later imports.
+- **`metadata.lock`** guards the writes of PR records and work item links of
+  all datasets ([Lock files](#lock-files)).
 - **`catalog.sqlite`** is a rebuildable cache of which Run file holds each
   claim, each source anchor and each counter stream.
+
+#### Lock Files
+
+Four locks have a lock file, which exists only while the lock is held. Its
+existence keeps out releases up to 0.10.0, which know no other sign, and ART on
+another system that reaches the same files. Each holder also holds a guard, an
+operating-system file lock that ends with the process:
+
+| Lock file | Protects | Guard |
+| --- | --- | --- |
+| `<git-dir>/art/active-run.json.lock` | The active pointer of the worktree | `active-run.json.lock.guard` beside it |
+| `<config-dir>/.art-config.lock` | The user configuration and `producers.json` | `.art-config.lock.guard` beside it |
+| `.<RUN_ID>.jsonl.lock` beside the Run file | One Run file | `.art/ingest.lock` |
+| `.art-metadata.lock` in the directory of the dataset | PR records and work item links | `.art/metadata.lock` |
+
+- **Take.** ART takes the guard first and then creates the lock file with its
+  mark in it: a version, the operating system and the process ID. The release
+  removes the lock file first and the guard last.
+- **Take over.** If the lock file exists although ART holds the guard, a mark of
+  the same operating system proves that a killed process left it, and ART takes
+  it over in place. Any other content, an empty file included, is refused as
+  `lock_unverified`.
+- **Operating system.** Windows and WSL do not see each other's file locks, so
+  the guard proves nothing about a holder on the other side. The data
+  repository, the Git directory and the configuration directory must lie on file
+  systems with file locks. Do not write to them from two computers at once.
+- **Published directories.** The guards lie outside `data/`, and stay in place.
+  A write also removes the marked lock files of other Runs in its directory,
+  because it holds the guard of all of them. A Run whose start was killed is not
+  written again and would keep its lock file otherwise.
+- **Interrupted start.** `art run start` adds the pointer it is about to publish
+  to the mark of the pointer lock. Until then, nothing else in the worktree
+  names the Run ([failure recovery](cli-design.md#startup-and-failure-recovery)).
+
+A process that is killed while it replaces a file can also leave its temporary
+file `.art-tmp-…` beside the target. ART never reads such a file.
 
 #### Catalog
 

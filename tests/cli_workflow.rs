@@ -26,6 +26,8 @@ mod inspect;
 mod link_commit;
 #[path = "cli_workflow/locate.rs"]
 mod locate;
+#[path = "cli_workflow/lock_recovery.rs"]
+mod lock_recovery;
 #[path = "cli_workflow/opencode.rs"]
 mod opencode;
 #[path = "cli_workflow/pin.rs"]
