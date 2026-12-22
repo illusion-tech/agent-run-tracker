@@ -2352,16 +2352,19 @@ impl Watched {
             .unwrap()
     }
 
+    /// The key of the session in the state.
+    fn anchor(&self) -> String {
+        let source = agent_run_tracker::copilot::COPILOT_SESSION;
+        let anchor = agent_run_tracker::identity::PublicAnchor::derive(source, Self::SESSION);
+        anchor.as_str().to_owned()
+    }
+
     /// The offsets kept for the session, one per generation, and the
     /// committed offset of the file.
     fn kept(&self) -> (Vec<u64>, u64) {
         let state = fs::read_to_string(self.state_file()).unwrap();
         let state: Value = serde_json::from_str(&state).unwrap();
-        let anchor = agent_run_tracker::identity::PublicAnchor::derive(
-            agent_run_tracker::copilot::COPILOT_SESSION,
-            Self::SESSION,
-        );
-        let offsets = state["pending"][anchor.as_str()]
+        let offsets = state["pending"][self.anchor()]
             .as_array()
             .map(|kept| {
                 kept.iter()
@@ -3461,6 +3464,271 @@ fn copilot_watcher_follows_a_session_that_stays_in_a_renamed_file() {
         "{warnings}"
     );
     assert_eq!(watched.requests().join(" "), "a b c d e f x y z");
+}
+
+/// A copy from before the rename has less than a round has read of the renamed
+/// file. While that is away, the copy does not take its place.
+#[test]
+fn copilot_watcher_does_not_go_back_to_a_shorter_copy_of_a_renamed_file() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let done = |trace: &str| [chat(trace), agent(trace)].concat();
+    let content = json!({"gen_ai.input.messages": "private"});
+    let content = Watched::span("p", "chat", "chat", content);
+    for refused in [false, true] {
+        let watched = Watched::new(&format!("watch-renamed-backup-{refused}"));
+        fs::write(&watched.source, done("a")).unwrap();
+        watched.poll();
+        let backup = watched.source.with_file_name("otel.backup.jsonl");
+        fs::copy(&watched.source, backup).unwrap();
+        watched.rotate(watched.archive(1), &done("z"));
+        append(&watched.archive(1), &chat("b"));
+        assert_eq!(watched.warnings(), "");
+        let (kept, whole) = (watched.kept().0, fs::read(watched.archive(1)).unwrap());
+        assert_eq!(kept, [done("a").len() as u64]);
+        if refused {
+            // It can only be read up to here again when it is corrected.
+            append(&watched.archive(1), &content);
+            assert!(watched.warnings().contains("(rotated_file_refused)"));
+        }
+
+        fs::rename(watched.archive(1), watched.hidden(1)).unwrap();
+        for _ in 0..2 {
+            assert!(watched.warnings().contains("(rotated_file_ambiguous)"));
+            assert_eq!(watched.requests().join(" "), "a z");
+            assert_eq!(
+                watched.kept().0.len(),
+                2,
+                "the archive and the current file"
+            );
+        }
+        fs::write(watched.hidden(1), whole).unwrap();
+        watched.restore(1);
+        append(&watched.archive(1), &agent("b"));
+        for _ in 0..2 {
+            assert_eq!(watched.warnings(), "");
+            assert_eq!(watched.requests().join(" "), "a b z");
+            assert_eq!(watched.kept().0, Vec::<u64>::new());
+        }
+    }
+}
+
+/// What a round has read of a renamed file can have to be corrected as well: a
+/// session does not mind the lines of others until it has new ones of its own.
+#[test]
+fn copilot_watcher_reads_a_renamed_file_that_was_corrected_to_less() {
+    let of = |session: &str, trace: &str| {
+        let text = [Watched::chat(trace), Watched::agent(trace)].concat();
+        text.replace(Watched::SESSION, session)
+    };
+    let content = json!({"gen_ai.input.messages": "private".repeat(500)});
+    let content = Watched::span("p", "chat", "chat", content).replace(Watched::SESSION, "two");
+    let watched = Watched::new("watch-renamed-corrected");
+    let round = |code: &str| {
+        let out = watched.hook("one");
+        assert!(out.status.success(), "{out:?}");
+        let warnings = String::from_utf8(out.stderr).unwrap();
+        assert!(warnings.contains(code) && code.is_empty() == warnings.is_empty());
+    };
+    fs::write(&watched.source, of("one", "a")).unwrap();
+    round("");
+    fs::rename(&watched.source, watched.archive(1)).unwrap();
+    append(&watched.archive(1), &content);
+    round("");
+    append(&watched.archive(1), &of("one", "b"));
+    round("(rotated_file_refused)");
+    fs::write(watched.archive(1), of("one", "a") + &of("one", "b")).unwrap();
+    round("");
+    assert_eq!(watched.requests().join(" "), "a b");
+}
+
+/// A process can end in the middle of a line. The file does not change after
+/// that, so no round reads it again.
+#[test]
+fn copilot_watcher_does_not_read_an_unchanged_renamed_file_again() {
+    let done = |trace: &str| [Watched::chat(trace), Watched::agent(trace)].concat();
+    let line = done("b");
+    // Whether the session goes on in the new file, or another one is there, and
+    // whether a request waits for its root, which is the unfinished line.
+    let root = line.len() - 40;
+    for (session, at) in [(Watched::SESSION, 40), ("two", 40), ("two", root)] {
+        let (start, end) = line.split_at(at);
+        let watched = Watched::new(&format!("watch-renamed-unchanged-{session}-{at}"));
+        fs::write(&watched.source, done("a")).unwrap();
+        watched.poll();
+        append(&watched.source, start);
+        fs::rename(&watched.source, watched.archive(1)).unwrap();
+        fs::write(
+            &watched.source,
+            done("z").replace(Watched::SESSION, session),
+        )
+        .unwrap();
+        watched.poll();
+
+        // The state holds the length of the file, not only of its whole lines.
+        let whole = fs::read(watched.archive(1)).unwrap();
+        let state = fs::read_to_string(watched.state_file()).unwrap();
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let seen = &state["archives"][watched.anchor()][0];
+        let lengths = [&seen["copies"][0][0], &seen["searched"][0][0]];
+        assert!(lengths.contains(&&json!(whole.len())), "{session}: {state}");
+
+        // A round that reads the file finds that no import takes it.
+        let modified = fs::metadata(watched.archive(1))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let first = whole.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let other = [
+            &whole[..first],
+            &b"]".repeat(whole.len() - first - 1),
+            b"\n",
+        ]
+        .concat();
+        let replace = |bytes: &[u8]| {
+            fs::write(watched.archive(1), bytes).unwrap();
+            let file = fs::File::options().write(true).open(watched.archive(1));
+            file.unwrap().set_modified(modified).unwrap();
+        };
+        replace(&other);
+        for _ in 0..2 {
+            assert_eq!(watched.warnings(), "", "{session}");
+        }
+        replace(&whole);
+        assert_eq!(watched.requests().join(" "), "a z");
+        append(&watched.archive(1), end);
+        for _ in 0..2 {
+            assert_eq!(watched.warnings(), "", "{session}");
+            assert_eq!(watched.requests().join(" "), "a b z", "{session}");
+        }
+    }
+}
+
+/// A file that comes back as it was can complete what a session waits for, also
+/// when the current file is of another session.
+#[test]
+fn copilot_watcher_goes_on_with_a_session_when_its_file_is_back() {
+    let (agent, chat) = (Watched::agent, Watched::chat);
+    let named = |session: &str, text: String| text.replace(Watched::SESSION, session);
+    let of = |session: &str, trace: &str| named(session, chat(trace) + &agent(trace));
+    let next = |watched: &Watched, number: usize, text: String| {
+        fs::rename(&watched.source, watched.archive(number)).unwrap();
+        fs::write(&watched.source, text).unwrap();
+        watched.poll();
+    };
+    // Only the session of the current file reports that it waits. Nothing has
+    // changed for the other one.
+    let waits_once = |watched: &Watched| {
+        let warnings = watched.warnings();
+        let waits = warnings.matches("(pending_recovery_unavailable)").count();
+        assert_eq!(waits, 1, "{warnings}");
+    };
+
+    // The request is in the first file, and its root in the second one.
+    let watched = Watched::new("watch-back-request");
+    fs::write(&watched.source, named("one", chat("a"))).unwrap();
+    watched.poll();
+    next(&watched, 1, of("one", "p"));
+    fs::rename(watched.archive(1), watched.hidden(1)).unwrap();
+    append(&watched.source, &named("one", agent("a")));
+    watched.poll();
+    next(&watched, 2, of("two", "x"));
+    waits_once(&watched);
+    assert_eq!(watched.requests().join(" "), "p x");
+    watched.restore(1);
+    for _ in 0..2 {
+        assert_eq!(watched.warnings(), "");
+        assert_eq!(watched.requests().join(" "), "a p x");
+    }
+
+    // The file only shows that the request of a tool is nowhere. It does not
+    // name the session.
+    let watched = Watched::new("watch-back-tool");
+    fs::write(&watched.source, of("three", "k")).unwrap();
+    watched.poll();
+    fs::rename(&watched.source, watched.hidden(1)).unwrap();
+    let tool = [Watched::linked_tool("t", &["span_id"]), agent("t")].concat();
+    fs::write(&watched.source, named("one", tool) + &of("one", "p")).unwrap();
+    watched.poll();
+    next(&watched, 2, of("two", "x"));
+    waits_once(&watched);
+    assert_eq!(watched.links(), []);
+    watched.restore(1);
+    for _ in 0..2 {
+        assert_eq!(watched.warnings(), "");
+        assert_eq!(watched.links(), [("tool-t".to_owned(), None)]);
+    }
+    assert_eq!(watched.requests().join(" "), "k p x");
+}
+
+/// The renamed file of a session can become unusable while the current file is of
+/// another one. The next round of the session does not take the file as read.
+#[test]
+fn copilot_watcher_does_not_skip_an_unusable_renamed_file_of_another_session() {
+    let of = |session: &str, trace: &str| {
+        let text = [Watched::chat(trace), Watched::agent(trace)].concat();
+        text.replace(Watched::SESSION, session)
+    };
+    for (name, unusable) in [("json", &b"{]\n"[..]), ("text", b"{\"a\":\"\xc3\"}\n")] {
+        let watched = Watched::new(&format!("watch-renamed-unusable-{name}"));
+        let hook = |session: &str| {
+            let out = watched.hook(session);
+            assert!(out.status.success(), "{session}: {out:?}");
+            String::from_utf8(out.stderr).unwrap()
+        };
+        fs::write(&watched.source, of("one", "a")).unwrap();
+        watched.poll();
+        fs::rename(&watched.source, watched.archive(1)).unwrap();
+        fs::write(&watched.source, of("two", "x")).unwrap();
+        // Each session has had a round after the rename.
+        assert_eq!([hook("one"), hook("two")], ["", ""]);
+
+        let text = [
+            of("one", "a").as_bytes(),
+            unusable,
+            of("one", "b").as_bytes(),
+        ]
+        .concat();
+        fs::write(watched.archive(1), text).unwrap();
+        // The session of the current file has read the renamed one as well.
+        let refused = |warnings: String| warnings.matches("(rotated_file_refused)").count();
+        for round in [
+            watched.warnings(),
+            watched.warnings(),
+            hook("one"),
+            watched.warnings(),
+        ] {
+            assert_eq!(refused(round), 1, "{name}");
+        }
+        assert_eq!(watched.requests().join(" "), "a x");
+
+        fs::write(watched.archive(1), of("one", "a") + &of("one", "b")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(watched.warnings(), "", "{name}");
+            assert_eq!(watched.requests().join(" "), "a b x");
+        }
+    }
+}
+
+/// The state belongs to the file that a link names, also while that is missing.
+#[cfg(unix)]
+#[test]
+fn copilot_watcher_follows_a_link_to_a_renamed_file() {
+    let done = |trace: &str| [Watched::chat(trace), Watched::agent(trace)].concat();
+    let mut watched = Watched::new("watch-renamed-link");
+    let file = watched.source.clone();
+    fs::write(&file, done("a")).unwrap();
+    let (link, second) = (watched.root.join("link"), watched.root.join("second"));
+    std::os::unix::fs::symlink("otel/otel.jsonl", &second).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    watched.source = link;
+    watched.poll();
+    let archive = file.with_file_name("otel.1.jsonl");
+    fs::rename(&file, &archive).unwrap();
+    append(&archive, &done("b"));
+    for _ in 0..2 {
+        assert_eq!(watched.warnings(), "");
+        assert_eq!(watched.requests().join(" "), "a b");
+    }
 }
 
 /// Between the rename and the next process there is no file. Only a file that

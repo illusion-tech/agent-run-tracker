@@ -88,11 +88,12 @@ are described on their GitHub Release pages.
   were replaced last, also when only half a line at its end was completed.
   Without `--hook`, it does so for every session that had a round for the Run
   before, not only for the one that the current file names, and prints one
-  result for each. While no file had the watched name, every round failed, and a
-  watcher without `--once` stopped with exit code `1`. It now reads the renamed
-  file and waits for the new one. **Impact:** once a round has read the file, a
-  missing file and one that names no session yet are no errors any more, so a
-  round that used to fail with `copilot_missing_chat` succeeds.
+  result for each. A session that waits for such a file goes on when that is
+  back or was corrected. While no file had the watched name, every round failed,
+  and a watcher without `--once` stopped with exit code `1`. It now reads the
+  renamed file and waits for the new one. **Impact:** once a round has read the
+  file, a missing file and one that names no session yet are no errors any more,
+  so a round that used to fail with `copilot_missing_chat` succeeds.
   `copilot_hook_session_mismatch` and `copilot_hook_no_calls` no longer occur
   for a session that a round has accepted. Published records do not change.
   Requests that an earlier version lost can be added as described above.
