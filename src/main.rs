@@ -3730,6 +3730,11 @@ fn watch_copilot_otel(
         // added in between.
         let copies = LazyCell::new(|| rotated_copies(&canonical));
         let copies = |generation: &str| copies.get(generation).map_or(&[][..], Vec::as_slice);
+        let sound_part = |text: &str, bytes: u64| {
+            watch::sound_part(text, bytes, |part| {
+                takes(part, None, &session_id, &target.id, |id| published.get(id)).is_ok()
+            })
+        };
         let unread = state.unread(&anchor).into_iter();
         let unread =
             unread.filter(|file| !file.again || file.has_grown(copies(&file.entry.generation)));
@@ -3742,10 +3747,10 @@ fn watch_copilot_otel(
         {
             let found = copies(&entry.generation).to_vec();
             state.found_archive(&anchor, &entry.generation, found);
-            let wait = match rotated_source(&canonical, &entry) {
+            let before = state.archive_read(&anchor, &entry.generation);
+            let refused = match rotated_source(&canonical, &entry) {
                 Archive::Found(archive) => {
                     let bytes = archive.len() as u64;
-                    let before = state.archive_read(&anchor, &entry.generation);
                     if before.is_none_or(|before| before < bytes) {
                         // What was added can need a line that was done before
                         // it, such as the root of a late subagent.
@@ -3755,12 +3760,9 @@ fn watch_copilot_otel(
                     // A file in which no round found an unfinished unit is of
                     // use only for lines that the session has not read.
                     let from = (entry.reason == Reason::Unproven).then_some(read);
-                    let taken = takes(text, from, &session_id, &target.id, |id| published.get(id));
-                    if taken.is_ok() {
-                        state.read_archive(&anchor, &entry.generation, Some(bytes));
-                    }
-                    match taken {
+                    match takes(text, from, &session_id, &target.id, |id| published.get(id)) {
                         Ok(true) => {
+                            state.read_archive(&anchor, &entry.generation, Some(bytes));
                             let start = merged.len() as u64;
                             merged.push_str(text);
                             older.push((entry, Some(start..merged.len() as u64)));
@@ -3769,37 +3771,34 @@ fn watch_copilot_otel(
                             }
                             continue;
                         }
-                        Ok(false) => continue,
-                        // It must not stop the import of the others. But it can
-                        // hold what they need, and it can be corrected, which
-                        // changes its length.
-                        Err(reason) => {
-                            (entry.offset, entry.bytes) = (0, 0);
-                            // The part that was read before can be sound. Then
-                            // the corrected file has it too.
-                            let part = before.and_then(|before| archive.get(..before as usize));
-                            let is_sound = part.is_some_and(|part| {
-                                takes(part, None, &session_id, &target.id, |id| published.get(id))
-                                    .is_ok()
-                            });
-                            if !is_sound {
-                                state.read_archive(&anchor, &entry.generation, None);
-                            }
-                            Wait::Refused(reason)
+                        Ok(false) => {
+                            let read = Some(sound_part(&archive, bytes));
+                            state.read_archive(&anchor, &entry.generation, read);
+                            continue;
                         }
+                        Err(reason) => Ok((archive, reason)),
                     }
                 }
-                Archive::NotText => {
-                    (entry.offset, entry.bytes) = (0, 0);
-                    state.read_archive(&anchor, &entry.generation, None);
-                    Wait::Refused(NOT_TEXT.into())
-                }
+                Archive::NotText(part) => Ok((part, NOT_TEXT.into())),
                 Archive::Missing => {
                     // Its files can be there and out of reach.
                     state.found_archive(&anchor, &entry.generation, Vec::new());
-                    Wait::Missing
+                    Err(Wait::Missing)
                 }
-                Archive::Ambiguous => Wait::Ambiguous,
+                Archive::Ambiguous => Err(Wait::Ambiguous),
+            };
+            // A refused file must not stop the import of the others. But it can
+            // hold what they need, and it can be corrected. It then still has the
+            // sound part of what was read, unlike a copy from before that.
+            let wait = match refused {
+                Ok((text, reason)) => {
+                    let sound = sound_part(&text, entry.bytes);
+                    (entry.offset, entry.bytes) = (0, sound);
+                    let read = before.map(|before| before.min(sound));
+                    state.read_archive(&anchor, &entry.generation, read);
+                    Wait::Refused(reason)
+                }
+                Err(wait) => wait,
             };
             waiting.insert((entry.generation.clone(), wait));
             older.push((entry, None));
@@ -3921,7 +3920,10 @@ fn watch_copilot_otel(
                 .unwrap_or(bytes.len() as u64);
         }
         if let Some(generation) = generation {
-            let bytes = bytes.len() as u64;
+            let mut bytes = bytes.len() as u64;
+            if current_parsed.diagnostics.content_attributes > 0 {
+                bytes = sound_part(&raw, bytes);
+            }
             state.read.insert(anchor, ReadTo { generation, bytes });
         }
         if hook_session.is_none() && !is_other {
@@ -4032,10 +4034,14 @@ fn takes<'r>(
 /// read, or one that the session waits for is there again or was corrected. The
 /// latter need not name the session, because its part can be in another file.
 ///
-/// A change that is of no use for a session is recorded, so that the files are
-/// not searched again before the next one. A file that cannot be used is left to
-/// the next round of the session, which reports it. So does the session of the
-/// current file, whose rounds read all of these files as well.
+/// The files that a session waits for can be of use only together. So when one of
+/// them has changed, all are searched. If they are of no use, what was found of
+/// each is recorded, so that they are not searched again before the next change.
+/// A file that is away is one of them: its return is a change, also as it was.
+///
+/// A file that cannot be used is left to the next round of the session, which
+/// reports it. So does the session of the current file, whose rounds read all of
+/// these files as well.
 fn changed_sessions(
     state: &mut watch::WatchState,
     canonical: &Path,
@@ -4046,10 +4052,11 @@ fn changed_sessions(
         let copies = copies.get(&file.entry.generation);
         copies.map_or(&[][..], Vec::as_slice)
     };
-    let is_new = |file: &Unread| file.has_changed(copies(file)) && file.searched != copies(file);
+    let has_changed = |file: &Unread| file.has_changed(copies(file));
+    let is_new = |file: &Unread| !copies(file).is_empty() && file.last_found() != copies(file);
     let search = |entry: &PendingEvidence| match rotated_source(canonical, entry) {
         Archive::Found(text) => Some(copilot_otel::parse(&text).ok()),
-        Archive::NotText | Archive::Ambiguous => Some(None),
+        Archive::NotText(_) | Archive::Ambiguous => Some(None),
         // It can be within reach again without a change.
         Archive::Missing => None,
     };
@@ -4062,8 +4069,8 @@ fn changed_sessions(
             continue;
         };
         let mut files = state.held(&key);
-        if !files.iter().any(is_new) {
-            files.clear();
+        if !(files.iter().any(has_changed) && files.iter().any(is_new)) {
+            files.retain(|file| copies(file).is_empty());
         }
         let unread = state.unread(&key).into_iter();
         files.extend(unread.filter(|file| is_new(file) && file.has_grown(copies(file))));
@@ -4072,10 +4079,15 @@ fn changed_sessions(
         for file in &files {
             // Another session can have read more of the file.
             let place = (file.entry.generation.clone(), file.entry.bytes);
-            let Some(parsed) = parsed.entry(place).or_insert_with(|| search(&file.entry)) else {
+            let parsed = match copies(file) {
+                [] => &None,
+                _ => parsed.entry(place).or_insert_with(|| search(&file.entry)),
+            };
+            let Some(parsed) = parsed else {
+                searched.push((file, &[][..]));
                 continue;
             };
-            searched.push(file);
+            searched.push((file, copies(file)));
             let named = parsed.iter().flat_map(|parsed| {
                 let named = parsed.source_sessions().into_iter();
                 named.filter(|session| parsed.contains_session_from(session, file.read))
@@ -4085,9 +4097,9 @@ fn changed_sessions(
             );
         }
         if found.is_empty() {
-            for file in searched {
-                let copies = copies(file).to_vec();
-                state.searched_archive(&key, &file.entry.generation, copies);
+            searched.retain(|(file, copies)| file.last_found() != *copies);
+            for (file, copies) in searched {
+                state.searched_archive(&key, &file.entry.generation, copies.to_vec());
             }
         }
         sessions.extend(found);
