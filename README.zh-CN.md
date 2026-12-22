@@ -77,14 +77,17 @@ cargo install agent-run-tracker --version 0.10.0 --locked
 
 ## 试用示例
 
-上面的报告可以在你的电脑上重新生成。ART 的运行记录公开在 [laneflow-agent-runs][runs] 数据仓中，克隆后直接查询：
+上面的报告可以在你的电脑上重新生成。ART 的运行记录公开在 [laneflow-agent-runs][runs] 数据仓中。克隆后切换到生成上面报告的那个提交，再查询：
 
 ```sh
-git clone --depth 1 https://github.com/illusion-tech/laneflow-agent-runs.git
+git clone https://github.com/illusion-tech/laneflow-agent-runs.git
+git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222
 art --lang zh-CN --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-这个仓库使用 SHA-256 格式，旧版 Git 无法克隆，可以改为在 GitHub 上下载 ZIP。克隆之后，生成报告不需要联网，也不会读取你的日志。价格表更新后，费用可能与上面略有不同。
+数据固定在这个提交，价格表随 `art 0.10.0` 固定，所以数字应与上面完全一致。要看最新记录，运行 `git -C laneflow-agent-runs switch main`。
+
+这个仓库使用 SHA-256 格式，旧版 Git 无法克隆。可以改为下载[同一提交的 ZIP][snapshot]，解压后把 `--data-repo` 的值换成解压出的目录 `laneflow-agent-runs-3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222`。准备好数据后，生成报告不需要联网，也不会读取你的日志。
 
 把命令中的 `report task` 换成下面的查询，可以继续看：
 
@@ -154,7 +157,7 @@ art init --data-repo /path/to/agent-runs --repo widget
    art ingest claude-code --file /path/to/session.jsonl --finalize
    ```
 
-5. 结束 Run，查看报告：
+5. 每个文件的导入结果都显示“待处理请求”和“待处理工具”为 0 时，结束 Run，查看报告：
 
    ```sh
    art run end --status succeeded
@@ -166,7 +169,8 @@ art init --data-repo /path/to/agent-runs --repo widget
 - **用了子代理或压缩过上下文**：这些日志在单独的文件里，需要[逐个导入][claude]。
 - **一个会话做了几件事**：导入时要[限定时间范围][claude]，以免把别的工作算进来。
 - **报告显示 `partial`**：ART 还不能证明日志包含了全部请求，此时的用量是下限。`art report doctor` 会列出原因。
-- **日志有缺失，或者没有导入**：结束时加上 `--completeness partial --gap-reason missing_usage`，不要使用默认的“完整”。
+- **还有待处理的请求或工具**：用了 `--finalize` 也可能出现，例如压缩上下文的调用没有留下完成记录。日志补齐后按同样的选项重新导入；补不齐时，用 `art run end --status succeeded --completeness partial --gap-reason missing_response_records` 结束。
+- **没有导入日志，或者日志里没有用量**：如果没有待处理项，用 `--completeness partial --gap-reason missing_usage` 结束，不要使用默认的 `complete`。其他情况见[结束 Run 的选项][finish]。
 - **Run 没有正常结束**：见[启动与恢复][recovery]。
 
 也可以安装 [Agent Skill][skill]，让编程助手按同样的流程记录。
@@ -201,7 +205,7 @@ art registry lookup --harness "Codex"
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/zh-CN/data-flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/zh-CN/data-flow-light.svg">
-  <img src="docs/images/zh-CN/data-flow-light.svg" alt="本地日志经筛选和脱敏后形成 JSONL 运行记录。可在本地生成报告，发布记录需另行授权。">
+  <img src="docs/images/zh-CN/data-flow-light.svg" alt="本地日志、ART 的筛选与脱敏、JSONL 运行记录和本地报告都在你的电脑上。保留 Token 数、模型、工具名称、时间和状态；不写入提示词、回复正文、工具参数和本机路径。只有运行 art publish 时，记录才会推送到共享数据仓。">
 </picture>
 
 事件结构和脱敏规则由 [LaneFlow 遥测契约][contract]定义。
@@ -229,6 +233,8 @@ art registry lookup --harness "Codex"
 
 [issue135]: https://github.com/illusion-tech/agent-run-tracker/issues/135
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
+[snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
+[finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
 [release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.10.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md

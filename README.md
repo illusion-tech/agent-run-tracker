@@ -97,17 +97,23 @@ ART is ready when `art --version` prints a line that starts with `art 0.10.0`.
 
 You can generate the report above on your own computer. The records of ART's
 development are public in the [laneflow-agent-runs][runs] data repository. Clone
-it and run the query:
+it, switch to the commit that the report comes from, and run the query:
 
 ```sh
-git clone --depth 1 https://github.com/illusion-tech/laneflow-agent-runs.git
+git clone https://github.com/illusion-tech/laneflow-agent-runs.git
+git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222
 art --lang en --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
+This commit fixes the data and `art 0.10.0` fixes the price list, so your numbers
+should match the report exactly. For the latest records, run
+`git -C laneflow-agent-runs switch main`.
+
 The repository uses the SHA-256 object format, which old versions of Git cannot
-clone; download the ZIP from GitHub instead. After that, the report needs no
-network and reads none of your logs. The cost may differ slightly once the price
-list is updated.
+clone. You can download the [same commit as a ZIP][snapshot] instead and pass the
+extracted directory, `laneflow-agent-runs-3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222`,
+as `--data-repo`. Once you have the data, the report needs no network and reads
+none of your logs.
 
 Replace `report task` in the command to see more:
 
@@ -190,7 +196,8 @@ one active Run, so use a separate worktree for parallel work.
    art ingest claude-code --file /path/to/session.jsonl --finalize
    ```
 
-5. End the Run and read the report:
+5. When the import of every file shows 0 pending requests and 0 pending tools,
+   end the Run and read the report:
 
    ```sh
    art run end --status succeeded
@@ -205,9 +212,14 @@ Common cases:
   import to leave out the other work.
 - **The report says `partial`.** ART cannot yet prove that the log holds every
   request, so the usage is a lower bound. `art report doctor` lists the reasons.
-- **The log is incomplete, or you did not import one.** End the Run with
-  `--completeness partial --gap-reason missing_usage`; the default is
-  `complete`.
+- **Requests or tools are still pending.** This can happen even with
+  `--finalize`, for example when a call that compacted the context left no
+  completion record. Once the log has the missing records, import it again with
+  the same options. If they never arrive, end the Run with
+  `art run end --status succeeded --completeness partial --gap-reason missing_response_records`.
+- **You imported no log, or the log holds no usage.** If nothing is pending, end
+  the Run with `--completeness partial --gap-reason missing_usage` instead of the
+  default `complete`. For other cases, see [how to end a Run][finish].
 - **A Run was left open.** See [startup and recovery][recovery].
 
 With the [Agent Skill][skill], your coding agent can follow the same steps
@@ -249,7 +261,7 @@ art registry lookup --harness "Codex"
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/data-flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/en/data-flow-light.svg">
-  <img src="docs/images/en/data-flow-light.svg" alt="Selected records from local logs pass through redaction into Run JSONL. Reports use these records locally. Publishing them is a separate step that requires permission.">
+  <img src="docs/images/en/data-flow-light.svg" alt="Local logs, the selection and redaction by ART, the JSONL run records and the local report all stay on your computer. ART keeps token counts, models, tool names, times and statuses, and stores no prompts, replies, tool arguments or local paths. Records reach the shared data repository only when you run art publish.">
 </picture>
 
 The [LaneFlow telemetry contract][contract] defines the event schema and the
@@ -281,6 +293,8 @@ credentials out of it.
 
 [issue135]: https://github.com/illusion-tech/agent-run-tracker/issues/135
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
+[snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
+[finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
 [release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.10.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md

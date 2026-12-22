@@ -1,28 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 276" width="640" height="276" role="img" xml:lang="en" aria-labelledby="title desc">
-  <title id="title">Local reporting and optional publication</title>
-  <desc id="desc">Select authorized parts of local logs and redact the records. ART reads the resulting Run JSONL for local reports. Publishing validated records is a separate action that needs permission.</desc>
-  <rect width="640" height="276" rx="14" fill="#14232c" stroke="#38515f" stroke-width="2"/>
-  <g fill="none" stroke="#76e2ce" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
-    <path d="M164 61h37m-8-7 8 7-8 7M420 61h37m-8-7 8 7-8 7"/>
-    <path d="M545 95v15q0 14-14 14H167q-14 0-14 14v29m-7-8 7 8 7-8"/>
-    <path d="M472 124v43" stroke="#ffcd7e" stroke-dasharray="5 6"/>
-    <path d="m465 159 7 8 7-8" stroke="#ffcd7e"/>
-    <circle cx="472" cy="124" r="4.5" fill="#ffcd7e" stroke="#14232c"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 418" width="760" height="418" role="img" xml:lang="en" aria-labelledby="title desc">
+  <title id="title">What stays on your computer and what you can publish</title>
+  <desc id="desc">On your computer, ART selects and redacts local logs and writes run records as JSONL files, which local reports read. It keeps token counts, models, tool names, times and statuses, and stores no prompts, replies, tool arguments or local paths. Records reach a shared data repository only when you run art publish.</desc>
+  <rect x="1" y="1" width="758" height="416" rx="14" fill="#14232c" stroke="#38515f" stroke-width="2"/>
+
+  <!-- Areas: the computer and the remote -->
+  <rect x="20" y="20" width="720" height="250" rx="12" fill="#182c35" stroke="#76e2ce" stroke-width="1.5"/>
+  <rect x="20" y="302" width="720" height="96" rx="12" fill="#2c2b26" stroke="#ffcd7e" stroke-width="1.5" stroke-dasharray="6 5"/>
+
+  <!-- Cards -->
+  <g fill="#1d313c" stroke="#47606e" stroke-width="1.2">
+    <rect x="36" y="62" width="154" height="62" rx="8"/>
+    <rect x="392" y="62" width="154" height="62" rx="8"/>
+    <rect x="570" y="62" width="154" height="62" rx="8"/>
+    <rect x="392" y="328" width="332" height="58" rx="8" stroke="#ffcd7e"/>
+    <path d="M44 148h239l8-8 8 8h127a8 8 0 0 1 8 8v90a8 8 0 0 1-8 8H44a8 8 0 0 1-8-8v-90a8 8 0 0 1 8-8Z"/>
   </g>
-  <g font-family="Arial,Helvetica,sans-serif" text-anchor="middle" font-size="23" fill="#f5fafc">
-    <g stroke="#47606e" stroke-width="1.5" fill="#1d313c">
-      <rect x="20" y="28" width="144" height="67" rx="8"/>
-      <rect x="211" y="28" width="209" height="67" rx="8"/>
-      <rect x="468" y="28" width="152" height="67" rx="8"/>
+  <rect x="214" y="62" width="154" height="62" rx="8" fill="#76e2ce"/>
+  <path d="M235 162v78" stroke="#48616e"/>
+
+  <!-- Icon tiles -->
+  <g fill="#1f4a49">
+    <rect x="46" y="77" width="32" height="32" rx="7"/>
+    <rect x="402" y="77" width="32" height="32" rx="7"/>
+    <rect x="580" y="77" width="32" height="32" rx="7"/>
+  </g>
+  <rect x="224" y="77" width="32" height="32" rx="7" fill="#10232d" fill-opacity=".18"/>
+  <rect x="402" y="341" width="32" height="32" rx="7" fill="#2c2b26"/>
+
+  <!-- Icons, drawn on a 20 unit grid -->
+  <g fill="none" stroke="#76e2ce" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path transform="translate(36 32)" d="M3.5 3.5h13v9h-13zM1.5 16h17"/>
+    <path transform="translate(52 83)" d="m4 5.5 4.5 4.5L4 14.5M10.5 14.5H16"/>
+    <path transform="translate(408 83)" d="M4.5 2.5h7.5l3.5 3.5v11.5h-11zM7.5 9.5h5M7.5 13h5"/>
+    <path transform="translate(586 83)" d="M3 17h14M5.5 13.5v-3M10 13.5v-9M14.5 13.5v-6"/>
+    <path transform="translate(230 83)" d="M10 2.5 16 4.5v5c0 4-2.5 6.700-6 8-3.5-1.300-6-4-6-8v-5zM7.300 10l2 2 3.5-4" stroke="#10232d"/>
+    <g stroke="#ffcd7e">
+      <path transform="translate(36 340)" d="M6 15.5a4 4 0 0 1-.4-8 5 5 0 0 1 9.5 1.100 3.5 3.5 0 0 1-.6 6.900z"/>
+      <path transform="translate(408 347)" d="M3.5 5c0-1.5 3-2.5 6.5-2.5s6.5 1 6.5 2.5-3 2.5-6.5 2.5S3.5 6.5 3.5 5zM3.5 5v10c0 1.5 3 2.5 6.5 2.5s6.5-1 6.5-2.5V5M3.5 10c0 1.5 3 2.5 6.5 2.5s6.5-1 6.5-2.5"/>
     </g>
-    <text x="92" y="69">Local logs</text>
-    <text x="315" y="69">Select &amp; redact</text>
-    <text x="544" y="69">Run JSONL</text>
-    <rect x="20" y="178" width="266" height="75" rx="8" fill="#1a393d" stroke="#76e2ce" stroke-width="1.7"/>
-    <path d="M48 228v-14m9 14v-24m9 24v-19" stroke="#76e2ce" stroke-width="4" stroke-linecap="round"/>
-    <text x="175" y="224" font-size="25" font-weight="bold" fill="#90efd9">Local report</text>
-    <rect x="324" y="178" width="296" height="75" rx="8" fill="#302e2a" stroke="#ffcd7e" stroke-width="1.7" stroke-dasharray="6 5"/>
-    <text x="472" y="209" font-weight="bold" fill="#ffcd7e">Publish (optional)</text>
-    <text x="472" y="237" font-size="23" fill="#ffe0aa">Requires permission</text>
+  </g>
+
+  <!-- Kept and not stored -->
+  <circle cx="60" cy="174" r="9" fill="#76e2ce"/>
+  <path d="m56 174.2 2.800 2.800 5.200-5.600" fill="none" stroke="#10232d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="259" cy="174" r="9" fill="#ffcd7e"/>
+  <path d="m256 171 6 6m0-6-6 6" fill="none" stroke="#10232d" stroke-width="1.8" stroke-linecap="round"/>
+
+  <!-- Flow -->
+  <g fill="none" stroke="#76e2ce" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M195 93h14m-5-5 5 5-5 5M373 93h14m-5-5 5 5-5 5M551 93h14m-5-5 5 5-5 5"/>
+    <path d="M469 130v191m-6-6 6 6 6-6" stroke="#ffcd7e"/>
+  </g>
+  <rect x="486" y="164" width="122" height="28" rx="6" fill="#2c2b26" stroke="#ffcd7e" stroke-width="1.2"/>
+
+  <g font-family="Arial,'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" fill="#f5fafc" font-size="13">
+    <g font-size="15" font-weight="bold">
+      <text x="64" y="47" fill="#76e2ce">Your computer</text>
+      <text x="88" y="90">Local logs</text>
+      <text x="266" y="90" fill="#10232d">ART</text>
+      <text x="444" y="90">Run records</text>
+      <text x="622" y="90">Local report</text>
+      <text x="76" y="179">Kept</text>
+      <text x="275" y="179">Not stored</text>
+      <text x="64" y="346" fill="#ffcd7e">Remote</text>
+      <text x="444" y="354">Shared data repository</text>
+    </g>
+    <text x="52" y="207">Token counts, models,</text>
+    <text x="52" y="229">tool names, times, status</text>
+    <text x="251" y="207">Prompts, replies,</text>
+    <text x="251" y="229">tool arguments, local paths</text>
+    <g font-size="12.5" fill="#a9c0ca">
+      <text x="88" y="109">never changed</text>
+      <text x="266" y="109" fill="#10232d">select, redact</text>
+      <text x="444" y="109">JSONL files</text>
+      <text x="622" y="109">works offline</text>
+      <text x="486" y="213">No record is uploaded until</text>
+      <text x="486" y="232">you run this command</text>
+      <text x="64" y="366">Publishing is optional</text>
+      <text x="444" y="373">Receives only redacted records</text>
+    </g>
+    <text x="547" y="182.5" text-anchor="middle" font-size="14" font-family="Consolas,Menlo,'DejaVu Sans Mono',monospace" fill="#ffcd7e">art publish</text>
   </g>
 </svg>
