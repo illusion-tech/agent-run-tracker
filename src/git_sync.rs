@@ -19,6 +19,9 @@ use std::process::{Command, Stdio};
 
 use crate::schema::CommitOidMapping;
 
+mod rewrite;
+pub use rewrite::verify_rewrites;
+
 /// 单条 Git 提交的 OID、完整提交消息与稳定 `patch-id`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitCommitInfo {
@@ -348,6 +351,8 @@ pub fn read_git_commits(repo_dir: &Path, rev_range: &str) -> Result<Vec<GitCommi
 fn resolve_rev(repo_dir: &Path, rev: &str) -> Option<String> {
     let out = Command::new("git")
         .current_dir(repo_dir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(["rev-parse", "--verify", "--quiet", rev])
         .output()
         .ok()?;
@@ -404,6 +409,8 @@ pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str
 
     let out = Command::new("git")
         .current_dir(repo_dir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .arg("merge-tree")
         .arg("--write-tree")
         .arg(format!("--merge-base={original_parent}"))

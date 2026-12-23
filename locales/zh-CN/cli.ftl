@@ -52,6 +52,7 @@ sync-preview = 预览
 sync-done = 已同步
 sync-links = { $mode }  新增 { $added } 条，重复 { $duplicates } 条，预览标识 { $preview }
 sync-pr = 已同步 PR #{ $pr }，已映射 { $resolved }/{ $total } 个提交，评审返工 { $rounds } 轮 → { $path }
+sync-pr-rewrites = 变基前的 Run 关联已回填 { $resolved }/{ $total } 条。未解析的关联见 art report doctor。
 sync-pr-replay = 复放取证：{ $attempted } 个提交中 { $matched } 个经变基复放确认为同一变更
 sync-pr-replay-unavailable = { $count } 个提交无法复放取证（{ $reason }），仅按 patch-id 判定，保持未解析
 sync-pr-replay-failed = { $count } 个提交的复放无法完成（Git 执行失败或对象缺失），仅按 patch-id 判定，保持未解析

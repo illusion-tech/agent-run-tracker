@@ -55,7 +55,7 @@ use agent_run_tracker::deferred;
 use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::git_sync::{
     ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported,
-    map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
+    map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay, verify_rewrites,
 };
 use agent_run_tracker::identity::{ArtCliEvent, PublicAnchor, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
@@ -846,6 +846,10 @@ enum SyncCommand {
         pr_range: String,
         #[arg(long)]
         main_range: String,
+        #[arg(long, value_name = "RUN:OLD:...:FINAL")]
+        rewrite: Vec<String>,
+        #[arg(long, value_name = "OLD", requires = "rewrite")]
+        keep_base: Vec<String>,
         #[arg(long)]
         task: Option<String>,
         #[arg(long)]
@@ -4892,6 +4896,8 @@ fn handle_sync(
             git_repo,
             pr_range,
             main_range,
+            rewrite,
+            keep_base,
             task,
             rework_rounds,
             first_review_passed,
@@ -4943,7 +4949,10 @@ fn handle_sync(
                 review_rework_rounds: rework_rounds,
                 first_review_passed,
                 commit_mappings: mappings,
+                commit_rewrites: verify_rewrites(&repo_dir, &pr_commits, &rewrite, &keep_base)?,
             };
+            let links =
+                TelemetryDb::preview_rewrite_links(&repos_dir(&data_repo).join(&repo), &record)?;
             let path = write_pr_sync_file(&data_repo, &repo, &record)?;
             if cli.json {
                 println!(
@@ -4953,6 +4962,7 @@ fn handle_sync(
                         "pr": pr,
                         "review_rework_rounds": rework_rounds,
                         "total_commits": record.commit_mappings.len(),
+                        "run_links": links,
                         "resolved": resolved,
                         "replay": {
                             "supported": replay_supported,
@@ -4978,6 +4988,17 @@ fn handle_sync(
                         path = path.display()
                     )
                 );
+                if let Some(links) = links {
+                    println!(
+                        "{}",
+                        msg!(
+                            cli.lang,
+                            "sync-pr-rewrites",
+                            resolved = links.resolved,
+                            total = links.total
+                        )
+                    );
+                }
                 if replay_unsupported > 0 {
                     println!(
                         "{}",

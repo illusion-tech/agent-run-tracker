@@ -863,6 +863,37 @@ pub struct PrSyncRecord {
     pub review_rework_rounds: Option<u32>,
     pub first_review_passed: Option<bool>,
     pub commit_mappings: Vec<CommitOidMapping>,
+    /// Separately verified Run links. These are not extra PR commits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_rewrites: Vec<CommitRewrite>,
+}
+
+/// One Run's full commit names, in rewrite order, ending at a final PR commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitRewrite {
+    pub run_id: String,
+    pub oids: Vec<String>,
+    /// Sources of replay conflicts verified to retain the new parent's files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_base: Vec<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub unresolved_reason: Option<RewriteFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewriteFailure {
+    RewriteObjectMissing,
+    RewriteInvalidCommit,
+    RewriteMetadataMismatch,
+    RewriteOwnerConflict,
+    RewriteAmbiguous,
+    RewriteReplayUnavailable,
+    RewriteConflict,
+    RewriteTreeMismatch,
+    RewriteTargetUnresolved,
+    RewriteLinkMissing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

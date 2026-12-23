@@ -234,6 +234,7 @@ const PR_SYNC_KEYS: &[&str] = &[
     "review_rework_rounds",
     "first_review_passed",
     "commit_mappings",
+    "commit_rewrites",
 ];
 
 const COMMIT_MAPPING_KEYS: &[&str] = &[
@@ -426,6 +427,16 @@ pub fn check_raw_public_pr_json(raw: &Value) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
     scan_json_value(raw, "", &mut violations);
     check_object_whitelist(raw, "", PR_SYNC_KEYS, &mut violations);
+    if let Some(items) = raw.get("commit_rewrites").and_then(Value::as_array) {
+        for (idx, item) in items.iter().enumerate() {
+            check_object_whitelist(
+                item,
+                &format!("commit_rewrites[{idx}]"),
+                &["run_id", "oids", "kept_base", "unresolved_reason"],
+                &mut violations,
+            );
+        }
+    }
     if let Some(mappings) = raw.get("commit_mappings").and_then(Value::as_array) {
         for (idx, item) in mappings.iter().enumerate() {
             check_object_whitelist(

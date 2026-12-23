@@ -40,6 +40,13 @@ supported range stay unsupported.
 
 ## Published records keep their meaning
 
+PR records without `commit_rewrites` retain the direct and short-OID
+matching rules. An explicit [branch rebase chain](architecture.md#run-links-across-branch-rebases)
+adds evidence to the PR record only. Original Run JSONL stays byte-for-byte
+unchanged. Older readers can miss these resolutions and older validators
+can reject the new PR field. Upgrade readers and validators before publishing
+such records. Use a client that understands the field for subsequent syncs.
+
 Reports can refine coverage without changing a stored reading. For example,
 [Codex CLI counters](sources/codex_cli_jsonl.md#context-compaction) retain
 their observed increments and v1 link bindings, while their Run totals now
