@@ -13,7 +13,7 @@ pub struct RewriteSummary {
     pub resolved: usize,
     pub unresolved: Vec<Failure>,
     #[serde(skip)]
-    pub(crate) verified: Vec<CommitRewrite>,
+    pub(crate) failures: Vec<(CommitRewrite, Failure)>,
 }
 
 impl TelemetryDb {
@@ -179,15 +179,16 @@ pub(super) fn project(
         }
         if let Some((record, summary)) = &mut preview
             && record.pr_number == pr.pr_number
-            && counted.insert((run, original))
         {
-            summary.total += 1;
-            match &outcome {
-                Ok(_) => {
-                    summary.resolved += 1;
-                    summary.verified.push(chain.clone());
+            if let Err(reason) = &outcome {
+                summary.failures.push((chain.clone(), *reason));
+            }
+            if counted.insert((run, original)) {
+                summary.total += 1;
+                match &outcome {
+                    Ok(_) => summary.resolved += 1,
+                    Err(reason) => summary.unresolved.push(*reason),
                 }
-                Err(reason) => summary.unresolved.push(*reason),
             }
         }
         match outcome {

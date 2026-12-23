@@ -167,6 +167,7 @@ arg-sync-pr-main-range = Merged commit range, such as main_before..main_after.
 arg-sync-pr-pr = Pull request number.
 arg-sync-pr-pr-range = Final queued PR commit range, such as base..pr-head.
 arg-sync-pr-rewrite = Verify pre-merge rebases. Give one chain per Run and final commit, using all full commit IDs in order.
+arg-sync-pr-drop-rewrite = Remove one verified chain recorded on this PR by mistake. Supply its Run ID and every full commit ID in order.
 arg-sync-pr-keep-base = Verify that all conflicted files kept the new parent's versions when replaying OLD. Requires --rewrite.
 arg-sync-pr-rework-rounds = Verified review rework rounds. Omit for null. Use 0 only if verified.
 arg-sync-pr-task = Associated work item ID.

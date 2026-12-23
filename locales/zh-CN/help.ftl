@@ -167,6 +167,7 @@ arg-sync-pr-main-range = 合入 main 后的提交范围（例如 main_before..ma
 arg-sync-pr-pr = PR 编号。
 arg-sync-pr-pr-range = 最终入队 PR 分支范围（例如 base..pr-head）。
 arg-sync-pr-rewrite = 验证合入前的变基。每个 Run 对每个最终提交传一条链，按顺序列出所有版本的完整提交号。
+arg-sync-pr-drop-rewrite = 撤销误记在此 PR 的一条已核实链。提供 Run ID 和按顺序排列的全部完整提交号。
 arg-sync-pr-keep-base = 核实重放 OLD 时所有冲突文件都保留了新父提交的版本。需同时传 --rewrite。
 arg-sync-pr-rework-rounds = 已核实的评审返工轮次。省略写入 null，确认无返工时填 0。
 arg-sync-pr-task = 关联的工作项 ID。

@@ -1405,6 +1405,7 @@ write.
 art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>]
             [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]
             [--rewrite <RUN:OLD:...:FINAL>]... [--keep-base <OLD>]...
+            [--drop-rewrite <RUN:OLD:...:FINAL>]...
 ```
 
 `sync pr` maps each commit of the pull request to the commit that landed on
@@ -1452,10 +1453,10 @@ art --json report doctor
 Give one `--rewrite` per Run and final commit. If that Run linked both A
 and B, use one chain A → B → C. Two different chains for that Run and C
 cause `rewrite_merge_chains` before the file is written. To correct a failed
-attempt, supply the complete chain or omit the failed attempt on resync.
+Git check, supply the complete chain or omit the failed attempt on resync.
 
 `resolved` still counts final PR commits. `run_links` is null when the
-record has no chains. Otherwise it counts the verified and total links,
+record has no chains. Otherwise it counts the currently resolved and total links,
 including retained evidence, and lists failure codes. For example,
 `"resolved":2,"total_commits":2` can accompany
 `"run_links":{"resolved":1,"total":2,"unresolved":["rewrite_conflict"]}`.
@@ -1479,15 +1480,25 @@ an unsigned 32-bit integer. Builds up to and including `v0.2.1` defaulted to
 can tell an old default from a confirmed zero. Update readers and validators
 that require an integer before you share records with `null`.
 
-**Repeated sync.** Supply the ranges and all known review facts again.
+**Repeated sync.** Supply the ranges, associated task and known review facts again.
 
 - ART retains verified chains for the same landing. You can omit them or
-  resubmit the same chain without repeating `--keep-base`. If an earlier
-  commit is missing locally, only the identical verified chain can reuse
-  its evidence. A conflicting result or changed landing stops the write
-  with `rewrite_evidence_conflict`. Check the ranges and the chain before
-  retrying. Failed attempts do not reserve a final commit.
-
+  resubmit the same chain without repeating `--keep-base`. If a commit or
+  blob is missing or Git cannot replay a step, only the identical verified
+  chain can reuse its evidence. A conflicting result or changed landing stops
+  the write with `rewrite_evidence_conflict` and a specific reason.
+- A chain with `unresolved_reason: null` in the PR file passed Git verification.
+  A competing PR or missing Run file can still leave it unresolved in
+  `run_links`. Restore the missing data or correct the competing mapping
+  and rebuild the cache. This needs no new Git evidence. Only chains with
+  a stored failure code can be omitted to discard them.
+- **Wrong PR number.** Check the saved chain and ensure the earlier objects
+  are available for verification on the right PR. Resync the mistaken PR
+  with its correct ranges and `--drop-rewrite "$run:$old:$middle:$final"`,
+  listing exactly the versions in that PR file. Repeat the option for each
+  mistaken chain. Then sync the correct PR with `--rewrite`. This removes
+  the selected evidence from the mistaken PR and keeps the original Run
+  links. Never drop a chain to clear a temporary conflict.
 - The existing record must be a readable, writable regular file. ART parses it,
   checks that its repository and PR number match the destination, and checks
   the original bytes again before it replaces the file. Resolve an identity

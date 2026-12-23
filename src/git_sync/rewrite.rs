@@ -9,10 +9,29 @@ use std::path::Path;
 use std::process::Output;
 
 impl CommitRewrite {
+    pub(crate) fn from_spec(spec: &str) -> Result<Self, String> {
+        let (run, path) = spec.split_once(':').ok_or("invalid_rewrite_chain")?;
+        let record = Self {
+            run_id: run.into(),
+            oids: path.split(':').map(full_oid).collect::<Result<_, _>>()?,
+            kept_base: Vec::new(),
+            unresolved_reason: None,
+        };
+        record.check_shape()?;
+        Ok(record)
+    }
+
+    pub(crate) fn same_path(&self, other: &Self) -> bool {
+        self.run_id == other.run_id && self.oids == other.oids
+    }
+
     /// A freshly verified, longer history can fill in missing versions, but
     /// must account for every previously verified name in the same order.
     pub(crate) fn preserves(&self, old: &Self) -> bool {
-        if self.run_id != old.run_id || self.oids.last() != old.oids.last() {
+        if self.unresolved_reason.is_some()
+            || self.run_id != old.run_id
+            || self.oids.last() != old.oids.last()
+        {
             return false;
         }
         if self.oids.len() <= old.oids.len() {
@@ -40,6 +59,10 @@ impl CommitRewrite {
     }
 }
 
+fn full_oid(value: &str) -> Result<String, &'static str> {
+    normalize_full_oid(value).ok_or("rewrite_requires_full_oid")
+}
+
 /// The first OID names a Run link. All intermediate names must be supplied in
 /// the order in which Git replaced them. Only the last is in the PR range.
 pub fn verify_rewrites(
@@ -49,34 +72,26 @@ pub fn verify_rewrites(
     keep_base: &[String],
     verified: &[CommitRewrite],
 ) -> Result<Vec<CommitRewrite>, String> {
-    let full = |value: &str| normalize_full_oid(value).ok_or("rewrite_requires_full_oid");
     let keep = keep_base
         .iter()
-        .map(|s| full(s))
+        .map(|s| full_oid(s))
         .collect::<Result<BTreeSet<_>, _>>()?;
     let mut used = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut targets = BTreeSet::new();
     let mut records = Vec::new();
     for spec in chains {
-        let (run, path) = spec.split_once(':').ok_or("invalid_rewrite_chain")?;
-        let mut record = CommitRewrite {
-            run_id: run.into(),
-            oids: path.split(':').map(full).collect::<Result<_, _>>()?,
-            kept_base: Vec::new(),
-            unresolved_reason: None,
-        };
-        record.check_shape()?;
-        if !seen.insert((run, record.oids.clone())) {
+        let mut record = CommitRewrite::from_spec(spec)?;
+        if !seen.insert((record.run_id.clone(), record.oids.clone())) {
             continue;
         }
         let target = record.oids.last().unwrap();
-        if !targets.insert((run, target.clone())) {
+        if !targets.insert((record.run_id.clone(), target.clone())) {
             return Err("rewrite_merge_chains: supply one --rewrite per Run and final commit, listing all versions in order".into());
         }
         let prior = verified
             .iter()
-            .find(|old| old.run_id == run && old.oids == record.oids);
+            .find(|old| old.unresolved_reason.is_none() && old.same_path(&record));
         let Some(commit) = commits.iter().find(|c| c.oid == *target) else {
             return Err("rewrite_target_outside_pr".into());
         };
@@ -101,8 +116,13 @@ pub fn verify_rewrites(
                 );
                 let kept = match result {
                     // Only the exact, previously verified path can stand in
-                    // for an absent object. Still check the other hops.
-                    Err(Failure::RewriteObjectMissing) if prior.is_some() => retained,
+                    // for an unavailable replay (including absent blobs).
+                    // Still check the other hops and reject contradictions.
+                    Err(Failure::RewriteObjectMissing | Failure::RewriteReplayUnavailable)
+                        if prior.is_some() =>
+                    {
+                        retained
+                    }
                     Ok(kept) => kept,
                     Err(reason) => {
                         record.unresolved_reason = Some(reason);
