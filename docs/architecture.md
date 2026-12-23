@@ -851,6 +851,12 @@ remain. Only the OID of that step enters `kept_base`. Paths and Git stderr
 stay local. Rewrite verification uses local objects only. Ordinary landing
 replay still follows Git's lazy-fetch policy for partial clones.
 
+At a shallow boundary, Git can hide a commit's parents from history
+queries. When Git reports no parents, ART reads the raw commit headers.
+A single parent already in the local object store can be used for replay
+even across that boundary. A missing parent leaves a new chain unverified.
+Roots and merges remain ineligible.
+
 After indexing all PRs and resolving historical abbreviations, the cache
 checks Run ownership and competing claims across the repository. The
 trailer identifies the primary author. A contributing Run can link the
@@ -872,7 +878,7 @@ within the PR being replaced.
 | Diagnostic | Action |
 | --- | --- |
 | `unmapped_commit` | A PR exists for a task on this Run. Verify the final ranges and check whether the branch was rebased. |
-| `rewrite_object_missing` | Restore the missing local objects, including earlier tips. |
+| `rewrite_object_missing` | Restore the missing commit or its parent. A depth-one fetch of an earlier tip may omit its parent. |
 | `rewrite_invalid_commit` | Check for a merge, root, empty change or unchanged parent. |
 | `rewrite_metadata_mismatch` | Check the author, timestamp and complete commit message. |
 | `rewrite_owner_conflict` | Check the Run, linked PR, task and commit trailers. |

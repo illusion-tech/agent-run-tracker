@@ -60,7 +60,8 @@ equal it: a successful command can write unresolved mappings. Check
 unresolved. Never make up a `main_oid` or a review outcome.
 
 If the PR branch was itself rebased, compare the Run's linked OID with the
-final PR. Save earlier tips locally before a force-push. Check
+final PR. Save earlier tips locally before a force-push. If a shallow fetch
+leaves `rewrite_object_missing`, also fetch the tip's parent. Check
 `art sync pr --help` for `--rewrite` first. Supply one chain per Run and
 final commit, including all intermediate full OIDs in order. For a Run
 linked to both earlier versions, pass `--rewrite "$run:$old:$middle:$final"`.

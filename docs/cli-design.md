@@ -1443,6 +1443,10 @@ and all three full OIDs. Use the final PR range, even when the Run linked A.
 The original link must name this PR or the Run must belong to the supplied
 task. Check the history independently before naming a chain.
 
+If you recovered an old tip with `git fetch --depth=1`, its parent may be
+missing. Fetch enough history to include that parent and retry. ART can
+replay a shallow tip when the parent is already present through another ref.
+
 ```sh
 art --json sync pr --pr "$pr" --task "$task" \
   --pr-range "$base..$head" --main-range "$before..$after" \

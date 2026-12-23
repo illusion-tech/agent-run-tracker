@@ -12,7 +12,9 @@ are described on their GitHub Release pages.
   final PR and reports link resolution separately from landed commits. On a
   rebuild, verified versions count once per Run. Resync retains verified
   chains for the same landing during temporary data conflicts and missing
-  Run files. Use `--drop-rewrite` to correct a chain filed on the wrong PR. Keep
+  Run files. A shallow tip with a missing parent reports `rewrite_object_missing`
+  and retains evidence for the same previously verified chain.
+  Use `--drop-rewrite` to correct a chain filed on the wrong PR. Keep
   the original Run files.
   Upgrade validators before sharing PR files with the new optional
   `commit_rewrites` field. See [the sync guide](docs/cli-design.md#merged-pull-requests).
