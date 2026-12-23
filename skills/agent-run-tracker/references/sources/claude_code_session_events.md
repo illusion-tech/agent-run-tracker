@@ -63,10 +63,27 @@ art --json ingest claude-code-events --file "$events" --since-ms "$start"
 | `turn_usage_records` | Usage records, one per turn and model. This source knows no requests: `requests` is `0` and `request_count_known` is `false`. |
 | `range.first_turn_at_ms`, `range.last_turn_at_ms` | Must be the `started_at_ms` of the first and the last ended turn of the listing |
 | `pending_requests`, `pending_tail_only` | The open turn. Nothing else can be pending. |
-| `unmatched_turns` | Must be `0`. Otherwise requests are missing: do not import, and read the pages again, without `kinds`. If it stays, only what these turns state themselves is recorded, mostly for an `unknown` model. This is normal for a session of an older engine, which does not list the messages of a turn: its tool calls are left out as well. |
+| `unmatched_turns` | Must be `0`, except for an older engine ([Unmatched turns](#unmatched-turns)) |
 | `unreconciled_turns` | Turns whose usage is not proven to be their own. Only what the turn states itself is recorded. |
 | `interrupted_turns` | Turns that never ended, as after a restart. Nothing of them is recorded. |
 | `auxiliary_totals` | Usage of models that served no request of the agent, such as the summary of a fetched page. It is left out. |
+
+### Unmatched turns
+
+`unmatched_turns` counts the turns whose requests the file does not prove to be
+complete. While it is not `0`, do not import. Read the pages again without `kinds`,
+then list and preview again. If turns remain, look for the field
+`begun_message_ids` in their `result` events:
+
+- **The field lists messages.** The file still lacks some of them. Read the missing
+  pages first. Only if the platform no longer returns them, import what is left:
+  such a turn records only the usage that it states itself, for the model `unknown`.
+- **There is no such field.** The engine is an older one, such as 2.1.288, which
+  does not list the messages of a turn. This is its normal result, so import. The
+  turns record the usage that they state, without their tool calls, and the model
+  only if the session used a single one.
+
+### Errors
 
 - `missing_turn_baseline` or `unconnected_pages`: pages are missing. List the
   turns again, use its `since_ms`, and follow `read_before_id`. If it is null and
@@ -82,6 +99,8 @@ art --json ingest claude-code-events --file "$events" --since-ms "$start"
 - `turn_usage_conflict`: an earlier import had fewer events of a turn, and its
   record holds the same usage. What it recorded stays. Do not delete records to
   import the turn again.
+
+### Turns shared by two Runs
 
 A turn belongs to the Run that was active when it began, or else to the first
 Run that started in it. When one Run ends and the next one starts in one turn,
@@ -114,5 +133,5 @@ The totals of a Run are never exact. ART adds the coverage gap
 `transcript_unrecorded_calls` itself. `unseparated_turn_usage` marks a turn with
 a compaction or a subagent: reports count only what the main loop used in it, as
 a lower bound. Neither needs any action. Before you share the records, move the
-ART version that the data repository checks with to a release that has this
-command: earlier validators reject the source.
+ART version that the data repository checks with to 0.11.0 or later: earlier
+validators reject the source.

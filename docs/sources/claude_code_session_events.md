@@ -7,6 +7,9 @@ of its machine, and its machine is discarded, so neither the
 design is recorded in
 [#172](https://github.com/illusion-tech/agent-run-tracker/issues/172).
 
+ART releases before 0.11.0 reject these records. Move the version that a data
+repository checks with to 0.11.0 or later before you publish a Run that holds one.
+
 ## Capture
 
 `list_events`, a tool of the `claude-code-remote` server that a cloud session
@@ -168,16 +171,18 @@ of `modelUsage` since the `result` before it:
   `result.usage` for the model of the main loop, nothing for that of a subagent.
   Reports count only `observed_usage`, as a lower bound.
 - **Unproven growth.** The growth is not known to be the turn's own in these
-  cases: a growth above `result.usage` that neither a compaction nor a subagent
-  explains, or in a turn whose main loop used several models, of which nothing
-  tells the shares; an interrupted turn, a failed turn without totals, or a reply
-  to the subagent of an earlier turn since the last reading; and an `init` that
-  is more than a second earlier than the start. A compaction or a subagent
-  explains nothing in the last two. The turn keeps the growth only if it is
-  exactly `result.usage`. Otherwise it publishes only `result.usage`, without a
-  cost, with the gap `unreconciled_turn`, and counts in `unreconciled_turns`. The
-  model of this one record is `unknown` when the main loop used several or when
-  the turn did not pass the check of its requests.
+  cases:
+  1. It is above `result.usage`, and either no compaction or subagent explains it,
+     or the main loop used several models, of which nothing tells the shares.
+  2. Since the last reading there was an interrupted turn, a failed turn without
+     totals, or a reply to the subagent of an earlier turn.
+  3. The `init` is more than a second earlier than the start.
+
+  A compaction or a subagent explains nothing in the last two cases. The turn
+  keeps the growth only if it is exactly `result.usage`. Otherwise it publishes
+  only `result.usage`, without a cost, with the gap `unreconciled_turn`, and counts
+  in `unreconciled_turns`. The model of this one record is `unknown` when the main
+  loop used several or when the turn did not pass the check of its requests.
 
 ### Baseline
 

@@ -1194,11 +1194,14 @@ art --json ingest inspect claude-code-events --file "$events" --turns --since-ms
 Here the bounds are the start and the end of a Run, and both are optional.
 `--previous-ended-ms` is the end of the Run before it in the same session: a
 turn that had begun by then belongs to that Run and is not listed. Only
-`--turns` takes it. The result holds `turns`, each with `started_at_ms`, `ended_at_ms` (null while the
-turn is open) and `refusal`; the bounds `since_ms` and `until_ms` for an import
-of these turns; and `read_before_id`, the cursor of the page to read next, null
-when the file holds them all ([Ranges](sources/claude_code_session_events.md#ranges)).
-Other sources reject `--turns`.
+`--turns` takes it, and other sources reject `--turns`. The result holds
+([Ranges](sources/claude_code_session_events.md#ranges)):
+
+- `turns`, each with `started_at_ms`, `ended_at_ms` (null while the turn is open)
+  and `refusal`;
+- `since_ms` and `until_ms`, the bounds for an import of these turns;
+- `read_before_id`, the cursor of the page to read next, null when the file holds
+  them all.
 
 #### Rules of every import
 
@@ -1688,10 +1691,6 @@ its place.
   merge queue would merge. Turn auto-merge off with `gh pr merge --disable-auto`
   or take the pull request out of the queue, or give `--auto-merge` for the pull
   request into the baseline branch once the records may merge with it.
-- Releases before 0.10.0 push without that check and look only for a pull
-  request into the baseline branch. With them, before you publish records that
-  need a review,
-  [check every pull request of the branch](../skills/agent-run-tracker/references/reconciliation.md#check-the-affected-pull-requests).
 - A data repository with a merge queue needs no `--merge-method`. Without a
   queue, give one, or the pull request stays open without auto-merge and the
   command exits with code `1`.
