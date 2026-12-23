@@ -39,8 +39,8 @@ Token 数        总量 未知
 请求            总数 未知  ·  单次请求延迟未知
 记录            429 条单次请求  ·  0 份快照  ·  0 条整轮用量  ·  0 条运行级记录
 估算费用        合计 未知 USD  ·  已观测 35.4727098 USD
-费用口径        pricelist_recomputed  ·  2026-12-22
-价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-22  ·  注册表 0.10.0
+费用口径        pricelist_recomputed  ·  2026-12-23
+价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-23  ·  注册表 0.11.0
 定价缺口        incomplete_usage
 模型            anthropic/claude-opus-5-5[xhigh]  ·  411 条记录
 模型            anthropic/claude-opus-5-5[high]  ·  18 条记录
@@ -63,21 +63,21 @@ PR 返工         0 个无返工  ·  1 个有返工  ·  0 个未知  ·  已�
 
 ## 安装
 
-**下载可执行文件。** [v0.10.0 发布页][release]提供 Windows（`x86_64`）和 Linux（`x86_64`、`aarch64`，glibc 2.35 或更高版本）的程序，解压后放到 `PATH` 中的目录即可。发行说明介绍了如何验证下载的文件。
+**下载可执行文件。** [v0.11.0 发布页][release]提供 Windows（`x86_64`）和 Linux（`x86_64`、`aarch64`，glibc 2.35 或更高版本）的程序，解压后放到 `PATH` 中的目录即可。发行说明介绍了如何验证下载的文件。
 
 **用 cargo-binstall 安装同一份程序：**
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.10.0
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.11.0
 ```
 
 **从源码安装，适用于 macOS 和其他系统。** 需要 Rust 1.100.0 或更高版本，以及 C 编译器和链接器：
 
 ```sh
-cargo install agent-run-tracker --version 0.10.0 --locked
+cargo install agent-run-tracker --version 0.11.0 --locked
 ```
 
-运行 `art --version`，输出以 `art 0.10.0` 开头就说明安装好了。
+运行 `art --version`，输出以 `art 0.11.0` 开头就说明安装好了。
 
 ## 试用示例
 
@@ -89,7 +89,7 @@ git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d7
 art --lang zh-CN --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-数据固定在这个提交，价格表随 `art 0.10.0` 固定，所以数字应与上面完全一致。要看最新记录，运行 `git -C laneflow-agent-runs switch main`。
+数据固定在这个提交，价格表随 `art 0.11.0` 固定，所以数字应与上面完全一致。要看最新记录，运行 `git -C laneflow-agent-runs switch main`。
 
 这个仓库使用 SHA-256 格式，旧版 Git 无法克隆。可以改为下载[同一提交的 ZIP][snapshot]，解压后把 `--data-repo` 的值换成解压出的目录 `laneflow-agent-runs-3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222`。准备好数据后，生成报告不需要联网，也不会读取你的日志。
 
@@ -242,7 +242,7 @@ art registry lookup --harness "Codex"
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
 [snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
 [finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.10.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.11.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
 [recovery]: docs/cli-design.md#startup-and-failure-recovery

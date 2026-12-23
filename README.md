@@ -47,8 +47,8 @@ ACTIVITY ──────── 1 run without commits
 Requests        unknown total  ·  per-request latency unknown
 Records         429 single-request  ·  0 snapshots  ·  0 turn records  ·  0 run-level
 Estimated cost  unknown USD total  ·  35.4727098 USD observed
-Cost basis      pricelist_recomputed  ·  2026-12-22
-Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-22  ·  registry 0.10.0
+Cost basis      pricelist_recomputed  ·  2026-12-23
+Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-23  ·  registry 0.11.0
 Pricing gaps    incomplete_usage
 Model           anthropic/claude-opus-5-5[xhigh]  ·  411 records
 Model           anthropic/claude-opus-5-5[high]  ·  18 records
@@ -77,7 +77,7 @@ It checks records and does not judge code quality.
 
 ## Install
 
-**Download a binary.** The [v0.10.0 release][release] has executables for
+**Download a binary.** The [v0.11.0 release][release] has executables for
 Windows (`x86_64`) and Linux (`x86_64` and `aarch64`, glibc 2.35 or later).
 Extract one into a directory on your `PATH`. The release notes show how to
 verify the download.
@@ -85,17 +85,17 @@ verify the download.
 **Install the same binary with cargo-binstall:**
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.10.0
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.11.0
 ```
 
 **Build from source, on macOS and other systems.** You need Rust 1.100.0 or
 later, a C compiler and a linker:
 
 ```sh
-cargo install agent-run-tracker --version 0.10.0 --locked
+cargo install agent-run-tracker --version 0.11.0 --locked
 ```
 
-ART is ready when `art --version` prints a line that starts with `art 0.10.0`.
+ART is ready when `art --version` prints a line that starts with `art 0.11.0`.
 
 ## Try it
 
@@ -109,7 +109,7 @@ git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d7
 art --lang en --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-This commit fixes the data and `art 0.10.0` fixes the price list, so your numbers
+This commit fixes the data and `art 0.11.0` fixes the price list, so your numbers
 should match the report exactly. For the latest records, run
 `git -C laneflow-agent-runs switch main`.
 
@@ -302,7 +302,7 @@ credentials out of it.
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
 [snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
 [finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.10.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.11.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
 [recovery]: docs/cli-design.md#startup-and-failure-recovery
