@@ -264,10 +264,14 @@ covers 133 ended calls in 24 sessions, up to engine 2.1.355.
 - **Pairing**: each `attachment` with `attachment.type = model_call` and
   `attachment.source = compact` carries either `sent` or `came`. `parentUuid`
   leads from `came` to an earlier `sent` of the same `sessionId`, directly or
-  through `user` records, each written after its parent. Their number does not
-  matter: of the calls counted in #179, 4 had none, 128 had one and 1 had two.
-  Interleaved calls can finish in any order. The two timestamps give the start,
-  the end and the elapsed time.
+  through any number of `user` records. Interleaved calls can finish in any
+  order. The two timestamps give the start, the end and the elapsed time.
+- **Record order**: in every log counted in #179 each record follows its parent;
+  4 calls had no `user` record in between, 128 had one and 1 had two. ART needs
+  less: the `sent` and the `user` records come before the `came`, and a `user`
+  record comes after the `user` record it names as its parent. The `sent` can
+  follow its `user` records: `U1` with parent `S`, `U2` with parent `U1`, the
+  `sent` `S`, then a `came` with parent `U2` is a pair.
 - **Selection**: the `sent` timestamp selects the whole call, including a `came`
   beyond the upper bound. A paired call is published immediately, even at the
   end of the file. Until `came` arrives, a selected `sent` counts toward
@@ -290,10 +294,11 @@ covers 133 ended calls in 24 sessions, up to engine 2.1.355.
   `isSidechain = true` marks the session's compaction log and names no child
   agent. This agrees with the scope of an OTel request without `agent_id`.
 - **Errors**: another call source (`unsupported_model_call_source`), a malformed
-  record or one without a valid timestamp (`invalid_model_call`), and a missing,
-  circular or ambiguous parent link (`unpaired_model_call`) fail before any
-  write, with or without bounds. The diagnostic gives a byte offset and does not
-  echo the payload.
+  record or one without a valid timestamp (`invalid_model_call`), and a `came`
+  that does not lead to exactly one `sent` still without an answer
+  (`unpaired_model_call`), such as through a missing, circular or ambiguous
+  link, fail before any write, with or without bounds. The diagnostic gives a
+  byte offset and does not echo the payload.
 
 Validators of ART releases before 0.8.0 reject these records. Upgrade the
 readers and the validator of the data repository before you share them. The main
