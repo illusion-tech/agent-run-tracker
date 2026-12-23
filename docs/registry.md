@@ -84,8 +84,8 @@ registered on its own:
 | `cli` | A terminal entry point, including interactive TUIs and non-interactive command-line runs | Running Codex CLI directly in an IDE's terminal is still `openai/codex/cli` |
 | `web` | Task interaction in a browser, including a web UI served locally | Using `kimi web` in a browser is `moonshotai/kimi-code/web` |
 | `desktop` | The agent of a standalone desktop application | A Codex desktop session is `openai/codex/desktop` |
-| `ide-extension` | An agent workflow that joins an IDE through a plugin or extension | Using the Codex extension inside Cursor is `openai/codex/ide-extension` |
-| `ide` | The agent workflow built into a complete IDE | Using the Cursor editor's built-in agent is `anysphere/cursor/ide` |
+| `ide-extension` | An agent workflow that joins an IDE through a plugin or extension | Using the Codex extension inside VS Code is `openai/codex/ide-extension` |
+| `ide` | The agent workflow built into a complete IDE | Using the built-in agent of the Cursor editor, now the Grok Build desktop app, is `anysphere/cursor/ide` |
 
 ### 2.2 Choosing the ID
 
@@ -138,7 +138,8 @@ prove which session, model or tool was actually used.
 4. Run `cargo test --locked -p agent-run-registry` and open a pull request.
    The ID becomes usable with the release that includes it.
 5. When a product is renamed or a source stops working, update the sources
-   in a pull request and keep the ID. An ID that published Runs name stays
+   in a pull request and keep the ID. After a rename, also update the display
+   name and add hints for the new one. An ID that published Runs name stays
    registered. Removing any other ID also removes or revises the hints that
    name it, and the pull request states the effect on consumers; an ID is
    never silently mapped to another product or surface.
