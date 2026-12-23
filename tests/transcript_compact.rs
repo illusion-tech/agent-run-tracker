@@ -150,6 +150,24 @@ fn a_call_is_the_same_however_many_users_lie_between() {
 }
 
 #[test]
+fn a_sent_may_follow_the_users_of_its_call() {
+    // Not seen in a log. Up to 0.10.0 this held for one user record.
+    let [sent, mut came] = pair();
+    let direct = parse(&[sent.clone(), came.clone()]).unwrap();
+    let first = user("U1", &sent["uuid"]);
+    let second = user("U2", &json!("U1"));
+    for users in [vec![first.clone()], vec![first, second]] {
+        came["parentUuid"] = users[users.len() - 1]["uuid"].clone();
+        for at in 0..=users.len() {
+            let mut records = users.clone();
+            records.insert(at, sent.clone());
+            records.push(came.clone());
+            assert_eq!(parse(&records).unwrap(), direct, "{} {at}", users.len());
+        }
+    }
+}
+
+#[test]
 fn unanswered_is_not_pending_or_zero_and_abort_preserves_disclosed_usage() {
     let [sent, mut came] = pair();
     let uuid = sent["uuid"].as_str().unwrap();
@@ -287,7 +305,7 @@ fn a_chain_of_users_must_lead_back_to_an_open_sent() {
             vec![sent(), foreign, second.clone(), after("U2")],
         ),
         (
-            "a link before its parent",
+            "a user before the user it names",
             vec![sent(), second.clone(), first.clone(), after("U2")],
         ),
         (
