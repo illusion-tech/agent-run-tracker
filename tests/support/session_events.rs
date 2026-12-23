@@ -149,6 +149,25 @@ pub(super) fn starting(offset: i64, uuid: &str, totals: Value) -> Value {
     )
 }
 
+/// The events with the messages of every turn listed in its `result`, as the
+/// engine does. Without this, they are those of an older engine.
+pub(super) fn listed(mut events: Vec<Value>) -> Vec<Value> {
+    let mut begun: Vec<Value> = Vec::new();
+    for event in &mut events {
+        let body = &event["assistant"]["internal_anthropic_catchall"];
+        if body["parent_tool_use_id"].is_null() && body["message"]["id"].is_string() {
+            begun.push(body["message"]["id"].clone());
+        } else if event["system"]["internal_anthropic_catchall"]["subtype"] == "init" {
+            begun.clear();
+        } else if event.get("result").is_some() {
+            begun.dedup();
+            let ids = std::mem::take(&mut begun);
+            event["result"]["internal_anthropic_catchall"]["begun_message_ids"] = ids.into();
+        }
+    }
+    events
+}
+
 /// The ID of an event.
 pub(super) fn id_of(event: &Value) -> &str {
     let outer = event.as_object().unwrap().values();

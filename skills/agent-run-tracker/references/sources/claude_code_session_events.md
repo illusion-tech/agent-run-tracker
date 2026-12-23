@@ -63,21 +63,25 @@ art --json ingest claude-code-events --file "$events" --since-ms "$start"
 | `turn_usage_records` | Usage records, one per turn and model. This source knows no requests: `requests` is `0` and `request_count_known` is `false`. |
 | `range.first_turn_at_ms`, `range.last_turn_at_ms` | Must be the `started_at_ms` of the first and the last ended turn of the listing |
 | `pending_requests`, `pending_tail_only` | The open turn. Nothing else can be pending. |
-| `unmatched_turns` | Must be `0`. Otherwise requests are missing: do not import, and read the pages again, without `kinds`. If it stays, only what these turns state themselves is recorded, for an `unknown` model. |
+| `unmatched_turns` | Must be `0`. Otherwise requests are missing: do not import, and read the pages again, without `kinds`. If it stays, only what these turns state themselves is recorded, mostly for an `unknown` model. This is normal for a session of an older engine, which does not list the messages of a turn: its tool calls are left out as well. |
 | `unreconciled_turns` | Turns whose usage is not proven to be their own. Only what the turn states itself is recorded. |
 | `interrupted_turns` | Turns that never ended, as after a restart. Nothing of them is recorded. |
 | `auxiliary_totals` | Usage of models that served no request of the agent, such as the summary of a fetched page. It is left out. |
 
 - `missing_turn_baseline` or `unconnected_pages`: pages are missing. List the
-  turns again and follow `read_before_id`.
+  turns again, use its `since_ms`, and follow `read_before_id`. If it is null and
+  the listing still names `unconnected_pages`, leave the older pages out of
+  `$events`.
 - `missing_engine_version`: a turn lacks its first event. Read its pages again,
   without `kinds`.
 - A turn of the listing with another `refusal` cannot be imported. If it is the
-  first one, set `$start` to the `started_at_ms` of the next turn.
+  first one, set `$start` to the `started_at_ms` of the next turn. If it is a
+  later one, import the turns on each side of it as two ranges.
 - `multiple_source_anchors`: the file holds several sessions. Add
   `--source-anchor "$session"` with the `session_id` of this one.
-- `turn_usage_conflict`: an earlier import had fewer events of a turn. What it
-  recorded stays. Do not delete records to import the turn again.
+- `turn_usage_conflict`: an earlier import had fewer events of a turn, and its
+  record holds the same usage. What it recorded stays. Do not delete records to
+  import the turn again.
 
 A turn belongs to the Run that was active when it began, or else to the first
 Run that started in it. When one Run ends and the next one starts in one turn,

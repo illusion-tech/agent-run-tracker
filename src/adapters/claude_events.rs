@@ -4,6 +4,8 @@
 //! - 输入是一页或多页会话事件，即 `list_events` 的返回结果按任意顺序拼成的一个文件；页与页
 //!   之间的文字一律跳过。有共同事件的两页才算相连，只有相连的页能证明两条 `result` 相邻。
 //! - 单元是一轮对话：从 `init` 到本轮 `result` 为止。没有 `result` 的一轮未结束，从不发布。
+//! - 消息、工具和子代理是否属于一轮，只看 `result` 列出的消息。旧引擎不列消息，这样的一轮只
+//!   发布 `result` 自己写明的用量，不发布工具调用。
 //! - 用量取 `result.modelUsage`（会话累计值）相邻两次的差值，每轮每个模型一条记录；差值不能
 //!   证明全属本轮时，只记该轮自己的 `result.usage`。压缩和子代理使差值超过 `result.usage` 时，
 //!   差值可能混入同一模型的辅助调用，因此只作为上游原值写进 `raw_usage`，已证明的
@@ -55,9 +57,9 @@ pub struct Diagnostics {
     /// Selected turns whose growth of the running totals is not proven to be
     /// theirs, so that only the turn's own usage was published.
     pub unreconciled_turns: usize,
-    /// Selected turns whose listed requests are not the ones in the file, or
-    /// do not add up to the input of the turn. Only the turn's own usage was
-    /// published, without a model.
+    /// Selected turns whose requests are not proven to be the ones in the file:
+    /// the turn lists others or none, or they do not add up to its input. Only
+    /// the turn's own usage was published.
     pub unmatched_turns: usize,
     /// Turns of the range that the engine never ended, as after a crash.
     /// Nothing of them is published.
@@ -197,12 +199,22 @@ struct TurnEnd {
     own: Total,
     /// The running totals of the session, by model.
     totals: Totals,
-    /// The messages that the turn began, when the engine lists them.
-    messages: Vec<String>,
+    /// The messages of the main loop that the turn began. Older engines do not
+    /// list them.
+    messages: BTreeSet<String>,
     spawned: u64,
     /// The engine writes a result when it starts, too: it ends no turn, and
     /// restates the totals of the session.
     marker: bool,
+}
+
+impl TurnEnd {
+    /// Whether the turn made requests that it does not list. Then nothing
+    /// proves which messages are its own: an `init` close to its start, and
+    /// messages with the same counts, can be those of the turn before.
+    fn unlisted(&self) -> bool {
+        self.messages.is_empty() && !self.own.is_zero()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -705,13 +717,21 @@ struct Window<'a> {
     /// The model that `init` names.
     init_model: Option<&'a str>,
     compacted: bool,
-    /// Input, cache reads and cache writes of each main-loop message.
-    messages: BTreeMap<&'a str, [u64; 3]>,
-    /// Models of main-loop requests, and of subagent requests.
-    main: BTreeSet<&'a str>,
-    subagents: BTreeSet<&'a str>,
-    subagent_replies: bool,
+    /// The messages of the main loop.
+    messages: BTreeMap<&'a str, Message<'a>>,
     tools: BTreeMap<&'a str, Tool<'a>>,
+}
+
+/// One request of the main loop.
+#[derive(Default)]
+struct Message<'a> {
+    model: Option<&'a str>,
+    /// Input, cache reads and cache writes.
+    input: [u64; 3],
+    /// Whether a subagent replied that this message launched, and the models
+    /// of such replies.
+    subagent_replies: bool,
+    subagents: BTreeSet<&'a str>,
 }
 
 struct Tool<'a> {
@@ -744,25 +764,28 @@ impl<'a> Window<'a> {
                 tools,
                 parent,
             } => {
-                let (models, message) = match parent {
+                let launch = match parent {
                     Some(parent) => {
-                        let Some(launch) = self.tools.get(parent.as_str()) else {
+                        let Some(call) = self.tools.get(parent.as_str()) else {
                             self.foreign = true;
                             return;
                         };
-                        self.subagent_replies = true;
-                        (&mut self.subagents, launch.message)
+                        call.message
                     }
-                    None => {
-                        self.messages.insert(message, *input);
-                        (&mut self.main, message.as_str())
-                    }
+                    None => message,
                 };
-                models.extend(model.as_deref());
+                let held = self.messages.entry(launch).or_default();
+                if parent.is_some() {
+                    held.subagent_replies = true;
+                    held.subagents.extend(model.as_deref());
+                } else {
+                    held.model = model.as_deref().or(held.model);
+                    held.input = *input;
+                }
                 for (id, name) in tools {
                     self.tools.entry(id).or_insert(Tool {
                         name,
-                        message,
+                        message: launch,
                         started_at_ms: event.at_ms,
                         subagent: parent.is_some(),
                         result: None,
@@ -787,28 +810,66 @@ impl<'a> Window<'a> {
         self.foreign || self.compacted || self.began_ms.is_some() || !self.messages.is_empty()
     }
 
-    /// The models of the main loop. A turn can make no request there, such as
-    /// one that only compacted the context; its model is the one of `init`.
-    fn main_models(&self) -> BTreeSet<&'a str> {
-        if self.main.is_empty() {
-            self.init_model.into_iter().collect()
-        } else {
-            self.main.clone()
-        }
+    /// Leave out every message that the turn does not list, with its calls and
+    /// its subagents, and tell whether there was one. The events of the turn
+    /// before are here when the `init` between them is not.
+    fn keep_listed(&mut self, end: &TurnEnd) -> bool {
+        let held = self.messages.len();
+        self.messages.retain(|id, _| end.messages.contains(*id));
+        self.tools
+            .retain(|_, tool| end.messages.contains(tool.message));
+        let others = self.messages.len() < held;
+        self.foreign |= others || end.unlisted();
+        others
     }
 
-    /// Whether the requests of the main loop are the ones here: they add up to
-    /// the input of the turn, and are those that it lists, if it lists any.
+    fn subagent_replies(&self) -> bool {
+        self.messages.values().any(|m| m.subagent_replies)
+    }
+
+    /// The models that its subagents used.
+    fn subagents(&self) -> BTreeSet<&'a str> {
+        let messages = self.messages.values();
+        messages.flat_map(|m| &m.subagents).copied().collect()
+    }
+
+    /// Whether the requests here are all that the turn lists.
+    fn lists(&self, end: &TurnEnd) -> bool {
+        end.messages.iter().eq(self.messages.keys()) && !end.unlisted()
+    }
+
+    /// Whether they also add up to the input of the turn.
     fn matches(&self, end: &TurnEnd) -> bool {
-        let listed: BTreeSet<&str> = end.messages.iter().map(String::as_str).collect();
         let mut input = [0u64; 3];
-        for stated in self.messages.values() {
-            for (total, count) in input.iter_mut().zip(stated) {
-                *total = total.saturating_add(*count);
+        for message in self.messages.values() {
+            for (total, count) in input.iter_mut().zip(message.input) {
+                *total = total.saturating_add(count);
             }
         }
-        input == end.own.counts[..3]
-            && (listed.is_empty() || listed.iter().eq(self.messages.keys()))
+        self.lists(end) && input == end.own.counts[..3]
+    }
+
+    /// The models of the main loop, or `None` when they are not known: a
+    /// request that is not here can name another one. A turn can make no
+    /// request there, such as one that only compacted the context; its model
+    /// is the one of `init`.
+    fn main_models(&self, end: &'a TurnEnd) -> Option<BTreeSet<&'a str>> {
+        if end.unlisted() {
+            // The totals count every request, so the only model that they name
+            // is that of the turn.
+            let mut names = end.totals.iter().filter(|(_, total)| !total.is_zero());
+            return match (names.next(), names.next()) {
+                (Some((name, _)), None) => Some(BTreeSet::from([name.as_str()])),
+                _ => None,
+            };
+        }
+        if !self.lists(end) {
+            return None;
+        }
+        if self.messages.is_empty() {
+            return Some(self.init_model.into_iter().collect());
+        }
+        self.messages.values().map(|m| m.model).collect()
     }
 }
 
@@ -855,7 +916,7 @@ fn split(events: &[Event]) -> Split<'_> {
             window.push(event);
             continue;
         };
-        let turn = std::mem::take(&mut window);
+        let mut turn = std::mem::take(&mut window);
         let started_at_ms = event.at_ms.saturating_sub(end.duration_ms);
         let before = after_ms;
         after_ms = Some(started_at_ms.saturating_add(1));
@@ -872,18 +933,23 @@ fn split(events: &[Event]) -> Split<'_> {
             after_ms = before.max(Some(started_at_ms.saturating_sub(RECEIPT_MS)));
             continue;
         }
+        let requests = !turn.messages.is_empty();
+        let others = turn.keep_listed(end);
         let in_time = turn
             .began_ms
             .is_some_and(|began| began >= started_at_ms.saturating_sub(RECEIPT_MS));
         let growth = grown(&mut baseline, &turn, end, in_time);
-        if !holds_work(&turn, end, &growth) {
+        // The engine also writes results that end no turn, such as when it
+        // starts. Nothing of a Run happened before one.
+        let still = matches!(&growth, Growth::By(by) if by.values().all(Total::is_zero));
+        if end.own.is_zero() && !requests && (!turn.compacted || still) {
             continue;
         }
         out.ended.push(Turn {
             // The list of its messages proves it as well, whatever the clocks
             // say.
             begins: in_time
-                || (turn.began_ms.is_some() && !end.messages.is_empty() && turn.matches(end)),
+                || (turn.began_ms.is_some() && requests && !others && turn.matches(end)),
             window: turn,
             end,
             started_at_ms,
@@ -938,7 +1004,8 @@ fn session_stretches(
 /// ended, at `previous_ended_ms`.
 ///
 /// Only the newest pages that connect are read: nothing tells which turns lie
-/// between them and any other page.
+/// between them and any other page. While such a turn can lie in the bounds,
+/// an import with them fails, and `read_before_id` leads to it.
 ///
 /// # Errors
 /// Fails when [`parse`] fails on the file itself, whatever the range.
@@ -949,8 +1016,8 @@ pub fn turns(
     previous_ended_ms: Option<i64>,
 ) -> Result<Turns, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
-    let (_, mut stretches) = session_stretches(raw, source_anchor)?;
-    let Some(stretch) = stretches.pop() else {
+    let (_, stretches) = session_stretches(raw, source_anchor)?;
+    let Some(stretch) = stretches.last() else {
         return Ok(Turns::default());
     };
     let split = split(&stretch.events);
@@ -1004,8 +1071,19 @@ pub fn turns(
             });
         }
     }
+    let until_ms = turns
+        .last()
+        .filter(|_| filter.until_ms.is_some())
+        .and_then(|last| last.started_at_ms);
+    let bounds = EventsFilter { since_ms, until_ms };
+    if let Some(first) = turns.first_mut()
+        && misses_turns(&stretches, &bounds)
+    {
+        first.refusal = Some(code_of(UNCONNECTED).to_owned());
+    }
     // Every turn after a result is here, so no older one can be missing once a
     // result lies before the range.
+    let more = [NO_BASELINE, UNCONNECTED].map(code_of);
     let reaches_back = (meets_previous
         || filter.since_ms.is_some_and(|since| {
             let mut events = stretch.events.iter();
@@ -1013,19 +1091,18 @@ pub fn turns(
         }))
         && turns
             .first()
-            .is_none_or(|first| first.refusal.as_deref() != Some(code_of(NO_BASELINE)));
+            .and_then(|first| first.refusal.as_deref())
+            .is_none_or(|refusal| !more.contains(&refusal));
     Ok(Turns {
         since_ms,
-        until_ms: turns
-            .last()
-            .filter(|_| filter.until_ms.is_some())
-            .and_then(|last| last.started_at_ms),
-        read_before_id: stretch.read_before_id.filter(|_| !reaches_back),
+        until_ms,
+        read_before_id: stretch.read_before_id.clone().filter(|_| !reaches_back),
         turns,
     })
 }
 
 const NO_INIT: &str = "选中的一轮缺少自己的 `init`，无法确认它的起点和 Claude Code 引擎版本，请不带 kinds 重读这几页 (missing_engine_version)";
+const UNCONNECTED: &str = "选中的区间里有两页事件不相连，中间可能缺少轮次，请补读，让相邻两页有共同的事件 (unconnected_pages)";
 const NO_BASELINE: &str = "选中的首轮缺少之前的累计用量，请再向前读一页事件（游标见 art ingest inspect --turns），或用 --since-ms 从下一轮开始 (missing_turn_baseline)";
 
 /// The code at the end of an error message.
@@ -1057,19 +1134,8 @@ pub fn parse(
         return Ok(Parsed::default());
     };
     stretches.retain(|stretch| !stretch.events.is_empty());
-    // Turns can be missing between two stretches, and nothing would show it.
-    let broken = stretches.windows(2).any(|pair| {
-        let (last, first) = (pair[0].events.last(), pair[1].events.first());
-        last.zip(first).is_some_and(|(last, first)| {
-            filter.since_ms.is_none_or(|since| since <= first.at_ms)
-                && filter.until_ms.is_none_or(|until| until >= last.at_ms)
-        })
-    });
-    if broken {
-        return Err(
-            "选中的区间里有两页事件不相连，中间可能缺少轮次，请补读，让相邻两页有共同的事件 (unconnected_pages)"
-                .into(),
-        );
+    if misses_turns(&stretches, filter) {
+        return Err(UNCONNECTED.into());
     }
 
     let anchor = PublicAnchor::derive(SOURCE_NAME, &session);
@@ -1109,17 +1175,14 @@ pub fn parse(
             parsed.preview.time(Some(started_at_ms));
             // The usage of a turn includes its subagents, which can be the
             // work of child Runs.
-            let scope = scope(end.spawned > 0 || window.subagent_replies);
+            let scope = scope(end.spawned > 0 || window.subagent_replies());
             for reading in readings {
                 parsed
                     .events
                     .push(ctx.turn(end, (started_at_ms, ended_at_ms), scope, reading));
             }
             for (id, tool) in &window.tools {
-                // The list, if there is one, tells whose call it is.
-                if end.messages.is_empty() || end.messages.iter().any(|m| m == tool.message) {
-                    parsed.events.push(ctx.tool(id, tool));
-                }
+                parsed.events.push(ctx.tool(id, tool));
             }
         }
         // What follows the last result is a turn that has not ended. Its own
@@ -1136,6 +1199,24 @@ pub fn parse(
         }
     }
     Ok(parsed)
+}
+
+/// Whether the range can hold a turn that lies between two stretches: nothing
+/// in them would show it.
+fn misses_turns(stretches: &[Stretch], filter: &EventsFilter) -> bool {
+    let read = stretches.iter().map(|stretch| &stretch.events);
+    let read: Vec<_> = read.filter(|events| !events.is_empty()).collect();
+    read.windows(2).any(|pair| {
+        let (last, first) = (&pair[0][pair[0].len() - 1], &pair[1][0]);
+        // A turn between them began before the first one that ends after them.
+        let end = pair[1].iter().find_map(|event| match &event.kind {
+            Kind::End(end) => Some(event.at_ms.saturating_sub(end.duration_ms)),
+            _ => None,
+        });
+        let next = end.map_or(first.at_ms, |started| started.min(first.at_ms));
+        filter.since_ms.is_none_or(|since| since <= next)
+            && filter.until_ms.is_none_or(|until| until >= last.at_ms)
+    })
 }
 
 /// The session to import: the one named, or the only one of the file.
@@ -1174,7 +1255,12 @@ fn check_engine(stretches: &[Stretch]) -> Result<(), String> {
 
 /// How the totals grew in a turn, moving the baseline to its end. `in_time`
 /// tells whether the turn has an `init` at its start.
-fn grown(baseline: &mut Baseline, turn: &Window<'_>, end: &TurnEnd, in_time: bool) -> Growth {
+fn grown<'a>(
+    baseline: &mut Baseline,
+    turn: &Window<'a>,
+    end: &'a TurnEnd,
+    in_time: bool,
+) -> Growth {
     let empty = end.totals.values().all(Total::is_zero);
     if empty
         && end.status != RunStatus::Succeeded
@@ -1200,13 +1286,12 @@ fn grown(baseline: &mut Baseline, turn: &Window<'_>, end: &TurnEnd, in_time: boo
         }
         return Growth::NoBaseline;
     };
-    // Without every request of the main loop, its models are not known. Then
-    // neither a growth nor a restart of the totals can be told from that of
-    // another model.
-    if !turn.matches(end) {
+    // Without the models of the main loop, neither a growth nor a restart of
+    // the totals can be told from that of another model.
+    let known = turn.main_models(end);
+    let Some(main) = known.filter(|_| end.unlisted() || turn.matches(end)) else {
         return Growth::Unproven;
-    }
-    let main = turn.main_models();
+    };
     let since = growth(&end.totals, &then);
     // Totals that equal the turn's own usage count nothing from before it. If
     // they had counted something before, the session's totals began again.
@@ -1219,7 +1304,7 @@ fn grown(baseline: &mut Baseline, turn: &Window<'_>, end: &TurnEnd, in_time: boo
     // Usage of no turn at hand can be part of the growth, unless the growth is
     // what the turn states of itself.
     let doubtful = stale || turn.foreign || !in_time;
-    let agents = main.union(&turn.subagents).copied().collect();
+    let agents = main.union(&turn.subagents()).copied().collect();
     match by {
         Some(by)
             if !doubtful
@@ -1240,15 +1325,6 @@ fn counts_of(totals: &Totals, models: &BTreeSet<&str>) -> Counts {
         .fold([0; 4], |total, (_, t)| sum(&total, &t.counts))
 }
 
-/// Whether anything of a Run happened before this result. The engine also
-/// writes results that end no turn, such as when it starts.
-fn holds_work(turn: &Window<'_>, end: &TurnEnd, growth: &Growth) -> bool {
-    !end.own.is_zero()
-        || !turn.main.is_empty()
-        || !turn.subagents.is_empty()
-        || (turn.compacted && !matches!(growth, Growth::By(by) if by.values().all(Total::is_zero)))
-}
-
 /// What a selected turn publishes, per model.
 fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Reading>, String> {
     let Turn {
@@ -1258,8 +1334,8 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
         growth,
         ..
     } = turn;
-    let main = turn.main_models();
-    // The one model of the main loop, when its requests name exactly one.
+    let main = turn.main_models(end).unwrap_or_default();
+    // The one model of the main loop, when it is known to be exactly one.
     let single = || {
         let mut names = main.iter();
         match (names.next(), names.next()) {
@@ -1283,7 +1359,7 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
         Growth::Unproven => {
             diagnostics.unreconciled_turns += 1;
             // A request that is not here can name another model.
-            let model = if turn.matches(end) {
+            let model = if end.unlisted() || turn.matches(end) {
                 single()
             } else {
                 crate::model::UNKNOWN.to_owned()
@@ -1296,7 +1372,7 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
         .iter()
         .zip(end.own.counts)
         .any(|(total, own)| *total < own);
-    if !turn.main.is_empty() && less {
+    if !turn.messages.is_empty() && less {
         return Err(
             "选中的一轮自身用量超过了会话累计值的增量，事件不完整或含义已变化 (turn_usage_mismatch)"
                 .into(),
@@ -1304,13 +1380,14 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
     }
     // A compaction and a subagent add usage that the turn's own leaves out.
     // Any other excess can belong to a turn that the file does not hold.
-    let explained = turn.compacted || turn.subagent_replies || end.spawned > 0;
+    let explained = turn.compacted || turn.subagent_replies() || end.spawned > 0;
     let exact = main_total == end.own.counts;
     // Nothing tells which of several models the turn's own usage is of.
     if less || (!exact && (!explained || main.len() > 1)) {
         diagnostics.unreconciled_turns += 1;
         return Ok(own_usage(end, single()));
     }
+    let subagents = turn.subagents();
     let mut out = Vec::new();
     for (model, total) in by.clone() {
         if total.is_zero() {
@@ -1324,7 +1401,7 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
                 unseparated: None,
                 gap: None,
             });
-        } else if in_main || turn.subagents.contains(model.as_str()) {
+        } else if in_main || subagents.contains(model.as_str()) {
             // The engine can call the same model for auxiliary work, and the
             // totals do not tell it from a compaction or a subagent.
             out.push(Reading {

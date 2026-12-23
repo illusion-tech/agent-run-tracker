@@ -8,8 +8,8 @@ use std::process::Output;
 use serde_json::{Value, json};
 
 use super::session_events::{
-    OPUS, SESSION, T0, compacting, fixture, fixture_path, init, page, page_before, reply, reply_of,
-    result, starting, total,
+    OPUS, SESSION, T0, compacting, fixture, fixture_path, init, listed, page, page_before, reply,
+    reply_of, result, starting, total,
 };
 use super::{declare_datasets, init_empty_repo, run_art, temp_dir};
 
@@ -215,7 +215,7 @@ fn a_turn_is_imported_once_it_has_ended() {
         reply(20_500, "m2", [1, 13, 4], &["toolu_2"]),
     ];
     let (first, first_file) = cli.start();
-    let path = cli.file(&page(&events));
+    let path = cli.file(&page(&listed(events.clone())));
     let since = (T0 + 20_000).to_string();
     let until = (T0 + 29_999).to_string();
     // The Run began in the open turn: there is nothing to import yet.
@@ -240,7 +240,7 @@ fn a_turn_is_imported_once_it_has_ended() {
     ));
     events.push(init(30_100, "2.1.357"));
     events.push(reply(30_500, "m3", [1, 17, 1], &[]));
-    assert_eq!(cli.file(&page(&events)), path);
+    assert_eq!(cli.file(&page(&listed(events.clone()))), path);
     let later = [
         "ingest",
         "claude-code-events",
@@ -265,7 +265,7 @@ fn a_turn_is_imported_once_it_has_ended() {
         [1, 17, 1, 2],
         json!({OPUS: total([4, 40, 8, 13])}),
     ));
-    cli.file(&page(&events));
+    cli.file(&page(&listed(events.clone())));
     let next = cli.json(&[
         "ingest",
         "claude-code-events",
@@ -338,6 +338,7 @@ fn a_run_of_a_long_session_is_imported_from_its_own_pages() {
             ),
         ]);
     }
+    let session = listed(session);
     // Follow the cursor as the Skill does, for a Run that started within the
     // ninth turn and ended within the tenth.
     let bounds = [(T0 + 91_000).to_string(), (T0 + 101_000).to_string()];
@@ -424,15 +425,13 @@ fn a_turn_longer_than_a_page_is_imported_from_its_last_page_on() {
         let (message, call) = (format!("m{n}"), format!("toolu_{n}"));
         session.push(reply(20_100 + n * 10, &message, [1, 10, 2], &[&call]));
     }
-    let mut end = result(
+    session.push(result(
         22_000,
         "r2",
         [120, 1200, 240, 600],
         json!({OPUS: total([121, 1210, 242, 605])}),
-    );
-    end["result"]["internal_anthropic_catchall"]["begun_message_ids"] =
-        (1..=120).map(|n| format!("m{n}")).collect();
-    session.push(end);
+    ));
+    let session = listed(session);
 
     let (_, file) = cli.start();
     let before = fs::read(&file).unwrap();
@@ -497,18 +496,16 @@ fn a_reply_read_later_never_counts_its_turn_twice() {
     const HAIKU: &str = "claude-haiku-5-5";
     let cli = Cli::new();
     let v = [2, 10, 3, 5];
-    let mut end = result(22_000, "r2", v, json!({OPUS: total(v), HAIKU: total(v)}));
-    end["result"]["internal_anthropic_catchall"]["begun_message_ids"] = json!(["m2"]);
-    let whole = [
+    let whole = listed(vec![
         starting(0, "r0", json!({})),
         init(10_000, "2.1.357"),
         reply(10_500, "m1", [2, 10, 3], &[]),
         result(12_000, "r1", v, json!({OPUS: total(v)})),
         init(20_000, "2.1.357"),
         reply_of(HAIKU, None, 20_500, "m2", [2, 10, 3], &["toolu_2"]),
-        end,
-    ];
-    let mut early = whole.to_vec();
+        result(22_000, "r2", v, json!({OPUS: total(v), HAIKU: total(v)})),
+    ]);
+    let mut early = whole.clone();
     early.remove(5);
     let (_, file) = cli.start();
     let path = cli.file(&page(&early));
@@ -566,7 +563,7 @@ fn a_file_completed_later_never_counts_a_turn_twice() {
         json!({OPUS: total([4, 20, 6, 8]), HAIKU: total([5, 0, 0, 9])}),
     );
     spawned["result"]["internal_anthropic_catchall"]["subagent_stats"] = json!({"spawned": 1});
-    let whole = vec![
+    let whole = listed(vec![
         starting(0, "r0", json!({})),
         init(10_000, "2.1.357"),
         reply(10_500, "m1", [2, 10, 3], &[]),
@@ -581,7 +578,7 @@ fn a_file_completed_later_never_counts_a_turn_twice() {
         reply(20_500, "m3", [2, 10, 3], &["toolu_1"]),
         reply_of(HAIKU, Some("toolu_1"), 21_000, "s1", [4, 0, 0], &[]),
         spawned,
-    ];
+    ]);
     let without = |at: usize| {
         let mut events = whole.clone();
         events.remove(at);
@@ -645,6 +642,129 @@ fn a_file_completed_later_never_counts_a_turn_twice() {
     assert_eq!(count(&report, "turn_usage_records"), 3);
 }
 
+/// The engine did not always list the messages of a turn. When the file lacks
+/// the `init` and the reply of a turn, those of an interrupted turn just before
+/// it can look like its own, also in their input. A later file that holds them
+/// counts nothing again, whatever engine wrote the session.
+#[test]
+fn an_interrupted_turn_nearby_never_counts_the_next_one_twice() {
+    const HAIKU: &str = "claude-haiku-5-5";
+    for lists in [false, true] {
+        let mut whole = listed(vec![
+            starting(0, "r0", json!({})),
+            init(29_500, "2.1.287"),
+            reply(29_600, "x1", [10, 0, 0], &["toolu_x"]),
+            init(30_000, "2.1.287"),
+            compacting(30_200),
+            reply_of(HAIKU, None, 30_500, "b1", [10, 0, 0], &["toolu_b"]),
+            result(
+                32_000,
+                "b",
+                [10, 0, 0, 1],
+                json!({OPUS: total([10, 0, 0, 3]), HAIKU: total([10, 0, 0, 1])}),
+            ),
+        ]);
+        if !lists {
+            let body = &mut whole[6]["result"]["internal_anthropic_catchall"];
+            body.as_object_mut().unwrap().remove("begun_message_ids");
+        }
+        let mut early = whole.clone();
+        early.drain(3..6);
+        early.insert(3, whole[4].clone());
+
+        let cli = Cli::new();
+        let (_, file) = cli.start();
+        let path = cli.file(&page(&early));
+        let ingest = ["ingest", "claude-code-events", "--file", &path];
+        let first = cli.json(&ingest);
+        assert_eq!(first["events_written"], 1);
+        let held = fs::read_to_string(&file).unwrap();
+        assert!(held.contains("claude_code_session_events:turn:b:unknown"));
+        assert!(!held.contains("toolu_"));
+
+        cli.file(&page(&whole));
+        if lists {
+            // Now the turn is known to be of another model.
+            let error = cli.refused(&ingest);
+            assert!(error.contains("(turn_usage_conflict)"), "{error}");
+        } else {
+            assert_eq!(cli.json(&ingest)["events_written"], 0);
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), held);
+        cli.validate();
+        cli.end_with("missing_response_records");
+        cli.json(&["sync", "rebuild"]);
+        let report = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+        assert_eq!(count(&report, "observed_input_tokens"), 10);
+        assert_eq!(count(&report, "observed_output_tokens"), 1);
+    }
+}
+
+/// Pages that an earlier listing saved can leave a gap. The bounds of a listing
+/// that asks for no further page are bounds that the import takes.
+#[test]
+fn the_bounds_of_a_listing_are_taken_beside_an_older_page() {
+    let cli = Cli::new();
+    let mut session = vec![starting(0, "r0", json!({}))];
+    for n in 1..=3_i64 {
+        let (at, sum) = (n * 10_000, u64::try_from(n).unwrap());
+        session.extend([
+            init(at, "2.1.357"),
+            reply(
+                at + 500,
+                &format!("m{n}"),
+                [1, 0, 0],
+                &[&format!("toolu_{n}")],
+            ),
+            result(
+                at + 2_000,
+                &format!("r{n}"),
+                [1, 0, 0, 5],
+                json!({OPUS: total([sum, 0, 0, sum * 5])}),
+            ),
+        ]);
+    }
+    let session = listed(session);
+    let (_, file) = cli.start();
+    // The first page ends with the first turn, the second begins with the end
+    // of the second one, in which the Run before this one ended.
+    let raw = format!("{}{}", page(&session[..4]), page_before(&session, None, 4));
+    let path = cli.file(&raw);
+    let events = ["claude-code-events", "--file", &path];
+    let (started, previous) = ((T0 + 21_500).to_string(), (T0 + 21_000).to_string());
+    let listing = [
+        &["ingest", "inspect"][..],
+        &events,
+        &[
+            "--turns",
+            "--since-ms",
+            &started,
+            "--previous-ended-ms",
+            &previous,
+        ],
+    ];
+    let listing = cli.json(&listing.concat());
+    assert_eq!(
+        listing["turns"],
+        json!([{"started_at_ms": T0 + 30_000, "ended_at_ms": T0 + 32_000, "refusal": null}])
+    );
+    assert_eq!(listing["read_before_id"], Value::Null);
+    let start = listing["since_ms"].to_string();
+    let bounds = ["--since-ms", &start];
+    let preview = cli.json(&[&["ingest", "inspect"][..], &events, &bounds].concat());
+    assert_eq!(preview["turn_usage_records"], 1);
+    // A range that reaches into the gap is still refused.
+    let gap = (T0 + 20_000).to_string();
+    let before = fs::read(&file).unwrap();
+    let error = cli.refused(&[&["ingest"][..], &events, &["--since-ms", &gap]].concat());
+    assert!(error.contains("(unconnected_pages)"), "{error}");
+    assert_eq!(fs::read(&file).unwrap(), before);
+    let import = cli.json(&[&["ingest"][..], &events, &bounds].concat());
+    assert_eq!(import["events_written"], 2);
+    assert!(fs::read_to_string(&file).unwrap().contains(":turn:r3:"));
+    cli.validate();
+}
+
 /// A turn in which one Run ended and the next one started goes to the first of
 /// them, whichever imports first, and never keeps the other from its own turns.
 #[test]
@@ -670,6 +790,7 @@ fn a_turn_of_two_runs_goes_to_the_one_in_which_it_began() {
     };
     let mut events = vec![starting(0, "r0", json!({}))];
     events.extend((1..=3).flat_map(turn));
+    let events = listed(events);
     // The first Run ended in the second turn, in which the next one started.
     let handoff = [(T0 + 21_000).to_string(), (T0 + 21_500).to_string()];
     let began = (T0 + 10_600).to_string();
@@ -787,7 +908,7 @@ fn no_report_shows_a_possible_auxiliary_call_as_a_lower_bound() {
     let cli = Cli::new();
     // The main loop used 10 tokens, the compaction 5, an auxiliary call 100.
     // The next turn has no more than its own usage, so its cost is known.
-    let events = [
+    let events = listed(vec![
         starting(0, "r0", json!({})),
         init(10_100, "2.1.357"),
         compacting(10_200),
@@ -808,7 +929,7 @@ fn no_report_shows_a_possible_auxiliary_call_as_a_lower_bound() {
         ),
         init(30_100, "2.1.357"),
         reply(30_500, "m3", [1, 1, 1], &[]),
-    ];
+    ]);
     let (run, file) = cli.start();
     let path = cli.file(&page(&events));
     let import = cli.json(&["ingest", "claude-code-events", "--file", &path]);
