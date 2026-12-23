@@ -103,21 +103,15 @@ pub struct Cutoff {
 /// subagent's `agt_` digest and the bounds.
 type ProofRange = (String, String, Option<String>, Option<i64>, Option<i64>);
 
-/// The inclusive bounds a coverage proof states, `None` for none.
-type ProofBounds = (Option<i64>, Option<i64>);
-
 /// What a Run's coverage proofs already state, for an import into it.
 #[derive(Clone, Debug, Default)]
 pub struct Held {
     /// By session anchor, the compaction calls that the proofs of its main
-    /// transcript saw in its log.
+    /// transcript saw in its log, in their selection or before it.
     seen: HashMap<String, HashSet<String>>,
     /// Each range that `art run finalize` closed at the Run's cutoff, and
     /// whether each proof of it could tell the session's compaction calls.
     closed: HashMap<ProofRange, bool>,
-    /// By session anchor, the bounds of each range of its main transcript
-    /// that the Run holds.
-    ranges: HashMap<String, Vec<ProofBounds>>,
 }
 
 impl Held {
@@ -140,12 +134,6 @@ impl Held {
             ) else {
                 continue;
             };
-            if file == "main" {
-                held.ranges
-                    .entry(anchor.to_owned())
-                    .or_default()
-                    .push((record["since_ms"].as_i64(), record["until_ms"].as_i64()));
-            }
             let calls = record["compaction_calls"].as_array();
             if record["cutoff"] == true {
                 let range = (
@@ -162,6 +150,14 @@ impl Held {
                     .entry(anchor.to_owned())
                     .or_default()
                     .extend(calls.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            if let Some(calls) = record["earlier_compaction_calls"].as_array() {
+                held.seen.entry(anchor.to_owned()).or_default().extend(
+                    calls
+                        .iter()
+                        .filter_map(|earlier| earlier["call"].as_str())
+                        .map(str::to_owned),
+                );
             }
         }
         held
@@ -185,16 +181,6 @@ impl Held {
             filter.until_ms,
         );
         self.closed.get(&range).copied()
-    }
-
-    /// Whether a range of the session's main transcript that the Run holds
-    /// covers a start at `at`: a compaction call sent then is the Run's own.
-    fn covers(&self, anchor: &PublicAnchor, at: i64) -> bool {
-        self.ranges.get(anchor.as_str()).is_some_and(|ranges| {
-            ranges.iter().any(|(since, until)| {
-                since.is_none_or(|since| at >= since) && until.is_none_or(|until| at <= until)
-            })
-        })
     }
 
     /// What `log`, the compaction log of `session` as an import with

@@ -345,6 +345,18 @@ pub struct Provenance {
     pub adapter_version: String,
 }
 
+/// A compaction call that the session's log shows before the selection of a
+/// main transcript's proof.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EarlierCall {
+    /// The ID of its `sent` record (`cal_`).
+    pub call: String,
+    /// The root of the segment it summarized (`seg_`).
+    pub segment: String,
+    /// When it was sent. A range that covers this time holds the call.
+    pub sent_at_ms: i64,
+}
+
 /// What one import of a Claude Code transcript file proves about the range
 /// it selected, by file: counts and digests only
 /// (`docs/sources/claude_code_transcript.md`, coverage proof). Each states
@@ -412,13 +424,12 @@ pub enum CoverageProof {
         /// `None` when the import cannot tell, as for a copy of the
         /// transcript, or a log it cannot read.
         compaction_calls: Option<Vec<String>>,
-        /// Of `boundary_segments`, those whose compaction call the log shows
-        /// sent before the selection and answered by the time of the
-        /// boundary: a summary computed ahead, whose call is no work of the
-        /// range. This pairs the boundary and is no usage. Absent when there
-        /// is none.
+        /// For each of `boundary_segments` whose summary the harness computed
+        /// ahead, from a call sent before the selection: every call for the
+        /// segment that the log shows before the selection. They pair the
+        /// boundary and are no usage. Absent when there is none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        earlier_boundary_segments: Vec<String>,
+        earlier_compaction_calls: Vec<EarlierCall>,
         /// The entry points and engine versions that the selected messages
         /// and boundaries name, as `<entrypoint>@<x.y.z>`; `unknown` stands
         /// for a part a record does not name validly.

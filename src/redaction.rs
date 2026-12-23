@@ -147,10 +147,12 @@ const TRANSCRIPT_COVERAGE_MAIN_KEYS: &[&str] = &[
     "unrooted_boundaries",
     "session_compacted",
     "compaction_calls",
-    "earlier_boundary_segments",
+    "earlier_compaction_calls",
     "engines",
     "provenance",
 ];
+
+const EARLIER_CALL_KEYS: &[&str] = &["call", "segment", "sent_at_ms"];
 
 const TRANSCRIPT_COVERAGE_SUBAGENT_KEYS: &[&str] = &[
     "file",
@@ -408,6 +410,26 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
             COPILOT_FIELD_EVIDENCE_VALUE_KEYS,
             &mut violations,
         );
+    }
+    if let Some(calls) = obj.get("earlier_compaction_calls") {
+        // A proof without such a call leaves the field out, so that it has
+        // one serialization.
+        match calls.as_array().filter(|calls| !calls.is_empty()) {
+            Some(calls) => {
+                for (idx, call) in calls.iter().enumerate() {
+                    check_object_whitelist(
+                        call,
+                        &format!("earlier_compaction_calls[{idx}]"),
+                        EARLIER_CALL_KEYS,
+                        &mut violations,
+                    );
+                }
+            }
+            None => violations.push(
+                "字段 `earlier_compaction_calls` 必须是非空数组；没有这样的调用时应省略该字段"
+                    .into(),
+            ),
+        }
     }
     if let Some(raw_usage) = obj.get("raw_usage")
         && !raw_usage.is_null()

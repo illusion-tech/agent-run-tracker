@@ -12,8 +12,8 @@ use super::{
 };
 use crate::identity::{PublicAnchor, RecordKey, TranscriptRecord};
 use crate::schema::{
-    CoverageProof, EventEnvelope, EventPayload, NormalizedUsage, format_engine_version,
-    public_coverage_digest,
+    CoverageProof, EarlierCall, EventEnvelope, EventPayload, NormalizedUsage,
+    format_engine_version, public_coverage_digest,
 };
 
 /// Which file of a session an import read, judged from its records.
@@ -303,11 +303,10 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                         .as_deref()
                         .map(|calls| compact::selected_calls(calls, input.filter))
                         .transpose()?,
-                    earlier_boundary_segments: earlier_segments(
+                    earlier_compaction_calls: earlier_calls(
                         &counts.closings,
                         calls.as_deref().unwrap_or_default(),
-                        input,
-                        anchor,
+                        input.filter,
                     )?,
                     engines: counts.engines.into_iter().collect(),
                 }
@@ -318,47 +317,49 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
     Ok(out)
 }
 
-/// The `seg_` digests of the segments whose selected boundary waited for a
-/// call sent before the selection: the harness computed the summary ahead
-/// (`precomputed`), the log holds an answered call for the segment that was
-/// sent before the lower bound and answered by the time of the boundary, and
-/// none that the selection holds. Such a call is no work of this range. One
-/// that another range of the Run covers is the Run's own, so the Run has to
-/// hold it and the proof does not vouch for it.
+/// The calls that the log shows before the selection for each segment whose
+/// selected boundary waited for one of them: the harness computed the
+/// summary ahead (`precomputed`), and a call for the segment was sent before
+/// the lower bound and answered by the time of the boundary. A segment that
+/// an answered call of the selection summarized is left out, since that call
+/// pairs the boundary once it is imported. Whether a call is work of a Run
+/// after all, because another range covers it, is for the report to judge,
+/// from the time stated here.
 ///
 /// # Errors
 /// As the selection.
-fn earlier_segments(
+fn earlier_calls(
     closings: &BTreeMap<String, Vec<Option<i64>>>,
     calls: &[compact::LogCall],
-    input: &Input<'_, '_>,
-    anchor: &PublicAnchor,
-) -> Result<Vec<String>, String> {
-    let Some(since) = input.filter.since_ms else {
+    filter: &TranscriptFilter,
+) -> Result<Vec<EarlierCall>, String> {
+    let Some(since) = filter.since_ms else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for (root, closings) in closings {
-        let mut earlier = Vec::new();
-        let mut own = false;
-        for call in calls {
-            let (Some(answered), Some(named)) = (call.answered, &call.root) else {
-                continue;
-            };
-            if named != root {
-                continue;
-            }
-            own |= input.filter.selects(Some(call.start))? || input.held.covers(anchor, call.start);
+        let mut before = Vec::new();
+        let mut selected = false;
+        for call in calls.iter().filter(|call| call.root.as_ref() == Some(root)) {
+            selected |= call.answered.is_some() && filter.selects(Some(call.start))?;
             if call.start < since {
-                earlier.push(answered);
+                before.push(call);
             }
         }
-        let paired = closings.iter().all(|closing| {
-            closing.is_some_and(|at| earlier.iter().any(|answered| *answered <= at))
-        });
-        if paired && !own {
-            out.push(public_coverage_digest("seg_", root));
+        let waited = |at: i64| {
+            before
+                .iter()
+                .any(|call| call.answered.is_some_and(|answered| answered <= at))
+        };
+        if selected || !closings.iter().all(|closing| closing.is_some_and(waited)) {
+            continue;
         }
+        let segment = public_coverage_digest("seg_", root);
+        out.extend(before.into_iter().map(|call| EarlierCall {
+            call: call.digest.clone(),
+            segment: segment.clone(),
+            sent_at_ms: call.start,
+        }));
     }
     out.sort();
     Ok(out)

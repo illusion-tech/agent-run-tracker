@@ -13,8 +13,8 @@ use agent_run_tracker::identity::{ArtCliEvent, RecordKey, TranscriptRecord};
 use agent_run_tracker::redaction::check_raw_public_event_json;
 use agent_run_tracker::rules::record_violations;
 use agent_run_tracker::schema::{
-    Completeness, CoverageProof, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
-    MetricScope, Provenance, RunStatus, coverage_proof_digest, public_coverage_digest,
+    Completeness, CoverageProof, EVENT_SCHEMA_VERSION, EarlierCall, EventEnvelope, EventPayload,
+    MetricMode, MetricScope, Provenance, RunStatus, coverage_proof_digest, public_coverage_digest,
 };
 use agent_run_tracker::store::TelemetryDb;
 use serde_json::{Value, json};
@@ -331,7 +331,7 @@ fn main_proof(
         unrooted_boundaries,
         session_compacted,
         compaction_calls: None,
-        earlier_boundary_segments: vec![],
+        earlier_compaction_calls: vec![],
         engines: engines.iter().map(|e| (*e).to_owned()).collect(),
     }
 }
@@ -2329,30 +2329,37 @@ fn a_run_that_misses_the_second_call_of_a_segment_keeps_the_lower_bound() {
 fn a_boundary_written_after_its_call_pairs_across_runs() {
     // Run 1 holds A, its subagent, C and the call sent at 8; Run 2 holds the
     // boundary at 9 and D.
+    let mut db = store();
     let early = (None, Some(8));
     let late = (Some(9), None);
-    let split = |session: &[Value]| {
-        let mut db = store();
-        import(&mut db, 1, session, early);
-        import(&mut db, 1, &subagent_file(), early);
-        import(&mut db, 2, session, late);
-        import(&mut db, 2, &compaction_log("R"), late);
-        db
-    };
-    // Run 1 never imported the log, so its call is unproven. Run 2 saw in
-    // the log that the call came before its range: what Run 1 misses is no
-    // work of Run 2.
-    let mut db = split(&clean_session());
+    import(&mut db, 1, &clean_session(), early);
+    import(&mut db, 1, &subagent_file(), early);
+    import(&mut db, 2, &clean_session(), late);
+    import(&mut db, 2, &compaction_log("R"), late);
+    // Run 1 never imported the log: its call is unproven, and Run 2's
+    // boundary has no call. That Run 2 saw the call in the log is not
+    // enough, since it is the work of a Run.
     assert_eq!(verdict(&db, 1), checks(&["compaction_unproven"]));
-    assert_eq!(verdict(&db, 2), None);
+    assert_eq!(verdict(&db, 2), checks(&["compaction_unmatched"]));
     import(&mut db, 1, &compaction_log("R"), early);
     assert_eq!(verdict(&db, 1), None);
     assert_eq!(verdict(&db, 2), None);
-    // A summary that was not computed ahead vouches for no earlier call:
-    // the boundary pairs once Run 1 holds it.
-    let mut db = split(&waited_for());
+}
+
+#[test]
+fn a_call_that_an_earlier_run_could_not_see_is_not_lost() {
+    // The log was away when Run 1, whose range covers the call at 2, was
+    // imported, so nothing in Run 1 shows the call. Run 2 saw it.
+    let mut db = store_with(Some(vec![]));
+    let early = (None, Some(4));
+    import(&mut db, 1, &clean_session(), early);
+    import(&mut db, 1, &subagent_file(), early);
+    db.log = Some(early_call());
+    import(&mut db, 2, &clean_session(), AFTER_CALL);
     assert_eq!(verdict(&db, 2), checks(&["compaction_unmatched"]));
-    import(&mut db, 1, &compaction_log("R"), early);
+    assert_eq!(verdict(&db.rebuilt(), 2), checks(&["compaction_unmatched"]));
+    import(&mut db, 1, &early_call(), early);
+    assert_eq!(verdict(&db, 1), None);
     assert_eq!(verdict(&db, 2), None);
 }
 
@@ -2373,14 +2380,9 @@ fn early_call() -> Vec<Value> {
 /// The range that holds C, boundary K and D, after the early call.
 const AFTER_CALL: Bounds = (Some(5), None);
 
-/// The segments whose call came before the selection, as the main proof of
-/// an import of `records` into a Run that holds `held` states them.
-fn earlier_with(
-    records: &[Value],
-    log: Option<Vec<Value>>,
-    (since, until): Bounds,
-    held: &Held,
-) -> Vec<String> {
+/// The calls before the selection, as the main proof of an import of
+/// `records` states them.
+fn earlier(records: &[Value], log: Option<Vec<Value>>, (since, until): Bounds) -> Vec<EarlierCall> {
     let lines: Vec<(usize, Value)> = records.iter().cloned().enumerate().collect();
     let filter = TranscriptFilter {
         since_ms: since.map(ms),
@@ -2391,13 +2393,14 @@ fn earlier_with(
         Some(records) => CompactionLog::Read(records.clone()),
         None => CompactionLog::Unknown,
     };
-    let parsed = parse_with_logs(&run(1), "prod", None, &filter, &lines, &found, held).unwrap();
+    let held = Held::default();
+    let parsed = parse_with_logs(&run(1), "prod", None, &filter, &lines, &found, &held).unwrap();
     let event = &parsed.coverage[0];
     assert_eq!(record_violations(event), vec![]);
     let raw = serde_json::to_value(event).unwrap();
     assert_eq!(check_raw_public_event_json(&raw), Ok(()));
     let CoverageProof::Main {
-        earlier_boundary_segments,
+        earlier_compaction_calls,
         ..
     } = proof(event)
     else {
@@ -2405,14 +2408,19 @@ fn earlier_with(
     };
     // Stated only when there is one, so any other proof stays as it was.
     assert_eq!(
-        raw.get("earlier_boundary_segments").is_some(),
-        !earlier_boundary_segments.is_empty()
+        raw.get("earlier_compaction_calls").is_some(),
+        !earlier_compaction_calls.is_empty()
     );
-    earlier_boundary_segments.clone()
+    earlier_compaction_calls.clone()
 }
 
-fn earlier(records: &[Value], log: Option<Vec<Value>>, bounds: Bounds) -> Vec<String> {
-    earlier_with(records, log, bounds, &Held::default())
+/// The call `sent`, for the segment that prompt R starts, sent at `at`.
+fn before(sent: &str, at: u32) -> EarlierCall {
+    EarlierCall {
+        call: cal(sent),
+        segment: seg("R"),
+        sent_at_ms: ms(at),
+    }
 }
 
 #[test]
@@ -2475,17 +2483,31 @@ fn a_log_that_does_not_show_the_early_call_keeps_the_lower_bound() {
 
 #[test]
 fn only_an_answered_call_before_the_selection_is_stated_as_earlier() {
-    let paired = vec![seg("R")];
-    let none: Vec<String> = vec![];
+    let none: Vec<EarlierCall> = vec![];
     let session = clean_session();
     assert_eq!(
         earlier(&session, Some(early_call()), AFTER_CALL),
-        paired,
+        vec![before("s0", 2)],
         "answered before the range"
     );
     // The answer can fall in the range: the call belongs where it was sent.
     let answered = |at| vec![sent("s0", "R", 4), came("c0", "s0", Some("req_0"), at)];
-    assert_eq!(earlier(&session, Some(answered(9)), AFTER_CALL), paired);
+    assert_eq!(
+        earlier(&session, Some(answered(9)), AFTER_CALL),
+        vec![before("s0", 4)]
+    );
+    // Beside one that pairs the boundary, every other call for the segment
+    // before the range is stated too, and none for another segment.
+    let mut several = early_call();
+    several.extend([
+        sent("s2", "R", 3),
+        came("c2", "s2", None, 4),
+        sent("s3", "elsewhere", 3),
+        came("c3", "s3", Some("req_3"), 4),
+    ]);
+    let mut both = vec![before("s0", 2), before("s2", 3)];
+    both.sort();
+    assert_eq!(earlier(&session, Some(several), AFTER_CALL), both);
     for (what, log) in [
         ("answered after the boundary", answered(10)),
         ("still running", vec![sent("s0", "R", 2)]),
@@ -2533,25 +2555,75 @@ fn a_call_that_another_range_of_the_run_covers_has_to_be_imported() {
     // The first range has no upper bound and was read before the call at 4,
     // so its proof does not name the call. The call is the Run's own.
     let call = vec![sent("s0", "R", 4), came("c0", "s0", Some("req_0"), 5)];
+    let late = (Some(6), None);
+    let missing = checks(&["compaction_unmatched", "compaction_unproven"]);
     let mut db = store_with(Some(vec![]));
     import(&mut db, 1, &clean_session()[..4], WHOLE);
     import(&mut db, 1, &subagent_file(), WHOLE);
     db.log = Some(call.clone());
-    let late = (Some(6), None);
     import(&mut db, 1, &clean_session(), late);
-    assert_eq!(verdict(&db, 1), checks(&["compaction_unmatched"]));
+    assert_eq!(verdict(&db, 1), missing);
     import(&mut db, 1, &call, WHOLE);
     assert_eq!(verdict(&db, 1), None);
-    // A range that ends before the call leaves it out.
-    let first = parse(&run(1), &clean_session()[..4], None, Some(3));
-    let held = Held::read(&run_file(&first.coverage));
-    assert_eq!(
-        earlier_with(&clean_session(), Some(call.clone()), late, &held),
-        vec![seg("R")]
-    );
-    let first = parse(&run(1), &clean_session()[..4], None, Some(4));
-    let held = Held::read(&run_file(&first.coverage));
-    assert!(earlier_with(&clean_session(), Some(call), late, &held).is_empty());
+    // Between two ranges, or beside a range whose bound it touches: only a
+    // call that a range covers is the Run's own.
+    for (end, expected) in [(3, None), (4, missing)] {
+        let first = (None, Some(end));
+        let mut db = store_with(Some(vec![]));
+        import(&mut db, 1, &clean_session()[..4], first);
+        import(&mut db, 1, &subagent_file(), first);
+        db.log = Some(call.clone());
+        import(&mut db, 1, &clean_session(), late);
+        assert_eq!(verdict(&db, 1), expected, "{end}");
+    }
+}
+
+#[test]
+fn a_range_added_while_the_log_is_away_does_not_hide_the_call() {
+    // The Run was imported from 5 on, where its proof saw the call at 2.
+    // Then the log was moved away and the Run's start was added, as one
+    // range over everything or as one that ends before the first.
+    let missing = checks(&["compaction_unmatched", "compaction_unproven"]);
+    for added in [(Some(0), Some(12)), (Some(0), Some(4))] {
+        let narrow = |held: bool| {
+            let mut db = store_with(Some(early_call()));
+            import(&mut db, 1, &clean_session(), (Some(5), Some(12)));
+            assert_eq!(verdict(&db, 1), None);
+            db.log = Some(vec![]);
+            if held {
+                import(&mut db, 1, &clean_session(), added);
+            } else {
+                // As an import that does not read the Run's proofs, such as
+                // one of ART 0.10.0, states no call where the log is gone.
+                let mut proofs = store_with(Some(vec![]));
+                import(&mut proofs, 1, &clean_session(), added);
+                db.ingest(proofs.events);
+            }
+            import(&mut db, 1, &subagent_file(), added);
+            assert_eq!(verdict(&db, 1), missing, "{added:?} {held}");
+            assert_eq!(verdict(&db.rebuilt(), 1), missing, "{added:?} {held}");
+            db
+        };
+        narrow(false);
+        let mut db = narrow(true);
+        let requests = |db: &Store| db.task_summary(&task(1)).unwrap().single_model_requests;
+        // A, C, D and the subagent's reply.
+        assert_eq!(requests(&db), 4);
+        // A log that lost the call tells no more than a missing one.
+        db.log = Some(vec![sent("s9", "R", 3), came("c9", "s9", Some("req_9"), 4)]);
+        import(&mut db, 1, &clean_session(), added);
+        assert_eq!(verdict(&db, 1), missing, "{added:?}");
+        // With the log back, the transcript read again names the call. The
+        // Run is complete once it holds the call, which counts once.
+        db.log = Some(early_call());
+        import(&mut db, 1, &clean_session(), added);
+        assert_eq!(verdict(&db, 1), missing, "{added:?}");
+        import(&mut db, 1, &early_call(), added);
+        for db in [&db, &db.rebuilt()] {
+            assert_eq!(verdict(db, 1), None, "{added:?}");
+            assert_eq!(requests(db), 5, "{added:?}");
+        }
+    }
 }
 
 #[test]
@@ -2577,7 +2649,7 @@ fn a_range_closed_at_the_cutoff_states_the_earlier_call_again() {
 }
 
 #[test]
-fn an_earlier_segment_has_to_fit_the_rest_of_its_proof() {
+fn an_earlier_call_has_to_fit_the_rest_of_its_proof() {
     let lines: Vec<(usize, Value)> = clean_session().into_iter().enumerate().collect();
     let filter = TranscriptFilter {
         since_ms: Some(ms(5)),
@@ -2592,12 +2664,22 @@ fn an_earlier_segment_has_to_fit_the_rest_of_its_proof() {
     let text = serde_json::to_string(&event).unwrap();
     assert_eq!(serde_json::from_str::<EventEnvelope>(&text).unwrap(), event);
     // A tampered proof with an identity of its own: the shape alone fails.
-    let codes = |change: &dyn Fn(&mut CoverageProof)| -> Vec<&str> {
+    type Change = fn(&mut Option<i64>, &mut Option<Vec<String>>, &mut Vec<EarlierCall>);
+    let codes = |change: Change| -> Vec<&str> {
         let mut event = event.clone();
         let EventPayload::TranscriptCoverage { proof, provenance } = &mut event.payload else {
             unreachable!()
         };
-        change(proof);
+        let CoverageProof::Main {
+            since_ms,
+            compaction_calls,
+            earlier_compaction_calls,
+            ..
+        } = proof
+        else {
+            unreachable!()
+        };
+        change(since_ms, compaction_calls, earlier_compaction_calls);
         let digest = coverage_proof_digest(
             &event.run_id,
             provenance.source_anchor.as_deref().unwrap(),
@@ -2610,29 +2692,60 @@ fn an_earlier_segment_has_to_fit_the_rest_of_its_proof() {
         .encode();
         record_violations(&event).iter().map(|v| v.code).collect()
     };
-    assert!(codes(&|_| {}).is_empty());
-    let shape = vec!["transcript_coverage_shape"];
-    let main = |change: fn(&mut Option<i64>, &mut Option<Vec<String>>, &mut Vec<String>)| {
-        codes(&move |proof| {
-            let CoverageProof::Main {
-                since_ms,
-                compaction_calls,
-                earlier_boundary_segments,
-                ..
-            } = proof
-            else {
-                unreachable!()
-            };
-            change(since_ms, compaction_calls, earlier_boundary_segments);
-        })
-    };
-    assert_eq!(main(|since, _, _| *since = None), shape);
-    assert_eq!(main(|_, calls, _| *calls = None), shape);
-    // A segment that no selected boundary closes, one stated twice and one
-    // that is no digest.
-    assert_eq!(main(|_, _, list| list[0] = seg("elsewhere")), shape);
-    assert_eq!(main(|_, _, list| list.push(list[0].clone())), shape);
-    assert_eq!(main(|_, _, list| list[0] = "R".to_owned()), shape);
+    assert!(codes(|_, _, _| {}).is_empty());
+    let tampered: [(&str, Change); 9] = [
+        ("no lower bound", |since, _, _| *since = None),
+        ("sent at the lower bound", |since, _, list| {
+            list[0].sent_at_ms = since.unwrap();
+        }),
+        ("the log could not be read", |_, calls, _| *calls = None),
+        ("a call of the selection", |_, calls, list| {
+            *calls = Some(vec![list[0].call.clone()]);
+        }),
+        ("no selected boundary", |_, _, list| {
+            list[0].segment = seg("elsewhere");
+        }),
+        ("stated twice", |_, _, list| list.push(list[0].clone())),
+        ("not sorted", |_, _, list| {
+            list.push(before("s1", 3));
+            list.sort_by(|a, b| b.cmp(a));
+        }),
+        ("a call that is no digest", |_, _, list| {
+            list[0].call = "s0".to_owned();
+        }),
+        ("a segment that is no digest", |_, _, list| {
+            list[0].segment = "R".to_owned();
+        }),
+    ];
+    for (what, change) in tampered {
+        assert_eq!(codes(change), vec!["transcript_coverage_shape"], "{what}");
+    }
+}
+
+#[test]
+fn a_proof_without_an_earlier_call_leaves_the_field_out() {
+    // An empty list says the same as no field, and reads as the same proof
+    // with the same identity: `art validate` takes only one of them, in a
+    // proof with a lower bound and in one without.
+    for since in [None, Some(100)] {
+        let event = parse(&run(1), &main_session(), since, None)
+            .coverage
+            .remove(0);
+        let raw = serde_json::to_value(&event).unwrap();
+        assert_eq!(check_raw_public_event_json(&raw), Ok(()));
+        for empty in [json!([]), Value::Null, json!({})] {
+            let mut raw = raw.clone();
+            raw["earlier_compaction_calls"] = empty.clone();
+            let refused = check_raw_public_event_json(&raw).unwrap_err();
+            assert_eq!(refused.len(), 1, "{empty} {refused:?}");
+            assert!(refused[0].contains("earlier_compaction_calls"));
+        }
+        // A call holds its three fields and no other.
+        let mut raw = raw.clone();
+        let call = json!({"call": cal("s0"), "segment": seg("R"), "sent_at_ms": 1, "note": "x"});
+        raw["earlier_compaction_calls"] = json!([call]);
+        assert!(check_raw_public_event_json(&raw).is_err());
+    }
 }
 
 #[test]
