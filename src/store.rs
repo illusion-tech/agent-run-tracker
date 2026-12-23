@@ -370,7 +370,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 28;
+const CACHE_SCHEMA_VERSION: u32 = 29;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -416,6 +416,7 @@ const DERIVED_TABLES: &[&str] = &[
     "retired_records",
     "transcript_coverage",
     "transcript_coverage_items",
+    "transcript_earlier_calls",
     "transcript_requests",
 ];
 
@@ -599,8 +600,7 @@ impl TelemetryDb {
                     ON transcript_coverage(run_id, file);
                 -- The digests a proof lists: its `request` records; the
                 -- `launched` subagents, their `launch`es, the end of each
-                -- `finished` launch, the `boundary` segments, those of them
-                -- whose call came `earlier` than the selection and the
+                -- `finished` launch, the `boundary` segments and the
                 -- compaction calls it `saw` of a main transcript; the
                 -- `final` reply of each launch of a subagent file; the
                 -- `compaction` segments of a log with the number of calls
@@ -614,6 +614,15 @@ impl TelemetryDb {
                 );
                 CREATE INDEX IF NOT EXISTS idx_transcript_coverage_items_digest
                     ON transcript_coverage_items(kind, digest);
+                -- The compaction calls that a main proof saw before its
+                -- selection, for the segments of its boundaries.
+                CREATE TABLE IF NOT EXISTS transcript_earlier_calls (
+                    ingest_event_id TEXT NOT NULL,
+                    call TEXT NOT NULL,
+                    segment TEXT NOT NULL,
+                    sent_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (ingest_event_id, call)
+                );
                 -- The `req_` digest of each Claude Code transcript request's
                 -- identity, as coverage proofs list them.
                 CREATE TABLE IF NOT EXISTS transcript_requests (
@@ -967,7 +976,30 @@ impl TelemetryDb {
                         SELECT d.* FROM transcript_decisive d
                         JOIN anchors a ON a.run_id = d.run_id AND a.source_anchor = d.source_anchor
                     ),
-                    main AS (SELECT * FROM proofs WHERE file = 'main')
+                    main AS (SELECT * FROM proofs WHERE file = 'main'),
+                    -- The calls that a main proof of the Run saw before its
+                    -- selection. The time a call was sent tells whether a
+                    -- main selection of the Run (`own`) or of any Run
+                    -- (`covered`) holds it after all, whatever the import of
+                    -- that selection could read of the log.
+                    earlier AS (
+                        SELECT c.run_id, c.source_anchor, c.replaced, e.call, e.segment,
+                               EXISTS (
+                                 SELECT 1 FROM main m
+                                 WHERE m.source_anchor = c.source_anchor
+                                   AND e.sent_at_ms >= COALESCE(m.since_ms, e.sent_at_ms)
+                                   AND e.sent_at_ms <= COALESCE(m.until_ms, e.sent_at_ms)
+                               ) AS covered,
+                               EXISTS (
+                                 SELECT 1 FROM main m
+                                 WHERE m.source_anchor = c.source_anchor AND m.run_id = c.run_id
+                                   AND e.sent_at_ms >= COALESCE(m.since_ms, e.sent_at_ms)
+                                   AND e.sent_at_ms <= COALESCE(m.until_ms, e.sent_at_ms)
+                               ) AS own
+                        FROM transcript_current c
+                        JOIN transcript_earlier_calls e ON e.ingest_event_id = c.ingest_event_id
+                        JOIN anchors a ON a.run_id = c.run_id AND a.source_anchor = c.source_anchor
+                    )
                     -- Every session of the Run's requests has a proof of
                     -- its main transcript in the Run.
                     SELECT a.run_id, 'coverage_proof_missing' AS check_name FROM anchors a
@@ -1057,12 +1089,24 @@ impl TelemetryDb {
                           AND p.digest = c.digest
                       )
                     UNION
+                    -- So is each call that a proof of the Run saw before its
+                    -- own selection, when another selection of the Run
+                    -- covers it.
+                    SELECT e.run_id, 'compaction_unproven' FROM earlier e
+                    WHERE e.own
+                      AND NOT EXISTS (
+                        SELECT 1 FROM transcript_items p
+                        WHERE p.file = 'compaction' AND p.kind = 'call'
+                          AND p.run_id = e.run_id AND p.source_anchor = e.source_anchor
+                          AND p.digest = e.call
+                      )
+                    UNION
                     -- Each boundary in the Run's range pairs with an answered
                     -- compaction call of its session, imported into any Run:
                     -- a precomputed call can start in an earlier range. Or
-                    -- the Run's own proof of the transcript saw in the log
-                    -- that the call came before the range: no Run may hold
-                    -- it, and it is no work of this one.
+                    -- a proof of the Run saw its call before the selection,
+                    -- and no selection of any Run covers a call for the
+                    -- segment: it is no Run's work, so none has to hold it.
                     SELECT b.run_id, 'compaction_unmatched' FROM transcript_items b
                     JOIN anchors a ON a.run_id = b.run_id AND a.source_anchor = b.source_anchor
                     WHERE b.file = 'main' AND b.kind = 'boundary'
@@ -1071,11 +1115,17 @@ impl TelemetryDb {
                         WHERE c.file = 'compaction' AND c.kind = 'compaction'
                           AND c.source_anchor = b.source_anchor AND c.digest = b.digest
                       )
-                      AND NOT EXISTS (
-                        SELECT 1 FROM transcript_items e
-                        WHERE e.file = 'main' AND e.kind = 'earlier'
-                          AND e.run_id = b.run_id
-                          AND e.source_anchor = b.source_anchor AND e.digest = b.digest
+                      AND (
+                        NOT EXISTS (
+                          SELECT 1 FROM earlier e
+                          WHERE e.run_id = b.run_id AND e.source_anchor = b.source_anchor
+                            AND e.segment = b.digest AND NOT e.replaced
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM earlier e
+                          WHERE e.run_id = b.run_id AND e.source_anchor = b.source_anchor
+                            AND e.segment = b.digest AND e.covered
+                        )
                       )
                     UNION
                     SELECT run_id, 'compaction_unmatched' FROM main WHERE unrooted > 0
@@ -2475,6 +2525,7 @@ impl TelemetryDb {
         let mut row = TranscriptCoverageRow::default();
         let none = Vec::new();
         let mut items: BTreeMap<(&str, &String), i64> = BTreeMap::new();
+        let mut earlier: &[crate::schema::EarlierCall] = &[];
         match proof {
             CoverageProof::Main {
                 since_ms,
@@ -2492,7 +2543,7 @@ impl TelemetryDb {
                 boundary_segments,
                 unrooted_boundaries,
                 compaction_calls,
-                earlier_boundary_segments,
+                earlier_compaction_calls,
                 engines,
                 ..
             } => {
@@ -2512,13 +2563,13 @@ impl TelemetryDb {
                     engine_verified: engines_verified(engines),
                     ..row
                 };
+                earlier = earlier_compaction_calls;
                 for (kind, list) in [
                     ("request", requests),
                     ("launched", launched_agents),
                     ("launch", launches),
                     ("finished", finished_launches),
                     ("boundary", boundary_segments),
-                    ("earlier", earlier_boundary_segments),
                     ("saw", compaction_calls.as_ref().unwrap_or(&none)),
                 ] {
                     for digest in list {
@@ -2633,6 +2684,15 @@ impl TelemetryDb {
                     "INSERT OR IGNORE INTO transcript_coverage_items (ingest_event_id, kind, digest, calls)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![event.ingest_event_id, kind, digest, calls],
+                )
+                .map_err(error)?;
+        }
+        for call in earlier {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO transcript_earlier_calls (ingest_event_id, call, segment, sent_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![event.ingest_event_id, call.call, call.segment, call.sent_at_ms],
                 )
                 .map_err(error)?;
         }

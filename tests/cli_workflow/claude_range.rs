@@ -1066,21 +1066,18 @@ fn a_finalized_run_is_complete_once_its_moved_log_is_back() {
     }
 }
 
-/// Claude Code sent the compaction call while no Run was active and wrote
-/// its boundary into the next Run. No Run holds the call, and the Run whose
-/// range holds the boundary is complete without it. A log that does not
-/// show the call keeps the lower bound until it does.
-#[test]
-fn a_run_is_complete_when_its_boundary_waited_for_an_earlier_call() {
-    let cli = Cli::new();
-    let (run, run_file) = cli.start();
+/// A session whose boundary at 10:00:07 waited for a compaction call sent at
+/// 10:00:01, where the harness writes it: the transcript and the path of its
+/// compaction log, which is not written yet. A is sent at 10:00:05 and B at
+/// 10:00:08.
+fn session_with_an_early_call(cli: &Cli) -> (PathBuf, PathBuf) {
     let mut prompt = record("user", "R", "2026-12-08T09:59:50.000Z");
     prompt["message"] = json!({"role": "user", "content": "x"});
     let mut boundary = record("system", "K", "2026-12-08T10:00:07.000Z");
     boundary["subtype"] = json!("compact_boundary");
     boundary["compactMetadata"] = json!({"trigger": "auto", "precomputed": true});
     let file = native_file(
-        &cli,
+        cli,
         &[
             prompt.to_string(),
             api("A-req", "2026-12-08T10:00:05.000Z"),
@@ -1099,45 +1096,64 @@ fn a_run_is_complete_when_its_boundary_waited_for_an_earlier_call() {
         .join("model-calls")
         .join("calls.jsonl.record");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let write_log = |first: &str| {
-        let calls = compaction_call(
-            first,
-            "2026-12-08T10:00:01.000Z",
-            "2026-12-08T10:00:02.000Z",
-        );
-        fs::write(&log, calls.map(|call| format!("{call}\n")).concat()).unwrap();
-    };
-    // The Run starts at 10:00:04.
-    let since = (T + 4_000).to_string();
-    let month = run_file.parent().unwrap().file_name().unwrap();
-    let import = |file: &Path| {
-        cli.json(&[
+    (file, log)
+}
+
+/// Write the log with one answered call, for the segment that `first` starts.
+fn write_early_call(log: &Path, first: &str) {
+    let calls = compaction_call(
+        first,
+        "2026-12-08T10:00:01.000Z",
+        "2026-12-08T10:00:02.000Z",
+    );
+    fs::write(log, calls.map(|call| format!("{call}\n")).concat()).unwrap();
+}
+
+impl Cli {
+    /// Import `file` into `run` with both bounds, in milliseconds after `T`.
+    fn import_range(&self, run: &str, file: &Path, since: i64, until: i64) -> Value {
+        self.json(&[
             "ingest",
             "claude-code",
             "--file",
             file.to_str().unwrap(),
             "--run",
-            &run,
-            "--year-month",
-            month.to_str().unwrap(),
+            run,
             "--since-ms",
-            &since,
+            &(T + since).to_string(),
+            "--until-ms",
+            &(T + until).to_string(),
         ])
-    };
-    // What a rebuilt database agrees on.
-    let state = || {
-        let first = cli.coverage();
-        cli.json(&["sync", "rebuild"]);
-        assert_eq!(cli.coverage(), first);
-        cli.json(&["validate"]);
+    }
+
+    /// The coverage of a valid data repository, which a rebuilt database
+    /// agrees on.
+    fn settled(&self) -> (Value, Value, Value) {
+        let first = self.coverage();
+        self.json(&["sync", "rebuild"]);
+        assert_eq!(self.coverage(), first);
+        self.json(&["validate"]);
         first
-    };
+    }
+}
+
+/// Claude Code sent the compaction call while no Run was active and wrote
+/// its boundary into the next Run. No Run holds the call, and the Run whose
+/// range holds the boundary is complete without it. A log that does not
+/// show the call keeps the lower bound until it does.
+#[test]
+fn a_run_is_complete_when_its_boundary_waited_for_an_earlier_call() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let (file, log) = session_with_an_early_call(&cli);
+    // The Run starts at 10:00:04.
+    let import = |file: &Path| cli.import_range(&run, file, 4_000, 20_000);
     // The log holds a call, but none for the segment.
-    write_log("elsewhere");
+    write_early_call(&log, "elsewhere");
     import(&file);
     import(&log);
     cli.json(&["run", "end", "--status", "succeeded"]);
-    let (lower, gaps, complete) = state();
+    let (lower, gaps, complete) = cli.settled();
     assert_eq!(
         lower[0]["coverage_checks"],
         json!(["compaction_unmatched"]),
@@ -1147,14 +1163,51 @@ fn a_run_is_complete_when_its_boundary_waited_for_an_earlier_call() {
     let ended = fs::read(&run_file).unwrap();
     // The log shows the call: reading the transcript again with the same
     // bounds adds one proof and no request.
-    write_log("R");
+    write_early_call(&log, "R");
     assert_eq!(import(&file)["events_written"], json!(1));
-    assert_eq!(state(), (json!([]), json!([]), json!(1)));
+    assert_eq!(cli.settled(), (json!([]), json!([]), json!(1)));
     assert_eq!(Cli::requests_in(&run_file), 2);
     assert!(fs::read(&run_file).unwrap().starts_with(&ended));
     // Neither file adds anything when it is read again.
     assert_eq!(import(&file)["events_written"], json!(0));
     assert_eq!(import(&log)["events_written"], json!(0));
+}
+
+/// The Run's start was added after its proof had seen the earlier call, as a
+/// range over the whole session or as one that ends before the first, while
+/// the log was away. The call is then the Run's own, so the Run keeps its
+/// lower bound until the log is back and the call is imported, once.
+#[test]
+fn a_range_added_without_the_log_does_not_hide_a_call_the_run_saw() {
+    for until in [20_000, 3_000] {
+        let cli = Cli::new();
+        let (run, run_file) = cli.start();
+        let (file, log) = session_with_an_early_call(&cli);
+        write_early_call(&log, "R");
+        cli.import_range(&run, &file, 4_000, 20_000);
+        cli.json(&["run", "end", "--status", "succeeded"]);
+        assert_eq!(cli.settled(), (json!([]), json!([]), json!(1)));
+        let away = log.with_extension("away");
+        fs::rename(&log, &away).unwrap();
+        let missing = |step: &str| {
+            let (lower, gaps, complete) = cli.settled();
+            assert_eq!(
+                lower[0]["coverage_checks"],
+                json!(["compaction_unmatched", "compaction_unproven"]),
+                "{until} {step}"
+            );
+            assert_eq!((gaps, complete), (json!([]), json!(0)), "{until} {step}");
+            assert_eq!(Cli::requests_in(&run_file), 2, "{until} {step}");
+        };
+        cli.import_range(&run, &file, 0, until);
+        missing("log away");
+        fs::rename(&away, &log).unwrap();
+        cli.import_range(&run, &file, 0, until);
+        missing("transcript read again");
+        cli.import_range(&run, &log, 0, until);
+        assert_eq!(cli.settled(), (json!([]), json!([]), json!(1)), "{until}");
+        assert_eq!(Cli::requests_in(&run_file), 3, "{until}");
+    }
 }
 
 /// A Run ended before its subagent file was imported keeps its lower

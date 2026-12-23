@@ -474,7 +474,7 @@ The import judges from the records which file it read:
 | `unrooted_boundaries` | The number of selected boundaries whose root the file does not name, such as one that a continued session carries at its start |
 | `session_compacted` | Whether the file holds a boundary of the session at all, in the selection or not. No check reads it |
 | `compaction_calls` | The calls of the session's compaction log that start in the selection, answered or not, as `cal_` digests; empty when there are none, `null` when the import cannot tell ([below](#compaction-calls-that-the-import-saw)) |
-| `earlier_boundary_segments` | Those of `boundary_segments` whose call the log shows before the selection ([below](#boundaries-whose-call-came-earlier)). Absent when there are none |
+| `earlier_compaction_calls` | For the `boundary_segments` whose call the log shows before the selection, the calls for the segment that were sent before it ([below](#calls-that-came-before-the-selection)). Absent when there are none |
 | `engines` | Each entry point and engine version that the selected messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as `claude-desktop@2.1.353` |
 
 A **compaction boundary** is a main-chain `system` record with
@@ -518,32 +518,48 @@ finds. `compaction_calls` is `null` unless all of these hold:
    boundaries without the file.
 4. **The log still holds what the Run saw.** The log only grows. When an import
    or `art run finalize` reads the transcript into a Run, the log must hold
-   every call that the Run's main proofs of the session saw, whatever their
-   bounds. A log that lost a call, or that has gone since, was moved or
+   every call that the Run's main proofs of the session saw, in their selection
+   or before it, whatever their bounds. A log that lost a call, or that has gone since, was moved or
    replaced.
 5. **A missing log does not deny an earlier `null`.** When the Run holds a proof
    at the cutoff of the same range that states `null`, a log that is still
    missing does not show what could not be read then.
 
-#### Boundaries whose call came earlier
+#### Calls that came before the selection
 
 The harness can compute a summary ahead and write the boundary much later. When
 no Run was active as it sent the call, no Run ever holds the call, although the
-boundary falls in the range of a later one. The proof therefore states each
-segment for which all of these hold:
+boundary falls in the range of a later one. A proof therefore states the earlier
+calls for each segment for which all of these hold:
 
 - every selected boundary that closes the segment has a time and states
   `compactMetadata.precomputed = true`;
 - the log of the previous section holds an answered call for the segment that
   was sent before `since_ms` and answered no later than the boundary;
-- no answered call for the segment was sent in the selection, or in another
-  range of the session's main transcript that the Run already holds. Such a call
-  is work of the Run, which has to import it.
+- no answered call for the segment was sent in the selection. Such a call pairs
+  the boundary once it is imported.
 
-This only pairs the boundary. The call stays outside the Run: the import writes
-no request record for it, and neither its usage nor its digest is stated. A
-proof without `since_ms`, or whose `compaction_calls` is `null`, states no such
-segment. ART 0.10.0 and earlier refuse a record with this field.
+`earlier_compaction_calls` then lists every call for the segment that the log
+shows before the selection, answered or not. Each states its `cal_` digest
+(`call`), the `seg_` digest of the segment (`segment`) and when it was sent
+(`sent_at_ms`). The list is sorted by `call`.
+
+The calls only pair the boundary. They stay outside the Run: the import writes
+no request record for them and states no usage. A proof without `since_ms`, or
+whose `compaction_calls` is `null`, lists none, and a proof that lists none
+leaves the field out; `art validate` refuses an empty list. ART 0.10.0 and
+earlier refuse a record with this field.
+
+A proof states what the log showed, and the report judges whose work the call
+is. A range of the session's main transcript that covers `sent_at_ms` holds the
+call, whatever its own import could read of the log, and in whatever order the
+ranges were imported:
+
+- a range of the same Run: the Run has to import the call;
+- a range of any Run whose requests are in the session: the call pairs the
+  boundary only once that Run imports it.
+
+A range without an upper bound covers every call after its start.
 
 ### Subagent file
 
@@ -664,8 +680,8 @@ alphabetical order.
 | `requests_unproven` | A transcript request of the Run is in no proof of the Run for its session, such as one that an import without a proof wrote. Each request is checked by its digest, so overlapping selections prove nothing twice and cover nothing they do not list |
 | `unanswered_attempt` | A main proof counts an unanswered attempt. No measurement has shown whether an unanswered attempt is billed |
 | `subagent_unproven` | A launch of a selected request is not proven to its end (below) |
-| `compaction_unproven` | A main proof could not tell the calls of its session's compaction log (`compaction_calls` is `null`), or a call that a main proof saw is in no compaction proof of the same session in the Run, such as one written after the log was imported |
-| `compaction_unmatched` | A boundary segment of a main proof is in no compaction proof of the same session, imported into any Run, nor among the `earlier_boundary_segments` of a main proof of the session in the Run, or a main proof counts an unrooted boundary. The compaction proof may be in another Run because a precomputed call can fall in an earlier range than its boundary |
+| `compaction_unproven` | A main proof could not tell the calls of its session's compaction log (`compaction_calls` is `null`), or a call that a main proof saw is in no compaction proof of the same session in the Run, such as one written after the log was imported. A call that the proof saw before its selection counts when another main range of the Run covers it |
+| `compaction_unmatched` | A boundary segment of a main proof is in no compaction proof of the same session, imported into any Run, and no main proof of the Run shows that its calls came before every range, or a main proof counts an unrooted boundary. The compaction proof may be in another Run because a precomputed call can fall in an earlier range than its boundary |
 | `engine_unverified` | A main proof with requests names an entry point and engine that no measurement verified, or none, or no main proof of the Run names a verified one |
 
 Verified are `sdk-cli` from engine 2.1.352, and `claude-desktop` and `cli` from
@@ -702,7 +718,7 @@ Run](#collecting-the-range-of-an-ended-run)). Nothing published is ever undone.
 | `selection_pending` | The same file with the same bounds, once the pending records are written |
 | `subagent_unproven` | The whole file of each launched subagent, with the bounds of the main transcript, once the subagent has handed its result back, and the main transcript again once it holds the result of the launch |
 | `compaction_unproven` | The main transcript, read where the harness wrote it, and the compaction log, both with the same bounds as before |
-| `compaction_unmatched` | The compaction log, with the same bounds as before, when the call was sent in the Run's range. When it was sent earlier, the main transcript, read where the harness wrote it and beside its compaction log, with the same bounds as before |
+| `compaction_unmatched` | The compaction log, into the Run whose range covers the start of the call and with the bounds of that range. When no Run's range covers it, the main transcript, read where the harness wrote it and beside its compaction log, with the same bounds as before |
 
 Never move the lower bound of the compaction log back to reach a call that was
 sent before the Run. That would add usage to the Run that is not its own.

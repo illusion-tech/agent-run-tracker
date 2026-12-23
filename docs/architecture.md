@@ -602,7 +602,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 28`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 29`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -725,7 +725,7 @@ same for every source. What the records prove depends on the source:
   - every launch of a subagent ended at a reply imported from its whole file;
   - every compaction call that the proofs saw is imported, and every boundary
     is matched with a call: one that a Run holds, or one that the compaction log
-    shows before the Run's range, which is no part of the Run's usage.
+    shows outside every Run's range, which is no part of the Run's usage.
 
   The [report rule](sources/claude_code_transcript.md#report-rule) defines
   these checks. Any other Run keeps `transcript_unrecorded_calls`, as does

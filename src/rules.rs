@@ -607,7 +607,7 @@ fn transcript_coverage_shape(
             finished_launches,
             boundary_segments,
             compaction_calls,
-            earlier_boundary_segments,
+            earlier_compaction_calls,
             engines,
             ..
         } => {
@@ -641,21 +641,24 @@ fn transcript_coverage_shape(
             if !digests(boundary_segments, "seg_") {
                 broken.push("boundary_segments 必须是升序且不重复的 seg_ 摘要");
             }
-            if !digests(earlier_boundary_segments, "seg_")
-                || !earlier_boundary_segments
-                    .iter()
-                    .all(|segment| boundary_segments.contains(segment))
+            // Only a lower bound leaves a call out as earlier, only a log
+            // that the import read shows one, and each pairs a boundary.
+            let fits = earlier_compaction_calls.iter().all(|earlier| {
+                is_coverage_digest("cal_", &earlier.call)
+                    && boundary_segments.contains(&earlier.segment)
+                    && since_ms.is_some_and(|since| earlier.sent_at_ms < since)
+                    && compaction_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.contains(&earlier.call))
+            });
+            if !fits
+                || !earlier_compaction_calls
+                    .windows(2)
+                    .all(|pair| pair[0].call < pair[1].call)
             {
                 broken.push(
-                    "earlier_boundary_segments 必须是升序且不重复的 seg_ 摘要，且都在 boundary_segments 中",
+                    "earlier_compaction_calls 必须按 cal_ 摘要升序且不重复，段在 boundary_segments 中，发出时间早于 since_ms，且不在 compaction_calls 中",
                 );
-            }
-            // Only a lower bound leaves a call out as earlier, and only a
-            // log that the import read shows one.
-            if !earlier_boundary_segments.is_empty()
-                && (since_ms.is_none() || compaction_calls.is_none())
-            {
-                broken.push("earlier_boundary_segments 需要 since_ms 与 compaction_calls");
             }
             let entries = engines
                 .iter()

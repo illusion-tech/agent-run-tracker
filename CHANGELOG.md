@@ -39,11 +39,10 @@ are described on their GitHub Release pages.
   it sent the call while no Run was active, the Run that holds the boundary kept
   its lower bound (`compaction_unmatched`) with no way to complete it. Importing
   the main transcript now finds the call in the session's compaction log and
-  states in the coverage proof that it came before the range
-  (`earlier_boundary_segments`). The call only pairs the boundary: its request
-  and usage stay outside the Run. A log that is missing, unreadable or does not
-  show the call keeps the lower bound. A Run also no longer waits for an earlier
-  Run to import such a call; the earlier Run reports what it misses itself.
+  states it in the coverage proof (`earlier_compaction_calls`). The call only
+  pairs the boundary: its request and usage stay outside the Run. A log that is
+  missing, unreadable or does not show the call keeps the lower bound. So does a
+  call that the range of a Run covers, until that Run imports it.
 
 - **Publishing where only the REST API is available.** The portable Skill let the
   check of `art publish --via pr` stand in for the GraphQL query of the affected
@@ -77,7 +76,7 @@ are described on their GitHub Release pages.
 ### Upgrading
 
 - **Move the data repository first.** Releases up to 0.10.0 refuse a coverage
-  proof with `earlier_boundary_segments`: `art validate` fails, and so does every
+  proof with `earlier_compaction_calls`: `art validate` fails, and so does every
   report that loads the record. Before you publish a Run with such a proof, update
   `art-version.json`, or whatever sets the release your CI validates with, and
   every reader. All other proofs are unchanged.
@@ -94,7 +93,8 @@ are described on their GitHub Release pages.
   of 0.10.0 unless a proof has the new field. If `art run finalize` refused the
   Run with `finalize_incomplete` for this reason, run it again.
 - **Rust clients** that build a `CoverageProof::Main` need to set
-  `earlier_boundary_segments`.
+  `earlier_compaction_calls`.
+- ART rebuilds its derived SQLite cache from layout 28 to 29.
 - **A lock file that 0.10.0 or an earlier release left still needs you.** ART
   cannot tell whether its holder has exited, and refuses it with
   `lock_unverified`. Confirm that no ART process is writing, and delete the file

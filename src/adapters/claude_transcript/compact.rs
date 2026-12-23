@@ -28,7 +28,7 @@ pub(super) fn call_digest(sent: &str) -> String {
 /// it.
 pub(super) struct LogCall {
     /// The `cal_` digest.
-    digest: String,
+    pub digest: String,
     /// When the call was sent.
     pub start: i64,
     /// When it was answered; `None` while it runs and for a call that ended
