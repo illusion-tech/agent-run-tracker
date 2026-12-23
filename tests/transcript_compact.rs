@@ -16,6 +16,13 @@ fn pair() -> [Value; 2] {
     std::array::from_fn(|_| serde_json::from_str(lines.next().unwrap()).unwrap())
 }
 
+/// A `user` record of the log, as the harness writes them between the two
+/// records of a call.
+fn user(uuid: &str, parent: &Value) -> Value {
+    json!({"type":"user", "sessionId":pair()[0]["sessionId"], "uuid":uuid, "parentUuid":parent,
+        "message":{"content":"PRIVATE"}})
+}
+
 fn parse(records: &[Value]) -> Result<Vec<EventEnvelope>, String> {
     let content: String = records.iter().map(|value| format!("{value}\n")).collect();
     parse_claude_code_jsonl(&run(1), "prod", None, false, &content)
@@ -93,18 +100,27 @@ fn a_came_at_eof_discloses_one_request_and_keeps_the_transcript_gap() {
 }
 
 #[test]
-fn interleaved_calls_pair_by_parent_through_at_most_one_user() {
+fn interleaved_calls_pair_by_parent_each_through_its_own_users() {
     let [sent, mut came] = pair();
     let [mut other, mut reply] = pair();
-    let user = json!({"type":"user", "sessionId":sent["sessionId"], "uuid":"U", "parentUuid":sent["uuid"],
-        "message":{"content":"PRIVATE"}});
-    came["parentUuid"] = json!("U");
+    came["parentUuid"] = json!("U2");
     other["uuid"] = json!("S2");
     other["attachment"]["sent"]["model"] = json!("second");
     reply["uuid"] = json!("C2");
-    reply["parentUuid"] = json!("S2");
+    reply["parentUuid"] = json!("V3");
     reply["attachment"]["came"]["requestId"] = json!("req_2");
-    let events = parse(&[sent, user, other, reply, came]).unwrap();
+    let events = parse(&[
+        sent.clone(),
+        user("U1", &sent["uuid"]),
+        other,
+        user("V1", &json!("S2")),
+        user("U2", &json!("U1")),
+        user("V2", &json!("V1")),
+        user("V3", &json!("V2")),
+        reply,
+        came,
+    ])
+    .unwrap();
     assert_eq!(events.len(), 2);
     for (event, (id, model)) in events
         .iter()
@@ -117,6 +133,20 @@ fn interleaved_calls_pair_by_parent_through_at_most_one_user() {
         assert_eq!(raw_model_id, model);
     }
     assert!(!serde_json::to_string(&events).unwrap().contains("PRIVATE"));
+}
+
+#[test]
+fn a_call_is_the_same_however_many_users_lie_between() {
+    let [sent, mut came] = pair();
+    let direct = parse(&[sent.clone(), came.clone()]).unwrap();
+    let mut chain = vec![sent];
+    for uuid in ["U1", "U2", "U3"] {
+        let last = user(uuid, &chain[chain.len() - 1]["uuid"]);
+        chain.push(last);
+        came["parentUuid"] = json!(uuid);
+        let records = [&chain[..], &[came.clone()]].concat();
+        assert_eq!(parse(&records).unwrap(), direct, "{uuid}");
+    }
 }
 
 #[test]
@@ -201,19 +231,96 @@ fn a_came_must_have_a_unique_sent_in_its_own_session() {
     foreign["sessionId"] = json!("other");
     let mut duplicate = came.clone();
     duplicate["uuid"] = json!("C2");
-    let first = json!({"type":"user", "sessionId":sent["sessionId"], "uuid":"U1", "parentUuid":sent["uuid"]});
-    let second =
-        json!({"type":"user", "sessionId":sent["sessionId"], "uuid":"U2", "parentUuid":"U1"});
-    let mut distant = came.clone();
-    distant["parentUuid"] = json!("U2");
     for records in [
         vec![came.clone()],
         vec![sent.clone(), foreign],
         vec![sent.clone(), came, duplicate],
-        vec![sent.clone(), sent.clone()],
-        vec![sent, first, second, distant],
+        vec![sent.clone(), sent],
     ] {
         assert!(parse(&records).unwrap_err().contains("unpaired_model_call"));
+    }
+}
+
+#[test]
+fn a_chain_of_users_must_lead_back_to_an_open_sent() {
+    let [sent, came] = pair();
+    let start = &sent["uuid"];
+    let id = |uuid: &str| json!(uuid);
+    let after = |parent: &str| {
+        let mut came = came.clone();
+        came["parentUuid"] = json!(parent);
+        came
+    };
+    // A second answer, with a request ID of its own.
+    let again = |parent: &str| {
+        let mut came = after(parent);
+        came["uuid"] = json!("C2");
+        came["attachment"]["came"]["requestId"] = json!("req_2");
+        came
+    };
+    let mut foreign = user("U1", start);
+    foreign["sessionId"] = json!("other");
+    let first = user("U1", start);
+    let second = user("U2", &id("U1"));
+    let sent = || sent.clone();
+    for (name, records) in [
+        (
+            "a cycle",
+            vec![sent(), user("U1", &id("U2")), second.clone(), after("U2")],
+        ),
+        (
+            "its own parent",
+            vec![sent(), user("U1", &id("U1")), after("U1")],
+        ),
+        ("a missing link", vec![sent(), second.clone(), after("U2")]),
+        (
+            "a link without a parent",
+            vec![
+                sent(),
+                user("U1", &Value::Null),
+                second.clone(),
+                after("U2"),
+            ],
+        ),
+        (
+            "a link of another session",
+            vec![sent(), foreign, second.clone(), after("U2")],
+        ),
+        (
+            "a link before its parent",
+            vec![sent(), second.clone(), first.clone(), after("U2")],
+        ),
+        (
+            "two answers to one call",
+            vec![
+                sent(),
+                first.clone(),
+                second.clone(),
+                after("U2"),
+                again("U2"),
+            ],
+        ),
+        (
+            "a chain from another answer",
+            vec![
+                sent(),
+                first.clone(),
+                after("U1"),
+                user("U3", &came["uuid"]),
+                user("U4", &id("U3")),
+                again("U4"),
+            ],
+        ),
+        (
+            "an answer before its call",
+            vec![first, second, after("U2"), sent()],
+        ),
+    ] {
+        let err = parse(&records).expect_err(name);
+        assert!(
+            err.contains("unpaired_model_call") && !err.contains("PRIVATE"),
+            "{name}: {err}"
+        );
     }
 }
 

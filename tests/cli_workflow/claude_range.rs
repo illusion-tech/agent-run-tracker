@@ -1480,6 +1480,76 @@ fn a_finalized_run_leaves_out_a_compaction_call_sent_after_its_cutoff() {
     assert_eq!(cli.coverage(), complete);
 }
 
+/// A compaction call that was still running when the Run imported the log
+/// is answered after the deferral, two `user` records away from its
+/// `sent`: `finalize` reads it in the log and beside the transcript, and
+/// the Run is complete.
+#[test]
+fn a_finalized_run_takes_a_compaction_call_answered_past_two_users() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.native(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+        progress("2026-12-08T10:00:01.000Z"),
+    ]);
+    let line = |kind: &str, uuid: &str, parent: Value, at: &str, attachment: Value| {
+        json!({"parentUuid": parent, "isSidechain": true, "agentId": "model-calls",
+            "type": kind, "uuid": uuid, "timestamp": at, "sessionId": SESSION,
+            "version": "2.1.353", "attachment": attachment})
+    };
+    let start = "2026-12-08T10:00:01.500Z";
+    let running = [
+        line(
+            "attachment",
+            "c-sent",
+            Value::Null,
+            start,
+            json!({"type": "model_call", "source": "compact", "sent": {
+                "model": "claude", "output_config": {"effort": "low"},
+                "from": {"runs": [{"first": "A-a", "last": "A-a", "count": 1}], "edited": []}}}),
+        ),
+        line("user", "c-u1", json!("c-sent"), start, Value::Null),
+        line("user", "c-u2", json!("c-u1"), start, Value::Null),
+    ]
+    .map(|line| format!("{line}\n"))
+    .concat();
+    let came = line(
+        "attachment",
+        "c-came",
+        json!("c-u2"),
+        "2026-12-08T10:00:03.000Z",
+        json!({"type": "model_call", "source": "compact", "came": {
+            "requestId": "C-req", "isAborted": false, "isAnswered": true,
+            "stop_reason": "end_turn", "usage": {"input_tokens": 1,
+                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2,
+                "output_tokens": 3}}}),
+    );
+    let log = file
+        .parent()
+        .unwrap()
+        .join(SESSION)
+        .join("subagents")
+        .join("model-calls")
+        .join("calls.jsonl.record");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, &running).unwrap();
+    cli.ingest(file.to_str().unwrap(), None);
+    let pending = cli.ingest(log.to_str().unwrap(), None);
+    assert_eq!(pending["pending_requests"], json!(1));
+    let until = (T + 2_500).to_string();
+    assert!(cli.defer(&["--until-ms", &until]).status.success());
+    fs::write(&log, format!("{running}{came}\n")).unwrap();
+    let closed = cli.json(&["run", "finalize", "--run", &run]);
+    assert_eq!(closed["completeness"], json!("complete"));
+    assert_eq!(Cli::requests_in(&run_file), 2);
+    let complete = (json!([]), json!([]), json!(1));
+    assert_eq!(cli.coverage(), complete);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(cli.coverage(), complete);
+    cli.json(&["validate"]);
+}
+
 impl Cli {
     pub(super) fn defer(&self, extra: &[&str]) -> std::process::Output {
         let mut args = vec!["run", "defer", "--status", "succeeded"];

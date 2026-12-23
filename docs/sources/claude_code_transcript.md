@@ -257,13 +257,17 @@ The [observations in
 #119](https://github.com/illusion-tech/agent-run-tracker/issues/119) cover 62
 calls in ten sessions on engines 2.1.340, 2.1.341, 2.1.345 and 2.1.347. The
 earliest observed version is 2.1.340. Sessions compacted only on 2.1.337 or
-earlier had no such file. Availability on other versions is not verified.
+earlier had no such file. Availability on other versions is not verified. A
+later count in [#179](https://github.com/illusion-tech/agent-run-tracker/issues/179)
+covers 133 ended calls in 24 sessions, up to engine 2.1.355.
 
 - **Pairing**: each `attachment` with `attachment.type = model_call` and
   `attachment.source = compact` carries either `sent` or `came`. `parentUuid`
   leads from `came` to an earlier `sent` of the same `sessionId`, directly or
-  through one `user` record. Interleaved calls can finish in any order. The two
-  timestamps give the start, the end and the elapsed time.
+  through `user` records, each written after its parent. Their number does not
+  matter: of the calls counted in #179, 4 had none, 128 had one and 1 had two.
+  Interleaved calls can finish in any order. The two timestamps give the start,
+  the end and the elapsed time.
 - **Selection**: the `sent` timestamp selects the whole call, including a `came`
   beyond the upper bound. A paired call is published immediately, even at the
   end of the file. Until `came` arrives, a selected `sent` counts toward
@@ -286,10 +290,10 @@ earlier had no such file. Availability on other versions is not verified.
   `isSidechain = true` marks the session's compaction log and names no child
   agent. This agrees with the scope of an OTel request without `agent_id`.
 - **Errors**: another call source (`unsupported_model_call_source`), a malformed
-  record or one without a valid timestamp (`invalid_model_call`), and a missing
-  or ambiguous parent link (`unpaired_model_call`) fail before any write, with
-  or without bounds. The diagnostic gives a byte offset and does not echo the
-  payload.
+  record or one without a valid timestamp (`invalid_model_call`), and a missing,
+  circular or ambiguous parent link (`unpaired_model_call`) fail before any
+  write, with or without bounds. The diagnostic gives a byte offset and does not
+  echo the payload.
 
 Validators of ART releases before 0.8.0 reject these records. Upgrade the
 readers and the validator of the data repository before you share them. The main

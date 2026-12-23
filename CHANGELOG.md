@@ -41,12 +41,26 @@ are described on their GitHub Release pages.
   end`, `run defer` or `run clear-ended` in the worktree names the leftover Run.
   `art run start --json` adds it as `interrupted_start`. ART does not delete the
   record, and reports the Run also if the record cannot be read at that moment.
+- **Claude Code compaction calls with several `user` records**
+  ([#179](https://github.com/illusion-tech/agent-run-tracker/issues/179)).
+  Claude Code can write more than one `user` record between the start of a
+  compaction call and its answer. ART followed only one, so a single such call
+  made the whole compaction log fail with `unpaired_model_call`, whatever the
+  range. The main transcript was still imported, but its Run stayed a lower
+  bound, and `art run finalize` could not complete a Run that had imported the
+  log earlier. ART now follows any number of them. A missing, circular or
+  ambiguous link still fails.
 
 ### Upgrading
 
 - **Published records need no change.** Releases up to 0.10.0 and this one respect
   each other's locks, and can be used in turn in one worktree and one data
   repository.
+- **Import again where a compaction log failed** with `unpaired_model_call`. If
+  the Run reports `compaction_unproven`, import the main transcript and the log
+  into it with the same bounds as before. This only adds records, in the format
+  of 0.10.0. If `art run finalize` refused the Run with `finalize_incomplete` for
+  this reason, run it again.
 - **A lock file that 0.10.0 or an earlier release left still needs you.** ART
   cannot tell whether its holder has exited, and refuses it with
   `lock_unverified`. Confirm that no ART process is writing, and delete the file
