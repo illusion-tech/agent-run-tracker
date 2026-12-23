@@ -1125,9 +1125,10 @@ as an anchor on Desktop usage revisions, a registered harness, and:
 
 **Data-repository rules** check records against each other: claim uniqueness,
 one source per anchor, evidence targets, revision order, conflicting content
-under one identity, and turns. A partial turn record stands for the whole turn,
-so it is the only usage record of that turn (`turn_usage_conflict`), unless its
-gap is `unseparated_turn_usage`: that one is the record of its model alone.
+under one identity, and turns. Two usage records of one session-event turn never
+hold the same usage (`turn_usage_conflict`): a record of the whole turn is the
+only one, and a record of all that the main loop used excludes those by model
+([Identity](sources/claude_code_session_events.md#identity)).
 
 Every rule runs independently and reports a stable code, so one violation never
 hides another. A batch that the writer accepts therefore passes `art validate`.

@@ -942,6 +942,47 @@ fn desktop_usage_shape(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut V
     }
 }
 
+/// How much of a session-event turn a usage record covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnShare {
+    /// All of it, whatever its models.
+    Turn,
+    /// All that its main loop used: a proven part of a growth that holds more.
+    MainLoop,
+    /// What its main loop used of one model.
+    Model,
+    /// Nothing that a report counts: a growth without a proven part.
+    Nothing,
+}
+
+impl TurnShare {
+    fn of(event: &EventEnvelope) -> Self {
+        let Some(provenance) = event.payload.provenance() else {
+            return Self::Turn;
+        };
+        let counted = matches!(
+            &event.payload,
+            EventPayload::RequestCompleted { usage, observed_usage, cost_usd, .. }
+                if observed_usage.is_some() || cost_usd.is_some() || *usage != Default::default()
+        );
+        match provenance.gap_reason.as_deref() {
+            _ if provenance.completeness == Completeness::Complete => Self::Model,
+            Some(UNSEPARATED_TURN_USAGE) if counted => Self::MainLoop,
+            Some(UNSEPARATED_TURN_USAGE) => Self::Nothing,
+            _ => Self::Turn,
+        }
+    }
+
+    /// Whether the usage of one turn can have both records.
+    fn joins(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Turn, _) | (_, Self::Turn) => false,
+            (Self::Nothing, _) | (_, Self::Nothing) => true,
+            _ => self == Self::Model && other == Self::Model,
+        }
+    }
+}
+
 /// Checks the records of one Run file against each other, in file order.
 pub struct RunChecker {
     run_id: String,
@@ -949,9 +990,9 @@ pub struct RunChecker {
     desktop_requests: HashMap<String, EventEnvelope>,
     desktop_revisions: Vec<EventEnvelope>,
     evidence: Vec<(usize, EventEnvelope)>,
-    /// The usage records of each session-event turn, by its `result`: whether
-    /// one of them stands for the whole turn.
-    turns: HashMap<String, bool>,
+    /// What the usage records of each session-event turn cover, by its
+    /// `result`.
+    turns: HashMap<String, Vec<TurnShare>>,
     /// The source of the records of each anchor in the file.
     anchor_sources: HashMap<String, String>,
     /// The line of `run_ended`, once read.
@@ -1039,31 +1080,22 @@ impl RunChecker {
                 ));
             }
         }
-        // A turn has one usage record per model, or a single one that stands
-        // for the whole turn. Beside another, that one would count twice.
+        // Two records of one turn that cover the same usage count it twice.
         if let Ok(RecordKey::ClaudeEvents(SessionEventRecord::Turn { result, .. })) =
             RecordKey::decode(&event.ingest_event_id)
         {
-            let whole = event.payload.provenance().is_none_or(|p| {
-                p.completeness != Completeness::Complete
-                    && p.gap_reason.as_deref() != Some(UNSEPARATED_TURN_USAGE)
-            });
-            match self.turns.entry(result) {
-                Entry::Vacant(slot) => {
-                    slot.insert(whole);
-                }
-                Entry::Occupied(mut held) => {
-                    if whole || *held.get() {
-                        found.push(Violation::new(
-                            "turn_usage_conflict",
-                            format!(
-                                "以 `{}` 结束的一轮已有用量记录，其中一条代表整轮，不能与其他用量记录并存",
-                                held.key()
-                            ),
-                        ));
-                    }
-                    *held.get_mut() |= whole;
-                }
+            let share = TurnShare::of(event);
+            let held = self.turns.entry(result.clone()).or_default();
+            if held.iter().any(|other| !share.joins(*other)) {
+                found.push(Violation::new(
+                    "turn_usage_conflict",
+                    format!(
+                        "以 `{result}` 结束的一轮已有用量记录，两条记录含有同一份用量，不能并存"
+                    ),
+                ));
+            }
+            if !held.contains(&share) {
+                held.push(share);
             }
         }
         match &event.payload {

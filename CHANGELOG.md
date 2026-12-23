@@ -21,9 +21,11 @@ are described on their GitHub Release pages.
   earlier Run of the session ended. Totals are never exact. The usage of a
   compaction or a subagent cannot be told from auxiliary calls to the same model,
   so it stays in the records as `unseparated_turn_usage` and no report counts
-  it. The usage of subagents has not been measured. Previews
-  and reports count these records as turns: `turn_usage_records` in JSON,
-  `turns=` in the `Records` row of the Compact format. Earlier releases reject
+  it. The usage of subagents has not been measured. Sessions of an engine that
+  does not list the messages of a turn, such as 2.1.288, give the usage of a turn
+  without its tool calls. Previews and reports count these records as turns:
+  `turn_usage_records` in JSON, `turns=` in the `Records` row of the Compact
+  format. Earlier releases reject
   the new source, `claude_code_session_events`, so move the ART version that a
   data repository checks with before you publish such a Run. See
   [the source page](docs/sources/claude_code_session_events.md).
