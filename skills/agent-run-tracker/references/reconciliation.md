@@ -18,7 +18,7 @@ every command.
    select by token count, timestamps or output order alone. If the relationship
    is verified but its scope is uncertain, record it as `unmeasured`.
 2. **Prepare a private batch** outside the data tree, following the
-   [link contract](https://github.com/illusion-tech/agent-run-tracker/blob/v0.10.0/docs/cli-design.md#repair-and-retry-evidence).
+   [link contract](https://github.com/illusion-tech/agent-run-tracker/blob/v0.11.0/docs/cli-design.md#repair-and-retry-evidence).
    Name an explicit review ID and round, or an independent review Run. A retry
    needs a distinct previous Run. Keep the source and the decision separate.
    Leave out comments, private paths, prompts and usage totals.

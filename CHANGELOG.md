@@ -5,136 +5,113 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.11.0
 
-- **Usage of Claude project threads
-  ([#172](https://github.com/illusion-tech/agent-run-tracker/issues/172)).**
-  `art ingest claude-code-events` reads the events of a Claude Code cloud
-  session, saved as `list_events` pages, for the harness
-  `anthropic/claude-code/web`. Such a session leaves no transcript that ART could
-  read. Each turn gives one usage record per model, with the estimated cost that
-  Claude Code states, and one record per tool call. The turn that runs the import
-  has no usage yet: import it in a later turn with `--run`.
-  `art ingest inspect claude-code-events --turns` lists the turns of a Run, the
-  bounds that select them and the page to read next. A turn belongs to the Run
-  in which it began: `--previous-ended-ms` leaves out the turn in which an
-  earlier Run of the session ended. Totals are never exact. The usage of a
-  compaction or a subagent cannot be told from auxiliary calls to the same model,
-  so it stays in the records as `unseparated_turn_usage` and no report counts
-  it. The usage of subagents has not been measured. Sessions of an engine that
-  does not list the messages of a turn, such as 2.1.288, give the usage of a turn
-  without its tool calls. Previews and reports count these records as turns:
-  `turn_usage_records` in JSON, `turns=` in the `Records` row of the Compact
-  format. Earlier releases reject
-  the new source, `claude_code_session_events`, so move the ART version that a
-  data repository checks with before you publish such a Run. See
-  [the source page](docs/sources/claude_code_session_events.md).
-- **Run links after a PR branch rebase ([#177](https://github.com/illusion-tech/agent-run-tracker/issues/177)).**
-  `art sync pr --rewrite` verifies a Run's earlier commit names against the
-  final PR and reports link resolution separately from landed commits. On a
-  rebuild, verified versions count once per Run. Resync retains verified
-  chains for the same landing during temporary data conflicts and missing
-  Run files. A shallow tip with a missing parent reports `rewrite_object_missing`
-  and retains evidence for the same previously verified chain.
-  Use `--drop-rewrite` to correct a chain filed on the wrong PR. Keep
-  the original Run files.
-  Upgrade validators before sharing PR files with the new optional
-  `commit_rewrites` field. See [the sync guide](docs/cli-design.md#merged-pull-requests).
-- **Codex compaction ([#150](https://github.com/illusion-tech/agent-run-tracker/issues/150)).**
-  CLI 0.179.0 can omit a remote compaction from `turn.completed` without
-  reporting it on stdout. Reports now flag every Run with CLI readings as
-  `codex_compaction_unverified`, including previously published Runs. Their
-  observed usage stays available, but complete totals and costs can become
-  unknown. Existing v1 link bindings remain valid. Desktop already counted
-  identified compaction responses once when response detail was complete.
-  On import, a matched compaction between flat readings no longer hides later
-  counter growth when another response record is missing. A selected marker
-  whose nonblank ID has no matching response now leaves
-  `missing_compaction_response`. Totals, cost and request count remain unknown
-  even if the counter did not grow. Rebuilding older published Desktop records
-  alone cannot recover omitted growth or markers. These changes never rewrite
-  published data or require a schema migration.
+### Highlights
 
-- **Claude Code compactions computed before a Run**
-  ([#178](https://github.com/illusion-tech/agent-run-tracker/issues/178)).
-  Desktop computes a compaction ahead and can write its boundary much later. If
-  it sent the call while no Run was active, the Run that holds the boundary kept
-  its lower bound (`compaction_unmatched`) with no way to complete it. Importing
-  the main transcript now finds the call in the session's compaction log and
-  states it in the coverage proof (`earlier_compaction_calls`). The call only
-  pairs the boundary: its request and usage stay outside the Run. A log that is
-  missing, unreadable or does not show the call keeps the lower bound. So does an
-  answered call that the range of a Run covers, until that Run imports it. A call
-  without an answer stays the gap of the Run that covers it and holds no other
-  Run back.
-
-- **Publishing where only the REST API is available.** The portable Skill let the
-  check of `art publish --via pr` stand in for the GraphQL query of the affected
-  pull requests, but that check sees only pull requests in the data repository,
-  not one from it into one of its forks. The Skill now asks for proof through the
-  REST API that the data repository is not a fork and has no forks, before the
-  approval and again right before each publication, and otherwise stops. Its `gh`
-  commands always name the host, so `GH_HOST` cannot send them to another one. The
-  behavior of `art` does not change.
+- **Usage of Claude project threads** (#172). A Claude Code session in the cloud,
+  such as the thread of a Claude project, leaves no transcript on a disk, so its
+  Runs had no usage. `art ingest claude-code-events` now reads the events that the
+  platform keeps of the session, for the harness `anthropic/claude-code/web`. Each
+  turn gives one usage record per model, with the cost that Claude Code estimates,
+  and one record per tool call. `art ingest inspect claude-code-events --turns`
+  lists the turns of a Run and the page of events to read next. The
+  [Skill](https://github.com/illusion-tech/agent-run-tracker/blob/v0.11.0/skills/agent-run-tracker/references/sources/claude_code_session_events.md)
+  has the steps, and the
+  [source page](https://github.com/illusion-tech/agent-run-tracker/blob/v0.11.0/docs/sources/claude_code_session_events.md)
+  the exact rules.
+- **Commit links survive a rebase of the PR branch** (#177). If a Run linked its
+  commits before the branch was rebased, `art sync pr --rewrite` now connects them
+  to the final commits of the pull request. ART replays each step with Git and
+  accepts only what it can prove. The result is stored with the pull request; the
+  Run file does not change. The output counts these links in `run_links`, apart
+  from the commits of the pull request. See
+  [Merged pull requests](https://github.com/illusion-tech/agent-run-tracker/blob/v0.11.0/docs/cli-design.md#merged-pull-requests).
+- **More Claude Code Runs with a compaction can be complete** (#178, #179).
+  - Claude Code Desktop can compute a compaction long before it uses it. If it did
+    so before the Run started, the Run stayed a lower bound (`compaction_unmatched`)
+    for good. ART now finds the call in the compaction log and leaves its usage out
+    of the Run.
+  - A compaction call with several `user` records made the import of the whole
+    compaction log fail with `unpaired_model_call`. ART now reads such logs.
+- **Honest totals for Codex Runs with a compaction** (#150).
+  - Codex CLI can leave a remote compaction out of its usage without saying so. Runs
+    with CLI usage are now marked `codex_compaction_unverified`, and their totals
+    are lower bounds.
+  - For Codex Desktop, a compaction no longer hides later usage when a response is
+    missing from the log. If the response of the compaction itself is missing, the
+    Run is marked `missing_compaction_response`.
 - **Commands work again after a killed process** (#154). A process that was killed
-  while it wrote left its lock file, and later commands that needed the lock failed
-  until someone deleted the file by hand. This affected the active pointer, Run
-  files, the user configuration, and PR and link records. The next command now
-  takes such a lock over. It still refuses a lock that a process holds
-  (`lock_held`), and one whose holder it cannot check (`lock_unverified`).
-- **An interrupted start is reported** (#154). If `art run start` is killed after
-  it wrote the Run and before the Run became active, the next `run start`, `run
-  end`, `run defer` or `run clear-ended` in the worktree names the leftover Run.
-  `art run start --json` adds it as `interrupted_start`. ART does not delete the
-  record, and reports the Run also if the record cannot be read at that moment.
-- **Claude Code compaction calls with several `user` records**
-  ([#179](https://github.com/illusion-tech/agent-run-tracker/issues/179)).
-  Claude Code can write more than one `user` record between the start of a
-  compaction call and its answer. ART followed only one, so a single such call
-  made the whole compaction log fail with `unpaired_model_call`, whatever the
-  range. The main transcript was still imported, but its Run stayed a lower
-  bound, and `art run finalize` could not complete a Run that had imported the
-  log earlier. ART now follows any number of them. A missing, circular or
-  ambiguous link still fails.
+  while it wrote left a lock file that blocked later commands until someone deleted
+  it. The next command now takes such a lock over. If `art run start` was killed
+  before its Run became active, the next command that needs the active Run names the
+  one that was left behind (`interrupted_start`).
+- **Safer publishing without GraphQL.** The Skill now asks for proof that the data
+  repository has no forks before it relies on the check of `art publish` alone. That
+  check cannot see a pull request into a fork. `art` itself does not change.
+- **Registry and prices.**
+  - Cursor is now called Grok Build. The IDs `anysphere/cursor/ide` and
+    `anysphere/cursor/cli` stay valid, and
+    `art registry lookup --harness "Grok Build"` lists the desktop app beside
+    `xai/grok-build/cli`.
+  - `art registry lookup --harness "GitHub Copilot"` now also lists
+    `github/copilot/cli`.
+  - The [models.dev](https://models.dev/models.json?type=all) snapshot of 2026-12-23
+    adds `subquadratic/subq-savant-1.5`, for a total of 749 models.
+  - The prices of all 26 models were compared with the pages of their vendors on
+    2026-12-23. None has changed.
 
 ### Upgrading
 
-- **Move the data repository first.** Releases up to 0.10.0 refuse a coverage
-  proof with `earlier_compaction_calls`: `art validate` fails, and so does every
-  report that loads the record. Before you publish a Run with such a proof, update
-  `art-version.json`, or whatever sets the release your CI validates with, and
-  every reader. All other proofs are unchanged.
-- **Published records need no change.** A Run that kept `compaction_unmatched`
-  because of a call before its start stays a lower bound until you import its
-  main transcript again with this release and the original bounds, with the
-  compaction log still in place.
-- **Releases up to 0.10.0 and this one respect each other's locks.** They can be
-  used in turn in one worktree and one data repository, except on records with
-  the new proof field.
-- **Import again where a compaction log failed** with `unpaired_model_call`. If
-  the Run reports `compaction_unproven`, import the main transcript and the log
-  into it with the same bounds as before. This only adds records, in the format
-  of 0.10.0 unless a proof has the new field. If `art run finalize` refused the
-  Run with `finalize_incomplete` for this reason, run it again.
-- **Rust clients** that build a `CoverageProof::Main` need to set
-  `earlier_compaction_calls`.
-- ART rebuilds its derived SQLite cache from layout 28 to 29.
-- **A lock file that 0.10.0 or an earlier release left still needs you.** ART
-  cannot tell whether its holder has exited, and refuses it with
-  `lock_unverified`. Confirm that no ART process is writing, and delete the file
-  that the error names. The same applies between Windows and WSL, and between two
-  data repository directories that lead to the same records through links.
-- **0.10.0 does not take over a lock** that a killed process of this release left.
-  Run a command of this release there first, or delete the file as before.
-- **PR and link writes wait** up to 10 seconds for another such write in the same
-  data repository. A second write to the same dataset used to fail at once. If
-  the other write takes longer, `art sync links` now reports `lock_held` instead
-  of `write_conflict`.
-- **File systems without hard links.** A process killed at the moment it takes a
-  lock can leave an empty lock file there, which ART refuses with
-  `lock_unverified`.
-- ART now also needs file locks in the directory of the user configuration, as it
-  already did in the data repository and the Git directory.
+- **Move the data repository first.** Releases up to 0.10.0 reject the records
+  below: `art validate` fails, and reports can fail or miss them. Before you publish
+  one, update `art-version.json`, or whatever sets the release that your CI validates
+  with, and every reader.
+  - A Run with usage from `art ingest claude-code-events`.
+  - A Claude Code Run whose coverage proof has `earlier_compaction_calls`.
+  - A pull request record with `commit_rewrites`.
+- **Published records need no change.** ART rebuilds the derived SQLite cache and its
+  local index on first use.
+- **Reports on Codex CLI Runs change**, also for Runs that are already published. The
+  observed usage stays, but the total and the cost can become unknown. Existing links
+  stay valid.
+- **Import again to complete older Runs.** Use the original bounds. This only adds
+  records.
+  - For `compaction_unmatched`, import the main transcript, with the compaction log
+    still in place.
+  - For a log that failed with `unpaired_model_call`, import the main transcript and
+    the log. If `art run finalize` refused the Run with `finalize_incomplete` for this
+    reason, run it again.
+  - For Codex Desktop, import the original log. A rebuild from published records cannot
+    recover usage or markers that they do not hold.
+- **Keep the old commits when you rebase a PR branch.** `art sync pr --rewrite` needs
+  them and their parents in the local repository.
+- **Lock files.** 0.10.0 and 0.11.0 respect each other's locks and can take turns in
+  one worktree and one data repository, except on the new records above. ART still
+  refuses a lock that a process holds (`lock_held`), and one whose holder it cannot
+  check (`lock_unverified`), such as a lock file that 0.10.0 left behind.
+- **Scripts.** JSON reports and previews have the new field `turn_usage_records`, and
+  the `Records` row of the Compact format has `turns=`. `art sync pr --json` adds
+  `run_links`, and `art run start --json` adds `interrupted_start` after an
+  interrupted start. `art report doctor` can now state an `unresolved_reason` for a
+  commit whose pull request was synced without it.
+- **Rust clients** that build a `CoverageProof::Main` or a `PrSyncRecord` need to set
+  the new fields `earlier_compaction_calls` and `commit_rewrites`.
+- Use `art` and `agent-run-registry` 0.11.0 together, and install the [matching
+  Skill](https://github.com/illusion-tech/agent-run-tracker/tree/v0.11.0/skills/agent-run-tracker)
+  with its entire `references/` directory.
+
+### Known limits
+
+- The usage of a Claude project thread is always a lower bound.
+  - A turn has no usage until it has ended, so the turn that runs the import has to be
+    imported in a later turn, with `--run`.
+  - The usage of a compaction or a subagent cannot be told from other calls to the same
+    model. It stays in the record as `unseparated_turn_usage`, and no report counts it.
+    No thread with a subagent has been measured.
+  - Older engines, such as 2.1.288, do not list the messages of a turn. Their turns are
+    recorded without tool calls.
+- A remote compaction that Codex CLI left out cannot be recovered from its output.
 
 ## 0.10.0
 
