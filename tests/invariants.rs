@@ -485,6 +485,7 @@ fn isolated_git_repo_rebase_backfills_multi_commit_run_and_contributing_run() {
         review_rework_rounds: None,
         first_review_passed: Some(true),
         commit_mappings: mappings,
+        commit_rewrites: Vec::new(),
     };
     db.apply_pr_sync(&record).unwrap();
     let rework = db.global_summary().unwrap().pr_rework;
@@ -1732,6 +1733,7 @@ fn isolated_git_repo_rebase_replay_backfills_absorbed_hunk() {
         review_rework_rounds: None,
         first_review_passed: None,
         commit_mappings: mappings.clone(),
+        commit_rewrites: Vec::new(),
     };
     db.apply_pr_sync(&record).unwrap();
 

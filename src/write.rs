@@ -751,6 +751,24 @@ pub fn write_pr_sync_file(
     check_record_destination(data_repo_root, &path)?;
     let _guard = metadata_lock(data_repo_root, &dir)?;
     let original = previous_pr(data_repo_root, &path)?;
+    // Never silently lose a Run's verified chain on a plain resync.
+    if let Some(text) = &original {
+        let prior: PrSyncRecord = serde_json::from_str(text).map_err(|_| "invalid_pr")?;
+        for old in &prior.commit_rewrites {
+            if !record
+                .commit_rewrites
+                .iter()
+                .any(|new| new.run_id == old.run_id && new.oids.first() == old.oids.first())
+            {
+                return Err(
+                    "rewrite_evidence_required: resupply --rewrite for each prior Run link".into(),
+                );
+            }
+        }
+    }
+    for rewrite in &record.commit_rewrites {
+        rewrite.check_shape()?;
+    }
     crate::store::links::check_pr(data_repo_root, &dir, record, original.as_deref())
         .map_err(str::to_owned)?;
     let text =

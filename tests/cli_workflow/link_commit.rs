@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 
 use super::{art_bin, run_git, temp_dir};
 
+#[path = "link_commit/rewrites.rs"]
+mod rewrites;
+
 const MONTH: &str = "2026-12";
 const TASK: &str = "gh:illusion-tech/demo#1";
 

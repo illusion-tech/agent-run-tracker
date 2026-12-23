@@ -59,6 +59,19 @@ equal it: a successful command can write unresolved mappings. Check
 `unresolved_reason` and the final ranges. Leave ambiguous or squashed commits
 unresolved. Never make up a `main_oid` or a review outcome.
 
+If the PR branch was itself rebased, compare the Run's linked OID with the
+final PR. Save earlier tips locally before a force-push. Check
+`art sync pr --help` for `--rewrite` first. On a supporting version, repeat
+`--rewrite "$run:$old:$final"` for each affected link, including intermediate
+full OIDs in order for multiple rebases. Carry the same evidence and known
+review facts into a resync. Check `run_links.resolved` against
+`run_links.total` separately from the final PR counts. For example, PR
+commits 2/2 and Run links 1/2 with `rewrite_conflict` leaves one link open.
+Only use `--keep-base "$old"` after verifying that **every** conflicted file
+kept the new parent's contents. Otherwise keep the diagnostic. An older
+client cannot backfill these links. Never edit the Run or add another link
+to conceal the gap.
+
 ### An issue closed without a pull request
 
 Use the actual issue number, and only for a confirmed closure:

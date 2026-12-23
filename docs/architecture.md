@@ -830,6 +830,47 @@ such as `git merge-tree failed with exit code 128`. Git's own error text may
 name local absolute paths, so it goes to local stderr only and never into a
 record.
 
+### Run links across branch rebases
+
+The final PR range can start after a Run has already linked its commit.
+The optional `commit_rewrites` array in a PR record keeps these earlier
+names separate from `commit_mappings`. Each entry records a Run ID, an
+ordered chain of full OIDs, the sources of any verified keep-base steps
+and a nullable failure code. The last OID must identify a unique final PR
+commit with a resolved mapping. The Run must have linked the first OID.
+No short OID is expanded by looking at a rewrite.
+
+For each step the caller identifies both commits explicitly. ART checks the
+author identity and timestamp, full message, Run trailer if present, single
+parents and nonempty changes. It replays the earlier commit on the later
+parent and compares the resulting tree even when the patch IDs match.
+By default a conflict fails. With an explicit keep-base decision, Git must
+identify the conflicted paths. None may differ from the later parent, no
+other path may differ from the replay tree, and a nonempty change must
+remain. Only the OID of that step enters `kept_base`. Paths and Git stderr
+stay local.
+
+After indexing all PRs and resolving historical abbreviations, the cache
+checks Run ownership and competing claims across the repository. A verified
+chain gives its original link the PR number and main OID. The cache folds
+other links on that chain into the original within that Run alone. Published
+Run files retain every link. Rebuilding uses the persisted PR evidence and
+requires no Git checkout.
+
+| Diagnostic | Action |
+| --- | --- |
+| `unmapped_commit` | A PR exists for a task on this Run. Verify the final ranges and check whether the branch was rebased. |
+| `rewrite_object_missing` | Restore the missing local objects, including earlier tips. |
+| `rewrite_invalid_commit` | Check for a merge, root, empty change or unchanged parent. |
+| `rewrite_metadata_mismatch` | Check the author, timestamp and complete commit message. |
+| `rewrite_owner_conflict` | Check the Run, linked PR, task and commit trailers. |
+| `rewrite_ambiguous` | Inspect repeated patches, overlapping chains and competing PRs. |
+| `rewrite_replay_unavailable` | Check that Git supports replay and can write objects. |
+| `rewrite_conflict` | Inspect the actual conflict resolution before considering `--keep-base`. |
+| `rewrite_tree_mismatch` | Inspect changes introduced during replay. Leave unproved edits unresolved. |
+| `rewrite_target_unresolved` | Resolve the final PR mapping first. |
+| `rewrite_link_missing` | Check the original full OID and Run before syncing. |
+
 ### Commit Links
 
 A commit link matches a mapping by its full `original_oid`, which

@@ -140,6 +140,7 @@ impl Repo {
                 review_rework_rounds: Some(0),
                 first_review_passed: Some(true),
                 commit_mappings: Vec::new(),
+                commit_rewrites: Vec::new(),
             },
         )
         .unwrap();

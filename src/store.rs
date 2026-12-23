@@ -37,10 +37,12 @@ pub mod compare;
 mod details;
 pub mod links;
 mod measurements;
+mod rewrites;
 pub use details::{
     ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
 };
 pub use measurements::RecordKind;
+pub use rewrites::RewriteSummary;
 
 /// The one admission of a record into the projection, for records of this
 /// business repository and context records alike.
@@ -85,6 +87,9 @@ pub(crate) fn parse_pr_source(
 ) -> Result<PrSyncRecord, String> {
     let mut record: PrSyncRecord = serde_json::from_str(content)
         .map_err(|err| format!("{}: PR 记录类型校验失败: {err}", file.display()))?;
+    for rewrite in &record.commit_rewrites {
+        rewrite.check_shape()?;
+    }
     if record.schema_version != SCHEMA_VERSION {
         return Err(format!(
             "{}: 不支持的 schema_version {}",
@@ -2758,7 +2763,7 @@ impl TelemetryDb {
             tx.execute(
                 "UPDATE commit_links
                  SET main_oid = ?2, pr_number = ?3, unresolved_reason = ?4
-                 WHERE original_oid = ?1",
+                 WHERE original_oid = ?1 AND (pr_number IS NULL OR pr_number = ?3)",
                 params![
                     original_oid,
                     mapping.main_oid,
@@ -3024,7 +3029,16 @@ impl TelemetryDb {
     fn reload_repo_dir(
         &mut self,
         repo_data_dir: &Path,
+        inspect: impl FnMut(&EventEnvelope, bool),
+    ) -> Result<usize, String> {
+        self.load_with_pr(repo_data_dir, inspect, None)
+    }
+
+    fn load_with_pr(
+        &mut self,
+        repo_data_dir: &Path,
         mut inspect: impl FnMut(&EventEnvelope, bool),
+        replacement: Option<(&PrSyncRecord, &mut RewriteSummary)>,
     ) -> Result<usize, String> {
         for table in DERIVED_TABLES {
             self.conn
@@ -3096,6 +3110,12 @@ impl TelemetryDb {
             }
             match parse_pr_source(&mut layout, &file, &text) {
                 Ok(rec) if rec.repo == key => {
+                    if replacement
+                        .as_ref()
+                        .is_some_and(|(pr, _)| pr.pr_number == rec.pr_number)
+                    {
+                        continue;
+                    }
                     Self::index_pr(&self.conn, &rec)?;
                     prs.push(rec);
                 }
@@ -3111,7 +3131,12 @@ impl TelemetryDb {
 ",
             ));
         }
+        if let Some((record, _)) = &replacement {
+            Self::index_pr(&self.conn, record)?;
+            prs.push((*record).clone());
+        }
         Self::resolve_abbreviated_links(&self.conn, &prs)?;
+        rewrites::project(&self.conn, &prs, replacement)?;
         for (file, text) in linked {
             self.index_links(&mut layout, repos, &key, &file, text.as_bytes())
                 .map_err(str::to_owned)?;
@@ -3328,8 +3353,13 @@ impl TelemetryDb {
         let mut unres_stmt = self
             .conn
             .prepare(
-                "SELECT run_id, original_oid, pr_number, unresolved_reason
-                 FROM commit_links
+                "SELECT run_id, original_oid, pr_number,
+                    COALESCE(unresolved_reason, CASE WHEN length(original_oid) IN (40,64)
+                      AND EXISTS(SELECT 1 FROM run_tasks t JOIN pr_reviews p USING(task_id)
+                                 WHERE t.run_id=c.run_id)
+                      THEN 'unmapped_commit: check final PR range or supply --rewrite for a rebased link'
+                    END)
+                 FROM commit_links c
                  WHERE main_oid IS NULL
                  ORDER BY run_id ASC, original_oid ASC",
             )

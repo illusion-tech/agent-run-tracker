@@ -1404,6 +1404,7 @@ write.
 ```text
 art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>]
             [--task <TASK_ID>] [--rework-rounds <N>] [--first-review-passed <BOOL>]
+            [--rewrite <RUN:OLD:...:FINAL>]... [--keep-base <OLD>]...
 ```
 
 `sync pr` maps each commit of the pull request to the commit that landed on
@@ -1433,6 +1434,35 @@ states the rules. For the replay:
   happened.
 
 Check `resolved` against `total_commits` even on success.
+
+**Run links before a branch rebase.** Save the old tip before force-pushing.
+Keep every commit and parent available in the local Git repository. If a Run
+linked A before the PR branch was rebased to B and then to C, supply its Run ID
+and all three full OIDs. Use the final PR range, even when the Run linked A.
+The original link must name this PR or the Run must belong to the supplied
+task. Check the history independently before naming a chain.
+
+```sh
+art --json sync pr --pr "$pr" --task "$task" \
+  --pr-range "$base..$head" --main-range "$before..$after" \
+  --rewrite "$run:$old:$middle:$final"
+art --json report doctor
+```
+
+Repeat `--rewrite` for each Run link. A resync must include the prior links
+and the known review facts. `resolved` still counts final PR commits.
+`run_links` is null when no chains were supplied. Otherwise it reports the
+verified links, the number submitted and the failure codes. For example,
+`"resolved":2,"total_commits":2` can accompany
+`"run_links":{"resolved":1,"total":2,"unresolved":["rewrite_conflict"]}`.
+Look up the original OID in `report doctor`. The [replay rules](architecture.md#run-links-across-branch-rebases)
+explain which evidence is required.
+
+When all conflicted files were deliberately kept exactly as on the new
+parent, review that decision and pass `--keep-base "$old"` for that step.
+ART verifies the conflicted files and every remaining change. A manual edit
+to a conflicted file stays unverified. Never append a second link to fix a
+missing mapping.
 
 **Review facts.** `--rework-rounds` is the verified number of review rounds
 that led to revisions, `0` for confirmed zero rounds. Set
