@@ -81,7 +81,7 @@ use agent_run_tracker::work_item::{
 };
 use agent_run_tracker::write::{
     CommitReport, DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file, run_has_ended,
-    write_pr_sync_file, write_task_closure_file,
+    sync_pr_with_rewrites, write_task_closure_file,
 };
 
 #[derive(Debug)]
@@ -4949,11 +4949,11 @@ fn handle_sync(
                 review_rework_rounds: rework_rounds,
                 first_review_passed,
                 commit_mappings: mappings,
-                commit_rewrites: verify_rewrites(&repo_dir, &pr_commits, &rewrite, &keep_base)?,
+                commit_rewrites: Vec::new(),
             };
-            let links =
-                TelemetryDb::preview_rewrite_links(&repos_dir(&data_repo).join(&repo), &record)?;
-            let path = write_pr_sync_file(&data_repo, &repo, &record)?;
+            let (path, links) = sync_pr_with_rewrites(&data_repo, &repo, &record, |verified| {
+                verify_rewrites(&repo_dir, &pr_commits, &rewrite, &keep_base, verified)
+            })?;
             if cli.json {
                 println!(
                     "{}",

@@ -88,7 +88,9 @@ pub(crate) fn parse_pr_source(
     let mut record: PrSyncRecord = serde_json::from_str(content)
         .map_err(|err| format!("{}: PR 记录类型校验失败: {err}", file.display()))?;
     for rewrite in &record.commit_rewrites {
-        rewrite.check_shape()?;
+        rewrite
+            .check_shape()
+            .map_err(|err| format!("{}: {err}", file.display()))?;
     }
     if record.schema_version != SCHEMA_VERSION {
         return Err(format!(
@@ -2763,7 +2765,7 @@ impl TelemetryDb {
             tx.execute(
                 "UPDATE commit_links
                  SET main_oid = ?2, pr_number = ?3, unresolved_reason = ?4
-                 WHERE original_oid = ?1 AND (pr_number IS NULL OR pr_number = ?3)",
+                 WHERE original_oid = ?1",
                 params![
                     original_oid,
                     mapping.main_oid,

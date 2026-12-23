@@ -261,7 +261,14 @@ where
 fn compute_commit_patch_id(repo_dir: &Path, oid: &str) -> Result<Option<String>, String> {
     let show = Command::new("git")
         .current_dir(repo_dir)
-        .args(["show", "--format=", "--patch", "--no-color", oid])
+        .args([
+            "show",
+            "--no-show-signature",
+            "--format=",
+            "--patch",
+            "--no-color",
+            oid,
+        ])
         .output()
         .map_err(|err| format!("无法执行 git show: {err}"))?;
     if !show.status.success() {
@@ -327,7 +334,7 @@ pub fn read_git_commits(repo_dir: &Path, rev_range: &str) -> Result<Vec<GitCommi
     for oid in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let log = Command::new("git")
             .current_dir(repo_dir)
-            .args(["log", "-1", "--format=%B", oid])
+            .args(["log", "-1", "--no-show-signature", "--format=%B", oid])
             .output()
             .map_err(|err| format!("无法执行 git log: {err}"))?;
         if !log.status.success() {
@@ -348,11 +355,27 @@ pub fn read_git_commits(repo_dir: &Path, rev_range: &str) -> Result<Vec<GitCommi
     Ok(commits)
 }
 
-fn resolve_rev(repo_dir: &Path, rev: &str) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(repo_dir)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+#[derive(Clone, Copy)]
+enum ReplaySource {
+    Landing,
+    LocalRewrite,
+}
+
+impl ReplaySource {
+    fn git(self, repo: &Path) -> Command {
+        let mut git = Command::new("git");
+        git.current_dir(repo);
+        if matches!(self, Self::LocalRewrite) {
+            git.env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_NO_REPLACE_OBJECTS", "1");
+        }
+        git
+    }
+}
+
+fn resolve_rev(repo_dir: &Path, rev: &str, source: ReplaySource) -> Option<String> {
+    let out = source
+        .git(repo_dir)
         .args(["rev-parse", "--verify", "--quiet", rev])
         .output()
         .ok()?;
@@ -393,24 +416,31 @@ pub fn git_merge_tree_replay_supported(repo_dir: &Path) -> bool {
 /// Git 的原始错误文本只放进 [`ReplayOutcome::diagnostic`]，判定与记录只用
 /// [`ReplayUnavailable`] 的稳定分类与退出码。
 pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str) -> ReplayOutcome {
+    replay(repo_dir, original_oid, main_oid, ReplaySource::Landing)
+}
+
+fn replay(
+    repo_dir: &Path,
+    original_oid: &str,
+    main_oid: &str,
+    source: ReplaySource,
+) -> ReplayOutcome {
     let unavailable = |reason: ReplayUnavailable| ReplayOutcome {
         verdict: ReplayVerdict::Unavailable(reason),
         diagnostic: None,
     };
-    let Some(original_parent) = resolve_rev(repo_dir, &format!("{original_oid}^")) else {
+    let Some(original_parent) = resolve_rev(repo_dir, &format!("{original_oid}^"), source) else {
         return unavailable(ReplayUnavailable::OriginalParentMissing);
     };
-    let Some(main_parent) = resolve_rev(repo_dir, &format!("{main_oid}^")) else {
+    let Some(main_parent) = resolve_rev(repo_dir, &format!("{main_oid}^"), source) else {
         return unavailable(ReplayUnavailable::LandedParentMissing);
     };
-    let Some(landed_tree) = resolve_rev(repo_dir, &format!("{main_oid}^{{tree}}")) else {
+    let Some(landed_tree) = resolve_rev(repo_dir, &format!("{main_oid}^{{tree}}"), source) else {
         return unavailable(ReplayUnavailable::LandedTreeMissing);
     };
 
-    let out = Command::new("git")
-        .current_dir(repo_dir)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+    let out = source
+        .git(repo_dir)
         .arg("merge-tree")
         .arg("--write-tree")
         .arg(format!("--merge-base={original_parent}"))

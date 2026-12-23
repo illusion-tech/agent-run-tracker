@@ -35,9 +35,10 @@ use crate::rules::{
 };
 use crate::run_id::validate_run_id;
 use crate::schema::{
-    EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, PrSyncRecord, TaskClosureRecord,
+    CommitRewrite, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, PrSyncRecord, RewriteFailure,
+    TaskClosureRecord,
 };
-use crate::store::parse_pr_source;
+use crate::store::{RewriteSummary, TelemetryDb, parse_pr_source};
 use crate::work_item::{Datasets, dataset_violation, work_item_violation};
 
 /// Why a write did not happen.
@@ -724,7 +725,7 @@ fn record_dir(root: &Path, key: &str, recorded: &str) -> Result<PathBuf, String>
 }
 
 /// 回填沿用读取时的仓库键与编号校验，并保留核验过的原文供原子替换前复核。
-fn previous_pr(root: &Path, path: &Path) -> Result<Option<String>, String> {
+fn previous_pr(root: &Path, path: &Path) -> Result<Option<(String, PrSyncRecord)>, String> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("无法核对 {}，{err}", path.display())),
@@ -734,9 +735,9 @@ fn previous_pr(root: &Path, path: &Path) -> Result<Option<String>, String> {
     let content = fs::read_to_string(path)
         .map_err(|err| format!("无法读取原 PR 记录 {}，{err}", path.display()))?;
     let repos = repos_dir(root);
-    parse_pr_source(&mut ReadLayout::new(&repos), path, &content)
+    let record = parse_pr_source(&mut ReadLayout::new(&repos), path, &content)
         .map_err(|err| format!("无法确认原记录的 repo 和 pr_number，拒绝替换。{err}"))?;
-    Ok(Some(content))
+    Ok(Some((content, record)))
 }
 
 /// 将 PR 逐提交映射记录写入 `data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<n>.json`。
@@ -745,40 +746,85 @@ pub fn write_pr_sync_file(
     repo_name: &str,
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
+    sync_pr_with_rewrites(data_repo_root, repo_name, record, |_| {
+        Ok(record.commit_rewrites.clone())
+    })
+    .map(|(path, _)| path)
+}
+
+/// Verify against the same prior record that is replaced. A successful
+/// re-sync must still resolve every previously verified Run to its landing.
+pub fn sync_pr_with_rewrites(
+    data_repo_root: &Path,
+    repo_name: &str,
+    record: &PrSyncRecord,
+    verify: impl FnOnce(&[CommitRewrite]) -> Result<Vec<CommitRewrite>, String>,
+) -> Result<(PathBuf, Option<RewriteSummary>), String> {
     let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
     let prs = Section::Prs.dir(data_repo_root, &dir)?;
     let path = pr_file_path(&prs, record.pr_number);
     check_record_destination(data_repo_root, &path)?;
     let _guard = metadata_lock(data_repo_root, &dir)?;
-    let original = previous_pr(data_repo_root, &path)?;
-    // Never silently lose a Run's verified chain on a plain resync.
-    if let Some(text) = &original {
-        let prior: PrSyncRecord = serde_json::from_str(text).map_err(|_| "invalid_pr")?;
-        for old in &prior.commit_rewrites {
-            if !record
-                .commit_rewrites
-                .iter()
-                .any(|new| new.run_id == old.run_id && new.oids.first() == old.oids.first())
-            {
-                return Err(
-                    "rewrite_evidence_required: resupply --rewrite for each prior Run link".into(),
-                );
+    let previous = previous_pr(data_repo_root, &path)?;
+    let original = previous.as_ref().map(|(text, _)| text.as_str());
+    let prior = previous.as_ref().map(|(_, pr)| pr);
+    let verified = match prior {
+        Some(pr) => {
+            TelemetryDb::preview_rewrite_links(&dir, pr)?
+                .unwrap_or_default()
+                .verified
+        }
+        None => Vec::new(),
+    };
+    let mut record = record.clone();
+    record.commit_rewrites = verify(&verified)?;
+    for old in &verified {
+        if !record
+            .commit_rewrites
+            .iter()
+            .any(|new| new.run_id == old.run_id && new.oids.last() == old.oids.last())
+        {
+            record.commit_rewrites.push(old.clone());
+        }
+    }
+    let links = TelemetryDb::preview_rewrite_links(&dir, &record)?;
+    if let Some(summary) = &links {
+        if summary.total == 0
+            || summary
+                .unresolved
+                .contains(&RewriteFailure::RewriteLinkMissing)
+        {
+            return Err("rewrite_link_missing: supply the Run's full original commit".into());
+        }
+        if let Some(prior) = prior {
+            for old in &verified {
+                let landing = |pr: &PrSyncRecord| {
+                    pr.commit_mappings
+                        .iter()
+                        .find(|m| Some(&m.original_oid) == old.oids.last())
+                        .and_then(|m| m.main_oid.clone())
+                };
+                if !summary.verified.iter().any(|new| new.preserves(old))
+                    || landing(prior) != landing(&record)
+                {
+                    return Err(format!(
+                        "rewrite_evidence_conflict: refusing to replace verified evidence for {} at {}",
+                        old.run_id, old.oids[0]
+                    ));
+                }
             }
         }
     }
-    for rewrite in &record.commit_rewrites {
-        rewrite.check_shape()?;
-    }
-    crate::store::links::check_pr(data_repo_root, &dir, record, original.as_deref())
+    crate::store::links::check_pr(data_repo_root, &dir, &record, original)
         .map_err(str::to_owned)?;
-    let text =
-        serde_json::to_string_pretty(record).map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
+    let text = serde_json::to_string_pretty(&record)
+        .map_err(|err| format!("序列化 PR 记录失败: {err}"))?;
     replace_verified(
         &path,
         format!("{text}\n").as_bytes(),
-        original.as_deref().map(str::as_bytes),
+        original.map(str::as_bytes),
     )?;
-    Ok(path)
+    Ok((path, links))
 }
 
 /// 将无 PR 工作项闭环记录写入 `data/v1/repos/<repo>/tasks/<thousand-bucket>/task-<n>.json`。

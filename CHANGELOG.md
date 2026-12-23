@@ -10,7 +10,9 @@ are described on their GitHub Release pages.
 - **Run links after a PR branch rebase ([#177](https://github.com/illusion-tech/agent-run-tracker/issues/177)).**
   `art sync pr --rewrite` verifies a Run's earlier commit names against the
   final PR and reports link resolution separately from landed commits. On a
-  rebuild, verified versions count once per Run. Keep the original Run files.
+  rebuild, verified versions count once per Run. Resync retains verified
+  chains for the same landing and lets you correct failed attempts. Keep
+  the original Run files.
   Upgrade validators before sharing PR files with the new optional
   `commit_rewrites` field. See [the sync guide](docs/cli-design.md#merged-pull-requests).
 - **Codex compaction ([#150](https://github.com/illusion-tech/agent-run-tracker/issues/150)).**

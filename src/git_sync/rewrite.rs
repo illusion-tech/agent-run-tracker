@@ -1,14 +1,27 @@
 //! A rebase before the final PR head is a different operation from landing it.
 //! Verify explicit, Run-scoped chains offline. Never search for a similar commit.
-use super::{GitCommitInfo, ReplayVerdict, extract_agent_run_trailer, verify_rebased_replay};
+use super::{GitCommitInfo, ReplaySource, ReplayVerdict, replay};
 use crate::commit_oid::{is_full_oid, normalize_full_oid};
 use crate::run_id::validate_run_id;
 use crate::schema::{CommitRewrite, RewriteFailure as Failure};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 impl CommitRewrite {
+    /// A freshly verified, longer history can fill in missing versions, but
+    /// must account for every previously verified name in the same order.
+    pub(crate) fn preserves(&self, old: &Self) -> bool {
+        if self.run_id != old.run_id || self.oids.last() != old.oids.last() {
+            return false;
+        }
+        if self.oids.len() <= old.oids.len() {
+            return self == old;
+        }
+        let mut names = self.oids.iter();
+        old.oids.iter().all(|oid| names.any(|name| name == oid))
+    }
+
     pub(crate) fn check_shape(&self) -> Result<(), String> {
         validate_run_id(&self.run_id)?;
         let mut seen = BTreeSet::new();
@@ -34,6 +47,7 @@ pub fn verify_rewrites(
     commits: &[GitCommitInfo],
     chains: &[String],
     keep_base: &[String],
+    verified: &[CommitRewrite],
 ) -> Result<Vec<CommitRewrite>, String> {
     let full = |value: &str| normalize_full_oid(value).ok_or("rewrite_requires_full_oid");
     let keep = keep_base
@@ -42,6 +56,7 @@ pub fn verify_rewrites(
         .collect::<Result<BTreeSet<_>, _>>()?;
     let mut used = BTreeSet::new();
     let mut seen = BTreeSet::new();
+    let mut targets = BTreeSet::new();
     let mut records = Vec::new();
     for spec in chains {
         let (run, path) = spec.split_once(':').ok_or("invalid_rewrite_chain")?;
@@ -56,6 +71,12 @@ pub fn verify_rewrites(
             continue;
         }
         let target = record.oids.last().unwrap();
+        if !targets.insert((run, target.clone())) {
+            return Err("rewrite_merge_chains: supply one --rewrite per Run and final commit, listing all versions in order".into());
+        }
+        let prior = verified
+            .iter()
+            .find(|old| old.run_id == run && old.oids == record.oids);
         let Some(commit) = commits.iter().find(|c| c.oid == *target) else {
             return Err("rewrite_target_outside_pr".into());
         };
@@ -71,17 +92,26 @@ pub fn verify_rewrites(
             record.unresolved_reason = Some(Failure::RewriteAmbiguous);
         } else {
             for pair in record.oids.windows(2) {
-                let result = verify_step(repo, &pair[0], &pair[1], run, keep.contains(&pair[0]));
-                match result {
-                    Ok(true) => {
-                        used.insert(pair[0].clone());
-                        record.kept_base.push(pair[0].clone());
-                    }
-                    Ok(false) => {}
+                let retained = prior.is_some_and(|old| old.kept_base.contains(&pair[0]));
+                let result = verify_step(
+                    repo,
+                    &pair[0],
+                    &pair[1],
+                    retained || keep.contains(&pair[0]),
+                );
+                let kept = match result {
+                    // Only the exact, previously verified path can stand in
+                    // for an absent object. Still check the other hops.
+                    Err(Failure::RewriteObjectMissing) if prior.is_some() => retained,
+                    Ok(kept) => kept,
                     Err(reason) => {
                         record.unresolved_reason = Some(reason);
                         break;
                     }
+                };
+                if kept {
+                    used.insert(pair[0].clone());
+                    record.kept_base.push(pair[0].clone());
                 }
             }
         }
@@ -99,10 +129,8 @@ pub fn verify_rewrites(
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<Output, Failure> {
-    Command::new("git")
-        .current_dir(repo)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+    ReplaySource::LocalRewrite
+        .git(repo)
         .args(args)
         .output()
         .map_err(|_| Failure::RewriteReplayUnavailable)
@@ -113,13 +141,14 @@ struct Commit {
     identity: Vec<u8>,
 }
 
-fn read(repo: &Path, oid: &str, run: &str) -> Result<Commit, Failure> {
+fn read(repo: &Path, oid: &str) -> Result<Commit, Failure> {
     let out = git(
         repo,
         &[
             "show",
             "-s",
             "--no-notes",
+            "--no-show-signature",
             "--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%B",
             oid,
         ],
@@ -137,13 +166,8 @@ fn read(repo: &Path, oid: &str, run: &str) -> Result<Commit, Failure> {
         return Err(Failure::RewriteInvalidCommit);
     }
     let identity = fields.next().ok_or(Failure::RewriteInvalidCommit)?;
-    let message = identity
-        .splitn(4, |b| *b == 0)
-        .nth(3)
-        .ok_or(Failure::RewriteInvalidCommit)?;
-    if extract_agent_run_trailer(&String::from_utf8_lossy(message)).is_some_and(|id| id != run) {
-        return Err(Failure::RewriteOwnerConflict);
-    }
+    // Identity includes the message and trailer. Only the Run projection
+    // knows whether this link is primary or contributing.
     Ok(Commit {
         parent: parent.to_owned(),
         identity: identity.to_vec(),
@@ -159,6 +183,7 @@ fn changed(repo: &Path, a: &str, b: &str) -> Result<Vec<u8>, Failure> {
         repo,
         &[
             "diff-tree",
+            "--ignore-submodules=none",
             "--no-renames",
             "--no-commit-id",
             "--name-only",
@@ -219,9 +244,9 @@ fn retained_parent(
     Ok(())
 }
 
-fn verify_step(repo: &Path, old: &str, new: &str, run: &str, keep: bool) -> Result<bool, Failure> {
-    let src = read(repo, old, run)?;
-    let dst = read(repo, new, run)?;
+fn verify_step(repo: &Path, old: &str, new: &str, keep: bool) -> Result<bool, Failure> {
+    let src = read(repo, old)?;
+    let dst = read(repo, new)?;
     if src.identity != dst.identity {
         return Err(Failure::RewriteMetadataMismatch);
     }
@@ -231,7 +256,7 @@ fn verify_step(repo: &Path, old: &str, new: &str, run: &str, keep: bool) -> Resu
     {
         return Err(Failure::RewriteInvalidCommit);
     }
-    let outcome = verify_rebased_replay(repo, old, new);
+    let outcome = replay(repo, old, new, ReplaySource::LocalRewrite);
     if let Some(detail) = outcome.diagnostic {
         eprintln!(
             "art: replay of {} could not be completed: {detail}",
