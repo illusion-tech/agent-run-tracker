@@ -103,6 +103,9 @@ pub struct Cutoff {
 /// subagent's `agt_` digest and the bounds.
 type ProofRange = (String, String, Option<String>, Option<i64>, Option<i64>);
 
+/// The inclusive bounds a coverage proof states, `None` for none.
+type ProofBounds = (Option<i64>, Option<i64>);
+
 /// What a Run's coverage proofs already state, for an import into it.
 #[derive(Clone, Debug, Default)]
 pub struct Held {
@@ -112,6 +115,9 @@ pub struct Held {
     /// Each range that `art run finalize` closed at the Run's cutoff, and
     /// whether each proof of it could tell the session's compaction calls.
     closed: HashMap<ProofRange, bool>,
+    /// By session anchor, the bounds of each range of its main transcript
+    /// that the Run holds.
+    ranges: HashMap<String, Vec<ProofBounds>>,
 }
 
 impl Held {
@@ -134,6 +140,12 @@ impl Held {
             ) else {
                 continue;
             };
+            if file == "main" {
+                held.ranges
+                    .entry(anchor.to_owned())
+                    .or_default()
+                    .push((record["since_ms"].as_i64(), record["until_ms"].as_i64()));
+            }
             let calls = record["compaction_calls"].as_array();
             if record["cutoff"] == true {
                 let range = (
@@ -175,6 +187,16 @@ impl Held {
         self.closed.get(&range).copied()
     }
 
+    /// Whether a range of the session's main transcript that the Run holds
+    /// covers a start at `at`: a compaction call sent then is the Run's own.
+    fn covers(&self, anchor: &PublicAnchor, at: i64) -> bool {
+        self.ranges.get(anchor.as_str()).is_some_and(|ranges| {
+            ranges.iter().any(|(since, until)| {
+                since.is_none_or(|since| at >= since) && until.is_none_or(|until| at <= until)
+            })
+        })
+    }
+
     /// What `log`, the compaction log of `session` as an import with
     /// `filter` finds it now, still tells beside what the Run knows. The log
     /// only grows: one that lost a call that the Run saw was moved or
@@ -194,12 +216,11 @@ impl Held {
                 return CompactionLog::Unknown;
             }
             CompactionLog::Absent => Vec::new(),
-            CompactionLog::Read(records) => {
-                compact::calls_of(records, session, &TranscriptFilter::default())
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            }
+            CompactionLog::Read(records) => compact::session_calls(records, session)
+                .and_then(|calls| {
+                    compact::selected_calls(&calls, &TranscriptFilter::default()).ok()
+                })
+                .unwrap_or_default(),
         };
         let holds = self
             .seen

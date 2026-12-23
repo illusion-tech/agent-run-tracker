@@ -140,11 +140,17 @@ If a Run keeps lower bounds, `art --json report doctor` lists the reasons in
 | `selection_pending` | Import the file again with the same bounds once its pending records are written |
 | `subagent_unproven` | Import the whole file of each launched subagent after it handed its result back, and the main transcript again once it holds the result of the launch. If the subagent works on past `$end`, import its file with this Run's bounds; the check passes once the next Run has imported the rest up to the final reply |
 | `compaction_unproven` | Import the main transcript from where Claude Code wrote it, and the compaction log, with the same bounds |
-| `compaction_unmatched` | Import the compaction log with the bounds of the Run in which the call was sent |
+| `compaction_unmatched` | Import the compaction log with the same bounds. If the call was sent before the Run, import the main transcript again from where Claude Code wrote it, with the same bounds and the log in place |
 | `unanswered_attempt`, `engine_unverified` | None. The Run keeps its lower bounds |
 
 A Run also keeps them when a subagent was launched in the background or when
 part of a subagent's file is lost.
+
+Claude Code Desktop can send a compaction call long before it writes the
+boundary, also while no Run is active. Never move `--since-ms` back to reach
+such a call: that adds usage from before the Run. The main transcript's import
+finds the call in the log and pairs the boundary without counting it. This needs
+a release after 0.10.0.
 
 If the compaction log was gone at `art run finalize` and the check is
 `compaction_unproven`, put the log back. Then import the main transcript and the

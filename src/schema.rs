@@ -412,6 +412,13 @@ pub enum CoverageProof {
         /// `None` when the import cannot tell, as for a copy of the
         /// transcript, or a log it cannot read.
         compaction_calls: Option<Vec<String>>,
+        /// Of `boundary_segments`, those whose compaction call the log shows
+        /// sent before the selection and answered by the time of the
+        /// boundary: a summary computed ahead, whose call is no work of the
+        /// range. This pairs the boundary and is no usage. Absent when there
+        /// is none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        earlier_boundary_segments: Vec<String>,
         /// The entry points and engine versions that the selected messages
         /// and boundaries name, as `<entrypoint>@<x.y.z>`; `unknown` stands
         /// for a part a record does not name validly.

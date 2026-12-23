@@ -724,7 +724,8 @@ same for every source. What the records prove depends on the source:
   - no attempt is unanswered and no launch is still running;
   - every launch of a subagent ended at a reply imported from its whole file;
   - every compaction call that the proofs saw is imported, and every boundary
-    is matched.
+    is matched with a call: one that a Run holds, or one that the compaction log
+    shows before the Run's range, which is no part of the Run's usage.
 
   The [report rule](sources/claude_code_transcript.md#report-rule) defines
   these checks. Any other Run keeps `transcript_unrecorded_calls`, as does

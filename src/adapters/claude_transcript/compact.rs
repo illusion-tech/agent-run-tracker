@@ -24,35 +24,64 @@ pub(super) fn call_digest(sent: &str) -> String {
     crate::schema::public_coverage_digest("cal_", sent)
 }
 
-/// The `cal_` digests of the calls of `session` in a compaction log that
-/// start in the selection, answered or not, sorted; `None` when the import
-/// would not read the log as it is: a record that is no valid call, or a
-/// call that does not pair, such as a `came` whose `sent` is missing.
-///
-/// # Errors
-/// As the selection.
-pub(super) fn calls_of(
-    records: &[Value],
-    session: &str,
-    filter: &TranscriptFilter,
-) -> Result<Option<Vec<String>>, String> {
-    let Ok(paired) = pair(
+/// A call of a session's compaction log, as a main transcript's proof reads
+/// it.
+pub(super) struct LogCall {
+    /// The `cal_` digest.
+    digest: String,
+    /// When the call was sent.
+    pub start: i64,
+    /// When it was answered; `None` while it runs and for a call that ended
+    /// without an answer.
+    pub answered: Option<i64>,
+    /// The root of the segment it summarized, if it names one.
+    pub root: Option<String>,
+}
+
+/// The calls of `session` in a compaction log; `None` when the import would
+/// not read the log as it is: a record that is no valid call, or a call that
+/// does not pair, such as a `came` whose `sent` is missing.
+pub(super) fn session_calls(records: &[Value], session: &str) -> Option<Vec<LogCall>> {
+    let paired = pair(
         records
             .iter()
             .enumerate()
             .map(|(at, record)| (at, at, record)),
-    ) else {
-        return Ok(None);
-    };
+    )
+    .ok()?;
+    let calls = paired.into_iter().filter(|call| call.session == session);
+    Some(
+        calls
+            .map(|Call { sent, came, .. }| LogCall {
+                digest: call_digest(sent.uuid),
+                start: sent.start,
+                answered: came
+                    .filter(|(_, came)| came.status == RunStatus::Succeeded)
+                    .map(|(_, came)| came.end),
+                root: sent.first.map(str::to_owned),
+            })
+            .collect(),
+    )
+}
+
+/// The `cal_` digests of the calls that start in the selection, answered or
+/// not, sorted.
+///
+/// # Errors
+/// As the selection.
+pub(super) fn selected_calls(
+    calls: &[LogCall],
+    filter: &TranscriptFilter,
+) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
-    for call in paired.iter().filter(|call| call.session == session) {
-        if filter.selects(Some(call.sent.start))? {
-            out.push(call_digest(call.sent.uuid));
+    for call in calls {
+        if filter.selects(Some(call.start))? {
+            out.push(call.digest.clone());
         }
     }
     out.sort();
     out.dedup();
-    Ok(Some(out))
+    Ok(out)
 }
 
 pub(super) fn is_call(record: &Value) -> bool {

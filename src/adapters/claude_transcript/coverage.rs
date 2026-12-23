@@ -273,6 +273,15 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     .as_mut()
                     .and_then(|all| all.remove(session))
                     .unwrap_or_default();
+                let calls = match input.held.still(
+                    (input.compaction_log)(session),
+                    (session, anchor),
+                    input.filter,
+                ) {
+                    CompactionLog::Unknown => None,
+                    CompactionLog::Absent => Some(Vec::new()),
+                    CompactionLog::Read(records) => compact::session_calls(&records, session),
+                };
                 CoverageProof::Main {
                     since_ms,
                     until_ms,
@@ -290,23 +299,68 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
                     boundary_segments: counts.segments.into_iter().collect(),
                     unrooted_boundaries: counts.unrooted,
                     session_compacted: counts.compacted,
-                    compaction_calls: match input.held.still(
-                        (input.compaction_log)(session),
-                        (session, anchor),
-                        input.filter,
-                    ) {
-                        CompactionLog::Unknown => None,
-                        CompactionLog::Absent => Some(Vec::new()),
-                        CompactionLog::Read(records) => {
-                            compact::calls_of(&records, session, input.filter)?
-                        }
-                    },
+                    compaction_calls: calls
+                        .as_deref()
+                        .map(|calls| compact::selected_calls(calls, input.filter))
+                        .transpose()?,
+                    earlier_boundary_segments: earlier_segments(
+                        &counts.closings,
+                        calls.as_deref().unwrap_or_default(),
+                        input,
+                        anchor,
+                    )?,
                     engines: counts.engines.into_iter().collect(),
                 }
             }
         };
         out.push(((*anchor).clone(), proof));
     }
+    Ok(out)
+}
+
+/// The `seg_` digests of the segments whose selected boundary waited for a
+/// call sent before the selection: the harness computed the summary ahead
+/// (`precomputed`), the log holds an answered call for the segment that was
+/// sent before the lower bound and answered by the time of the boundary, and
+/// none that the selection holds. Such a call is no work of this range. One
+/// that another range of the Run covers is the Run's own, so the Run has to
+/// hold it and the proof does not vouch for it.
+///
+/// # Errors
+/// As the selection.
+fn earlier_segments(
+    closings: &BTreeMap<String, Vec<Option<i64>>>,
+    calls: &[compact::LogCall],
+    input: &Input<'_, '_>,
+    anchor: &PublicAnchor,
+) -> Result<Vec<String>, String> {
+    let Some(since) = input.filter.since_ms else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (root, closings) in closings {
+        let mut earlier = Vec::new();
+        let mut own = false;
+        for call in calls {
+            let (Some(answered), Some(named)) = (call.answered, &call.root) else {
+                continue;
+            };
+            if named != root {
+                continue;
+            }
+            own |= input.filter.selects(Some(call.start))? || input.held.covers(anchor, call.start);
+            if call.start < since {
+                earlier.push(answered);
+            }
+        }
+        let paired = closings.iter().all(|closing| {
+            closing.is_some_and(|at| earlier.iter().any(|answered| *answered <= at))
+        });
+        if paired && !own {
+            out.push(public_coverage_digest("seg_", root));
+        }
+    }
+    out.sort();
     Ok(out)
 }
 
@@ -386,6 +440,10 @@ struct MainCounts {
     /// Launches of selected requests without a result in the file.
     open: u64,
     segments: BTreeSet<String>,
+    /// By segment root, for each selected boundary that closes the segment,
+    /// when the harness wrote it; `None` for one without a time or whose
+    /// summary was not computed ahead.
+    closings: BTreeMap<String, Vec<Option<i64>>>,
     unrooted: u64,
     compacted: bool,
     engines: BTreeSet<String>,
@@ -527,6 +585,12 @@ fn main_counts(input: &Input<'_, '_>) -> Result<HashMap<String, MainCounts>, Str
                 match roots.get(session) {
                     Some(root) => {
                         entry.segments.insert(public_coverage_digest("seg_", root));
+                        let ahead = record["compactMetadata"]["precomputed"] == true;
+                        entry
+                            .closings
+                            .entry((*root).to_owned())
+                            .or_default()
+                            .push(at.filter(|_| ahead));
                     }
                     None => entry.unrooted += 1,
                 }
