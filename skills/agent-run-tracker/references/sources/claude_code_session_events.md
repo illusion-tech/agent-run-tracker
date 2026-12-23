@@ -57,13 +57,15 @@ art --json ingest claude-code-events --file "$events" --since-ms "$start"
 | `turn_usage_records` | Usage records, one per turn and model. This source knows no requests: `requests` is `0` and `request_count_known` is `false`. |
 | `range.first_turn_at_ms`, `range.last_turn_at_ms` | Must be the `started_at_ms` of the first and the last ended turn of the listing |
 | `pending_requests`, `pending_tail_only` | The open turn. Nothing else can be pending. |
-| `unmatched_turns` | Must be `0`. Otherwise events are missing: read the pages again, without `kinds`. |
+| `unmatched_turns` | Must be `0`. Otherwise requests are missing: do not import, and read the pages again, without `kinds`. If it stays, only what these turns state themselves is recorded, for an `unknown` model. |
 | `unreconciled_turns` | Turns whose usage is not proven to be their own. Only what the turn states itself is recorded. |
 | `interrupted_turns` | Turns that never ended, as after a restart. Nothing of them is recorded. |
 | `auxiliary_totals` | Usage of models that served no request of the agent, such as the summary of a fetched page. It is left out. |
 
 - `missing_turn_baseline` or `unconnected_pages`: pages are missing. List the
   turns again and follow `read_before_id`.
+- `missing_engine_version`: a turn lacks its first event. Read its pages again,
+  without `kinds`.
 - A turn of the listing with another `refusal` cannot be imported. If it is the
   first one, set `$start` to the `started_at_ms` of the next turn.
 - `multiple_source_anchors`: the file holds several sessions. Add
