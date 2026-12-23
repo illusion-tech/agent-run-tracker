@@ -5,6 +5,8 @@ use std::fs;
 
 #[path = "rewrites/resync.rs"]
 mod resync;
+#[path = "rewrites/shallow.rs"]
+mod shallow;
 
 fn rejected(w: &Workspace, args: &[&str], reason: &str) -> String {
     let out = w.art(&w.work, args);

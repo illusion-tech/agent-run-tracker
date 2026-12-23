@@ -161,6 +161,33 @@ struct Commit {
     identity: Vec<u8>,
 }
 
+// At a shallow boundary %P is empty even if another ref supplied the
+// parent object. Only raw headers can distinguish that case from a root.
+fn hidden_parent(repo: &Path, oid: &str) -> Result<String, Failure> {
+    let raw = git(repo, &["cat-file", "commit", oid])?;
+    if !raw.status.success() {
+        return Err(Failure::RewriteObjectMissing);
+    }
+    let mut parents = raw
+        .stdout
+        .split(|b| *b == b'\n')
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix(b"parent "));
+    let parent = std::str::from_utf8(parents.next().ok_or(Failure::RewriteInvalidCommit)?)
+        .map_err(|_| Failure::RewriteInvalidCommit)?;
+    if parents.next().is_some() || parent.len() != oid.len() || !is_full_oid(parent) {
+        return Err(Failure::RewriteInvalidCommit);
+    }
+    let object = git(repo, &["cat-file", "-t", parent])?;
+    if !object.status.success() {
+        return Err(Failure::RewriteObjectMissing);
+    }
+    if object.stdout.trim_ascii() != b"commit" {
+        return Err(Failure::RewriteInvalidCommit);
+    }
+    Ok(parent.to_owned())
+}
+
 fn read(repo: &Path, oid: &str) -> Result<Commit, Failure> {
     let out = git(
         repo,
@@ -182,14 +209,16 @@ fn read(repo: &Path, oid: &str) -> Result<Commit, Failure> {
     }
     let parent = std::str::from_utf8(fields.next().ok_or(Failure::RewriteInvalidCommit)?)
         .map_err(|_| Failure::RewriteInvalidCommit)?;
-    if !is_full_oid(parent) {
-        return Err(Failure::RewriteInvalidCommit);
-    }
+    let parent = match parent {
+        "" => hidden_parent(repo, oid)?,
+        id if is_full_oid(id) => id.to_owned(),
+        _ => return Err(Failure::RewriteInvalidCommit),
+    };
     let identity = fields.next().ok_or(Failure::RewriteInvalidCommit)?;
     // Identity includes the message and trailer. Only the Run projection
     // knows whether this link is primary or contributing.
     Ok(Commit {
-        parent: parent.to_owned(),
+        parent,
         identity: identity.to_vec(),
     })
 }
@@ -276,7 +305,15 @@ fn verify_step(repo: &Path, old: &str, new: &str, keep: bool) -> Result<bool, Fa
     {
         return Err(Failure::RewriteInvalidCommit);
     }
-    let outcome = replay(repo, old, new, ReplaySource::LocalRewrite);
+    // Resolving old^ or new^ again would hide a shallow parent.
+    let outcome = replay(
+        repo,
+        old,
+        new,
+        &src.parent,
+        &dst.parent,
+        ReplaySource::LocalRewrite,
+    );
     if let Some(detail) = outcome.diagnostic {
         eprintln!(
             "art: replay of {} could not be completed: {detail}",

@@ -416,25 +416,38 @@ pub fn git_merge_tree_replay_supported(repo_dir: &Path) -> bool {
 /// Git 的原始错误文本只放进 [`ReplayOutcome::diagnostic`]，判定与记录只用
 /// [`ReplayUnavailable`] 的稳定分类与退出码。
 pub fn verify_rebased_replay(repo_dir: &Path, original_oid: &str, main_oid: &str) -> ReplayOutcome {
-    replay(repo_dir, original_oid, main_oid, ReplaySource::Landing)
-}
-
-fn replay(
-    repo_dir: &Path,
-    original_oid: &str,
-    main_oid: &str,
-    source: ReplaySource,
-) -> ReplayOutcome {
-    let unavailable = |reason: ReplayUnavailable| ReplayOutcome {
-        verdict: ReplayVerdict::Unavailable(reason),
-        diagnostic: None,
-    };
+    let source = ReplaySource::Landing;
     let Some(original_parent) = resolve_rev(repo_dir, &format!("{original_oid}^"), source) else {
         return unavailable(ReplayUnavailable::OriginalParentMissing);
     };
     let Some(main_parent) = resolve_rev(repo_dir, &format!("{main_oid}^"), source) else {
         return unavailable(ReplayUnavailable::LandedParentMissing);
     };
+    replay(
+        repo_dir,
+        original_oid,
+        main_oid,
+        &original_parent,
+        &main_parent,
+        source,
+    )
+}
+
+fn unavailable(reason: ReplayUnavailable) -> ReplayOutcome {
+    ReplayOutcome {
+        verdict: ReplayVerdict::Unavailable(reason),
+        diagnostic: None,
+    }
+}
+
+fn replay(
+    repo_dir: &Path,
+    original_oid: &str,
+    main_oid: &str,
+    original_parent: &str,
+    main_parent: &str,
+    source: ReplaySource,
+) -> ReplayOutcome {
     let Some(landed_tree) = resolve_rev(repo_dir, &format!("{main_oid}^{{tree}}"), source) else {
         return unavailable(ReplayUnavailable::LandedTreeMissing);
     };
@@ -444,7 +457,7 @@ fn replay(
         .arg("merge-tree")
         .arg("--write-tree")
         .arg(format!("--merge-base={original_parent}"))
-        .arg(&main_parent)
+        .arg(main_parent)
         .arg(original_oid)
         .output();
     let out = match out {
