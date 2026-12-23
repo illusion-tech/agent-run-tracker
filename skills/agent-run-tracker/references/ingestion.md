@@ -56,7 +56,8 @@ how to select this Run in it, and which commands to use.
 3. Check `identity.observed_models` against the session. Different spellings can
    resolve to one `canonical_id`, and unknown free text is withheld. The request
    counts of the rows plus `identity.unattributed_requests` must add up to
-   `requests`. Never pick the model of a commit by frequency. If
+   `requests`. Claude Code session events count turns instead, in fields named
+   `turn_usage_records`. Never pick the model of a commit by frequency. If
    `identity.harness_version` is null, read `version_reason`.
 4. A successful preview proves neither that the range belongs to the work item
    nor that coverage is complete. An empty selection may have missed a request or

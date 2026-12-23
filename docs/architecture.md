@@ -1056,13 +1056,15 @@ identity by one function:
 - **Message claim.** A per-request delta that names its upstream message also
   claims that source and message. Cumulative readings make no message claim,
   because one message may report several readings.
+- **Turn claim.** The usage of one model in one turn (section 6.5) also claims
+  the turn, because the records of a turn have one identity per model.
 
 A claim belongs to at most one Run file in the data repository. The writer
 checks claims against the other Run files, and `art validate` checks them
 across the whole data repository. Two Run files merged from different worktrees
 that claim one message therefore fail validation. A message claim may repeat
 within one Run file, though each source publishes one request record per
-upstream message.
+upstream message. So may a turn claim, for the models of the turn.
 
 A Run has one file, in one dataset and month. The writer opens no new Run file
 while a file of the same Run exists elsewhere, and `art validate` reports two
@@ -1117,8 +1119,9 @@ as an anchor on Desktop usage revisions, a registered harness, and:
   (`retired_source`, section 6.7).
 
 **Data-repository rules** check records against each other: claim uniqueness,
-one source per anchor, evidence targets, revision order and conflicting content
-under one identity.
+one source per anchor, evidence targets, revision order, conflicting content
+under one identity, and turns. A partial turn record stands for the whole turn,
+so it is the only usage record of that turn (`turn_usage_conflict`).
 
 Every rule runs independently and reports a stable code, so one violation never
 hides another. A batch that the writer accepts therefore passes `art validate`.

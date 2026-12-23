@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 9;
+const CATALOG_VERSION: u32 = 10;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -880,6 +880,29 @@ mod tests {
             change(&mut value);
             value.to_string()
         };
+        let turn = serde_json::json!({
+            "schema_version": 3,
+            "ingest_event_id": "claude_code_session_events:turn:r1:claude-opus-5-6",
+            "native_event_id": "r1",
+            "run_id": run,
+            "recorded_at_ms": 10,
+            "event_type": "request_completed",
+            "request_id": "r",
+            "raw_model_id": "claude-opus-5-6",
+            "effort": reading["effort"].clone(),
+            "status": "succeeded",
+            "usage": reading["usage"].clone(),
+            "provenance": {
+                "source": "claude_code_session_events",
+                "producer_instance_id": "prod",
+                "source_anchor": "src_a69b32d57f1a6e9ead31b3687f1504e0",
+                "metric_mode": "delta",
+                "scope": "run_self",
+                "completeness": "complete",
+                "adapter_version": "test"
+            }
+        })
+        .to_string();
         let cases = [
             ("reading", reading.to_string()),
             (
@@ -926,6 +949,7 @@ mod tests {
                 })
                 .to_string(),
             ),
+            ("session event turn", turn),
             ("identity only", r#"{"ingest_event_id":"X"}"#.to_owned()),
             ("not JSON", "{".to_owned()),
         ];
@@ -934,7 +958,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            9,
+            10,
             vec![
                 (
                     "reading",
@@ -967,6 +991,10 @@ mod tests {
                 (
                     "task linked",
                     "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:task:gh%3Aillusion-tech/demo#1] anchors=[] streams=[] unclassified=false",
+                ),
+                (
+                    "session event turn",
+                    "claims=[id:claude_code_session_events:turn:r1:claude-opus-5-6 turn:claude_code_session_events:r1] anchors=[claude_code_session_events/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[] unclassified=false",
                 ),
                 (
                     "identity only",

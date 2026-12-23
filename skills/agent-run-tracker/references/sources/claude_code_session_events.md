@@ -18,12 +18,25 @@ If the session has no such tool, there is no reader: end the Run with
 1. Call it with the ID of the session and `limit: 100`, and without `kinds`, so
    that a page is large enough for the harness to save it to a file instead of
    returning it inline. The result names that file.
-2. Call it again with `before_id` set to the `first_id` of the page, until the
-   pages reach back to a `result` event before the first turn of this Run.
-   Follow the cursor from page to page and leave none out.
-3. Join the saved files into `$events` with a shell command, in any order. Never
+2. Join the saved files into `$events` with a shell command, in any order. Never
    retype or edit a page: the numbers must not pass through a model. If a page
-   came back inline, read it again with another cursor so that it is larger.
+   came back inline, read it again with the ID of a later event as `before_id`:
+   pages may overlap. If the whole session is still that short, import it in a
+   later turn.
+3. List the turns of this Run. `$run_started_at` is its `started_at_ms` from
+   `art --json run status`. For a Run that has ended, add
+   `--until-ms "$run_ended_at"` with the `ended_at_ms` that `art run end`
+   printed.
+
+   ```sh
+   art --json ingest inspect claude-code-events --file "$events" --turns --since-ms "$run_started_at"
+   ```
+
+4. If `read_before_id` is not null, call `list_events` again with it as
+   `before_id`, and repeat from step 2 with all pages. Take this value and not
+   the `first_id` of the page: pages connect only through an event that both
+   hold. When it is null, the file holds every turn of the Run and what came
+   before.
 
 The file holds the whole conversation. Keep it in a private directory of the
 machine outside every repository, never commit, upload or quote it, and delete
@@ -31,16 +44,8 @@ it and the saved pages after the import.
 
 ## Import
 
-```sh
-art --json ingest inspect claude-code-events --file "$events"
-```
-
-`turn_starts_ms` lists the starts of the ended turns. Set `$start` to the last
-one at or before the `started_at_ms` of the Run. If the Run began in the turn
-that is still open, set `$start` to the last value of the list plus 1. Leave
-out `--until-ms` while the Run is active. For a Run that has ended, set `$end`
-to the last start at or before its end, and add `--until-ms "$end"` to both
-commands.
+Set `$start` to the `since_ms` of the last listing. If its `until_ms` is not
+null, set `$end` to it and add `--until-ms "$end"` to both commands.
 
 ```sh
 art --json ingest inspect claude-code-events --file "$events" --since-ms "$start"
@@ -49,33 +54,42 @@ art --json ingest claude-code-events --file "$events" --since-ms "$start"
 
 | Field | Check |
 | --- | --- |
-| `range.first_turn_at_ms`, `range.last_turn_at_ms` | Must be starts of turns of this Run |
+| `turn_usage_records` | Usage records, one per turn and model. This source knows no requests: `requests` is `0` and `request_count_known` is `false`. |
+| `range.first_turn_at_ms`, `range.last_turn_at_ms` | Must be the `started_at_ms` of the first and the last ended turn of the listing |
 | `pending_requests`, `pending_tail_only` | The open turn. Nothing else can be pending. |
-| `unmatched_turns` | Must be `0`. Otherwise a page is missing: read the pages again. |
-| `unreconciled_turns` | Turns with usage that nothing in the file explains. Only what the turn states itself is recorded. Check for a missing page. |
+| `unmatched_turns` | Must be `0`. Otherwise events are missing: read the pages again, without `kinds`. |
+| `unreconciled_turns` | Turns whose usage is not proven to be their own. Only what the turn states itself is recorded. |
+| `interrupted_turns` | Turns that never ended, as after a restart. Nothing of them is recorded. |
 | `auxiliary_totals` | Usage of models that served no request of the agent, such as the summary of a fetched page. It is left out. |
 
-- `missing_turn_baseline`: read one more page of earlier events.
+- `missing_turn_baseline` or `unconnected_pages`: pages are missing. List the
+  turns again and follow `read_before_id`.
+- A turn of the listing with another `refusal` cannot be imported. If it is the
+  first one, set `$start` to the `started_at_ms` of the next turn.
 - `multiple_source_anchors`: the file holds several sessions. Add
   `--source-anchor "$session"` with the `session_id` of this one.
+- `turn_usage_conflict`: an earlier import had fewer events of a turn. What it
+  recorded stays. Do not delete records to import the turn again.
 
 A turn belongs to one Run. Do not start a second Run in a turn in which another
-Run was active.
+Run was active: its import fails with `record_owned_by_other_run`.
 
 ## Finish
 
 1. In the last turn of the Run, save the events, import with `$start`, and end
    the Run with `--completeness partial --gap-reason uncollected_tail`. Keep
-   `run_id`, `$start` and the month.
-2. In the next turn of the session, save the events again into the same path and
-   import the range with `--run "$run_id"`, `$start` and `$end`.
+   `run_id`, `started_at_ms`, `ended_at_ms` and the month. If you also import
+   earlier in the Run, always save to the same path. `$start` stays the same.
+2. In the next turn of the session, save the events again into the same path,
+   list the turns between the start and the end of the Run, and import them with
+   `--run "$run_id"`, `$start` and `$end`.
 3. Delete the files.
 
 If the session gets no further turn, another session of the same user can read
 its events and do step 2. `art run defer` and `--finalize` do not take this
 source.
 
-The totals of a Run are always lower bounds. ART adds the coverage gap
+The totals of a Run are never exact. ART adds the coverage gap
 `transcript_unrecorded_calls` itself. Before you share the records, move the ART
 version that the data repository checks with to a release that has this command:
 earlier validators reject the source.

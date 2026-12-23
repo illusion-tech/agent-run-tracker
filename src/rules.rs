@@ -21,8 +21,8 @@ use crate::identity::{
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
-    CounterStreamKey, CoverageProof, DesktopCreditKind, EVENT_SCHEMA_VERSION, EventEnvelope,
-    EventPayload, MetricMode, MetricScope, Provenance, upgrade_hint,
+    Completeness, CounterStreamKey, CoverageProof, DesktopCreditKind, EVENT_SCHEMA_VERSION,
+    EventEnvelope, EventPayload, MetricMode, MetricScope, Provenance, upgrade_hint,
 };
 
 /// One broken invariant, with a stable code for tooling and tests.
@@ -948,6 +948,9 @@ pub struct RunChecker {
     desktop_requests: HashMap<String, EventEnvelope>,
     desktop_revisions: Vec<EventEnvelope>,
     evidence: Vec<(usize, EventEnvelope)>,
+    /// The usage records of each session-event turn, by its `result`: whether
+    /// one of them is partial.
+    turns: HashMap<String, bool>,
     /// The source of the records of each anchor in the file.
     anchor_sources: HashMap<String, String>,
     /// The line of `run_ended`, once read.
@@ -965,6 +968,7 @@ impl RunChecker {
             desktop_requests: HashMap::new(),
             desktop_revisions: Vec::new(),
             evidence: Vec::new(),
+            turns: HashMap::new(),
             anchor_sources: HashMap::new(),
             ended: None,
             linked: false,
@@ -1032,6 +1036,33 @@ impl RunChecker {
                     "desktop_revision_conflict",
                     "Codex Desktop 响应归属修订不一致",
                 ));
+            }
+        }
+        // A complete turn has one usage record per model. A partial one
+        // stands for the whole turn, so beside another it would count twice.
+        if let Ok(RecordKey::ClaudeEvents(SessionEventRecord::Turn { result, .. })) =
+            RecordKey::decode(&event.ingest_event_id)
+        {
+            let partial = event
+                .payload
+                .provenance()
+                .is_none_or(|p| p.completeness != Completeness::Complete);
+            match self.turns.entry(result) {
+                Entry::Vacant(slot) => {
+                    slot.insert(partial);
+                }
+                Entry::Occupied(mut held) => {
+                    if partial || *held.get() {
+                        found.push(Violation::new(
+                            "turn_usage_conflict",
+                            format!(
+                                "以 `{}` 结束的一轮已有用量记录，不完整的用量代表整轮，不能与其他用量记录并存",
+                                held.key()
+                            ),
+                        ));
+                    }
+                    *held.get_mut() |= partial;
+                }
             }
         }
         match &event.payload {
@@ -1109,7 +1140,7 @@ impl RunChecker {
 }
 
 /// Claims across the whole data repository. A record claim appears once; a
-/// message claim may repeat within one Run file and never across two.
+/// message or turn claim may repeat within one Run file and never across two.
 #[derive(Default)]
 pub struct ClaimRegistry {
     owners: HashMap<String, PathBuf>,

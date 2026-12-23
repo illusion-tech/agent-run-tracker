@@ -31,7 +31,7 @@ arg-ingest-antigravity-source-anchor = 上游会话 ID。缺省取标准转录�
 arg-ingest-antigravity-to-step = 可选：按 PLANNER_RESPONSE 步号筛选，仅导入 step_index <= to_step 的请求及其关联工具组（关联工具步号可越过上界）。
 arg-ingest-antigravity-until-ms = 可选：按 PLANNER_RESPONSE.created_at_ms 筛选，仅导入 <= until_ms 的请求及其关联工具组（关联工具时间可越过上界）。
 arg-ingest-capabilities-harness = 已登记的完整执行框架 ID，例如 minimax/minimax-code/desktop。
-arg-ingest-claude-code-events-since-ms = 可选：按轮次起点筛选 >= since_ms 的整轮（Unix 毫秒，含边界）。各轮起点见预览的 turn_starts_ms。
+arg-ingest-claude-code-events-since-ms = 可选：按轮次起点筛选 >= since_ms 的整轮（Unix 毫秒，含边界）。取值见 art ingest inspect claude-code-events --turns。
 arg-ingest-claude-code-events-source-anchor = 要导入的会话 UUID（事件中的 session_id）。文件含多个会话时必填。只发布其摘要。
 arg-ingest-claude-code-events-until-ms = 可选：按轮次起点筛选 <= until_ms 的整轮（Unix 毫秒，含边界）。
 arg-ingest-claude-code-finalize = 仅用于已停止增长的会话转录。发布所有选中而未发布的消息、工具与无回复的请求尝试。缺少 came 的压缩请求仍待处理。
@@ -71,6 +71,7 @@ arg-ingest-inspect-source-anchor = 上游会话 ID。ZCode、OpenCode 必填。�
 arg-ingest-inspect-to-ordinal = Codex Desktop 最后序号（含）。
 arg-ingest-inspect-to-seq = 可选：OpenCode 适配器按消息 seq 筛选 <= to_seq 的消息（含边界）。
 arg-ingest-inspect-to-step = 可选：Antigravity 适配器按 PLANNER_RESPONSE 步号筛选 <= to_step 的请求组。
+arg-ingest-inspect-turns = 仅用于 claude-code-events。列出在 --since-ms 与 --until-ms 之间（例如 Run 的开始与结束时刻）运行过的轮次、选中它们的区间，以及文件还不够早时下一页要用的 before_id。
 arg-ingest-inspect-until-ms = 可选：Antigravity 按 PLANNER_RESPONSE.created_at_ms、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 与 Claude Code 会话事件按轮次起点筛选 <= until_ms 的请求。
 arg-ingest-locate-harness = 已核实的执行框架规范 ID。
 arg-ingest-locate-local = 唯一匹配时返回私有路径和复核信息。不要将结果写入共享日志。

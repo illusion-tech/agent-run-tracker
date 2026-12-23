@@ -187,6 +187,8 @@ impl Lang {
                 msg!(self, "invalid-session-event", field = fields.nth(1)?)
             }
             "missing_turn_baseline" => self.text("missing-turn-baseline"),
+            "unconnected_pages" => self.text("unconnected-pages"),
+            "turn_usage_conflict" => msg!(self, "turn-usage-conflict", turn = fields.next()?),
             "turn_usage_mismatch" => self.text("turn-usage-mismatch"),
             "invalid_model_call" => msg!(
                 self,
