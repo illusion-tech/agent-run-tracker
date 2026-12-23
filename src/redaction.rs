@@ -147,6 +147,7 @@ const TRANSCRIPT_COVERAGE_MAIN_KEYS: &[&str] = &[
     "unrooted_boundaries",
     "session_compacted",
     "compaction_calls",
+    "earlier_boundary_segments",
     "engines",
     "provenance",
 ];

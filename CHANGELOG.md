@@ -22,6 +22,18 @@ are described on their GitHub Release pages.
   alone cannot recover omitted growth or markers. These changes never rewrite
   published data or require a schema migration.
 
+- **Claude Code compactions computed before a Run**
+  ([#178](https://github.com/illusion-tech/agent-run-tracker/issues/178)).
+  Desktop computes a compaction ahead and can write its boundary much later. If
+  it sent the call while no Run was active, the Run that holds the boundary kept
+  its lower bound (`compaction_unmatched`) with no way to complete it. Importing
+  the main transcript now finds the call in the session's compaction log and
+  states in the coverage proof that it came before the range
+  (`earlier_boundary_segments`). The call only pairs the boundary: its request
+  and usage stay outside the Run. A log that is missing, unreadable or does not
+  show the call keeps the lower bound. A Run also no longer waits for an earlier
+  Run to import such a call; the earlier Run reports what it misses itself.
+
 - **Publishing where only the REST API is available.** The portable Skill let the
   check of `art publish --via pr` stand in for the GraphQL query of the affected
   pull requests, but that check sees only pull requests in the data repository,
@@ -53,14 +65,25 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
-- **Published records need no change.** Releases up to 0.10.0 and this one respect
-  each other's locks, and can be used in turn in one worktree and one data
-  repository.
+- **Move the data repository first.** Releases up to 0.10.0 refuse a coverage
+  proof with `earlier_boundary_segments`: `art validate` fails, and so does every
+  report that loads the record. Before you publish a Run with such a proof, update
+  `art-version.json`, or whatever sets the release your CI validates with, and
+  every reader. All other proofs are unchanged.
+- **Published records need no change.** A Run that kept `compaction_unmatched`
+  because of a call before its start stays a lower bound until you import its
+  main transcript again with this release and the original bounds, with the
+  compaction log still in place.
+- **Releases up to 0.10.0 and this one respect each other's locks.** They can be
+  used in turn in one worktree and one data repository, except on records with
+  the new proof field.
 - **Import again where a compaction log failed** with `unpaired_model_call`. If
   the Run reports `compaction_unproven`, import the main transcript and the log
   into it with the same bounds as before. This only adds records, in the format
-  of 0.10.0. If `art run finalize` refused the Run with `finalize_incomplete` for
-  this reason, run it again.
+  of 0.10.0 unless a proof has the new field. If `art run finalize` refused the
+  Run with `finalize_incomplete` for this reason, run it again.
+- **Rust clients** that build a `CoverageProof::Main` need to set
+  `earlier_boundary_segments`.
 - **A lock file that 0.10.0 or an earlier release left still needs you.** ART
   cannot tell whether its holder has exited, and refuses it with
   `lock_unverified`. Confirm that no ART process is writing, and delete the file

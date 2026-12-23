@@ -474,6 +474,7 @@ The import judges from the records which file it read:
 | `unrooted_boundaries` | The number of selected boundaries whose root the file does not name, such as one that a continued session carries at its start |
 | `session_compacted` | Whether the file holds a boundary of the session at all, in the selection or not. No check reads it |
 | `compaction_calls` | The calls of the session's compaction log that start in the selection, answered or not, as `cal_` digests; empty when there are none, `null` when the import cannot tell ([below](#compaction-calls-that-the-import-saw)) |
+| `earlier_boundary_segments` | Those of `boundary_segments` whose call the log shows before the selection ([below](#boundaries-whose-call-came-earlier)). Absent when there are none |
 | `engines` | Each entry point and engine version that the selected messages and boundaries name, as `<entrypoint>@<x.y.z>`, such as `claude-desktop@2.1.353` |
 
 A **compaction boundary** is a main-chain `system` record with
@@ -523,6 +524,26 @@ finds. `compaction_calls` is `null` unless all of these hold:
 5. **A missing log does not deny an earlier `null`.** When the Run holds a proof
    at the cutoff of the same range that states `null`, a log that is still
    missing does not show what could not be read then.
+
+#### Boundaries whose call came earlier
+
+The harness can compute a summary ahead and write the boundary much later. When
+no Run was active as it sent the call, no Run ever holds the call, although the
+boundary falls in the range of a later one. The proof therefore states each
+segment for which all of these hold:
+
+- every selected boundary that closes the segment has a time and states
+  `compactMetadata.precomputed = true`;
+- the log of the previous section holds an answered call for the segment that
+  was sent before `since_ms` and answered no later than the boundary;
+- no answered call for the segment was sent in the selection, or in another
+  range of the session's main transcript that the Run already holds. Such a call
+  is work of the Run, which has to import it.
+
+This only pairs the boundary. The call stays outside the Run: the import writes
+no request record for it, and neither its usage nor its digest is stated. A
+proof without `since_ms`, or whose `compaction_calls` is `null`, states no such
+segment. ART 0.10.0 and earlier refuse a record with this field.
 
 ### Subagent file
 
@@ -644,7 +665,7 @@ alphabetical order.
 | `unanswered_attempt` | A main proof counts an unanswered attempt. No measurement has shown whether an unanswered attempt is billed |
 | `subagent_unproven` | A launch of a selected request is not proven to its end (below) |
 | `compaction_unproven` | A main proof could not tell the calls of its session's compaction log (`compaction_calls` is `null`), or a call that a main proof saw is in no compaction proof of the same session in the Run, such as one written after the log was imported |
-| `compaction_unmatched` | A boundary segment of a main proof is in no compaction proof of the same session, imported into any Run, or a main proof counts an unrooted boundary. The proof may be in another Run because a precomputed call can fall in an earlier range than its boundary |
+| `compaction_unmatched` | A boundary segment of a main proof is in no compaction proof of the same session, imported into any Run, nor among the `earlier_boundary_segments` of a main proof of the session in the Run, or a main proof counts an unrooted boundary. The compaction proof may be in another Run because a precomputed call can fall in an earlier range than its boundary |
 | `engine_unverified` | A main proof with requests names an entry point and engine that no measurement verified, or none, or no main proof of the Run names a verified one |
 
 Verified are `sdk-cli` from engine 2.1.352, and `claude-desktop` and `cli` from
@@ -681,7 +702,10 @@ Run](#collecting-the-range-of-an-ended-run)). Nothing published is ever undone.
 | `selection_pending` | The same file with the same bounds, once the pending records are written |
 | `subagent_unproven` | The whole file of each launched subagent, with the bounds of the main transcript, once the subagent has handed its result back, and the main transcript again once it holds the result of the launch |
 | `compaction_unproven` | The main transcript, read where the harness wrote it, and the compaction log, both with the same bounds as before |
-| `compaction_unmatched` | The compaction log, with the range that holds the start of the call |
+| `compaction_unmatched` | The compaction log, with the same bounds as before, when the call was sent in the Run's range. When it was sent earlier, the main transcript, read where the harness wrote it and beside its compaction log, with the same bounds as before |
+
+Never move the lower bound of the compaction log back to reach a call that was
+sent before the Run. That would add usage to the Run that is not its own.
 
 For a subagent still working past the Run's upper bound, import its file into
 the Run with the Run's bounds, and import the rest with the next range, up to
@@ -764,7 +788,8 @@ identifiers that the engine states:
 | No two replies of a subagent file have the same four usage counts | 23 files, 255 replies |
 | A subagent file is one chain from one root | 23 files, 1,075 records, none broken |
 | The harness writes other records between a launch and its result, so the message that launches is complete and published while the subagent runs | All 15 synchronous launches |
-| A boundary that a session writes after its first compaction call pairs with an answered call whose `first` is the root before the boundary | 61 boundaries in 10 sessions, engines 2.1.340 to 2.1.353 |
+| A boundary that a session writes after its first compaction call pairs with an answered call whose `first` is the root before the boundary | 99 boundaries in the 24 local sessions that have a log, engines 2.1.340 to 2.1.355 |
+| A precomputed call is answered before its boundary, up to 44 hours earlier (median 26 minutes). Any other call is answered at most 0.2 seconds before it | 89 precomputed boundaries, all from Desktop, 9 of them with several answered calls for the segment; 10 others |
 | The directory of a session is named after a working directory that its records name | 82 of 83 transcripts; the other states `null` |
 | The compaction log is written with the first call, before any boundary. The earliest `sent` in any log is from 2.1.340. From that engine on, no session wrote a boundary of its own without the log, and one wrote the log for a precomputed call that never became a boundary | 83 local sessions |
 
@@ -773,9 +798,12 @@ identifiers that the engine states:
   segment with the next boundary of the chain, so the segment root pairs them.
 - Desktop's automatic compaction is precomputed
   (`compactMetadata.precomputed = true`): the call is sent seconds to hours
-  before its boundary. It can fall in an earlier range than its boundary, and
-  one segment can be summarized more than once. Until the boundary is written,
-  only the compaction log shows the call.
+  before its boundary. It can fall in an earlier range than its boundary, or in
+  no Run at all, and one segment can be summarized more than once. Until the
+  boundary is written, only the compaction log shows the call.
+- When a segment was summarized more than once, an earlier call pairs its
+  boundary even if the log lacks the last one. ART relies on the log to hold
+  every call that the harness sent; no loss was observed.
 - The call of a boundary that a derived session carries over from its parent is
   in the parent's log, so the boundary pairs with nothing in the derived
   session's own.

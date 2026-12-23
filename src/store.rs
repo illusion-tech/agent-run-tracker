@@ -592,7 +592,8 @@ impl TelemetryDb {
                     ON transcript_coverage(run_id, file);
                 -- The digests a proof lists: its `request` records; the
                 -- `launched` subagents, their `launch`es, the end of each
-                -- `finished` launch, the `boundary` segments and the
+                -- `finished` launch, the `boundary` segments, those of them
+                -- whose call came `earlier` than the selection and the
                 -- compaction calls it `saw` of a main transcript; the
                 -- `final` reply of each launch of a subagent file; the
                 -- `compaction` segments of a log with the number of calls
@@ -1051,7 +1052,10 @@ impl TelemetryDb {
                     UNION
                     -- Each boundary in the Run's range pairs with an answered
                     -- compaction call of its session, imported into any Run:
-                    -- a precomputed call can start in an earlier range.
+                    -- a precomputed call can start in an earlier range. Or
+                    -- the Run's own proof of the transcript saw in the log
+                    -- that the call came before the range: no Run may hold
+                    -- it, and it is no work of this one.
                     SELECT b.run_id, 'compaction_unmatched' FROM transcript_items b
                     JOIN anchors a ON a.run_id = b.run_id AND a.source_anchor = b.source_anchor
                     WHERE b.file = 'main' AND b.kind = 'boundary'
@@ -1059,6 +1063,12 @@ impl TelemetryDb {
                         SELECT 1 FROM transcript_items c
                         WHERE c.file = 'compaction' AND c.kind = 'compaction'
                           AND c.source_anchor = b.source_anchor AND c.digest = b.digest
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM transcript_items e
+                        WHERE e.file = 'main' AND e.kind = 'earlier'
+                          AND e.run_id = b.run_id
+                          AND e.source_anchor = b.source_anchor AND e.digest = b.digest
                       )
                     UNION
                     SELECT run_id, 'compaction_unmatched' FROM main WHERE unrooted > 0
@@ -2475,6 +2485,7 @@ impl TelemetryDb {
                 boundary_segments,
                 unrooted_boundaries,
                 compaction_calls,
+                earlier_boundary_segments,
                 engines,
                 ..
             } => {
@@ -2500,6 +2511,7 @@ impl TelemetryDb {
                     ("launch", launches),
                     ("finished", finished_launches),
                     ("boundary", boundary_segments),
+                    ("earlier", earlier_boundary_segments),
                     ("saw", compaction_calls.as_ref().unwrap_or(&none)),
                 ] {
                     for digest in list {

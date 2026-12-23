@@ -607,6 +607,7 @@ fn transcript_coverage_shape(
             finished_launches,
             boundary_segments,
             compaction_calls,
+            earlier_boundary_segments,
             engines,
             ..
         } => {
@@ -639,6 +640,22 @@ fn transcript_coverage_shape(
             }
             if !digests(boundary_segments, "seg_") {
                 broken.push("boundary_segments 必须是升序且不重复的 seg_ 摘要");
+            }
+            if !digests(earlier_boundary_segments, "seg_")
+                || !earlier_boundary_segments
+                    .iter()
+                    .all(|segment| boundary_segments.contains(segment))
+            {
+                broken.push(
+                    "earlier_boundary_segments 必须是升序且不重复的 seg_ 摘要，且都在 boundary_segments 中",
+                );
+            }
+            // Only a lower bound leaves a call out as earlier, and only a
+            // log that the import read shows one.
+            if !earlier_boundary_segments.is_empty()
+                && (since_ms.is_none() || compaction_calls.is_none())
+            {
+                broken.push("earlier_boundary_segments 需要 since_ms 与 compaction_calls");
             }
             let entries = engines
                 .iter()

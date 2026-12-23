@@ -833,6 +833,38 @@ fn native_file(cli: &Cli, lines: &[String]) -> PathBuf {
     path
 }
 
+/// An answered compaction call for the segment that record `first` starts,
+/// as the session's compaction log holds it.
+fn compaction_call(first: &str, sent: &str, came: &str) -> [Value; 2] {
+    let call = |uuid: &str, parent: Value, at: &str, side: &str, body: Value| {
+        let mut call = json!({"parentUuid": parent, "isSidechain": true, "agentId": "model-calls",
+            "type": "attachment", "uuid": uuid, "timestamp": at, "sessionId": SESSION,
+            "version": "2.1.353", "attachment": {"type": "model_call", "source": "compact"}});
+        call["attachment"][side] = body;
+        call
+    };
+    [
+        call(
+            "c-sent",
+            Value::Null,
+            sent,
+            "sent",
+            json!({"model": "claude", "output_config": {"effort": "low"},
+                "from": {"runs": [{"first": first, "last": first, "count": 1}], "edited": []}}),
+        ),
+        call(
+            "c-came",
+            json!("c-sent"),
+            came,
+            "came",
+            json!({"requestId": "C-req", "isAborted": false, "isAnswered": true,
+                "stop_reason": "end_turn", "usage": {"input_tokens": 1,
+                    "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2,
+                    "output_tokens": 3}}),
+        ),
+    ]
+}
+
 /// Imports of one file with two upper bounds, or with one and none, close
 /// to the same range at the cutoff: `finalize` reads it once and replaces
 /// each of them, and the Run is complete.
@@ -943,31 +975,10 @@ fn finalize_cannot_take_a_moved_log_for_no_call() {
 /// transcript alone, with the log still missing, settles nothing.
 #[test]
 fn a_finalized_run_is_complete_once_its_moved_log_is_back() {
-    let call = |uuid: &str, parent: Value, at: &str, part: Value| {
-        let mut attachment = json!({"type": "model_call", "source": "compact"});
-        attachment
-            .as_object_mut()
-            .unwrap()
-            .extend(part.as_object().unwrap().clone());
-        json!({"parentUuid": parent, "isSidechain": true, "agentId": "model-calls",
-            "type": "attachment", "uuid": uuid, "timestamp": at, "sessionId": SESSION,
-            "version": "2.1.353", "attachment": attachment})
-    };
-    let sent = call(
-        "c-sent",
-        Value::Null,
+    let [sent, came] = compaction_call(
+        "A-a",
         "2026-12-08T10:00:01.500Z",
-        json!({"sent": {"model": "claude", "output_config": {"effort": "low"},
-            "from": {"runs": [{"first": "A-a", "last": "A-a", "count": 1}], "edited": []}}}),
-    );
-    let came = call(
-        "c-came",
-        json!("c-sent"),
         "2026-12-08T10:00:01.800Z",
-        json!({"came": {"requestId": "C-req", "isAborted": false, "isAnswered": true,
-            "stop_reason": "end_turn", "usage": {"input_tokens": 1,
-                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2,
-                "output_tokens": 3}}}),
     );
     let cutoff = T + 2_500;
     let until = cutoff.to_string();
@@ -1053,6 +1064,97 @@ fn a_finalized_run_is_complete_once_its_moved_log_is_back() {
         assert!(fs::read(&run_file).unwrap().starts_with(&finalized));
         cli.json(&["validate"]);
     }
+}
+
+/// Claude Code sent the compaction call while no Run was active and wrote
+/// its boundary into the next Run. No Run holds the call, and the Run whose
+/// range holds the boundary is complete without it. A log that does not
+/// show the call keeps the lower bound until it does.
+#[test]
+fn a_run_is_complete_when_its_boundary_waited_for_an_earlier_call() {
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let mut prompt = record("user", "R", "2026-12-08T09:59:50.000Z");
+    prompt["message"] = json!({"role": "user", "content": "x"});
+    let mut boundary = record("system", "K", "2026-12-08T10:00:07.000Z");
+    boundary["subtype"] = json!("compact_boundary");
+    boundary["compactMetadata"] = json!({"trigger": "auto", "precomputed": true});
+    let file = native_file(
+        &cli,
+        &[
+            prompt.to_string(),
+            api("A-req", "2026-12-08T10:00:05.000Z"),
+            reply("A", "A-req", "2026-12-08T10:00:06.000Z"),
+            boundary.to_string(),
+            api("B-req", "2026-12-08T10:00:08.000Z"),
+            reply("B", "B-req", "2026-12-08T10:00:09.000Z"),
+            progress("2026-12-08T10:00:10.000Z"),
+        ],
+    );
+    let log = file
+        .parent()
+        .unwrap()
+        .join(SESSION)
+        .join("subagents")
+        .join("model-calls")
+        .join("calls.jsonl.record");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let write_log = |first: &str| {
+        let calls = compaction_call(
+            first,
+            "2026-12-08T10:00:01.000Z",
+            "2026-12-08T10:00:02.000Z",
+        );
+        fs::write(&log, calls.map(|call| format!("{call}\n")).concat()).unwrap();
+    };
+    // The Run starts at 10:00:04.
+    let since = (T + 4_000).to_string();
+    let month = run_file.parent().unwrap().file_name().unwrap();
+    let import = |file: &Path| {
+        cli.json(&[
+            "ingest",
+            "claude-code",
+            "--file",
+            file.to_str().unwrap(),
+            "--run",
+            &run,
+            "--year-month",
+            month.to_str().unwrap(),
+            "--since-ms",
+            &since,
+        ])
+    };
+    // What a rebuilt database agrees on.
+    let state = || {
+        let first = cli.coverage();
+        cli.json(&["sync", "rebuild"]);
+        assert_eq!(cli.coverage(), first);
+        cli.json(&["validate"]);
+        first
+    };
+    // The log holds a call, but none for the segment.
+    write_log("elsewhere");
+    import(&file);
+    import(&log);
+    cli.json(&["run", "end", "--status", "succeeded"]);
+    let (lower, gaps, complete) = state();
+    assert_eq!(
+        lower[0]["coverage_checks"],
+        json!(["compaction_unmatched"]),
+        "{lower}"
+    );
+    assert_eq!((gaps, complete), (json!([]), json!(0)));
+    let ended = fs::read(&run_file).unwrap();
+    // The log shows the call: reading the transcript again with the same
+    // bounds adds one proof and no request.
+    write_log("R");
+    assert_eq!(import(&file)["events_written"], json!(1));
+    assert_eq!(state(), (json!([]), json!([]), json!(1)));
+    assert_eq!(Cli::requests_in(&run_file), 2);
+    assert!(fs::read(&run_file).unwrap().starts_with(&ended));
+    // Neither file adds anything when it is read again.
+    assert_eq!(import(&file)["events_written"], json!(0));
+    assert_eq!(import(&log)["events_written"], json!(0));
 }
 
 /// A Run ended before its subagent file was imported keeps its lower
