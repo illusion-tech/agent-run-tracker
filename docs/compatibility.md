@@ -40,29 +40,28 @@ supported range stay unsupported.
 
 ## Published records keep their meaning
 
-PR records without `commit_rewrites` retain the direct and short-OID
-matching rules. An explicit [branch rebase chain](architecture.md#run-links-across-branch-rebases)
-adds evidence to the PR record only. Original Run JSONL stays byte-for-byte
-unchanged. Older readers can miss these resolutions and older validators
-can reject the new PR field. Upgrade readers and validators before publishing
-such records. Use a client that understands the field for subsequent syncs.
-For the same landing, resync retains verified chains and their keep-base
-decisions, including when the local checkout lacks a Run or has competing
-PR mappings. A stored Git failure can be omitted. Use `--drop-rewrite` only
-to correct a verified chain recorded on the wrong PR. If new evidence
-contradicts a retained chain, the stored PR file stays unchanged.
-
-Reports can refine coverage without changing a stored reading. For example,
-[Codex CLI counters](sources/codex_cli_jsonl.md#context-compaction) retain
-their observed increments and v1 link bindings, while their Run totals now
-reflect the risk of omitted remote compactions. Rebuilding a Desktop Run uses
-only its published records. A compaction marker and unrecorded growth in the
-original rollout cannot be recovered from those records alone. New imports
-persist `missing_compaction_response` on the existing Desktop usage revision,
-including when it carries no usage. Older readers may omit that gap. Use a
-reader that recognizes it to assess complete totals and request counts.
-
 The Run files of a data repository are append-only: a record is never rewritten,
 and `art validate --base` refuses a change that would rewrite one. When a release
 retires a format, its published records stay as they are. ART still reads a record
 of a retired source as what it is, and marks the usage of its Run as missing.
+
+What ART derives from these files can still improve, in two ways.
+
+**A PR record can gain evidence.** A
+[branch rebase chain](architecture.md#run-links-across-branch-rebases) links the
+earlier commits of a Run to the final pull request. It is stored in the PR record
+as `commit_rewrites`; the Run file stays byte for byte the same. PR records without
+this field keep the direct and short-OID matching rules. Releases up to 0.10.0 miss
+these links, and their validators reject the field. Upgrade readers and validators
+before you publish such a record, and sync it only with a client that knows the
+field. [Merged pull requests](cli-design.md#merged-pull-requests)
+describes how a later sync retains or corrects a chain.
+
+**Reports can refine coverage** without changing a stored reading. For example,
+[Codex CLI counters](sources/codex_cli_jsonl.md#context-compaction) keep their
+observed increments and v1 link bindings, while the totals of their Runs now
+reflect that a remote compaction may be missing. A rebuild uses only the published
+records, so it cannot recover a compaction marker or an unrecorded growth that only
+the original Desktop rollout shows. New imports store such a gap with the Desktop
+usage, as `missing_compaction_response`. Older readers can overlook it: use a
+reader that knows it to judge whether totals and request counts are complete.

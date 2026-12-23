@@ -59,25 +59,34 @@ equal it: a successful command can write unresolved mappings. Check
 `unresolved_reason` and the final ranges. Leave ambiguous or squashed commits
 unresolved. Never make up a `main_oid` or a review outcome.
 
-If the PR branch was itself rebased, compare the Run's linked OID with the
-final PR. Save earlier tips locally before a force-push. If a shallow fetch
-leaves `rewrite_object_missing`, also fetch the tip's parent. Check
-`art sync pr --help` for `--rewrite` first. Supply one chain per Run and
-final commit, including all intermediate full OIDs in order. For a Run
-linked to both earlier versions, pass `--rewrite "$run:$old:$middle:$final"`.
-Resupply the task and known review facts. Verified chains persist for the
-same landing even if another PR competes or a Run file is missing. Restore
-the data and rebuild. Only attempts with a stored Git failure can be omitted
-to discard them. For a confirmed wrong PR, verify the old objects are still
-available, resync that PR with its correct ranges and `--drop-rewrite` plus
-the exact stored chain, then sync the right PR with `--rewrite`.
-Check `run_links.resolved` against
-`run_links.total` separately from the final PR counts. For example, PR
-commits 2/2 and Run links 1/2 with `rewrite_conflict` leaves one link open.
-Only use `--keep-base "$old"` after verifying that **every** conflicted file
-kept the new parent's contents. Otherwise keep the diagnostic. An older
-client cannot backfill these links. Never edit the Run or add another link
-to conceal the gap.
+**If the PR branch was itself rebased**, a Run can hold commit names from before
+the rebase. The PR counts do not show such a link, so also compare
+`run_links.resolved` with `run_links.total`. For example, PR commits 2/2 and Run
+links 1/2 with `rewrite_conflict` leave one link open. To resolve these links:
+
+1. Compare the OID that the Run linked with the commits of the final PR, and keep
+   the earlier commits available: save the old tips locally before a force-push.
+   If a shallow fetch leaves `rewrite_object_missing`, also fetch the tip's parent.
+2. Check `art sync pr --help` for `--rewrite`. An older client cannot backfill
+   these links.
+3. Sync again with one chain per Run and final commit, which names every
+   intermediate full OID in order. For a Run linked to both earlier versions, add
+   `--rewrite "$run:$old:$middle:$final"`. Resupply the task and the known review
+   facts.
+4. Add `--keep-base "$old"` only after you have verified that **every** conflicted
+   file kept the new parent's contents. Otherwise keep the diagnostic.
+
+On a later sync of the same landing:
+
+- A verified chain persists, even if another PR competes or a Run file is missing.
+  Restore the data and rebuild. Only an attempt with a stored Git failure can be
+  omitted to discard it.
+- If a chain is confirmed to be on the wrong PR, first verify that the old objects
+  are still available. Then resync that PR with its correct ranges and
+  `--drop-rewrite` plus the exact stored chain, and sync the right PR with
+  `--rewrite`.
+
+Never edit the Run or add another link to conceal the gap.
 
 ### An issue closed without a pull request
 
@@ -252,9 +261,9 @@ git -C "$data" remote get-url --push --all "$remote"
 Each command must print exactly one URL, and both must name the intended data
 repository. Without `--all`, Git shows only the first URL. For a repository on
 GitHub, set `$host` (such as `github.com`), `$owner` and `$name` from these URLs.
-With `--via pr`, `art` 0.10.0 and later also checks the URLs itself before
-anything is fetched: it stops unless every URL is HTTPS at the default port or
-SSH and every push URL names the repository of the fetch URL.
+With `--via pr`, `art` also checks the URLs itself before anything is fetched: it
+stops unless every URL is HTTPS at the default port or SSH and every push URL names
+the repository of the fetch URL.
 
 ### Check the affected pull requests
 
@@ -284,12 +293,11 @@ gh api graphql --hostname "$host" --paginate -f owner="$owner" -f name="$name" -
 
 The query starts from the branch, so it also finds pull requests into another
 branch, into the upstream repository of a fork, or into another fork. `gh pr list`
-and `art publish` do not: they see only pull requests into this repository, and
-ART before 0.10.0 only those into `base_branch`. `--paginate` prints one JSON object
-per page.
+and `art publish` do not: they see only pull requests into this repository.
+`--paginate` prints one JSON object per page.
 
-With `--via pr`, `art` 0.10.0 and later makes a check of its own before it pushes
-to a branch that already exists. It lists every open pull request from the branch
+With `--via pr`, `art` makes a check of its own before it pushes to a branch that
+already exists. It lists every open pull request from the branch
 in the data repository through the REST API, into any base, and stops with exit
 `1` and nothing pushed when one has auto-merge on or is in the merge queue,
 unless `--auto-merge` was given and it is the pull request into `base_branch`, or
@@ -392,10 +400,10 @@ token.
   - After the push, a pull request that shows another head than `commit` means
     that GitHub had not caught up or someone pushed meanwhile. Publish again,
     which checks it once more.
-  - Before the push, `art` 0.10.0 and later may stop on a URL of the remote, a
-    fork, the repository check of `gh`, or an open pull request that would merge
-    on its own or whose merge queue cannot be read. Fix the cause or ask the
-    user; never add `--auto-merge` to get past it without approval.
+  - Before the push, `art` may stop on a URL of the remote, a fork, the repository
+    check of `gh`, or an open pull request that would merge on its own or whose
+    merge queue cannot be read. Fix the cause or ask the user; never add
+    `--auto-merge` to get past it without approval.
 
 ## Handle errors locally
 
