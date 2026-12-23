@@ -17,8 +17,10 @@ Import each file separately with `art ingest claude-code`;
 `art ingest inspect claude-code` previews an import. The OTel logs that Claude
 Code exports are a source of their own
 ([Claude Code OTel logs](claude_code_otlp.md)), imported with
-`art ingest claude-code-otel`. A session is imported through one of the two
-sources, never both.
+`art ingest claude-code-otel`. So are the events of a cloud session, which
+leaves no transcript on a disk
+([Claude Code session events](claude_code_session_events.md)). A session is
+imported through one of these sources only.
 
 ## Recognition and engine
 

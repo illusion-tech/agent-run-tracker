@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 
 use agent_run_tracker::adapters::{codex, preview::Evidence};
 use agent_run_tracker::identity::{
-    ANTIGRAVITY, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_DESKTOP, MCODE_SESSION, OPENCODE_SESSION,
-    RecordKey, ZCODE_SESSION,
+    ANTIGRAVITY, CLAUDE_EVENTS, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_DESKTOP, MCODE_SESSION,
+    OPENCODE_SESSION, RecordKey, ZCODE_SESSION,
 };
 use agent_run_tracker::model;
 use agent_run_tracker::schema::{EventEnvelope, EventPayload, MetricScope};
@@ -191,7 +191,7 @@ fn bounds(
     }
     let time = match source {
         Some(MCODE_SESSION | CLAUDE_TRANSCRIPT | CLAUDE_OTLP | ANTIGRAVITY) => Some("request"),
-        Some(ZCODE_SESSION) => Some("turn"),
+        Some(ZCODE_SESSION | CLAUDE_EVENTS) => Some("turn"),
         _ => None,
     };
     if let Some(key) = time {

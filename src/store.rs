@@ -189,6 +189,8 @@ pub struct TaskSummary {
     pub run_level_usage_summaries: usize,
     /// 累计轮次快照数（`metric_mode = cumulative_snapshot`）。
     pub cumulative_turn_snapshots: usize,
+    /// 整轮用量记录数：每轮每个模型一条，不含逐请求证据（如 Claude Code 会话事件）。
+    pub turn_usage_records: usize,
     /// 实际模型请求次数是否已知（仅有运行级汇总或累计快照、缺少逐请求证据时为 `false`）。
     pub request_count_known: bool,
     /// 单次模型请求延迟是否已知（仅有运行级 API 耗时时为 `false`）。
@@ -1159,9 +1161,10 @@ impl TelemetryDb {
                         SELECT DISTINCT run_id, 'codex_compaction_unverified', NULL
                         FROM projected_requests WHERE source = 'codex_cli_jsonl'
                         UNION ALL
-                        -- A MiniMax Code session log, and a ZCode or OpenCode
-                        -- session store, does not prove that it holds every
-                        -- request, nor does a Claude Code transcript whose
+                        -- A MiniMax Code session log, a ZCode or OpenCode
+                        -- session store, and the events of a Claude Code cloud
+                        -- session do not prove that they hold every request,
+                        -- nor does a Claude Code transcript whose
                         -- coverage proofs miss a check: their requests are
                         -- exact, the usage of the Run is only a lower bound.
                         SELECT DISTINCT run_id, 'transcript_unrecorded_calls', NULL
@@ -1169,7 +1172,8 @@ impl TelemetryDb {
                         WHERE source IN (
                             'minimax_code_session_jsonl',
                             'zcode_session_store',
-                            'opencode_session_store'
+                            'opencode_session_store',
+                            'claude_code_session_events'
                         ) OR (source = 'claude_code_transcript'
                             AND run_id IN (SELECT run_id FROM transcript_checks))
                         UNION ALL
@@ -3609,6 +3613,7 @@ impl TelemetryDb {
         let mut single_model_requests = 0usize;
         let mut run_level_usage_summaries = 0usize;
         let mut cumulative_turn_snapshots = 0usize;
+        let mut turn_usage_records = 0usize;
         let mut observed_request_latency_count = 0usize;
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
         let mut inferred_initial_output = false;
@@ -3621,6 +3626,7 @@ impl TelemetryDb {
             match item.kind {
                 RecordKind::Summary => run_level_usage_summaries += 1,
                 RecordKind::Snapshot => cumulative_turn_snapshots += 1,
+                RecordKind::Turn => turn_usage_records += 1,
                 RecordKind::Request => {
                     single_model_requests += 1;
                     observed_request_latency_count += usize::from(item.has_latency);
@@ -3763,10 +3769,11 @@ impl TelemetryDb {
         let request_count_known = single_model_requests > 0
             && run_level_usage_summaries == 0
             && cumulative_turn_snapshots == 0
+            && turn_usage_records == 0
             && !runs.iter().any(|run| run.missing_usage);
         let request_latency_known =
             request_count_known && observed_request_latency_count == single_model_requests;
-        if single_model_requests == 0 && run_level_usage_summaries > 0 {
+        if single_model_requests == 0 && run_level_usage_summaries + turn_usage_records > 0 {
             coverage_warnings.push("观测到 0 条逐请求记录，实际请求数与单次延迟未知".to_string());
         }
 
@@ -3802,6 +3809,7 @@ impl TelemetryDb {
             single_model_requests,
             run_level_usage_summaries,
             cumulative_turn_snapshots,
+            turn_usage_records,
             request_count_known,
             request_latency_known,
             effort_distribution,

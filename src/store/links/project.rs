@@ -81,7 +81,7 @@ impl Evidence {
                         Some("tree_scope")
                     } else if m.kind == RecordKind::Snapshot {
                         Some("indivisible_counter")
-                    } else if m.kind == RecordKind::Summary {
+                    } else if matches!(m.kind, RecordKind::Summary | RecordKind::Turn) {
                         Some("summary_scope")
                     } else if !m.splittable {
                         Some("unstable_request")

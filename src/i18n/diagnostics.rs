@@ -182,6 +182,12 @@ impl Lang {
                 run = fields.next()?,
                 n = fields.next()?
             ),
+            "unsupported_session_events" => self.text("unsupported-session-events"),
+            "invalid_session_event" => {
+                msg!(self, "invalid-session-event", field = fields.nth(1)?)
+            }
+            "missing_turn_baseline" => self.text("missing-turn-baseline"),
+            "turn_usage_mismatch" => self.text("turn-usage-mismatch"),
             "invalid_model_call" => msg!(
                 self,
                 "invalid-model-call",

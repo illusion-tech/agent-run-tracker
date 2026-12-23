@@ -5,9 +5,10 @@ that Claude Code exported through OpenTelemetry, as a local OTLP receiver wrote
 them.
 
 Use this source only for a session whose logs were captured from its start.
-Choose one source per session: once this source or the
-[transcript](claude_code_transcript.md) has written a record of a session, the
-other fails with `anchor_source_conflict`.
+Choose one source per session: once this source, the
+[transcript](claude_code_transcript.md) or the
+[session events](claude_code_session_events.md) have written a record of a
+session, the others fail with `anchor_source_conflict`.
 
 The file may hold several sessions. Save the ID of this Run's session as
 `$session`; only its digest is published. Take `$start` and `$end` as the

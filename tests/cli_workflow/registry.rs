@@ -229,6 +229,12 @@ fn capabilities_separate_known_sources_unavailable_surfaces_and_bad_ids() {
     assert_eq!(claude.as_array().unwrap().len(), 2);
     assert_eq!(claude[0]["adapter"], "claude-code");
     assert_eq!(claude[1]["adapter"], "claude-code-otel");
+    let web = get("anthropic/claude-code/web");
+    assert_eq!(web.as_array().unwrap().len(), 1);
+    assert_eq!(web[0]["adapter"], "claude-code-events");
+    assert_eq!(web[0]["source"], "claude_code_session_events");
+    assert_eq!(web[0]["ranges"][0]["unit"], "turn");
+    assert_eq!(web[0]["required_args"], serde_json::json!(["--file"]));
     for harness in ["github/copilot/cli", "github/copilot/desktop"] {
         let copilot = get(harness);
         assert_eq!(copilot.as_array().unwrap().len(), 2);

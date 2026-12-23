@@ -102,7 +102,7 @@ fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
         c.contains("input_tokens=1200 output_tokens=300")
             && c.contains("count=unknown per_request_latency=unknown")
     );
-    assert!(c.contains("single_request=0 snapshots=1 run_level=0"));
+    assert!(c.contains("single_request=0 snapshots=1 turns=0 run_level=0"));
     assert!(c.lines().any(|line| line.contains(REVIEW)
         && line.contains(
             "role=review status=succeeded coverage=partial gap=missing_response_records"

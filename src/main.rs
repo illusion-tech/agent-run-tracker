@@ -37,8 +37,8 @@ use agent_run_tracker::adapters::claude_transcript::{
     Held, Pending as TranscriptPending, TranscriptFilter,
 };
 use agent_run_tracker::adapters::{
-    antigravity, claude_code, claude_otlp, codex, copilot_otel, copilot_session, mcode, opencode,
-    zcode,
+    antigravity, claude_code, claude_events, claude_otlp, codex, copilot_otel, copilot_session,
+    mcode, opencode, zcode,
 };
 use agent_run_tracker::baseline::check_against_base;
 use agent_run_tracker::commit_oid::{
@@ -388,6 +388,7 @@ enum CliAdapterKind {
     Codex,
     ClaudeCode,
     ClaudeCodeOtel,
+    ClaudeCodeEvents,
     CopilotOtel,
     CopilotSession,
     Antigravity,
@@ -601,6 +602,24 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long)]
         finalize: bool,
+        #[arg(long)]
+        year_month: Option<String>,
+    },
+
+    /// 导入 Claude Code 云端会话（Claude 项目线程）的会话事件页（`list_events` 的返回结果，一页或多页拼成的文件）并幂等追加到对应 Run 文件。
+    ClaudeCodeEvents {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        producer_id: Option<String>,
+        #[arg(long)]
+        source_anchor: Option<String>,
+        #[arg(long)]
+        since_ms: Option<i64>,
+        #[arg(long)]
+        until_ms: Option<i64>,
         #[arg(long)]
         year_month: Option<String>,
     },
@@ -2511,6 +2530,8 @@ struct IngestResult<'a> {
     #[serde(flatten)]
     otel: Option<&'a claude_otlp::Diagnostics>,
     #[serde(flatten)]
+    claude_events: Option<&'a claude_events::Diagnostics>,
+    #[serde(flatten)]
     zcode: Option<&'a zcode::Diagnostics>,
     #[serde(flatten)]
     opencode: Option<&'a opencode::Diagnostics>,
@@ -2573,6 +2594,18 @@ fn print_otel_diagnostics(lang: Lang, diag: &claude_otlp::Diagnostics) {
     lang.field("suspected-lost-events", 22, diag.suspected_lost_events);
     lang.field("unidentified-requests", 22, diag.unidentified_requests);
     lang.field("orphan-tools", 22, diag.orphan_tools);
+}
+
+/// What the turns of a session-event file state beside the records.
+fn print_event_diagnostics(lang: Lang, diag: &claude_events::Diagnostics) {
+    lang.field(
+        "turn-starts-ms",
+        18,
+        format_args!("{:?}", diag.turn_starts_ms),
+    );
+    lang.field("unreconciled-turns", 18, diag.unreconciled_turns);
+    lang.field("unmatched-turns", 18, diag.unmatched_turns);
+    lang.field("auxiliary-totals", 18, diag.auxiliary_totals);
 }
 
 /// Selected turns and calls that a ZCode import left unpublished, and what
@@ -2773,6 +2806,7 @@ struct SourceOutput {
     codex: Option<codex::Diagnostics>,
     pending: Option<TranscriptPending>,
     otel: Option<claude_otlp::Diagnostics>,
+    claude_events: Option<claude_events::Diagnostics>,
     mcode: Option<mcode::Pending>,
     zcode: Option<zcode::Diagnostics>,
     opencode: Option<opencode::Diagnostics>,
@@ -2793,6 +2827,7 @@ impl CliAdapterKind {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude-code",
             Self::ClaudeCodeOtel => "claude-code-otel",
+            Self::ClaudeCodeEvents => "claude-code-events",
             Self::CopilotOtel => "copilot-otel",
             Self::CopilotSession => "copilot-session",
             Self::Antigravity => "antigravity",
@@ -2900,6 +2935,29 @@ fn read_source(
                 events: parsed.events,
                 pending: Some(parsed.pending),
                 otel: Some(parsed.diagnostics),
+                content_digest: Some(content_digest(&text)),
+                content_len: Some(text.len() as u64),
+                ..SourceOutput::default()
+            })
+        }
+        CliAdapterKind::ClaudeCodeEvents => {
+            let text = read()?;
+            let parsed = claude_events::parse(
+                run_id,
+                producer_id,
+                log.source_anchor,
+                &text,
+                &claude_events::EventsFilter {
+                    since_ms: selection.since_ms,
+                    until_ms: selection.until_ms,
+                },
+            )
+            .map_err(CliError::Validation)?;
+            Ok(SourceOutput {
+                preview: parsed.preview,
+                events: parsed.events,
+                pending: Some(parsed.pending),
+                claude_events: Some(parsed.diagnostics),
                 content_digest: Some(content_digest(&text)),
                 content_len: Some(text.len() as u64),
                 ..SourceOutput::default()
@@ -3091,6 +3149,7 @@ fn ingest_log_inner(
         mut codex,
         pending,
         otel,
+        claude_events,
         mcode,
         zcode,
         opencode,
@@ -3258,6 +3317,7 @@ fn ingest_log_inner(
                 codex: codex.as_ref(),
                 claude: pending.as_ref(),
                 otel: otel.as_ref(),
+                claude_events: claude_events.as_ref(),
                 zcode: zcode.as_ref(),
                 opencode: opencode.as_ref(),
             })
@@ -3265,6 +3325,9 @@ fn ingest_log_inner(
     } else if !cli.quiet {
         if let Some(pending) = &pending {
             print_pending(cli.lang, pending);
+        }
+        if let Some(diagnostics) = &claude_events {
+            print_event_diagnostics(cli.lang, diagnostics);
         }
         if let Some(mcode_pending) = &mcode {
             print_mcode_pending(cli.lang, mcode_pending);
@@ -4425,6 +4488,30 @@ fn handle_ingest(
             ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
         }
 
+        IngestCommand::ClaudeCodeEvents {
+            file,
+            run,
+            producer_id,
+            source_anchor,
+            since_ms,
+            until_ms,
+            year_month,
+        } => {
+            let log = SourceLog {
+                adapter: CliAdapterKind::ClaudeCodeEvents,
+                file: &file,
+                execution_id: None,
+                counter_start: "0",
+                source_anchor: source_anchor.as_deref(),
+                selection: Selection {
+                    since_ms,
+                    until_ms,
+                    ..Selection::default()
+                },
+            };
+            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+        }
+
         IngestCommand::CopilotOtel {
             file,
             run,
@@ -4617,7 +4704,15 @@ fn handle_ingest(
                         "--to-ordinal",
                     )));
                 }
-                CliAdapterKind::ClaudeCode | CliAdapterKind::ClaudeCodeOtel
+                CliAdapterKind::ClaudeCodeEvents if finalize => {
+                    return Err(CliError::Validation(cli.error_text(
+                        "events-finalize",
+                        "Claude Code 会话事件不支持 --finalize：未结束的一轮没有用量",
+                    )));
+                }
+                CliAdapterKind::ClaudeCode
+                | CliAdapterKind::ClaudeCodeOtel
+                | CliAdapterKind::ClaudeCodeEvents
                     if from_step.is_some() || to_step.is_some() =>
                 {
                     return Err(CliError::Validation(cli.bounds(
@@ -4694,6 +4789,7 @@ fn handle_ingest(
                 codex: diagnostics,
                 pending,
                 otel,
+                claude_events,
                 mcode,
                 zcode,
                 opencode,
@@ -4765,6 +4861,7 @@ fn handle_ingest(
                         codex: diagnostics.as_ref(),
                         claude: pending.as_ref(),
                         otel: otel.as_ref(),
+                        claude_events: claude_events.as_ref(),
                         zcode: zcode.as_ref(),
                         opencode: opencode.as_ref(),
                     })
@@ -4797,6 +4894,9 @@ fn handle_ingest(
                 }
                 if let Some(diag) = &otel {
                     print_otel_diagnostics(cli.lang, diag);
+                }
+                if let Some(diagnostics) = &claude_events {
+                    print_event_diagnostics(cli.lang, diagnostics);
                 }
                 if let Some(mcode_pending) = &mcode {
                     print_mcode_pending(cli.lang, mcode_pending);

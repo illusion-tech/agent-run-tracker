@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 
 use agent_run_tracker::copilot::{COPILOT_OTEL, COPILOT_SESSION_JOURNAL};
 use agent_run_tracker::identity::{
-    ANTIGRAVITY, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_CLI, CODEX_DESKTOP, MCODE_SESSION,
-    OPENCODE_SESSION, ZCODE_SESSION,
+    ANTIGRAVITY, CLAUDE_EVENTS, CLAUDE_OTLP, CLAUDE_TRANSCRIPT, CODEX_CLI, CODEX_DESKTOP,
+    MCODE_SESSION, OPENCODE_SESSION, ZCODE_SESSION,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -107,6 +107,18 @@ const SOURCES: &[Source] = &[
         version_source: Some("app.version"),
         guidance: "使用从会话开始采集的 OTel 日志。多会话文件须给 --source-anchor。勿与同会话转录混用。",
         pending_fields: &["pending_requests", "pending_tools", "orphan_tools"],
+        inspect_only: false,
+    },
+    Source {
+        harnesses: &["anthropic/claude-code/web"],
+        adapter: CliAdapterKind::ClaudeCodeEvents.name(),
+        source: CLAUDE_EVENTS,
+        format: "Claude Code session events (list_events pages)",
+        required_args: &["--file"],
+        ranges: &[Range::millis("turn", "result.created_at - duration_ms")],
+        version_source: Some("system.init.claude_code_version"),
+        guidance: "用于 Claude 项目线程。把 list_events 各页存成一个文件，至少包含 Run 首轮之前的一条 result。当前一轮结束后才能导入，事件文件含完整对话，导入后删除。",
+        pending_fields: &["pending_requests", "pending_tools"],
         inspect_only: false,
     },
     Source {

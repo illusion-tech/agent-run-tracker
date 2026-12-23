@@ -7,6 +7,20 @@ are described on their GitHub Release pages.
 
 ## Unreleased
 
+- **Usage of Claude project threads
+  ([#172](https://github.com/illusion-tech/agent-run-tracker/issues/172)).**
+  `art ingest claude-code-events` reads the events of a Claude Code cloud
+  session, saved as `list_events` pages, for the harness
+  `anthropic/claude-code/web`. Such a session leaves no transcript that ART could
+  read. Each turn gives one usage record per model, compactions included, with
+  the estimated cost that Claude Code states, and one record per tool call. The
+  turn that runs the import has no usage yet: import it in a later turn with
+  `--run`. Totals are lower bounds, and the usage of subagents has not been
+  measured. Reports count these records as turns: `turn_usage_records` in JSON,
+  `turns=` in the `Records` row of the Compact format. Earlier releases reject
+  the new source, `claude_code_session_events`, so move the ART version that a
+  data repository checks with before you publish such a Run. See
+  [the source page](docs/sources/claude_code_session_events.md).
 - **Run links after a PR branch rebase ([#177](https://github.com/illusion-tech/agent-run-tracker/issues/177)).**
   `art sync pr --rewrite` verifies a Run's earlier commit names against the
   final PR and reports link resolution separately from landed commits. On a

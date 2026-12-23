@@ -2,11 +2,15 @@
 
 use agent_run_tracker::adapters::antigravity::parse_antigravity_jsonl;
 use agent_run_tracker::adapters::claude_code::parse_claude_code_jsonl;
+use agent_run_tracker::adapters::claude_events::{self, EventsFilter};
 use agent_run_tracker::adapters::codex::parse_codex_jsonl;
 use agent_run_tracker::adapters::opencode::{self, OcFilter};
 use agent_run_tracker::adapters::zcode::{self, ZcodeFilter};
+use agent_run_tracker::identity::RecordKey;
 use agent_run_tracker::schema::{EventEnvelope, EventPayload, public_source_anchor};
 
+#[path = "support/session_events.rs"]
+mod session_events;
 mod support;
 
 use support::{opencode_sql, opencode_store, temp, zcode_sql, zcode_store};
@@ -398,4 +402,57 @@ fn opencode_records_are_keyed_by_their_upstream_ids_alone() {
     .events[0];
     assert_eq!(event.source_anchor(), Some(public.as_str()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_session_events_are_keyed_by_their_upstream_ids_alone() {
+    use session_events::{SESSION, T0, fixture};
+    let raw = fixture();
+    let parse = |run: &str, producer: &str, filter: &EventsFilter| {
+        claude_events::parse(run, producer, None, &raw, filter)
+            .unwrap()
+            .events
+    };
+    let all = EventsFilter::default();
+    let base = identities(&parse(RUN, "prod_a", &all));
+    assert_eq!(base.len(), 13);
+    // Neither the producer nor the bounds of a range take part.
+    assert_eq!(identities(&parse(RUN, "prod_b", &all)), base);
+    let late = EventsFilter {
+        since_ms: Some(T0 + 30_000),
+        ..all
+    };
+    let late = identities(&parse(RUN, "prod_a", &late));
+    assert!(late.len() < base.len() && late.iter().all(|id| base.contains(id)));
+    for (ingest, entity) in &base {
+        assert!(
+            ingest.starts_with("claude_code_session_events:"),
+            "{ingest}"
+        );
+        assert_eq!(*entity, format!("{RUN}:{ingest}"));
+        assert!(!ingest.contains("src_") && !ingest.contains(SESSION) && !ingest.contains("prod_"));
+        let key = RecordKey::decode(ingest).unwrap();
+        assert_eq!(key.encode(), *ingest);
+        assert_eq!(key.names_turn(), ingest.contains(":turn:"));
+    }
+    // An ID with characters of the grammar is escaped.
+    let escaped = "claude_code_session_events:tool:mcp%3A1%25";
+    assert!(base.iter().any(|(ingest, _)| ingest == escaped));
+    for invalid in [
+        "claude_code_session_events:tool:mcp:1%",
+        "claude_code_session_events:turn:r1",
+        "claude_code_session_events:turn:r1:m:0",
+        "claude_code_session_events:req:r1",
+    ] {
+        assert!(RecordKey::decode(invalid).is_err(), "{invalid}");
+    }
+    // The session is published as a digest, which the transcript and the OTel
+    // logs of the session share.
+    let public = public_source_anchor("claude_code_transcript", SESSION);
+    let events = parse(RUN, "prod_a", &all);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.source_anchor() == Some(public.as_str()))
+    );
 }

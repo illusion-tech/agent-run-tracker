@@ -241,6 +241,9 @@ Run.
      comes before `art run start`. Use the time of the prompt that began the
      task or, when one prompt serves several tasks, the verified start of the
      task's first request.
+   - **Claude Code session events**: nothing to note. The preview lists the turns,
+     and the start of the Run selects among them. A Run needs a turn of its own:
+     two Runs cannot share one.
    - **ZCode**: the start of the task's first turn, the time of the prompt that
      began it. A range selects whole turns.
    - **OpenCode**: the `seq` of the task's first message in the session store.
