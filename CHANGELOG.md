@@ -11,7 +11,8 @@ are described on their GitHub Release pages.
   `art sync pr --rewrite` verifies a Run's earlier commit names against the
   final PR and reports link resolution separately from landed commits. On a
   rebuild, verified versions count once per Run. Resync retains verified
-  chains for the same landing and lets you correct failed attempts. Keep
+  chains for the same landing during temporary data conflicts and missing
+  Run files. Use `--drop-rewrite` to correct a chain filed on the wrong PR. Keep
   the original Run files.
   Upgrade validators before sharing PR files with the new optional
   `commit_rewrites` field. See [the sync guide](docs/cli-design.md#merged-pull-requests).

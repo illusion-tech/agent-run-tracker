@@ -861,6 +861,14 @@ other links on that chain into the original within that Run alone. Published
 Run files retain every link. Rebuilding uses the persisted PR evidence and
 requires no Git checkout.
 
+On resync, the stored Git verdict determines which paths must survive.
+A null `unresolved_reason` protects a path even if the current checkout
+cannot resolve that link. A new chain may cover several older paths only
+when it verifies and retains every old name in order for the same Run and
+landing. A missing Run can never authorize a new link. An explicit
+`--drop-rewrite` selects a mistaken path by Run and complete OID sequence
+within the PR being replaced.
+
 | Diagnostic | Action |
 | --- | --- |
 | `unmapped_commit` | A PR exists for a task on this Run. Verify the final ranges and check whether the branch was rebased. |
@@ -870,7 +878,12 @@ requires no Git checkout.
 | `rewrite_owner_conflict` | Check the Run, linked PR, task and commit trailers. |
 | `rewrite_ambiguous` | Inspect repeated patches, overlapping chains and competing PRs. |
 | `rewrite_merge_chains` | List all versions in order in one chain per Run and final commit. |
-| `rewrite_evidence_conflict` | Check the landing and prior verified chain. The PR file was left unchanged. |
+| `rewrite_evidence_conflict` | Check the accompanying cause. The PR file was left unchanged. For a confirmed wrong PR, resync it with the correct ranges and `--drop-rewrite RUN:OLD:...:FINAL`. |
+| `rewrite_chain_changed` | Include every previously verified version in order. |
+| `rewrite_landing_changed` | Compare the reported old and new main OIDs and check the main range. |
+| `rewrite_target_outside_pr` | Check the PR number and final PR range. |
+| `rewrite_drop_not_found` | Copy the exact Run and full ordered OIDs of a verified chain from this PR. |
+| `rewrite_drop_conflict` | Do not supply the same chain for removal and verification. |
 | `rewrite_replay_unavailable` | Check that Git supports replay and can write objects. |
 | `rewrite_conflict` | Inspect the actual conflict resolution before considering `--keep-base`. |
 | `rewrite_tree_mismatch` | Inspect changes introduced during replay. Leave unproved edits unresolved. |

@@ -64,8 +64,13 @@ final PR. Save earlier tips locally before a force-push. Check
 `art sync pr --help` for `--rewrite` first. Supply one chain per Run and
 final commit, including all intermediate full OIDs in order. For a Run
 linked to both earlier versions, pass `--rewrite "$run:$old:$middle:$final"`.
-Resupply known review facts. Verified chains persist for the same landing.
-Correct or omit failed attempts on resync. Check `run_links.resolved` against
+Resupply the task and known review facts. Verified chains persist for the
+same landing even if another PR competes or a Run file is missing. Restore
+the data and rebuild. Only attempts with a stored Git failure can be omitted
+to discard them. For a confirmed wrong PR, verify the old objects are still
+available, resync that PR with its correct ranges and `--drop-rewrite` plus
+the exact stored chain, then sync the right PR with `--rewrite`.
+Check `run_links.resolved` against
 `run_links.total` separately from the final PR counts. For example, PR
 commits 2/2 and Run links 1/2 with `rewrite_conflict` leaves one link open.
 Only use `--keep-base "$old"` after verifying that **every** conflicted file

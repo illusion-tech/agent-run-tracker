@@ -848,6 +848,8 @@ enum SyncCommand {
         main_range: String,
         #[arg(long, value_name = "RUN:OLD:...:FINAL")]
         rewrite: Vec<String>,
+        #[arg(long, value_name = "RUN:OLD:...:FINAL")]
+        drop_rewrite: Vec<String>,
         #[arg(long, value_name = "OLD", requires = "rewrite")]
         keep_base: Vec<String>,
         #[arg(long)]
@@ -4897,6 +4899,7 @@ fn handle_sync(
             pr_range,
             main_range,
             rewrite,
+            drop_rewrite,
             keep_base,
             task,
             rework_rounds,
@@ -4951,9 +4954,10 @@ fn handle_sync(
                 commit_mappings: mappings,
                 commit_rewrites: Vec::new(),
             };
-            let (path, links) = sync_pr_with_rewrites(&data_repo, &repo, &record, |verified| {
-                verify_rewrites(&repo_dir, &pr_commits, &rewrite, &keep_base, verified)
-            })?;
+            let (path, links) =
+                sync_pr_with_rewrites(&data_repo, &repo, &record, &drop_rewrite, |verified| {
+                    verify_rewrites(&repo_dir, &pr_commits, &rewrite, &keep_base, verified)
+                })?;
             if cli.json {
                 println!(
                     "{}",

@@ -3,7 +3,10 @@ use super::{TASK, Workspace, run_git};
 use serde_json::Value;
 use std::fs;
 
-fn rejected(w: &Workspace, args: &[&str], reason: &str) {
+#[path = "rewrites/resync.rs"]
+mod resync;
+
+fn rejected(w: &Workspace, args: &[&str], reason: &str) -> String {
     let out = w.art(&w.work, args);
     assert!(!out.status.success(), "expected {reason}: {out:?}");
     let message = format!(
@@ -12,6 +15,7 @@ fn rejected(w: &Workspace, args: &[&str], reason: &str) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(message.contains(reason), "{message}");
+    message
 }
 
 fn sync(w: &Workspace, tip: &str, args: &[&str]) -> Value {
@@ -101,6 +105,17 @@ fn rewrite_chain_resolves_one_run_once_and_survives_a_cold_rebuild() {
         "rewrite_merge_chains",
     );
     assert_eq!(fs::read(&path).unwrap(), pr_before);
+    // A verified suffix can be extended to include the original version.
+    assert_eq!(
+        sync(&w, &tip, &["--rewrite", &b])["run_links"]["resolved"],
+        1
+    );
+    assert_eq!(unresolved(&w)[0]["original_oid"], old);
+    assert_eq!(
+        sync(&w, &tip, &["--rewrite", &chain])["run_links"]["resolved"],
+        1
+    );
+    assert!(unresolved(&w).is_empty());
     // A previous client allowed both individually valid paths. Move from
     // that ambiguous state to a single chain without editing the Run file.
     let mut legacy: Value = serde_json::from_slice(&pr_before).unwrap();
@@ -110,13 +125,26 @@ fn rewrite_chain_resolves_one_run_once_and_survives_a_cold_rebuild() {
     ]);
     fs::write(&path, legacy.to_string()).unwrap();
     assert_eq!(unresolved(&w)[0]["unresolved_reason"], "rewrite_ambiguous");
-    // Correcting a subset first must not prevent the user from adding the
-    // original version to the now verified suffix.
-    assert_eq!(
-        sync(&w, &tip, &["--rewrite", &b])["run_links"]["resolved"],
-        1
+    // Both paths passed Git verification. A partial replacement loses A.
+    rejected(
+        &w,
+        &[
+            "sync",
+            "pr",
+            "--pr",
+            "175",
+            "--task",
+            TASK,
+            "--pr-range",
+            "final^..final",
+            "--main-range",
+            "landing^..landing",
+            "--rewrite",
+            &b,
+        ],
+        "rewrite_evidence_conflict",
     );
-    assert_eq!(unresolved(&w)[0]["original_oid"], old);
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy.to_string());
     for _ in 0..2 {
         let result = sync(&w, &tip, &["--rewrite", &chain, "--rewrite", &chain]);
         assert_eq!(result["run_links"]["total"], 1);
@@ -427,7 +455,7 @@ fn resync_without_old_objects_preserves_verified_evidence_and_refuses_a_changed_
         assert!(unresolved(&w).is_empty());
     }
     let before = fs::read(path).unwrap();
-    rejected(
+    let error = rejected(
         &w,
         &[
             "sync",
@@ -444,6 +472,12 @@ fn resync_without_old_objects_preserves_verified_evidence_and_refuses_a_changed_
             &chain,
         ],
         "rewrite_evidence_conflict",
+    );
+    assert!(
+        error.contains("rewrite_landing_changed")
+            && error.contains(&tip)
+            && error.contains(&run_git(&w.work, &["rev-parse", "landing"])),
+        "{error}"
     );
     assert_eq!(fs::read(path).unwrap(), before);
 }
@@ -515,6 +549,36 @@ fn trailer_identifies_the_primary_and_allows_a_contributing_run() {
     );
     assert_eq!(result["run_links"]["resolved"], 2);
     assert!(unresolved(&w).is_empty());
+    let path = result["path"].as_str().unwrap();
+    let before = fs::read(path).unwrap();
+    let contributing = format!("{helper}:{old}:{tip}");
+    sync(&w, &tip, &["--rewrite", &contributing]);
+    rejected(
+        &w,
+        &[
+            "sync",
+            "pr",
+            "--pr",
+            "175",
+            "--task",
+            TASK,
+            "--pr-range",
+            "updated^..updated",
+            "--main-range",
+            "landing^..landing",
+            "--drop-rewrite",
+            &contributing,
+            "--rewrite",
+            &contributing,
+        ],
+        "rewrite_drop_conflict",
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+    let retained = sync(&w, &tip, &["--drop-rewrite", &contributing]);
+    assert_eq!(retained["run_links"]["resolved"], 1);
+    let gaps = unresolved(&w);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["run_id"], helper);
 }
 
 #[test]
@@ -591,7 +655,7 @@ fn keep_base_rejects_a_hidden_submodule_pointer_change() {
     legacy["commit_rewrites"][0]["kept_base"] = serde_json::json!([old]);
     let before = legacy.to_string();
     fs::write(path, &before).unwrap();
-    rejected(
+    let error = rejected(
         &w,
         &[
             "sync",
@@ -609,6 +673,7 @@ fn keep_base_rejects_a_hidden_submodule_pointer_change() {
         ],
         "rewrite_evidence_conflict",
     );
+    assert!(error.contains("rewrite_tree_mismatch"), "{error}");
     assert_eq!(fs::read_to_string(path).unwrap(), before);
 }
 

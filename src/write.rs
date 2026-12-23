@@ -35,11 +35,13 @@ use crate::rules::{
 };
 use crate::run_id::validate_run_id;
 use crate::schema::{
-    CommitRewrite, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, PrSyncRecord, RewriteFailure,
+    CommitRewrite, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, PrSyncRecord,
     TaskClosureRecord,
 };
 use crate::store::{RewriteSummary, TelemetryDb, parse_pr_source};
 use crate::work_item::{Datasets, dataset_violation, work_item_violation};
+
+mod rewrites;
 
 /// Why a write did not happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -746,18 +748,20 @@ pub fn write_pr_sync_file(
     repo_name: &str,
     record: &PrSyncRecord,
 ) -> Result<PathBuf, String> {
-    sync_pr_with_rewrites(data_repo_root, repo_name, record, |_| {
+    sync_pr_with_rewrites(data_repo_root, repo_name, record, &[], |_| {
         Ok(record.commit_rewrites.clone())
     })
     .map(|(path, _)| path)
 }
 
-/// Verify against the same prior record that is replaced. A successful
-/// re-sync must still resolve every previously verified Run to its landing.
+/// Verify against the record being replaced, even when this checkout
+/// cannot currently project all of its links. Only an explicit full path
+/// in `drop_rewrites` can retire evidence recorded on the wrong PR.
 pub fn sync_pr_with_rewrites(
     data_repo_root: &Path,
     repo_name: &str,
     record: &PrSyncRecord,
+    drop_rewrites: &[String],
     verify: impl FnOnce(&[CommitRewrite]) -> Result<Vec<CommitRewrite>, String>,
 ) -> Result<(PathBuf, Option<RewriteSummary>), String> {
     let dir = record_dir(data_repo_root, repo_name, &record.repo)?;
@@ -768,52 +772,11 @@ pub fn sync_pr_with_rewrites(
     let previous = previous_pr(data_repo_root, &path)?;
     let original = previous.as_ref().map(|(text, _)| text.as_str());
     let prior = previous.as_ref().map(|(_, pr)| pr);
-    let verified = match prior {
-        Some(pr) => {
-            TelemetryDb::preview_rewrite_links(&dir, pr)?
-                .unwrap_or_default()
-                .verified
-        }
-        None => Vec::new(),
-    };
     let mut record = record.clone();
-    record.commit_rewrites = verify(&verified)?;
-    for old in &verified {
-        if !record
-            .commit_rewrites
-            .iter()
-            .any(|new| new.run_id == old.run_id && new.oids.last() == old.oids.last())
-        {
-            record.commit_rewrites.push(old.clone());
-        }
-    }
+    let verified = rewrites::prepare(prior, &mut record, drop_rewrites, verify)?;
     let links = TelemetryDb::preview_rewrite_links(&dir, &record)?;
     if let Some(summary) = &links {
-        if summary.total == 0
-            || summary
-                .unresolved
-                .contains(&RewriteFailure::RewriteLinkMissing)
-        {
-            return Err("rewrite_link_missing: supply the Run's full original commit".into());
-        }
-        if let Some(prior) = prior {
-            for old in &verified {
-                let landing = |pr: &PrSyncRecord| {
-                    pr.commit_mappings
-                        .iter()
-                        .find(|m| Some(&m.original_oid) == old.oids.last())
-                        .and_then(|m| m.main_oid.clone())
-                };
-                if !summary.verified.iter().any(|new| new.preserves(old))
-                    || landing(prior) != landing(&record)
-                {
-                    return Err(format!(
-                        "rewrite_evidence_conflict: refusing to replace verified evidence for {} at {}",
-                        old.run_id, old.oids[0]
-                    ));
-                }
-            }
-        }
+        rewrites::check_projection(prior, &record, &verified, summary)?;
     }
     crate::store::links::check_pr(data_repo_root, &dir, &record, original)
         .map_err(str::to_owned)?;

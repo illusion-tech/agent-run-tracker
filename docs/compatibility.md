@@ -46,10 +46,11 @@ adds evidence to the PR record only. Original Run JSONL stays byte-for-byte
 unchanged. Older readers can miss these resolutions and older validators
 can reject the new PR field. Upgrade readers and validators before publishing
 such records. Use a client that understands the field for subsequent syncs.
-For the same landing, resync retains verified links and their keep-base
-decisions. You can omit failed attempts or replace them with a single
-ordered chain per Run and final commit. If new evidence contradicts a
-verified link, the stored PR file stays unchanged.
+For the same landing, resync retains verified chains and their keep-base
+decisions, including when the local checkout lacks a Run or has competing
+PR mappings. A stored Git failure can be omitted. Use `--drop-rewrite` only
+to correct a verified chain recorded on the wrong PR. If new evidence
+contradicts a retained chain, the stored PR file stays unchanged.
 
 Reports can refine coverage without changing a stored reading. For example,
 [Codex CLI counters](sources/codex_cli_jsonl.md#context-compaction) retain
