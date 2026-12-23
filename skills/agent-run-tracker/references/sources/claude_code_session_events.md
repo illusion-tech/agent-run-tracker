@@ -75,9 +75,11 @@ complete. While it is not `0`, do not import. Read the pages again without `kind
 then list and preview again. If turns remain, look for the field
 `begun_message_ids` in their `result` events:
 
-- **The field lists messages.** The file still lacks some of them. Read the missing
-  pages first. Only if the platform no longer returns them, import what is left:
-  such a turn records only the usage that it states itself, for the model `unknown`.
+- **The field lists messages.** The file still lacks some of them, or the input and
+  cache counts of those it holds do not add up to the ones that the turn states.
+  Read the missing pages first. Only if the platform returns nothing more, import
+  what is left: such a turn records only the usage that it states itself, for the
+  model `unknown`.
 - **There is no such field.** The engine is an older one, such as 2.1.288, which
   does not list the messages of a turn. This is its normal result, so import. The
   turns record the usage that they state, without their tool calls, and the model

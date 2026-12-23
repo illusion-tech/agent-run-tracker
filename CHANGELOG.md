@@ -44,8 +44,9 @@ are described on their GitHub Release pages.
 - **Commands work again after a killed process** (#154). A process that was killed
   while it wrote left a lock file that blocked later commands until someone deleted
   it. The next command now takes such a lock over. If `art run start` was killed
-  before its Run became active, the next command that needs the active Run names the
-  one that was left behind (`interrupted_start`).
+  before its Run became active, the next command that takes the lock of the active Run,
+  such as `art run start` or `art run end`, names the one that was left behind
+  (`interrupted_start`).
 - **Safer publishing without GraphQL.** The Skill now asks for proof that the data
   repository has no forks before it relies on the check of `art publish` alone. That
   check cannot see a pull request into a fork. `art` itself does not change.
