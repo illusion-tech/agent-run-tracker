@@ -1449,10 +1449,14 @@ art --json sync pr --pr "$pr" --task "$task" \
 art --json report doctor
 ```
 
-Repeat `--rewrite` for each Run link. A resync must include the prior links
-and the known review facts. `resolved` still counts final PR commits.
-`run_links` is null when no chains were supplied. Otherwise it reports the
-verified links, the number submitted and the failure codes. For example,
+Give one `--rewrite` per Run and final commit. If that Run linked both A
+and B, use one chain A → B → C. Two different chains for that Run and C
+cause `rewrite_merge_chains` before the file is written. To correct a failed
+attempt, supply the complete chain or omit the failed attempt on resync.
+
+`resolved` still counts final PR commits. `run_links` is null when the
+record has no chains. Otherwise it counts the verified and total links,
+including retained evidence, and lists failure codes. For example,
 `"resolved":2,"total_commits":2` can accompany
 `"run_links":{"resolved":1,"total":2,"unresolved":["rewrite_conflict"]}`.
 Look up the original OID in `report doctor`. The [replay rules](architecture.md#run-links-across-branch-rebases)
@@ -1475,8 +1479,14 @@ an unsigned 32-bit integer. Builds up to and including `v0.2.1` defaulted to
 can tell an old default from a confirmed zero. Update readers and validators
 that require an integer before you share records with `null`.
 
-**Repeated sync.** Running the command again replaces the PR record, so give
-all known values again.
+**Repeated sync.** Supply the ranges and all known review facts again.
+
+- ART retains verified chains for the same landing. You can omit them or
+  resubmit the same chain without repeating `--keep-base`. If an earlier
+  commit is missing locally, only the identical verified chain can reuse
+  its evidence. A conflicting result or changed landing stops the write
+  with `rewrite_evidence_conflict`. Check the ranges and the chain before
+  retrying. Failed attempts do not reserve a final commit.
 
 - The existing record must be a readable, writable regular file. ART parses it,
   checks that its repository and PR number match the destination, and checks

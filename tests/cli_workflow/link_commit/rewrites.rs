@@ -3,6 +3,17 @@ use super::{TASK, Workspace, run_git};
 use serde_json::Value;
 use std::fs;
 
+fn rejected(w: &Workspace, args: &[&str], reason: &str) {
+    let out = w.art(&w.work, args);
+    assert!(!out.status.success(), "expected {reason}: {out:?}");
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(message.contains(reason), "{message}");
+}
+
 fn sync(w: &Workspace, tip: &str, args: &[&str]) -> Value {
     let range = format!("{tip}^..{tip}");
     let mut flags = vec![
@@ -65,6 +76,47 @@ fn rewrite_chain_resolves_one_run_once_and_survives_a_cold_rebuild() {
             .contains("--rewrite")
     }));
     let chain = format!("{run}:{old}:{middle}:{tip}");
+    let a = format!("{run}:{old}:{tip}");
+    let b = format!("{run}:{middle}:{tip}");
+    let path = w.data.join("data/v1/repos/demo/prs/0000-0999/pr-175.json");
+    let pr_before = fs::read(&path).unwrap();
+    rejected(
+        &w,
+        &[
+            "sync",
+            "pr",
+            "--pr",
+            "175",
+            "--task",
+            TASK,
+            "--pr-range",
+            "final^..final",
+            "--main-range",
+            "landing^..landing",
+            "--rewrite",
+            &a,
+            "--rewrite",
+            &b,
+        ],
+        "rewrite_merge_chains",
+    );
+    assert_eq!(fs::read(&path).unwrap(), pr_before);
+    // A previous client allowed both individually valid paths. Move from
+    // that ambiguous state to a single chain without editing the Run file.
+    let mut legacy: Value = serde_json::from_slice(&pr_before).unwrap();
+    legacy["commit_rewrites"] = serde_json::json!([
+        {"run_id":run,"oids":[old,tip],"unresolved_reason":null},
+        {"run_id":run,"oids":[middle,tip],"unresolved_reason":null}
+    ]);
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(unresolved(&w)[0]["unresolved_reason"], "rewrite_ambiguous");
+    // Correcting a subset first must not prevent the user from adding the
+    // original version to the now verified suffix.
+    assert_eq!(
+        sync(&w, &tip, &["--rewrite", &b])["run_links"]["resolved"],
+        1
+    );
+    assert_eq!(unresolved(&w)[0]["original_oid"], old);
     for _ in 0..2 {
         let result = sync(&w, &tip, &["--rewrite", &chain, "--rewrite", &chain]);
         assert_eq!(result["run_links"]["total"], 1);
@@ -135,6 +187,13 @@ fn conflicted_rewrite_requires_explicit_evidence_and_exact_surviving_changes() {
             assert!(!record.contains("guide"));
             let json: Value = serde_json::from_str(&record).unwrap();
             assert_eq!(json["commit_rewrites"][0]["kept_base"][0], old);
+            let repeated = sync(&w, &tip, given);
+            assert_eq!(repeated["run_links"]["resolved"], 1);
+            assert_eq!(
+                fs::read_to_string(result["path"].as_str().unwrap()).unwrap(),
+                record
+            );
+            assert!(unresolved(&w).is_empty());
             assert!(
                 w.json(&w.work, &["validate", w.data.to_str().unwrap()])["ok"]
                     .as_bool()
@@ -203,29 +262,14 @@ fn missing_objects_ambiguous_chains_and_identical_patches_do_not_guess_a_link() 
         unresolved(&w)[0]["unresolved_reason"],
         "rewrite_metadata_mismatch"
     );
-    let result = sync(&w, &tip, &["--rewrite", &chain, "--rewrite", &missing]);
-    assert_eq!(result["run_links"]["total"], 1);
-    assert_eq!(result["run_links"]["resolved"], 0);
-    assert_eq!(unresolved(&w)[0]["unresolved_reason"], "rewrite_ambiguous");
-    let path = result["path"].as_str().unwrap();
-    let before = fs::read(path).unwrap();
-    for extra in [vec![], vec!["--rewrite", "not-an-oid"]] {
-        let mut args = vec![
-            "sync",
-            "pr",
-            "--task",
-            TASK,
-            "--pr",
-            "175",
-            "--pr-range",
-            "updated^..updated",
-            "--main-range",
-            "landing^..landing",
-        ];
-        args.extend(extra);
-        assert!(!w.art(&w.work, &args).status.success());
-        assert_eq!(fs::read(path).unwrap(), before);
-    }
+    let res = sync(&w, &tip, &[]);
+    assert!(res["run_links"].is_null());
+    assert!(
+        unresolved(&w)[0]["unresolved_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("unmapped_commit")
+    );
 }
 
 #[test]
@@ -274,4 +318,376 @@ fn a_missing_original_object_does_not_hide_the_final_pr_mapping() {
         "rewrite_object_missing"
     );
     assert_eq!(fs::read(file).unwrap(), before);
+}
+
+fn rebased(w: &Workspace, old: &str) -> String {
+    run_git(&w.work, &["checkout", "-qb", "updated", "HEAD^"]);
+    w.commit("new-base", "another change");
+    run_git(&w.work, &["cherry-pick", old]);
+    let tip = run_git(&w.work, &["rev-parse", "HEAD"]);
+    land(w, &tip);
+    tip
+}
+
+#[test]
+fn a_failed_attempt_does_not_reserve_a_target_or_require_manual_edits() {
+    let w = Workspace::new("rewrite-correct", "sha1");
+    let (run, _) = w.start();
+    let bad = w.commit("other", "different change");
+    let old = w.commit("feature", "implementation");
+    for oid in [&bad, &old] {
+        assert!(w.link(&w.work, &run, oid).status.success());
+    }
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let tip = rebased(&w, &old);
+    let wrong = format!("{run}:{bad}:{tip}");
+    let right = format!("{run}:{old}:{tip}");
+    let first = sync(&w, &tip, &["--rewrite", &wrong]);
+    assert_eq!(
+        first["run_links"]["unresolved"][0],
+        "rewrite_metadata_mismatch"
+    );
+    let path = first["path"].as_str().unwrap();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    legacy["commit_rewrites"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "run_id":run,"oids":[old,tip],"unresolved_reason":null
+        }));
+    // Only eligible claims can compete for a name, including in an old file.
+    let first_bytes = fs::read(path).unwrap();
+    fs::write(path, legacy.to_string()).unwrap();
+    let gaps = unresolved(&w);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["original_oid"], bad);
+    fs::write(path, first_bytes).unwrap();
+    let corrected = sync(&w, &tip, &["--rewrite", &right]);
+    assert_eq!(corrected["run_links"]["resolved"], 1);
+    let gaps = unresolved(&w);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0]["original_oid"], bad);
+}
+
+#[test]
+fn resync_without_old_objects_preserves_verified_evidence_and_refuses_a_changed_landing() {
+    let w = Workspace::new("rewrite-resync", "sha1");
+    let (run, _) = w.start();
+    let old = w.commit("feature", "implementation");
+    assert!(w.link(&w.work, &run, &old).status.success());
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let tip = rebased(&w, &old);
+    let chain = format!("{run}:{old}:{tip}");
+    let first = sync(&w, &tip, &["--rewrite", &chain]);
+    let path = first["path"].as_str().unwrap();
+    let read = || serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+    let proof = read()["commit_rewrites"].clone();
+    assert_eq!(first["run_links"]["resolved"], 1);
+    run_git(
+        &w.outside,
+        &[
+            "init",
+            "--template=",
+            "-b",
+            "scratch",
+            "--object-format=sha1",
+        ],
+    );
+    run_git(
+        &w.outside,
+        &[
+            "fetch",
+            "--no-tags",
+            w.work.to_str().unwrap(),
+            "refs/heads/updated:refs/heads/updated",
+            "refs/heads/landing:refs/heads/landing",
+        ],
+    );
+    assert!(
+        !std::process::Command::new("git")
+            .current_dir(&w.outside)
+            .args(["cat-file", "-e", &old])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for extra in [vec!["--rewrite", chain.as_str()], vec![]] {
+        let mut args = vec![
+            "--git-repo",
+            w.outside.to_str().unwrap(),
+            "--rework-rounds",
+            "2",
+        ];
+        args.extend(extra);
+        let result = sync(&w, &tip, &args);
+        assert_eq!(result["run_links"]["resolved"], 1);
+        assert_eq!(read()["review_rework_rounds"], 2);
+        assert_eq!(read()["commit_rewrites"], proof);
+        assert!(unresolved(&w).is_empty());
+    }
+    let before = fs::read(path).unwrap();
+    rejected(
+        &w,
+        &[
+            "sync",
+            "pr",
+            "--pr",
+            "175",
+            "--task",
+            TASK,
+            "--pr-range",
+            "updated^..updated",
+            "--main-range",
+            "updated^..updated",
+            "--rewrite",
+            &chain,
+        ],
+        "rewrite_evidence_conflict",
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn direct_mapping_still_overrides_an_earlier_unresolved_pr_or_a_mistaken_pr_hint() {
+    let w = Workspace::new("rewrite-direct", "sha1");
+    w.start();
+    let old = w.commit("file", "feature");
+    w.json(
+        &w.work,
+        &["run", "link-commit", "--oid", &old, "--pr", "176"],
+    );
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let (run, _) = w.start();
+    assert!(w.link(&w.work, &run, &old).status.success());
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    land(&w, &old);
+    sync(&w, &old, &[]);
+    assert!(unresolved(&w).is_empty());
+    w.json(
+        &w.work,
+        &[
+            "sync",
+            "pr",
+            "--pr",
+            "174",
+            "--task",
+            TASK,
+            "--pr-range",
+            "main^..main",
+            "--main-range",
+            "landing~2..landing",
+        ],
+    );
+    assert!(unresolved(&w).is_empty());
+}
+
+#[test]
+fn trailer_identifies_the_primary_and_allows_a_contributing_run() {
+    let w = Workspace::new("rewrite-trailer", "sha1");
+    let (owner, _) = w.start();
+    let old = w.commit("feature", &format!("implementation\n\nAgent-Run: {owner}"));
+    assert!(w.link(&w.work, &owner, &old).status.success());
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let (helper, _) = w.start();
+    w.json(
+        &w.work,
+        &[
+            "run",
+            "link-commit",
+            "--oid",
+            &old,
+            "--role",
+            "contributing",
+        ],
+    );
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let tip = rebased(&w, &old);
+    let result = sync(
+        &w,
+        &tip,
+        &[
+            "--rewrite",
+            &format!("{owner}:{old}:{tip}"),
+            "--rewrite",
+            &format!("{helper}:{old}:{tip}"),
+        ],
+    );
+    assert_eq!(result["run_links"]["resolved"], 2);
+    assert!(unresolved(&w).is_empty());
+}
+
+#[test]
+fn invalid_rewrite_identifies_the_pr_file() {
+    let w = Workspace::new("rewrite-invalid", "sha1");
+    let (run, _) = w.start();
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let old = w.commit("feature", "implementation");
+    land(&w, &old);
+    let result = sync(&w, &old, &[]);
+    let path = result["path"].as_str().unwrap();
+    let mut bad: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    bad["commit_rewrites"] =
+        serde_json::json!([{"run_id":run,"oids":["bad",old],"unresolved_reason":null}]);
+    fs::write(path, bad.to_string()).unwrap();
+    for args in [["report", "doctor"], ["validate", w.data.to_str().unwrap()]] {
+        rejected(&w, &args, "pr-175.json");
+        rejected(&w, &args, "invalid_rewrite_chain");
+    }
+}
+
+#[test]
+fn keep_base_rejects_a_hidden_submodule_pointer_change() {
+    let w = Workspace::new("rewrite-gitlink", "sha1");
+    let stage_pointer = |oid: &str| {
+        run_git(
+            &w.work,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{oid},dep"),
+            ],
+        );
+    };
+    stage_pointer(&"1".repeat(40));
+    w.commit(
+        ".gitmodules",
+        "[submodule \"dep\"]\npath = dep\nignore = all\n",
+    );
+    w.commit("guide", "original");
+    let (run, _) = w.start();
+    fs::write(w.work.join("guide"), "conflicted edit").unwrap();
+    run_git(&w.work, &["add", "guide"]);
+    let old = w.commit("feature", "implementation");
+    assert!(w.link(&w.work, &run, &old).status.success());
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    run_git(&w.work, &["checkout", "-qb", "updated", "HEAD^"]);
+    w.commit("guide", "new parent");
+    run_git(&w.work, &["checkout", &old, "--", "feature"]);
+    stage_pointer(&"2".repeat(40));
+    run_git(&w.work, &["commit", "-C", &old]);
+    let tip = run_git(&w.work, &["rev-parse", "HEAD"]);
+    land(&w, &tip);
+    let result = sync(
+        &w,
+        &tip,
+        &[
+            "--rewrite",
+            &format!("{run}:{old}:{tip}"),
+            "--keep-base",
+            &old,
+        ],
+    );
+    assert_eq!(
+        result["run_links"]["unresolved"][0],
+        "rewrite_tree_mismatch"
+    );
+    // A previous client could have certified this chain with ignore=all.
+    // A fresh comparison contradicts that result. Do not silently overwrite.
+    let path = result["path"].as_str().unwrap();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    legacy["commit_rewrites"][0]["unresolved_reason"] = Value::Null;
+    legacy["commit_rewrites"][0]["kept_base"] = serde_json::json!([old]);
+    let before = legacy.to_string();
+    fs::write(path, &before).unwrap();
+    rejected(
+        &w,
+        &[
+            "sync",
+            "pr",
+            "--pr",
+            "175",
+            "--task",
+            TASK,
+            "--pr-range",
+            "updated^..updated",
+            "--main-range",
+            "landing^..landing",
+            "--rewrite",
+            &format!("{run}:{old}:{tip}"),
+        ],
+        "rewrite_evidence_conflict",
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), before);
+}
+
+#[test]
+fn signature_display_does_not_change_commit_identity() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let w = Workspace::new("rewrite-signature", "sha1");
+    let (run, _) = w.start();
+    let oid = w.commit("feature", "implementation");
+    // A synthetic signature header triggers Git's display code without
+    // depending on the user's keys, trust store or signing program.
+    let raw = run_git(&w.work, &["cat-file", "commit", &oid]);
+    let signed = raw.replacen(
+        "\n\n",
+        "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n ZmFrZQ==\n -----END PGP SIGNATURE-----\n\n",
+        1,
+    );
+    let mut hash = Command::new("git")
+        .current_dir(&w.work)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(hash.stdin.take().unwrap(), "{signed}").unwrap();
+    let output = hash.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let old = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    assert!(w.link(&w.work, &run, &old).status.success());
+    w.json(&w.work, &["run", "end", "--status", "succeeded"]);
+    let tip = rebased(&w, &old);
+    run_git(&w.work, &["config", "log.showSignature", "true"]);
+    run_git(
+        &w.work,
+        &["config", "gpg.program", "art-test-no-such-program"],
+    );
+    let result = sync(&w, &tip, &["--rewrite", &format!("{run}:{old}:{tip}")]);
+    assert_eq!(result["run_links"]["resolved"], 1);
+}
+
+#[test]
+fn landing_replay_can_fetch_promised_blobs_from_a_local_partial_clone() {
+    use agent_run_tracker::git_sync::{ReplayVerdict, verify_rebased_replay};
+    let w = Workspace::new("rewrite-partial", "sha1");
+    let base = (0..40).map(|i| format!("line {i}\n")).collect::<String>();
+    w.commit("file", &base);
+    let change = w.commit("file", &base.replace("line 2\n", "first change\n"));
+    run_git(&w.work, &["checkout", "-qb", "landing", "HEAD^"]);
+    run_git(&w.work, &["mv", "file", "renamed"]);
+    w.commit("renamed", &base.replace("line 35\n", "other change\n"));
+    run_git(&w.work, &["cherry-pick", &change]);
+    let main = run_git(&w.work, &["rev-parse", "HEAD"]);
+    run_git(&w.work, &["config", "uploadpack.allowFilter", "true"]);
+    run_git(
+        &w.work,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    run_git(
+        &w.root,
+        &[
+            "clone",
+            "--no-local",
+            "--no-checkout",
+            "--filter=blob:none",
+            "work",
+            "outside",
+        ],
+    );
+    let missing = run_git(
+        &w.outside,
+        &["rev-list", "--objects", "--all", "--missing=print"],
+    );
+    assert!(missing.lines().any(|s| s.starts_with('?')));
+    let outcome = verify_rebased_replay(&w.outside, &change, &main);
+    assert_eq!(
+        outcome.verdict,
+        ReplayVerdict::Matched,
+        "{:?}",
+        outcome.diagnostic
+    );
 }

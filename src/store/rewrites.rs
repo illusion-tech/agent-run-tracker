@@ -12,12 +12,14 @@ pub struct RewriteSummary {
     pub total: usize,
     pub resolved: usize,
     pub unresolved: Vec<Failure>,
+    #[serde(skip)]
+    pub(crate) verified: Vec<CommitRewrite>,
 }
 
 impl TelemetryDb {
     /// Exercise the same projection as a cold report before replacing a PR.
     /// A missing link cannot authorize an association with a future Run.
-    pub fn preview_rewrite_links(
+    pub(crate) fn preview_rewrite_links(
         dir: &Path,
         record: &PrSyncRecord,
     ) -> Result<Option<RewriteSummary>, String> {
@@ -30,37 +32,25 @@ impl TelemetryDb {
         let mut db = Self::open_in_memory()?;
         let mut summary = RewriteSummary::default();
         db.atomically(|db| db.load_with_pr(dir, |_, _| {}, Some((record, &mut summary))))?;
-        if summary.total == 0 || summary.unresolved.contains(&Failure::RewriteLinkMissing) {
-            return Err("rewrite_link_missing: supply the Run's full original commit".into());
-        }
         Ok(Some(summary))
     }
 }
 
-struct Claims<'a> {
+struct Claims {
     direct: HashMap<String, usize>,
-    rewritten: HashMap<(&'a str, &'a str), usize>,
 }
 
-impl<'a> Claims<'a> {
-    fn collect(prs: &'a [PrSyncRecord]) -> Self {
+impl Claims {
+    fn collect(prs: &[PrSyncRecord]) -> Self {
         let mut direct = HashMap::new();
-        let mut rewritten = HashMap::new();
         for pr in prs {
             for m in &pr.commit_mappings {
                 *direct
                     .entry(m.original_oid.to_ascii_lowercase())
                     .or_default() += 1;
             }
-            for chain in &pr.commit_rewrites {
-                for oid in &chain.oids {
-                    *rewritten
-                        .entry((chain.run_id.as_str(), oid.as_str()))
-                        .or_default() += 1;
-                }
-            }
         }
-        Self { direct, rewritten }
+        Self { direct }
     }
 
     fn resolve(
@@ -71,18 +61,14 @@ impl<'a> Claims<'a> {
     ) -> rusqlite::Result<Result<String, Failure>> {
         let (target, prior) = chain.oids.split_last().expect("validated commit chain");
         let run = chain.run_id.as_str();
-        if !conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM commit_links WHERE run_id=?1 AND original_oid=?2)",
+        let Some(primary) = conn.query_row(
+            "SELECT link_role='primaryauthor' FROM commit_links WHERE run_id=?1 AND original_oid=?2",
             params![run, prior[0]],
             |row| row.get::<_, bool>(0),
-        )? {
+        ).optional()? else {
             return Ok(Err(Failure::RewriteLinkMissing));
-        }
-        if chain
-            .oids
-            .iter()
-            .any(|oid| self.rewritten[&(run, oid.as_str())] != 1)
-            || self.direct.get(target) != Some(&1)
+        };
+        if self.direct.get(target) != Some(&1)
             || prior.iter().any(|oid| self.direct.contains_key(oid))
         {
             return Ok(Err(Failure::RewriteAmbiguous));
@@ -107,10 +93,11 @@ impl<'a> Claims<'a> {
         if !pr.merged || mapping.unresolved_reason.is_some() {
             return Ok(Err(Failure::RewriteTargetUnresolved));
         }
-        if mapping
-            .primary_run_id
-            .as_deref()
-            .is_some_and(|owner| owner != run)
+        if primary
+            && mapping
+                .primary_run_id
+                .as_deref()
+                .is_some_and(|owner| owner != run)
         {
             return Ok(Err(Failure::RewriteOwnerConflict));
         }
@@ -123,12 +110,6 @@ impl<'a> Claims<'a> {
         )?;
         // A second primary author on a newer name contradicts the claim,
         // even when neither commit carries an Agent-Run trailer.
-        let primary: bool = conn.query_row(
-            "SELECT link_role='primaryauthor' FROM commit_links
-             WHERE run_id=?1 AND original_oid=?2",
-            params![run, prior[0]],
-            |r| r.get(0),
-        )?;
         for (i, oid) in chain.oids.iter().enumerate() {
             if primary
                 && i > 0
@@ -173,22 +154,39 @@ pub(super) fn project(
     let fail = |e: rusqlite::Error| format!("rewrite_projection_failed: {e}");
     // Decide all claims against the same links, before collapsing any of them.
     let mut decisions = Vec::new();
+    let mut eligible = HashMap::new();
     for pr in prs {
         for chain in &pr.commit_rewrites {
-            decisions.push((pr, chain, claims.resolve(conn, pr, chain).map_err(fail)?));
+            let outcome = claims.resolve(conn, pr, chain).map_err(fail)?;
+            // Failed attempts in old records cannot reserve a name.
+            if outcome.is_ok() {
+                for oid in &chain.oids {
+                    *eligible.entry((&chain.run_id, oid)).or_insert(0usize) += 1;
+                }
+            }
+            decisions.push((pr, chain, outcome));
         }
     }
+    // For legacy duplicates of a single original, report the eligible path
+    // before any failed attempts regardless of their order in the file.
+    decisions.sort_by_key(|(_, _, result)| result.is_err());
     let mut counted = HashSet::new();
-    for (pr, chain, outcome) in decisions {
+    for (pr, chain, mut outcome) in decisions {
         let run = &chain.run_id;
         let original = &chain.oids[0];
+        if outcome.is_ok() && chain.oids.iter().any(|oid| eligible[&(run, oid)] > 1) {
+            outcome = Err(Failure::RewriteAmbiguous);
+        }
         if let Some((record, summary)) = &mut preview
             && record.pr_number == pr.pr_number
             && counted.insert((run, original))
         {
             summary.total += 1;
             match &outcome {
-                Ok(_) => summary.resolved += 1,
+                Ok(_) => {
+                    summary.resolved += 1;
+                    summary.verified.push(chain.clone());
+                }
                 Err(reason) => summary.unresolved.push(*reason),
             }
         }

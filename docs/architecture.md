@@ -848,10 +848,14 @@ By default a conflict fails. With an explicit keep-base decision, Git must
 identify the conflicted paths. None may differ from the later parent, no
 other path may differ from the replay tree, and a nonempty change must
 remain. Only the OID of that step enters `kept_base`. Paths and Git stderr
-stay local.
+stay local. Rewrite verification uses local objects only. Ordinary landing
+replay still follows Git's lazy-fetch policy for partial clones.
 
 After indexing all PRs and resolving historical abbreviations, the cache
-checks Run ownership and competing claims across the repository. A verified
+checks Run ownership and competing claims across the repository. The
+trailer identifies the primary author. A contributing Run can link the
+same commit when the trailer is unchanged across the chain. Only eligible
+chains compete for names within a Run. A verified
 chain gives its original link the PR number and main OID. The cache folds
 other links on that chain into the original within that Run alone. Published
 Run files retain every link. Rebuilding uses the persisted PR evidence and
@@ -865,6 +869,8 @@ requires no Git checkout.
 | `rewrite_metadata_mismatch` | Check the author, timestamp and complete commit message. |
 | `rewrite_owner_conflict` | Check the Run, linked PR, task and commit trailers. |
 | `rewrite_ambiguous` | Inspect repeated patches, overlapping chains and competing PRs. |
+| `rewrite_merge_chains` | List all versions in order in one chain per Run and final commit. |
+| `rewrite_evidence_conflict` | Check the landing and prior verified chain. The PR file was left unchanged. |
 | `rewrite_replay_unavailable` | Check that Git supports replay and can write objects. |
 | `rewrite_conflict` | Inspect the actual conflict resolution before considering `--keep-base`. |
 | `rewrite_tree_mismatch` | Inspect changes introduced during replay. Leave unproved edits unresolved. |
