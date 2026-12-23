@@ -14,6 +14,8 @@ use serde_json::Value;
 
 #[path = "cli_workflow/active_run.rs"]
 mod active_run;
+#[path = "cli_workflow/claude_events.rs"]
+mod claude_events;
 #[path = "cli_workflow/claude_range.rs"]
 mod claude_range;
 #[path = "cli_workflow/codex_desktop.rs"]
@@ -46,6 +48,8 @@ mod reports;
 mod run_restore;
 #[path = "cli_workflow/schema_v2.rs"]
 mod schema_v2;
+#[path = "support/session_events.rs"]
+mod session_events;
 mod support;
 #[path = "cli_workflow/validate.rs"]
 mod validate;

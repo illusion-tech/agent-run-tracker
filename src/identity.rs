@@ -20,6 +20,8 @@ pub const CODEX_DESKTOP: &str = "codex_desktop_jsonl";
 pub const CLAUDE_TRANSCRIPT: &str = "claude_code_transcript";
 /// Claude Code log events exported through OpenTelemetry (OTLP).
 pub const CLAUDE_OTLP: &str = "claude_code_otlp";
+/// Events of a Claude Code cloud session, as the platform keeps them.
+pub const CLAUDE_EVENTS: &str = "claude_code_session_events";
 pub const ANTIGRAVITY: &str = "antigravity_transcript";
 /// MiniMax Code (MCode) 本地会话日志。
 pub const MCODE_SESSION: &str = "minimax_code_session_jsonl";
@@ -84,11 +86,12 @@ fn is_digest(prefix: &str, value: &str) -> bool {
 
 /// The namespace in which a source digests its anchors: its own name,
 /// unless its logs describe the upstream sessions of another source. The
-/// OTel logs of a Claude Code session share the anchor of its transcript,
-/// so the data repository can keep one session to one source
+/// OTel logs and the platform events of a Claude Code session share the
+/// anchor of its transcript, so the data repository can keep one session to
+/// one source
 /// (`docs/architecture.md` section 6.2).
 pub fn anchor_namespace(source: &str) -> &str {
-    if source == CLAUDE_OTLP {
+    if matches!(source, CLAUDE_OTLP | CLAUDE_EVENTS) {
         CLAUDE_TRANSCRIPT
     } else {
         source
@@ -314,6 +317,16 @@ pub enum ArtCliEvent {
     },
 }
 
+/// Records of the platform events of a Claude Code session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SessionEventRecord {
+    /// The usage of one model in one turn, by the ID of the `result` event
+    /// that ended the turn.
+    Turn { result: String, model: String },
+    /// A tool call, by its `tool_use` ID.
+    Tool(String),
+}
+
 /// The identity of one record in the data repository.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RecordKey {
@@ -328,6 +341,7 @@ pub enum RecordKey {
     },
     ClaudeTranscript(TranscriptRecord),
     ClaudeOtlp(OtlpRecord),
+    ClaudeEvents(SessionEventRecord),
     Antigravity {
         anchor: PublicAnchor,
         step: u64,
@@ -424,6 +438,7 @@ impl RecordKey {
             Self::CodexDesktop { .. } => CODEX_DESKTOP,
             Self::ClaudeTranscript(_) => CLAUDE_TRANSCRIPT,
             Self::ClaudeOtlp(_) => CLAUDE_OTLP,
+            Self::ClaudeEvents(_) => CLAUDE_EVENTS,
             Self::Antigravity { .. } => ANTIGRAVITY,
             Self::Mcode { .. } => MCODE_SESSION,
             Self::Zcode { .. } => ZCODE_SESSION,
@@ -447,6 +462,7 @@ impl RecordKey {
             // OpenCode 同理：fork 继承的历史与父会话才是同一条记录。
             Self::ClaudeTranscript(_)
             | Self::ClaudeOtlp(_)
+            | Self::ClaudeEvents(_)
             | Self::Mcode { .. }
             | Self::Zcode { .. }
             | Self::Opencode { .. }
@@ -474,6 +490,7 @@ impl RecordKey {
             Self::Mcode { part, .. } => *part == McodePart::Request,
             Self::Zcode { part, .. } => matches!(part, ZcodePart::Request { .. }),
             Self::Opencode { part, .. } => *part == OpencodePart::Request,
+            Self::ClaudeEvents(_) => false,
             Self::Copilot {
                 record: CopilotRecord::Call { .. },
                 ..
@@ -481,6 +498,12 @@ impl RecordKey {
             Self::Copilot { .. } => false,
             Self::ArtCli { .. } | Self::AnchorEvidence(_) => false,
         }
+    }
+
+    /// Whether the record states the usage of one model in one turn: a sum
+    /// over requests that no record names one by one.
+    pub fn names_turn(&self) -> bool {
+        matches!(self, Self::ClaudeEvents(SessionEventRecord::Turn { .. }))
     }
 
     /// The canonical `ingest_event_id`.
@@ -546,6 +569,12 @@ impl RecordKey {
                 };
                 vec![kind.into(), escape(id)]
             }
+            Self::ClaudeEvents(record) => match record {
+                SessionEventRecord::Turn { result, model } => {
+                    vec!["turn".into(), escape(result), escape(model)]
+                }
+                SessionEventRecord::Tool(id) => vec!["tool".into(), escape(id)],
+            },
             Self::Antigravity { anchor, step, part } => {
                 let mut out = vec![anchor.to_string(), "step".into(), step.to_string()];
                 match part {
@@ -719,6 +748,14 @@ impl RecordKey {
                         "req:<id> | client_req:<id> | error:<id> | error_req:<id> | tool:<id>",
                     ));
                 }
+            }),
+            CLAUDE_EVENTS => Self::ClaudeEvents(match segments.as_slice() {
+                ["turn", result, model] => SessionEventRecord::Turn {
+                    result: unescape(result)?,
+                    model: unescape(model)?,
+                },
+                ["tool", id] => SessionEventRecord::Tool(unescape(id)?),
+                _ => return Err(grammar(value, "turn:<result>:<model> | tool:<id>")),
             }),
             ANTIGRAVITY => match segments.as_slice() {
                 [anchor, "step", step] => Self::Antigravity {
@@ -1016,6 +1053,11 @@ mod tests {
             RecordKey::ClaudeOtlp(OtlpRecord::Error("c-2".into())),
             RecordKey::ClaudeOtlp(OtlpRecord::ErrorRequest("req_2".into())),
             RecordKey::ClaudeOtlp(OtlpRecord::Tool("toolu_2".into())),
+            RecordKey::ClaudeEvents(SessionEventRecord::Turn {
+                result: "result:1%".into(),
+                model: "model:1%".into(),
+            }),
+            RecordKey::ClaudeEvents(SessionEventRecord::Tool("toolu_3".into())),
             RecordKey::Antigravity {
                 anchor: anchor(),
                 step: 4,
@@ -1196,11 +1238,13 @@ mod tests {
     }
 
     #[test]
-    fn otel_logs_share_the_anchor_namespace_of_the_transcript() {
-        assert_eq!(
-            PublicAnchor::derive(CLAUDE_OTLP, "session"),
-            PublicAnchor::derive(CLAUDE_TRANSCRIPT, "session")
-        );
+    fn sources_of_one_claude_code_session_share_an_anchor_namespace() {
+        for source in [CLAUDE_OTLP, CLAUDE_EVENTS] {
+            assert_eq!(
+                PublicAnchor::derive(source, "session"),
+                PublicAnchor::derive(CLAUDE_TRANSCRIPT, "session")
+            );
+        }
         assert_ne!(
             PublicAnchor::derive(CODEX_CLI, "session"),
             PublicAnchor::derive(CODEX_DESKTOP, "session")

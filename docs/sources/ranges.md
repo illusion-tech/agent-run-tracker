@@ -9,6 +9,7 @@ declares at `art run end` when it still has pending units:
 | --- | --- |
 | [Claude Code session transcript](claude_code_transcript.md#range-import) | A request |
 | [Claude Code OTel logs](claude_code_otlp.md#ranges) | A request with the tools that name it |
+| [Claude Code session events](claude_code_session_events.md#ranges) | A turn with its tool calls |
 | [MiniMax Code](minimax_code_session_jsonl.md#range-import) | A request with the tool calls it announced |
 | [ZCode](zcode_session_store.md#ranges) | A turn |
 
@@ -59,7 +60,8 @@ to the records this import publishes.
 
 A selected unit is pending while the rules of its source keep it unpublished.
 `--finalize` states that the source has stopped growing and publishes every
-selected unit in full. Preview and import report the selected units still
+selected unit in full; Claude Code session events do not take it, because an
+open turn states no usage. Preview and import report the selected units still
 pending, with or without bounds.
 
 A pending unit stays unpublished until an import of the same file whose range

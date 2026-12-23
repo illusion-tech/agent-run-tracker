@@ -14,6 +14,7 @@ fn record_kind(kind: RecordKind) -> &'static str {
         RecordKind::Request => "request",
         RecordKind::Snapshot => "snapshot",
         RecordKind::Summary => "summary",
+        RecordKind::Turn => "turn",
     }
 }
 

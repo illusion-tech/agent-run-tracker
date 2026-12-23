@@ -37,6 +37,7 @@ Adapters, under `src/adapters/`:
 | `claude_code.rs` | Entry of the Claude Code import: recognizes a session transcript |
 | `claude_transcript.rs`, `claude_transcript/` | Claude Code session transcript; its compaction calls and coverage proofs |
 | `claude_otlp.rs` | Claude Code OTel log events (OTLP/JSON lines) |
+| `claude_events.rs` | Events of a Claude Code cloud session (`list_events` pages) |
 | `antigravity.rs` | Antigravity transcript JSONL |
 | `mcode.rs` | MiniMax Code session log |
 | `zcode.rs` | ZCode session store, read-only |
@@ -181,7 +182,7 @@ it once (`usage::Semantics::of`):
 
 | Semantics | Sources | Constraint |
 | --- | --- | --- |
-| Partition | Claude Code (transcript and OTel logs), MiniMax Code | Input is exactly uncached input plus cache reads plus cache writes, whether or not a record discloses all three. Three exact categories force the total. The total and two exact categories force the third. The known categories add up to a lower bound of the total. |
+| Partition | Claude Code (transcript, OTel logs and session events), MiniMax Code | Input is exactly uncached input plus cache reads plus cache writes, whether or not a record discloses all three. Three exact categories force the total. The total and two exact categories force the third. The known categories add up to a lower bound of the total. |
 | Subsets | Every other source, such as Codex, Antigravity and [`zcode_session_store`](sources/zcode_session_store.md) | The categories are parts of input that may overlap, so only the largest one bounds the total. |
 
 Two constraints hold for every source:
@@ -447,10 +448,10 @@ when the Runs overlap.
   in input and output respectively.
 - **`models`** groups evidence by canonical model, effective effort and record
   kind, and counts the records of that kind. Only individual requests that name
-  a model support tokens per group, and gaps still limit their precision. A
-  snapshot or summary can name a model without proving who consumed the
-  accumulated tokens, so its group has a count and null tokens. The groups need
-  not exhaust the usage of the Run.
+  a model and turn records support tokens per group, and gaps still limit their
+  precision. A snapshot or summary can name a model without proving who consumed
+  the accumulated tokens, so its group has a count and null tokens. The groups
+  need not exhaust the usage of the Run.
 
 For example, two independent Runs of 9,000 and 1,000 tokens give a work item
 total of 10,000 in either order. The details tell the two allocations apart
@@ -736,6 +737,12 @@ same for every source. What the records prove depends on the source:
   event arrived (`otel_delivery_unconfirmed`). No Run of this source is
   complete, and its observed totals may include calls outside its usage
   ([`claude_code_otlp`](sources/claude_code_otlp.md)).
+- **Claude Code session events.** The growth of the running totals of a session
+  covers the main loop, compactions and, as its documentation states, subagents.
+  Usage of a model that no request of the turn names is auxiliary and is left
+  out. Nothing proves that the file holds every event, and no subagent was
+  measured, so these Runs keep `transcript_unrecorded_calls`
+  ([`claude_code_session_events`](sources/claude_code_session_events.md)).
 - **MiniMax Code, ZCode and OpenCode.** Their logs and stores do not prove that
   they hold every request, each for reasons of its own, so their Runs keep
   `transcript_unrecorded_calls`
@@ -989,13 +996,14 @@ their ordinals, such as Codex CLI `exec resume`. The execution is then part of
 the record identity. The source names it, or the import supplies a stable
 execution ID; only its digest is published.
 
-The public anchor is `src_` followed by 32 lowercase hex digits, a digest of
-the anchor namespace of the source and the upstream ID. The namespace is the
+The public anchor is `src_` followed by 32 lowercase hex digits, a digest of the
+anchor namespace of the source and the upstream ID. The namespace is the
 source's own name, unless its grammar names that of another source whose logs
-describe the same upstream sessions: `claude_code_otlp` takes the namespace of
-`claude_code_transcript`, so both give one session the same anchor. An
-execution digest is `exe_` followed by 32 lowercase hex digits. Both are
-distinct types; a plain upstream ID cannot take their place.
+describe the same upstream sessions: `claude_code_otlp` and
+`claude_code_session_events` take the namespace of `claude_code_transcript`, so
+all three give one session the same anchor. An execution digest is `exe_`
+followed by 32 lowercase hex digits. Both are distinct types; a plain upstream
+ID cannot take their place.
 
 **One source per anchor.** All records that share a public anchor in the data
 repository are of one source. Anchor evidence counts as the source of the
@@ -1065,8 +1073,9 @@ A transcript message without a record that states `stop_reason` is a snapshot:
 even alone, its values are lower bounds and no exact values ([Claude Code
 session transcript](sources/claude_code_transcript.md)).
 
-Each projected usage row is an upstream request or a Run usage summary (section
-6.5). A summary counts toward no request count, latency or model statistics.
+Each projected usage row is an upstream request, a turn or a Run usage summary
+(section 6.5). A turn counts toward no request count or latency, and a summary
+also toward no model statistics.
 
 #### Anchor Evidence
 
@@ -1373,10 +1382,15 @@ ingesting the same records in any order and in any batches.
 
 ### 6.5 Record Kinds and Revisions
 
-The event model separates three kinds of usage record. They take the place of
+The event model separates four kinds of usage record. They take the place of
 exemptions keyed by source name:
 
 - **Request record**: one upstream request.
+- **Turn record**: the usage of one model in one turn, over a number of requests
+  that the source does not state, as in
+  [Claude Code session events](sources/claude_code_session_events.md). It is a
+  delta, so turns add up like requests, but it counts toward no request count or
+  latency.
 - **Run usage summary**: usage that an upstream source reports for a whole Run
   or Run tree, such as a Codex Desktop usage summary. Reports weigh own usage
   against tree usage as section 3.2 describes. `run_ended` carries no usage or

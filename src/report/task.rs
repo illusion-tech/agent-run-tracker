@@ -270,6 +270,7 @@ impl Text {
         if s.total_runs != 0 {
             let single = self.number(s.single_model_requests);
             let snapshots = self.number(s.cumulative_turn_snapshots);
+            let turns = self.number(s.turn_usage_records);
             let summaries = self.number(s.run_level_usage_summaries);
             if self.pretty {
                 let snapshots = self.quantity(s.cumulative_turn_snapshots, "snapshot");
@@ -280,13 +281,16 @@ impl Text {
                         "record-count",
                         single = single,
                         snapshots = snapshots,
+                        turns = self.quantity(s.turn_usage_records, "turn-record"),
                         summaries = summaries
                     ),
                 );
             } else {
                 self.row(
                     "Records",
-                    format!("single_request={single} snapshots={snapshots} run_level={summaries}"),
+                    format!(
+                        "single_request={single} snapshots={snapshots} turns={turns} run_level={summaries}"
+                    ),
                 );
             }
         }

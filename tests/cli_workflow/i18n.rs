@@ -158,13 +158,40 @@ fn protected_errors_remain_redacted() {
 }
 
 /// Subcommands added after v0.7.0, each placed after the line it follows.
-const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[(
-    "run",
-    "  end          ",
-    "  defer        推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
+const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[
+    (
+        "run",
+        "  end          ",
+        "  defer        推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
   finalize     按待收尾记录以 --finalize 重新导入各文件与区间，再结束 Run。
   deferred     列出本仓库的待收尾记录。",
-)];
+    ),
+    (
+        "ingest",
+        "  claude-code-otel  ",
+        "  claude-code-events  导入 Claude Code 云端会话（Claude 项目线程）的会话事件页（`list_events` 的返回结果，一页或多页拼成的文件）并幂等追加到对应 Run 文件。",
+    ),
+];
+
+/// The list of subcommands in `help` with its descriptions in one column, two
+/// spaces after the longest name: a longer name moves the whole column.
+fn align_subcommands(help: &str) -> String {
+    let start = help.find("Commands:\n").unwrap() + "Commands:\n".len();
+    let end = start + help[start..].find("\n\n").unwrap();
+    let rows: Vec<(&str, &str)> = help[start..end]
+        .lines()
+        .map(|line| {
+            let (name, about) = line.trim_start().split_once(' ').unwrap();
+            (name, about.trim_start())
+        })
+        .collect();
+    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap();
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|(name, about)| format!("  {name:width$}  {about}"))
+        .collect();
+    format!("{}{}{}", &help[..start], rows.join("\n"), &help[end..])
+}
 
 // Captured from v0.7.0 (aeb3a9a) with `art --json <group>`. Only the
 // executable name in Usage varies between Windows and Unix, and the
@@ -195,6 +222,7 @@ fn missing_subcommand_json_matches_v070() {
             let end = start + message[start..].find('\n').unwrap() + 1;
             message.insert_str(end, &format!("{added}\n"));
         }
+        let message = align_subcommands(&message);
         let expected = serde_json::json!({"ok":false,"kind":"validation","error":message});
         let expected = format!("{expected}\n");
         for lang in ["en", "zh-CN"] {

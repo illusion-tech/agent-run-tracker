@@ -35,6 +35,9 @@ pub enum RecordKind {
     Request,
     Snapshot,
     Summary,
+    /// The usage of one model in one turn, over an unstated number of
+    /// requests.
+    Turn,
 }
 
 // An adjustment only replaces the two output fields. Preserve every
@@ -416,11 +419,13 @@ impl TelemetryDb {
                 let tree = scope == "run_tree";
                 // A request need not name a message. Preserve transcript attempts
                 // and OTel subagent requests that have their own record identity.
-                let names_request = request_id
+                let key = request_id
                     .split_once(':')
-                    .and_then(|(_, id)| crate::identity::RecordKey::decode(id).ok())
-                    .is_some_and(|key| key.names_request());
-                let kind = if desktop || (tree && native_message_id.is_none() && !names_request) {
+                    .and_then(|(_, id)| crate::identity::RecordKey::decode(id).ok());
+                let names_request = key.as_ref().is_some_and(|key| key.names_request());
+                let kind = if key.is_some_and(|key| key.names_turn()) {
+                    RecordKind::Turn
+                } else if desktop || (tree && native_message_id.is_none() && !names_request) {
                     RecordKind::Summary
                 } else if metric_mode == "cumulative_snapshot" {
                     RecordKind::Snapshot

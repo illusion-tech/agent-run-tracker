@@ -10,6 +10,7 @@ section 6](../architecture.md#6-identity-and-write-model-schema-v3). The
 | `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or the count of nonblank records when the file has none; copies of one response, by `response_id`, are one record at its first position | Anchor, five token fields |
 | `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; compaction calls by `requestId`, else by the UUID of `sent`; tools by `tool_use` ID | None (delta records) |
 | `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`, else by `client_request_id`; failed requests by `client_request_id`, else by `request_id`; tools by `tool_use_id` | None (delta records) |
+| `claude_code_session_events` | `session_id`, digest in the namespace of `claude_code_transcript` | Usage of a turn by the `uuid` of its `result` and the model; tools by `tool_use` ID | None (delta records) |
 | `antigravity_transcript` | Conversation ID | Native `step_index` | None (delta records) |
 | `minimax_code_session_jsonl` | None published; the session ID in `manifest.json` only checks `--source-anchor` | Requests by `responseId`; tools by `toolCallId`; child calls by `child_tool_call_id`, else by the parent call ID and index | None (delta records) |
 | `zcode_session_store` | `session.id`, named by `--source-anchor` | Requests by `logical_request_id` and `attempt_index`; tools by `tool_call_id` | None (delta records) |

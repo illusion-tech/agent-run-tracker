@@ -168,7 +168,7 @@ fn one_run_level_reading_never_turns_into_one_request_or_a_latency() {
     assert!(c.contains("total=unknown input=0 output=unknown"));
     assert!(c.contains("input_tokens=0 output_tokens=6"));
     assert!(c.contains("count=unknown per_request_latency=unknown"));
-    assert!(c.contains("single_request=0 snapshots=0 run_level=1"));
+    assert!(c.contains("single_request=0 snapshots=0 turns=0 run_level=1"));
     assert!(c.contains("total_ms=unknown observed_ms=1602"));
     assert!(c.contains("total_usd=unknown observed_usd=0"));
     assert!(c.contains("No per-request records"));

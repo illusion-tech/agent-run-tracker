@@ -76,7 +76,8 @@ pub struct ModelEvidence {
     pub effort: Option<String>,
     pub kind: RecordKind,
     pub records: usize,
-    /// Only individual requests naming a model support this breakdown.
+    /// Only records of one model support this breakdown: individual requests,
+    /// and the usage of a turn by model.
     pub tokens: Option<TokenEvidence>,
     #[serde(flatten)]
     pub cost: CostEvidence,
@@ -129,7 +130,7 @@ impl ModelKey {
     }
 
     pub fn attributable(&self) -> bool {
-        self.kind == RecordKind::Request && self.model_id.is_some()
+        matches!(self.kind, RecordKind::Request | RecordKind::Turn) && self.model_id.is_some()
     }
 }
 

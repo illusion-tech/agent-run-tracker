@@ -17,7 +17,7 @@ use crate::adapters::codex::{
 };
 use crate::identity::{
     ArtCliEvent, Claim, CopilotRecord, DesktopRecord, McodePart, OpencodePart, OtlpRecord,
-    PublicAnchor, RecordKey, TranscriptRecord, ZcodePart, retired_source,
+    PublicAnchor, RecordKey, SessionEventRecord, TranscriptRecord, ZcodePart, retired_source,
 };
 use crate::redaction::check_public_redaction;
 use crate::schema::{
@@ -380,6 +380,10 @@ fn native_binding(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<
             | OtlpRecord::ErrorRequest(id)
             | OtlpRecord::Tool(id),
         ) => native == Some(id.as_str()) && message_id.is_none(),
+        // A turn is named by the event that ended it.
+        RecordKey::ClaudeEvents(
+            SessionEventRecord::Turn { result: id, .. } | SessionEventRecord::Tool(id),
+        ) => native == Some(id.as_str()) && message_id.is_none(),
         // MCode：请求由上游 responseId 锚定，工具与带 ID 的子调用由自己的调用 ID 锚定。
         // 承载记录的消息 ID 不参与身份，因此不发布 native_message_id。
         RecordKey::Mcode { native_id, part } => match part {
@@ -488,6 +492,14 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             matches!(payload, EventPayload::ToolCallCompleted { .. })
         }
         RecordKey::ClaudeOtlp(_) => matches!(payload, EventPayload::RequestCompleted { .. }),
+        // A turn record states the usage of the model its identity names.
+        RecordKey::ClaudeEvents(SessionEventRecord::Turn { model, .. }) => {
+            matches!(payload, EventPayload::RequestCompleted { raw_model_id, provenance, .. }
+                if raw_model_id == model && provenance.metric_mode == MetricMode::Delta)
+        }
+        RecordKey::ClaudeEvents(SessionEventRecord::Tool(_)) => {
+            matches!(payload, EventPayload::ToolCallCompleted { .. })
+        }
         RecordKey::CodexCli { .. } | RecordKey::Antigravity { .. } => matches!(
             payload,
             EventPayload::RequestCompleted { .. } | EventPayload::ToolCallCompleted { .. }

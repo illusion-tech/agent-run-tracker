@@ -37,7 +37,7 @@ Token 数        总量 未知
 
 活动 ──────── 1 次 Run 未关联提交
 请求            总数 未知  ·  单次请求延迟未知
-记录            429 条单次请求  ·  0 份快照  ·  0 条运行级记录
+记录            429 条单次请求  ·  0 份快照  ·  0 条整轮用量  ·  0 条运行级记录
 估算费用        合计 未知 USD  ·  已观测 35.4727098 USD
 费用口径        pricelist_recomputed  ·  2026-12-22
 价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-22  ·  注册表 0.10.0
@@ -185,6 +185,7 @@ art init --data-repo /path/to/agent-runs --repo widget
 | --- | --- | --- |
 | Claude Code | 会话记录 | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
 | Claude Code | OpenTelemetry 日志，与会话记录二选一 | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
+| Claude Code 云端会话，例如 Claude 项目线程 | 会话事件，在会话内读取 | [`art ingest claude-code-events`](docs/sources/claude_code_session_events.md) |
 | Codex CLI | 事件日志 | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
 | Codex Desktop | 会话日志 | [`art ingest codex`](docs/sources/codex_desktop_jsonl.md) |
 | GitHub Copilot CLI、App | OpenTelemetry 文件，需在会话开始前启用 | [`art ingest copilot-otel`](docs/sources/copilot_otel.md) |

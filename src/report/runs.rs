@@ -162,6 +162,7 @@ impl Text {
                 RecordKind::Request => "request",
                 RecordKind::Snapshot => "snapshot",
                 RecordKind::Summary => "summary",
+                RecordKind::Turn => "turn",
             };
             if self.pretty {
                 self.row(

@@ -34,6 +34,7 @@ how to select this Run in it, and which commands to use.
 | `codex` | [Codex Desktop native session JSONL](sources/codex_desktop_jsonl.md) |
 | `claude-code` | [Claude Code session transcript](sources/claude_code_transcript.md) |
 | `claude-code-otel` | [Claude Code OTel logs](sources/claude_code_otlp.md) |
+| `claude-code-events` | [Claude Code session events](sources/claude_code_session_events.md), for a cloud session such as a Claude project thread |
 | `copilot-otel` | [GitHub Copilot OTel logs](sources/copilot_otel.md) |
 | `copilot-session` | [GitHub Copilot session journal](sources/copilot_session_journal.md) |
 | `antigravity` | [Antigravity transcript JSONL](sources/antigravity_transcript.md) |
@@ -89,7 +90,7 @@ Set `$status` to the actual outcome: `succeeded`, `failed`, `cancelled`,
 | Situation | Arguments after `art --json run end --status "$status"` |
 | --- | --- |
 | Coverage is confirmed | `--completeness complete` |
-| Only the request that ran the import is still pending | `--completeness partial --gap-reason uncollected_tail` |
+| Only the request that ran the import, or the open turn of a cloud session, is still pending | `--completeness partial --gap-reason uncollected_tail` |
 | Any other request or tool is still pending | `--completeness partial --gap-reason missing_response_records` |
 | No reader supports the export | `--completeness partial --gap-reason unsupported_harness_adapter` |
 | Another known gap | `--completeness partial` with a specific code, such as `missing_usage` or `uncertain_run_boundary` |
@@ -101,9 +102,9 @@ the Run and any real commit links.
 
 ### Pending records of a Claude Code Run
 
-A Run that imports its own session always leaves one request in flight: the one
-that runs the import. ART compares the end with the imports recorded in the same
-worktree:
+A Run that imports its own session always leaves something in flight: the
+request that runs the import or, in a cloud session, the whole open turn. ART
+compares the end with the imports recorded in the same worktree:
 
 - It refuses `complete` while a recorded import still reports pending records.
 - It accepts `uncollected_tail` only if something is pending, every imported

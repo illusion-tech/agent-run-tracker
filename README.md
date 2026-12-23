@@ -45,7 +45,7 @@ RUNS ──────── 2/2 shown   ·   warnings 2/2 shown
 
 ACTIVITY ──────── 1 run without commits
 Requests        unknown total  ·  per-request latency unknown
-Records         429 single-request  ·  0 snapshots  ·  0 run-level
+Records         429 single-request  ·  0 snapshots  ·  0 turn records  ·  0 run-level
 Estimated cost  unknown USD total  ·  35.4727098 USD observed
 Cost basis      pricelist_recomputed  ·  2026-12-22
 Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-22  ·  registry 0.10.0
@@ -235,6 +235,7 @@ itself.
 | --- | --- | --- |
 | Claude Code | Session transcript | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
 | Claude Code | OpenTelemetry logs, instead of the transcript | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
+| Claude Code in the cloud, such as a Claude project thread | Session events, read in the session | [`art ingest claude-code-events`](docs/sources/claude_code_session_events.md) |
 | Codex CLI | Event log | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
 | Codex Desktop | Session log | [`art ingest codex`](docs/sources/codex_desktop_jsonl.md) |
 | GitHub Copilot CLI and App | OpenTelemetry file, enabled before the session starts | [`art ingest copilot-otel`](docs/sources/copilot_otel.md) |

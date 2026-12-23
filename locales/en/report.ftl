@@ -134,6 +134,10 @@ qty-request = { $n } { $form ->
     [one] request
    *[other] requests
     }
+qty-turn-record = { $n } { $form ->
+    [one] turn record
+   *[other] turn records
+    }
 qty-summary = { $n } { $form ->
     [one] summary
    *[other] summaries
@@ -154,7 +158,7 @@ no-rounds = ! { $pr }  ·  { $task }  ·  rounds unknown
 shared-usage = { $n }  ·  whole per task, once globally
 observed = { $i } input tokens  ·  { $o } output tokens
 warnings-shown = { $shown }   ·   warnings { $notice }
-record-count = { $single } single-request  ·  { $snapshots }  ·  { $summaries } run-level
+record-count = { $single } single-request  ·  { $snapshots }  ·  { $turns }  ·  { $summaries } run-level
 api-duration = { $exact } ms total  ·  { $observed } ms observed
 cost-estimate = { $exact } USD total  ·  { $observed } USD observed
 cache-tokens = cache read { $read } / write { $write }, reasoning { $reasoning }

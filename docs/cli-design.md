@@ -506,7 +506,7 @@ bypass a check.
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
-| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
+| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
 | [`copilot`](#copilot-sources) | `watch`, `install-hooks` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
 | [`report`](#reporting--diagnostics-art-report) | `task`, `runs`, `links`, `breakdown`, `compare`, `summary`, `doctor` |
@@ -830,8 +830,9 @@ end with exit code `2` in these cases, checked in this order:
 | `uncollected_tail_nothing_pending` | No file or range was left with something pending. |
 | `uncollected_tail_not_tail` | In some file or range, something pending is not the tail of its file. Declare `missing_response_records` instead. |
 
-Only the Claude Code transcript reader can report a tail, and the last import
-of each file and range counts. `run_ended` records the reason as
+Only the readers of the Claude Code transcript and of the Claude Code session
+events can report a tail, and the last import of each file and range counts. For
+session events, the tail is the open turn. `run_ended` records the reason as
 `missing_response_records,uncollected_tail`. ART adds the first reason when it
 is not declared, so a release that does not know the tail still reads the Run
 as missing usage.
@@ -1140,14 +1141,16 @@ reads, what its bounds select, and what preview and import report.
 | `codex` | [Codex Desktop](sources/codex_desktop_jsonl.md) | `--from-ordinal <N>`, `--to-ordinal <M>` |
 | `claude-code` | [Claude Code session transcript](sources/claude_code_transcript.md) | `--since-ms <MS>`, `--until-ms <MS>` |
 | `claude-code-otel` | [Claude Code OTel logs](sources/claude_code_otlp.md) | `--since-ms <MS>`, `--until-ms <MS>` |
+| `claude-code-events` | [Claude Code session events](sources/claude_code_session_events.md), as `list_events` returns them for a cloud session | `--since-ms <MS>`, `--until-ms <MS>`; no `--finalize` |
 | `antigravity` | [Antigravity transcript](sources/antigravity_transcript.md) | `--from-step <N>`, `--to-step <M>`, `--since-ms <MS>`, `--until-ms <MS>` |
 | `mcode` | [MiniMax Code session log](sources/minimax_code_session_jsonl.md) | `--since-ms <MS>`, `--until-ms <MS>` |
 | `zcode` | Usage tables of a [ZCode session store](sources/zcode_session_store.md) | `--since-ms <MS>`, `--until-ms <MS>`; `--source-anchor` names the session and is required |
 | `opencode` | Sessions, messages and parts of an [OpenCode session store](sources/opencode_session_store.md) | `--from-seq <N>`, `--to-seq <M>`; `--source-anchor` names the session and is required |
 
 All of them take `--file <PATH>`, `--run <RUN_ID>`, `--year-month <YYYY-MM>`,
-`--producer-id <ID>`, `--source-anchor <ID>` and `--finalize`. The
-[Copilot commands](#copilot-sources) take other options.
+`--producer-id <ID>`, `--source-anchor <ID>` and, unless the table says
+otherwise, `--finalize`. The [Copilot commands](#copilot-sources) take other
+options.
 
 `art ingest inspect <adapter> --file <PATH>` previews an import, where
 `<adapter>` is the name of the import command. It checks the parsed events for
@@ -1163,10 +1166,10 @@ baseline and pending-tool rules of its logs.
 **Bounds.** Bounds are inclusive and select whole units, as
 [Range import](sources/ranges.md) states. `--since-ms` and `--until-ms` are
 Unix milliseconds. They select a request in the transcript, the OTel logs and
-MiniMax Code, a turn in ZCode, and a request group by
-`PLANNER_RESPONSE.created_at_ms` in Antigravity. Every command rejects the
-bounds of other sources. The transcript and the OTel logs reject `--since-ms`
-after `--until-ms` (`inverted_range`).
+MiniMax Code, a turn in ZCode and the Claude Code session events, and a request
+group by `PLANNER_RESPONSE.created_at_ms` in Antigravity. Every command rejects
+the bounds of other sources. The Claude Code commands reject `--since-ms` after
+`--until-ms` (`inverted_range`).
 
 **Claude Code transcript.** Preview and import report `pending_requests`,
 `pending_tools` and `pending_tail_only`. The last is `true` when everything
@@ -1176,6 +1179,12 @@ as the request that runs the import in its own session. An import also writes a
 session of the file and counts it in `events_written`. The same import of
 content that it already proved writes none. The preview writes nothing and
 counts no proof in `events`.
+
+**Claude Code session events.** Preview and import report the same pending
+fields, where the open turn of the session is the tail, and four more:
+`turn_starts_ms`, the starts of the ended turns of the file;
+`unreconciled_turns`; `unmatched_turns`; and `auxiliary_totals`. The
+[page of the source](sources/claude_code_session_events.md#usage) defines them.
 
 #### Rules of every import
 
@@ -1225,12 +1234,12 @@ counts no proof in `events`.
 
 #### Pending records
 
-A Claude Code import (`claude-code` or `claude-code-otel`) into a Run that has
-not ended records what it left pending. `art run end` and `art run defer` read
-these records. ART keeps them per reader, file and range in
-`<git-dir>/art/pending/<RUN_ID>.json`, in the Git directory of the worktree
-that ran the import. A later import of the same file and range replaces the
-earlier record.
+A Claude Code import (`claude-code`, `claude-code-otel` or `claude-code-events`)
+into a Run that has not ended records what it left pending. `art run end` and
+`art run defer` read these records. ART keeps them per reader, file and range in
+`<git-dir>/art/pending/<RUN_ID>.json`, in the Git directory of the worktree that
+ran the import. A later import of the same file and range replaces the earlier
+record.
 
 - An import into an ended Run, or outside a Git working tree, records nothing.
 - Each record keeps the producer and `--source-anchor` of the import, so that
@@ -1319,6 +1328,7 @@ file, source options and bounds for an authorized import.
 | Codex Desktop | `first_ordinal`, `last_ordinal` of the selected complete log records | Session metadata `payload.cli_version` |
 | Claude Code transcript | `first_request_at_ms`, `last_request_at_ms` from the attempt or earliest message record, and from `sent` for compactions | `version` on the records of the selected requests |
 | Claude Code OTLP | Request bounds from `api_request` event timestamps | `app.version` of the selected events |
+| Claude Code session events | `first_turn_at_ms`, `last_turn_at_ms` from published turns | `claude_code_version` of the `init` events of the selected turns |
 | MiniMax Code | Request bounds from `message.timestamp` | None |
 | Antigravity | `first_step`, `last_step` and request bounds from published planner responses | None |
 | ZCode | `first_turn_at_ms`, `last_turn_at_ms` from published units | `session.version` |
@@ -1813,7 +1823,8 @@ Run.
   `shared_runs` counts these Runs, and each entry of `runs` includes `task_ids`
   and `shared`.
 - Unknown token totals are `null` in JSON and `unknown` in text.
-- Keep request records, cumulative snapshots and Run summaries apart. Check
+- Keep request records, turn records, cumulative snapshots and Run summaries
+  apart. `turn_usage_records` counts the usage of one model in one turn. Check
   `request_count_known` and `request_latency_known` before you use counts or
   latencies.
 - The API time of a Run is an aggregate in milliseconds. Tool attempts, logical
@@ -1827,8 +1838,8 @@ Run.
 - `total_tasks` counts distinct nonempty work items across Run links and synced
   PRs.
 - `total_requests` sums the records in `model_effort_requests`. These can
-  include snapshots, so the displayed count of model records alone cannot
-  establish the actual request count.
+  include snapshots and turn records, so the displayed count of model records
+  alone cannot establish the actual request count.
 
 **Doctor** counts items, which can overlap on one Run, and shows up to two
 examples per category. Check every array even on success. In the Compact format,
@@ -1958,9 +1969,9 @@ dimensions.
   of reported wall times. A missing outcome keeps a null key and leaves its
   tokens unattributed.
 - Model groups count direct records by canonical model, effective effort and
-  kind. Only requests that name a model support assignment; the labels of
-  snapshots and summaries carry no token claim. Two snapshots of 9,000 and
-  1,000 can give an exact 90%/10% split by role and leave all 10,000
+  kind. Only requests that name a model and turn records support assignment; the
+  labels of snapshots and summaries carry no token claim. Two snapshots of 9,000
+  and 1,000 can give an exact 90%/10% split by role and leave all 10,000
   unattributed by model. ART never allocates Run wall time to models.
 - Deltas of independent subagent requests count toward the work item and can
   prove `observed_unattributed_tokens` (`tree_scope`). A tree summary that may
@@ -2097,9 +2108,9 @@ To select requests, query `report links` with the full `--run` ID and copy
 complete `reference` values. Only that view returns the candidate records and
 expands selected references; its subtotal still covers the entire work item. A
 null reference with a reason marks an ineligible record. ART requires an
-individually named direct delta request with an exact token total. Cumulative
-snapshots, summaries and tree records cannot be split, even when an adjacent
-difference is known.
+individually named direct delta request with an exact token total. Turn records,
+cumulative snapshots, summaries and tree records cannot be split, even when an
+adjacent difference is known.
 
 **Reading the result.** A breakdown omits `linked` when the work item has no
 link record. Otherwise it holds `repair`, `retry`, `both` (the intersection) and
@@ -2345,8 +2356,8 @@ and list their original work items.
   values and `tokens.observed` lower bounds. The latter is absent if identical.
   Pretty marks a lower bound with `≥` and Compact with an `observed_` prefix.
   Missing values stay unknown.
-- Model groups distinguish requests from snapshots and summaries. A model name
-  on a snapshot alone cannot establish the token use of that model.
+- Model groups distinguish requests from turn records, snapshots and summaries.
+  A model name on a snapshot alone cannot establish the token use of that model.
 - `tree_records` includes individual subagent requests and summaries that may
   overlap descendants.
 
