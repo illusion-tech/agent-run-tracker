@@ -5,7 +5,9 @@
 //!   之间的文字一律跳过。有共同事件的两页才算相连，只有相连的页能证明两条 `result` 相邻。
 //! - 单元是一轮对话：从 `init` 到本轮 `result` 为止。没有 `result` 的一轮未结束，从不发布。
 //! - 用量取 `result.modelUsage`（会话累计值）相邻两次的差值，每轮每个模型一条记录；差值不能
-//!   证明全属本轮时，只记该轮自己的 `result.usage`。一轮的记录只取决于上游事件，与文件里还有
+//!   证明全属本轮时，只记该轮自己的 `result.usage`。压缩和子代理使差值超过 `result.usage` 时，
+//!   差值可能混入同一模型的辅助调用，因此只作为上游原值写进 `raw_usage`，已证明的
+//!   `result.usage` 写进 `observed_usage`，作为下限。一轮的记录只取决于上游事件，与文件里还有
 //!   哪些页无关。
 //! - 只读编号、时间、模型、计数、工具名和工具成败；事件里的对话内容从不进入记录或错误消息。
 
@@ -19,6 +21,7 @@ use crate::identity::{CLAUDE_EVENTS, PublicAnchor, RecordKey, SessionEventRecord
 use crate::schema::{
     Completeness, CostBasis, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope, EventPayload,
     MetricMode, MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
+    UNSEPARATED_TURN_USAGE,
 };
 
 pub const SOURCE_NAME: &str = CLAUDE_EVENTS;
@@ -899,8 +902,12 @@ fn split(events: &[Event]) -> Split<'_> {
 /// What one turn publishes for one model.
 struct Reading {
     model: String,
-    /// `None` when the turn states no usage.
+    /// The usage that is proven to be an agent's in this turn. `None` when
+    /// there is none.
     total: Option<Total>,
+    /// The growth of the running totals, when it holds more than `total` and
+    /// that can include calls of no agent. `total` is then a lower bound.
+    unseparated: Option<Total>,
     gap: Option<&'static str>,
 }
 
@@ -923,9 +930,12 @@ fn session_stretches(
     Ok((session, stretches))
 }
 
-/// The turns of one session that ran in the time of `filter`, whether or not
-/// an import accepts them. A turn is one of a Run when it ends after the Run
-/// started and starts before the Run ended.
+/// The turns of one session that belong to the Run which ran in the time of
+/// `filter`, whether or not an import accepts them. A turn belongs to the Run
+/// that was active when it began, or else to the first one that started in it.
+/// So the turns are those that ended after the Run started and began before it
+/// ended, without those that had begun when the Run before it in the session
+/// ended, at `previous_ended_ms`.
 ///
 /// Only the newest pages that connect are read: nothing tells which turns lie
 /// between them and any other page.
@@ -936,6 +946,7 @@ pub fn turns(
     source_anchor: Option<&str>,
     raw: &str,
     filter: &EventsFilter,
+    previous_ended_ms: Option<i64>,
 ) -> Result<Turns, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
     let (_, mut stretches) = session_stretches(raw, source_anchor)?;
@@ -943,9 +954,16 @@ pub fn turns(
         return Ok(Turns::default());
     };
     let split = split(&stretch.events);
+    let of_previous = |began: i64| previous_ended_ms.is_some_and(|ended| began <= ended);
+    // Every turn after one of the Run before is here.
+    let mut meets_previous = false;
     let mut turns = Vec::new();
     let mut since_ms = None;
     for turn in &split.ended {
+        if of_previous(turn.started_at_ms) {
+            meets_previous = true;
+            continue;
+        }
         let ran = filter.since_ms.is_none_or(|since| turn.ended_at_ms > since)
             && filter
                 .until_ms
@@ -966,26 +984,36 @@ pub fn turns(
                 .map(|error| code_of(&error).to_owned()),
         });
     }
-    if let Some((window, after)) = split.open
-        && filter
+    if let Some((window, after)) = split.open {
+        if window.began_ms.is_some_and(of_previous) {
+            meets_previous = true;
+        } else if filter
             .until_ms
             .is_none_or(|until| window.began_ms.is_none_or(|began| began <= until))
-    {
-        since_ms = since_ms.or(after);
-        turns.push(TurnSpan {
-            started_at_ms: None,
-            ended_at_ms: None,
-            refusal: after.is_none().then(|| code_of(NO_BASELINE).to_owned()),
-        });
+        {
+            since_ms = since_ms.or(after);
+            let refusal = if after.is_none() {
+                Some(NO_BASELINE)
+            } else {
+                window.began_ms.is_none().then_some(NO_INIT)
+            };
+            turns.push(TurnSpan {
+                started_at_ms: None,
+                ended_at_ms: None,
+                refusal: refusal.map(|error| code_of(error).to_owned()),
+            });
+        }
     }
     // Every turn after a result is here, so no older one can be missing once a
     // result lies before the range.
-    let reaches_back = filter.since_ms.is_some_and(|since| {
-        let mut events = stretch.events.iter();
-        events.any(|event| matches!(event.kind, Kind::End(_)) && event.at_ms <= since)
-    }) && turns
-        .first()
-        .is_none_or(|first| first.refusal.as_deref() != Some(code_of(NO_BASELINE)));
+    let reaches_back = (meets_previous
+        || filter.since_ms.is_some_and(|since| {
+            let mut events = stretch.events.iter();
+            events.any(|event| matches!(event.kind, Kind::End(_)) && event.at_ms <= since)
+        }))
+        && turns
+            .first()
+            .is_none_or(|first| first.refusal.as_deref() != Some(code_of(NO_BASELINE)));
     Ok(Turns {
         since_ms,
         until_ms: turns
@@ -1243,6 +1271,7 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
         vec![Reading {
             model: single(),
             total: None,
+            unseparated: None,
             gap: Some("missing_usage"),
         }]
     };
@@ -1276,7 +1305,9 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
     // A compaction and a subagent add usage that the turn's own leaves out.
     // Any other excess can belong to a turn that the file does not hold.
     let explained = turn.compacted || turn.subagent_replies || end.spawned > 0;
-    if less || (main_total != end.own.counts && !explained) {
+    let exact = main_total == end.own.counts;
+    // Nothing tells which of several models the turn's own usage is of.
+    if less || (!exact && (!explained || main.len() > 1)) {
         diagnostics.unreconciled_turns += 1;
         return Ok(own_usage(end, single()));
     }
@@ -1285,11 +1316,22 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
         if total.is_zero() {
             continue;
         }
-        if main.contains(model.as_str()) || turn.subagents.contains(model.as_str()) {
+        let in_main = main.contains(model.as_str());
+        if in_main && exact {
             out.push(Reading {
                 model,
                 total: Some(total),
+                unseparated: None,
                 gap: None,
+            });
+        } else if in_main || turn.subagents.contains(model.as_str()) {
+            // The engine can call the same model for auxiliary work, and the
+            // totals do not tell it from a compaction or a subagent.
+            out.push(Reading {
+                model,
+                total: Some(end.own).filter(|own| in_main && !own.is_zero()),
+                unseparated: Some(total),
+                gap: Some(UNSEPARATED_TURN_USAGE),
             });
         } else {
             diagnostics.auxiliary_totals += 1;
@@ -1304,6 +1346,7 @@ fn own_usage(end: &TurnEnd, model: String) -> Vec<Reading> {
     vec![Reading {
         model,
         total: (!end.own.is_zero()).then_some(end.own),
+        unseparated: None,
         gap: Some("unreconciled_turn"),
     }]
 }
@@ -1351,31 +1394,42 @@ impl Context<'_> {
             result: end.uuid.clone(),
             model: reading.model.clone(),
         });
-        let usage = reading
-            .total
-            .map(|total| {
-                let [input, cache_read, cache_write, output] = total.counts;
-                NormalizedUsage {
-                    input_tokens: None,
-                    uncached_input_tokens: Some(input),
-                    cache_read_input_tokens: Some(cache_read),
-                    cache_write_input_tokens: Some(cache_write),
-                    output_tokens: Some(output),
-                    reasoning_output_tokens: total.thinking,
-                }
-            })
-            .unwrap_or_default();
-        let raw_usage = reading.total.map(|total| {
+        let proven = reading.total.map(|total| {
             let [input, cache_read, cache_write, output] = total.counts;
-            Box::new(serde_json::json!({
+            NormalizedUsage {
+                input_tokens: None,
+                uncached_input_tokens: Some(input),
+                cache_read_input_tokens: Some(cache_read),
+                cache_write_input_tokens: Some(cache_write),
+                output_tokens: Some(output),
+                reasoning_output_tokens: total.thinking,
+            }
+        });
+        let mut raw_usage = reading.unseparated.or(reading.total).map(|total| {
+            let [input, cache_read, cache_write, output] = total.counts;
+            serde_json::json!({
                 "input_tokens": input,
                 "cache_read_input_tokens": cache_read,
                 "cache_creation_input_tokens": cache_write,
                 "output_tokens": output,
                 "thinking_tokens": total.thinking,
-            }))
+            })
         });
-        let cost_usd = reading.total.and_then(|total| total.cost_usd);
+        // What the totals grew by is neither the usage nor the cost of the
+        // record, only what upstream states.
+        let (usage, observed_usage, cost_usd) = match reading.unseparated {
+            Some(grown) => {
+                if let Some(raw) = &mut raw_usage {
+                    raw["cost_usd"] = grown.cost_usd.into();
+                }
+                (NormalizedUsage::default(), proven.map(Box::new), None)
+            }
+            None => (
+                proven.unwrap_or_default(),
+                None,
+                reading.total.and_then(|total| total.cost_usd),
+            ),
+        };
         EventEnvelope {
             schema_version: EVENT_SCHEMA_VERSION,
             ingest_event_id: key.encode(),
@@ -1394,8 +1448,8 @@ impl Context<'_> {
                 run_duration_ms: None,
                 run_api_duration_ms: None,
                 usage,
-                observed_usage: None,
-                raw_usage,
+                observed_usage,
+                raw_usage: raw_usage.map(Box::new),
                 cost_basis: cost_usd.map(|_| CostBasis::SdkEstimated),
                 cost_usd,
                 counter_stream: None,

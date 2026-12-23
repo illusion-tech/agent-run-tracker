@@ -780,6 +780,8 @@ enum IngestCommand {
         finalize: bool,
         #[arg(long, default_value_t = false, conflicts_with = "located_stdin")]
         turns: bool,
+        #[arg(long, requires = "turns")]
+        previous_ended_ms: Option<i64>,
     },
 }
 
@@ -2617,17 +2619,19 @@ fn print_event_diagnostics(lang: Lang, diag: &claude_events::Diagnostics) {
     lang.field("auxiliary-totals", 18, diag.auxiliary_totals);
 }
 
-/// List the turns of a session-event file that ran in a time range, for the
-/// bounds of an import and the page to read next.
+/// List the turns of a session-event file that belong to the Run of a time
+/// range, for the bounds of an import and the page to read next.
 fn list_turns(
     file: &Path,
     source_anchor: Option<&str>,
     filter: &claude_events::EventsFilter,
+    previous_ended_ms: Option<i64>,
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     let raw =
         fs::read_to_string(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
-    let listed = claude_events::turns(source_anchor, &raw, filter).map_err(CliError::Validation)?;
+    let listed = claude_events::turns(source_anchor, &raw, filter, previous_ended_ms)
+        .map_err(CliError::Validation)?;
     if cli.json {
         #[derive(serde::Serialize)]
         struct Listing {
@@ -4732,6 +4736,7 @@ fn handle_ingest(
             until_ms,
             finalize,
             turns,
+            previous_ended_ms,
         } => {
             validate_run_id(&run).map_err(|err| {
                 if located.located_stdin {
@@ -4838,6 +4843,7 @@ fn handle_ingest(
                     file.as_deref().unwrap_or_else(|| Path::new("")),
                     source_anchor.as_deref(),
                     &claude_events::EventsFilter { since_ms, until_ms },
+                    previous_ended_ms,
                     cli,
                 );
             }

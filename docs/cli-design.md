@@ -1188,11 +1188,13 @@ fields, where the open turn of the session is the tail, and four more:
 The preview takes `--turns`, which lists turns instead of parsing them:
 
 ```sh
-art --json ingest inspect claude-code-events --file "$events" --turns --since-ms "$run_started_at" --until-ms "$run_ended_at"
+art --json ingest inspect claude-code-events --file "$events" --turns --since-ms "$run_started_at" --until-ms "$run_ended_at" --previous-ended-ms "$previous_run_ended_at"
 ```
 
-Here the bounds are the time in which the turns ran, and both are optional. The
-result holds `turns`, each with `started_at_ms`, `ended_at_ms` (null while the
+Here the bounds are the start and the end of a Run, and both are optional.
+`--previous-ended-ms` is the end of the Run before it in the same session: a
+turn that had begun by then belongs to that Run and is not listed. Only
+`--turns` takes it. The result holds `turns`, each with `started_at_ms`, `ended_at_ms` (null while the
 turn is open) and `refusal`; the bounds `since_ms` and `until_ms` for an import
 of these turns; and `read_before_id`, the cursor of the page to read next, null
 when the file holds them all ([Ranges](sources/claude_code_session_events.md#ranges)).
@@ -1882,7 +1884,9 @@ the `Doctor` row holds `items` and the counts in the third column:
   every reason of its effective coverage is
   [`codex_compaction_unverified`](sources/codex_cli_jsonl.md#context-compaction),
   `transcript_unrecorded_calls`,
-  `otel_delivery_unconfirmed` or `uncollected_tail`, with the
+  `otel_delivery_unconfirmed`,
+  [`unseparated_turn_usage`](sources/claude_code_session_events.md#usage) or
+  `uncollected_tail`, with the
   `missing_response_records` that `uncollected_tail` qualifies. A Run ended as
   `unknown`, or as `partial` without a reason, stays among the gaps. Reasons
   are read as recorded, also those of a [restored Run](#restore-a-run). The

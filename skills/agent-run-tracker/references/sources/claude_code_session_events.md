@@ -24,13 +24,19 @@ If the session has no such tool, there is no reader: end the Run with
    pages may overlap. If the whole session is still that short, import it in a
    later turn.
 3. List the turns of this Run. `$run_started_at` is its `started_at_ms` from
-   `art --json run status`. For a Run that has ended, add
-   `--until-ms "$run_ended_at"` with the `ended_at_ms` that `art run end`
-   printed.
+   `art --json run status`.
 
    ```sh
    art --json ingest inspect claude-code-events --file "$events" --turns --since-ms "$run_started_at"
    ```
+
+   - For a Run that has ended, add `--until-ms "$run_ended_at"` with the
+     `ended_at_ms` that `art run end` printed.
+   - If this session had a Run before this one, add
+     `--previous-ended-ms "$previous_ended_at"` with the `ended_at_ms` of that
+     Run, which `art --json report runs "$task" --run "$previous_run"` shows as
+     well. The turn in which it ended is its own, whichever Run you import first.
+     Never use the end of a Run of another session.
 
 4. If `read_before_id` is not null, call `list_events` again with it as
    `before_id`, and repeat from step 2 with all pages. Take this value and not
@@ -73,8 +79,17 @@ art --json ingest claude-code-events --file "$events" --since-ms "$start"
 - `turn_usage_conflict`: an earlier import had fewer events of a turn. What it
   recorded stays. Do not delete records to import the turn again.
 
-A turn belongs to one Run. Do not start a second Run in a turn in which another
-Run was active: its import fails with `record_owned_by_other_run`.
+A turn belongs to the Run that was active when it began, or else to the first
+Run that started in it. When one Run ends and the next one starts in one turn,
+the whole turn is the first one's. Prefer to start the next Run in a new turn,
+so that each has its own usage.
+
+- `record_owned_by_other_run`: the range holds a turn of another Run. List the
+  turns again with `--previous-ended-ms`.
+- The listing has no turn and `read_before_id` is null: every turn of this Run so
+  far is that of another Run. If the Run ends before it has a turn of its own,
+  import nothing, and use these arguments of `art run end`:
+  `--completeness partial --gap-reason uncertain_run_boundary`.
 
 ## Finish
 
@@ -83,7 +98,7 @@ Run was active: its import fails with `record_owned_by_other_run`.
    `run_id`, `started_at_ms`, `ended_at_ms` and the month. If you also import
    earlier in the Run, always save to the same path. `$start` stays the same.
 2. In the next turn of the session, save the events again into the same path,
-   list the turns between the start and the end of the Run, and import them with
+   list the turns of the Run with its end, and import them with
    `--run "$run_id"`, `$start` and `$end`.
 3. Delete the files.
 
@@ -92,6 +107,8 @@ its events and do step 2. `art run defer` and `--finalize` do not take this
 source.
 
 The totals of a Run are never exact. ART adds the coverage gap
-`transcript_unrecorded_calls` itself. Before you share the records, move the ART
-version that the data repository checks with to a release that has this command:
-earlier validators reject the source.
+`transcript_unrecorded_calls` itself. `unseparated_turn_usage` marks a turn with
+a compaction or a subagent: reports count only what the main loop used in it, as
+a lower bound. Neither needs any action. Before you share the records, move the
+ART version that the data repository checks with to a release that has this
+command: earlier validators reject the source.
