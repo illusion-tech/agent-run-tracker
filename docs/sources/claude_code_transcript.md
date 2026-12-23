@@ -541,8 +541,9 @@ calls for each segment for which all of these hold:
 
 `earlier_compaction_calls` then lists every call for the segment that the log
 shows before the selection, answered or not. Each states its `cal_` digest
-(`call`), the `seg_` digest of the segment (`segment`) and when it was sent
-(`sent_at_ms`). The list is sorted by `call`.
+(`call`), the `seg_` digest of the segment (`segment`), when it was sent
+(`sent_at_ms`) and whether the log shows its answer (`answered`). The list is
+sorted by `call` and holds an answered call for each of its segments.
 
 The calls only pair the boundary. They stay outside the Run: the import writes
 no request record for them and states no usage. A proof without `since_ms`, or
@@ -555,11 +556,18 @@ is. A range of the session's main transcript that covers `sent_at_ms` holds the
 call, whatever its own import could read of the log, and in whatever order the
 ranges were imported:
 
-- a range of the same Run: the Run has to import the call;
-- a range of any Run whose requests are in the session: the call pairs the
-  boundary only once that Run imports it.
+- a range of the same Run: the Run has to import the call, answered or not;
+- a range of any Run whose requests are in the session: an answered call pairs
+  the boundary only once that Run imports it.
 
 A range without an upper bound covers every call after its start.
+
+Pairing a boundary and holding a call are separate questions. One answered call
+for the segment pairs the boundary, whichever Run holds it and whatever other
+calls for the segment there are. A call without an answer closed no compaction,
+so it never keeps the boundary of another Run unmatched. It stays the matter of
+the Run whose range covers it: `compaction_unproven` until that Run imports it,
+and then a request with a `missing_response` gap.
 
 ### Subagent file
 
@@ -681,7 +689,7 @@ alphabetical order.
 | `unanswered_attempt` | A main proof counts an unanswered attempt. No measurement has shown whether an unanswered attempt is billed |
 | `subagent_unproven` | A launch of a selected request is not proven to its end (below) |
 | `compaction_unproven` | A main proof could not tell the calls of its session's compaction log (`compaction_calls` is `null`), or a call that a main proof saw is in no compaction proof of the same session in the Run, such as one written after the log was imported. A call that the proof saw before its selection counts when another main range of the Run covers it |
-| `compaction_unmatched` | A boundary segment of a main proof is in no compaction proof of the same session, imported into any Run, and no main proof of the Run shows that its calls came before every range, or a main proof counts an unrooted boundary. The compaction proof may be in another Run because a precomputed call can fall in an earlier range than its boundary |
+| `compaction_unmatched` | A boundary segment of a main proof is in no compaction proof of the same session, imported into any Run, and no main proof of the Run shows an answered call for it before the selection, or shows one that the range of a Run covers, or a main proof counts an unrooted boundary. The compaction proof may be in another Run because a precomputed call can fall in an earlier range than its boundary |
 | `engine_unverified` | A main proof with requests names an entry point and engine that no measurement verified, or none, or no main proof of the Run names a verified one |
 
 Verified are `sdk-cli` from engine 2.1.352, and `claude-desktop` and `cli` from

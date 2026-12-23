@@ -642,7 +642,8 @@ fn transcript_coverage_shape(
                 broken.push("boundary_segments 必须是升序且不重复的 seg_ 摘要");
             }
             // Only a lower bound leaves a call out as earlier, only a log
-            // that the import read shows one, and each pairs a boundary.
+            // that the import read shows one, and an answered one pairs the
+            // boundary of each segment.
             let fits = earlier_compaction_calls.iter().all(|earlier| {
                 is_coverage_digest("cal_", &earlier.call)
                     && boundary_segments.contains(&earlier.segment)
@@ -650,6 +651,9 @@ fn transcript_coverage_shape(
                     && compaction_calls
                         .as_ref()
                         .is_some_and(|calls| !calls.contains(&earlier.call))
+                    && earlier_compaction_calls
+                        .iter()
+                        .any(|call| call.answered && call.segment == earlier.segment)
             });
             if !fits
                 || !earlier_compaction_calls
@@ -657,7 +661,7 @@ fn transcript_coverage_shape(
                     .all(|pair| pair[0].call < pair[1].call)
             {
                 broken.push(
-                    "earlier_compaction_calls 必须按 cal_ 摘要升序且不重复，段在 boundary_segments 中，发出时间早于 since_ms，且不在 compaction_calls 中",
+                    "earlier_compaction_calls 必须按 cal_ 摘要升序且不重复，段在 boundary_segments 中，发出时间早于 since_ms，不在 compaction_calls 中，且每个段至少有一次已答复的调用",
                 );
             }
             let entries = engines

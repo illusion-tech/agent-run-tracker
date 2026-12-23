@@ -355,6 +355,9 @@ pub struct EarlierCall {
     pub segment: String,
     /// When it was sent. A range that covers this time holds the call.
     pub sent_at_ms: i64,
+    /// Whether the log shows its answer. Only an answered call can be the
+    /// one a boundary waited for.
+    pub answered: bool,
 }
 
 /// What one import of a Claude Code transcript file proves about the range
