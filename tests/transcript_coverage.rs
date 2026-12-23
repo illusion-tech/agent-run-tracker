@@ -2363,6 +2363,88 @@ fn a_call_that_an_earlier_run_could_not_see_is_not_lost() {
     assert_eq!(verdict(&db, 2), None);
 }
 
+#[test]
+fn an_unanswered_call_of_an_earlier_run_does_not_hold_the_boundary_back() {
+    // The boundary at 9 waited for the call that was sent at 1, before every
+    // Run. Another call for the segment, sent at 4, is Run 1's.
+    let first = [sent("s0", "R", 1), came("c0", "s0", Some("req_0"), 2)];
+    let early = (Some(2), Some(5));
+    let late = (Some(6), None);
+    let answer = |request| came("c1", "s1", request, 5);
+    let unmatched = checks(&["compaction_unmatched"]);
+    let unproven = checks(&["compaction_unproven"]);
+    // What came of Run 1's call, and Run 1 once it imported the log. Without
+    // an answer it passes every check and keeps the gap of its own request.
+    for (what, came, imported) in [
+        ("without an answer", Some(answer(None)), checks(&[])),
+        (
+            "never ended",
+            None,
+            checks(&["compaction_unproven", "selection_pending"]),
+        ),
+        ("answered", Some(answer(Some("req_1"))), None),
+    ] {
+        let held_back = if what == "answered" {
+            unmatched.clone()
+        } else {
+            None
+        };
+        let mut log = first.to_vec();
+        log.push(sent("s1", "R", 4));
+        log.extend(came);
+        let both = |db: &Store, one: &Option<Vec<String>>, two: &Option<Vec<String>>| {
+            for db in [db, &db.rebuilt()] {
+                assert_eq!(&verdict(db, 1), one, "Run 1, {what}");
+                assert_eq!(&verdict(db, 2), two, "Run 2, {what}");
+            }
+        };
+        for later_first in [true, false] {
+            let mut db = store_with(Some(log.clone()));
+            if later_first {
+                import(&mut db, 2, &clean_session(), late);
+                assert_eq!(verdict(&db, 2), None, "{what}");
+                // Run 1 could not see its call: only an answered one is
+                // missed by the boundary.
+                db.log = Some(vec![]);
+                import(&mut db, 1, &clean_session(), early);
+                import(&mut db, 1, &subagent_file(), early);
+                both(&db, &None, &held_back);
+                db.log = Some(log.clone());
+            }
+            import(&mut db, 1, &clean_session(), early);
+            import(&mut db, 1, &subagent_file(), early);
+            import(&mut db, 2, &clean_session(), late);
+            // Run 1 answers for its own call, whatever came of it.
+            both(&db, &unproven, &held_back);
+            import(&mut db, 1, &log, early);
+            both(&db, &imported, &None);
+        }
+    }
+}
+
+#[test]
+fn an_unanswered_call_of_the_run_itself_has_to_be_imported() {
+    // As above, with both ranges in one Run: the Run lacks its own call
+    // until it imports it, but its boundary is matched.
+    let log = [
+        sent("s0", "R", 1),
+        came("c0", "s0", Some("req_0"), 2),
+        sent("s1", "R", 4),
+        came("c1", "s1", None, 5),
+    ];
+    let early = (Some(2), Some(5));
+    let mut db = store_with(Some(vec![]));
+    import(&mut db, 1, &clean_session(), early);
+    import(&mut db, 1, &subagent_file(), early);
+    db.log = Some(log.to_vec());
+    import(&mut db, 1, &clean_session(), (Some(6), None));
+    assert_eq!(verdict(&db, 1), checks(&["compaction_unproven"]));
+    import(&mut db, 1, &log, early);
+    // Every check passes; the call without an answer is still a gap.
+    assert_eq!(verdict(&db, 1), checks(&[]));
+    assert_eq!(verdict(&db.rebuilt(), 1), checks(&[]));
+}
+
 /// The clean session, whose boundary closes a compaction that the harness
 /// did not compute ahead.
 fn waited_for() -> Vec<Value> {
@@ -2420,6 +2502,7 @@ fn before(sent: &str, at: u32) -> EarlierCall {
         call: cal(sent),
         segment: seg("R"),
         sent_at_ms: ms(at),
+        answered: true,
     }
 }
 
@@ -2505,7 +2588,11 @@ fn only_an_answered_call_before_the_selection_is_stated_as_earlier() {
         sent("s3", "elsewhere", 3),
         came("c3", "s3", Some("req_3"), 4),
     ]);
-    let mut both = vec![before("s0", 2), before("s2", 3)];
+    let unanswered = EarlierCall {
+        answered: false,
+        ..before("s2", 3)
+    };
+    let mut both = vec![before("s0", 2), unanswered];
     both.sort();
     assert_eq!(earlier(&session, Some(several), AFTER_CALL), both);
     for (what, log) in [
@@ -2693,7 +2780,7 @@ fn an_earlier_call_has_to_fit_the_rest_of_its_proof() {
         record_violations(&event).iter().map(|v| v.code).collect()
     };
     assert!(codes(|_, _, _| {}).is_empty());
-    let tampered: [(&str, Change); 9] = [
+    let tampered: [(&str, Change); 10] = [
         ("no lower bound", |since, _, _| *since = None),
         ("sent at the lower bound", |since, _, list| {
             list[0].sent_at_ms = since.unwrap();
@@ -2710,6 +2797,7 @@ fn an_earlier_call_has_to_fit_the_rest_of_its_proof() {
             list.push(before("s1", 3));
             list.sort_by(|a, b| b.cmp(a));
         }),
+        ("no answered call", |_, _, list| list[0].answered = false),
         ("a call that is no digest", |_, _, list| {
             list[0].call = "s0".to_owned();
         }),
@@ -2740,9 +2828,12 @@ fn a_proof_without_an_earlier_call_leaves_the_field_out() {
             assert_eq!(refused.len(), 1, "{empty} {refused:?}");
             assert!(refused[0].contains("earlier_compaction_calls"));
         }
-        // A call holds its three fields and no other.
+        // A call holds its four fields and no other.
         let mut raw = raw.clone();
-        let call = json!({"call": cal("s0"), "segment": seg("R"), "sent_at_ms": 1, "note": "x"});
+        let mut call = serde_json::to_value(before("s0", 1)).unwrap();
+        raw["earlier_compaction_calls"] = json!([call]);
+        assert_eq!(check_raw_public_event_json(&raw), Ok(()));
+        call["note"] = json!("x");
         raw["earlier_compaction_calls"] = json!([call]);
         assert!(check_raw_public_event_json(&raw).is_err());
     }

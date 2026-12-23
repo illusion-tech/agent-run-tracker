@@ -152,7 +152,7 @@ const TRANSCRIPT_COVERAGE_MAIN_KEYS: &[&str] = &[
     "provenance",
 ];
 
-const EARLIER_CALL_KEYS: &[&str] = &["call", "segment", "sent_at_ms"];
+const EARLIER_CALL_KEYS: &[&str] = &["call", "segment", "sent_at_ms", "answered"];
 
 const TRANSCRIPT_COVERAGE_SUBAGENT_KEYS: &[&str] = &[
     "file",

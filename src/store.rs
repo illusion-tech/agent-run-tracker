@@ -614,6 +614,7 @@ impl TelemetryDb {
                     call TEXT NOT NULL,
                     segment TEXT NOT NULL,
                     sent_at_ms INTEGER NOT NULL,
+                    answered INTEGER NOT NULL,
                     PRIMARY KEY (ingest_event_id, call)
                 );
                 -- The `req_` digest of each Claude Code transcript request's
@@ -976,7 +977,7 @@ impl TelemetryDb {
                     -- (`covered`) holds it after all, whatever the import of
                     -- that selection could read of the log.
                     earlier AS (
-                        SELECT c.run_id, c.source_anchor, c.replaced, e.call, e.segment,
+                        SELECT c.run_id, c.source_anchor, c.replaced, e.call, e.segment, e.answered,
                                EXISTS (
                                  SELECT 1 FROM main m
                                  WHERE m.source_anchor = c.source_anchor
@@ -1098,8 +1099,10 @@ impl TelemetryDb {
                     -- compaction call of its session, imported into any Run:
                     -- a precomputed call can start in an earlier range. Or
                     -- a proof of the Run saw its call before the selection,
-                    -- and no selection of any Run covers a call for the
-                    -- segment: it is no Run's work, so none has to hold it.
+                    -- and no selection of any Run covers an answered call for
+                    -- the segment: it is no Run's work, so none has to hold
+                    -- it. A call without an answer closed no compaction. The
+                    -- Run that covers it accounts for it, not the boundary's.
                     SELECT b.run_id, 'compaction_unmatched' FROM transcript_items b
                     JOIN anchors a ON a.run_id = b.run_id AND a.source_anchor = b.source_anchor
                     WHERE b.file = 'main' AND b.kind = 'boundary'
@@ -1117,7 +1120,7 @@ impl TelemetryDb {
                         OR EXISTS (
                           SELECT 1 FROM earlier e
                           WHERE e.run_id = b.run_id AND e.source_anchor = b.source_anchor
-                            AND e.segment = b.digest AND e.covered
+                            AND e.segment = b.digest AND e.covered AND e.answered
                         )
                       )
                     UNION
@@ -2683,9 +2686,9 @@ impl TelemetryDb {
         for call in earlier {
             self.conn
                 .execute(
-                    "INSERT OR IGNORE INTO transcript_earlier_calls (ingest_event_id, call, segment, sent_at_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![event.ingest_event_id, call.call, call.segment, call.sent_at_ms],
+                    "INSERT OR IGNORE INTO transcript_earlier_calls (ingest_event_id, call, segment, sent_at_ms, answered)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![event.ingest_event_id, call.call, call.segment, call.sent_at_ms, call.answered],
                 )
                 .map_err(error)?;
         }

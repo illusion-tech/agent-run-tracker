@@ -1210,6 +1210,57 @@ fn a_range_added_without_the_log_does_not_hide_a_call_the_run_saw() {
     }
 }
 
+/// The boundary of the second Run waited for a call sent before both Runs.
+/// The first Run holds another call for the segment, which got no answer:
+/// that call stays the first Run's gap and keeps no lower bound on the
+/// second Run, before and after the first Run imports it.
+#[test]
+fn a_call_without_an_answer_stays_the_gap_of_the_run_that_holds_it() {
+    let cli = Cli::new();
+    let (file, log) = session_with_an_early_call(&cli);
+    write_early_call(&log, "R");
+    let [mut sent, mut came] =
+        compaction_call("R", "2026-12-08T10:00:06.000Z", "2026-12-08T10:00:06.400Z");
+    sent["uuid"] = json!("d-sent");
+    came["uuid"] = json!("d-came");
+    came["parentUuid"] = json!("d-sent");
+    came["attachment"]["came"] = json!({"isAborted": false, "isAnswered": false});
+    let mut calls = fs::read_to_string(&log).unwrap();
+    calls.push_str(&format!("{sent}\n{came}\n"));
+    fs::write(&log, calls).unwrap();
+    // A and the unanswered call are in the first Run, the boundary and B in
+    // the second.
+    let (first, first_file) = cli.start();
+    cli.import_range(&first, &file, 4_000, 6_500);
+    cli.json(&["run", "end", "--status", "succeeded"]);
+    let (second, second_file) = cli.start();
+    cli.import_range(&second, &file, 7_000, 20_000);
+    cli.json(&["run", "end", "--status", "succeeded"]);
+    let (lower, gaps, complete) = cli.settled();
+    assert_eq!(lower.as_array().unwrap().len(), 1, "{lower}");
+    assert_eq!(lower[0]["run_id"], json!(first));
+    assert_eq!(
+        lower[0]["coverage_checks"],
+        json!(["compaction_unproven"]),
+        "{lower}"
+    );
+    assert_eq!((gaps, complete), (json!([]), json!(1)));
+    // The first Run holds the call: its missing answer is a gap of the
+    // record. The call before both Runs is in neither.
+    cli.import_range(&first, &log, 4_000, 6_500);
+    let (lower, gaps, complete) = cli.settled();
+    let named = [&lower, &gaps].map(|list| {
+        let list = list.as_array().unwrap();
+        assert!(list.iter().all(|run| run["run_id"] == json!(first)));
+        assert!(list.iter().all(|run| run["coverage_checks"].is_null()));
+        list.len()
+    });
+    assert_eq!(named.iter().sum::<usize>(), 1, "{lower} {gaps}");
+    assert_eq!(complete, json!(1));
+    assert_eq!(Cli::requests_in(&first_file), 2);
+    assert_eq!(Cli::requests_in(&second_file), 1);
+}
+
 /// A Run ended before its subagent file was imported keeps its lower
 /// bound and names the missing check; importing the file into the ended
 /// Run passes it, and the Run becomes complete.

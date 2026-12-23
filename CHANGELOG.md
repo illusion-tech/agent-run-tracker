@@ -30,8 +30,10 @@ are described on their GitHub Release pages.
   the main transcript now finds the call in the session's compaction log and
   states it in the coverage proof (`earlier_compaction_calls`). The call only
   pairs the boundary: its request and usage stay outside the Run. A log that is
-  missing, unreadable or does not show the call keeps the lower bound. So does a
-  call that the range of a Run covers, until that Run imports it.
+  missing, unreadable or does not show the call keeps the lower bound. So does an
+  answered call that the range of a Run covers, until that Run imports it. A call
+  without an answer stays the gap of the Run that covers it and holds no other
+  Run back.
 
 - **Publishing where only the REST API is available.** The portable Skill let the
   check of `art publish --via pr` stand in for the GraphQL query of the affected

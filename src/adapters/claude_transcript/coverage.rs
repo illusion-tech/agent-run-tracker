@@ -324,7 +324,7 @@ pub(super) fn proofs(input: &Input<'_, '_>) -> Result<Vec<(PublicAnchor, Coverag
 /// an answered call of the selection summarized is left out, since that call
 /// pairs the boundary once it is imported. Whether a call is work of a Run
 /// after all, because another range covers it, is for the report to judge,
-/// from the time stated here.
+/// from the time stated here and whether the call was answered.
 ///
 /// # Errors
 /// As the selection.
@@ -359,6 +359,7 @@ fn earlier_calls(
             call: call.digest.clone(),
             segment: segment.clone(),
             sent_at_ms: call.start,
+            answered: call.answered.is_some(),
         }));
     }
     out.sort();
