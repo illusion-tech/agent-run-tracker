@@ -53,7 +53,8 @@ pub struct Diagnostics {
     /// theirs, so that only the turn's own usage was published.
     pub unreconciled_turns: usize,
     /// Selected turns whose listed requests are not the ones in the file, or
-    /// do not add up to the input of the turn.
+    /// do not add up to the input of the turn. Only the turn's own usage was
+    /// published, without a model.
     pub unmatched_turns: usize,
     /// Turns of the range that the engine never ended, as after a crash.
     /// Nothing of them is published.
@@ -272,9 +273,10 @@ fn count(value: &Value, key: &str) -> Option<u64> {
 /// One event of a page, by its ID.
 struct Entry {
     id: String,
-    /// Whether the page holds the event. The tool can leave one out and still
-    /// name it as the first or the last of the page.
-    shown: bool,
+    /// The time of the event, as [`Event`] holds it. `None` when the page does
+    /// not hold the event: the tool can leave one out and still name it as the
+    /// first or the last of the page.
+    at: Option<(i64, u32)>,
     /// The event, when the adapter reads its kind.
     event: Option<Event>,
 }
@@ -290,6 +292,9 @@ struct Page {
 /// Pages that share events, joined: nothing is missing between two events of
 /// one stretch.
 struct Stretch {
+    /// When the first event happened, also when the adapter does not read it.
+    first_at: (i64, u32),
+    /// The events that the adapter reads. A page can hold none of them.
     events: Vec<Event>,
     /// The `before_id` of the page before it.
     read_before_id: Option<String>,
@@ -376,7 +381,7 @@ fn page_of(page: &Value) -> Result<Page, String> {
         if let Some(id) = event_id(event) {
             entries.push(Entry {
                 id: id.to_owned(),
-                shown: true,
+                at: Some((at_ms, sub_ms)),
                 event: read.map(|(session, kind)| Event {
                     at_ms,
                     sub_ms,
@@ -388,7 +393,7 @@ fn page_of(page: &Value) -> Result<Page, String> {
     }
     let hidden = |id: &str| Entry {
         id: id.to_owned(),
-        shown: false,
+        at: None,
         event: None,
     };
     if let Some(id) = text(ccr, "first_id")
@@ -480,7 +485,10 @@ fn read_stretches(raw: &str) -> Result<Vec<Stretch>, String> {
         let more = entries
             .first()
             .is_some_and(|first| ends.contains(&first.id));
-        let mut shown = entries.iter().filter(|entry| entry.shown);
+        let Some(first_at) = entries.iter().find_map(|entry| entry.at) else {
+            continue;
+        };
+        let mut shown = entries.iter().filter(|entry| entry.at.is_some());
         let first = shown.next();
         let read_before_id = (shown.next().or(first))
             .filter(|_| more)
@@ -493,12 +501,12 @@ fn read_stretches(raw: &str) -> Result<Vec<Stretch>, String> {
         // different `kinds` can need it.
         events.sort_by_key(|event| (event.at_ms, event.sub_ms));
         stretches.push(Stretch {
+            first_at,
             events,
             read_before_id,
         });
     }
-    stretches.retain(|stretch| !stretch.events.is_empty());
-    stretches.sort_by_key(|stretch| (stretch.events[0].at_ms, stretch.events[0].sub_ms));
+    stretches.sort_by_key(|stretch| stretch.first_at);
     Ok(stretches)
 }
 
@@ -705,6 +713,9 @@ struct Window<'a> {
 
 struct Tool<'a> {
     name: &'a str,
+    /// The message of the main loop that made the call, or that launched the
+    /// subagent which made it.
+    message: &'a str,
     started_at_ms: i64,
     subagent: bool,
     result: Option<(i64, bool)>,
@@ -730,24 +741,25 @@ impl<'a> Window<'a> {
                 tools,
                 parent,
             } => {
-                let models = match parent {
-                    Some(parent) if !self.tools.contains_key(parent.as_str()) => {
-                        self.foreign = true;
-                        return;
-                    }
-                    Some(_) => {
+                let (models, message) = match parent {
+                    Some(parent) => {
+                        let Some(launch) = self.tools.get(parent.as_str()) else {
+                            self.foreign = true;
+                            return;
+                        };
                         self.subagent_replies = true;
-                        &mut self.subagents
+                        (&mut self.subagents, launch.message)
                     }
                     None => {
                         self.messages.insert(message, *input);
-                        &mut self.main
+                        (&mut self.main, message.as_str())
                     }
                 };
                 models.extend(model.as_deref());
                 for (id, name) in tools {
                     self.tools.entry(id).or_insert(Tool {
                         name,
+                        message,
                         started_at_ms: event.at_ms,
                         subagent: parent.is_some(),
                         result: None,
@@ -772,8 +784,8 @@ impl<'a> Window<'a> {
         self.foreign || self.compacted || self.began_ms.is_some() || !self.messages.is_empty()
     }
 
-    /// The models of the main loop. A turn can show no reply, such as one
-    /// that only compacted the context; its model is the one of `init`.
+    /// The models of the main loop. A turn can make no request there, such as
+    /// one that only compacted the context; its model is the one of `init`.
     fn main_models(&self) -> BTreeSet<&'a str> {
         if self.main.is_empty() {
             self.init_model.into_iter().collect()
@@ -782,8 +794,8 @@ impl<'a> Window<'a> {
         }
     }
 
-    /// Whether the requests that the turn lists are the ones here and add up
-    /// to its input. A turn that lists none is not checked.
+    /// Whether the requests of the main loop are the ones here: they add up to
+    /// the input of the turn, and are those that it lists, if it lists any.
     fn matches(&self, end: &TurnEnd) -> bool {
         let listed: BTreeSet<&str> = end.messages.iter().map(String::as_str).collect();
         let mut input = [0u64; 3];
@@ -792,8 +804,8 @@ impl<'a> Window<'a> {
                 *total = total.saturating_add(*count);
             }
         }
-        listed.is_empty()
-            || (listed.iter().eq(self.messages.keys()) && input == end.own.counts[..3])
+        input == end.own.counts[..3]
+            && (listed.is_empty() || listed.iter().eq(self.messages.keys()))
     }
 }
 
@@ -805,6 +817,9 @@ struct Turn<'a> {
     ended_at_ms: i64,
     /// See [`Split::open`].
     after_ms: Option<i64>,
+    /// Whether the window begins with the `init` of this very turn, so that it
+    /// holds no event of the turn before.
+    begins: bool,
     growth: Growth,
 }
 
@@ -854,11 +869,18 @@ fn split(events: &[Event]) -> Split<'_> {
             after_ms = before.max(Some(started_at_ms.saturating_sub(RECEIPT_MS)));
             continue;
         }
-        let growth = grown(&mut baseline, &turn, end, started_at_ms);
+        let in_time = turn
+            .began_ms
+            .is_some_and(|began| began >= started_at_ms.saturating_sub(RECEIPT_MS));
+        let growth = grown(&mut baseline, &turn, end, in_time);
         if !holds_work(&turn, end, &growth) {
             continue;
         }
         out.ended.push(Turn {
+            // The list of its messages proves it as well, whatever the clocks
+            // say.
+            begins: in_time
+                || (turn.began_ms.is_some() && !end.messages.is_empty() && turn.matches(end)),
             window: turn,
             end,
             started_at_ms,
@@ -882,21 +904,23 @@ struct Reading {
     gap: Option<&'static str>,
 }
 
-/// The stretches of the session to import, or none for an empty file.
+/// The session to import and its stretches. A stretch without any event that
+/// the adapter reads is kept: it can still name the page before it.
 fn session_stretches(
     raw: &str,
     source_anchor: Option<&str>,
-) -> Result<Option<(String, Vec<Stretch>)>, String> {
+) -> Result<(Option<String>, Vec<Stretch>), String> {
     let mut stretches = read_stretches(raw)?;
-    let Some(session) = session_of(&stretches, source_anchor)? else {
-        return Ok(None);
-    };
-    for stretch in &mut stretches {
-        stretch.events.retain(|event| event.session == session);
-    }
-    stretches.retain(|stretch| !stretch.events.is_empty());
+    let session = session_of(&stretches, source_anchor)?;
+    stretches.retain_mut(|stretch| {
+        let unread = stretch.events.is_empty();
+        stretch
+            .events
+            .retain(|event| Some(&event.session) == session.as_ref());
+        unread || !stretch.events.is_empty()
+    });
     check_engine(&stretches)?;
-    Ok(Some((session, stretches)))
+    Ok((session, stretches))
 }
 
 /// The turns of one session that ran in the time of `filter`, whether or not
@@ -914,9 +938,7 @@ pub fn turns(
     filter: &EventsFilter,
 ) -> Result<Turns, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
-    let Some((_, mut stretches)) = session_stretches(raw, source_anchor)? else {
-        return Ok(Turns::default());
-    };
+    let (_, mut stretches) = session_stretches(raw, source_anchor)?;
     let Some(stretch) = stretches.pop() else {
         return Ok(Turns::default());
     };
@@ -956,12 +978,14 @@ pub fn turns(
             refusal: after.is_none().then(|| code_of(NO_BASELINE).to_owned()),
         });
     }
-    let reaches_back = filter
-        .since_ms
-        .is_some_and(|since| stretch.events[0].at_ms <= since)
-        && turns
-            .first()
-            .is_none_or(|first| first.refusal.as_deref() != Some(code_of(NO_BASELINE)));
+    // Every turn after a result is here, so no older one can be missing once a
+    // result lies before the range.
+    let reaches_back = filter.since_ms.is_some_and(|since| {
+        let mut events = stretch.events.iter();
+        events.any(|event| matches!(event.kind, Kind::End(_)) && event.at_ms <= since)
+    }) && turns
+        .first()
+        .is_none_or(|first| first.refusal.as_deref() != Some(code_of(NO_BASELINE)));
     Ok(Turns {
         since_ms,
         until_ms: turns
@@ -973,6 +997,7 @@ pub fn turns(
     })
 }
 
+const NO_INIT: &str = "选中的一轮缺少自己的 `init`，无法确认它的起点和 Claude Code 引擎版本，请不带 kinds 重读这几页 (missing_engine_version)";
 const NO_BASELINE: &str = "选中的首轮缺少之前的累计用量，请再向前读一页事件（游标见 art ingest inspect --turns），或用 --since-ms 从下一轮开始 (missing_turn_baseline)";
 
 /// The code at the end of an error message.
@@ -989,7 +1014,8 @@ fn code_of(error: &str) -> &str {
 /// a page that was cut off, an engine older than [`MIN_ENGINE`], several
 /// sessions and no `--source-anchor`, two different events under one ID, a
 /// range that ends before it starts or holds a break between pages, or a
-/// selected turn whose usage cannot be told from that of the turns before it.
+/// selected turn whose usage cannot be told from that of the turns before it
+/// or that lacks its `init`.
 pub fn parse(
     run_id: &str,
     producer_instance_id: &str,
@@ -998,9 +1024,11 @@ pub fn parse(
     filter: &EventsFilter,
 ) -> Result<Parsed, String> {
     super::claude_transcript::check_range(filter.since_ms, filter.until_ms)?;
-    let Some((session, stretches)) = session_stretches(raw, source_anchor)? else {
+    let (session, mut stretches) = session_stretches(raw, source_anchor)?;
+    let Some(session) = session else {
         return Ok(Parsed::default());
     };
+    stretches.retain(|stretch| !stretch.events.is_empty());
     // Turns can be missing between two stretches, and nothing would show it.
     let broken = stretches.windows(2).any(|pair| {
         let (last, first) = (pair[0].events.last(), pair[1].events.first());
@@ -1040,9 +1068,11 @@ pub fn parse(
                 end,
                 started_at_ms,
                 ended_at_ms,
+                growth,
                 ..
             } = turn;
-            if !window.matches(end) {
+            // A turn that states no usage gives nothing to compare with.
+            if !matches!(growth, Growth::Unstated) && !window.matches(end) {
                 parsed.diagnostics.unmatched_turns += 1;
             }
             for version in &window.versions {
@@ -1058,7 +1088,10 @@ pub fn parse(
                     .push(ctx.turn(end, (started_at_ms, ended_at_ms), scope, reading));
             }
             for (id, tool) in &window.tools {
-                parsed.events.push(ctx.tool(id, tool));
+                // The list, if there is one, tells whose call it is.
+                if end.messages.is_empty() || end.messages.iter().any(|m| m == tool.message) {
+                    parsed.events.push(ctx.tool(id, tool));
+                }
             }
         }
         // What follows the last result is a turn that has not ended. Its own
@@ -1098,31 +1131,22 @@ fn session_of(
 }
 
 fn check_engine(stretches: &[Stretch]) -> Result<(), String> {
-    let events = || stretches.iter().flat_map(|stretch| &stretch.events);
-    let mut stated = false;
-    for event in events() {
-        let Kind::Init { version, .. } = &event.kind else {
-            continue;
-        };
-        stated = true;
-        if crate::schema::engine_version(version).is_none_or(|v| v < MIN_ENGINE) {
+    for event in stretches.iter().flat_map(|stretch| &stretch.events) {
+        if let Kind::Init { version, .. } = &event.kind
+            && crate::schema::engine_version(version).is_none_or(|v| v < MIN_ENGINE)
+        {
             let (a, b, c) = MIN_ENGINE;
             return Err(format!(
                 "会话事件由不受支持的 Claude Code 引擎写出，支持范围从 {a}.{b}.{c} 起 (unsupported_engine_version)"
             ));
         }
     }
-    if !stated && events().any(|e| matches!(e.kind, Kind::End(_))) {
-        return Err(
-            "事件中没有 `init`，无法确认 Claude Code 引擎版本，请多读一页 (missing_engine_version)"
-                .into(),
-        );
-    }
     Ok(())
 }
 
-/// How the totals grew in a turn, moving the baseline to its end.
-fn grown(baseline: &mut Baseline, turn: &Window<'_>, end: &TurnEnd, started_at_ms: i64) -> Growth {
+/// How the totals grew in a turn, moving the baseline to its end. `in_time`
+/// tells whether the turn has an `init` at its start.
+fn grown(baseline: &mut Baseline, turn: &Window<'_>, end: &TurnEnd, in_time: bool) -> Growth {
     let empty = end.totals.values().all(Total::is_zero);
     if empty
         && end.status != RunStatus::Succeeded
@@ -1148,6 +1172,12 @@ fn grown(baseline: &mut Baseline, turn: &Window<'_>, end: &TurnEnd, started_at_m
         }
         return Growth::NoBaseline;
     };
+    // Without every request of the main loop, its models are not known. Then
+    // neither a growth nor a restart of the totals can be told from that of
+    // another model.
+    if !turn.matches(end) {
+        return Growth::Unproven;
+    }
     let main = turn.main_models();
     let since = growth(&end.totals, &then);
     // Totals that equal the turn's own usage count nothing from before it. If
@@ -1159,13 +1189,8 @@ fn grown(baseline: &mut Baseline, turn: &Window<'_>, end: &TurnEnd, started_at_m
         _ => None,
     };
     // Usage of no turn at hand can be part of the growth, unless the growth is
-    // what the turn states of itself. A turn without an `init` of its own
-    // shows that the pages leave events out.
-    let doubtful = stale
-        || turn.foreign
-        || turn
-            .began_ms
-            .is_none_or(|began| began < started_at_ms.saturating_sub(RECEIPT_MS));
+    // what the turn states of itself.
+    let doubtful = stale || turn.foreign || !in_time;
     let agents = main.union(&turn.subagents).copied().collect();
     match by {
         Some(by)
@@ -1201,6 +1226,7 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
     let Turn {
         window: turn,
         end,
+        begins,
         growth,
         ..
     } = turn;
@@ -1221,12 +1247,19 @@ fn readings(turn: &Turn<'_>, diagnostics: &mut Diagnostics) -> Result<Vec<Readin
         }]
     };
     let by = match growth {
-        Growth::By(by) => by,
         Growth::NoBaseline => return Err(NO_BASELINE.into()),
+        _ if !begins => return Err(NO_INIT.into()),
+        Growth::By(by) => by,
         Growth::Unstated => return Ok(unstated()),
         Growth::Unproven => {
             diagnostics.unreconciled_turns += 1;
-            return Ok(own_usage(end, single()));
+            // A request that is not here can name another model.
+            let model = if turn.matches(end) {
+                single()
+            } else {
+                crate::model::UNKNOWN.to_owned()
+            };
+            return Ok(own_usage(end, model));
         }
     };
     let main_total = counts_of(by, &main);

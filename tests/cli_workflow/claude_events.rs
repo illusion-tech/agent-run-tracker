@@ -135,10 +135,10 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
                 "registry_version": agent_run_registry::VERSION,
                 "observed_models": [
                     {"raw_model_id": "claude-haiku-5-5", "canonical_id": "anthropic/claude-haiku-5-5", "registered": true, "requests": 0, "turn_usage_records": 1},
-                    {"raw_model_id": "claude-opus-5-6", "canonical_id": "anthropic/claude-opus-5-6", "registered": true, "requests": 0, "turn_usage_records": 7},
+                    {"raw_model_id": "claude-opus-5-6", "canonical_id": "anthropic/claude-opus-5-6", "registered": true, "requests": 0, "turn_usage_records": 6},
                 ],
                 "unattributed_requests": 0,
-                "unattributed_turn_usage_records": 0
+                "unattributed_turn_usage_records": 1
             },
             "range": {"requested": {}, "unit": "turn", "inclusive": true, "first_turn_at_ms": T0 + 1_000, "last_turn_at_ms": T0 + 70_000, "missing_times": 0},
             "tools": 5,
@@ -402,6 +402,155 @@ fn a_run_of_a_long_session_is_imported_from_its_own_pages() {
     cli.validate();
 }
 
+/// The newest page of a session can lie within one long turn: it holds the
+/// end of the turn and no `init`. The listing leads back to its start, and
+/// only then an import takes it.
+#[test]
+fn a_turn_longer_than_a_page_is_imported_from_its_last_page_on() {
+    let cli = Cli::new();
+    let mut session = vec![
+        starting(0, "r0", json!({})),
+        init(10_100, "2.1.357"),
+        reply(10_500, "m0", [1, 10, 2], &[]),
+        result(
+            12_000,
+            "r1",
+            [1, 10, 2, 5],
+            json!({OPUS: total([1, 10, 2, 5])}),
+        ),
+        init(20_100, "2.1.357"),
+    ];
+    for n in 1..=120_i64 {
+        let (message, call) = (format!("m{n}"), format!("toolu_{n}"));
+        session.push(reply(20_100 + n * 10, &message, [1, 10, 2], &[&call]));
+    }
+    let mut end = result(
+        22_000,
+        "r2",
+        [120, 1200, 240, 600],
+        json!({OPUS: total([121, 1210, 242, 605])}),
+    );
+    end["result"]["internal_anthropic_catchall"]["begun_message_ids"] =
+        (1..=120).map(|n| format!("m{n}")).collect();
+    session.push(end);
+
+    let (_, file) = cli.start();
+    let before = fs::read(&file).unwrap();
+    let inspect = ["ingest", "inspect", "claude-code-events", "--file"];
+    let since = (T0 + 21_000).to_string();
+    let list = |path: &str| {
+        let mut args = inspect.to_vec();
+        args.extend([path, "--turns", "--since-ms", &since]);
+        cli.json(&args)
+    };
+    // The session is read after the turn has ended.
+    let newest = page_before(&session, None, 100);
+    assert!(!newest.contains("\"init\""));
+    let path = cli.file(&newest);
+    let first = list(&path);
+    assert_eq!(
+        first["turns"],
+        json!([{"started_at_ms": T0 + 20_000, "ended_at_ms": T0 + 22_000, "refusal": "missing_turn_baseline"}])
+    );
+    let cursor = first["read_before_id"].as_str().unwrap();
+    // Neither the preview nor the import takes the turn from this page.
+    for command in [&["ingest", "inspect"][..], &["ingest"]] {
+        let args = [command, &["claude-code-events", "--file", &path]].concat();
+        let error = cli.refused(&args);
+        assert!(error.contains("(missing_turn_baseline)"), "{error}");
+    }
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    let path = cli.file(&format!(
+        "{newest}{}",
+        page_before(&session, Some(cursor), 100)
+    ));
+    let second = list(&path);
+    assert_eq!(second["turns"][0]["refusal"], Value::Null);
+    assert_eq!(second["read_before_id"], Value::Null);
+    let start = second["since_ms"].to_string();
+    let mut args = inspect.to_vec();
+    args.extend([&path, "--since-ms", &start]);
+    let preview = cli.json(&args);
+    assert_eq!(
+        (
+            &preview["turn_usage_records"],
+            &preview["tools"],
+            &preview["unmatched_turns"]
+        ),
+        (&json!(1), &json!(120), &json!(0))
+    );
+    args.remove(1);
+    let import = cli.json(&args);
+    assert_eq!(import["events_written"], 121);
+    assert_eq!(cli.json(&args)["events_written"], 0);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("claude_code_session_events:turn:r1:"));
+    cli.validate();
+}
+
+/// A turn whose only reply is missing from the file, on another model than
+/// the one that `init` names, has one record without a model. The complete
+/// file does not add a second one.
+#[test]
+fn a_reply_read_later_never_counts_its_turn_twice() {
+    const HAIKU: &str = "claude-haiku-5-5";
+    let cli = Cli::new();
+    let v = [2, 10, 3, 5];
+    let mut end = result(22_000, "r2", v, json!({OPUS: total(v), HAIKU: total(v)}));
+    end["result"]["internal_anthropic_catchall"]["begun_message_ids"] = json!(["m2"]);
+    let whole = [
+        starting(0, "r0", json!({})),
+        init(10_000, "2.1.357"),
+        reply(10_500, "m1", [2, 10, 3], &[]),
+        result(12_000, "r1", v, json!({OPUS: total(v)})),
+        init(20_000, "2.1.357"),
+        reply_of(HAIKU, None, 20_500, "m2", [2, 10, 3], &["toolu_2"]),
+        end,
+    ];
+    let mut early = whole.to_vec();
+    early.remove(5);
+    let (_, file) = cli.start();
+    let path = cli.file(&page(&early));
+    let ingest = ["ingest", "claude-code-events", "--file", &path];
+    let first = cli.json(&ingest);
+    assert_eq!(
+        (
+            &first["events_written"],
+            &first["unmatched_turns"],
+            &first["unreconciled_turns"]
+        ),
+        (&json!(2), &json!(1), &json!(1))
+    );
+    let held = fs::read(&file).unwrap();
+    let text = String::from_utf8(held.clone()).unwrap();
+    assert!(text.contains("claude_code_session_events:turn:r1:claude-opus-5-6"));
+    assert!(text.contains("claude_code_session_events:turn:r2:unknown"));
+
+    cli.file(&page(&whole));
+    let error = cli.refused(&ingest);
+    assert!(error.contains("(turn_usage_conflict)"), "{error}");
+    assert_eq!(fs::read(&file).unwrap(), held);
+    // The same file as before still writes nothing.
+    cli.file(&page(&early));
+    assert_eq!(cli.json(&ingest)["events_written"], 0);
+    assert_eq!(fs::read(&file).unwrap(), held);
+    cli.validate();
+
+    // Each turn counts once, also from a cache that is built again.
+    cli.end_with("missing_response_records");
+    let totals = || {
+        let report = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+        (
+            count(&report, "observed_output_tokens"),
+            count(&report, "turn_usage_records"),
+        )
+    };
+    assert_eq!(totals(), (10, 2));
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(totals(), (10, 2));
+}
+
 /// A turn is one Run's, whatever its file held when it was first imported: a
 /// later file adds what is new and never counts the turn again.
 #[test]
@@ -516,13 +665,13 @@ fn the_text_preview_counts_turns_and_lists_them() {
         (
             "en",
             "turn usage records: 8",
-            "(7 turn records)",
+            "(6 turn records)",
             "end open",
         ),
         (
             "zh-CN",
             "整轮用量记录      : 8",
-            "（7 条整轮用量）",
+            "（6 条整轮用量）",
             "终点 未结束",
         ),
     ] {

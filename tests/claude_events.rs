@@ -206,7 +206,8 @@ fn each_turn_publishes_its_usage_by_model() {
 
     // Growth that nothing explains is not proven to be this turn's: only the
     // turn's own usage is published, without a cost.
-    let unexplained = turn(events, &result_id(8), OPUS);
+    // One of its requests is not in the file, so neither is its model.
+    let unexplained = turn(events, &result_id(8), "unknown");
     assert_eq!(unexplained.counts(), some([2, 4005, 10, 30, 4]));
     assert_eq!(unexplained.cost, None);
     assert_eq!(
@@ -822,24 +823,62 @@ fn a_turn_without_a_result_gives_nothing_to_the_next() {
 }
 
 /// Pages that were read without some kinds of events connect as well, and
-/// can lack the result between two turns.
+/// can lack the result between two turns and the `init` after it. The later
+/// turn then holds the events of both, so it is refused.
 #[test]
-fn a_turn_without_its_init_is_not_trusted_with_the_growth() {
-    let mut events = three_turns();
-    events[10]["result"]["internal_anthropic_catchall"]["subagent_stats"] = json!({"spawned": 1});
-    // Neither the end of the second turn nor any system event after it, and
-    // then without the `init` of the second turn as well.
-    events.drain(6..9);
-    for _ in 0..2 {
-        let parsed = all(&page(&events));
-        let last = turn(&parsed.events, "r3", OPUS);
-        assert_eq!(last.counts()[..4], [Some(1), Some(20), Some(4), Some(6)]);
+fn a_turn_without_its_init_takes_nothing_of_the_turn_before() {
+    let without = |gone: &[&str]| {
+        let mut events = three_turns();
+        events.retain(|event| !gone.contains(&id_of(event)));
+        page(&events)
+    };
+    // The second turn keeps its `init`, and then loses it as well.
+    for gone in [
+        &["r2", "init-30000", "compacting-30200"][..],
+        &["init-20000", "r2", "init-30000", "compacting-30200"],
+    ] {
+        let raw = without(gone);
+        for filter in [EventsFilter::default(), since(30_000)] {
+            let error = read(&raw, filter).unwrap_err();
+            assert!(error.contains("(missing_engine_version)"), "{error}");
+        }
+        let listed = claude_events::turns(None, &raw, &since(20_500)).unwrap();
+        assert_eq!(listed.turns.len(), 1);
         assert_eq!(
-            last.provenance.gap_reason.as_deref(),
-            Some("unreconciled_turn")
+            listed.turns[0].refusal.as_deref(),
+            Some("missing_engine_version")
         );
-        events.remove(4);
+        // The turn before them has all its events.
+        let until = EventsFilter {
+            until_ms: Some(T0 + 10_000),
+            ..EventsFilter::default()
+        };
+        let first = read(&raw, until).unwrap();
+        assert_eq!(tools(&first.events), ["toolu_1"]);
     }
+
+    // With its own `init`, the third turn has its own tool call alone. An
+    // `init` of the turn before can be so late that it seems to be its own:
+    // then the list of its messages tells.
+    let parsed = read(&without(&["r2"]), since(30_000)).unwrap();
+    assert_eq!(tools(&parsed.events), ["toolu_3"]);
+    let mut events = three_turns();
+    events[10]["result"]["internal_anthropic_catchall"]["begun_message_ids"] = json!(["m3"]);
+    events.splice(
+        4..9,
+        [
+            init(29_500, ENGINE),
+            reply(29_600, "m2", [100, 0, 0], &["toolu_2"]),
+            reply_of(HAIKU, Some("toolu_2"), 29_700, "s2", [1, 0, 0], &["child"]),
+        ],
+    );
+    let parsed = read(&page(&events), since(30_000)).unwrap();
+    assert_eq!(tools(&parsed.events), ["toolu_3"]);
+    assert_eq!(
+        turn(&parsed.events, "r3", "unknown").counts()[..4],
+        [Some(1), Some(20), Some(4), Some(6)]
+    );
+    assert_eq!(parsed.diagnostics.unmatched_turns, 1);
 }
 
 /// A failed turn that states no totals leaves an older reading as the
@@ -988,18 +1027,228 @@ fn a_reply_to_an_earlier_turns_subagent_is_not_attributed() {
     );
 }
 
-/// The identity of a turn does not depend on whether its replies are in the
-/// file: `init` names the model as well.
+/// A turn of which the file lacks a request of the main loop: the models of
+/// the others, and that of `init`, say nothing about it. Only the turn's own
+/// usage is known, whatever its totals seem to say.
 #[test]
-fn a_missing_reply_does_not_rename_the_usage_of_its_turn() {
-    let mut events = three_turns();
-    events[6]["result"]["internal_anthropic_catchall"]["begun_message_ids"] = json!(["m2"]);
-    let whole = all(&page(&events));
-    events.remove(5);
-    let parsed = all(&page(&events));
-    assert_eq!(turns(&parsed.events), turns(&whole.events));
-    assert_eq!(parsed.diagnostics.unmatched_turns, 1);
-    assert_eq!(whole.diagnostics.unmatched_turns, 0);
+fn a_missing_reply_leaves_the_model_of_its_turn_unknown() {
+    const THIRD: &str = "claude-sonnet-5-6";
+    let begun = |mut end: Value, ids: &[&str]| {
+        end["result"]["internal_anthropic_catchall"]["begun_message_ids"] = json!(ids);
+        end
+    };
+    // The engine did not always list the messages of a turn.
+    for listed in [true, false] {
+        let end = |end: Value, ids: &[&str]| if listed { begun(end, ids) } else { end };
+        let own = |parsed: &Parsed, counts: [u64; 4]| {
+            assert_eq!(parsed.diagnostics.unmatched_turns, 1);
+            assert_eq!(parsed.diagnostics.unreconciled_turns, 1);
+            assert_eq!(turns(&parsed.events).len(), 1);
+            let last = turn(&parsed.events, "r2", "unknown");
+            assert_eq!(last.counts()[..4], counts.map(Some));
+            assert_eq!(last.cost, None);
+            assert_eq!(
+                last.provenance.gap_reason.as_deref(),
+                Some("unreconciled_turn")
+            );
+        };
+
+        // The main loop changed its model, and a subagent used one that the
+        // first turn had used. The total of the first main model equals the
+        // usage of the turn, as if the totals had begun again.
+        let mut events = vec![
+            starting(0, "r0", json!({})),
+            init(10_000, ENGINE),
+            reply(10_500, "m1", [10, 0, 0], &["toolu_1"]),
+            reply_of(THIRD, Some("toolu_1"), 11_000, "s1", [100, 0, 0], &[]),
+            result(
+                12_000,
+                "r1",
+                [10, 0, 0, 0],
+                json!({OPUS: total([10, 0, 0, 0]), THIRD: total([100, 0, 0, 0])}),
+            ),
+            init(20_000, ENGINE),
+            reply(20_500, "m2", [10, 0, 0], &["toolu_2"]),
+            reply_of(THIRD, Some("toolu_2"), 21_000, "s2", [10, 0, 0], &[]),
+            reply_of(HAIKU, None, 21_500, "m3", [10, 0, 0], &[]),
+            end(
+                result(
+                    22_000,
+                    "r2",
+                    [20, 0, 0, 0],
+                    json!({
+                        OPUS: total([20, 0, 0, 0]), HAIKU: total([10, 0, 0, 0]),
+                        THIRD: total([110, 0, 0, 0]),
+                    }),
+                ),
+                &["m2", "m3"],
+            ),
+        ];
+        let whole = read(&page(&events), since(20_000)).unwrap();
+        for model in [OPUS, HAIKU, THIRD] {
+            assert_eq!(
+                turn(&whole.events, "r2", model).counts(),
+                some([10, 0, 0, 0, 0])
+            );
+        }
+        assert_eq!(whole.diagnostics.unmatched_turns, 0);
+        events.remove(8);
+        let parsed = read(&page(&events), since(20_000)).unwrap();
+        own(&parsed, [20, 0, 0, 0]);
+        // The tool calls of the replies that are here stay.
+        assert_eq!(tools(&parsed.events), ["toolu_2"]);
+
+        // `init` names one model and the only request another one. The total
+        // of the first equals the usage of the turn as well.
+        let mut events = vec![
+            starting(0, "r0", json!({})),
+            init(10_000, ENGINE),
+            reply(10_500, "m1", [2, 10, 3], &[]),
+            result(
+                12_000,
+                "r1",
+                [2, 10, 3, 5],
+                json!({OPUS: total([2, 10, 3, 5])}),
+            ),
+            init(20_000, ENGINE),
+            reply_of(HAIKU, None, 20_500, "m2", [2, 10, 3], &[]),
+            end(
+                result(
+                    22_000,
+                    "r2",
+                    [2, 10, 3, 5],
+                    json!({OPUS: total([2, 10, 3, 5]), HAIKU: total([2, 10, 3, 5])}),
+                ),
+                &["m2"],
+            ),
+        ];
+        let whole = read(&page(&events), since(20_000)).unwrap();
+        assert_eq!(turns(&whole.events).len(), 1);
+        assert_eq!(
+            turn(&whole.events, "r2", HAIKU).counts(),
+            some([2, 10, 3, 5, 0])
+        );
+        events.remove(5);
+        own(&read(&page(&events), since(20_000)).unwrap(), [2, 10, 3, 5]);
+    }
+}
+
+/// Whatever events a file lacks, a turn is refused, has one partial record for
+/// all of it, or has complete records that are among those of the whole file.
+/// So no later import can count a part of it again, and it never takes a tool
+/// call of another turn.
+#[test]
+fn an_incomplete_file_never_changes_whose_usage_it_is() {
+    const THIRD: &str = "claude-sonnet-5-6";
+    let session = |listed: bool| {
+        let end = |at: i64, uuid: &str, own: [u64; 4], totals: Value, ids: &[&str]| {
+            let mut end = result(at, uuid, own, totals);
+            let body = &mut end["result"]["internal_anthropic_catchall"];
+            if listed {
+                body["begun_message_ids"] = json!(ids);
+            }
+            if uuid == "r3" {
+                body["subagent_stats"] = json!({"spawned": 1});
+            }
+            end
+        };
+        let v = [2, 10, 3, 5];
+        vec![
+            starting(0, "r0", json!({})),
+            init(10_000, ENGINE),
+            reply(10_500, "m1", [2, 10, 3], &["t1"]),
+            end(12_000, "r1", v, json!({OPUS: total(v)}), &["m1"]),
+            // The same usage on another model than that of `init`.
+            init(20_000, ENGINE),
+            reply_of(HAIKU, None, 20_500, "m2", [2, 10, 3], &["t2"]),
+            end(
+                22_000,
+                "r2",
+                v,
+                json!({OPUS: total(v), HAIKU: total(v)}),
+                &["m2"],
+            ),
+            // Two main models, a compaction and a subagent.
+            init(30_000, ENGINE),
+            compacting(30_200),
+            reply(30_500, "m3", [1, 1, 1], &["t3"]),
+            reply_of(THIRD, Some("t3"), 30_700, "s3", [4, 0, 0], &["t3s"]),
+            reply_of(HAIKU, None, 31_000, "m4", [1, 2, 3], &["t4"]),
+            end(
+                32_000,
+                "r3",
+                [2, 3, 4, 5],
+                json!({
+                    OPUS: total([10, 18, 11, 14]), HAIKU: total([3, 12, 6, 8]),
+                    THIRD: total([4, 0, 0, 3]),
+                }),
+                &["m3", "m4"],
+            ),
+            // The totals began again.
+            init(50_000, ENGINE),
+            reply(50_500, "m6", [2, 10, 3], &["t6"]),
+            reply_of(HAIKU, None, 50_800, "m7", [3, 12, 6], &["t7"]),
+            end(
+                52_000,
+                "r5",
+                [5, 22, 9, 13],
+                json!({OPUS: total(v), HAIKU: total([3, 12, 6, 8])}),
+                &["m6", "m7"],
+            ),
+        ]
+    };
+    let starts = [10_000, 20_000, 30_000, 50_000];
+    let of = |raw: &str, start: i64| {
+        let filter = EventsFilter {
+            since_ms: Some(T0 + start),
+            until_ms: Some(T0 + start),
+        };
+        read(raw, filter).map(|parsed| parsed.events)
+    };
+    let usage = |events: &[EventEnvelope]| -> Vec<Value> {
+        let records = events
+            .iter()
+            .filter(|e| matches!(e.payload, EventPayload::RequestCompleted { .. }));
+        records.map(|e| serde_json::to_value(e).unwrap()).collect()
+    };
+    for listed in [true, false] {
+        let events = session(listed);
+        let whole = starts.map(|start| of(&page(&events), start).unwrap());
+        assert_eq!(whole.each_ref().map(|e| turns(e).len()), [1, 1, 3, 2]);
+        // One event, two events, and every event of one kind.
+        let mut lacks: Vec<Vec<usize>> = (0..events.len())
+            .flat_map(|a| (a..events.len()).map(move |b| vec![a, b]))
+            .collect();
+        for kind in ["system", "assistant", "result"] {
+            lacks.push(
+                (0..events.len())
+                    .filter(|at| events[*at].get(kind).is_some())
+                    .collect(),
+            );
+        }
+        let mut read = 0;
+        for lack in lacks {
+            let mut rest = events.clone();
+            let gone: Vec<String> = lack.iter().map(|at| id_of(&events[*at]).into()).collect();
+            rest.retain(|event| !gone.iter().any(|id| id == id_of(event)));
+            let raw = page(&rest);
+            for (start, whole) in starts.iter().zip(&whole) {
+                let Ok(held) = of(&raw, *start) else { continue };
+                read += 1;
+                let own = tools(whole);
+                assert!(tools(&held).iter().all(|id| own.contains(id)), "{gone:?}");
+                let (held, whole) = (usage(&held), usage(whole));
+                let partial =
+                    |record: &Value| record["provenance"]["completeness"] == json!("partial");
+                assert!(
+                    held.iter().all(|record| whole.contains(record))
+                        || (held.len() == 1 && partial(&held[0])),
+                    "{start} without {gone:?}: {held:?}"
+                );
+            }
+        }
+        assert!(read > 400, "{read}");
+    }
 }
 
 /// One turn is one Run's, and a partial record stands for all of it: the
@@ -1166,6 +1415,43 @@ fn the_turns_of_a_run_are_found_page_by_page() {
     let whole = list(&page(&session), None, None);
     assert_eq!(whole.read_before_id, None);
     assert_eq!(whole.turns.len(), 4);
+
+    // The newest page holds the end of a long turn and neither its `init` nor
+    // the result before it, or nothing that is read at all. The page before
+    // it is named all the same, up to the one that begins the turn.
+    let mut session = three_turns();
+    let output = |at: i64| event("system", at, &format!("o{at}"), json!({"subtype": "hook"}));
+    session.splice(
+        10..10,
+        (0..6).map(|n| reply(30_600 + n * 100, "m3", [1, 20, 4], &[])),
+    );
+    for tail in [None, Some(4)] {
+        session.extend((0..tail.unwrap_or(0)).map(|n| output(32_100 + n)));
+        let mut text = page_before(&session, None, 4);
+        let mut pages = 1;
+        let listed = loop {
+            let listed = list(&text, Some(31_000), Some(33_000));
+            let Some(cursor) = &listed.read_before_id else {
+                break listed;
+            };
+            match (listed.turns.as_slice(), tail) {
+                ([], Some(_)) => {}
+                (turns, _) => {
+                    assert_eq!(turns, [ended(30_000, Some("missing_turn_baseline"))]);
+                    let error = read(&text, since(30_000)).unwrap_err();
+                    assert!(error.contains("(missing_turn_baseline)"), "{error}");
+                }
+            }
+            text = format!("{}{text}", page_before(&session, Some(cursor), 4));
+            pages += 1;
+        };
+        assert_eq!(listed.turns, [ended(30_000, None)]);
+        assert_eq!(
+            (listed.since_ms, listed.until_ms),
+            (Some(T0 + 20_001), Some(T0 + 30_000))
+        );
+        assert_eq!(pages, if tail.is_some() { 5 } else { 4 });
+    }
 
     // The totals of a restarted worker give a baseline, but a turn of the
     // Run can still lie before them.

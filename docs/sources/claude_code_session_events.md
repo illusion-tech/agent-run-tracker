@@ -56,7 +56,7 @@ oldest supported engine is 2.1.287, the oldest that was measured.
 | `conflicting_record` | One event ID has two contents |
 | `multiple_source_anchors` | The file holds several sessions and `--source-anchor` names none |
 | `source_anchor_mismatch` | No event is of the session that `--source-anchor` names |
-| `missing_engine_version` | The file holds a `result` and no `init` |
+| `missing_engine_version` | A selected turn has no `init` of its own ([Turns](#turns)) |
 | `unsupported_engine_version` | An `init` states an older version, or none of three numbers |
 | `unconnected_pages` | The range holds two pages that do not connect |
 | `missing_turn_baseline` | The totals before the first selected turn are unknown ([Baseline](#baseline)) |
@@ -83,6 +83,12 @@ Every turn begins with one `system` event `init` and ends with one `result`. A
 turn starts `duration_ms` before the `created_at` of its `result`. The events of
 a request state their input exactly but only a placeholder for their output, so
 the source has no usage per request. Its usage record is one turn and one model.
+
+A turn whose `init` is not in the file is refused (`missing_engine_version`):
+neither its engine nor its first event is known, and the events before it can
+belong to the turn before. Pages that were read without some `kinds` can lack
+it. An `init` is the turn's own when it is no more than a second earlier than
+the start, or when the messages after it are exactly those that the turn lists.
 
 A turn can lack its `result`, such as when the worker stopped in it. The next
 turn begins at its own `init`, so it takes neither the tool calls nor the usage
@@ -122,12 +128,19 @@ of `modelUsage` since the `result` before it:
 | `costUSD`, when `costBasis` is `list` or absent | `cost_usd` with `cost_basis = "sdk_estimated"`, rounded to 1e-9 |
 
 - **Agent models.** Only a model that a request of the turn names is published:
-  a reply of the main loop or of a subagent. For a turn that shows no reply of
+  a reply of the main loop or of a subagent. For a turn that made no request in
   the main loop, such as one that only compacted the context, it is the model of
   `init`. The engine also calls models for auxiliary work, such as the summary
   of a fetched page. Their growth is no part of the usage of a Run
   ([architecture section 3.6](../architecture.md#36-what-a-runs-usage-counts))
   and is counted in `auxiliary_totals`.
+- **Requests.** The messages of the main loop in the file must be all that the
+  turn made: their input and cache counts add up to those of `result.usage`, and
+  they are the ones that `begun_message_ids` lists, which newer engines write. A
+  turn that states usage and does not pass counts in `unmatched_turns`. A
+  request that the file lacks can name any model, so neither the models of the
+  turn nor a restart of the totals is known then. The turn publishes only
+  `result.usage`, as for an unproven growth, with the model `unknown`.
 - **Check.** Without a compaction and a subagent, the growth of the models of
   the main loop equals `result.usage`. A growth below it fails with
   `turn_usage_mismatch`. A growth above it needs a compaction or a subagent in
@@ -137,17 +150,13 @@ of `modelUsage` since the `result` before it:
 - **Unproven growth.** The growth is not known to be the turn's own in these
   cases: a growth above `result.usage` that neither a compaction nor a subagent
   explains; an interrupted turn, a failed turn without totals, or a reply to the
-  subagent of an earlier turn since the last reading; and a turn without an
-  `init` of its own, because the pages then leave events out. A compaction or a
-  subagent explains nothing in the last two. The turn keeps the growth only if
-  it is exactly `result.usage`. Otherwise it publishes only `result.usage`,
+  subagent of an earlier turn since the last reading; and an `init` that is more
+  than a second earlier than the start. A compaction or a subagent explains
+  nothing in the last two. The turn keeps the growth only if it is exactly
+  `result.usage`. Otherwise it publishes only `result.usage`,
   without a cost, with the gap `unreconciled_turn`, and counts in
   `unreconciled_turns`. The model of this one record is `unknown` when the main
   loop used several.
-- **Requests.** `begun_message_ids` lists the messages of a turn in newer
-  engines. A selected turn whose listed messages are not the ones in the file,
-  or whose messages do not add up to the input of `result.usage`, counts in
-  `unmatched_turns`. This changes no record.
 
 ### Baseline
 
@@ -176,6 +185,10 @@ and a worker that restarts writes one with the restored totals.
 | `tool_result` with the same ID in the same turn | The end, and `failed` when `is_error` is `true`, else `succeeded` |
 | No `tool_result` in the turn | Status `unknown`, no end, gap `missing_tool_result` |
 
+When the turn lists its messages, a call belongs to it only if one of them made
+the call or launched the subagent that did. Without a list, every call after its
+`init` does.
+
 `request_id` stays null, because no record is a request. A call of a subagent
 has the scope `run_tree`. The time of a call can include a wait, such as for a
 permission.
@@ -188,10 +201,10 @@ belongs to one Run file whatever models its records name
 ([Claims](../architecture.md#claims)).
 
 What a turn publishes depends on its own events and the readings before it, not
-on the other pages of a file. A file that was read with fewer kinds of events can
-still give one partial record for a turn, where a complete file gives one record
-per model. Such a record stands for the whole turn, so no other usage record of
-the turn may join it: `turn_usage_conflict`, in the writer and in `art validate`.
+on the other pages of a file. A file that lacks some of these events can still
+give one partial record for a turn, where a complete file gives one record per
+model. Such a record stands for the whole turn, so no other usage record of the
+turn may join it: `turn_usage_conflict`, in the writer and in `art validate`.
 
 ### Coverage
 
@@ -199,9 +212,13 @@ A Run of this source always has the gap `transcript_unrecorded_calls`, and its
 totals are never exact: nothing proves that the platform kept every event, and
 the usage of subagents has not been measured. In a turn with a compaction or a
 subagent, they can also hold auxiliary calls to the same model
-([Usage](#usage)). A subagent that outlives its turn
-is one such case: when a later turn holds replies of it, neither they nor their
-usage are published.
+([Usage](#usage)). Two cases leave usage out:
+
+- A subagent outlives its turn. When a later turn holds replies of it, neither
+  they nor their usage are published.
+- The engine computes a compaction ahead. Its usage is then in the totals of a
+  turn before the one that shows the compaction. Nothing in that turn explains
+  the growth, so only `result.usage` is published, as `unreconciled_turn`.
 
 ## Measured coverage
 
@@ -210,13 +227,15 @@ with sessions from 2026-10-02 on and engines 2.1.287 to 2.1.357.
 
 | Measure | Result |
 | --- | --- |
-| Turns whose messages add up to the input and cache counts of `result.usage` | 16 of 16 |
-| Complete turns with exactly one `init`, before every other event of the engine | 12 of 12 |
+| Turns whose messages add up to the input and cache counts of `result.usage` | 20 of 20 |
+| Complete turns with exactly one `init`, before every other event of the engine | 16 of 16 |
 | Pages whose events are in the order of `created_at`, which has microseconds | 3 of 3 |
-| Pages that share an event with the page before them after a `before_id` of their second event | 5 of 5 |
+| Pages that share an event with the page before them after a `before_id` of their second event | 10 of 10 |
+| Sessions whose newest 100 events begin within a turn that has ended | 2 of 3 |
 | Restarts of a worker after which the totals continued | 4 of 4 |
 | Last totals of a thread and the usage that the platform states for it | equal |
 | Turn with a compaction | its totals grew by 20,316 / 7,252,640 / 257,872 / 53,082 tokens (input, cache reads, cache writes, output), `result.usage` states 67 / 6,893,670 / 257,872 / 45,350 |
+| Turn before one whose compaction took 0.3 seconds | its totals grew by 2,157 / 373,786 / 441 / 5,723 tokens more than `result.usage` states |
 | Usage of a model that no reply names | seen in a turn that fetched five web pages |
 | Tool calls with a result in their own turn, in three of the threads | 193 of 193 |
 | Threads with a subagent | 0 |
@@ -241,9 +260,11 @@ the bounds of [Range import](ranges.md).
   select them. `since_ms` lies between the start of the first turn and that of
   the turn before it. It stays the same after an open turn has ended, so that a
   later import takes the same range. `read_before_id` is the `before_id` of the
-  next page to read, and null once the file reaches back to the first turn and
-  the reading before it, or to the start of the session. The field `refusal` of a
-  turn is the code with which an import that selects it fails.
+  next page to read, and null once the file reaches back to a `result` before
+  that time, or to the start of the session. It is there also when the newest
+  page lies within one long turn, or holds no event that this source reads. The
+  field `refusal` of a turn is the code with which an import that selects it
+  fails.
 - **Open turn**: a turn without a `result` has no usage yet and is never
   published, so the source has no `--finalize`. A selected open turn is reported
   in `pending_requests`, the number of its messages and at least one, in
@@ -271,9 +292,14 @@ record. The tests require:
   for a subagent.
 - **Boundaries**: a refusal when a turn is missing between two pages; no tool
   call and no usage of a turn without a `result` in the next one; and only the
-  usage of the turn after a failed turn without totals, for a reply to the
-  subagent of an earlier turn, and in pages that leave the `init` out. A
-  compaction explains none of them.
+  usage of the turn after a failed turn without totals and for a reply to the
+  subagent of an earlier turn. A compaction explains neither. A turn without an
+  `init` of its own is refused.
+- **Missing events**: a synthetic session without any one or two of its events,
+  and without any one kind of them. Each turn is refused, has one partial
+  record, or has records that are among those of the whole session, and no turn
+  has a tool call of another one. A missing request of the main loop leaves the
+  model `unknown`, also when the totals seem to have begun again.
 - **Identity**: no second usage record beside a partial one, and no turn in two
   Runs, in the writer and in the validation.
 - **Failures**: an unknown usage after a crash, `cancelled` after an abort.
@@ -282,7 +308,8 @@ record. The tests require:
   twice, from content blocks, and with a reply and a `result` of one millisecond
   on two pages.
 - **Ranges**: whole turns, for adjacent Runs of one session. The listing leads
-  from the newest page of a long session to the turns of a Run and no further.
+  from the newest page of a long session to the turns of a Run and no further,
+  also from a page within one long turn.
 - **Counts**: the same `turn_usage_records` in the preview and in the report, and
   no requests.
 - **One source**: `anchor_source_conflict` for a session whose transcript is
