@@ -63,6 +63,7 @@ arg-ingest-inspect-from-seq = 可选：OpenCode 适配器按消息 seq 筛选 >=
 arg-ingest-inspect-from-step = 可选：Antigravity 适配器按 PLANNER_RESPONSE 步号筛选 >= from_step 的请求组。
 arg-ingest-inspect-harness = 原查询的执行框架入口。
 arg-ingest-inspect-located-stdin = 读取 locate --json --local 结果，按独立提供的授权范围重新定位。
+arg-ingest-inspect-previous-ended-ms = 仅与 --turns 同用。同一会话里上一个 Run 的 ended_at_ms。那时已经开始的一轮归上一个 Run，不会列出。
 arg-ingest-inspect-producer-id = 预览使用的生产者 ID。
 arg-ingest-inspect-run = 预览使用的 Run ID。
 arg-ingest-inspect-sessions-root = 本次允许读取的本机绝对目录。
@@ -71,7 +72,7 @@ arg-ingest-inspect-source-anchor = 上游会话 ID。ZCode、OpenCode 必填。�
 arg-ingest-inspect-to-ordinal = Codex Desktop 最后序号（含）。
 arg-ingest-inspect-to-seq = 可选：OpenCode 适配器按消息 seq 筛选 <= to_seq 的消息（含边界）。
 arg-ingest-inspect-to-step = 可选：Antigravity 适配器按 PLANNER_RESPONSE 步号筛选 <= to_step 的请求组。
-arg-ingest-inspect-turns = 仅用于 claude-code-events。列出在 --since-ms 与 --until-ms 之间（例如 Run 的开始与结束时刻）运行过的轮次、选中它们的区间，以及文件还不够早时下一页要用的 before_id。
+arg-ingest-inspect-turns = 仅用于 claude-code-events。列出始于 --since-ms、止于 --until-ms 的 Run 的轮次、选中它们的区间，以及文件还不够早时下一页要用的 before_id。
 arg-ingest-inspect-until-ms = 可选：Antigravity 按 PLANNER_RESPONSE.created_at_ms、Claude Code 转录按请求起点、Claude Code OTel 日志按请求事件时间、MiniMax Code 按请求创建时刻、ZCode 与 Claude Code 会话事件按轮次起点筛选 <= until_ms 的请求。
 arg-ingest-locate-harness = 已核实的执行框架规范 ID。
 arg-ingest-locate-local = 唯一匹配时返回私有路径和复核信息。不要将结果写入共享日志。

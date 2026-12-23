@@ -158,16 +158,17 @@ impl Text {
         for m in &group.models {
             let id = self.data_field(m.model_id.as_deref(), "unknown");
             let effort = field(m.effort.as_deref().unwrap_or("unspecified"));
-            let kind = match m.kind {
-                RecordKind::Request => "request",
-                RecordKind::Snapshot => "snapshot",
-                RecordKind::Summary => "summary",
-                RecordKind::Turn => "turn",
+            // The field value of Compact and the noun of Pretty.
+            let (kind, noun) = match m.kind {
+                RecordKind::Request => ("request", "request"),
+                RecordKind::Snapshot => ("snapshot", "snapshot"),
+                RecordKind::Summary => ("summary", "summary"),
+                RecordKind::Turn => ("turn", "turn-record"),
             };
             if self.pretty {
                 self.row(
                     "    Model",
-                    format!("{id} [{effort}]  ·  {}", self.quantity(m.records, kind)),
+                    format!("{id} [{effort}]  ·  {}", self.quantity(m.records, noun)),
                 );
                 if let Some(t) = &m.tokens {
                     self.row("      Tokens", self.token_fields(t));

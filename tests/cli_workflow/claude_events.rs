@@ -563,20 +563,19 @@ fn a_file_completed_later_never_counts_a_turn_twice() {
         22_000,
         "r2",
         [2, 10, 3, 5],
-        json!({OPUS: total([11, 20, 6, 14]), HAIKU: total([5, 0, 0, 9])}),
+        json!({OPUS: total([4, 20, 6, 8]), HAIKU: total([5, 0, 0, 9])}),
     );
     spawned["result"]["internal_anthropic_catchall"]["subagent_stats"] = json!({"spawned": 1});
     let whole = vec![
         starting(0, "r0", json!({})),
         init(10_000, "2.1.357"),
-        compacting(10_200),
         reply(10_500, "m1", [2, 10, 3], &[]),
         reply_of(HAIKU, None, 11_000, "m2", [1, 0, 0], &[]),
         result(
             12_000,
             "r1",
             [3, 10, 3, 5],
-            json!({OPUS: total([9, 10, 3, 9]), HAIKU: total([1, 0, 0, 2])}),
+            json!({OPUS: total([2, 10, 3, 3]), HAIKU: total([1, 0, 0, 2])}),
         ),
         init(20_000, "2.1.357"),
         reply(20_500, "m3", [2, 10, 3], &["toolu_1"]),
@@ -605,7 +604,7 @@ fn a_file_completed_later_never_counts_a_turn_twice() {
     // Without the reply of the subagent, its model is unproven and left out.
     // The complete file adds it, once.
     let since = ["--since-ms", &second_turn];
-    let first = run(&import(&without(8), since));
+    let first = run(&import(&without(7), since));
     assert_eq!(
         (&first["events_written"], &first["auxiliary_totals"]),
         (&json!(2), &json!(1))
@@ -616,11 +615,11 @@ fn a_file_completed_later_never_counts_a_turn_twice() {
         (&json!(1), &json!(0))
     );
     assert_eq!(run(&import(&page(&whole), since))["events_written"], 0);
-    // Without its compaction, the first turn has one partial record. The
+    // Without one of its replies, the first turn has one partial record. The
     // records by model that the complete file gives would count it again.
     let until = (T0 + 10_000).to_string();
     let until = ["--until-ms", &until];
-    let partial = run(&import(&without(2), until));
+    let partial = run(&import(&without(3), until));
     assert_eq!(
         (&partial["events_written"], &partial["unreconciled_turns"]),
         (&json!(1), &json!(1))
@@ -639,11 +638,104 @@ fn a_file_completed_later_never_counts_a_turn_twice() {
     }
     assert_eq!(fs::read(&other).unwrap(), before);
     cli.validate();
-    // The report holds each turn once: 14 - 9 and 9 - 2 of the second turn,
-    // and the own usage of the first.
+    // The report holds what each turn states of itself, once. The usage of
+    // the subagent is in the record of its model, but not proven.
     let report = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
-    assert_eq!(count(&report, "observed_output_tokens"), 5 + 7 + 5);
+    assert_eq!(count(&report, "observed_output_tokens"), 5 + 5);
     assert_eq!(count(&report, "turn_usage_records"), 3);
+}
+
+/// A turn in which one Run ended and the next one started goes to the first of
+/// them, whichever imports first, and never keeps the other from its own turns.
+#[test]
+fn a_turn_of_two_runs_goes_to_the_one_in_which_it_began() {
+    let turn = |n: i64| {
+        let at = n * 10_000;
+        let sum = u64::try_from(n).unwrap();
+        [
+            init(at + 100, "2.1.357"),
+            reply(
+                at + 500,
+                &format!("m{n}"),
+                [1, 0, 0],
+                &[&format!("toolu_{n}")],
+            ),
+            result(
+                at + 2_000,
+                &format!("r{n}"),
+                [1, 0, 0, 5],
+                json!({OPUS: total([sum, 0, 0, sum * 5])}),
+            ),
+        ]
+    };
+    let mut events = vec![starting(0, "r0", json!({}))];
+    events.extend((1..=3).flat_map(turn));
+    // The first Run ended in the second turn, in which the next one started.
+    let handoff = [(T0 + 21_000).to_string(), (T0 + 21_500).to_string()];
+    let began = (T0 + 10_600).to_string();
+    let first = ["--since-ms", &began, "--until-ms", &handoff[0]];
+    let second = [
+        "--since-ms",
+        &handoff[1],
+        "--previous-ended-ms",
+        &handoff[0],
+    ];
+    let import = |order: [usize; 2]| {
+        let cli = Cli::new();
+        let path = cli.file(&page(&events));
+        let runs = [(); 2].map(|()| {
+            let run = cli.start();
+            cli.end_with("missing_response_records");
+            run
+        });
+        for n in order {
+            let list = [
+                "ingest",
+                "inspect",
+                "claude-code-events",
+                "--file",
+                &path,
+                "--turns",
+            ];
+            let range = if n == 0 { &first } else { &second };
+            let listed = cli.json(&[&list[..], range].concat());
+            assert_eq!(listed["read_before_id"], Value::Null);
+            let mut args = vec!["ingest", "claude-code-events", "--file", &path];
+            args.extend(["--run", &runs[n].0, "--since-ms"]);
+            let bounds = [&listed["since_ms"], &listed["until_ms"]].map(Value::to_string);
+            args.push(&bounds[0]);
+            if n == 0 {
+                args.extend(["--until-ms", &bounds[1]]);
+            }
+            // One usage record and one tool call a turn.
+            let turns = listed["turns"].as_array().unwrap().len();
+            assert_eq!(turns, 2 - n);
+            assert_eq!(cli.json(&args)["events_written"], turns * 2);
+        }
+        cli.validate();
+        let report = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+        assert_eq!(count(&report, "observed_output_tokens"), 15);
+        runs.map(|(_, file)| {
+            let text = fs::read_to_string(file).unwrap();
+            let held = |id: &str| text.contains(&format!(":turn:{id}:"));
+            ["r1", "r2", "r3"].map(held)
+        })
+    };
+    for order in [[0, 1], [1, 0]] {
+        assert_eq!(import(order), [[true, true, false], [false, false, true]]);
+    }
+
+    // The option is one of the listing alone.
+    let cli = Cli::new();
+    let path = cli.file(&page(&events));
+    let mut args = vec!["ingest", "inspect", "claude-code-events", "--file", &path];
+    args.extend(second);
+    let out = cli.art(&args);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--turns"),
+        "{out:?}"
+    );
 }
 
 /// The text of the preview names turns where the report does.
@@ -685,5 +777,114 @@ fn the_text_preview_counts_turns_and_lists_them() {
         let listed = text(lang, &turns);
         assert!(listed.contains(open), "{listed}");
         assert!(listed.contains(&format!("{}", T0 + 1_000)), "{listed}");
+    }
+}
+
+/// An auxiliary call to the model of a turn is in its running totals like the
+/// compaction of the turn. No report shows it as usage that is known at least.
+#[test]
+fn no_report_shows_a_possible_auxiliary_call_as_a_lower_bound() {
+    let cli = Cli::new();
+    // The main loop used 10 tokens, the compaction 5, an auxiliary call 100.
+    // The next turn has no more than its own usage, so its cost is known.
+    let events = [
+        starting(0, "r0", json!({})),
+        init(10_100, "2.1.357"),
+        compacting(10_200),
+        reply(10_500, "m1", [4, 3, 2], &[]),
+        result(
+            12_000,
+            "r1",
+            [4, 3, 2, 1],
+            json!({OPUS: total([84, 13, 12, 6])}),
+        ),
+        init(20_100, "2.1.357"),
+        reply(20_500, "m2", [2, 2, 2], &[]),
+        result(
+            22_000,
+            "r2",
+            [2, 2, 2, 1],
+            json!({OPUS: total([86, 15, 14, 7])}),
+        ),
+        init(30_100, "2.1.357"),
+        reply(30_500, "m3", [1, 1, 1], &[]),
+    ];
+    let (run, file) = cli.start();
+    let path = cli.file(&page(&events));
+    let import = cli.json(&["ingest", "claude-code-events", "--file", &path]);
+    assert_eq!(import["events_written"], 2);
+    cli.end();
+    cli.validate();
+
+    // The record keeps what upstream states, apart from what is proven.
+    let text = fs::read_to_string(&file).unwrap();
+    let record: Value = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .find(|record: &Value| record["native_event_id"] == "r1")
+        .unwrap();
+    assert_eq!(record["raw_usage"]["input_tokens"], 84);
+    assert_eq!(record["raw_usage"]["cost_usd"], 0.115);
+    assert_eq!(record["observed_usage"]["uncached_input_tokens"], 4);
+    assert_eq!(record["usage"]["output_tokens"], Value::Null);
+    assert_eq!(record["cost_usd"], Value::Null);
+
+    let task = "gh:illusion-tech/demo#1";
+    let runs = ["runs", task, "--run", &run];
+    let report = |args: &[&str]| cli.json(&[&["report"][..], args].concat());
+    let tokens = &report(&runs)["runs"][0]["direct"]["tokens"];
+    assert_eq!(tokens["exact"]["total_tokens"], Value::Null);
+    assert_eq!(tokens["observed"]["total_tokens"], 17);
+    let summary = report(&["task", task]);
+    assert_eq!(summary["observed_input_tokens"], 15);
+    assert_eq!(summary["observed_output_tokens"], 2);
+    assert_eq!(summary["estimated_cost_usd"], Value::Null);
+    assert_eq!(summary["observed_estimated_cost_usd"], 0.007);
+    let breakdown = report(&["breakdown", task, "--by", "all"]);
+    assert_eq!(breakdown["tokens"], Value::Null);
+    assert_eq!(breakdown["observed_tokens"], 17);
+    for by in ["role", "harness", "status", "model"] {
+        let group = &breakdown["by"][by]["groups"][0];
+        assert_eq!(group["observed_tokens"], 17, "{by}");
+        assert_eq!(group["observed_estimated_cost_usd"], 0.007, "{by}");
+    }
+    // Nothing else is missing: the Run needs no action.
+    let doctor = report(&["doctor"]);
+    assert_eq!(doctor["completeness_gaps"], json!([]));
+    let gap = doctor["lower_bound_runs"][0]["gap_reason"].as_str();
+    assert!(
+        gap.unwrap().contains("unseparated_turn_usage"),
+        "{doctor:#}"
+    );
+
+    let shown = |format: &str, args: &[&str]| {
+        let mut all = vec!["--data-repo", "data", "--repo", "demo", "report", format];
+        all.extend_from_slice(args);
+        let out = run_art(&cli.root, &cli.root.join("config.json"), &all);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let by_model = ["breakdown", task, "--by", "model"];
+    for (format, args, known) in [
+        ("--pretty", &runs[..], "≥17 total"),
+        ("--pretty", &runs, "0.007 USD observed"),
+        ("--pretty", &runs, "2 turn records"),
+        ("--pretty", &by_model, "≥17"),
+        ("--pretty", &["task", task], "15 input tokens"),
+        ("--compact", &runs, "observed_total=17"),
+        ("--compact", &by_model, "observed_tokens=17"),
+        (
+            "--compact",
+            &["task", task],
+            "input_tokens=15 output_tokens=2",
+        ),
+    ] {
+        let text = shown(format, args);
+        assert!(text.contains(known), "{known}: {text}");
+        // What the totals grew by in the first turn, and in both.
+        for sum in ["115", "122", "109", "0.115", "0.122"] {
+            let mut words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'));
+            assert!(words.all(|word| word != sum), "{sum}: {text}");
+        }
     }
 }

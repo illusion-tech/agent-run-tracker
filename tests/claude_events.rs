@@ -56,22 +56,56 @@ fn err(raw: &str) -> String {
 struct Turn<'a> {
     event: &'a EventEnvelope,
     usage: &'a NormalizedUsage,
+    observed: Option<&'a NormalizedUsage>,
+    raw: Option<&'a Value>,
     cost: Option<f64>,
     times: (i64, i64),
     status: RunStatus,
     provenance: &'a Provenance,
 }
 
+/// Input, cache reads, cache writes, output and reasoning.
+fn counts_of(usage: &NormalizedUsage) -> [Option<u64>; 5] {
+    [
+        usage.uncached_input_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_write_input_tokens,
+        usage.output_tokens,
+        usage.reasoning_output_tokens,
+    ]
+}
+
 impl Turn<'_> {
-    /// Input, cache reads, cache writes, output and reasoning.
+    /// The usage of a record that states it exactly.
     fn counts(&self) -> [Option<u64>; 5] {
-        [
-            self.usage.uncached_input_tokens,
-            self.usage.cache_read_input_tokens,
-            self.usage.cache_write_input_tokens,
-            self.usage.output_tokens,
-            self.usage.reasoning_output_tokens,
+        assert_eq!(self.observed, None);
+        counts_of(self.usage)
+    }
+
+    /// What the totals grew by in a record that cannot tell how much of it is
+    /// an agent's, and the input, cache and output counts that are proven to
+    /// be. Such a record states neither a usage nor a cost.
+    fn unseparated(&self) -> ([u64; 5], Option<[u64; 4]>) {
+        assert_eq!(*self.usage, NormalizedUsage::default());
+        assert_eq!(self.cost, None);
+        assert_eq!(self.provenance.completeness, Completeness::Partial);
+        assert_eq!(
+            self.provenance.gap_reason.as_deref(),
+            Some("unseparated_turn_usage")
+        );
+        let grown = [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "output_tokens",
+            "thinking_tokens",
         ]
+        .map(|key| self.raw.unwrap()[key].as_u64().unwrap());
+        let own = self.observed.map(|own| {
+            let [input, read, write, output, _] = counts_of(own);
+            [input, read, write, output].map(Option::unwrap)
+        });
+        (grown, own)
     }
 }
 
@@ -84,6 +118,8 @@ fn turn<'a>(events: &'a [EventEnvelope], result: &str, model: &str) -> Turn<'a> 
         .unwrap_or_else(|| panic!("no {id}"));
     let EventPayload::RequestCompleted {
         usage,
+        observed_usage,
+        raw_usage,
         cost_usd,
         cost_basis,
         started_at_ms,
@@ -102,6 +138,8 @@ fn turn<'a>(events: &'a [EventEnvelope], result: &str, model: &str) -> Turn<'a> 
     Turn {
         event,
         usage,
+        observed: observed_usage.as_deref(),
+        raw: raw_usage.as_deref(),
         cost: *cost_usd,
         times: (started_at_ms.unwrap(), ended_at_ms.unwrap()),
         status: *status,
@@ -165,11 +203,15 @@ fn each_turn_publishes_its_usage_by_model() {
     assert_eq!(first.provenance.completeness, Completeness::Complete);
     assert_eq!(first.event.native_event_id, Some(result_id(1)));
 
-    // The compaction is in the running totals alone, and the result that a
-    // restarted worker writes next is no turn.
+    // The compaction is in the running totals alone, where an auxiliary call
+    // would be as well: only the turn's own usage is proven. The result that
+    // a restarted worker writes next is no turn.
     let compacted = turn(events, &result_id(2), OPUS);
-    assert_eq!(compacted.counts(), some([30, 2500, 700, 940, 75]));
-    assert_eq!(compacted.cost, Some(0.25));
+    assert_eq!(
+        compacted.unseparated(),
+        ([30, 2500, 700, 940, 75], Some([4, 500, 700, 40]))
+    );
+    assert_eq!(compacted.raw.unwrap()["cost_usd"], json!(0.25));
     assert_eq!(compacted.provenance.scope, MetricScope::RunSelf);
 
     // A turn with a subagent: both models, over the whole tree. What Haiku
@@ -178,8 +220,8 @@ fn each_turn_publishes_its_usage_by_model() {
     assert_eq!(main.counts(), some([6, 2480, 100, 60, 5]));
     assert_eq!(main.cost, Some(0.125));
     let subagent = turn(events, &result_id(4), HAIKU);
-    assert_eq!(subagent.counts(), some([10, 400, 430, 75, 0]));
-    assert_eq!(subagent.cost, Some(0.0025));
+    assert_eq!(subagent.unseparated(), ([10, 400, 430, 75, 0], None));
+    assert_eq!(subagent.raw.unwrap()["cost_usd"], json!(0.0025));
     assert_eq!(main.provenance.scope, MetricScope::RunTree);
     assert_eq!(subagent.provenance.scope, MetricScope::RunTree);
 
@@ -310,10 +352,18 @@ fn turns_add_up_to_the_running_totals_of_the_session() {
     let mut cost = 0.0;
     for n in [1, 2, 4, 5] {
         let turn = turn(&parsed.events, &result_id(n), OPUS);
-        for (sum, count) in counts.iter_mut().zip(turn.counts()) {
-            *sum += count.unwrap();
+        let (grown, usd) = if n == 2 {
+            (
+                turn.unseparated().0,
+                turn.raw.unwrap()["cost_usd"].as_f64().unwrap(),
+            )
+        } else {
+            (turn.counts().map(Option::unwrap), turn.cost.unwrap())
+        };
+        for (sum, count) in counts.iter_mut().zip(grown) {
+            *sum += count;
         }
-        cost += turn.cost.unwrap();
+        cost += usd;
     }
     // `modelUsage` of the fourth turn.
     assert_eq!(counts, [44, 8480, 2060, 1310, 200]);
@@ -328,13 +378,15 @@ fn a_report_shows_turns_as_a_lower_bound_and_counts_no_requests() {
     assert_eq!(summary.run_level_usage_summaries, 0);
     assert!(!summary.request_count_known);
     assert_eq!(summary.output_tokens, None);
-    // Every published turn, the subagent and the own usage of the last one.
+    // What every turn states of itself, without the compaction and the
+    // subagent, whose share of the totals nothing proves.
     assert_eq!(
         summary.observed_output_tokens,
-        Some(300 + 940 + 60 + 75 + 10 + 25 + 30)
+        Some(300 + 40 + 60 + 10 + 25 + 30)
     );
     for gap in [
         "transcript_unrecorded_calls",
+        "unseparated_turn_usage",
         "unreconciled_turn",
         "missing_usage",
     ] {
@@ -469,8 +521,8 @@ fn a_turn_that_only_compacted_belongs_to_the_model_of_the_session() {
         result(12_000, "r1", [0; 4], json!({OPUS: total([20, 300, 0, 7])})),
     ]));
     assert_eq!(
-        turn(&parsed.events, "r1", OPUS).counts(),
-        some([20, 300, 0, 7, 0])
+        turn(&parsed.events, "r1", OPUS).unseparated(),
+        ([20, 300, 0, 7, 0], None)
     );
 }
 
@@ -679,6 +731,9 @@ fn three_turns() -> Vec<Value> {
     ]
 }
 
+/// The growth in the last of the [`three_turns`], and its own usage.
+const THIRD_TURN: ([u64; 5], Option<[u64; 4]>) = ([8, 30, 4, 16, 0], Some([1, 20, 4, 6]));
+
 fn tools(events: &[EventEnvelope]) -> Vec<&str> {
     events
         .iter()
@@ -711,8 +766,7 @@ fn pages_that_do_not_connect_never_join_two_turns() {
     let whole = all(&format!("{third}{}{first}", page(&events[3..8])));
     assert_eq!(turns(&whole.events).len(), 3);
     let last = turn(&whole.events, "r3", OPUS);
-    assert_eq!(last.counts(), some([8, 30, 4, 16, 0]));
-    assert_eq!(last.provenance.gap_reason, None);
+    assert_eq!(last.unseparated(), THIRD_TURN);
     assert_eq!(tools(&whole.events), ["toolu_1", "toolu_2", "toolu_3"]);
 }
 
@@ -764,10 +818,7 @@ fn events_of_one_millisecond_keep_their_order_across_pages() {
         let begin = format!("{}{}", page(&events[6..]), page(&events[5..]));
         let parsed = read(&begin, since(30_000)).unwrap();
         assert_eq!(parsed.diagnostics.interrupted_turns, 0);
-        assert_eq!(
-            turn(&parsed.events, "r3", OPUS).counts(),
-            some([8, 30, 4, 16, 0])
-        );
+        assert_eq!(turn(&parsed.events, "r3", OPUS).unseparated(), THIRD_TURN);
         // Two pages alone, the newer one first.
         let two = format!("{}{}", page(&events[5..]), pages[0]);
         assert_eq!(turns(&all(&two).events), turns(&base.events));
@@ -816,10 +867,7 @@ fn a_turn_without_a_result_gives_nothing_to_the_next() {
     assert_eq!(turns(&parsed.events).len(), 2);
     assert_eq!(tools(&parsed.events), ["toolu_1", "toolu_3"]);
     assert_eq!(parsed.diagnostics.interrupted_turns, 1);
-    assert_eq!(
-        turn(&parsed.events, "r3", OPUS).counts(),
-        some([8, 30, 4, 16, 0])
-    );
+    assert_eq!(turn(&parsed.events, "r3", OPUS).unseparated(), THIRD_TURN);
 }
 
 /// Pages that were read without some kinds of events connect as well, and
@@ -842,7 +890,7 @@ fn a_turn_without_its_init_takes_nothing_of_the_turn_before() {
             let error = read(&raw, filter).unwrap_err();
             assert!(error.contains("(missing_engine_version)"), "{error}");
         }
-        let listed = claude_events::turns(None, &raw, &since(20_500)).unwrap();
+        let listed = claude_events::turns(None, &raw, &since(20_500), None).unwrap();
         assert_eq!(listed.turns.len(), 1);
         assert_eq!(
             listed.turns[0].refusal.as_deref(),
@@ -923,8 +971,8 @@ fn a_compaction_does_not_explain_the_usage_of_a_failed_turn() {
     ]);
     let parsed = all(&page(&events));
     assert_eq!(
-        turn(&parsed.events, "r4", OPUS).counts(),
-        some([10, 10, 10, 10, 0])
+        turn(&parsed.events, "r4", OPUS).unseparated(),
+        ([10, 10, 10, 10, 0], Some([1; 4]))
     );
 }
 
@@ -960,8 +1008,8 @@ fn a_model_of_an_earlier_turn_is_not_counted_again_for_a_subagent() {
     ];
     let parsed = all(&page(&[&earlier[..], &turn_of].concat()));
     assert_eq!(
-        turn(&parsed.events, "r2", HAIKU).counts(),
-        some([4, 0, 0, 7, 0])
+        turn(&parsed.events, "r2", HAIKU).unseparated(),
+        ([4, 0, 0, 7, 0], None)
     );
     assert_eq!(
         turn(&parsed.events, "r2", OPUS).counts(),
@@ -983,8 +1031,8 @@ fn a_model_of_an_earlier_turn_is_not_counted_again_for_a_subagent() {
     let cleared = later([2, 10, 3, 5], [104, 0, 0, 27]);
     let parsed = all(&page(&[&between[..], &cleared].concat()));
     assert_eq!(
-        turn(&parsed.events, "r2", HAIKU).counts(),
-        some([104, 0, 0, 27, 0])
+        turn(&parsed.events, "r2", HAIKU).unseparated(),
+        ([104, 0, 0, 27, 0], None)
     );
 }
 
@@ -1085,12 +1133,16 @@ fn a_missing_reply_leaves_the_model_of_its_turn_unknown() {
             ),
         ];
         let whole = read(&page(&events), since(20_000)).unwrap();
-        for model in [OPUS, HAIKU, THIRD] {
+        for model in [OPUS, HAIKU] {
             assert_eq!(
                 turn(&whole.events, "r2", model).counts(),
                 some([10, 0, 0, 0, 0])
             );
         }
+        assert_eq!(
+            turn(&whole.events, "r2", THIRD).unseparated(),
+            ([10, 0, 0, 0, 0], None)
+        );
         assert_eq!(whole.diagnostics.unmatched_turns, 0);
         events.remove(8);
         let parsed = read(&page(&events), since(20_000)).unwrap();
@@ -1134,7 +1186,7 @@ fn a_missing_reply_leaves_the_model_of_its_turn_unknown() {
 }
 
 /// Whatever events a file lacks, a turn is refused, has one partial record for
-/// all of it, or has complete records that are among those of the whole file.
+/// all of it, or has records that are among those of the whole file.
 /// So no later import can count a part of it again, and it never takes a tool
 /// call of another turn.
 #[test]
@@ -1168,23 +1220,23 @@ fn an_incomplete_file_never_changes_whose_usage_it_is() {
                 json!({OPUS: total(v), HAIKU: total(v)}),
                 &["m2"],
             ),
-            // Two main models, a compaction and a subagent.
+            // A compaction and a subagent.
             init(30_000, ENGINE),
             compacting(30_200),
             reply(30_500, "m3", [1, 1, 1], &["t3"]),
             reply_of(THIRD, Some("t3"), 30_700, "s3", [4, 0, 0], &["t3s"]),
-            reply_of(HAIKU, None, 31_000, "m4", [1, 2, 3], &["t4"]),
+            reply(31_000, "m4", [1, 2, 3], &["t4"]),
             end(
                 32_000,
                 "r3",
                 [2, 3, 4, 5],
                 json!({
-                    OPUS: total([10, 18, 11, 14]), HAIKU: total([3, 12, 6, 8]),
+                    OPUS: total([11, 20, 14, 17]), HAIKU: total(v),
                     THIRD: total([4, 0, 0, 3]),
                 }),
                 &["m3", "m4"],
             ),
-            // The totals began again.
+            // Two main models, and totals that began again.
             init(50_000, ENGINE),
             reply(50_500, "m6", [2, 10, 3], &["t6"]),
             reply_of(HAIKU, None, 50_800, "m7", [3, 12, 6], &["t7"]),
@@ -1214,7 +1266,7 @@ fn an_incomplete_file_never_changes_whose_usage_it_is() {
     for listed in [true, false] {
         let events = session(listed);
         let whole = starts.map(|start| of(&page(&events), start).unwrap());
-        assert_eq!(whole.each_ref().map(|e| turns(e).len()), [1, 1, 3, 2]);
+        assert_eq!(whole.each_ref().map(|e| turns(e).len()), [1, 1, 2, 2]);
         // One event, two events, and every event of one kind.
         let mut lacks: Vec<Vec<usize>> = (0..events.len())
             .flat_map(|a| (a..events.len()).map(move |b| vec![a, b]))
@@ -1251,19 +1303,21 @@ fn an_incomplete_file_never_changes_whose_usage_it_is() {
     }
 }
 
-/// One turn is one Run's, and a partial record stands for all of it: the
-/// writer and `art validate` refuse whatever would count a turn twice.
+/// One turn is one Run's, and a record of its own usage alone stands for all
+/// of it: the writer and `art validate` refuse whatever would count a turn
+/// twice.
 #[test]
 fn a_turn_is_never_counted_twice() {
-    // Two models of the main loop. Without the event of the compaction, the
-    // growth is not explained and the model of the rest is unknown.
-    let events = |compaction: bool| {
+    // A compaction, and a subagent on another model. Without the reply of the
+    // main loop, neither model is known.
+    let events = |whole: bool| {
         let mut events = vec![
             starting(0, "r0", json!({})),
             init(10_000, ENGINE),
             compacting(10_200),
-            reply(10_500, "m1", [2, 10, 3], &[]),
-            reply_of(HAIKU, None, 11_000, "m2", [1, 0, 0], &[]),
+            reply(10_500, "m1", [2, 10, 3], &["toolu_1"]),
+            reply_of(HAIKU, Some("toolu_1"), 11_000, "s1", [1, 0, 0], &[]),
+            reply(11_500, "m2", [1, 0, 0], &[]),
             result(
                 12_000,
                 "r1",
@@ -1271,8 +1325,8 @@ fn a_turn_is_never_counted_twice() {
                 json!({OPUS: total([9, 10, 3, 9]), HAIKU: total([1, 0, 0, 2])}),
             ),
         ];
-        if !compaction {
-            events.remove(2);
+        if !whole {
+            events.remove(5);
         }
         page(&events)
     };
@@ -1320,6 +1374,74 @@ fn a_turn_is_never_counted_twice() {
     }
     assert_eq!(std::fs::read_to_string(file(1)).unwrap(), held);
     let _ = std::fs::remove_dir_all(&root);
+
+    // The two records of the whole turn are no conflict, and with a proven
+    // part of one of them alone the report has a lower bound.
+    let summary = summary(&of(1, &complete));
+    assert_eq!(summary.turn_usage_records, 2);
+    assert_eq!(summary.output_tokens, None);
+    assert_eq!(summary.observed_output_tokens, Some(5));
+}
+
+/// An auxiliary call to the model of the turn is in the running totals like a
+/// compaction and a subagent: no report counts what may be its usage.
+#[test]
+fn an_auxiliary_call_to_the_same_model_raises_no_lower_bound() {
+    // The main loop used 10 tokens, the compaction 5, and an auxiliary call
+    // 100. The turn after it has nothing but its own usage.
+    let events = [
+        starting(0, "r0", json!({})),
+        init(10_000, ENGINE),
+        compacting(10_200),
+        reply(10_500, "m1", [4, 3, 2], &[]),
+        result(
+            12_000,
+            "r1",
+            [4, 3, 2, 1],
+            json!({OPUS: total([84, 13, 12, 6])}),
+        ),
+        init(20_000, ENGINE),
+        reply(20_500, "m2", [1, 1, 1], &[]),
+        result(
+            22_000,
+            "r2",
+            [1, 1, 1, 1],
+            json!({OPUS: total([85, 14, 13, 7])}),
+        ),
+    ];
+    let parsed = all(&page(&events));
+    assert_eq!(
+        turn(&parsed.events, "r1", OPUS).unseparated(),
+        ([84, 13, 12, 6, 0], Some([4, 3, 2, 1]))
+    );
+    assert_eq!(parsed.diagnostics, Diagnostics::default());
+    let summary = summary(&parsed.events);
+    assert_eq!((summary.input_tokens, summary.output_tokens), (None, None));
+    assert_eq!(summary.observed_input_tokens, Some(9 + 3));
+    assert_eq!(summary.observed_output_tokens, Some(1 + 1));
+    // The cost of the first turn is unknown, never the one of all calls.
+    assert_eq!(summary.estimated_cost_usd, None);
+    assert_eq!(summary.observed_estimated_cost_usd, Some(0.004));
+
+    // Nothing tells which of two models of the main loop the turn's own usage
+    // is of, so the turn has one record without a model.
+    let mut events = events.to_vec();
+    events[3] = reply(10_500, "m1", [3, 3, 2], &[]);
+    events.insert(4, reply_of(HAIKU, None, 11_000, "m3", [1, 0, 0], &[]));
+    events[5] = result(
+        12_000,
+        "r1",
+        [4, 3, 2, 1],
+        json!({OPUS: total([83, 13, 12, 5]), HAIKU: total([1, 0, 0, 1])}),
+    );
+    let parsed = all(&page(&events[..6]));
+    assert_eq!(turns(&parsed.events).len(), 1);
+    let own = turn(&parsed.events, "r1", "unknown");
+    assert_eq!(own.counts()[..4], [4, 3, 2, 1].map(Some));
+    assert_eq!(
+        own.provenance.gap_reason.as_deref(),
+        Some("unreconciled_turn")
+    );
 }
 
 /// A harness can save a tool result as content blocks, with the page as an
@@ -1342,6 +1464,73 @@ fn a_page_inside_a_content_block_is_read() {
     assert!(err(&cut).contains("(invalid_json)"));
 }
 
+/// A turn belongs to the Run that was active when it began, or else to the
+/// first one that started in it, whatever other Runs start before it ends.
+#[test]
+fn a_turn_belongs_to_the_run_in_which_it_began() {
+    let mut session = three_turns();
+    session.extend([init(40_000, ENGINE), reply(40_500, "m4", [1, 1, 1], &[])]);
+    let list = |raw: &str, run: (i64, Option<i64>), previous: Option<i64>| {
+        let filter = EventsFilter {
+            since_ms: Some(T0 + run.0),
+            until_ms: run.1.map(|at| T0 + at),
+        };
+        let previous = previous.map(|at| T0 + at);
+        let listed = claude_events::turns(None, raw, &filter, previous).unwrap();
+        let starts = listed.turns.iter();
+        let starts: Vec<_> = starts
+            .map(|turn| (turn.started_at_ms.map(|at| at - T0), turn.refusal.clone()))
+            .collect();
+        (
+            starts,
+            listed.since_ms.map(|at| at - T0),
+            listed.until_ms,
+            listed.read_before_id,
+        )
+    };
+    let ended = |at: i64| (Some(at), None);
+    let open = (None, None);
+    let whole = page(&session);
+
+    // The first Run started in the first turn, before which no Run was
+    // active, and ended in the second. The next one started in the same turn.
+    let first = (10_600, Some(21_000));
+    let second = (21_500, None);
+    let (turns_of_first, since_ms, until_ms, _) = list(&whole, first, None);
+    assert_eq!(turns_of_first, [ended(10_000), ended(20_000)]);
+    assert!(since_ms.unwrap() <= 10_000);
+    assert_eq!(until_ms, Some(T0 + 20_000));
+    let of_second = (vec![ended(30_000), open.clone()], Some(20_001), None, None);
+    assert_eq!(list(&whole, second, first.1), of_second);
+    // Its bounds select its own turns alone.
+    let parsed = read(&whole, since(20_001)).unwrap();
+    assert_eq!(tools(&parsed.events), ["toolu_3"]);
+
+    // The pages need not reach back to the start of the shared turn.
+    let newest = page_before(&session, None, 7);
+    assert!(newest.contains("r2") && !newest.contains("init-20000"));
+    assert_eq!(list(&newest, second, first.1), of_second);
+    // While its start is not here and it is open, it can be anyone's.
+    let early = page_before(&session[..6], None, 1);
+    let (listed, .., cursor) = list(&early, second, first.1);
+    assert_eq!(listed, [(None, Some("missing_turn_baseline".to_owned()))]);
+    assert_eq!(cursor.as_deref(), Some(id_of(&session[5])));
+    // With its start, it is the first Run's also before it has ended.
+    let early = page(&session[..6]);
+    assert_eq!(list(&early, second, first.1), (vec![], None, None, None));
+    assert_eq!(list(&early, first, None).0, [ended(10_000), open.clone()]);
+
+    // A Run that started and ended in it has no turn, and the next one goes on
+    // after it. A Run that ended before the turn began has no part in it.
+    let (within, last) = ((21_500, Some(21_600)), (21_700, None));
+    assert_eq!(list(&whole, within, first.1), (vec![], None, None, None));
+    assert_eq!(list(&whole, last, within.1), of_second);
+    assert_eq!(
+        list(&whole, second, Some(15_000)).0,
+        [ended(20_000), ended(30_000), open]
+    );
+}
+
 /// The turns of a Run and the page to read next come from the pages at hand,
 /// also while an import of them is still refused.
 #[test]
@@ -1353,7 +1542,7 @@ fn the_turns_of_a_run_are_found_page_by_page() {
             since_ms: since.map(|at| T0 + at),
             until_ms: until.map(|at| T0 + at),
         };
-        claude_events::turns(None, raw, &filter).unwrap()
+        claude_events::turns(None, raw, &filter, None).unwrap()
     };
     let ended = |start: i64, refusal: Option<&str>| TurnSpan {
         started_at_ms: Some(T0 + start),

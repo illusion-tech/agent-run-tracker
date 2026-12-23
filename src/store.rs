@@ -271,11 +271,13 @@ pub struct PrReworkGap {
 }
 
 /// Gaps that only make a Run's totals lower bounds: the source cannot prove
-/// that it holds every call, or the tail of the session was not collected.
+/// that it holds every call or tell whose calls a part of its totals is, or
+/// the tail of the session was not collected.
 const LOWER_BOUND_REASONS: &[&str] = &[
     "codex_compaction_unverified",
     "transcript_unrecorded_calls",
     "otel_delivery_unconfirmed",
+    crate::schema::UNSEPARATED_TURN_USAGE,
     crate::pending_state::UNCOLLECTED_TAIL,
 ];
 

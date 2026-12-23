@@ -178,6 +178,11 @@ pub enum Completeness {
     Unknown,
 }
 
+/// The gap of a usage record of a turn whose running totals can hold calls
+/// that are no part of the usage of a Run. `raw_usage` holds what they grew by,
+/// `observed_usage` the part that is proven to be the turn's.
+pub(crate) const UNSEPARATED_TURN_USAGE: &str = "unseparated_turn_usage";
+
 pub(crate) fn has_declared_usage_gap(gap_reason: Option<&str>) -> bool {
     gap_reason.is_some_and(|reasons| {
         reasons.split(',').map(str::trim).any(|reason| {

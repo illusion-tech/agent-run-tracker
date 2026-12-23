@@ -115,7 +115,7 @@ requests: the number of requests of a Run and their latencies are unknown.
 
 `result.usage` is the usage of the main loop in this turn. It leaves out
 compactions and subagents. `result.modelUsage` is the running total of the
-session per model and includes both. The usage of a turn is therefore the growth
+session per model and includes both. A turn is therefore recorded as the growth
 of `modelUsage` since the `result` before it:
 
 | `modelUsage` | Field |
@@ -142,21 +142,28 @@ of `modelUsage` since the `result` before it:
   turn nor a restart of the totals is known then. The turn publishes only
   `result.usage`, as for an unproven growth, with the model `unknown`.
 - **Check.** Without a compaction and a subagent, the growth of the models of
-  the main loop equals `result.usage`. A growth below it fails with
-  `turn_usage_mismatch`. A growth above it needs a compaction or a subagent in
-  the turn. In such a turn, an auxiliary call to a model that the turn also uses
-  cannot be told apart and is included, so its usage can hold more than that of
-  the agent.
+  the main loop equals `result.usage`, and the record states it exactly. A
+  growth below it fails with `turn_usage_mismatch`. A growth above it needs a
+  compaction or a subagent in the turn.
+- **Unseparated growth.** The engine can call a model that the turn uses for
+  auxiliary work as well, and the totals do not tell such a call from a
+  compaction or a subagent. So the growth of the main model above
+  `result.usage`, and any growth of a model that only subagents used, can hold
+  more than the usage of the agent. The record of that model then states no
+  usage and no cost. It has the gap `unseparated_turn_usage`, the growth in
+  `raw_usage` with its `cost_usd`, and in `observed_usage` what is proven:
+  `result.usage` for the model of the main loop, nothing for that of a subagent.
+  Reports count only `observed_usage`, as a lower bound.
 - **Unproven growth.** The growth is not known to be the turn's own in these
   cases: a growth above `result.usage` that neither a compaction nor a subagent
-  explains; an interrupted turn, a failed turn without totals, or a reply to the
-  subagent of an earlier turn since the last reading; and an `init` that is more
-  than a second earlier than the start. A compaction or a subagent explains
-  nothing in the last two. The turn keeps the growth only if it is exactly
-  `result.usage`. Otherwise it publishes only `result.usage`,
-  without a cost, with the gap `unreconciled_turn`, and counts in
-  `unreconciled_turns`. The model of this one record is `unknown` when the main
-  loop used several.
+  explains, or in a turn whose main loop used several models, of which nothing
+  tells the shares; an interrupted turn, a failed turn without totals, or a reply
+  to the subagent of an earlier turn since the last reading; and an `init` that
+  is more than a second earlier than the start. A compaction or a subagent
+  explains nothing in the last two. The turn keeps the growth only if it is
+  exactly `result.usage`. Otherwise it publishes only `result.usage`, without a
+  cost, with the gap `unreconciled_turn`, and counts in `unreconciled_turns`. The
+  model of this one record is `unknown` when the main loop used several.
 
 ### Baseline
 
@@ -198,22 +205,27 @@ permission.
 A usage record is keyed by the `uuid` of its `result` and by its model, a tool
 call by its `tool_use` ID. A record of a turn also claims the turn, so one turn
 belongs to one Run file whatever models its records name
-([Claims](../architecture.md#claims)).
+([Claims](../architecture.md#claims)). Which Run that is does not depend on the
+order of the imports ([Ranges](#ranges)).
 
 What a turn publishes depends on its own events and the readings before it, not
 on the other pages of a file. A file that lacks some of these events can still
-give one partial record for a turn, where a complete file gives one record per
-model. Such a record stands for the whole turn, so no other usage record of the
-turn may join it: `turn_usage_conflict`, in the writer and in `art validate`.
+give one record for a turn, `unreconciled_turn` or `missing_usage`, where a
+complete file gives one record per model. Such a record stands for the whole
+turn, so no other usage record of the turn may join it: `turn_usage_conflict`,
+in the writer and in `art validate`.
 
 ### Coverage
 
 A Run of this source always has the gap `transcript_unrecorded_calls`, and its
 totals are never exact: nothing proves that the platform kept every event, and
-the usage of subagents has not been measured. In a turn with a compaction or a
-subagent, they can also hold auxiliary calls to the same model
-([Usage](#usage)). Two cases leave usage out:
+the usage of subagents has not been measured. They are lower bounds: a report
+never counts usage that can be an auxiliary call. These cases leave usage out of
+a report:
 
+- A compaction or a subagent. What the totals grew by is in `raw_usage` of the
+  record alone ([Usage](#usage)). `unseparated_turn_usage` is a lower-bound gap,
+  so a Run that misses nothing else needs no action.
 - A subagent outlives its turn. When a later turn holds replies of it, neither
   they nor their usage are published.
 - The engine computes a compaction ahead. Its usage is then in the totals of a
@@ -252,19 +264,29 @@ the bounds of [Range import](ranges.md).
 - **Unit**: a turn, with its usage and its tool calls. Two Runs cannot share a
   turn.
 - **Start point**: the start of the turn.
+- **Run of a turn**: a turn belongs to the Run that was active when it began. If
+  none was, as in the turn in which a session starts its first Run, it belongs to
+  the first Run that started in it. When one Run ends and the next one starts in
+  one turn, the whole turn is therefore the first one's, with the work done for
+  the second. A Run that starts and ends in a turn of another Run has no usage of
+  its own.
 - **Bounds of a Run**: `art ingest inspect claude-code-events --turns` lists the
-  turns that ran in a time, from the newest pages that connect. With the start
-  of a Run as `--since-ms`, and its end, if it has one, as `--until-ms`, these
-  are the turns of the Run: those that ended after its start and started before
-  its end. It refuses no turn. `since_ms` and `until_ms` are the bounds that
-  select them. `since_ms` lies between the start of the first turn and that of
+  turns of a Run, from the newest pages that connect. `--since-ms` takes the
+  start of the Run, `--until-ms` its end, if it has one, and
+  `--previous-ended-ms` the end of the Run before it in the same session, if
+  there was one. The turns are those that ended after the start and began before
+  the end, without those that had begun when the Run before it ended. ART cannot
+  find that Run itself: no record states the session of a Run that has no
+  import yet. The listing refuses no turn. The field `refusal` of a turn is the
+  code with which an import that selects it fails.
+- **Result of the listing**: `since_ms` and `until_ms` are the bounds that select
+  these turns. `since_ms` lies between the start of the first turn and that of
   the turn before it. It stays the same after an open turn has ended, so that a
   later import takes the same range. `read_before_id` is the `before_id` of the
-  next page to read, and null once the file reaches back to a `result` before
-  that time, or to the start of the session. It is there also when the newest
-  page lies within one long turn, or holds no event that this source reads. The
-  field `refusal` of a turn is the code with which an import that selects it
-  fails.
+  next page to read. It is null once the file reaches back to a `result` before
+  the start of the Run, to a turn of the Run before it, or to the start of the
+  session. It is there also when the newest page lies within one long turn, or
+  holds no event that this source reads.
 - **Open turn**: a turn without a `result` has no usage yet and is never
   published, so the source has no `--finalize`. A selected open turn is reported
   in `pending_requests`, the number of its messages and at least one, in
@@ -285,6 +307,9 @@ record. The tests require:
 - **Usage**: the growth of a plain turn, of a turn with a compaction and of a
   turn with a subagent on another model, and records that add up to the last
   totals of the session across a restart of the worker.
+- **Lower bounds**: for a turn with a compaction and an auxiliary call to its own
+  model, only `result.usage` in the tokens and the cost of every report, in JSON,
+  Pretty and Compact, and no growth of a subagent's model.
 - **Auxiliary models**: no record for a model that no request names.
 - **Baseline**: a refusal without one, also when the totals equal the turn;
   totals that began again; and only the usage of the turn when totals shrank
@@ -293,7 +318,8 @@ record. The tests require:
 - **Boundaries**: a refusal when a turn is missing between two pages; no tool
   call and no usage of a turn without a `result` in the next one; and only the
   usage of the turn after a failed turn without totals and for a reply to the
-  subagent of an earlier turn. A compaction explains neither. A turn without an
+  subagent of an earlier turn. A compaction explains neither, and does not divide
+  a growth between two models of the main loop. A turn without an
   `init` of its own is refused.
 - **Missing events**: a synthetic session without any one or two of its events,
   and without any one kind of them. Each turn is refused, has one partial
@@ -309,7 +335,9 @@ record. The tests require:
   on two pages.
 - **Ranges**: whole turns, for adjacent Runs of one session. The listing leads
   from the newest page of a long session to the turns of a Run and no further,
-  also from a page within one long turn.
+  also from a page within one long turn. A turn in which one Run ended and the
+  next one started goes to the first, in both orders of their imports, and the
+  second gets its later turns.
 - **Counts**: the same `turn_usage_records` in the preview and in the report, and
   no requests.
 - **One source**: `anchor_source_conflict` for a session whose transcript is

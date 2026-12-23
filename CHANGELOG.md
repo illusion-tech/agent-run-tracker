@@ -12,13 +12,16 @@ are described on their GitHub Release pages.
   `art ingest claude-code-events` reads the events of a Claude Code cloud
   session, saved as `list_events` pages, for the harness
   `anthropic/claude-code/web`. Such a session leaves no transcript that ART could
-  read. Each turn gives one usage record per model, compactions included, with
-  the estimated cost that Claude Code states, and one record per tool call. The
-  turn that runs the import has no usage yet: import it in a later turn with
-  `--run`. `art ingest inspect claude-code-events --turns` lists the turns of a
-  Run, the bounds that select them and the page to read next. A turn belongs to
-  one Run, and usage that is not proven to be the turn's own is left out. Totals
-  are never exact, and the usage of subagents has not been measured. Previews
+  read. Each turn gives one usage record per model, with the estimated cost that
+  Claude Code states, and one record per tool call. The turn that runs the import
+  has no usage yet: import it in a later turn with `--run`.
+  `art ingest inspect claude-code-events --turns` lists the turns of a Run, the
+  bounds that select them and the page to read next. A turn belongs to the Run
+  in which it began: `--previous-ended-ms` leaves out the turn in which an
+  earlier Run of the session ended. Totals are never exact. The usage of a
+  compaction or a subagent cannot be told from auxiliary calls to the same model,
+  so it stays in the records as `unseparated_turn_usage` and no report counts
+  it. The usage of subagents has not been measured. Previews
   and reports count these records as turns: `turn_usage_records` in JSON,
   `turns=` in the `Records` row of the Compact format. Earlier releases reject
   the new source, `claude_code_session_events`, so move the ART version that a

@@ -241,9 +241,10 @@ Run.
      comes before `art run start`. Use the time of the prompt that began the
      task or, when one prompt serves several tasks, the verified start of the
      task's first request.
-   - **Claude Code session events**: nothing to note. `inspect --turns` finds the
-     turns of a Run by its start and its end. A Run needs a turn of its own: two
-     Runs cannot share one.
+   - **Claude Code session events**: the `ended_at_ms` of the Run before this one
+     in the same session, if there was one. `inspect --turns` finds the turns of
+     a Run by it and by the start and the end of the Run. A turn belongs to the
+     Run in which it began, so start a new Run in a new turn if you can.
    - **ZCode**: the start of the task's first turn, the time of the prompt that
      began it. A range selects whole turns.
    - **OpenCode**: the `seq` of the task's first message in the session store.

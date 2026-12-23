@@ -175,7 +175,9 @@ proves its value.
 Records hold only what upstream discloses; an adapter never derives a field.
 When the records of a request disclose more than its final usage, the request
 keeps those values in `observed_usage`, field by field and as lower bounds
-only.
+only. So does a record of a turn whose usage is only known to be at least that
+of its main loop
+([`claude_code_session_events`](sources/claude_code_session_events.md#usage)).
 
 How the input fields constrain each other depends on the source, which declares
 it once (`usage::Semantics::of`):
@@ -614,7 +616,7 @@ The computation runs when a report is queried and changes no stored data:
 - A record with a native `cost_usd` keeps that value and its `cost_basis`, such
   as `sdk_estimated` or `billed_actual`.
 - A `RecordKind::Request` record without a native cost is priced from the
-  pricelist. `Snapshot` and `Summary` records without one stay unpriced.
+  pricelist. `Snapshot`, `Summary` and `Turn` records without one stay unpriced.
 
 Two kinds of historical v3 records read as `cost_basis = "unknown"`:
 
@@ -740,8 +742,11 @@ same for every source. What the records prove depends on the source:
 - **Claude Code session events.** The growth of the running totals of a session
   covers the main loop, compactions and, as its documentation states, subagents.
   Usage of a model that no request of the turn names is auxiliary and is left
-  out. Nothing proves that the file holds every event, and no subagent was
-  measured, so these Runs keep `transcript_unrecorded_calls`
+  out. In a turn with a compaction or a subagent, an auxiliary call to the same
+  model cannot be told apart, so only the usage that the turn states of its main
+  loop counts, as a lower bound (`unseparated_turn_usage`). Nothing proves that
+  the file holds every event, and no subagent was measured, so these Runs keep
+  `transcript_unrecorded_calls`
   ([`claude_code_session_events`](sources/claude_code_session_events.md)).
 - **MiniMax Code, ZCode and OpenCode.** Their logs and stores do not prove that
   they hold every request, each for reasons of its own, so their Runs keep
@@ -1121,7 +1126,8 @@ as an anchor on Desktop usage revisions, a registered harness, and:
 **Data-repository rules** check records against each other: claim uniqueness,
 one source per anchor, evidence targets, revision order, conflicting content
 under one identity, and turns. A partial turn record stands for the whole turn,
-so it is the only usage record of that turn (`turn_usage_conflict`).
+so it is the only usage record of that turn (`turn_usage_conflict`), unless its
+gap is `unseparated_turn_usage`: that one is the record of its model alone.
 
 Every rule runs independently and reports a stable code, so one violation never
 hides another. A batch that the writer accepts therefore passes `art validate`.
