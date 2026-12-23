@@ -2231,6 +2231,35 @@ fn a_compacted_session_needs_its_log_with_each_selection() {
 }
 
 #[test]
+fn a_call_past_two_users_settles_a_proof_that_could_not_tell_it() {
+    // Releases up to 0.10.0 could not read a log with such a call, so the
+    // proof of the transcript they wrote states no calls.
+    let user = |uuid: &str, parent: &str| {
+        let mut record = subagent("model-calls", uuid, 8);
+        record["parentUuid"] = json!(parent);
+        record
+    };
+    let log = vec![
+        sent("s1", "R", 8),
+        user("u1", "s1"),
+        user("u2", "u1"),
+        came("c1", "u2", Some("req_1"), 9),
+    ];
+    let missing = checks(&["compaction_unmatched", "compaction_unproven"]);
+    let mut db = store_with(None);
+    import(&mut db, 1, &clean_session(), WHOLE);
+    import(&mut db, 1, &subagent_file(), WHOLE);
+    assert_eq!(verdict(&db, 1), missing);
+    // Read again, the transcript names the call, which the Run then needs.
+    db.log = Some(log.clone());
+    import(&mut db, 1, &clean_session(), WHOLE);
+    assert_eq!(verdict(&db, 1), missing);
+    import(&mut db, 1, &log, WHOLE);
+    assert_eq!(verdict(&db, 1), None);
+    assert_eq!(verdict(&db.rebuilt(), 1), None);
+}
+
+#[test]
 fn an_unanswered_compaction_call_pairs_with_no_boundary() {
     let log = vec![sent("s9", "R", 8), came("c9", "s9", None, 9)];
     let mut db = store_with(Some(log.clone()));

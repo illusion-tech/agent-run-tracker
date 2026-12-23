@@ -176,6 +176,9 @@ fn pair<'a>(
     lines: impl IntoIterator<Item = (usize, usize, &'a Value)>,
 ) -> Result<Vec<Call<'a>>, String> {
     let mut open = HashMap::new();
+    // The record that each `user` record leads back to through the `user`
+    // records before it. A later record never extends a chain, so a cycle
+    // leads to no `sent`, and there is none to follow.
     let mut users = HashMap::new();
     let mut seen = HashSet::new();
     let mut requests = HashSet::new();
@@ -192,7 +195,8 @@ fn pair<'a>(
         }
         if !call {
             if let Some(parent) = field(&record["parentUuid"]) {
-                users.insert((session, uuid), parent);
+                let origin = users.get(&(session, parent)).copied().unwrap_or(parent);
+                users.insert((session, uuid), origin);
             }
             continue;
         }
