@@ -117,7 +117,7 @@ const SOURCES: &[Source] = &[
         required_args: &["--file"],
         ranges: &[Range::millis("turn", "result.created_at - duration_ms")],
         version_source: Some("system.init.claude_code_version"),
-        guidance: "用于 Claude 项目线程。把 list_events 各页存成一个文件，至少包含 Run 首轮之前的一条 result。当前一轮结束后才能导入，事件文件含完整对话，导入后删除。",
+        guidance: "用于 Claude 项目线程。把 list_events 各页存成一个文件，直到 inspect --turns 不再给出下一页。当前一轮结束后才能导入，事件文件含完整对话，导入后删除。",
         pending_fields: &["pending_requests", "pending_tools"],
         inspect_only: false,
     },

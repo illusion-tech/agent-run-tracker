@@ -19,6 +19,9 @@ struct Observed<'a> {
     canonical_id: Option<String>,
     registered: bool,
     requests: usize,
+    /// Only for a source whose usage records are turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_usage_records: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -29,6 +32,13 @@ pub(super) struct Identity<'a> {
     version_reason: Option<&'static str>,
     observed_models: Vec<Observed<'a>>,
     unattributed_requests: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unattributed_turn_usage_records: Option<usize>,
+}
+
+/// Whether a record states the usage of a turn, not of a request.
+pub(super) fn names_turn(event: &EventEnvelope) -> bool {
+    RecordKey::decode(&event.ingest_event_id).is_ok_and(|key| key.names_turn())
 }
 
 pub(super) struct Report<'a> {
@@ -37,13 +47,14 @@ pub(super) struct Report<'a> {
 }
 
 impl Report<'_> {
-    pub fn request_count(&self) -> usize {
-        self.identity.unattributed_requests
-            + self
-                .identity
-                .observed_models
-                .iter()
-                .map(|m| m.requests)
+    /// The usage records that the preview counts, by whatever unit.
+    pub fn usage_records(&self) -> usize {
+        let id = &self.identity;
+        let models = id.observed_models.iter();
+        id.unattributed_requests
+            + id.unattributed_turn_usage_records.unwrap_or(0)
+            + models
+                .map(|m| m.requests + m.turn_usage_records.unwrap_or(0))
                 .sum::<usize>()
     }
 
@@ -58,22 +69,29 @@ impl Report<'_> {
         });
         lang.field("harness-version", 16, version);
         for model in &id.observed_models {
+            let (key, count) = match model.turn_usage_records {
+                Some(turns) => ("model-turn-usage", turns),
+                None => ("model-usage", model.requests),
+            };
             lang.field(
                 "model",
                 10,
                 msg!(
                     lang,
-                    "model-usage",
+                    key,
                     raw = model.raw_model_id.unwrap_or(&lang.text("withheld")),
                     canonical = model
                         .canonical_id
                         .as_deref()
                         .unwrap_or(&lang.text("unregistered")),
-                    count = model.requests
+                    count = count
                 ),
             );
         }
-        lang.field("unattributed-requests", 22, id.unattributed_requests);
+        match id.unattributed_turn_usage_records {
+            Some(turns) => lang.field("unattributed-turn-usage-records", 22, turns),
+            None => lang.field("unattributed-requests", 22, id.unattributed_requests),
+        }
         lang.field("range", 10, &self.range);
     }
 }
@@ -95,8 +113,10 @@ pub(super) fn describe<'a>(
     };
     let harness_version = version.ok().map(str::to_owned);
     let version_reason = version.err();
+    // A source counts requests or turns, never both.
+    let by_turn = source == Some(CLAUDE_EVENTS);
     let mut groups = BTreeMap::new();
-    let mut unattributed_requests = 0;
+    let mut unattributed = 0;
     for event in events {
         let EventPayload::RequestCompleted {
             raw_model_id,
@@ -127,7 +147,7 @@ pub(super) fn describe<'a>(
             || raw.trim().is_empty()
             || raw.trim().eq_ignore_ascii_case(model::UNKNOWN)
         {
-            unattributed_requests += 1;
+            unattributed += 1;
             continue;
         }
         let resolved = model::canonical(origin, raw);
@@ -138,15 +158,17 @@ pub(super) fn describe<'a>(
         let raw_model_id = visible.then_some(raw);
         let canonical_id = resolved.registered.then_some(resolved.id);
         let key = (raw_model_id, canonical_id.clone());
-        groups
-            .entry(key)
-            .or_insert(Observed {
-                raw_model_id,
-                canonical_id,
-                registered: resolved.registered,
-                requests: 0,
-            })
-            .requests += 1;
+        let observed = groups.entry(key).or_insert(Observed {
+            raw_model_id,
+            canonical_id,
+            registered: resolved.registered,
+            requests: 0,
+            turn_usage_records: by_turn.then_some(0),
+        });
+        match &mut observed.turn_usage_records {
+            Some(turns) => *turns += 1,
+            None => observed.requests += 1,
+        }
     }
     Report {
         identity: Identity {
@@ -155,7 +177,8 @@ pub(super) fn describe<'a>(
             harness_version,
             version_reason,
             observed_models: groups.into_values().collect(),
-            unattributed_requests,
+            unattributed_requests: if by_turn { 0 } else { unattributed },
+            unattributed_turn_usage_records: by_turn.then_some(unattributed),
         },
         range: bounds(&log.selection, source, unit, &evidence),
     }

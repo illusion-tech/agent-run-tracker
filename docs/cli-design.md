@@ -1182,9 +1182,21 @@ counts no proof in `events`.
 
 **Claude Code session events.** Preview and import report the same pending
 fields, where the open turn of the session is the tail, and four more:
-`turn_starts_ms`, the starts of the ended turns of the file;
-`unreconciled_turns`; `unmatched_turns`; and `auxiliary_totals`. The
+`unreconciled_turns`, `unmatched_turns`, `interrupted_turns` and
+`auxiliary_totals`. The
 [page of the source](sources/claude_code_session_events.md#usage) defines them.
+The preview takes `--turns`, which lists turns instead of parsing them:
+
+```sh
+art --json ingest inspect claude-code-events --file "$events" --turns --since-ms "$run_started_at" --until-ms "$run_ended_at"
+```
+
+Here the bounds are the time in which the turns ran, and both are optional. The
+result holds `turns`, each with `started_at_ms`, `ended_at_ms` (null while the
+turn is open) and `refusal`; the bounds `since_ms` and `until_ms` for an import
+of these turns; and `read_before_id`, the cursor of the page to read next, null
+when the file holds them all ([Ranges](sources/claude_code_session_events.md#ranges)).
+Other sources reject `--turns`.
 
 #### Rules of every import
 
@@ -1307,7 +1319,11 @@ file, source options and bounds for an authorized import.
   count toward `identity.unattributed_requests`.
 - **Counts.** The `requests` of the rows and `identity.unattributed_requests`
   add up to the top-level request count. Tools, pending requests and Codex
-  Desktop usage summaries contribute nothing to it.
+  Desktop usage summaries contribute nothing to it. Claude Code session events
+  state the usage of turns, so they report no requests,
+  `request_count_known: false` and `turn_usage_records`, the same count as the
+  report. The `turn_usage_records` of the rows and
+  `identity.unattributed_turn_usage_records` add up to it.
 - **Harness version.** `identity.harness_version` is an observed engine version
   of three numeric parts. When it is null, `version_reason` is `missing` (no
   evidence), `conflict` (different versions), `invalid` (unsafe or unsupported

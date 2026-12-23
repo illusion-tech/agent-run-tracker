@@ -778,6 +778,8 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
+        #[arg(long, default_value_t = false, conflicts_with = "located_stdin")]
+        turns: bool,
     },
 }
 
@@ -2537,38 +2539,49 @@ struct IngestResult<'a> {
     opencode: Option<&'a opencode::Diagnostics>,
 }
 
-/// 一次解析发布的记录条数：请求、顶层工具与编排子调用。
+/// 一次解析发布的记录条数。
+#[derive(Default)]
+struct RecordCounts {
+    requests: usize,
+    /// 整轮用量：一轮中的一个模型一条，不是请求。
+    turn_usage_records: usize,
+    tools: usize,
+    child_tools: usize,
+}
+
+/// 数出一次解析发布的请求、整轮用量、顶层工具与编排子调用。
 ///
 /// 报告只数顶层工具（`parent_tool_call_id` 为空），编排子调用单独计数，
 /// 预览与导入诊断用同一口径。
-fn record_counts(events: &[EventEnvelope]) -> (usize, usize, usize) {
-    let mut requests = 0usize;
-    let mut tools = 0usize;
-    let mut child_tools = 0usize;
+fn record_counts(events: &[EventEnvelope]) -> RecordCounts {
+    let mut counts = RecordCounts::default();
     for event in events {
         match &event.payload {
+            EventPayload::RequestCompleted { .. } if inspect::names_turn(event) => {
+                counts.turn_usage_records += 1
+            }
             // Only the legacy Desktop summary uses a request envelope.
             // Coverage revisions can describe growth without adding one.
             EventPayload::RequestCompleted { provenance, .. }
                 if provenance.source != codex::DESKTOP_SOURCE
                     || provenance.scope != MetricScope::RunSelf =>
             {
-                requests += 1
+                counts.requests += 1
             }
             EventPayload::ToolCallCompleted {
                 parent_tool_call_id,
                 ..
             } => {
                 if parent_tool_call_id.is_none() {
-                    tools += 1;
+                    counts.tools += 1;
                 } else {
-                    child_tools += 1;
+                    counts.child_tools += 1;
                 }
             }
             _ => {}
         }
     }
-    (requests, tools, child_tools)
+    counts
 }
 
 /// MiniMax Code 预览与导入共用的尾部诊断：已公告但还没有结果的工具调用，
@@ -2598,14 +2611,63 @@ fn print_otel_diagnostics(lang: Lang, diag: &claude_otlp::Diagnostics) {
 
 /// What the turns of a session-event file state beside the records.
 fn print_event_diagnostics(lang: Lang, diag: &claude_events::Diagnostics) {
-    lang.field(
-        "turn-starts-ms",
-        18,
-        format_args!("{:?}", diag.turn_starts_ms),
-    );
     lang.field("unreconciled-turns", 18, diag.unreconciled_turns);
     lang.field("unmatched-turns", 18, diag.unmatched_turns);
+    lang.field("interrupted-turns", 18, diag.interrupted_turns);
     lang.field("auxiliary-totals", 18, diag.auxiliary_totals);
+}
+
+/// List the turns of a session-event file that ran in a time range, for the
+/// bounds of an import and the page to read next.
+fn list_turns(
+    file: &Path,
+    source_anchor: Option<&str>,
+    filter: &claude_events::EventsFilter,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let raw =
+        fs::read_to_string(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
+    let listed = claude_events::turns(source_anchor, &raw, filter).map_err(CliError::Validation)?;
+    if cli.json {
+        #[derive(serde::Serialize)]
+        struct Listing {
+            ok: bool,
+            dry_run: bool,
+            #[serde(flatten)]
+            listed: claude_events::Turns,
+        }
+        println!(
+            "{}",
+            json!(Listing {
+                ok: true,
+                dry_run: true,
+                listed,
+            })
+        );
+        return Ok(());
+    }
+    let lang = cli.lang;
+    let or_none = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
+    for turn in &listed.turns {
+        lang.field(
+            "turn",
+            16,
+            msg!(
+                lang,
+                "turn-span",
+                start = or_none(turn.started_at_ms.map(|ms| ms.to_string())),
+                end = turn
+                    .ended_at_ms
+                    .map_or_else(|| lang.text("turn-open"), |ms| ms.to_string()),
+                refusal = or_none(turn.refusal.clone())
+            ),
+        );
+    }
+    let bound = |ms: Option<i64>| or_none(ms.map(|ms| ms.to_string()));
+    lang.field("select-since-ms", 16, bound(listed.since_ms));
+    lang.field("select-until-ms", 16, bound(listed.until_ms));
+    lang.field("read-before-id", 16, or_none(listed.read_before_id));
+    Ok(())
 }
 
 /// Selected turns and calls that a ZCode import left unpublished, and what
@@ -4669,6 +4731,7 @@ fn handle_ingest(
             since_ms,
             until_ms,
             finalize,
+            turns,
         } => {
             validate_run_id(&run).map_err(|err| {
                 if located.located_stdin {
@@ -4764,6 +4827,20 @@ fn handle_ingest(
                 }
                 _ => {}
             }
+            if turns {
+                if !matches!(adapter, CliAdapterKind::ClaudeCodeEvents) {
+                    return Err(CliError::Validation(cli.error_text(
+                        "turns-source",
+                        "--turns 仅适用于 Claude Code 会话事件",
+                    )));
+                }
+                return list_turns(
+                    file.as_deref().unwrap_or_else(|| Path::new("")),
+                    source_anchor.as_deref(),
+                    &claude_events::EventsFilter { since_ms, until_ms },
+                    cli,
+                );
+            }
             let snapshot = located.recheck(adapter, source_anchor.as_deref())?;
             let log = SourceLog {
                 adapter,
@@ -4823,7 +4900,7 @@ fn handle_ingest(
             if snapshot.is_some() && !violations.is_empty() {
                 return Err(locate::Error::Redaction.into());
             }
-            let (requests, tools, child_tools) = record_counts(&events);
+            let counts = record_counts(&events);
             let report = inspect::describe(
                 &log,
                 diagnostics.as_ref(),
@@ -4831,7 +4908,10 @@ fn handle_ingest(
                 preview,
                 violations.is_empty(),
             );
-            debug_assert_eq!(report.request_count(), requests);
+            debug_assert_eq!(
+                report.usage_records(),
+                counts.requests + counts.turn_usage_records
+            );
             if cli.json {
                 let mut fields = json!({
                     "ok": violations.is_empty(),
@@ -4839,11 +4919,15 @@ fn handle_ingest(
                     "identity": report.identity,
                     "range": report.range,
                     "events": events.len(),
-                    "requests": requests,
-                    "tools": tools,
-                    "child_tools": child_tools,
+                    "requests": counts.requests,
+                    "tools": counts.tools,
+                    "child_tools": counts.child_tools,
                     "redaction_violations": violations,
                 });
+                if claude_events.is_some() {
+                    fields["request_count_known"] = json!(false);
+                    fields["turn_usage_records"] = json!(counts.turn_usage_records);
+                }
                 if let Some(mcode_pending) = &mcode {
                     fields["pending_tools"] = json!(mcode_pending.pending_tools);
                     fields["incomplete_tail"] = json!(mcode_pending.incomplete_tail);
@@ -4868,9 +4952,14 @@ fn handle_ingest(
                 );
             } else {
                 println!("{}", msg!(cli.lang, "parsed", n = events.len()));
-                cli.lang.field("requests", 10, requests);
-                cli.lang.field("tools", 10, tools);
-                cli.lang.field("child-tools", 12, child_tools);
+                if claude_events.is_some() {
+                    cli.lang
+                        .field("turn-usage-records", 18, counts.turn_usage_records);
+                } else {
+                    cli.lang.field("requests", 10, counts.requests);
+                }
+                cli.lang.field("tools", 10, counts.tools);
+                cli.lang.field("child-tools", 12, counts.child_tools);
                 report.print(cli.lang);
                 if let Some(diag) = &diagnostics {
                     print_codex_diagnostics(cli.lang, diag);

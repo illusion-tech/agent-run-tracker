@@ -81,6 +81,18 @@ fn usage(counts: [u64; 4]) -> Value {
 
 /// A reply of the main loop that makes the tool calls `tools`.
 pub(super) fn reply(offset: i64, message: &str, input: [u64; 3], tools: &[&str]) -> Value {
+    reply_of(OPUS, None, offset, message, input, tools)
+}
+
+/// A reply of `model`, in the subagent that the tool call `parent` launched.
+pub(super) fn reply_of(
+    model: &str,
+    parent: Option<&str>,
+    offset: i64,
+    message: &str,
+    input: [u64; 3],
+    tools: &[&str],
+) -> Value {
     let content: Vec<Value> = tools
         .iter()
         .map(|id| json!({"type": "tool_use", "id": id, "name": "Bash", "input": {}}))
@@ -91,10 +103,10 @@ pub(super) fn reply(offset: i64, message: &str, input: [u64; 3], tools: &[&str])
         &format!("reply-{message}-{offset}"),
         json!({
             "message": {
-                "id": message, "model": OPUS, "content": content,
+                "id": message, "model": model, "content": content,
                 "usage": usage([input[0], input[1], input[2], 1]),
             },
-            "parent_tool_use_id": null,
+            "parent_tool_use_id": parent,
         }),
     )
 }
@@ -118,12 +130,52 @@ pub(super) fn result(offset: i64, uuid: &str, own: [u64; 4], totals: Value) -> V
         uuid,
         json!({
             "subtype": "success", "is_error": false, "terminal_reason": "completed",
-            "duration_ms": 2000, "usage": usage(own), "modelUsage": totals,
+            "duration_ms": 2000, "num_turns": 1, "usage": usage(own), "modelUsage": totals,
         }),
     )
 }
 
-/// One `list_events` page of `events`.
+/// The `result` that the engine writes when it starts, with the totals that
+/// it restores.
+pub(super) fn starting(offset: i64, uuid: &str, totals: Value) -> Value {
+    event(
+        "result",
+        offset,
+        uuid,
+        json!({
+            "subtype": "success", "is_error": false, "terminal_reason": null,
+            "duration_ms": 0, "num_turns": 0, "usage": usage([0; 4]), "modelUsage": totals,
+        }),
+    )
+}
+
+/// The ID of an event.
+pub(super) fn id_of(event: &Value) -> &str {
+    let outer = event.as_object().unwrap().values();
+    outer
+        .filter_map(|body| body["uuid"].as_str())
+        .next()
+        .unwrap()
+}
+
+/// One `list_events` page of `events`, the oldest of its session.
 pub(super) fn page(events: &[Value]) -> String {
     json!({"ccr": {"data": events}}).to_string()
+}
+
+/// The page that `list_events` returns for `before_id` from a session of
+/// `events`: at most `limit` events, up to the one before the cursor.
+pub(super) fn page_before(events: &[Value], before_id: Option<&str>, limit: usize) -> String {
+    let end = before_id.map_or(events.len(), |id| {
+        events.iter().position(|e| id_of(e) == id).unwrap()
+    });
+    let start = end.saturating_sub(limit);
+    let data = &events[start..end];
+    let mut ccr = json!({
+        "data": data, "first_id": id_of(&data[0]), "last_id": id_of(&data[data.len() - 1]),
+    });
+    if start > 0 {
+        ccr["has_more"] = json!(true);
+    }
+    json!({"ccr": ccr}).to_string()
 }

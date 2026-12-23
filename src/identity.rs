@@ -954,7 +954,15 @@ pub(crate) fn valid_copilot_digest(value: &str, prefix: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Claim {
     Record(String),
-    Message { source: String, message: String },
+    Message {
+        source: String,
+        message: String,
+    },
+    /// A turn whose usage records are one per model.
+    Turn {
+        source: String,
+        result: String,
+    },
 }
 
 impl Claim {
@@ -963,20 +971,22 @@ impl Claim {
         match self {
             Self::Record(id) => format!("id:{id}"),
             Self::Message { source, message } => format!("msg:{source}:{}", escape(message)),
+            Self::Turn { source, result } => format!("turn:{source}:{}", escape(result)),
         }
     }
 
-    /// The record or message named in diagnostics.
+    /// The record, message or turn named in diagnostics.
     pub fn describe(&self) -> &str {
         match self {
             Self::Record(id) => id,
             Self::Message { message, .. } => message,
+            Self::Turn { result, .. } => result,
         }
     }
 }
 
-/// The claims of one record: its identity, and for a per-request delta that
-/// names its upstream message, that message.
+/// The claims of one record: its identity, for a per-request delta that names
+/// its upstream message, that message, and for the usage of a turn, that turn.
 /// Cumulative readings make no message claim, because one message may report
 /// several readings.
 pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
@@ -992,6 +1002,14 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
         out.push(Claim::Message {
             source: provenance.source.clone(),
             message,
+        });
+    }
+    if let Ok(RecordKey::ClaudeEvents(SessionEventRecord::Turn { result, .. })) =
+        RecordKey::decode(&event.ingest_event_id)
+    {
+        out.push(Claim::Turn {
+            source: CLAUDE_EVENTS.to_owned(),
+            result,
         });
     }
     out

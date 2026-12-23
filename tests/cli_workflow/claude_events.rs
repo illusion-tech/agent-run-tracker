@@ -8,7 +8,8 @@ use std::process::Output;
 use serde_json::{Value, json};
 
 use super::session_events::{
-    OPUS, SESSION, T0, fixture, fixture_path, init, page, reply, result, total,
+    OPUS, SESSION, T0, compacting, fixture, fixture_path, init, page, page_before, reply, reply_of,
+    result, starting, total,
 };
 use super::{declare_datasets, init_empty_repo, run_art, temp_dir};
 
@@ -64,6 +65,10 @@ impl Cli {
 
     /// End the active Run while its last turn is still open.
     fn end(&self) {
+        self.end_with("uncollected_tail");
+    }
+
+    fn end_with(&self, reason: &str) {
         self.json(&[
             "run",
             "end",
@@ -72,7 +77,7 @@ impl Cli {
             "--completeness",
             "partial",
             "--gap-reason",
-            "uncollected_tail",
+            reason,
         ]);
     }
 
@@ -89,6 +94,19 @@ impl Cli {
     }
 }
 
+/// The one value of `key` in a report, at whatever depth.
+fn count(report: &Value, key: &str) -> u64 {
+    match report {
+        Value::Object(fields) => fields.get(key).map_or_else(
+            || fields.values().map(|value| count(value, key)).max(),
+            Value::as_u64,
+        ),
+        Value::Array(items) => items.iter().map(|value| count(value, key)).max(),
+        _ => None,
+    }
+    .unwrap_or(0)
+}
+
 impl Drop for Cli {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
@@ -101,7 +119,6 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
     let (run, file) = cli.start();
     let path = fixture_path();
     let path = path.to_str().unwrap();
-    let starts = [1_000, 10_000, 30_000, 40_000, 50_000, 60_000, 70_000].map(|at| T0 + at);
     let preview = cli.json(&["ingest", "inspect", "claude-code-events", "--file", path]);
     assert_eq!(
         preview,
@@ -109,16 +126,19 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "ok": true,
             "dry_run": true,
             "events": 13,
-            "requests": 8,
+            "requests": 0,
+            "request_count_known": false,
+            "turn_usage_records": 8,
             "identity": {
                 "source": "claude_code_session_events",
                 "harness_version": "2.1.357", "version_reason": null,
                 "registry_version": agent_run_registry::VERSION,
                 "observed_models": [
-                    {"raw_model_id": "claude-haiku-5-5", "canonical_id": "anthropic/claude-haiku-5-5", "registered": true, "requests": 1},
-                    {"raw_model_id": "claude-opus-5-6", "canonical_id": "anthropic/claude-opus-5-6", "registered": true, "requests": 7},
+                    {"raw_model_id": "claude-haiku-5-5", "canonical_id": "anthropic/claude-haiku-5-5", "registered": true, "requests": 0, "turn_usage_records": 1},
+                    {"raw_model_id": "claude-opus-5-6", "canonical_id": "anthropic/claude-opus-5-6", "registered": true, "requests": 0, "turn_usage_records": 7},
                 ],
-                "unattributed_requests": 0
+                "unattributed_requests": 0,
+                "unattributed_turn_usage_records": 0
             },
             "range": {"requested": {}, "unit": "turn", "inclusive": true, "first_turn_at_ms": T0 + 1_000, "last_turn_at_ms": T0 + 70_000, "missing_times": 0},
             "tools": 5,
@@ -127,9 +147,9 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "pending_requests": 1,
             "pending_tools": 1,
             "pending_tail_only": true,
-            "turn_starts_ms": starts,
             "unreconciled_turns": 1,
             "unmatched_turns": 1,
+            "interrupted_turns": 0,
             "auxiliary_totals": 1,
         })
     );
@@ -147,9 +167,9 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
             "pending_requests": 1,
             "pending_tools": 1,
             "pending_tail_only": true,
-            "turn_starts_ms": starts,
             "unreconciled_turns": 1,
             "unmatched_turns": 1,
+            "interrupted_turns": 0,
             "auxiliary_totals": 1,
         })
     );
@@ -162,6 +182,11 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
         (&json!(0), &json!(13))
     );
     cli.validate();
+    // The report counts what the preview counted: turns, and no requests.
+    cli.end();
+    let report = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+    assert_eq!(count(&report, "turn_usage_records"), 8);
+    assert_eq!(count(&report, "single_model_requests"), 0);
     // The file of the Run names the source, and neither the planted text nor
     // the session.
     let text = fs::read_to_string(&file).unwrap();
@@ -177,7 +202,7 @@ fn preview_and_import_agree_and_a_replay_writes_nothing() {
 fn a_turn_is_imported_once_it_has_ended() {
     let cli = Cli::new();
     let mut events = vec![
-        result(0, "r0", [0; 4], json!({})),
+        starting(0, "r0", json!({})),
         init(10_000, "2.1.357"),
         reply(10_500, "m1", [2, 10, 3], &["toolu_1"]),
         result(
@@ -284,5 +309,232 @@ fn refusals_exit_before_any_write() {
     assert!(error.contains("--finalize"), "{error}");
     let error = cli.refused(&[&inspect[..], &["--from-step", "1"]].concat());
     assert!(error.contains("--since-ms"), "{error}");
+    let error = cli.refused(&[&inspect[..], &["--turns", "--finalize"]].concat());
+    assert!(error.contains("--finalize"), "{error}");
+    let other = ["ingest", "inspect", "mcode", "--file", &newer, "--turns"];
+    let error = cli.refused(&other);
+    assert!(error.contains("--turns"), "{error}");
     assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+/// The bounds and the pages of a Run come from the CLI alone, in a session
+/// whose older pages are never read and could not be imported.
+#[test]
+fn a_run_of_a_long_session_is_imported_from_its_own_pages() {
+    let cli = Cli::new();
+    // Twelve turns, ten seconds apart. The second half of each is the first
+    // of its page or not, as it falls.
+    let mut session = vec![starting(0, "r0", json!({}))];
+    for n in 1..=12_u32 {
+        let (at, n64) = (i64::from(n) * 10_000, u64::from(n));
+        session.extend([
+            init(at + 100, "2.1.357"),
+            reply(at + 500, &format!("m{n}"), [1, 10, 2], &[]),
+            result(
+                at + 2_000,
+                &format!("r{n}"),
+                [1, 10, 2, 5],
+                json!({OPUS: total([n64, n64 * 10, n64 * 2, n64 * 5])}),
+            ),
+        ]);
+    }
+    // Follow the cursor as the Skill does, for a Run that started within the
+    // ninth turn and ended within the tenth.
+    let bounds = [(T0 + 91_000).to_string(), (T0 + 101_000).to_string()];
+    let mut text = page_before(&session, None, 7);
+    let mut pages = 1;
+    let listed = loop {
+        let path = cli.file(&text);
+        let listed = cli.json(&[
+            "ingest",
+            "inspect",
+            "claude-code-events",
+            "--file",
+            &path,
+            "--turns",
+            "--since-ms",
+            &bounds[0],
+            "--until-ms",
+            &bounds[1],
+        ]);
+        let Some(cursor) = listed["read_before_id"].as_str() else {
+            break listed;
+        };
+        text.push_str(&page_before(&session, Some(cursor), 7));
+        pages += 1;
+    };
+    assert_eq!(pages, 2, "{listed}");
+    assert_eq!(
+        listed,
+        json!({
+            "ok": true,
+            "dry_run": true,
+            "turns": [
+                {"started_at_ms": T0 + 90_000, "ended_at_ms": T0 + 92_000, "refusal": null},
+                {"started_at_ms": T0 + 100_000, "ended_at_ms": T0 + 102_000, "refusal": null},
+            ],
+            "since_ms": T0 + 80_001,
+            "until_ms": T0 + 100_000,
+            "read_before_id": null,
+        })
+    );
+    let (_, file) = cli.start();
+    let path = cli.file(&text);
+    let import = cli.json(&[
+        "ingest",
+        "claude-code-events",
+        "--file",
+        &path,
+        "--since-ms",
+        &listed["since_ms"].to_string(),
+        "--until-ms",
+        &listed["until_ms"].to_string(),
+    ]);
+    assert_eq!(
+        (&import["events_written"], &import["unreconciled_turns"]),
+        (&json!(2), &json!(0))
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    for (id, held) in [("r8", false), ("r9", true), ("r10", true), ("r11", false)] {
+        let key = format!("claude_code_session_events:turn:{id}:");
+        assert_eq!(text.contains(&key), held, "{id}");
+    }
+    cli.validate();
+}
+
+/// A turn is one Run's, whatever its file held when it was first imported: a
+/// later file adds what is new and never counts the turn again.
+#[test]
+fn a_file_completed_later_never_counts_a_turn_twice() {
+    const HAIKU: &str = "claude-haiku-5-5";
+    let cli = Cli::new();
+    // A turn of two main models, and one with a subagent that the end of the
+    // turn states.
+    let mut spawned = result(
+        22_000,
+        "r2",
+        [2, 10, 3, 5],
+        json!({OPUS: total([11, 20, 6, 14]), HAIKU: total([5, 0, 0, 9])}),
+    );
+    spawned["result"]["internal_anthropic_catchall"]["subagent_stats"] = json!({"spawned": 1});
+    let whole = vec![
+        starting(0, "r0", json!({})),
+        init(10_000, "2.1.357"),
+        compacting(10_200),
+        reply(10_500, "m1", [2, 10, 3], &[]),
+        reply_of(HAIKU, None, 11_000, "m2", [1, 0, 0], &[]),
+        result(
+            12_000,
+            "r1",
+            [3, 10, 3, 5],
+            json!({OPUS: total([9, 10, 3, 9]), HAIKU: total([1, 0, 0, 2])}),
+        ),
+        init(20_000, "2.1.357"),
+        reply(20_500, "m3", [2, 10, 3], &["toolu_1"]),
+        reply_of(HAIKU, Some("toolu_1"), 21_000, "s1", [4, 0, 0], &[]),
+        spawned,
+    ];
+    let without = |at: usize| {
+        let mut events = whole.clone();
+        events.remove(at);
+        page(&events)
+    };
+    let (_, file) = cli.start();
+    let second_turn = (T0 + 20_000).to_string();
+    let import = |raw: &str, range: [&str; 2]| {
+        let path = cli.file(raw);
+        ["ingest", "claude-code-events", "--file"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain([path])
+            .chain(range.map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let run = |args: &[String]| cli.json(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let refuse =
+        |args: &[String]| cli.refused(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    // Without the reply of the subagent, its model is unproven and left out.
+    // The complete file adds it, once.
+    let since = ["--since-ms", &second_turn];
+    let first = run(&import(&without(8), since));
+    assert_eq!(
+        (&first["events_written"], &first["auxiliary_totals"]),
+        (&json!(2), &json!(1))
+    );
+    let completed = run(&import(&page(&whole), since));
+    assert_eq!(
+        (&completed["events_written"], &completed["auxiliary_totals"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(run(&import(&page(&whole), since))["events_written"], 0);
+    // Without its compaction, the first turn has one partial record. The
+    // records by model that the complete file gives would count it again.
+    let until = (T0 + 10_000).to_string();
+    let until = ["--until-ms", &until];
+    let partial = run(&import(&without(2), until));
+    assert_eq!(
+        (&partial["events_written"], &partial["unreconciled_turns"]),
+        (&json!(1), &json!(1))
+    );
+    let before = fs::read(&file).unwrap();
+    let error = refuse(&import(&page(&whole), until));
+    assert!(error.contains("(turn_usage_conflict)"), "{error}");
+    assert_eq!(fs::read(&file).unwrap(), before);
+    // Neither turn can go to another Run, under whatever model.
+    cli.end_with("missing_response_records");
+    let (_, other) = cli.start();
+    let before = fs::read(&other).unwrap();
+    for range in [since, until] {
+        let error = refuse(&import(&page(&whole), range));
+        assert!(error.contains("(record_owned_by_other_run)"), "{error}");
+    }
+    assert_eq!(fs::read(&other).unwrap(), before);
+    cli.validate();
+    // The report holds each turn once: 14 - 9 and 9 - 2 of the second turn,
+    // and the own usage of the first.
+    let report = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+    assert_eq!(count(&report, "observed_output_tokens"), 5 + 7 + 5);
+    assert_eq!(count(&report, "turn_usage_records"), 3);
+}
+
+/// The text of the preview names turns where the report does.
+#[test]
+fn the_text_preview_counts_turns_and_lists_them() {
+    let cli = Cli::new();
+    let path = fixture_path();
+    let path = path.to_str().unwrap();
+    let text = |lang: &str, args: &[&str]| {
+        let mut all = vec!["--data-repo", "data", "--repo", "demo", "--lang", lang];
+        all.extend_from_slice(args);
+        let out = run_art(&cli.root, &cli.root.join("config.json"), &all);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let inspect = ["ingest", "inspect", "claude-code-events", "--file", path];
+    let turns = [&inspect[..], &["--turns"]].concat();
+    for (lang, counted, unit, open) in [
+        (
+            "en",
+            "turn usage records: 8",
+            "(7 turn records)",
+            "end open",
+        ),
+        (
+            "zh-CN",
+            "整轮用量记录      : 8",
+            "（7 条整轮用量）",
+            "终点 未结束",
+        ),
+    ] {
+        let preview = text(lang, &inspect);
+        assert!(preview.contains(counted), "{preview}");
+        assert!(preview.contains(unit), "{preview}");
+        assert!(
+            !preview.contains("requests: 8") && !preview.contains("次请求"),
+            "{preview}"
+        );
+        let listed = text(lang, &turns);
+        assert!(listed.contains(open), "{listed}");
+        assert!(listed.contains(&format!("{}", T0 + 1_000)), "{listed}");
+    }
 }

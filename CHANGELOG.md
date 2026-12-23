@@ -15,8 +15,11 @@ are described on their GitHub Release pages.
   read. Each turn gives one usage record per model, compactions included, with
   the estimated cost that Claude Code states, and one record per tool call. The
   turn that runs the import has no usage yet: import it in a later turn with
-  `--run`. Totals are lower bounds, and the usage of subagents has not been
-  measured. Reports count these records as turns: `turn_usage_records` in JSON,
+  `--run`. `art ingest inspect claude-code-events --turns` lists the turns of a
+  Run, the bounds that select them and the page to read next. A turn belongs to
+  one Run, and usage that is not proven to be the turn's own is left out. Totals
+  are never exact, and the usage of subagents has not been measured. Previews
+  and reports count these records as turns: `turn_usage_records` in JSON,
   `turns=` in the `Records` row of the Compact format. Earlier releases reject
   the new source, `claude_code_session_events`, so move the ART version that a
   data repository checks with before you publish such a Run. See
