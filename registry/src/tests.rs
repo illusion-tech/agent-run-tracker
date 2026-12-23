@@ -49,6 +49,34 @@ mod harness {
     }
 
     #[test]
+    fn a_renamed_product_suggests_only_the_surfaces_that_are_registered() {
+        let registry = harnesses().expect("valid bundled registry");
+        let ide = "anysphere/cursor/ide";
+        assert_eq!(
+            registry.display_name(ide),
+            Some("Grok Build editor (formerly Cursor)")
+        );
+        for name in ["Cursor IDE", "Grok Build Editor", "Grok Build IDE"] {
+            assert_eq!(candidates(registry.check(name)), [ide], "{name}");
+        }
+        assert_eq!(
+            candidates(registry.check("Grok Build")),
+            [ide, "xai/grok-build/cli"]
+        );
+        // The Agents Window and the web app are surfaces of their own, so
+        // their names must not suggest the editor.
+        for name in [
+            "Grok Build Agents Window",
+            "Grok Build Desktop",
+            "Grok Build Web",
+            "xai/grok-build/desktop",
+            "xai/grok-build/web",
+        ] {
+            assert!(candidates(registry.check(name)).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
     fn bundled_entries_and_hints_are_in_order() {
         let file: serde_json::Value = serde_json::from_str(HARNESS_JSON).unwrap();
         let ids: Vec<&str> = file["entries"]

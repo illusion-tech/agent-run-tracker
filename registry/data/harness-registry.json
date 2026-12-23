@@ -92,10 +92,10 @@
     },
     {
       "id": "anysphere/cursor/ide",
-      "display_name": "Grok Build desktop app (formerly Cursor)",
+      "display_name": "Grok Build editor (formerly Cursor)",
       "sources": [
         {
-          "url": "https://docs.grok.com/build",
+          "url": "https://docs.grok.com/build/agents-window/agent/agents-window",
           "checked_at": "2026-12-23"
         },
         {
@@ -462,7 +462,13 @@
       ]
     },
     {
-      "input": "Grok Build Desktop",
+      "input": "Grok Build Editor",
+      "candidates": [
+        "anysphere/cursor/ide"
+      ]
+    },
+    {
+      "input": "Grok Build IDE",
       "candidates": [
         "anysphere/cursor/ide"
       ]

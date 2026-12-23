@@ -51,9 +51,10 @@ are described on their GitHub Release pages.
   check cannot see a pull request into a fork. `art` itself does not change.
 - **Registry and prices.**
   - Cursor is now called Grok Build. The IDs `anysphere/cursor/ide` and
-    `anysphere/cursor/cli` stay valid, and
-    `art registry lookup --harness "Grok Build"` lists the desktop app beside
-    `xai/grok-build/cli`.
+    `anysphere/cursor/cli` stay valid. `anysphere/cursor/ide` is the editor, and
+    `art registry lookup --harness "Grok Build"` lists it beside
+    `xai/grok-build/cli`. The new Agents Window and Grok Build on the web are other
+    surfaces, which are not registered yet.
   - `art registry lookup --harness "GitHub Copilot"` now also lists
     `github/copilot/cli`.
   - The [models.dev](https://models.dev/models.json?type=all) snapshot of 2026-12-23

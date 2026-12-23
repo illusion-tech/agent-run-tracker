@@ -85,7 +85,7 @@ registered on its own:
 | `web` | Task interaction in a browser, including a web UI served locally | Using `kimi web` in a browser is `moonshotai/kimi-code/web` |
 | `desktop` | The agent of a standalone desktop application | A Codex desktop session is `openai/codex/desktop` |
 | `ide-extension` | An agent workflow that joins an IDE through a plugin or extension | Using the Codex extension inside VS Code is `openai/codex/ide-extension` |
-| `ide` | The agent workflow built into a complete IDE | Using the built-in agent of the Cursor editor, now the Grok Build desktop app, is `anysphere/cursor/ide` |
+| `ide` | The agent workflow built into a complete IDE | Using the built-in agent of the Cursor editor, now the editor of Grok Build, is `anysphere/cursor/ide` |
 
 ### 2.2 Choosing the ID
 
@@ -117,8 +117,12 @@ prove which session, model or tool was actually used.
 - `hints`: each hint has an `input` and at least one candidate. Every
   candidate is registered and listed once. Inputs are unique without regard
   to ASCII case and never equal a registered ID in that way. A hint is never
-  a valid ID: an ambiguous input such as `Codex` lists every surface of the
-  product, and the declarer chooses.
+  a valid ID: an ambiguous input such as `Codex` lists every registered
+  surface of the product, and the declarer chooses. If the session ran on
+  another surface, register that one ([section 2.4](#24-registering-a-harness-or-surface))
+  instead of choosing the nearest candidate. The hint `Grok Build`, for
+  example, cannot list the Agents Window of that product, which is an
+  interface of its own beside the editor and is not registered yet.
 
 ### 2.4 Registering a Harness or Surface
 
