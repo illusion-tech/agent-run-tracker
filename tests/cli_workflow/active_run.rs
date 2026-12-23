@@ -51,6 +51,13 @@ impl Workspace {
 
     fn start(&self, cwd: &Path, task: &str) -> Output {
         self.declare(cwd);
+        self.start_declared(cwd, task)
+    }
+
+    /// Start a Run in a data root that already declares its datasets. Starts
+    /// that run at the same time need this: [`Self::declare`] rewrites the
+    /// file that the others read.
+    fn start_declared(&self, cwd: &Path, task: &str) -> Output {
         let task = work_item(task);
         self.run(
             cwd,
@@ -539,6 +546,7 @@ fn held_worktree_lock_refuses_start_and_implicit_end_without_writing() {
 #[test]
 fn competing_starts_in_one_worktree_create_only_the_winning_run() {
     let w = Workspace::new("competing");
+    w.declare(&w.tree);
     let tasks = ["one", "two", "three", "four"];
     let barrier = Barrier::new(tasks.len());
     let results = thread::scope(|scope| {
@@ -547,7 +555,7 @@ fn competing_starts_in_one_worktree_create_only_the_winning_run() {
             .map(|task| {
                 scope.spawn(|| {
                     barrier.wait();
-                    w.start(&w.tree, task)
+                    w.start_declared(&w.tree, task)
                 })
             })
             .collect();
@@ -597,9 +605,10 @@ fn linked_worktrees_and_explicit_run_targets_keep_independent_pointers() {
         &w.tree,
         &["worktree", "add", "--detach", other.to_str().unwrap()],
     );
+    w.declare(&w.tree);
     let (first, second) = thread::scope(|scope| {
-        let a = scope.spawn(|| success(w.start(&w.tree, "one")));
-        let b = scope.spawn(|| success(w.start(&other, "two")));
+        let a = scope.spawn(|| success(w.start_declared(&w.tree, "one")));
+        let b = scope.spawn(|| success(w.start_declared(&other, "two")));
         (a.join().unwrap(), b.join().unwrap())
     });
     assert_ne!(first["run_id"], second["run_id"]);
