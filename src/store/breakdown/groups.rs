@@ -74,6 +74,8 @@ impl Sum {
 pub(super) struct Observations<'a> {
     direct: HashMap<&'a str, Sum>,
     models: BTreeMap<ModelKey, (usize, Sum)>,
+    runtimes: BTreeMap<Option<String>, (usize, Sum)>,
+    agents: BTreeMap<Option<String>, (usize, Sum)>,
     tree: bool,
     subagent: Sum,
     limits: [u64; FIELDS],
@@ -117,7 +119,7 @@ impl<'a> Observations<'a> {
         } else {
             record.row.cost.clone()
         };
-        if by != By::Model {
+        if matches!(by, By::All | By::Role | By::Harness | By::Status) {
             self.direct
                 .entry(run.row.run_id.as_str())
                 .or_default()
@@ -127,6 +129,28 @@ impl<'a> Observations<'a> {
                     record.row.cost_share.clone(),
                     run.missing_usage,
                 );
+        }
+        if matches!(by, By::All | By::Runtime | By::Agent) {
+            // The storing Run is a namespace, never the executing subject.
+            for (groups, key) in [
+                (&mut self.runtimes, record.runtime_id.clone()),
+                (
+                    &mut self.agents,
+                    record
+                        .agent_ref
+                        .as_ref()
+                        .map(|a| format!("{}:{a}", run.row.run_id)),
+                ),
+            ] {
+                let (records, sum) = groups.entry(key).or_default();
+                *records += 1;
+                sum.add_record(
+                    direct,
+                    cost.clone(),
+                    record.row.cost_share.clone(),
+                    run.missing_usage,
+                );
+            }
         }
         if matches!(by, By::Model | By::All) {
             let (records, sum) = self
@@ -198,6 +222,30 @@ impl<'a> Observations<'a> {
                     reported_wall_ms: wall.total(),
                 };
                 split.push(key.map(str::to_owned), evidence, sum, key.is_some());
+            }
+            result.insert(
+                name,
+                split.finish(
+                    total,
+                    total_cost,
+                    runs.is_empty(),
+                    overlap,
+                    tree_reason,
+                    registry,
+                ),
+            );
+        }
+        for (dim, name, groups) in [
+            (By::Runtime, "runtime", self.runtimes),
+            (By::Agent, "agent", self.agents),
+        ] {
+            if by != dim && !(by == By::All && groups.keys().any(Option::is_some)) {
+                continue;
+            }
+            let mut split = split_with_subagents();
+            for (key, (records, sum)) in groups {
+                let assigned = key.is_some();
+                split.push(key, Evidence::Members { records }, sum, assigned);
             }
             result.insert(
                 name,

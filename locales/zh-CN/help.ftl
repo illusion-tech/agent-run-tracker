@@ -63,6 +63,9 @@ arg-ingest-inspect-from-seq = 可选：OpenCode 适配器按消息 seq 筛选 >=
 arg-ingest-inspect-from-step = 可选：Antigravity 适配器按 PLANNER_RESPONSE 步号筛选 >= from_step 的请求组。
 arg-ingest-inspect-harness = 显式文件的入口声明，或原定位查询的入口 ID。
 arg-runtime = 已登记的执行引擎 ID，例如 openai/codex。
+arg-agent-ref = 独立启动证据中的主体。根主体为 root，子主体为 child-N，N 为正整数。
+arg-evidence-file = 本地 v1 T3 启动与请求证据，须匹配显式 Run 和区间。禁止发布此文件。
+arg-expect-selection = 同一 Run、原生区间、引擎和证据在 ingest inspect 中返回的本地选区摘要。
 arg-run-start-runtime = 仅为根主体声明已登记的引擎。未知时省略。
 arg-runtime-version = 引擎版本，使用三段数字，例如 0.151.2。未知时省略。
 arg-ingest-inspect-located-stdin = 读取 locate --json --local 结果，按独立提供的授权范围重新定位。
@@ -114,7 +117,7 @@ arg-publish-task = 发布关联该工作项的全部 Run 文件（含同时关�
 arg-publish-via = 发布方式：pr 推送本发布单位的分支并开 PR。push 直接推送到基线分支。
 arg-quiet = 静默常规提示输出。
 arg-repo = 目标业务仓库名（例如 laneflow），覆盖用户配置与 ART_REPO。
-arg-report-breakdown-by = 独立分组方式。all 的四份分布不能相加。
+arg-report-breakdown-by = 选择独立分组。引擎和执行主体仅按已绑定的计量分组，各分布不能相加。
 arg-report-breakdown-same-clock = 已核实所有 Run 时钟可比，允许比较跨 Run 区间。
 arg-report-compare-cohort = 本地版本化队列清单，包含分组和独立验收证据。
 arg-report-links-run = 仅展示该 Run ID 的证据。

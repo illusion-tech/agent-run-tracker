@@ -442,14 +442,13 @@ impl<'r> RunTxn<'r> {
             // The records that share an anchor are of one source, in every
             // Run file of the data repository.
             if identity::retired_source(&event.ingest_event_id).is_none()
-                && let Some(provenance) = event.payload.provenance()
-                && let Some(anchor) = &provenance.source_anchor
+                && let Some((source, anchor)) = crate::execution::meter_anchors(event)
                 && let Some((held, owner)) = self
                     .catalog
-                    .other_anchor_source(&provenance.source, anchor, &open.path)
+                    .other_anchor_source(source, anchor, &open.path)
                     .map_err(runtime)?
             {
-                let mut violation = anchor_source_conflict(anchor, &held, &provenance.source);
+                let mut violation = anchor_source_conflict(anchor, &held, source);
                 violation.message = format!("{}（{}）", violation.message, owner.display());
                 return Err(rejected(&[violation]));
             }

@@ -171,9 +171,12 @@ report, look at these fields even on exit `0`:
 art --json --minify --repo "$repo" --data-repo "$data" report breakdown "$task" --by status
 ```
 
-Pick one dimension: `role` (the default), `harness`, `model` or `status`. Use
-`--by all` when you need all four, and never add them together. Never sum work
-item totals that share Runs either.
+Pick `role` (the default), `harness`, `model`, `status`, `runtime` or
+`agent`. With bound requests, `--by all` includes the two execution
+distributions. An agent key combines the Run ID and local agent reference.
+Keep work without an execution binding unassigned even if the Run has a
+declared root engine. Never add different distributions together or sum
+work item totals that share Runs.
 
 - Use the whole task as the denominator only if both values are exact and the
   total is positive. Never subtract two lower bounds.

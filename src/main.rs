@@ -10,6 +10,7 @@ mod i18n;
 mod help;
 use i18n::Lang;
 mod capabilities;
+mod hosted;
 mod inspect;
 mod locate;
 mod registry;
@@ -223,7 +224,7 @@ enum Commands {
     /// 从 Harness 官方出口导入、归一化、脱敏并落盘事件。
     Ingest {
         #[command(subcommand)]
-        action: IngestCommand,
+        action: Box<IngestCommand>,
     },
 
     /// 自动跟踪 Copilot OTel 文件并复用已冻结的公开契约。
@@ -550,6 +551,8 @@ enum IngestCommand {
 
     /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
     Codex {
+        #[command(flatten)]
+        host: hosted::Import,
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
@@ -659,6 +662,8 @@ enum IngestCommand {
 
     /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
     Antigravity {
+        #[command(flatten)]
+        host: hosted::Import,
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
@@ -758,6 +763,12 @@ enum IngestCommand {
         located: locate::Stdin,
         #[arg(long, requires = "harness", conflicts_with = "located_stdin")]
         runtime: Option<String>,
+        #[arg(long, requires = "evidence_file")]
+        agent_ref: Option<String>,
+        #[arg(long, requires = "runtime", conflicts_with_all = ["located_stdin", "turns"])]
+        evidence_file: Option<PathBuf>,
+        #[arg(long, requires = "evidence_file")]
+        year_month: Option<String>,
         #[arg(long, default_value = INSPECT_RUN)]
         run: String,
         #[arg(long)]
@@ -985,7 +996,12 @@ fn private_ingest_args() -> bool {
         arg == "locate"
             || matches!(
                 arg.to_string_lossy().split('=').next(),
-                Some("--located-stdin" | "--sessions-root")
+                Some(
+                    "--located-stdin"
+                        | "--sessions-root"
+                        | "--evidence-file"
+                        | "--expect-selection"
+                )
             )
     })
 }
@@ -1391,14 +1407,17 @@ fn query_store(db_opt: Option<&Path>, cfg: &UserConfig) -> Result<TelemetryDb, C
 fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
     let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
     let cfg = match &cli.command {
-        Commands::Registry { .. }
-        | Commands::Version
-        | Commands::Ingest {
-            action:
+        Commands::Registry { .. } | Commands::Version => UserConfig::default(),
+        Commands::Ingest { action }
+            if matches!(
+                action.as_ref(),
                 IngestCommand::Capabilities { .. }
-                | IngestCommand::Inspect { .. }
-                | IngestCommand::Locate(_),
-        } => UserConfig::default(),
+                    | IngestCommand::Inspect { .. }
+                    | IngestCommand::Locate(_)
+            ) =>
+        {
+            UserConfig::default()
+        }
         _ => load_user_config()?,
     };
     let opts = GlobalOpts {
@@ -1457,7 +1476,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         Commands::Registry { action } => registry::execute(action, &opts),
         Commands::Version => version::execute(&opts),
         Commands::Run { action } => handle_run(action, &cwd, &cfg, &opts),
-        Commands::Ingest { action } => handle_ingest(action, &cwd, &cfg, &opts),
+        Commands::Ingest { action } => handle_ingest(*action, &cwd, &cfg, &opts),
         Commands::Copilot { action } => handle_copilot(action, &cwd, &cfg, &opts),
         Commands::Sync { action } => handle_sync(action, &cwd, &cfg, &opts),
         Commands::Report {
@@ -2300,7 +2319,7 @@ impl RunTarget {
 
     /// Look only at the lifecycle header. The transaction rechecks the
     /// complete file under its lock before accepting any measurement.
-    fn preview_only(&self) -> Result<bool, CliError> {
+    fn is_hosted(&self) -> Result<bool, CliError> {
         if let Some(active) = &self.active {
             return Ok(active.harness_id == capabilities::T3);
         }
@@ -2785,7 +2804,7 @@ fn print_codex_diagnostics(lang: Lang, diag: &codex::Diagnostics) {
 }
 
 /// The range options of one log; each source reads the ones it supports.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize)]
 struct Selection {
     from_ordinal: Option<u64>,
     to_ordinal: Option<u64>,
@@ -3263,7 +3282,7 @@ fn ingest_log_inner(
     let run_id = &target.id;
     // Reject an unbound import before reading the native input or
     // creating producer state. RunChecker enforces this under the lock.
-    if target.preview_only()? {
+    if target.is_hosted()? {
         return Err(CliError::Validation(cli.error_text(
             "host-selection-required",
             "T3 原生导入缺少选区与归属证据 (unverified_host_selection)",
@@ -4553,6 +4572,7 @@ fn handle_ingest(
             capabilities::execute(&harness, runtime.as_deref(), cli)
         }
         IngestCommand::Codex {
+            host,
             file,
             run,
             execution_id,
@@ -4577,7 +4597,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            host.ingest(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCode {
@@ -4688,6 +4708,7 @@ fn handle_ingest(
         } => reconcile_copilot_session(&file, run, year_month, cwd, cfg, cli),
 
         IngestCommand::Antigravity {
+            host,
             file,
             run,
             producer_id,
@@ -4714,7 +4735,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            host.ingest(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::Mcode {
@@ -4800,6 +4821,9 @@ fn handle_ingest(
             file,
             located,
             runtime,
+            agent_ref,
+            evidence_file,
+            year_month,
             run,
             execution_id,
             producer_id,
@@ -4934,6 +4958,7 @@ fn handle_ingest(
                     cli,
                 );
             }
+            let from_locate = located.located_stdin;
             let snapshot = located.recheck(adapter, source_anchor.as_deref())?;
             let log = SourceLog {
                 adapter,
@@ -4952,6 +4977,27 @@ fn handle_ingest(
                     until_ms,
                     finalize,
                 },
+            };
+            let context = if let Some(proof) = evidence_file {
+                if harness.as_deref() != Some(capabilities::T3)
+                    || run == INSPECT_RUN
+                    || cli.repo.is_none()
+                    || cli.data_repo.is_none()
+                {
+                    return Err(hosted::invalid(cli));
+                }
+                let target = resolve_run_target(cwd, cfg, cli, Some(run.clone()), year_month)?;
+                let guard = hosted::Guard::read(
+                    &log,
+                    &proof,
+                    runtime.as_deref(),
+                    agent_ref.as_deref(),
+                    &target,
+                    cli,
+                )?;
+                Some((target, guard))
+            } else {
+                None
             };
             let SourceOutput {
                 preview,
@@ -4973,13 +5019,18 @@ fn handle_ingest(
                 &run,
                 &producer_id,
                 CodexUsage::Project,
-                snapshot.as_deref(),
+                context
+                    .as_ref()
+                    .map(|(_, g)| g.snapshot.as_str())
+                    .or(snapshot.as_deref()),
                 None,
                 CopilotScope::default(),
             )
             .map_err(|e| {
-                if snapshot.is_some() {
+                if from_locate {
                     locate::Error::InvalidLog.into()
+                } else if context.is_some() {
+                    hosted::invalid(cli)
                 } else {
                     e
                 }
@@ -4990,9 +5041,26 @@ fn handle_ingest(
                     violations.append(&mut errs);
                 }
             }
-            if snapshot.is_some() && !violations.is_empty() {
+            if from_locate && !violations.is_empty() {
                 return Err(locate::Error::Redaction.into());
             }
+            let authorization = if let Some((target, guard)) = context {
+                if !violations.is_empty() {
+                    return Err(hosted::invalid(cli));
+                }
+                let batch = guard.bind(
+                    &target,
+                    &target.contents()?,
+                    &log,
+                    &events,
+                    diagnostics.as_ref(),
+                    cli,
+                )?;
+                batch.preview(&target, &events, cli)?;
+                Some(batch)
+            } else {
+                None
+            };
             let counts = record_counts(&events);
             let request_coverage = (harness.is_some()
                 || matches!(adapter, CliAdapterKind::Codex | CliAdapterKind::Antigravity))
@@ -5026,6 +5094,10 @@ fn handle_ingest(
                 if let Some(coverage) = &request_coverage {
                     fields["request_coverage"] = json!(coverage);
                 }
+                if let Some(batch) = &authorization {
+                    fields["selection"] = json!(batch.selection);
+                    fields["binding"] = batch.summary();
+                }
                 if claude_events.is_some() {
                     fields["request_count_known"] = json!(false);
                     fields["turn_usage_records"] = json!(counts.turn_usage_records);
@@ -5054,6 +5126,9 @@ fn handle_ingest(
                 );
             } else {
                 println!("{}", msg!(cli.lang, "parsed", n = events.len()));
+                if let Some(batch) = &authorization {
+                    cli.lang.field("selection", 18, &batch.selection);
+                }
                 if claude_events.is_some() {
                     cli.lang
                         .field("turn-usage-records", 18, counts.turn_usage_records);

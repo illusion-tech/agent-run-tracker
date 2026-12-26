@@ -15,9 +15,10 @@ is [Log Ingestion in the CLI design](cli-design.md#log-ingestion-art-ingest).
 Verify the entry surface and engine separately with
 `ingest capabilities --harness <ID> --runtime <ID>`. T3 Code Desktop
 can preview an explicitly authorized Codex App Server session log or
-Antigravity transcript. Both combinations are marked `inspect_only`.
-An adapter's format name does not authorize locating a file or attributing
-its contents to a Run.
+Antigravity transcript. Both expose `guarded_import` for
+[bounded requests](cli-design.md#guarded-t3-imports). Check the execution
+evidence and the selected native members separately. Neither combination
+enables directory discovery. Direct imports keep their existing interfaces.
 
 ## Sources
 

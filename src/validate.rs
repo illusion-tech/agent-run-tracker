@@ -216,10 +216,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             let mut found = record_violations(&event);
             found.extend(claims.insert(&identity::claims(&event), &file));
             if identity::retired_source(&event.ingest_event_id).is_none()
-                && let Some(provenance) = event.payload.provenance()
-                && let Some(anchor) = &provenance.source_anchor
+                && let Some((source, anchor)) = crate::execution::meter_anchors(&event)
             {
-                found.extend(anchors.insert(&provenance.source, anchor, &file));
+                found.extend(anchors.insert(source, anchor, &file));
             }
             if let (Some(key), EventPayload::TaskLinked { task_id }) = (&dataset, &event.payload) {
                 found.extend(work_items.check(key, task_id));

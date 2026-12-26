@@ -6,6 +6,11 @@ or `transcript.jsonl`. Pass a transcript that was copied elsewhere with
 `--source-anchor "$conversation"`; only the digest of the ID is published. A
 subagent writes a transcript of its own.
 
+For T3 Code Desktop follow the [hosted procedure](../ingestion.md#hosted-t3-requests).
+Use step bounds, independently verified planner creation times and explicit
+terminal statuses. Leave pending or mixed tool groups in preview. The
+commands below apply to the direct surface.
+
 Set `$first` and `$last` to the `step_index` of the first and the last
 `PLANNER_RESPONSE` of this Run. Both ends are inclusive, and the tool calls of a
 response follow it. To select by the creation time of the responses, use

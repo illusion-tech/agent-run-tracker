@@ -267,6 +267,21 @@ fn minimax_requires_a_real_sibling_manifest_and_rechecks_its_identity() {
 }
 
 #[test]
+fn codex_modern_lookup_uses_the_metadata_thread_within_a_shared_session() {
+    let lab = Lab::new();
+    let path = lab.write(CX, CX.relative, ID);
+    let lines = |thread: &str, root: &str| {
+        let meta = json!({"type":"session_meta","payload":{"id":thread,"session_id":root}});
+        let response = json!({"type":"token_usage_record","payload":{"session_id":root,"thread_id":thread,"response_id":"r","usage":{"input_tokens":2,"output_tokens":1}}});
+        format!("{meta}\n{response}\n")
+    };
+    fs::write(&path, lines(ID, "other-root")).unwrap();
+    assert_eq!(lab.locate(CX, false, 0)["status"], "unique");
+    fs::write(&path, lines("sibling", ID)).unwrap();
+    assert_eq!(lab.locate(CX, false, 0)["status"], "not_found");
+}
+
+#[test]
 fn codex_accepts_response_identity_or_late_metadata_but_never_a_thread_id() {
     let lab = Lab::new();
     let path = lab.write(CX, CX.relative, ID);

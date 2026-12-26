@@ -605,7 +605,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 30`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 31`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -996,8 +996,8 @@ a Run file, the projection and a report
 - Harness-specific rules live in adapters and in the per-source identity
   grammar. The write layer never branches on a `source` name. The rule and
   projection layers do so only for facts of particular sources: Desktop usage,
-  the source gaps of section 3.6, transcript coverage proofs and Copilot field
-  evidence.
+  the source gaps of section 3.6, transcript coverage proofs, Copilot field
+  evidence and hosted request bindings.
 
 #### Root runtime declarations
 
@@ -1015,9 +1015,39 @@ Run, even if the declaration claims the original timestamp.
 The local projection stores the declaration separately from the harness.
 Rebuild reads published events only. Missing declarations stay absent.
 No request, child, model, price or work item is assigned by this
-declaration. T3 native measurements require verified selection and binding
-evidence. This increment admits only the lifecycle and declaration for
-that host. It does not change the v1 binding inputs of any existing Run.
+declaration. The v1 binding inputs of existing Runs remain unchanged.
+
+#### Hosted request evidence
+
+For a T3 Run, admit a native request and its `execution_evidence` fact
+of kind `hosted_member` in one transaction. The request keeps its original
+key and remains the only measurement. Its evidence names that key and
+binds the canonical event with the producer ID cleared. The same
+observation from a second importer reuses the first registration time.
+The evidence key uses the same Run-scoped digest as a declaration.
+
+The fact carries the runtime, any safely observed engine version, the
+Run-local agent reference, and separate opaque references to the provider
+instance, native session and host threads. All agents share one host
+root. T3 delegates have distinct host threads. A first-level native
+Codex delegate shares the host thread and root session, has its own
+native thread and needs an explicit native parent. One agent cannot
+silently change instance or thread. The file may establish a child before
+the first request by the root. A contradictory parent, a missing member,
+two owners or a changed request under a binding invalidates the Run.
+
+For Codex, reserve the corresponding CLI thread anchor for the native
+source and claim the response within the native thread. This blocks
+ambiguous cross-format overlap and re-keying the same response at a new
+ordinal. Matching identifiers alone cannot establish that two sources
+are independent. A different provider instance cannot disambiguate a
+collision in the native keys. Reject the overlap until it can be resolved.
+The same claims apply in the transaction catalog and offline validation.
+Independent data copies must pass validation together.
+The projection checks each affected Run before rebuilding its member
+index. Reports group the existing measurements by these bindings, never
+their evidence rows. See [guarded T3 imports](cli-design.md#guarded-t3-imports)
+for the private evidence boundary and limitations.
 
 ### 6.2 Source Anchor and Record Identity
 

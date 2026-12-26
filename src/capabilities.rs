@@ -369,7 +369,11 @@ pub(super) fn execute(
                 if harness == T3 { "runtime_version" } else { "harness_version" }
             }));
             if harness == T3 {
-                value["inspect_only"] = json!(true);
+                value["guarded_import"] = json!({
+                    "scope": "bounded_requests",
+                    "requires": ["--run", "--runtime", "--evidence-file", "--expect-selection","--repo","--data-repo"],
+                    "range": if s.source == CODEX_DESKTOP { "ordinal" } else { "step_index" }
+                });
                 value["integration"] = json!(match s.source {
                     CODEX_DESKTOP => "app_server",
                     ANTIGRAVITY => "acp",

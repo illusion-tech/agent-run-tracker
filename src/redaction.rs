@@ -309,7 +309,11 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
                 check_object_whitelist(
                     fact,
                     "fact",
-                    &["kind", "runtime_id", "runtime_version"],
+                    if fact.get("kind").and_then(Value::as_str) == Some("hosted_member") {
+                        crate::execution::MEMBER_KEYS
+                    } else {
+                        &["kind", "runtime_id", "runtime_version"]
+                    },
                     &mut violations,
                 );
             }

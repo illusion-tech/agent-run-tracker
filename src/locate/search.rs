@@ -234,7 +234,7 @@ impl<'de> Visitor<'de> for Header {
                 if raw.get().starts_with('{') {
                     let mut decoder = serde_json::Deserializer::from_str(raw.get());
                     decoder
-                        .deserialize_map(Header(&["id", "session_id"]))
+                        .deserialize_map(Header(&["id", "session_id", "thread_id"]))
                         .map_err(serde::de::Error::custom)?
                 } else {
                     Value::Null
@@ -284,6 +284,7 @@ fn probe(
     let mut other = false;
     let mut primary = false;
     let mut evidence = false;
+    let mut modern = false;
     loop {
         line.clear();
         let len = reader.read_line(&mut line).map_err(read_error)?;
@@ -305,7 +306,14 @@ fn probe(
         let id = match layout {
             Layout::MiniMax => unreachable!("MiniMax uses manifest identity"),
             Layout::Codex => match record["type"].as_str() {
-                Some("session_meta") => record["payload"]["id"].as_str(),
+                Some("session_meta") => {
+                    modern |= record["payload"]["session_id"].as_str().is_some()
+                        && record["payload"]["id"].as_str().is_some();
+                    record["payload"]["id"].as_str()
+                }
+                // A shared root session cannot select every child file.
+                // The adapter separately verifies both identities on a hit.
+                Some("token_usage_record") if modern => record["payload"]["thread_id"].as_str(),
                 Some("token_usage_record") => record["payload"]["session_id"].as_str(),
                 _ => None,
             },

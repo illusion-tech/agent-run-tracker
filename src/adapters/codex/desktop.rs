@@ -37,6 +37,8 @@ pub(super) struct Line<'a> {
 #[derive(Deserialize)]
 struct Session {
     id: Option<String>,
+    session_id: Option<String>,
+    parent_thread_id: Option<String>,
     cli_version: Option<serde_json::Value>,
     #[serde(default)]
     missing_initial_baseline: bool,
@@ -53,6 +55,7 @@ struct Context {
 struct Response {
     session_id: Option<String>,
     thread_id: Option<String>,
+    parent_thread_id: Option<String>,
     turn_id: Option<String>,
     response_id: Option<String>,
     model: Option<String>,
@@ -235,9 +238,10 @@ pub(super) struct Rollout<'a> {
     recognized: bool,
     resumed: bool,
     session: Option<String>,
-    /// Upstream session ID from `session_meta` or a response; the only anchor evidence.
+    /// A root session may be shared by several different native threads.
     native_session: Option<String>,
     thread: Option<String>,
+    parent_thread: Option<String>,
     context: Context,
     contexts: HashMap<String, Context>,
     response_ids: HashMap<String, usize>,
@@ -271,6 +275,7 @@ impl<'a> Rollout<'a> {
             session: None,
             native_session: None,
             thread: None,
+            parent_thread: None,
             context: Context::default(),
             contexts: HashMap::new(),
             response_ids: HashMap::new(),
@@ -339,7 +344,25 @@ impl<'a> Rollout<'a> {
                         .map(|v| v.as_str().unwrap_or_default()),
                 );
                 self.resumed |= session.missing_initial_baseline;
-                check_session(&mut self.native_session, session.id.clone(), self.producer)?;
+                // Modern logs distinguish the shared session from this
+                // thread. Keep the historical id anchor for older logs.
+                if let Some(root) = session.session_id {
+                    if self.session.is_none()
+                        && self.native_session.is_some()
+                        && session.id.as_ref().is_some_and(|id| id != &root)
+                    {
+                        return Err("Codex Desktop 迟到的线程信息不能迁移已识别的来源 (late_thread_identity)".into());
+                    }
+                    check_session(&mut self.native_session, Some(root), self.producer)?;
+                    check_session(&mut self.thread, session.id.clone(), self.producer)?;
+                    check_session(
+                        &mut self.parent_thread,
+                        session.parent_thread_id,
+                        self.producer,
+                    )?;
+                } else {
+                    check_session(&mut self.native_session, session.id.clone(), self.producer)?;
+                }
                 check_session(&mut self.session, session.id, self.producer)?;
             }
             "turn_context" => {
@@ -370,6 +393,11 @@ impl<'a> Rollout<'a> {
         check_session(&mut self.native_session, response.session_id, self.producer)?;
         // A thread ID is not proven equal to the session ID; keep it a separate check.
         check_session(&mut self.thread, response.thread_id, self.producer)?;
+        check_session(
+            &mut self.parent_thread,
+            response.parent_thread_id,
+            self.producer,
+        )?;
         let usage: NormalizedUsage = response.usage.unwrap_or_default().into();
         usage.validate_subset_invariants()?;
         let turn_id = response.turn_id.filter(|id| !id.is_empty());
@@ -816,10 +844,13 @@ impl<'a> Rollout<'a> {
         diag: &mut Diagnostics,
         defer_usage: bool,
     ) -> Result<(), String> {
-        // Only the upstream session ID anchors records, so a late `session_meta`
-        // cannot move responses that a shorter prefix already identified.
-        if let Some(native) = self.native_session.clone() {
-            self.anchor.observe(&native)?;
+        if self.parent_thread.is_some() && self.parent_thread == self.thread {
+            return Err("Codex Desktop 线程不能是自己的父线程 (invalid_parent_thread)".into());
+        }
+        // Never silently move an unqualified response to a sibling thread.
+        // For a modern file session_meta.id is the native thread key.
+        if let Some(native) = self.session.as_ref().or(self.native_session.as_ref()) {
+            self.anchor.observe(native)?;
         }
         match self.anchor.public() {
             Ok(anchor) => {

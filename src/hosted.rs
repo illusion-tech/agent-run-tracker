@@ -1,0 +1,681 @@
+//! Explicit, local T3 launch observations. No directory probing, host database
+//! access, host-provided usage, automatic trust or inferred delegation.
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use agent_run_tracker::execution::{self, HostedMember};
+use agent_run_tracker::identity::{
+    ANTIGRAVITY, CODEX_CLI, CODEX_DESKTOP, DesktopRecord, PublicAnchor, RecordKey, T3_DESKTOP,
+};
+use agent_run_tracker::rules::{RunChecker, record_violations};
+use agent_run_tracker::schema::{EventEnvelope, EventPayload, ExecutionFact, RunStatus};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    CliAdapterKind, CliError, CodexUsage, CopilotScope, GlobalOpts, RunTarget, SourceLog,
+    UserConfig, capabilities, codex, resolve_run_target,
+};
+
+#[derive(clap::Args, Default)]
+pub(super) struct Import {
+    #[arg(long)]
+    runtime: Option<String>,
+    #[arg(long)]
+    agent_ref: Option<String>,
+    #[arg(long)]
+    evidence_file: Option<PathBuf>,
+    #[arg(long)]
+    expect_selection: Option<String>,
+}
+
+pub(super) fn invalid(cli: &GlobalOpts) -> CliError {
+    CliError::Validation(cli.error_text(
+        "host-proof-invalid",
+        "无法核实 T3 执行归属或请求范围 (invalid_host_evidence)",
+    ))
+}
+
+fn stale(cli: &GlobalOpts) -> CliError {
+    CliError::Validation(cli.error_text(
+        "host-selection-stale",
+        "T3 选区已改变，请重新预览 (stale_selection)",
+    ))
+}
+
+fn read(path: &Path, cli: &GlobalOpts) -> Result<String, CliError> {
+    fs::read_to_string(path).map_err(|_| {
+        CliError::Runtime(cli.error_text(
+            "host-read-failed",
+            "无法读取指定的原生文件或本地执行证据 (host_input_unreadable)",
+        ))
+    })
+}
+
+/// Private operator-supplied observations, never a public record or a
+/// completeness certificate. The launch and the native request must agree.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    schema_version: u32,
+    run_id: String,
+    harness_id: String,
+    runtime_id: String,
+    instance_id: String,
+    agent_ref: String,
+    host_thread_id: String,
+    delegation: Option<Delegation>,
+    native_delegation: Option<NativeDelegation>,
+    session_id: String,
+    thread_id: Option<String>,
+    from: u64,
+    to: u64,
+    requests: Vec<Witness>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delegation {
+    delegation_id: String,
+    parent_host_thread_id: String,
+    child_host_thread_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeDelegation {
+    delegation_id: String,
+    parent_thread_id: String,
+    child_thread_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    position: u64,
+    response_id: Option<String>,
+    created_at_ms: Option<i64>,
+}
+
+fn usable(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 512 && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+pub(super) struct Guard {
+    launch: Launch,
+    proof_digest: String,
+    pub snapshot: String,
+}
+
+impl Guard {
+    pub fn read(
+        log: &SourceLog<'_>,
+        path: &Path,
+        runtime: Option<&str>,
+        agent: Option<&str>,
+        target: &RunTarget,
+        cli: &GlobalOpts,
+    ) -> Result<Self, CliError> {
+        let Some(runtime) = runtime else {
+            return Err(invalid(cli));
+        };
+        capabilities::check_source(T3_DESKTOP, Some(runtime), log.adapter, None, cli)?;
+        if cli.repo.is_none()
+            || cli.data_repo.is_none()
+            || !target.is_hosted()?
+            || log.execution_id.is_some()
+            || log.counter_start != "0"
+            || log.selection.since_ms.is_some()
+            || log.selection.until_ms.is_some()
+        {
+            return Err(invalid(cli));
+        }
+        let proof = read(path, cli)?;
+        let launch: Launch = serde_json::from_str(&proof).map_err(|_| invalid(cli))?;
+        let s = &log.selection;
+        let bounds = match log.adapter {
+            CliAdapterKind::Codex => s.from_ordinal.zip(s.to_ordinal),
+            CliAdapterKind::Antigravity => s.from_step.zip(s.to_step),
+            _ => None,
+        };
+        if launch.schema_version != 1
+            || launch.run_id != target.id
+            || launch.harness_id != T3_DESKTOP
+            || launch.runtime_id != runtime
+            || launch.agent_ref != agent.unwrap_or("root")
+            || launch.from > launch.to
+            || bounds != Some((launch.from, launch.to))
+            || launch.requests.is_empty()
+            || !usable(&launch.instance_id)
+            || !usable(&launch.session_id)
+            || !usable(&launch.host_thread_id)
+            || match log.adapter {
+                CliAdapterKind::Codex => !launch.thread_id.as_deref().is_some_and(usable),
+                CliAdapterKind::Antigravity => launch.thread_id.is_some(),
+                _ => true,
+            }
+        {
+            return Err(invalid(cli));
+        }
+        match (&launch.delegation, &launch.native_delegation) {
+            (None, None) if launch.agent_ref == "root" => (),
+            (None, Some(d))
+                if launch.agent_ref != "root"
+                    && launch.runtime_id == execution::CODEX
+                    && usable(&d.delegation_id)
+                    && d.parent_thread_id == launch.session_id
+                    && launch.thread_id.as_ref() == Some(&d.child_thread_id)
+                    && d.parent_thread_id != d.child_thread_id => {}
+            (Some(d), None)
+                if launch.agent_ref != "root"
+                    && usable(&d.delegation_id)
+                    && usable(&d.parent_host_thread_id)
+                    && d.child_host_thread_id == launch.host_thread_id
+                    && d.parent_host_thread_id != launch.host_thread_id => {}
+            _ => return Err(invalid(cli)),
+        }
+        Ok(Self {
+            launch,
+            proof_digest: crate::content_digest(&proof),
+            snapshot: read(log.file, cli)?,
+        })
+    }
+
+    /// Hash the authorized prefix locally. No log digest, private ID or path
+    /// goes into the public evidence. The reader still sees the whole file to
+    /// join late results and reject contradictions beyond the selected end.
+    fn native(&self) -> Option<NativeSelection> {
+        #[derive(Deserialize)]
+        struct Line<'a> {
+            #[serde(rename = "type")]
+            kind: String,
+            ordinal: Option<u64>,
+            step_index: Option<u64>,
+            #[serde(default)]
+            missing_initial_baseline: bool,
+            source: Option<String>,
+            status: Option<serde::de::IgnoredAny>,
+            #[serde(borrow)]
+            payload: Option<&'a serde_json::value::RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct Message {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct Meta {
+            id: String,
+            session_id: Option<String>,
+            parent_thread_id: Option<String>,
+            #[serde(default)]
+            missing_initial_baseline: bool,
+            history_base: Option<serde::de::IgnoredAny>,
+            forked_from_id: Option<String>,
+            cli_version: Option<Value>,
+        }
+        #[derive(Deserialize)]
+        struct Response {
+            session_id: String,
+            thread_id: String,
+            parent_thread_id: Option<String>,
+            response_id: String,
+        }
+        let l = &self.launch;
+        let mut digest = Sha256::new();
+        let mut responses = BTreeMap::new();
+        let mut meta = false;
+        let mut version = None;
+        let parent = l.native_delegation.as_ref().map(|d| &d.parent_thread_id);
+        let mut last = None;
+        let mut selected = 0;
+        for raw in self.snapshot.lines() {
+            let text = raw.trim_start_matches('\u{feff}').trim();
+            if text.is_empty() {
+                continue;
+            }
+            let line: Line = serde_json::from_str(text).ok()?;
+            let position = if l.thread_id.is_some() {
+                // Even beyond the selected end, a rollback changes the
+                // meaning of positions in this previously observed history.
+                if line.missing_initial_baseline
+                    || line.kind == "thread_rolled_back"
+                    || (line.kind == "event_msg"
+                        && serde_json::from_str::<Message>(line.payload?.get())
+                            .ok()?
+                            .kind
+                            == "thread_rolled_back")
+                {
+                    return None;
+                }
+                line.ordinal?
+            } else {
+                line.step_index?
+            };
+            if last.is_some_and(|n| n >= position) {
+                return None;
+            }
+            last = Some(position);
+            if position > l.to {
+                // A second launch or history change is not an unrelated tail.
+                if l.thread_id.is_some() && line.kind == "session_meta" {
+                    return None;
+                }
+                continue;
+            }
+            digest.update(raw.as_bytes());
+            digest.update(b"\n");
+            if let Some(thread) = l.thread_id.as_ref() {
+                match line.kind.as_str() {
+                    "session_meta" => {
+                        let m: Meta = serde_json::from_str(line.payload?.get()).ok()?;
+                        if meta
+                            || m.id != *thread
+                            || m.session_id.as_ref().unwrap_or(&m.id) != &l.session_id
+                            || m.parent_thread_id.as_ref() != parent
+                            || m.missing_initial_baseline
+                            || m.history_base.is_some()
+                            || m.forked_from_id.is_some()
+                            || (thread != &l.session_id && parent.is_none())
+                        {
+                            return None;
+                        }
+                        version = m
+                            .cli_version
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .filter(|v| agent_run_tracker::adapters::preview::valid_version(v))
+                            .map(str::to_owned);
+                        meta = true;
+                    }
+                    "token_usage_record" if position >= l.from => {
+                        let r: Response = serde_json::from_str(line.payload?.get()).ok()?;
+                        if !meta
+                            || r.session_id != l.session_id
+                            || r.thread_id != *thread
+                            || r.parent_thread_id
+                                .as_ref()
+                                .is_some_and(|id| Some(id) != parent)
+                            || !usable(&r.response_id)
+                        {
+                            return None;
+                        }
+                        responses.insert(position, r.response_id);
+                        selected += 1;
+                    }
+                    _ => (),
+                }
+            } else if position >= l.from && line.kind == "PLANNER_RESPONSE" {
+                // The direct adapter historically defaults a missing status
+                // to success. Do not admit that fallback as a hosted result.
+                if line.status.is_none() || line.source.as_deref().is_some_and(|s| s != "MODEL") {
+                    return None;
+                }
+                selected += 1;
+            }
+        }
+        if selected != l.requests.len() || last? < l.to {
+            return None;
+        }
+        Some(NativeSelection {
+            prefix: format!("{:x}", digest.finalize()),
+            responses,
+            version,
+        })
+    }
+
+    fn join(
+        &self,
+        record: &EventEnvelope,
+        witness: &Witness,
+        selection: &NativeSelection,
+    ) -> Option<HostedMember> {
+        let l = &self.launch;
+        let EventPayload::RequestCompleted {
+            started_at_ms,
+            status,
+            ..
+        } = &record.payload
+        else {
+            return None;
+        };
+        let native = RecordKey::decode(&record.ingest_event_id).ok()?;
+        let (session, cli_thread, response) = match native {
+            RecordKey::CodexDesktop {
+                anchor,
+                record: DesktopRecord::Position(ordinal),
+            } => {
+                let thread = l.thread_id.as_deref()?;
+                let id = selection.responses.get(&ordinal)?;
+                if ordinal != witness.position
+                    || witness.response_id.as_ref() != Some(id)
+                    || witness.created_at_ms.is_some()
+                    || anchor != PublicAnchor::derive(CODEX_DESKTOP, thread)
+                {
+                    return None;
+                }
+                let scoped = serde_json::to_string(&(thread, id)).ok()?;
+                (
+                    PublicAnchor::derive(CODEX_DESKTOP, &l.session_id),
+                    Some(PublicAnchor::derive(CODEX_CLI, thread)),
+                    Some(PublicAnchor::derive("art-codex-response-v1", &scoped)),
+                )
+            }
+            RecordKey::Antigravity { anchor, step, .. } => {
+                if step != witness.position
+                    || *status == RunStatus::Incomplete
+                    || witness.response_id.is_some()
+                    || started_at_ms.is_none()
+                    || *started_at_ms != witness.created_at_ms
+                    || anchor != PublicAnchor::derive(ANTIGRAVITY, &l.session_id)
+                {
+                    return None;
+                }
+                (anchor, None, None)
+            }
+            _ => return None,
+        };
+        let host = |id: &str| PublicAnchor::derive("art-t3-thread-v1", id);
+        let d = l.delegation.as_ref();
+        let native = l.native_delegation.as_ref();
+        let fact = HostedMember {
+            record_id: record.ingest_event_id.clone(),
+            record_digest: execution::record_digest(record),
+            runtime_id: l.runtime_id.clone(),
+            runtime_version: selection.version.clone(),
+            native_parent: native.map(|n| PublicAnchor::derive(CODEX_DESKTOP, &n.parent_thread_id)),
+            agent_ref: l.agent_ref.clone(),
+            instance: PublicAnchor::derive(
+                &format!("art-instance-v1/{}", l.runtime_id),
+                &l.instance_id,
+            ),
+            session,
+            host_thread: host(&l.host_thread_id),
+            root_thread: host(d.map_or(&l.host_thread_id, |d| &d.parent_host_thread_id)),
+            delegation: d
+                .map(|d| PublicAnchor::derive("art-t3-delegation-v1", &d.delegation_id))
+                .or_else(|| {
+                    native
+                        .map(|n| PublicAnchor::derive("art-codex-delegation-v1", &n.delegation_id))
+                }),
+            cli_thread,
+            response,
+        };
+        fact.valid_shape().then_some(fact)
+    }
+
+    pub fn bind(
+        &self,
+        target: &RunTarget,
+        held: &str,
+        log: &SourceLog<'_>,
+        records: &[EventEnvelope],
+        diagnostics: Option<&codex::Diagnostics>,
+        cli: &GlobalOpts,
+    ) -> Result<Batch, CliError> {
+        let l = &self.launch;
+        if records.len() != l.requests.len()
+            || diagnostics.is_some_and(|d| {
+                d.source != Some(CODEX_DESKTOP) || d.pending_tools != 0 || d.usage_summaries != 0
+            })
+        {
+            return Err(invalid(cli));
+        }
+        let selection = self.native().ok_or_else(|| invalid(cli))?;
+        let mut known = HashMap::new();
+        let mut lifecycle = Vec::new();
+        let mut checker = RunChecker::new(&target.id);
+        let mut started = false;
+        for (idx, text) in held.lines().filter(|s| !s.trim().is_empty()).enumerate() {
+            let event: EventEnvelope = serde_json::from_str(text).map_err(|_| invalid(cli))?;
+            checker.push(idx + 1, &event);
+            match &event.payload {
+                EventPayload::RunStarted { harness_id, .. } if harness_id == T3_DESKTOP => {
+                    started = true;
+                    lifecycle.push(event.clone());
+                }
+                EventPayload::TaskLinked { .. }
+                | EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::RootRuntimeDeclared(_),
+                } => lifecycle.push(event.clone()),
+                _ => (),
+            }
+            known.insert(event.ingest_event_id.clone(), event);
+        }
+        if !started {
+            return Err(invalid(cli));
+        }
+        let mut facts = Vec::new();
+        let now = crate::now_ms();
+        for (record, witness) in records.iter().zip(&l.requests) {
+            let member = self
+                .join(record, witness, &selection)
+                .ok_or_else(|| invalid(cli))?;
+            let mut fact = ExecutionFact::HostedMember(Box::new(member)).event(&target.id, now);
+            // The time of first recording is immutable and is not an input
+            // to the preview token. A replay takes the original envelope.
+            if let Some(old) = known.get(&fact.ingest_event_id) {
+                fact.recorded_at_ms = old.recorded_at_ms;
+            }
+            for event in [record, &fact] {
+                if !record_violations(event).is_empty() {
+                    return Err(invalid(cli));
+                }
+                if let Some(old) = known.get(&event.ingest_event_id) {
+                    if !old.same_record(event) {
+                        return Err(invalid(cli));
+                    }
+                } else {
+                    checker.push(0, event);
+                }
+            }
+            facts.push(fact);
+        }
+        if !checker.finish().is_empty() {
+            return Err(invalid(cli));
+        }
+        let payloads: Vec<_> = facts.iter().map(|f| &f.payload).collect();
+        let bytes = serde_json::to_vec(&(
+            "art-t3-selection-v1",
+            &target.repo,
+            &target.month,
+            &target.id,
+            lifecycle,
+            log.selection,
+            &self.proof_digest,
+            selection.prefix,
+            &payloads,
+        ))
+        .expect("serializable selection");
+        Ok(Batch {
+            selection: format!("sel_{}", crate::bytes_digest(&bytes)),
+            facts,
+        })
+    }
+}
+
+struct NativeSelection {
+    prefix: String,
+    responses: BTreeMap<u64, String>,
+    version: Option<String>,
+}
+
+pub(super) struct Batch {
+    pub selection: String,
+    facts: Vec<EventEnvelope>,
+}
+
+impl Batch {
+    pub fn summary(&self) -> Value {
+        let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::HostedMember(m),
+        } = &self.facts[0].payload
+        else {
+            unreachable!()
+        };
+        let delegation = match (&m.native_parent, &m.delegation) {
+            (Some(_), _) => Some("native"),
+            (_, Some(_)) => Some("host"),
+            _ => None,
+        };
+        json!({
+            "agent_ref": m.agent_ref,
+            "runtime_id": m.runtime_id,
+            "runtime_version": m.runtime_version,
+            "delegated": delegation.is_some(),
+            "delegation_kind": delegation,
+            "primary_source": if m.cli_thread.is_some() {CODEX_DESKTOP} else {ANTIGRAVITY},
+            "members": self.facts.len(),
+            "basis": "local_launch_and_native_request"
+        })
+    }
+
+    pub fn preview(
+        &self,
+        target: &RunTarget,
+        events: &[EventEnvelope],
+        cli: &GlobalOpts,
+    ) -> Result<(), CliError> {
+        execution::check_other_claims(&target.root, &target.id, events.iter().chain(&self.facts))
+            .map_err(|_| invalid(cli))
+    }
+}
+
+impl Import {
+    pub(super) fn ingest(
+        self,
+        log: SourceLog<'_>,
+        args: (Option<String>, Option<String>, Option<String>),
+        cwd: &Path,
+        cfg: &UserConfig,
+        cli: &GlobalOpts,
+    ) -> Result<(), CliError> {
+        if self.runtime.is_none()
+            && self.agent_ref.is_none()
+            && self.evidence_file.is_none()
+            && self.expect_selection.is_none()
+        {
+            return crate::ingest_log(log, args, None, cwd, cfg, cli);
+        }
+        let (Some(id), month, producer) = args else {
+            return Err(invalid(cli));
+        };
+        let (Some(proof), Some(expected)) = (&self.evidence_file, &self.expect_selection) else {
+            return Err(invalid(cli));
+        };
+        let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
+        let mut guard = Guard::read(
+            &log,
+            proof,
+            self.runtime.as_deref(),
+            self.agent_ref.as_deref(),
+            &target,
+            cli,
+        )?;
+        let name = log.adapter.name();
+        let (producer, persist) = match producer {
+            Some(p) => (p, false),
+            None => crate::resolve_or_prepare_producer_id(&target.id, name, log.file)?,
+        };
+        let project = |snapshot: &str| {
+            crate::read_source(
+                &log,
+                &target.id,
+                &producer,
+                CodexUsage::Project,
+                Some(snapshot),
+                None,
+                CopilotScope::default(),
+            )
+            .map_err(|_| invalid(cli))
+        };
+        let initial = project(&guard.snapshot)?;
+        let common = agent_run_tracker::config::current_git_dir(cwd)
+            .ok()
+            .and_then(|d| crate::common_git_dir(&d).ok());
+        let coverage = agent_run_tracker::request_coverage::selected(&initial.events).resolve();
+        let mut binding = Value::Null;
+        let stats = target.append_with(
+            |txn| {
+                if !crate::run_has_ended(txn.contents())
+                    && let Some(dir) = &common
+                    && crate::deferred::exists(dir, &target.id).map_err(CliError::Validation)?
+                {
+                    return Err(invalid(cli));
+                }
+                // Recheck both inputs under the transaction lock before staging.
+                if crate::content_digest(&read(proof, cli)?) != guard.proof_digest {
+                    return Err(stale(cli));
+                }
+                // A file may grow while waiting for the catalog. Reread the
+                // projection on change, including late joins beyond the end.
+                let current = read(log.file, cli)?;
+                let output = if current == guard.snapshot {
+                    initial
+                } else {
+                    guard.snapshot = current;
+                    project(&guard.snapshot)?
+                };
+                let batch = guard.bind(
+                    &target,
+                    txn.contents(),
+                    &log,
+                    &output.events,
+                    output.codex.as_ref(),
+                    cli,
+                )?;
+                if &batch.selection != expected {
+                    return Err(stale(cli));
+                }
+                if let Some(diag) = &output.codex
+                    && let Some(anchor) = &diag.source_anchor
+                    && let others = txn.records_with_anchor(CODEX_DESKTOP, anchor)?
+                    && !others.is_empty()
+                {
+                    let (_, full) = crate::read_codex(
+                        guard.snapshot.as_bytes(),
+                        &target.id,
+                        None,
+                        (&producer, log.source_anchor),
+                        "0",
+                        &log.selection.desktop(),
+                        CodexUsage::Defer,
+                    )
+                    .map_err(|_| invalid(cli))?;
+                    for other in others {
+                        full.check_other_desktop_usage(&log.selection.desktop(), &other)
+                            .map_err(|_| invalid(cli))?;
+                    }
+                }
+                binding = batch.summary();
+                let mut events = output.events;
+                events.extend(batch.facts);
+                Ok(Cow::Owned(events))
+            },
+            || {
+                if persist {
+                    crate::persist_producer_id(&target.id, name, log.file, &producer)?;
+                }
+                Ok(())
+            },
+            || {},
+        )?;
+        if cli.json {
+            println!(
+                "{}",
+                json!({
+                    "ok": true, "adapter": name, "run_id": target.id, "producer_id": producer,
+                    "events_written": stats.written, "events_skipped_duplicate": stats.skipped_duplicates,
+                    "selection": expected, "binding": binding, "request_coverage": coverage
+                })
+            );
+        } else if !cli.quiet {
+            cli.lang.field("selection", 18, expected);
+            cli.lang.field("host-written", 18, stats.written);
+        }
+        Ok(())
+    }
+}
