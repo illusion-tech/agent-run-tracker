@@ -26,23 +26,29 @@ or renumber it: the prefix supplies the context and the cumulative baseline.
 
 [Session lookup](../cli-design.md#locating-a-session) scans the authorized
 `sessions/YYYY/MM/DD/*.jsonl` layout for `session_meta.payload.id` or
-`token_usage_record.payload.session_id`, wherever they are in the file. A thread
-ID cannot replace missing session evidence. Lookup covers this source only. A
-Codex CLI log needs `--file`.
+`token_usage_record.payload.session_id` on legacy logs. With an explicit
+header session and thread, lookup follows the current thread and verifies
+the shared session separately. A response thread alone cannot select a log.
+Lookup covers the direct Desktop surface only. A Codex CLI log needs `--file`.
 
 ## Session and identity
 
-The source anchor is the digest of the upstream session ID, read from
-`session_meta` or from the `session_id` of a response. The session ID stays
-private.
+When the header names both a `session_id` and an `id`, the first is the
+shared root session and the second is the current thread. The response's
+`session_id` and `thread_id` are checked against their respective fields.
+The anchor follows the header's `id`, so siblings with the same ordinals
+stay separate. Legacy logs keep their session anchor from metadata or
+the response. All native identifiers stay private.
 
 - A log without a session ID needs `--source-anchor`.
-- A `thread_id` must be consistent but never anchors a record, so a late
-  `session_meta` cannot move responses that a shorter prefix already identified.
+- When present, the parent thread must be consistent and different from
+  the current thread. A late header cannot move an already identified
+  response to a different anchor. Parentage alone establishes no delegation.
 - A file with two session IDs fails, and so does a producer ID that equals the
   session or thread ID.
-- A record is keyed by the source, the anchor and its ordinal. Native IDs only
-  correlate records inside the file.
+- A record is keyed by the source, the anchor and its ordinal. Native IDs
+  correlate records inside the file. For T3, a separate claim also prevents
+  counting the same response under another ordinal on that thread.
 
 ## Ranges
 
@@ -72,6 +78,13 @@ The native `cli_version` identifies the runtime only. A T3 thread ID cannot
 replace a native anchor. Confirm authorization for the prefix and any
 out-of-range results the reader needs. No T3 directory lookup or unbound
 import is supported. The direct CLI format is a different source.
+
+[Guarded T3 imports](../cli-design.md#guarded-t3-imports) require explicit
+ordinals and per-request response evidence. A native child under the same
+host thread also needs matching parent and child thread references in an
+independent delegation observation. A rollback marker, a fork or a missing
+initial baseline blocks this write path. Unnumbered files, tool batches
+and usage summaries also remain outside it.
 
 ### Pending tools and the last line
 

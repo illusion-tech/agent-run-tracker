@@ -169,7 +169,12 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
     assert_eq!(sources.len(), 2);
     for source in sources {
         assert_eq!(source["locate"]["supported"], false);
-        assert_eq!(source["inspect_only"], true);
+        assert_eq!(source["inspect_only"], false);
+        assert_eq!(source["guarded_import"]["scope"], "bounded_requests");
+        assert_eq!(
+            source["guarded_import"]["requires"][3],
+            "--expect-selection"
+        );
     }
     let filter = |h, r, code| {
         query(

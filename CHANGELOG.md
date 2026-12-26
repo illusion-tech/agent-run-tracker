@@ -12,8 +12,11 @@ are described on their GitHub Release pages.
 - **Hosted engines and request coverage** (#188). Look up T3 Code Desktop
   separately from Codex and Antigravity, declare the root agent's engine at
   Run start, and preview an authorized native file against that combination.
-  T3 file support is read-only in this increment. Task reports and previews
-  distinguish observed requests from an independently established total.
+  Import bounded, request-only selections with independent launch and
+  delegation evidence. Compare the work by runtime or executing agent.
+  Reports distinguish observed requests from an independently established
+  total. Files with mixed tools, unresolved overlap or unsupported history
+  still need further evidence and have no guarded write path.
 
 ### Upgrading
 
@@ -21,6 +24,10 @@ are described on their GitHub Release pages.
   T3 Runs or the new v3 `execution_evidence` records. Rebuild the local
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime.
+- Codex logs with both session and thread metadata now check each identity
+  separately. Contradictions, a self-parent and late re-keying are rejected.
+  An overlapping CLI meter blocks T3 Codex attribution in either order.
+  Validation and rebuild reject orphaned or altered hosted bindings.
 
 ## 0.11.0
 

@@ -59,6 +59,8 @@ impl ResumedOutput {
 
 pub(super) struct Measurement {
     pub request_id: String,
+    pub runtime_id: Option<String>,
+    pub agent_ref: Option<String>,
     pub splittable: bool,
     pub model: Option<ModelId>,
     pub effort: String,
@@ -353,8 +355,10 @@ impl TelemetryDb {
                         request_id, lo_cost_usd, cost_share_nanos,
                         cost_share_after, uncached_input_tokens,
                         lo_uncached_input_tokens, cost_basis, started_at_ms,
-                        recorded_at_ms, ended_at_ms
-                 FROM projected_requests WHERE run_id = ?1",
+                        recorded_at_ms, ended_at_ms, hosted.runtime_id, hosted.agent_ref
+                 FROM projected_requests
+                 LEFT JOIN hosted_members hosted ON hosted.entity = request_id
+                 WHERE run_id = ?1",
             )
             .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
         let rows = rstmt
@@ -511,6 +515,8 @@ impl TelemetryDb {
                     && !missing_baseline;
                 Ok(Measurement {
                     request_id,
+                    runtime_id: row.get(32)?,
+                    agent_ref: row.get(33)?,
                     splittable: request_delta && scope == "run_self",
                     model,
                     effort,

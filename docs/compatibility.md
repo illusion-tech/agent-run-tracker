@@ -34,10 +34,19 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 30. Existing v3 events, their identities and v1 link
+projection for layout 31. Writers refresh the derived claim catalog at
+version 11. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
+
+Only a T3 Run accepts `hosted_member` facts. Each native request needs
+one matching fact in that Run. Importing an unbound file, reassigning
+an existing member, or admitting a second meter on a reserved Codex
+thread fails validation. Old records get no inferred agent or runtime.
+An explicit modern Codex `session_meta.session_id` enables separate
+session and thread checks. Legacy metadata with only `id` keeps its
+original interpretation. An incompatible late header fails the read.
 
 The independent request counts in reports are read-time projections.
 Older records can establish observed members even when no independent

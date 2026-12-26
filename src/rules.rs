@@ -128,11 +128,24 @@ fn execution_evidence_shape(
     _: Option<&RecordKey>,
     out: &mut Vec<Violation>,
 ) {
-    let EventPayload::ExecutionEvidence {
-        fact: crate::schema::ExecutionFact::RootRuntimeDeclared(root),
-    } = &event.payload
-    else {
+    use crate::schema::ExecutionFact;
+    let EventPayload::ExecutionEvidence { fact } = &event.payload else {
         return;
+    };
+    let root = match fact {
+        ExecutionFact::HostedMember(member) => {
+            if !member.valid_shape()
+                || event.native_event_id.is_some()
+                || event.recorded_at_ms.is_none()
+            {
+                out.push(Violation::new(
+                    "invalid_execution_evidence",
+                    "原生记录与执行证据不相符",
+                ));
+            }
+            return;
+        }
+        ExecutionFact::RootRuntimeDeclared(root) => root,
     };
     match agent_run_registry::runtimes() {
         Err(err) => out.push(Violation::new("runtime_registry", err.to_string())),
@@ -1029,7 +1042,7 @@ pub struct RunChecker {
     started: Option<i64>,
     root_declaration: Option<(usize, Option<i64>)>,
     t3: bool,
-    native_line: Option<usize>,
+    hosted_line: Option<usize>,
     identities: HashMap<String, EventEnvelope>,
     desktop_requests: HashMap<String, EventEnvelope>,
     desktop_revisions: Vec<EventEnvelope>,
@@ -1053,7 +1066,7 @@ impl RunChecker {
             started: None,
             root_declaration: None,
             t3: false,
-            native_line: None,
+            hosted_line: None,
             identities: HashMap::new(),
             desktop_requests: HashMap::new(),
             desktop_revisions: Vec::new(),
@@ -1093,15 +1106,13 @@ impl RunChecker {
                 .extend(found.into_iter().map(|violation| (line, violation)));
             return;
         }
-        if let Some(provenance) = event.payload.provenance()
-            && let Some(anchor) = &provenance.source_anchor
-        {
+        if let Some((incoming, anchor)) = crate::execution::meter_anchors(event) {
             let source = self
                 .anchor_sources
-                .entry(anchor.clone())
-                .or_insert_with(|| provenance.source.clone());
-            if *source != provenance.source {
-                found.push(anchor_source_conflict(anchor, source, &provenance.source));
+                .entry(anchor.to_owned())
+                .or_insert_with(|| incoming.to_owned());
+            if source != incoming {
+                found.push(anchor_source_conflict(anchor, source, incoming));
             }
         }
         if let EventPayload::RequestCompleted {
@@ -1146,11 +1157,8 @@ impl RunChecker {
                 held.push(share);
             }
         }
-        if event
-            .source()
-            .is_some_and(|source| source != crate::identity::ART_CLI)
-        {
-            self.native_line.get_or_insert(line);
+        if crate::execution::member(event).is_some() {
+            self.hosted_line.get_or_insert(line);
         }
         match &event.payload {
             EventPayload::RunStarted {
@@ -1213,17 +1221,14 @@ impl RunChecker {
                 Violation::new("invalid_root_declaration", "引擎声明必须与 Run 起点一致"),
             ));
         }
-        // A host declaration is not proof that a given input belongs to it.
-        // Apply this to every writer, including finalization and watchers.
-        if self.t3
-            && let Some(line) = self.native_line
+        // Validate the complete set, including held members and facts,
+        // for every writer and on cold validation.
+        if (self.t3 || self.hosted_line.is_some())
+            && let Err(code) = crate::execution::check_run(self.t3, &self.identities)
         {
             self.violations.push((
-                line,
-                Violation::new(
-                    "unverified_host_selection",
-                    "T3 原生记录尚无可复核的选区与计量归属，请先用 ingest inspect 预览",
-                ),
+                self.hosted_line.unwrap_or(0),
+                Violation::new(code, "原生计量须有唯一、可核对的入口与执行归属"),
             ));
         }
         for (line, evidence) in std::mem::take(&mut self.evidence) {

@@ -12,6 +12,9 @@ use serde_json::Value;
 
 use super::{art_bin, run_git, temp_dir};
 
+#[path = "hosted.rs"]
+mod hosted;
+
 const MONTH: &str = "2026-12";
 
 struct Workspace {

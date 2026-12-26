@@ -8,10 +8,15 @@ If `art ingest codex --help` does not list `--from-ordinal`, the build is older
 than `v0.3.0` and does not support this source. It can accept the file and
 import nothing, so update it first.
 
-[Locate the session](../locating.md) within an authorized `sessions` root.
-Verify the session ID on its own; it is not the thread ID. Keep the whole file,
-and keep it private: the records before this Run supply the context and the
-cumulative baseline.
+For T3 Code Desktop use the [hosted procedure](../ingestion.md#hosted-t3-requests)
+with an authorized explicit file. Require native ordinals and a separate
+launch observation. The native version belongs in `identity.runtime_version`.
+
+For direct Codex Desktop use the commands below. [Locate the session](../locating.md)
+within an authorized `sessions` root. Verify the session and current thread
+separately. Related threads can share a session and start at the same
+ordinal. Keep the whole file private. Earlier records supply context and
+the cumulative baseline.
 
 Set `$first` and `$last` to the first and the last position of this Run. Both
 ends are inclusive. A position is the `ordinal` of a record. In a file without

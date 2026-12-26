@@ -1,7 +1,7 @@
 # Import only this run
 
-Discovery and preview work without an active Run. The commands that write use
-the verified active Run of the business worktree. If its pointer is missing or
+Ordinary discovery and preview work without an active Run. For a direct
+import, verify the active Run of the business worktree. If its pointer is missing or
 names another Run, follow
 [saved-run recovery](reconciliation.md#recover-a-saved-run). Keep paths, session
 IDs and local diagnostics private.
@@ -41,6 +41,43 @@ how to select this Run in it, and which commands to use.
 | `mcode` | [MiniMax Code session log](sources/minimax_code_session_jsonl.md) |
 | `zcode` | [ZCode session store](sources/zcode_session_store.md) |
 | `opencode` | [OpenCode session store](sources/opencode_session_store.md) |
+
+## Hosted T3 requests
+
+Check the release and data pin first. Use an explicit verified Run,
+`--repo` and `--data-repo` with both commands. For an older month also
+pass `--year-month`. Get permission to read the full file including the
+prefix and any later records used to correlate results. T3 enables no
+automatic directory search.
+
+If the advertised scope is `bounded_requests`, use an independent, private
+v1 launch observation supplied by the operator. Verify the host thread,
+provider instance and native session separately. For a child require the
+observed delegation and both endpoints. Never construct a launch record
+by guessing from a log, chosen model or filename. Keep the evidence file
+and the selection out of Git and public receipts.
+
+Check that the file gives `schema_version: 1`, the selected `run_id`,
+`harness_id`, `runtime_id`, `instance_id`, `agent_ref`, `host_thread_id`,
+`session_id`, inclusive `from` and `to`, and the ordered `requests` array.
+For Codex check `thread_id` and each request's `position` and `response_id`.
+For Antigravity check `position` and `created_at_ms`. A host child needs
+`delegation` with `delegation_id`, `parent_host_thread_id` and
+`child_host_thread_id`. A native Codex child needs `native_delegation`
+with `delegation_id`, `parent_thread_id` and `child_thread_id` instead.
+The root has neither. Do not add usage or free text.
+
+1. Run `ingest inspect` with the T3 harness, exact runtime, explicit
+   file, inclusive ordinal or step bounds and `--evidence-file`. For a
+   child pass its `--agent-ref`. Check `binding`, request identities,
+   redaction, requested range and any pending records.
+2. Only for an authorized write, repeat the same Run, engine, evidence,
+   subject and range with `ingest codex` or `ingest antigravity`. For a
+   planner response require an explicit terminal status. Omit
+   `--harness` and supply the local `--expect-selection` from that preview.
+3. If the selection changed, review a fresh preview. If evidence is
+   missing, a tool group is involved or another meter overlaps, stop the
+   import and retain the gap. Never shorten a group to make it pass.
 
 ## Inspect before writing
 

@@ -33,6 +33,14 @@ directory. The reader selects whole request groups, including their tools.
 An ACP turn does not establish request count. The preview cannot locate
 other sessions or authorize a write.
 
+For [guarded T3 imports](../cli-design.md#guarded-t3-imports), use inclusive
+step bounds and independently observed planner positions and creation
+times. Require an explicit terminal status and check that a supplied
+`source` says `MODEL`. Count a failed request's observed usage too. A
+complete request-only selection can be bound to the root or a separately
+launched T3 child. If any selected group includes tools or pending work,
+keep the group intact and use ordinary preview only.
+
 ## Identity
 
 The source anchor is the conversation ID, taken from the

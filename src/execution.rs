@@ -1,0 +1,295 @@
+//! The host relates a launch to an agent. Only native requests establish work.
+//! Keep public, replayable facts separate from private launch observations.
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::identity::{
+    ANTIGRAVITY, AntigravityPart, CODEX_DESKTOP, DesktopRecord, PublicAnchor, RecordKey,
+};
+use crate::schema::{EventEnvelope, EventPayload, ExecutionFact, MetricMode, MetricScope};
+
+pub const CODEX: &str = "openai/codex";
+pub const ANTIGRAVITY_RUNTIME: &str = "google/antigravity";
+
+pub(crate) const MEMBER_KEYS: &[&str] = &[
+    "kind",
+    "record_id",
+    "record_digest",
+    "runtime_id",
+    "runtime_version",
+    "native_parent",
+    "agent_ref",
+    "instance",
+    "session",
+    "host_thread",
+    "root_thread",
+    "delegation",
+    "cli_thread",
+    "response",
+];
+
+/// Evidence for exactly one request kept in this Run. All references other
+/// than the canonical record key and the bounded local agent label are opaque.
+/// A CLI thread reference reserves the alternate meter. It does not assert
+/// that a particular CLI execution or its usage was observed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedMember {
+    pub record_id: String,
+    pub record_digest: PublicAnchor,
+    pub runtime_id: String,
+    pub runtime_version: Option<String>,
+    /// First-level Codex delegation. T3 delegations use distinct host threads.
+    pub native_parent: Option<PublicAnchor>,
+    pub agent_ref: String,
+    pub instance: PublicAnchor,
+    pub session: PublicAnchor,
+    pub host_thread: PublicAnchor,
+    pub root_thread: PublicAnchor,
+    pub delegation: Option<PublicAnchor>,
+    pub cli_thread: Option<PublicAnchor>,
+    pub response: Option<PublicAnchor>,
+}
+
+/// Do not let a different importing machine alter the observed fact.
+pub fn record_digest(record: &EventEnvelope) -> PublicAnchor {
+    let mut record = record.clone();
+    if let Some(p) = record.payload.provenance_mut() {
+        p.producer_instance_id.clear();
+    }
+    PublicAnchor::derive(
+        "art-hosted-record-v1",
+        &serde_json::to_string(&record).expect("JSON record"),
+    )
+}
+
+impl HostedMember {
+    pub fn valid_shape(&self) -> bool {
+        let Ok(key) = RecordKey::decode(&self.record_id) else {
+            return false;
+        };
+        if self.runtime_version.as_deref().is_some_and(|v| {
+            self.runtime_id != CODEX || !crate::adapters::preview::valid_version(v)
+        }) {
+            return false;
+        }
+        let actor = if self.agent_ref == "root" {
+            self.delegation.is_none()
+                && self.native_parent.is_none()
+                && self.host_thread == self.root_thread
+        } else {
+            self.delegation.is_some()
+                && (self.host_thread == self.root_thread) == self.native_parent.is_some()
+                && self
+                    .agent_ref
+                    .strip_prefix("child-")
+                    .is_some_and(|n| n.parse::<u32>().is_ok_and(|k| k > 0 && k.to_string() == n))
+        };
+        actor
+            && match key {
+                RecordKey::CodexDesktop {
+                    record: DesktopRecord::Position(_),
+                    anchor,
+                } => {
+                    let valid_parent = match &self.native_parent {
+                        Some(parent) => parent == &self.session && &anchor != parent,
+                        None => self.session == anchor,
+                    };
+                    self.runtime_id == CODEX
+                        && valid_parent
+                        && self.cli_thread.is_some()
+                        && self.response.is_some()
+                }
+                RecordKey::Antigravity {
+                    part: AntigravityPart::Request,
+                    anchor,
+                    ..
+                } => {
+                    self.runtime_id == ANTIGRAVITY_RUNTIME
+                        && self.native_parent.is_none()
+                        && self.session == anchor
+                        && self.cli_thread.is_none()
+                        && self.response.is_none()
+                }
+                _ => false,
+            }
+    }
+
+    fn matches(&self, record: &EventEnvelope) -> bool {
+        let EventPayload::RequestCompleted { provenance, .. } = &record.payload else {
+            return false;
+        };
+        let native = match provenance.source.as_str() {
+            CODEX_DESKTOP => provenance.scope == MetricScope::Request && self.runtime_id == CODEX,
+            ANTIGRAVITY => {
+                provenance.scope == MetricScope::RunSelf && self.runtime_id == ANTIGRAVITY_RUNTIME
+            }
+            _ => false,
+        };
+        native
+            && provenance.metric_mode == MetricMode::Delta
+            && self.record_digest == record_digest(record)
+    }
+}
+
+pub(crate) fn member(event: &EventEnvelope) -> Option<&HostedMember> {
+    if let EventPayload::ExecutionEvidence {
+        fact: ExecutionFact::HostedMember(member),
+    } = &event.payload
+    {
+        Some(member)
+    } else {
+        None
+    }
+}
+
+/// The same restriction is enforced by the lock, the catalog and offline
+/// validation. A possible CLI overlap blocks the second source in either order.
+pub(crate) fn meter_anchors(event: &EventEnvelope) -> Option<(&str, &str)> {
+    if let Some(thread) = member(event).and_then(|m| m.cli_thread.as_ref()) {
+        return Some((CODEX_DESKTOP, thread.as_str()));
+    }
+    Some((event.source()?, event.source_anchor()?))
+}
+
+/// Read-only preview of the incoming claims. Use the published layout,
+/// without creating a catalog, active pointer, producer or write lock.
+/// The writer repeats the ownership checks in its normal transaction.
+pub fn check_other_claims<'a>(
+    root: &Path,
+    run: &str,
+    incoming: impl Iterator<Item = &'a EventEnvelope>,
+) -> Result<(), String> {
+    use crate::layout::{ReadLayout, repo_sources, repos_dir};
+    let repos = repos_dir(root);
+    let mut layout = ReadLayout::new(&repos);
+    let files = repo_sources(&mut layout, None).map_err(|err| err.into_message())?;
+    let mut claims = HashSet::new();
+    let mut meters = HashMap::new();
+    for event in incoming {
+        claims.extend(
+            crate::identity::claims(event)
+                .iter()
+                .map(crate::identity::Claim::key),
+        );
+        if let Some((source, anchor)) = meter_anchors(event) {
+            meters.insert(anchor, source);
+        }
+    }
+    for file in files.runs {
+        if file.file_stem().and_then(|s| s.to_str()) == Some(run) {
+            continue;
+        }
+        let contents = std::fs::read_to_string(&file).map_err(|_| "unreadable_run")?;
+        for line in contents.lines().filter(|s| !s.trim().is_empty()) {
+            let held: EventEnvelope = serde_json::from_str(line).map_err(|_| "invalid_run")?;
+            if meter_anchors(&held)
+                .is_some_and(|(s, a)| meters.get(a).is_some_and(|claimed| *claimed != s))
+                || crate::identity::claims(&held)
+                    .iter()
+                    .any(|c| claims.contains(&c.key()))
+            {
+                return Err("conflicting_host_claim".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a complete Run independent of file order. No implicit inheritance,
+/// changes of thread, aliases or alternate owners in this generation.
+pub(crate) fn check_run(
+    t3: bool,
+    records: &HashMap<String, EventEnvelope>,
+) -> Result<(), &'static str> {
+    if !t3 {
+        return Err("host_mismatch");
+    }
+    let mut root = None;
+    let mut declaration = None;
+    let mut targets = HashSet::new();
+    let mut agents = HashMap::new();
+    let mut host_threads = HashMap::new();
+    let mut anchors = HashMap::new();
+    let mut delegations = HashMap::new();
+    let mut responses = HashSet::new();
+    let mut native_root = None;
+    for event in records.values() {
+        if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::RootRuntimeDeclared(r),
+        } = &event.payload
+        {
+            declaration = Some(r.runtime_id.as_str());
+        }
+        let Some(m) = member(event) else { continue };
+        let Some(target) = records.get(&m.record_id) else {
+            return Err("missing_hosted_member");
+        };
+        if !m.valid_shape() || !m.matches(target) || !targets.insert(&m.record_id) {
+            return Err("invalid_hosted_member");
+        }
+        let anchor = target.source_anchor().ok_or("missing_hosted_anchor")?;
+        let agent = m.agent_ref.as_str();
+        if m.native_parent.is_some() {
+            let expected = (&m.instance, &m.session);
+            if native_root.replace(expected).is_some_and(|r| r != expected) {
+                return Err("conflicting_native_parent");
+            }
+        }
+        let context = (
+            &m.runtime_id,
+            &m.instance,
+            &m.host_thread,
+            &m.session,
+            &m.cli_thread,
+            anchor,
+            &m.delegation,
+        );
+        if root
+            .replace(&m.root_thread)
+            .is_some_and(|r| r != &m.root_thread)
+            || agents
+                .insert(agent, context)
+                .is_some_and(|old| old != context)
+            || anchors
+                .insert(anchor, agent)
+                .is_some_and(|old| old != agent)
+            || (m.native_parent.is_none()
+                && host_threads
+                    .insert(&m.host_thread, agent)
+                    .is_some_and(|old| old != agent))
+            || m.delegation
+                .as_ref()
+                .is_some_and(|d| delegations.insert(d, agent).is_some_and(|old| old != agent))
+        {
+            return Err("conflicting_host_binding");
+        }
+        if let Some(id) = &m.response
+            && !responses.insert(id)
+        {
+            return Err("duplicate_hosted_response");
+        }
+    }
+    if let (Some(expected), Some(actual)) = (declaration, agents.get("root"))
+        && expected != actual.0
+    {
+        return Err("root_runtime_mismatch");
+    }
+    if let Some((instance, session)) = native_root
+        && (declaration.is_some_and(|id| id != CODEX)
+            || agents
+                .get("root")
+                .is_some_and(|root| root.0 != CODEX || root.1 != instance || root.3 != session))
+    {
+        return Err("conflicting_native_parent");
+    }
+    if records.values().any(|e| {
+        e.source()
+            .is_some_and(|src| src != crate::identity::ART_CLI)
+            && !targets.contains(&e.ingest_event_id)
+    }) {
+        return Err("unverified_host_selection");
+    }
+    Ok(())
+}

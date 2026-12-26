@@ -17,6 +17,8 @@ pub use timing::{Timing, WallConflict};
 pub enum By {
     Role,
     Harness,
+    Runtime,
+    Agent,
     Model,
     Status,
     All,
@@ -105,6 +107,9 @@ pub struct Group {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Evidence {
+    Members {
+        records: usize,
+    },
     Runs {
         runs: usize,
         reported_wall_ms: Option<u64>,

@@ -8,12 +8,15 @@ The execution surface and runtime declaration have independent identities.
 The [root declaration](../architecture.md#root-runtime-declarations) is a
 Run-local fact. It does not change any source anchor, record key or counter
 in this table. Previewing the same native file under a host grants no new
-ownership claim.
+ownership claim. A [hosted request](../architecture.md#hosted-request-evidence)
+keeps the native record key and has a separate, Run-scoped binding. For Codex
+the binding claims the thread-scoped response and reserves the alternate
+CLI thread meter. A suspected overlap must be resolved before adding work.
 
 | Source | Source anchor | Record identity | Counter identity |
 | --- | --- | --- | --- |
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` |
-| `codex_desktop_jsonl` | Session ID from `session_meta` or a response | Native `ordinal`, or the count of nonblank records when the file has none; copies of one response, by `response_id`, are one record at its first position | Anchor, five token fields |
+| `codex_desktop_jsonl` | `session_meta.id` identifies the current thread when the header separately gives the root session. Older logs use the session ID from metadata or a response | Native `ordinal`, or the count of nonblank records when the file has none. Copies of one response share its first position | Anchor, five token fields |
 | `claude_code_transcript` | `sessionId` | Requests by `message.id`; unanswered attempts by `api-request` ID; compaction calls by `requestId`, else by the UUID of `sent`; tools by `tool_use` ID | None (delta records) |
 | `claude_code_otlp` | `session.id`, digest in the namespace of `claude_code_transcript` | Requests by `request_id`, else by `client_request_id`; failed requests by `client_request_id`, else by `request_id`; tools by `tool_use_id` | None (delta records) |
 | `claude_code_session_events` | `session_id`, digest in the namespace of `claude_code_transcript` | Usage of a turn by the `uuid` of its `result` and the model; tools by `tool_use` ID | None (delta records) |

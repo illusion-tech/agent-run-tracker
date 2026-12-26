@@ -381,7 +381,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 30;
+const CACHE_SCHEMA_VERSION: u32 = 31;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -406,6 +406,7 @@ const INVALID_CONTEXT: &str = "invalid_context";
 
 /// Derived tables, cleared when a business repo is loaded again.
 const DERIVED_TABLES: &[&str] = &[
+    "hosted_members",
     "ingested_events",
     "projection_state",
     "counter_observations",
@@ -569,6 +570,13 @@ impl TelemetryDb {
                 "
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS hosted_members (
+                    entity TEXT PRIMARY KEY,
+                    record_id TEXT NOT NULL UNIQUE,
+                    response TEXT UNIQUE,
+                    runtime_id TEXT NOT NULL,
+                    agent_ref TEXT NOT NULL
                 );
                 -- Records of retired sources: never usage, only a usage gap
                 -- of their Run.
@@ -1708,6 +1716,22 @@ impl TelemetryDb {
                         ],
                     )
                     .map_err(|err| format!("写入 run_started 失败: {err}"))?;
+            }
+            EventPayload::ExecutionEvidence {
+                fact: crate::schema::ExecutionFact::HostedMember(m),
+            } => {
+                let entity = RecordKey::decode(&m.record_id)?.entity(&event.run_id);
+                self.conn.execute(
+                    "INSERT INTO hosted_members (entity, record_id, response, runtime_id, agent_ref)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        entity,
+                        m.record_id,
+                        m.response.as_ref().map(|r| r.as_str()),
+                        m.runtime_id,
+                        m.agent_ref,
+                    ],
+                ).map_err(|_| "执行归属冲突 (conflicting_host_binding)".to_owned())?;
             }
             EventPayload::ExecutionEvidence {
                 fact: crate::schema::ExecutionFact::RootRuntimeDeclared(root),
@@ -3027,6 +3051,7 @@ impl TelemetryDb {
         inspect: &mut impl FnMut(&EventEnvelope, bool),
     ) -> Result<usize, String> {
         let mut total = 0;
+        let mut meters = crate::rules::AnchorRegistry::default();
         for file in files {
             let text = fs::read_to_string(file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -3039,8 +3064,28 @@ impl TelemetryDb {
                     format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
                 })?;
                 require_event_version(&ev, file, idx + 1)?;
+                if (ev.source() == Some(crate::identity::CODEX_CLI)
+                    || crate::execution::member(&ev).is_some())
+                    && let Some((src, anchor)) = crate::execution::meter_anchors(&ev)
+                    && let Some(violation) = meters.insert(src, anchor, file)
+                {
+                    return Err(violation.to_string());
+                }
                 inspect(&ev, true);
                 events.push(ev);
+            }
+            if events.iter().any(|e| {
+                crate::execution::member(e).is_some()
+                    || matches!(&e.payload, EventPayload::RunStarted { harness_id, .. }
+                        if harness_id == crate::identity::T3_DESKTOP)
+            }) {
+                let mut checker = crate::rules::RunChecker::new(&events[0].run_id);
+                for (i, event) in events.iter().enumerate() {
+                    checker.push(i + 1, event);
+                }
+                if let Some((line, violation)) = checker.finish().first() {
+                    return Err(format!("{}:{line}: {violation}", file.display()));
+                }
             }
             total += self.ingest_events(&events)?;
         }

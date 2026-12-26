@@ -532,6 +532,8 @@ pub struct RootRuntime {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionFact {
     RootRuntimeDeclared(RootRuntime),
+    /// An independently supplied host observation joined to a native record.
+    HostedMember(Box<crate::execution::HostedMember>),
 }
 
 impl ExecutionFact {
@@ -827,7 +829,7 @@ pub enum EventPayload {
 }
 
 impl EventPayload {
-    fn provenance_mut(&mut self) -> Option<&mut Provenance> {
+    pub(crate) fn provenance_mut(&mut self) -> Option<&mut Provenance> {
         match self {
             Self::RunStarted { provenance, .. }
             | Self::RunEnded { provenance, .. }

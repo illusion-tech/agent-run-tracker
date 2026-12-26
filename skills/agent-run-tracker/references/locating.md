@@ -20,7 +20,7 @@ Before you search:
 | Main surface and source | Authorized root and layout | Native evidence |
 | --- | --- | --- |
 | `minimax/minimax-code/desktop` · [`minimax_code_session_jsonl`](sources/minimax_code_session_jsonl.md) | `v2/sessions` → `YYYY/MM/DD/<session>/manifest.json` | Exact `sessionId` in one manifest. Read only the adjacent `messages.jsonl` and ignore `paths.*`. |
-| `openai/codex/desktop` · [`codex_desktop_jsonl`](sources/codex_desktop_jsonl.md) | `sessions` → `YYYY/MM/DD/*.jsonl` | `session_meta.payload.id` or `token_usage_record.payload.session_id`. Both must agree. A thread ID alone proves nothing about the session. |
+| `openai/codex/desktop` · [`codex_desktop_jsonl`](sources/codex_desktop_jsonl.md) | `sessions` → `YYYY/MM/DD/*.jsonl` | When the header contains both `id` and `session_id`, look up the current thread by `session_meta.payload.id` and verify the root session separately. On legacy logs, metadata `id` and response `session_id` must agree when both are present. A response thread alone is insufficient. |
 | `anthropic/claude-code/desktop` · [`claude_code_transcript`](sources/claude_code_transcript.md) | `projects` → `<project>/*.jsonl` | A primary user or assistant record with a matching `sessionId`, `uuid` and `parentUuid`. Subagent directories are excluded. |
 
 ## Query, then preview

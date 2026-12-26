@@ -1065,7 +1065,9 @@ The optional `--runtime` narrows the result to one registered engine. Unknown
 engines exit with code 2. A registered pair without a reader succeeds with
 empty `sources`. A source's `runtime_id` describes a supported combination.
 `version_target` names the field that receives the native version when
-available. Both fields can be null.
+available. Both fields can be null. When present, `guarded_import` lists
+the extra flags, scope and native range unit for a write. The general
+preview may understand more records than this scope admits.
 
 Each entry of `sources` describes one source:
 
@@ -1186,9 +1188,9 @@ art --json ingest inspect codex --file "$log" --harness t3tools/t3code/desktop -
 art --json ingest inspect antigravity --file "$transcript" --harness t3tools/t3code/desktop --runtime google/antigravity --source-anchor "$session" --from-step 3 --to-step 7
 ```
 
-These two T3 combinations are `inspect_only`. Neither grants directory
-discovery or a native measurement write. An import into a T3 Run without
-verified selection and attribution fails with `unverified_host_selection`.
+These two T3 previews require explicit files. An unbound import into a T3
+Run fails with `unverified_host_selection`. To bind native requests, see
+[guarded T3 imports](#guarded-t3-imports).
 T3 accepts the Codex App Server session format and the Antigravity
 transcript. An `exec --json` stream belongs to the direct Codex CLI path.
 
@@ -1326,19 +1328,139 @@ An earlier read thus never replaces later evidence, and its selection is never
 left out of the check: `art run end` refuses the end until the selection is
 imported again.
 
+#### Guarded T3 imports
+
+Use this path only when the installed release advertises `guarded_import`
+and the data repository accepts the event generation. Use an authorized
+native file and a separate, private record of the launch and its selected
+requests. ART can check that the references agree. It cannot authenticate
+the observer or obtain a T3 export. Never derive a delegation from the
+log, model name, file path or parent ID alone. Without independent evidence
+use the ordinary preview and leave the measurements unassigned.
+
+In the following synthetic example, replace the values with independently
+verified observations. Keep this local `--evidence-file` outside the data
+repository. Unknown fields, private text fields or supplied usage are
+rejected. The launch record grants no permission to read a log.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "run_01k6z8f7q2w9x4m3n5p6q7r8s9",
+  "harness_id": "t3tools/t3code/desktop",
+  "runtime_id": "openai/codex",
+  "instance_id": "provider-A",
+  "agent_ref": "root",
+  "host_thread_id": "host-A",
+  "session_id": "session-A",
+  "thread_id": "session-A",
+  "from": 1,
+  "to": 1,
+  "requests": [{"position": 1, "response_id": "response-A"}]
+}
+```
+
+- `from` and `to` are inclusive. Use an explicit Run, dataset and
+  data repository for both commands. Supply the same `--year-month` on
+  both when the Run is outside the current UTC month.
+- Codex requires a numbered log, one matching session header, a native
+  thread and an identified response at each selected request ordinal.
+  Use the same native session and thread for a root. For a direct native
+  child use its own thread, the common host thread and root session, and
+  `native_delegation` with `delegation_id`, `parent_thread_id` and
+  `child_thread_id`. The header must corroborate the native parent.
+- For Antigravity set `runtime_id` to `google/antigravity`, omit
+  `thread_id`, and use the verified conversation ID for `session_id`.
+  Identify each planner response by `position` (step) and `created_at_ms`
+  (Unix milliseconds), omitting `response_id`. It must have an explicit
+  terminal status and, if present, `source` must be `MODEL`. A transcript
+  copy needs the same verified `--source-anchor` in both commands.
+- For a T3 delegation to either engine set `agent_ref` to `child-1`
+  or another positive decimal child number, use the child's host thread
+  and include `delegation` with `delegation_id`, `parent_host_thread_id`
+  and `child_host_thread_id`. Use exactly one kind of delegation for a
+  child and pass the same `--agent-ref` twice. A host child may use a
+  different engine or instance. A native child must share the root engine,
+  instance and native session.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest inspect codex \
+  --run "$run" --harness t3tools/t3code/desktop --runtime openai/codex \
+  --file "$log" --from-ordinal 1 --to-ordinal 1 --evidence-file "$proof"
+# Check binding, range, redaction and request coverage. Keep selection local.
+art --json --repo "$repo" --data-repo "$data" ingest codex \
+  --run "$run" --runtime openai/codex --file "$log" --from-ordinal 1 --to-ordinal 1 \
+  --evidence-file "$proof" --expect-selection "$selection"
+```
+
+For example, an Antigravity child launched by the same host could have
+this separate observation. Check the delegation independently and keep
+the launch records separate even when the two engines run concurrently.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "run_01k6z8f7q2w9x4m3n5p6q7r8s9",
+  "harness_id": "t3tools/t3code/desktop",
+  "runtime_id": "google/antigravity",
+  "instance_id": "provider-B",
+  "agent_ref": "child-1",
+  "host_thread_id": "host-B",
+  "session_id": "transcript-B",
+  "delegation": {
+    "delegation_id": "delegation-A",
+    "parent_host_thread_id": "host-A",
+    "child_host_thread_id": "host-B"
+  },
+  "from": 3,
+  "to": 3,
+  "requests": [{"position": 3, "created_at_ms": 1796351970000}]
+}
+```
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest inspect antigravity \
+  --run "$run" --harness t3tools/t3code/desktop --runtime google/antigravity \
+  --file "$transcript" --source-anchor "$session" --from-step 3 --to-step 3 \
+  --agent-ref child-1 --evidence-file "$child_proof"
+# Use this child's freshly reviewed selection.
+art --json --repo "$repo" --data-repo "$data" ingest antigravity \
+  --run "$run" --runtime google/antigravity --file "$transcript" \
+  --source-anchor "$session" --from-step 3 --to-step 3 --agent-ref child-1 \
+  --evidence-file "$child_proof" --expect-selection "$child_selection"
+```
+
+The guarded preview reads the target Run and checks published claims
+across the data repository without writing a cache. Verify `binding`
+and the local `selection`. The selection binds the Run start, root
+declaration, task links, range, private proof, native prefix and admitted
+facts. Import rechecks the selection and competing meters under the
+ingest lock. A changed selection or a conflict exits 2 without appending
+any member. An unreadable input exits 1. A compatible tail after the upper
+bound can grow. Replaying a committed batch adds zero rows.
+
+This path admits ordered, request-only selections. A mixed tool batch,
+usage summary, marked rollback, fork, missing baseline, missing member,
+ambiguous revision or unverified delegation must stay in preview. The
+private request list does not prove completeness. No independent child
+Run is linked by these flags. The binding establishes execution and
+measured usage only. In particular, a Codex usage record and its adapter
+status do not prove a successful response, delivery or acceptance.
+
 #### Preview identity and selection
 
 ```sh
 art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
-Read only a file and session that you are authorized to inspect. The preview
-needs neither ART configuration nor a Run. It may read records outside the
+Read only a file and session that you are authorized to inspect. An ordinary
+preview needs neither ART configuration nor a Run. It may read records outside the
 selection to resolve context. Omit `--finalize` for a log that is still being
 written.
 
-The preview reports what the same import would offer for writing, before the
-duplicate and ownership checks. It opens no Run and changes no stored event.
+Without `--evidence-file`, the preview reports what the same import would
+offer for writing, before the duplicate and ownership checks. It opens no
+Run and changes no stored event.
 It cannot prove ownership or coverage, or decide which model a commit should
 declare. After you have checked the selection and the active Run, use the same
 file, source options and bounds for an authorized import.
@@ -1989,12 +2111,14 @@ art --repo "$repo" --data-repo "$data" report breakdown "$task" --by status --co
 art --json --minify --repo "$repo" --data-repo "$data" report breakdown "$task" --by model
 ```
 
-- `--by` takes `role` (the default), `harness`, `model`, `status` or `all`.
+- `--by` takes `role` (the default), `harness`, `model`, `status`, `runtime`,
+  `agent` or `all`. The last option includes the two execution distributions
+  when the task has bound requests.
 - `--same-clock` states, for this query, that the Run timestamps are
   comparable. Give it only after you have verified that. It cannot resolve
   missing intervals or inconsistent measurements.
 - Both text formats show every selected group and all distinct warning codes.
-  The report lists no Runs and holds no transcript.
+  The report holds no transcript. An agent key includes the owning Run ID.
 
 **Runs.** `runs` counts the unique Runs of the work item. `shared_runs` count in
 full here and in each linked work item, so deduplicate by Run ID before you
@@ -2028,6 +2152,11 @@ dimensions.
 
 **Groups** are sorted by key.
 
+- Runtime and agent groups count bound measurements. Their keys are the
+  engine ID and `<run_id>:<agent_ref>`, respectively. Independent input
+  from another agent cannot be assigned by the Run's root declaration.
+  Historical work without a binding contributes to the unassigned split.
+  The role, harness and status distributions keep their Run-level meaning.
 - Groups by role, harness or status count Runs and show the sum and the count
   of reported wall times. A missing outcome keeps a null key and leaves its
   tokens unattributed.

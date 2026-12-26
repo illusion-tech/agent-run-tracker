@@ -21,7 +21,7 @@ fn record_kind(kind: RecordKind) -> &'static str {
 fn group_label(group: &Group, ui: &Text) -> String {
     let key = ui.data_field(group.key.as_deref(), "unknown");
     match &group.evidence {
-        Evidence::Runs { .. } => key,
+        Evidence::Runs { .. } | Evidence::Members { .. } => key,
         Evidence::Model { effort, kind, .. } => {
             let effort = field(effort.as_deref().unwrap_or("unspecified"));
             format!("{key} [{effort}] {}", record_kind(*kind))
@@ -59,7 +59,7 @@ impl Text {
             );
         }
         self.timeline(&b.timing, b.runs);
-        for name in ["role", "harness", "model", "status"] {
+        for name in ["role", "harness", "model", "status", "runtime", "agent"] {
             if let Some(d) = b.by.get(name) {
                 self.distribution(name, d, b.amount.tokens);
             }
@@ -238,7 +238,7 @@ impl Text {
                 self.render_cost("Unattributed cost", "Unattributed cost", "  ", c, false);
             }
             if !d.groups.is_empty() {
-                let (unit, wall) = if name == "model" {
+                let (unit, wall) = if matches!(name, "model" | "runtime" | "agent") {
                     ("Records", "")
                 } else {
                     ("Runs", "Wall ms")
@@ -272,6 +272,14 @@ impl Text {
             let key = self.data_field(g.key.as_deref(), "unknown");
             let value = self.amount("tokens", g.amount.tokens, g.amount.observed_tokens);
             let (count, wall) = match &g.evidence {
+                Evidence::Members { records } => {
+                    if !self.pretty {
+                        self.row("Group", format!("{name}={key} records={records} {value}"));
+                        self.render_cost("Estimate", "Estimated cost", "  ", &g.cost, false);
+                        continue;
+                    }
+                    (*records, String::new())
+                }
                 Evidence::Runs {
                     runs,
                     reported_wall_ms,

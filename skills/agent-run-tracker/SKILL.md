@@ -34,7 +34,7 @@ Choose the narrowest query that answers the question:
 | --- | --- |
 | Totals or a complete snapshot of a work item | `report task "$task"` |
 | One Run of a work item | `report runs "$task" --run "$run"`; stop if no row matches |
-| Distribution by `role`, `harness`, `model` or `status` | `report breakdown "$task" --by role` |
+| Distribution by `role`, `harness`, `model`, `status`, `runtime` or `agent` | `report breakdown "$task" --by role` |
 | Recorded repair and retry evidence | `report links "$task"` |
 | Comparison of similar work items | `report compare --cohort "$file"` |
 
@@ -186,10 +186,11 @@ independently of the entry surface and model. For T3 Code Desktop check
 same combination with `ingest capabilities`. A release that lacks the
 surface cannot record that Run. Never substitute a direct entry point.
 
-Respect `inspect_only`. For T3, preview only an authorized explicit native
-file and range with the same host and engine. Keep the runtime version
-separate from the host version. Omit unknown declarations. Report observed
-requests separately and leave the total unknown when
+Respect `inspect_only`. For T3, preview an authorized explicit native
+file and range with the same host and engine. When the source advertises
+`guarded_import`, follow the [hosted procedure](references/ingestion.md#hosted-t3-requests).
+Keep the runtime version separate from the host version. Omit unknown
+declarations. Report observed requests separately and leave the total unknown when
 `request_coverage.exact_request_count` is null. Check the data repository
 pin before using any new event kind.
 

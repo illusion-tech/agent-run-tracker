@@ -254,8 +254,10 @@ art registry lookup --harness "Codex"
 Development builds with `registry check --runtime` can also record a
 root engine declaration and preview a T3 Code Desktop session. Check
 [the host and source combination](docs/cli-design.md#log-ingestion-art-ingest)
-before reading a file. T3 import is pending and version 0.11.0 lacks this
-entry surface.
+before reading a file. For request-only ranges with separate evidence of
+the launch, see [guarded T3 imports](docs/cli-design.md#guarded-t3-imports).
+Compare the work with `report breakdown --by runtime` or `--by agent`.
+Version 0.11.0 lacks this entry surface.
 
 ## Data and privacy
 
