@@ -142,6 +142,56 @@ fn registry_check_reports_both_fields_even_on_failure() {
 }
 
 #[test]
+fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
+    let cwd = temp_dir("runtime-catalog");
+    let t3 = "t3tools/t3code/desktop";
+    let codex = "openai/codex";
+    let query = |args: &[&str], code| {
+        let out = super::run_art(&cwd, &cwd, &[&["--json"][..], args].concat());
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        serde_json::from_slice::<Value>(if code == 0 { &out.stdout } else { &out.stderr }).unwrap()
+    };
+    let lookup = query(&["registry", "lookup", "--runtime", "Codex"], 0);
+    assert_eq!(lookup["runtime"]["match"], "hint");
+    assert_eq!(lookup["runtime"]["valid"], false);
+    let checked = query(
+        &["registry", "check", "--harness", t3, "--runtime", "Codex"],
+        2,
+    );
+    assert_eq!(checked["harness"]["valid"], true);
+    assert_eq!(checked["runtime"]["valid"], false);
+    assert_eq!(
+        query(&["registry", "check", "--runtime", codex], 0)["runtime"]["valid"],
+        true
+    );
+    let all = query(&["ingest", "capabilities", "--harness", t3], 0);
+    let sources = all["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    for source in sources {
+        assert_eq!(source["locate"]["supported"], false);
+        assert_eq!(source["inspect_only"], true);
+    }
+    let filter = |h, r, code| {
+        query(
+            &["ingest", "capabilities", "--harness", h, "--runtime", r],
+            code,
+        )
+    };
+    let cx = filter(t3, codex, 0);
+    assert_eq!(cx["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(cx["sources"][0]["source"], "codex_desktop_jsonl");
+    assert_eq!(cx["sources"][0]["version_target"], "runtime_version");
+    assert_eq!(
+        filter(t3, "google/antigravity", 0)["sources"][0]["source"],
+        "antigravity_transcript"
+    );
+    let unsupported = filter("openai/codex/cli", "google/antigravity", 0);
+    assert_eq!(unsupported["supported"], false);
+    assert_eq!(unsupported["sources"], serde_json::json!([]));
+    filter(t3, "openai/codex/cli", 2);
+}
+
+#[test]
 fn start_refuses_unregistered_harnesses_and_only_names_candidates() {
     let cwd = temp_dir("registry-start");
     run_git(&cwd, &["init", "--template=", "-b", "main"]);

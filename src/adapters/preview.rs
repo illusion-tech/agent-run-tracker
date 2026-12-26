@@ -27,6 +27,15 @@ fn include<T: Copy + Ord>(bounds: &mut Option<(T, T)>, value: T) {
     *last = value.max(*last);
 }
 
+/// A public version cannot contain a machine name, path or account.
+pub fn valid_version(text: &str) -> bool {
+    text.len() <= 20
+        && text.split('.').count() == 3
+        && text
+            .split('.')
+            .all(|part| (1..=6).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Evidence {
     pub fn position(&mut self, value: u64) {
         include(&mut self.positions, value);
@@ -42,12 +51,7 @@ impl Evidence {
 
     pub(crate) fn observe_version(&mut self, value: Option<&str>) {
         let Some(text) = value else { return };
-        if text.len() > 20
-            || text.split('.').count() != 3
-            || !text.split('.').all(|part| {
-                (1..=6).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
-            })
-        {
+        if !valid_version(text) {
             self.version = Version::Invalid;
             return;
         }

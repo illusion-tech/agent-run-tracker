@@ -99,6 +99,7 @@ pub struct RunDetail {
     #[serde(flatten)]
     pub run: RunListRow,
     pub harness_id: String,
+    pub request_coverage: crate::request_coverage::RequestCounts,
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
     /// Directly projected records only, including shares of cumulative streams.
@@ -289,7 +290,9 @@ impl TelemetryDb {
             .map(|info| {
                 let mut direct = Accumulator::default();
                 let mut tree = Accumulator::default();
+                let mut members = crate::request_coverage::RequestCoverage::default();
                 for record in self.measurements(&info.row.run_id)? {
+                    record.observe_request(&mut members);
                     if record.row.scope.is_tree() {
                         tree.push(record);
                     } else {
@@ -298,6 +301,7 @@ impl TelemetryDb {
                 }
                 Ok(RunDetail {
                     run: info.row,
+                    request_coverage: members.resolve(),
                     harness_id: info.harness_id,
                     started_at_ms: info.started_at_ms,
                     ended_at_ms: info.ended_at_ms,
@@ -333,7 +337,8 @@ impl TelemetryDb {
                         r.role, r.status, r.coverage, r.coverage_reason,
                         r.run_wall_time_ms,
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits,
-                        r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason, r.parent_run_id
+                        r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason, r.parent_run_id,
+                        r.root_runtime_id, r.root_runtime_version
                  FROM run_coverage r
                  WHERE (?1 IS NULL OR EXISTS (
                            SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
@@ -373,6 +378,13 @@ impl TelemetryDb {
                                 .any(|reason| super::declares_gap(gap_reason.as_deref(), reason)),
                         row: RunListRow {
                             run_id: row.get(0)?,
+                            declared_root_runtime: match row.get(13)? {
+                                Some(runtime_id) => Some(crate::schema::RootRuntime {
+                                    runtime_id,
+                                    runtime_version: row.get(14)?,
+                                }),
+                                None => None,
+                            },
                             shared: task_ids.len() > 1,
                             task_ids,
                             role: row.get(2)?,

@@ -26,6 +26,13 @@ steps that directly follow it. All records have `metric_mode = delta` and
 `scope = run_self`. The transcript names no engine version, so preview reports
 none.
 
+For T3 Code Desktop preview an explicitly authorized transcript with
+`--harness t3tools/t3code/desktop --runtime google/antigravity`.
+Supply the verified native session anchor for a copy outside the original
+directory. The reader selects whole request groups, including their tools.
+An ACP turn does not establish request count. The preview cannot locate
+other sessions or authorize a write.
+
 ## Identity
 
 The source anchor is the conversation ID, taken from the

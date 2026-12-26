@@ -200,6 +200,10 @@ art init --data-repo /path/to/agent-runs --repo widget
 art registry lookup --harness "Codex"
 ```
 
+提供 `registry check --runtime` 的开发版可以记录根主体的引擎声明，并预览 T3 Code 桌面会话。
+读取文件前先[核对入口、引擎与来源](docs/cli-design.md#log-ingestion-art-ingest)。
+T3 原生导入仍在开发中，0.11.0 尚未登记该入口。
+
 ## 数据与隐私
 
 - **原始日志留在本地。** ART 只把选定的记录脱敏后写入数据仓，不保存提示词、回复正文和工具参数。

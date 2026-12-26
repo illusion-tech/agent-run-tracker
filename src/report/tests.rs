@@ -12,6 +12,7 @@ fn text(pretty: bool) -> Text {
 fn run(id: &str, status: &str, reason: Option<&str>) -> RunListRow {
     RunListRow {
         run_id: id.into(),
+        declared_root_runtime: None,
         role: "review".into(),
         status: Some(status.into()),
         completeness: Some(
@@ -188,6 +189,7 @@ fn one_run_level_reading_never_turns_into_one_request_or_a_latency() {
 #[test]
 fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
     let mut d = DoctorReport {
+        request_coverage: Default::default(),
         completeness_gaps: vec![],
         lower_bound_runs: vec![],
         open_runs: vec![],
@@ -243,6 +245,7 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
 #[test]
 fn doctor_names_the_transcript_checks_a_lower_bound_run_misses() {
     let mut d = DoctorReport {
+        request_coverage: Default::default(),
         completeness_gaps: vec![],
         lower_bound_runs: vec![],
         open_runs: vec![],

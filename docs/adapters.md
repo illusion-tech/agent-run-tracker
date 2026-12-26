@@ -10,6 +10,15 @@ its adapter: what it reads, how it maps it and what it refuses. This page lists
 the sources and links the rules that hold for all of them. The command reference
 is [Log Ingestion in the CLI design](cli-design.md#log-ingestion-art-ingest).
 
+## Hosting a native engine
+
+Verify the entry surface and engine separately with
+`ingest capabilities --harness <ID> --runtime <ID>`. T3 Code Desktop
+can preview an explicitly authorized Codex App Server session log or
+Antigravity transcript. Both combinations are marked `inspect_only`.
+An adapter's format name does not authorize locating a file or attributing
+its contents to a Run.
+
 ## Sources
 
 | Source | Adapter version | Reads | Command | Selects a Run by |

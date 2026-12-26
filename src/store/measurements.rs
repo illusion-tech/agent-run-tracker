@@ -71,6 +71,14 @@ pub(super) struct Measurement {
     pub inferred_initial_output: bool,
 }
 
+impl Measurement {
+    pub(super) fn observe_request(&self, members: &mut crate::request_coverage::RequestCoverage) {
+        if self.kind == RecordKind::Request {
+            members.observe_entity(&self.request_id);
+        }
+    }
+}
+
 /// Direct counter shares waiting for the Task population. Their original
 /// bounds have already been observed by the breakdown and stay in SQLite.
 #[derive(Default)]

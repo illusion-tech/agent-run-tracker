@@ -32,6 +32,8 @@ pub const OPENCODE_SESSION: &str = "opencode_session_store";
 /// Canonical accounting source for every GitHub Copilot observation channel.
 pub const COPILOT_SESSION: &str = "copilot_session";
 pub const ART_CLI: &str = "art_cli";
+/// Desktop entry surface. Its native logs never identify this host.
+pub const T3_DESKTOP: &str = "t3tools/t3code/desktop";
 /// Namespace of anchor evidence. No source carries this name.
 pub const ANCHOR_EVIDENCE: &str = "anchor_evidence";
 /// Sources that ART no longer writes or reads: Claude Code stream-json and
@@ -308,6 +310,9 @@ pub enum CopilotRecord {
 pub enum ArtCliEvent {
     RunStarted,
     RunEnded,
+    ExecutionEvidence {
+        digest: String,
+    },
     /// A work item of the Run, by its ID (`crate::work_item`).
     TaskLinked {
         task_id: String,
@@ -639,6 +644,9 @@ impl RecordKey {
             Self::ArtCli { run, event } => match event {
                 ArtCliEvent::RunStarted => vec![run.clone(), "run_started".into()],
                 ArtCliEvent::RunEnded => vec![run.clone(), "run_ended".into()],
+                ArtCliEvent::ExecutionEvidence { digest } => {
+                    vec![run.clone(), "execution".into(), digest.clone()]
+                }
                 ArtCliEvent::TaskLinked { task_id } => {
                     vec![run.clone(), "task".into(), escape(task_id)]
                 }
@@ -871,6 +879,12 @@ impl RecordKey {
                 [run, "run_ended"] => Self::ArtCli {
                     run: run_segment(run)?,
                     event: ArtCliEvent::RunEnded,
+                },
+                [run, "execution", digest] if is_digest("ctx_", digest) => Self::ArtCli {
+                    run: run_segment(run)?,
+                    event: ArtCliEvent::ExecutionEvidence {
+                        digest: (*digest).to_owned(),
+                    },
                 },
                 [run, "task", id] => {
                     let task_id = unescape(id)?;

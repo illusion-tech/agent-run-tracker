@@ -605,7 +605,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 29`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 30`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -754,6 +754,30 @@ same for every source. What the records prove depends on the source:
   ([`minimax_code_session_jsonl`](sources/minimax_code_session_jsonl.md),
   [`zcode_session_store`](sources/zcode_session_store.md),
   [`opencode_session_store`](sources/opencode_session_store.md)).
+
+### 3.7 Request membership
+
+The `request_coverage` projection keeps request identity independent of
+usage coverage. Each population at one cutoff has a set of observed native
+members and zero or more independently verified complete membership
+claims. Normalize revisions to their original keys. Include distinct
+attempts with unknown or zero usage. A turn, cumulative reading, summary,
+tool or declaration contributes no request. Unresolved identity withholds
+the exact count.
+
+Compare every active claim before comparing its members. Equal sets replay
+idempotently. Different sets yield `conflicting_manifests` even if one
+exactly matches all observations. Missing and extra keys are separate gaps.
+With no evidence, zero observations leave the exact count null. Only
+independent evidence of an empty population establishes zero. A token
+aggregate cannot settle membership and a membership conflict cannot
+invalidate an independent aggregate.
+
+The current file readers supply observations only. A proof reader must
+establish the population, cutoff, included threads and compactions, and
+auxiliary exclusions from an exhaustive upstream list or a source contract
+guaranteeing a gap-free interval. Recompute from active facts for a new
+cutoff. Never turn selected records into their own completeness claim.
 
 ## 4. Redaction Gate (`redaction.rs`)
 
@@ -974,6 +998,26 @@ a Run file, the projection and a report
   projection layers do so only for facts of particular sources: Desktop usage,
   the source gaps of section 3.6, transcript coverage proofs and Copilot field
   evidence.
+
+#### Root runtime declarations
+
+An optional `execution_evidence` event is staged in the same transaction
+as `run_started`. Its typed `fact` has `kind = root_runtime_declared`,
+a registered `runtime_id` and an optional numeric `runtime_version`.
+Its timestamp equals the Run start. The key
+`art_cli:<run>:execution:ctx_<digest>` binds the Run and canonical fact
+using the `art-execution-evidence-v1` domain. A changed fact under an old
+key, a second declaration, a missing start or a native ID is invalid.
+The event carries no usage, source anchor or input path. The writer and
+`validate --base` reject a new root declaration appended to an existing
+Run, even if the declaration claims the original timestamp.
+
+The local projection stores the declaration separately from the harness.
+Rebuild reads published events only. Missing declarations stay absent.
+No request, child, model, price or work item is assigned by this
+declaration. T3 native measurements require verified selection and binding
+evidence. This increment admits only the lifecycle and declaration for
+that host. It does not change the v1 binding inputs of any existing Run.
 
 ### 6.2 Source Anchor and Record Identity
 

@@ -61,7 +61,10 @@ arg-ingest-inspect-finalize = 仅当来源已停止增长时使用，与导入�
 arg-ingest-inspect-from-ordinal = Codex Desktop 起始序号（含）。
 arg-ingest-inspect-from-seq = 可选：OpenCode 适配器按消息 seq 筛选 >= from_seq 的消息（含边界）。
 arg-ingest-inspect-from-step = 可选：Antigravity 适配器按 PLANNER_RESPONSE 步号筛选 >= from_step 的请求组。
-arg-ingest-inspect-harness = 原查询的执行框架入口。
+arg-ingest-inspect-harness = 显式文件的入口声明，或原定位查询的入口 ID。
+arg-runtime = 已登记的执行引擎 ID，例如 openai/codex。
+arg-run-start-runtime = 仅为根主体声明已登记的引擎。未知时省略。
+arg-runtime-version = 引擎版本，使用三段数字，例如 0.151.2。未知时省略。
 arg-ingest-inspect-located-stdin = 读取 locate --json --local 结果，按独立提供的授权范围重新定位。
 arg-ingest-inspect-previous-ended-ms = 仅与 --turns 同用。同一会话里上一个 Run 的 ended_at_ms。那时已经开始的一轮归上一个 Run，不会列出。
 arg-ingest-inspect-producer-id = 预览使用的生产者 ID。
@@ -210,9 +213,9 @@ help-ingest-zcode = 导入 ZCode 本地会话库的用量表（<data-dir>/db/db.
 help-init = 初始化本机默认配置（绑定默认数据仓路径与仓库名）。
 help-new-id = 生成一个新的 Run ID（run_ 加 26 位小写 ULID）。
 help-publish = 把一个工作项或一个 Run 的记录发布到数据仓的远端：在临时 worktree 中对照远端基线校验后提交，再推送或开 PR。数据仓当前的工作树不变。
-help-registry = 离线查询或校验执行框架与模型 ID，无需配置或数据仓。
+help-registry = 离线查询或校验入口、引擎与模型 ID，无需配置或数据仓。
 help-registry-check = 只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
-help-registry-lookup = 查找候选 ID 和各执行入口的适配器。请核对实际使用的入口和模型。
+help-registry-lookup = 查找候选 ID 和各执行入口的适配器。请核对实际使用的入口、引擎和模型。
 help-registry-pricelist = 查看内置公开参考单价表，或按规范模型与 UTC 日期查询有效单价。
 help-report = 查看工作项、用量、耗时和覆盖率。
 help-report-breakdown = 按维度解释单个工作项的 Token 投入、时间轴和已记录的评审返工。

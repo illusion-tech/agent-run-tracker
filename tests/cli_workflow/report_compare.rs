@@ -8,6 +8,11 @@ const MIN: u64 = 60_000;
 const BASE: u64 = 1_797_242_400_000;
 const FILE: &str = "cohort.json";
 
+fn observed_only(n: usize) -> Value {
+    json!({"observed_request_count":n,"exact_request_count":null,
+        "request_count_known":false,"gaps":["missing_manifest"]})
+}
+
 fn task(n: usize) -> String {
     format!("gh:example/widget#{n}")
 }
@@ -157,7 +162,7 @@ fn same_population_all_four_formats_and_failure_monotonicity() {
     let a = &r["all"];
     assert_eq!(
         a["included"],
-        json!({"runs":22,"tokens":54900,"observed_tokens":null})
+        json!({"runs":22,"tokens":54900,"observed_tokens":null,"request_coverage":observed_only(0)})
     );
     assert_eq!(a["failed_or_cancelled"]["tokens"], 18300);
     assert_eq!(a["abandoned_only"]["tokens"], 12200);
@@ -531,7 +536,7 @@ fn tree_totals_distinguish_empty_children_from_missing_usage() {
         assert_eq!(row["warnings"], json!([]));
         assert_eq!(
             row["no_commit_reviews"],
-            json!({"runs":1,"tokens":null,"observed_tokens":null})
+            json!({"runs":1,"tokens":null,"observed_tokens":null,"request_coverage":observed_only(0)})
         );
         assert_eq!(row["observed"][0]["role"], "implementation");
         assert_eq!(row["observed"][0]["harness"], "openai/codex/desktop");
@@ -590,7 +595,7 @@ fn direct_review_slice_does_not_borrow_an_ancestor_reading() {
         assert_eq!(row["included"]["tokens"], 2000);
         assert_eq!(
             row["no_commit_reviews"],
-            json!({"runs":2,"tokens":null,"observed_tokens":500})
+            json!({"runs":2,"tokens":null,"observed_tokens":500,"request_coverage":observed_only(0)})
         );
     }
 }
@@ -638,6 +643,8 @@ fn separate_subagent_and_child_deltas_keep_the_tree_allocation_boundary() {
     }
     let r = read(&d, &c);
     assert_eq!(r["all"]["included"]["observed_tokens"], 26);
+    assert_eq!(r["all"]["included"]["request_coverage"], observed_only(3));
+    assert_eq!(r["cross_group"]["request_coverage"], observed_only(3));
     assert_eq!(r["cross_group"]["observed_tokens"], 26);
     assert_eq!(r["cross_group"]["runs"], 2);
     for g in r["groups"].as_array().unwrap() {
@@ -646,6 +653,10 @@ fn separate_subagent_and_child_deltas_keep_the_tree_allocation_boundary() {
     c["members"][1]["group"] = json!("A");
     let r = read(&d, &c);
     assert_eq!(r["groups"][0]["included"]["observed_tokens"], 26);
+    assert_eq!(
+        r["groups"][0]["included"]["request_coverage"],
+        observed_only(3)
+    );
     assert_eq!(r["cross_group"]["runs"], 0);
     assert!(
         !r["all"]["warnings"]

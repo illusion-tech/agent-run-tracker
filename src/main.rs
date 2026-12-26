@@ -407,6 +407,10 @@ enum RunCommand {
         role: CliRunRole,
         #[arg(long)]
         harness: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long, requires = "runtime")]
+        runtime_version: Option<String>,
         #[arg(long, default_value = "unknown")]
         harness_version: String,
         #[arg(long)]
@@ -540,6 +544,8 @@ enum IngestCommand {
     Capabilities {
         #[arg(long)]
         harness: String,
+        #[arg(long)]
+        runtime: Option<String>,
     },
 
     /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
@@ -750,6 +756,8 @@ enum IngestCommand {
         file: Option<PathBuf>,
         #[command(flatten)]
         located: locate::Stdin,
+        #[arg(long, requires = "harness", conflicts_with = "located_stdin")]
+        runtime: Option<String>,
         #[arg(long, default_value = INSPECT_RUN)]
         run: String,
         #[arg(long)]
@@ -1795,6 +1803,8 @@ fn handle_run(
             task,
             role,
             harness,
+            runtime,
+            runtime_version,
             harness_version,
             parent,
             year_month,
@@ -1802,6 +1812,23 @@ fn handle_run(
             if let Some(violation) = harness_violation(&harness) {
                 return Err(CliError::Validation(violation.to_string()));
             }
+            if let Some(id) = &runtime {
+                capabilities::check_runtime(id, cli)?;
+            }
+            if runtime_version
+                .as_deref()
+                .is_some_and(|v| !agent_run_tracker::adapters::preview::valid_version(v))
+            {
+                return Err(CliError::Validation(cli.error_text(
+                    "invalid-runtime-version",
+                    "引擎版本须为三段数字，未知时省略 (invalid_runtime_version)",
+                )));
+            }
+            let declared_root_runtime =
+                runtime.map(|runtime_id| agent_run_tracker::schema::RootRuntime {
+                    runtime_id,
+                    runtime_version,
+                });
             let tasks = work_item_ids(task)?;
             if let Some(ref p) = parent {
                 validate_run_id(p).map_err(CliError::Validation)?;
@@ -1868,12 +1895,18 @@ fn handle_run(
                 };
 
                 let mut events = vec![event];
+                if let Some(root) = &declared_root_runtime {
+                    let fact =
+                        agent_run_tracker::schema::ExecutionFact::RootRuntimeDeclared(root.clone());
+                    events.push(fact.event(&run_id, started_at_ms));
+                }
                 events.extend(tasks.iter().map(|task| task_linked(&run_id, task)));
                 let active = ActiveRun {
                     run_id: run_id.clone(),
                     role: run_role,
                     harness_id: harness.clone(),
                     harness_version,
+                    declared_root_runtime: declared_root_runtime.clone(),
                     started_at_ms,
                     year_month: ym,
                     repo,
@@ -1895,6 +1928,9 @@ fn handle_run(
                         "jsonl_path": jsonl_path,
                         "trailer": format!("Agent-Run: {run_id}"),
                     });
+                    if let Some(root) = &declared_root_runtime {
+                        value["declared_root_runtime"] = json!(root);
+                    }
                     if pin.needs_notice() {
                         value["art_pin"] = json!(pin);
                     }
@@ -1911,6 +1947,9 @@ fn handle_run(
                         cli.lang.field("task", 9, cli.lang.text("no-task"));
                     }
                     cli.lang.field("harness", 9, harness);
+                    if let Some(root) = &declared_root_runtime {
+                        cli.lang.field("declared-root-runtime", 9, &root.runtime_id);
+                    }
                     if let Some(ref oid) = base_oid {
                         cli.lang.field("base-oid", 9, oid);
                     }
@@ -1949,6 +1988,9 @@ fn handle_run(
                     None => cli.lang.field("tasks", 9, cli.lang.text("task-unreadable")),
                 }
                 cli.lang.field("harness", 9, a.harness_id);
+                if let Some(root) = &a.declared_root_runtime {
+                    cli.lang.field("declared-root-runtime", 9, &root.runtime_id);
+                }
                 cli.lang.field("elapsed", 9, format_ms(elapsed));
                 cli.lang
                     .field("trailer", 9, format_args!("Agent-Run: {}", a.run_id));
@@ -2254,6 +2296,32 @@ impl RunTarget {
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<CommitReport, CliError> {
         self.append_with(|_| Ok(Cow::Borrowed(events)), before_commit, || {})
+    }
+
+    /// Look only at the lifecycle header. The transaction rechecks the
+    /// complete file under its lock before accepting any measurement.
+    fn preview_only(&self) -> Result<bool, CliError> {
+        if let Some(active) = &self.active {
+            return Ok(active.harness_id == capabilities::T3);
+        }
+        let path = resolve_run_file(&self.root, &self.repo, &self.month, &self.id)?;
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(format!("读取 {} 失败: {err}", path.display()).into()),
+        };
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line.map_err(|err| CliError::Runtime(err.to_string()))?;
+            if !line.trim().is_empty() {
+                return Ok(
+                    serde_json::from_str::<EventEnvelope>(&line).is_ok_and(|event| {
+                        matches!(event.payload, EventPayload::RunStarted { harness_id, .. }
+                        if harness_id == capabilities::T3)
+                    }),
+                );
+            }
+        }
+        Ok(false)
     }
 
     /// The content of the Run file now, empty for a Run without a file yet.
@@ -3193,6 +3261,14 @@ fn ingest_log_inner(
     let name = log.adapter.name();
     let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
     let run_id = &target.id;
+    // Reject an unbound import before reading the native input or
+    // creating producer state. RunChecker enforces this under the lock.
+    if target.preview_only()? {
+        return Err(CliError::Validation(cli.error_text(
+            "host-selection-required",
+            "T3 原生导入缺少选区与归属证据 (unverified_host_selection)",
+        )));
+    }
     let (effective_producer_id, should_persist_producer) = match producer_id {
         Some(explicit) => (explicit, false),
         None => resolve_or_prepare_producer_id(run_id, name, log.file)?,
@@ -4473,7 +4549,9 @@ fn handle_ingest(
 ) -> Result<(), CliError> {
     match action {
         IngestCommand::Locate(query) => locate::execute(query, cli),
-        IngestCommand::Capabilities { harness } => capabilities::execute(&harness, cli),
+        IngestCommand::Capabilities { harness, runtime } => {
+            capabilities::execute(&harness, runtime.as_deref(), cli)
+        }
         IngestCommand::Codex {
             file,
             run,
@@ -4721,6 +4799,7 @@ fn handle_ingest(
             adapter,
             file,
             located,
+            runtime,
             run,
             execution_id,
             producer_id,
@@ -4832,6 +4911,14 @@ fn handle_ingest(
                 }
                 _ => {}
             }
+            let harness = if located.located_stdin {
+                None
+            } else {
+                located.harness.clone()
+            };
+            if let Some(id) = harness.as_deref() {
+                capabilities::check_source(id, runtime.as_deref(), adapter, None, cli)?;
+            }
             if turns {
                 if !matches!(adapter, CliAdapterKind::ClaudeCodeEvents) {
                     return Err(CliError::Validation(cli.error_text(
@@ -4907,13 +4994,19 @@ fn handle_ingest(
                 return Err(locate::Error::Redaction.into());
             }
             let counts = record_counts(&events);
-            let report = inspect::describe(
+            let request_coverage = (harness.is_some()
+                || matches!(adapter, CliAdapterKind::Codex | CliAdapterKind::Antigravity))
+            .then(|| agent_run_tracker::request_coverage::selected(&events).resolve());
+            let mut report = inspect::describe(
                 &log,
                 diagnostics.as_ref(),
                 &events,
                 preview,
                 violations.is_empty(),
             );
+            if let Some(id) = harness.as_deref() {
+                report.bind_context(id, runtime.as_deref(), adapter, cli)?;
+            }
             debug_assert_eq!(
                 report.usage_records(),
                 counts.requests + counts.turn_usage_records
@@ -4930,6 +5023,9 @@ fn handle_ingest(
                     "child_tools": counts.child_tools,
                     "redaction_violations": violations,
                 });
+                if let Some(coverage) = &request_coverage {
+                    fields["request_coverage"] = json!(coverage);
+                }
                 if claude_events.is_some() {
                     fields["request_count_known"] = json!(false);
                     fields["turn_usage_records"] = json!(counts.turn_usage_records);
@@ -4965,6 +5061,18 @@ fn handle_ingest(
                     cli.lang.field("requests", 10, counts.requests);
                 }
                 cli.lang.field("tools", 10, counts.tools);
+                if let Some(coverage) = request_coverage {
+                    cli.lang
+                        .field("observed-requests", 18, coverage.observed_request_count);
+                    cli.lang.field(
+                        "exact-requests",
+                        18,
+                        coverage
+                            .exact_request_count
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| cli.lang.text("unknown")),
+                    );
+                }
                 cli.lang.field("child-tools", 12, counts.child_tools);
                 report.print(cli.lang);
                 if let Some(diag) = &diagnostics {

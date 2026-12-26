@@ -210,6 +210,11 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
                         "{}: 基线中的记录被改写或删除，文件不再以基线中的记录开头 (run_record_rewritten)",
                         shown.display()
                     ));
+                } else if adds_root_declaration(&base, &current) {
+                    violations.push(format!(
+                        "{}: 已有 Run 不能事后追加启动声明 (late_root_declaration)",
+                        shown.display()
+                    ));
                 }
             }
             _ if crate::store::links::named(file) => {
@@ -229,6 +234,24 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
     Ok(BaseCheck {
         base_oid,
         violations,
+    })
+}
+
+/// An append cannot retroactively declare the runtime of a published
+/// Run. Check only added lines, using the same LF boundaries as the writer.
+/// The full validator handles malformed records.
+fn adds_root_declaration(base: &[u8], current: &[u8]) -> bool {
+    use crate::schema::{EventEnvelope, EventPayload, ExecutionFact};
+    let previous = base.split_inclusive(|b| *b == b'\n').count();
+    current.split(|b| *b == b'\n').skip(previous).any(|line| {
+        serde_json::from_slice::<EventEnvelope>(line).is_ok_and(|event| {
+            matches!(
+                event.payload,
+                EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::RootRuntimeDeclared(_),
+                }
+            )
+        })
     })
 }
 

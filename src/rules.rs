@@ -79,6 +79,7 @@ const RECORD_RULES: &[RecordRule] = &[
     attempt_count,
     desktop_usage_shape,
     transcript_coverage_shape,
+    execution_evidence_shape,
     registered_harness,
 ];
 
@@ -120,6 +121,41 @@ pub fn harness_violation(harness_id: &str) -> Option<Violation> {
         message.push_str(&unregistered.candidates.join("、"));
     }
     Some(Violation::new("unregistered_harness", message))
+}
+
+fn execution_evidence_shape(
+    event: &EventEnvelope,
+    _: Option<&RecordKey>,
+    out: &mut Vec<Violation>,
+) {
+    let EventPayload::ExecutionEvidence {
+        fact: crate::schema::ExecutionFact::RootRuntimeDeclared(root),
+    } = &event.payload
+    else {
+        return;
+    };
+    match agent_run_registry::runtimes() {
+        Err(err) => out.push(Violation::new("runtime_registry", err.to_string())),
+        Ok(registry) if !registry.contains(&root.runtime_id) => {
+            out.push(Violation::new(
+                "unregistered_runtime",
+                "执行声明必须使用已登记的引擎 ID",
+            ));
+        }
+        Ok(_) => {}
+    }
+    if root
+        .runtime_version
+        .as_deref()
+        .is_some_and(|v| !crate::adapters::preview::valid_version(v))
+        || event.native_event_id.is_some()
+        || event.recorded_at_ms.is_none()
+    {
+        out.push(Violation::new(
+            "invalid_execution_evidence",
+            "根主体的引擎声明格式不合规",
+        ));
+    }
 }
 
 /// A Run's `run_started` names a registered harness.
@@ -546,6 +582,10 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
                     (ArtCliEvent::RunStarted, EventPayload::RunStarted { .. })
                     | (ArtCliEvent::RunEnded, EventPayload::RunEnded { .. })
                     | (ArtCliEvent::CommitLinked { .. }, EventPayload::CommitLinked { .. }) => true,
+                    (
+                        ArtCliEvent::ExecutionEvidence { digest },
+                        EventPayload::ExecutionEvidence { fact },
+                    ) => digest == &fact.digest(run),
                     // A link names the work item its identity names.
                     (
                         ArtCliEvent::TaskLinked { task_id: named },
@@ -986,6 +1026,10 @@ impl TurnShare {
 /// Checks the records of one Run file against each other, in file order.
 pub struct RunChecker {
     run_id: String,
+    started: Option<i64>,
+    root_declaration: Option<(usize, Option<i64>)>,
+    t3: bool,
+    native_line: Option<usize>,
     identities: HashMap<String, EventEnvelope>,
     desktop_requests: HashMap<String, EventEnvelope>,
     desktop_revisions: Vec<EventEnvelope>,
@@ -1006,6 +1050,10 @@ impl RunChecker {
     pub fn new(run_id: &str) -> Self {
         Self {
             run_id: run_id.to_owned(),
+            started: None,
+            root_declaration: None,
+            t3: false,
+            native_line: None,
             identities: HashMap::new(),
             desktop_requests: HashMap::new(),
             desktop_revisions: Vec::new(),
@@ -1098,7 +1146,41 @@ impl RunChecker {
                 held.push(share);
             }
         }
+        if event
+            .source()
+            .is_some_and(|source| source != crate::identity::ART_CLI)
+        {
+            self.native_line.get_or_insert(line);
+        }
         match &event.payload {
+            EventPayload::RunStarted {
+                harness_id,
+                started_at_ms,
+                ..
+            } => {
+                self.started = Some(*started_at_ms);
+                self.t3 |= harness_id == crate::identity::T3_DESKTOP;
+            }
+            EventPayload::ExecutionEvidence {
+                fact: crate::schema::ExecutionFact::RootRuntimeDeclared(_),
+            } => {
+                if self.started.is_none() || self.ended.is_some() {
+                    found.push(Violation::new(
+                        "invalid_root_declaration",
+                        "根主体声明须随 Run 起点提交",
+                    ));
+                }
+                if self
+                    .root_declaration
+                    .replace((line, event.recorded_at_ms))
+                    .is_some()
+                {
+                    found.push(Violation::new(
+                        "invalid_root_declaration",
+                        "根主体已声明执行引擎",
+                    ));
+                }
+            }
             EventPayload::DesktopUsage { .. } => self.desktop_revisions.push(event.clone()),
             EventPayload::SourceAnchorEvidence { .. } => self.evidence.push((line, event.clone())),
             EventPayload::RunEnded { .. } => {
@@ -1123,6 +1205,27 @@ impl RunChecker {
 
     /// The violations found, by line.
     pub fn finish(mut self) -> Vec<(usize, Violation)> {
+        if let Some((line, at)) = self.root_declaration
+            && (self.started.is_none() || at != self.started)
+        {
+            self.violations.push((
+                line,
+                Violation::new("invalid_root_declaration", "引擎声明必须与 Run 起点一致"),
+            ));
+        }
+        // A host declaration is not proof that a given input belongs to it.
+        // Apply this to every writer, including finalization and watchers.
+        if self.t3
+            && let Some(line) = self.native_line
+        {
+            self.violations.push((
+                line,
+                Violation::new(
+                    "unverified_host_selection",
+                    "T3 原生记录尚无可复核的选区与计量归属，请先用 ingest inspect 预览",
+                ),
+            ));
+        }
         for (line, evidence) in std::mem::take(&mut self.evidence) {
             let EventPayload::SourceAnchorEvidence { record_id, .. } = &evidence.payload else {
                 continue;

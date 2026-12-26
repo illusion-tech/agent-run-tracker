@@ -179,6 +179,20 @@ supports for a verified harness ID. An empty list or `supported: false` means
 that it has no matching reader. A listed reader does not show that a log
 exists on this machine.
 
+For a hosted engine, first check whether the installed release offers
+`registry check --runtime`. On builds that support it, verify the engine
+independently of the entry surface and model. For T3 Code Desktop check
+`--harness t3tools/t3code/desktop` and the actual runtime, then query the
+same combination with `ingest capabilities`. A release that lacks the
+surface cannot record that Run. Never substitute a direct entry point.
+
+Respect `inspect_only`. For T3, preview only an authorized explicit native
+file and range with the same host and engine. Keep the runtime version
+separate from the host version. Omit unknown declarations. Report observed
+requests separately and leave the total unknown when
+`request_coverage.exact_request_count` is null. Check the data repository
+pin before using any new event kind.
+
 If the file is unknown, check `sources[].locate.supported` for the verified
 surface and format. [Locate the session](references/locating.md) only with
 independent evidence of the session and authorization to read the candidates in
@@ -215,7 +229,7 @@ Set the quoted variables in each command to verified values.
 | Variable | Value |
 | --- | --- |
 | `$harness` | The exact checked entry point. |
-| `$version` | The engine version, only when reliable session evidence identifies it, such as a consistent `identity.harness_version` in the approved preview. Then add `--harness-version "$version"`; otherwise omit the flag. The installed CLI or Desktop version can differ from the engine, and an import never fills the value in. |
+| `$version` | Add `--harness-version "$version"` only for a verified entry version. With T3, an observed `identity.runtime_version` belongs to the engine. Use it only with a verified `--runtime` and a release that accepts `--runtime-version`. Omit unknown versions. |
 | `$role` | `implementation`, `review`, `research`, `verification` or `triage`. |
 | `$task` | A work item: a GitHub issue, or a pull request without one, written `gh:<owner>/<repo>#<number>`. |
 

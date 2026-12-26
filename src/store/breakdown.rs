@@ -25,6 +25,7 @@ pub enum By {
 #[derive(Debug, Serialize)]
 pub struct Breakdown {
     pub task_id: String,
+    pub request_coverage: crate::request_coverage::RequestCounts,
     pub runs: usize,
     pub shared_runs: usize,
     pub no_commit_runs: usize,
@@ -154,7 +155,9 @@ impl TelemetryDb {
             }
         }
         let mut observations = groups::Observations::default();
+        let mut members = crate::request_coverage::RequestCoverage::default();
         let coverage = self.task_coverage(&runs, |run, record| {
+            record.observe_request(&mut members);
             if record.missing_baseline {
                 warnings.insert("missing_initial_baseline".to_owned());
             }
@@ -184,6 +187,7 @@ impl TelemetryDb {
         }
         Ok(Breakdown {
             task_id: task_id.to_owned(),
+            request_coverage: members.resolve(),
             runs: runs.len(),
             shared_runs: shared,
             no_commit_runs: no_commit,

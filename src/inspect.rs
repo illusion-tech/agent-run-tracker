@@ -25,7 +25,17 @@ struct Observed<'a> {
 }
 
 #[derive(Serialize)]
+struct DeclaredContext {
+    harness_id: String,
+    runtime_id: Option<String>,
+    runtime_version: Option<String>,
+    runtime_version_reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
 pub(super) struct Identity<'a> {
+    #[serde(flatten)]
+    context: Option<DeclaredContext>,
     source: Option<&'static str>,
     registry_version: &'static str,
     harness_version: Option<String>,
@@ -47,6 +57,37 @@ pub(super) struct Report<'a> {
 }
 
 impl Report<'_> {
+    pub fn bind_context(
+        &mut self,
+        harness: &str,
+        runtime: Option<&str>,
+        adapter: crate::CliAdapterKind,
+        opts: &crate::GlobalOpts,
+    ) -> Result<(), crate::CliError> {
+        let id = &mut self.identity;
+        let source = id.source.ok_or_else(|| {
+            crate::CliError::Validation(
+                opts.error_text("source-mismatch", "无法确认输入格式 (source_mismatch)"),
+            )
+        })?;
+        capabilities::check_source(harness, runtime, adapter, Some(source), opts)?;
+        let (runtime_version, runtime_version_reason) = if harness == capabilities::T3 {
+            (
+                id.harness_version.take(),
+                id.version_reason.replace("missing"),
+            )
+        } else {
+            (None, Some("missing"))
+        };
+        id.context = Some(DeclaredContext {
+            harness_id: harness.to_owned(),
+            runtime_id: runtime.map(str::to_owned),
+            runtime_version,
+            runtime_version_reason,
+        });
+        Ok(())
+    }
+
     /// The usage records that the preview counts, by whatever unit.
     pub fn usage_records(&self) -> usize {
         let id = &self.identity;
@@ -68,6 +109,22 @@ impl Report<'_> {
             )
         });
         lang.field("harness-version", 16, version);
+        if let Some(context) = &id.context {
+            lang.field("harness", 16, &context.harness_id);
+            if let Some(runtime) = &context.runtime_id {
+                lang.field("runtime", 16, runtime);
+            }
+            if context.harness_id == capabilities::T3 {
+                let version = context.runtime_version.clone().unwrap_or_else(|| {
+                    msg!(
+                        lang,
+                        "version-unknown",
+                        reason = context.runtime_version_reason.unwrap_or("missing")
+                    )
+                });
+                lang.field("runtime-version", 16, version);
+            }
+        }
         for model in &id.observed_models {
             let (key, count) = match model.turn_usage_records {
                 Some(turns) => ("model-turn-usage", turns),
@@ -172,6 +229,7 @@ pub(super) fn describe<'a>(
     }
     Report {
         identity: Identity {
+            context: None,
             source,
             registry_version: agent_run_registry::VERSION,
             harness_version,

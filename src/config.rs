@@ -33,6 +33,8 @@ pub struct ActiveRun {
     pub role: RunRole,
     pub harness_id: String,
     pub harness_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_root_runtime: Option<crate::schema::RootRuntime>,
     pub started_at_ms: i64,
     pub year_month: String,
     pub repo: String,
