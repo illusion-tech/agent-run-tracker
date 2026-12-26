@@ -1,6 +1,6 @@
 # agent-run-registry
 
-Canonical harness and model IDs of AI coding agent runs, and public reference
+Canonical harness, runtime and model IDs of AI coding agent runs, and public reference
 prices of the models. This crate is the one source of this data for
 [`agent-run-tracker`](https://github.com/illusion-tech/agent-run-tracker)
 (`art`) and for every project that checks the IDs, such as commit trailers that
@@ -9,6 +9,9 @@ name the harness and model of a change.
 - **Harnesses**: `<publisher>/<product>/<surface>`, such as
   `openai/codex/desktop`, each registered with a display name and dated
   sources, plus hints for display names.
+- **Runtimes** use `<publisher>/<product>`, such as `openai/codex`. Query
+  `agent_run_registry::runtimes()` independently of the harness. The
+  registry never derives one ID by trimming another.
 - **Models**: `<lab>/<model>`, such as `anthropic/claude-opus-5-5`: a
   snapshot of the [models.dev](https://models.dev) catalog, local
   registrations with sources, and aliases.

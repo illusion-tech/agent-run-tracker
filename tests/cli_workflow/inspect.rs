@@ -17,6 +17,98 @@ fn json_at(root: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+#[test]
+fn t3_file_context_separates_native_version_and_explicit_runtime() {
+    let root = temp_dir("t3-preview");
+    let t3 = "t3tools/t3code/desktop";
+    fs::write(root.join("session.jsonl"), r#"{"type":"session_meta","payload":{"id":"hidden-session","cli_version":"0.151.2"}}
+{"type":"turn_context","payload":{"model":"gpt-5.4"}}
+{"type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}
+"#).unwrap();
+    let args = [
+        "ingest",
+        "inspect",
+        "codex",
+        "--file",
+        "session.jsonl",
+        "--harness",
+        t3,
+    ];
+    let host = json_at(&root, &args);
+    assert!(host["identity"]["runtime_id"].is_null());
+    let report = json_at(&root, &[&args[..], &["--runtime", "openai/codex"]].concat());
+    assert_eq!(report["identity"]["source"], "codex_desktop_jsonl");
+    assert_eq!(report["identity"]["runtime_version"], "0.151.2");
+    assert_eq!(report["identity"]["harness_id"], t3);
+    assert!(report["identity"]["harness_version"].is_null());
+    assert_eq!(report["request_coverage"]["observed_request_count"], 1);
+    assert!(report["request_coverage"]["exact_request_count"].is_null());
+    assert!(!report.to_string().contains("hidden-session"));
+
+    fs::write(root.join("step.jsonl"), r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":10,"output_tokens":2}
+"#).unwrap();
+    let ag = json_at(
+        &root,
+        &[
+            "ingest",
+            "inspect",
+            "antigravity",
+            "--file",
+            "step.jsonl",
+            "--source-anchor",
+            "private-session",
+            "--harness",
+            t3,
+            "--runtime",
+            "google/antigravity",
+            "--from-step",
+            "1",
+            "--to-step",
+            "1",
+        ],
+    );
+    assert_eq!(ag["identity"]["source"], "antigravity_transcript");
+    assert!(ag["identity"]["runtime_version"].is_null());
+    assert_eq!(ag["request_coverage"]["observed_request_count"], 1);
+
+    let reject = |extra: &[&str]| {
+        let out = run_art(
+            &root,
+            &root.join("config.json"),
+            &[&["--json"][..], &args, extra].concat(),
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("source_mismatch"));
+    };
+    reject(&["--runtime", "google/antigravity"]);
+    fs::write(
+        root.join("session.jsonl"),
+        r#"{"type":"thread.started","thread_id":"th_main"}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}
+"#,
+    )
+    .unwrap();
+    reject(&["--runtime", "openai/codex", "--execution-id", "one"]);
+    let direct = json_at(
+        &root,
+        &[
+            "ingest",
+            "inspect",
+            "codex",
+            "--file",
+            "session.jsonl",
+            "--harness",
+            "openai/codex/cli",
+            "--runtime",
+            "openai/codex",
+            "--execution-id",
+            "one",
+        ],
+    );
+    assert_eq!(direct["request_coverage"]["observed_request_count"], 0);
+    assert_eq!(direct["request_coverage"]["request_count_known"], false);
+}
+
 const MCODE: &[&str] = &["ingest", "inspect", "mcode", "--file", "messages.jsonl"];
 
 fn message(at: i64, name: Option<&str>) -> String {

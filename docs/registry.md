@@ -1,6 +1,6 @@
-# Harness and Model Registries
+# Harness, Runtime and Model Registries
 
-ART carries two registries of canonical IDs, one of harnesses and one of
+ART carries separate registries for harnesses, execution runtimes and
 models, and a list of public reference prices for the models. They are the one
 source of this data for `art` and for every project that checks IDs, such as
 LaneFlow's `Harness` / `Model` commit trailers. No consumer keeps a registry or
@@ -16,6 +16,7 @@ The data belongs to the `agent-run-registry` crate of this repository:
 | File in `registry/data/` | Content |
 | --- | --- |
 | `harness-registry.json` | [Harness IDs](#2-harness-registry) and hints |
+| `runtime-registry.json` | [Execution engine IDs](#25-runtime-ids) and hints |
 | `model-registry.json` | [Model IDs](#3-model-registry) and aliases |
 | `pricelist.json` | [Public reference prices](#4-public-reference-pricelist-pricelistjson) |
 
@@ -29,23 +30,26 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | --- | --- | --- |
 | `art run start --harness`, `art run restore --harness` | Declared | Rejected before any write unless the harness registry holds the exact ID. |
 | `harness_id` of a Run's `run_started` record | Declared at `run start` | `art validate` fails a Run that names an unregistered harness (`unregistered_harness`). |
+| `art run start --runtime` and `root_runtime_declared` | Declared for the root agent | Both start and validation require an exact runtime ID. |
 | Model name in a request record (`raw_model_id`) | Observed: what the upstream log wrote | Never rejected. Reports name the model by the registry (architecture section 3.4) and list `unregistered_models`; `art report doctor` lists them as models to register. |
 | A consumer's own value, such as a commit trailer | Declared | Strict lookup: the exact ID, or an error with candidates. Whether to reject is the consumer's decision. |
 
 A strict lookup reports candidates from case-insensitive matches of
-registered IDs, from hints (harnesses) and from aliases and model names
+registered IDs, from hints (harnesses and runtimes) and from aliases and model names
 without their lab (models). It lists every candidate and never picks one.
 
 ### Query the embedded registries
 
 ```sh
 art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
+art --json registry lookup --runtime Codex
+art --json registry check --harness t3tools/t3code/desktop --runtime openai/codex
 art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
 ```
 
 `lookup` finds candidates, here from a harness hint and a model short name.
 `check` accepts only exact IDs. Verify the actual session before you use a
-candidate. Both commands accept either option alone, and neither needs a
+candidate. Each command accepts the three options separately or together and needs no
 worktree, ART configuration, a data repository or a network connection. Compare
 `registry_version` with the release that the consuming project pins.
 
@@ -147,6 +151,20 @@ prove which session, model or tool was actually used.
    registered. Removing any other ID also removes or revises the hints that
    name it, and the pull request states the effect on consumers; an ID is
    never silently mapped to another product or surface.
+
+### 2.5 Runtime IDs
+
+An execution engine uses `publisher/product`, with the same slug, hint,
+display name and dated HTTPS source rules as a harness. Check its own
+registry. A model vendor, a file format or a harness ID alone gives no
+evidence of which runtime executed a request. The first entries are
+`openai/codex` and `google/antigravity`. Adding a source combination requires
+a separate reader and capability check.
+
+For T3 Code Desktop use `t3tools/t3code/desktop` only after verifying the
+actual surface. The hints `T3 Code` and `T3 Code Desktop` require confirmation.
+No web surface is registered for this product. Commit trailers keep their
+existing meaning and spelling.
 
 ## 3. Model Registry
 
@@ -267,7 +285,7 @@ Loading a registry fails, and so does every check that needs it, when:
 - the file is malformed, has unknown fields or registers nothing;
 - an ID is malformed or duplicated, including a case variant, or a harness
   names an unknown surface;
-- a harness has no display name or source, or a source has an invalid URL or
+- a harness or runtime has no display name or source, or a source has an invalid URL or
   date;
 - a local model registration has no source;
 - a hint or an alias is malformed, duplicated, collides with a registered ID

@@ -420,6 +420,24 @@ impl<'r> RunTxn<'r> {
 
         let (to_write, skipped) = replay(open, events)?;
 
+        // The root declaration belongs to the creation transaction.
+        // Replaying it later is harmless. A new declaration cannot be
+        // backdated into a Run that was already committed.
+        if open.existed
+            && to_write.iter().any(|event| {
+                matches!(
+                    event.payload,
+                    EventPayload::ExecutionEvidence {
+                        fact: crate::schema::ExecutionFact::RootRuntimeDeclared(_)
+                    }
+                )
+            })
+        {
+            return Err(WriteError::Validation(
+                "根主体声明须随 Run 起点提交 (late_root_declaration)".into(),
+            ));
+        }
+
         for event in &to_write {
             // The records that share an anchor are of one source, in every
             // Run file of the data repository.

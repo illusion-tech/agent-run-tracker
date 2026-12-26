@@ -54,6 +54,7 @@ pub struct Group {
 
 #[derive(Debug, Serialize, Default)]
 pub struct Slice {
+    pub request_coverage: crate::request_coverage::RequestCounts,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub warnings: BTreeSet<&'static str>,
     pub runs: usize,

@@ -1,0 +1,38 @@
+{
+  "entries": [
+    {
+      "id": "google/antigravity",
+      "display_name": "Antigravity",
+      "sources": [
+        {
+          "url": "https://antigravity.google/docs/getting-started",
+          "checked_at": "2026-12-27"
+        }
+      ]
+    },
+    {
+      "id": "openai/codex",
+      "display_name": "Codex",
+      "sources": [
+        {
+          "url": "https://developers.openai.com/codex/app-server/",
+          "checked_at": "2026-12-27"
+        }
+      ]
+    }
+  ],
+  "hints": [
+    {
+      "input": "Antigravity",
+      "candidates": [
+        "google/antigravity"
+      ]
+    },
+    {
+      "input": "Codex",
+      "candidates": [
+        "openai/codex"
+      ]
+    }
+  ]
+}

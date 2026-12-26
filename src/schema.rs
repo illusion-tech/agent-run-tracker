@@ -517,6 +517,49 @@ pub struct CounterStreamKey {
     pub counter_start_time: String,
 }
 
+/// An engine declaration for the root only. Neither descendants nor
+/// measurements inherit this declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootRuntime {
+    pub runtime_id: String,
+    pub runtime_version: Option<String>,
+}
+
+/// Immutable facts that do not contribute usage. The variant fixes the
+/// subject and evidence basis so neither is free text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExecutionFact {
+    RootRuntimeDeclared(RootRuntime),
+}
+
+impl ExecutionFact {
+    /// Bind the canonical fact to its owning Run and the time it was recorded.
+    pub fn event(self, run_id: &str, recorded_at_ms: i64) -> EventEnvelope {
+        use crate::identity::{ArtCliEvent, RecordKey};
+        EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: RecordKey::ArtCli {
+                run: run_id.to_owned(),
+                event: ArtCliEvent::ExecutionEvidence {
+                    digest: self.digest(run_id),
+                },
+            }
+            .encode(),
+            native_event_id: None,
+            run_id: run_id.to_owned(),
+            recorded_at_ms: Some(recorded_at_ms),
+            payload: EventPayload::ExecutionEvidence { fact: self },
+        }
+    }
+
+    pub fn digest(&self, run_id: &str) -> String {
+        let body = serde_json::to_string(self).expect("execution facts contain only JSON fields");
+        public_digest("ctx_", b"art-execution-evidence-v1", run_id, &body)
+    }
+}
+
 /// JSONL 中单行不可变事件信封。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
@@ -765,7 +808,12 @@ pub enum EventPayload {
     /// A work item that the Run works on. A Run links each of its work items
     /// once, declared at the start or added before its end, and never
     /// removes one.
-    TaskLinked { task_id: String },
+    TaskLinked {
+        task_id: String,
+    },
+    ExecutionEvidence {
+        fact: ExecutionFact,
+    },
     CommitLinked {
         original_oid: String,
         #[serde(default)]
@@ -792,7 +840,9 @@ impl EventPayload {
             | Self::CopilotFieldEvidence { provenance, .. }
             | Self::TranscriptCoverage { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
-            Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
+            Self::TaskLinked { .. }
+            | Self::CommitLinked { .. }
+            | Self::ExecutionEvidence { .. } => None,
         }
     }
 }
@@ -811,7 +861,9 @@ impl EventPayload {
             | Self::CopilotFieldEvidence { provenance, .. }
             | Self::TranscriptCoverage { provenance, .. }
             | Self::ToolCallCompleted { provenance, .. } => Some(provenance),
-            Self::TaskLinked { .. } | Self::CommitLinked { .. } => None,
+            Self::TaskLinked { .. }
+            | Self::CommitLinked { .. }
+            | Self::ExecutionEvidence { .. } => None,
         }
     }
 }

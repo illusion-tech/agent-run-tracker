@@ -412,6 +412,7 @@ fn recorded_lifecycle(
     let end_key = cli_key(ArtCliEvent::RunEnded);
     let path = txn.path();
     let mut start = None;
+    let mut declared_root_runtime = None;
     let mut end = None;
     for (idx, line) in txn.contents().lines().enumerate() {
         if line.trim().is_empty() {
@@ -461,6 +462,13 @@ fn recorded_lifecycle(
                 start = Some(started_at_ms);
             }
             _ if start.is_none() => return Err(invalid("首条事件必须是 run_started")),
+            EventPayload::ExecutionEvidence {
+                fact: agent_run_tracker::schema::ExecutionFact::RootRuntimeDeclared(root),
+            } => {
+                if declared_root_runtime.replace(root).is_some() {
+                    return Err(invalid("根主体的引擎声明重复"));
+                }
+            }
             EventPayload::RunEnded {
                 status,
                 ended_at_ms,
@@ -489,5 +497,10 @@ fn recorded_lifecycle(
     }
     let start =
         start.ok_or_else(|| CliError::Validation(format!("{id} 缺少 run_started，保留指针")))?;
+    if active.is_some_and(|a| a.declared_root_runtime != declared_root_runtime) {
+        return Err(CliError::Validation(format!(
+            "{id} 根主体的引擎声明与活动指针不符，保留指针"
+        )));
+    }
     Ok((start, end))
 }

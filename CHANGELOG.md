@@ -5,6 +5,23 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+### Highlights
+
+- **Hosted engines and request coverage** (#188). Look up T3 Code Desktop
+  separately from Codex and Antigravity, declare the root agent's engine at
+  Run start, and preview an authorized native file against that combination.
+  T3 file support is read-only in this increment. Task reports and previews
+  distinguish observed requests from an independently established total.
+
+### Upgrading
+
+- Upgrade readers, validation and the data repository pin before publishing
+  T3 Runs or the new v3 `execution_evidence` records. Rebuild the local
+  projection with `art sync rebuild`. Existing Run files and links stay as
+  written. Older Runs have no declared root runtime.
+
 ## 0.11.0
 
 ### Highlights

@@ -246,8 +246,9 @@ Use `--db` only for a disposable cache.
 <a id="registry"></a>
 ### Registry discovery and checks
 
-`art registry lookup` and `art registry check` accept `--harness <VALUE>`,
-`--model <VALUE>` or both. They use the [bundled registries](registry.md), read
+`art registry lookup` and `art registry check` accept any combination of
+`--harness <VALUE>`, `--runtime <VALUE>` and `--model <VALUE>` with at least
+one input. They use the [bundled registries](registry.md), read
 no local settings and write no data. With `--json` the result holds
 `registry_version` and the requested fields only. Each field reports `input`,
 `valid` (whether the input is an exact ID) and `candidates`.
@@ -257,8 +258,8 @@ no local settings and write no data. With `--json` the result holds
   `unknown`. An exact lookup includes the ID. A fragment search ignores ASCII
   case, returns up to ten IDs and adds `refine` when more match.
 - **Check** reports strict corrections only and writes its success to stdout.
-  If either value fails, the JSON error on stderr holds the results of both
-  fields. Invalid declarations and usage errors exit with code `2`; a registry
+  If any value fails, the JSON error on stderr holds the results of all
+  requested fields. Invalid declarations and usage errors exit with code `2`; a registry
   that cannot be loaded exits with code `1`.
 - **Adapters.** For a harness lookup, `harness.adapters` maps each returned ID
   to a sorted list of unique adapter names. With `--harness Codex`,
@@ -287,7 +288,8 @@ An invalid date or an unknown model exits with code `2`.
 `art run start` writes the active Run of a worktree to
 `<git-dir>/art/active-run.json`. The pointer stores `run_id`, `role`,
 `harness_id`, `harness_version`, `started_at_ms`, `year_month`, `repo` and
-`data_repo`. The work items of the Run are records of its file, not of the
+`data_repo`. A root declaration adds `declared_root_runtime` to the pointer
+and start receipt. The work items of the Run are records of its file, not of the
 pointer.
 
 - **Data repository.** Start creates the directory if needed, resolves links
@@ -693,11 +695,19 @@ replaces an executable.
 
 ```text
 art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>]
+              [--runtime <ID> [--runtime-version <VER>]]
               [--task <TASK_ID>]... [--parent <RUN_ID>] [--year-month <YYYY-MM>]
 ```
 
 - The roles are `implementation`, `review`, `research`, `verification` and
   `triage`.
+- `--runtime` declares an exact registered engine for the root agent only.
+  `--runtime-version` accepts three decimal components of one to six digits
+  each. Omit an unknown version. A declaration adds a digest-bound
+  `execution_evidence` record in the start transaction. `run status`,
+  `run list` and Run rows in reports expose `declared_root_runtime` when
+  present. A declared runtime neither grants access to a file nor identifies
+  the engine of a child agent.
 - The Git worktree must be idle. Start records `run_started`, with the current
   `HEAD` as `base_oid` when available, and one `task_linked` record for each
   distinct `--task`. Link work items that you do not know yet later with
@@ -1037,6 +1047,7 @@ item.
 
 ```sh
 art --json ingest capabilities --harness minimax/minimax-code/desktop
+art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex
 ```
 
 `capabilities` states which sources ART can read for a harness. Give the exact
@@ -1050,13 +1061,19 @@ configuration, repository, installed harness, credentials or log. It reports
 | Registered, without a matching source | Exit code `0`, `supported: false` and empty `sources` |
 | Registry cannot be loaded | Exit code `1` |
 
+The optional `--runtime` narrows the result to one registered engine. Unknown
+engines exit with code 2. A registered pair without a reader succeeds with
+empty `sources`. A source's `runtime_id` describes a supported combination.
+`version_target` names the field that receives the native version when
+available. Both fields can be null.
+
 Each entry of `sources` describes one source:
 
 - It names the adapter, the source format, the flags in `required_args` and the
   inclusive range selectors in `ranges`. An empty `ranges` means that the
   format has no range selector.
 - `guidance` states conditional requirements, such as a session anchor.
-- `version_source` names an evidence field for the harness version when there
+- `version_source` names an evidence field for the indicated version when there
   is one. You can omit an unknown version at Run start; preview the same range
   with `art ingest inspect <adapter>` and check the indicated `pending_fields`.
 - `locate.supported` tells whether ART can locate a session of the source. If
@@ -1156,6 +1173,24 @@ options.
 `<adapter>` is the name of the import command. It checks the parsed events for
 redaction violations and appends nothing. Use the same range and finalization
 options for preview and import.
+
+**Explicit host context.** With `--file`, pass `--harness` and optionally
+`--runtime` to check the selected adapter and the actual detected format
+against capabilities. The resulting `identity.harness_id` and
+`identity.runtime_id` report declarations only. Without an engine declaration,
+the runtime ID stays null. The separate `--located-stdin` handoff still
+requires its original harness, sessions root and anchor.
+
+```sh
+art --json ingest inspect codex --file "$log" --harness t3tools/t3code/desktop --runtime openai/codex --from-ordinal 10 --to-ordinal 30
+art --json ingest inspect antigravity --file "$transcript" --harness t3tools/t3code/desktop --runtime google/antigravity --source-anchor "$session" --from-step 3 --to-step 7
+```
+
+These two T3 combinations are `inspect_only`. Neither grants directory
+discovery or a native measurement write. An import into a T3 Run without
+verified selection and attribution fails with `unverified_host_selection`.
+T3 accepts the Codex App Server session format and the Antigravity
+transcript. An `exec --json` stream belongs to the direct Codex CLI path.
 
 **Codex.** Both Codex sources report the `source` they identified. A nonempty
 log that is unrecognized or mixed exits with code `2`. A recognized log with no
@@ -1329,7 +1364,10 @@ file, source options and bounds for an authorized import.
   `request_count_known: false` and `turn_usage_records`, the same count as the
   report. The `turn_usage_records` of the rows and
   `identity.unattributed_turn_usage_records` add up to it.
-- **Harness version.** `identity.harness_version` is an observed engine version
+- **Versions.** For T3 the source's engine version goes to
+  `identity.runtime_version` with `runtime_version_reason` on failure.
+  `identity.harness_version` stays null. For direct entry points,
+  `identity.harness_version` is an observed engine version
   of three numeric parts. When it is null, `version_reason` is `missing` (no
   evidence), `conflict` (different versions), `invalid` (unsafe or unsupported
   text) or `redaction` (a public-event check failed). A redaction failure also
@@ -1841,9 +1879,15 @@ Run.
   and `shared`.
 - Unknown token totals are `null` in JSON and `unknown` in text.
 - Keep request records, turn records, cumulative snapshots and Run summaries
-  apart. `turn_usage_records` counts the usage of one model in one turn. Check
-  `request_count_known` and `request_latency_known` before you use counts or
-  latencies.
+  apart. `turn_usage_records` counts the usage of one model in one turn.
+  `single_model_requests` and the top-level `request_count_known` retain their
+  previous record-based meaning. Use `request_coverage` for distinct requests
+  in task and breakdown totals, individual Run details, comparison slices,
+  repository summary and doctor reports, and Codex, Antigravity or explicitly
+  contextualized previews. Its `observed_request_count` counts
+  identified members. `exact_request_count` stays null without independent
+  coverage evidence and its nested `request_count_known` is true only for a
+  non-null exact count. See [membership gaps](architecture.md#37-request-membership).
 - The API time of a Run is an aggregate in milliseconds. Tool attempts, logical
   calls, cumulative time and active union time have distinct fields.
 

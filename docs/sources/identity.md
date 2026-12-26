@@ -4,6 +4,12 @@ This page states how each source fills the identity model of [architecture
 section 6](../architecture.md#6-identity-and-write-model-schema-v3). The
 [index of sources](../adapters.md#sources) states how each one selects a Run.
 
+The execution surface and runtime declaration have independent identities.
+The [root declaration](../architecture.md#root-runtime-declarations) is a
+Run-local fact. It does not change any source anchor, record key or counter
+in this table. Previewing the same native file under a host grants no new
+ownership claim.
+
 | Source | Source anchor | Record identity | Counter identity |
 | --- | --- | --- | --- |
 | `codex_cli_jsonl` | `thread.started.thread_id` | `turn.completed` and items by `--execution-id` and logical record ordinal | Anchor; start `"0"` |

@@ -112,6 +112,16 @@ impl Text {
                 format!("shared={} task_ids={}", r.shared, r.task_ids.join(",")),
             );
         }
+        if let Some(root) = &r.declared_root_runtime {
+            let value = format!(
+                "{} {}",
+                root.runtime_id,
+                root.runtime_version
+                    .as_deref()
+                    .unwrap_or(&self.lang.text("unknown"))
+            );
+            self.row("  Declared runtime", value);
+        }
         self.scoped_tokens("direct", &detail.direct);
         if let Some(tree) = &detail.tree_records {
             self.scoped_tokens("tree_records", tree);

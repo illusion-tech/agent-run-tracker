@@ -233,11 +233,11 @@ impl Text {
     }
 
     fn activity(&mut self, s: &TaskSummary) {
-        let count = if s.request_count_known {
-            self.number(s.single_model_requests)
-        } else {
-            self.paint(WARN, self.unknown())
-        };
+        let members = &s.request_coverage;
+        let count = members
+            .exact_request_count
+            .map(|n| self.number(n))
+            .unwrap_or_else(|| self.paint(WARN, self.unknown()));
         let latency = if s.request_latency_known {
             "known"
         } else {
@@ -258,14 +258,20 @@ impl Text {
                     self.lang,
                     "request-total",
                     count = count,
+                    observed = self.number(members.observed_request_count),
                     latency = self.lang.text(latency)
                 ),
             );
         } else {
-            self.row(
-                "Requests",
-                format!("count={count} per_request_latency={latency}"),
-            );
+            let legacy = if s.request_count_known {
+                self.number(s.single_model_requests)
+            } else {
+                self.unknown()
+            };
+            self.row("Requests", format!(
+                "count={legacy} per_request_latency={latency} observed_request_count={} exact_request_count={count}",
+                members.observed_request_count
+            ));
         }
         if s.total_runs != 0 {
             let single = self.number(s.single_model_requests);

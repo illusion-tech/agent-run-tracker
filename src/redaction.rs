@@ -301,6 +301,20 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         Some("desktop_usage") => DESKTOP_USAGE_KEYS,
         Some("tool_call_completed") => TOOL_CALL_COMPLETED_KEYS,
         Some("task_linked") => TASK_LINKED_KEYS,
+        Some("execution_evidence") => {
+            if obj.get("native_event_id").is_some_and(|v| !v.is_null()) {
+                violations.push("执行声明不得包含原生事件 ID".into());
+            }
+            if let Some(fact) = obj.get("fact") {
+                check_object_whitelist(
+                    fact,
+                    "fact",
+                    &["kind", "runtime_id", "runtime_version"],
+                    &mut violations,
+                );
+            }
+            &["fact"]
+        }
         Some("commit_linked") => COMMIT_LINKED_KEYS,
         Some("source_anchor_evidence") => SOURCE_ANCHOR_EVIDENCE_KEYS,
         Some("copilot_primary") => COPILOT_PRIMARY_KEYS,

@@ -1,6 +1,6 @@
-//! Canonical harness and model IDs of AI coding agent runs.
+//! Canonical harness, runtime and model IDs of AI coding agent runs.
 //!
-//! The two registries are the one source of these IDs for `art` and for
+//! The registries are the one source of these IDs for `art` and for
 //! every project that checks them. They are embedded in the build and read
 //! without network access. A declared ID must be registered exactly: a case
 //! variant, a display name, an alias or a hint is only a candidate, and a
@@ -22,11 +22,14 @@ pub use lookup::{Lookup, MatchKind};
 pub use pricelist::{PRICELIST_SCHEMA_VERSION, PriceEntry, PricelistLookup, PricelistRegistry};
 
 const HARNESS_JSON: &str = include_str!("../data/harness-registry.json");
+const RUNTIME_JSON: &str = include_str!("../data/runtime-registry.json");
 const MODEL_JSON: &str = include_str!("../data/model-registry.json");
 const PRICELIST_JSON: &str = include_str!("../data/pricelist.json");
 
 static HARNESSES: LazyLock<Result<HarnessRegistry, RegistryError>> =
     LazyLock::new(|| HarnessRegistry::parse(HARNESS_JSON));
+static RUNTIMES: LazyLock<Result<RuntimeRegistry, RegistryError>> =
+    LazyLock::new(|| RuntimeRegistry::parse(RUNTIME_JSON));
 static MODELS: LazyLock<Result<ModelRegistry, RegistryError>> =
     LazyLock::new(|| ModelRegistry::parse(MODEL_JSON));
 static PRICELIST: LazyLock<Result<PricelistRegistry, RegistryError>> =
@@ -35,6 +38,11 @@ static PRICELIST: LazyLock<Result<PricelistRegistry, RegistryError>> =
 /// The harness registry, or why it cannot be loaded.
 pub fn harnesses() -> Result<&'static HarnessRegistry, RegistryError> {
     HARNESSES.as_ref().map_err(Clone::clone)
+}
+
+/// Execution engines, independent of entry surface and model.
+pub fn runtimes() -> Result<&'static RuntimeRegistry, RegistryError> {
+    RUNTIMES.as_ref().map_err(Clone::clone)
 }
 
 /// The model registry, or why it cannot be loaded.
@@ -56,13 +64,6 @@ pub struct RegistryError {
 }
 
 impl RegistryError {
-    fn harness(message: impl Into<String>) -> Self {
-        Self {
-            registry: "harness",
-            message: message.into(),
-        }
-    }
-
     fn model(message: impl Into<String>) -> Self {
         Self {
             registry: "model",
@@ -156,13 +157,22 @@ pub const SURFACES: &[&str] = &["cli", "web", "desktop", "ide-extension", "ide"]
 
 impl HarnessRegistry {
     fn parse(json: &str) -> Result<Self, RegistryError> {
-        let file: HarnessFile = serde_json::from_str(json)
-            .map_err(|err| RegistryError::harness(format!("cannot parse: {err}")))?;
+        Self::parse_products(json, "harness", valid_harness_id)
+    }
+
+    fn parse_products(
+        json: &str,
+        registry: &'static str,
+        valid_id: fn(&str) -> bool,
+    ) -> Result<Self, RegistryError> {
+        let invalid = |message| RegistryError { registry, message };
+        let file: HarnessFile =
+            serde_json::from_str(json).map_err(|err| invalid(format!("cannot parse: {err}")))?;
         let mut ids = BTreeSet::new();
         for entry in &file.entries {
-            if !valid_harness_id(&entry.id) || !ids.insert(entry.id.as_str()) {
-                return Err(RegistryError::harness(format!(
-                    "harness ID `{}` is malformed or duplicated",
+            if !valid_id(&entry.id) || !ids.insert(entry.id.as_str()) {
+                return Err(invalid(format!(
+                    "{registry} ID `{}` is malformed or duplicated",
                     entry.id
                 )));
             }
@@ -170,14 +180,14 @@ impl HarnessRegistry {
                 || entry.sources.is_empty()
                 || !entry.sources.iter().all(valid_source)
             {
-                return Err(RegistryError::harness(format!(
-                    "harness `{}` needs a display name and HTTPS sources with YYYY-MM-DD dates",
+                return Err(invalid(format!(
+                    "{registry} `{}` needs a display name and HTTPS sources with YYYY-MM-DD dates",
                     entry.id
                 )));
             }
         }
         if ids.is_empty() {
-            return Err(RegistryError::harness("it registers no harness"));
+            return Err(invalid(format!("it registers no {registry}")));
         }
 
         let mut inputs = BTreeSet::new();
@@ -192,7 +202,7 @@ impl HarnessRegistry {
                     .iter()
                     .all(|id| ids.contains(id.as_str()) && candidates.insert(id))
             {
-                return Err(RegistryError::harness(format!(
+                return Err(invalid(format!(
                     "hint `{}` is malformed or conflicts",
                     hint.input
                 )));
@@ -398,6 +408,46 @@ fn register_model(ids: &mut BTreeSet<String>, id: String) -> Result<(), Registry
 
 fn clean_text(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
+/// An independent catalog of publisher/product IDs. The product metadata
+/// and hint rules are shared with harnesses, never the set of valid IDs.
+#[derive(Debug)]
+pub struct RuntimeRegistry(HarnessRegistry);
+
+impl RuntimeRegistry {
+    fn parse(json: &str) -> Result<Self, RegistryError> {
+        HarnessRegistry::parse_products(json, "runtime", |id| {
+            id.split_once('/')
+                .is_some_and(|(publisher, product)| valid_slug(publisher) && valid_slug(product))
+        })
+        .map(Self)
+    }
+
+    /// Check a declaration without rewriting it.
+    pub fn check(&self, value: &str) -> Result<(), Unregistered> {
+        self.0.check(value)
+    }
+
+    /// Suggest engine IDs for discovery only.
+    pub fn lookup(&self, input: &str) -> Lookup {
+        self.0.lookup(input)
+    }
+
+    /// Registered runtime IDs in canonical order.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.0.ids()
+    }
+
+    /// Whether this exact execution engine is registered.
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+
+    /// The display name of a registered runtime.
+    pub fn display_name(&self, id: &str) -> Option<&str> {
+        self.0.display_name(id)
+    }
 }
 
 fn valid_harness_id(id: &str) -> bool {

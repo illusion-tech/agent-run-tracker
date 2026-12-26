@@ -251,6 +251,12 @@ your tool before you import. To find the identifier for `--harness`:
 art registry lookup --harness "Codex"
 ```
 
+Development builds with `registry check --runtime` can also record a
+root engine declaration and preview a T3 Code Desktop session. Check
+[the host and source combination](docs/cli-design.md#log-ingestion-art-ingest)
+before reading a file. T3 import is pending and version 0.11.0 lacks this
+entry surface.
+
 ## Data and privacy
 
 - **Raw logs stay local.** ART writes only selected, redacted records to the data

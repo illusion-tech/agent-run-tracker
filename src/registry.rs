@@ -44,6 +44,8 @@ pub(super) struct Inputs {
     #[arg(long)]
     harness: Option<String>,
     #[arg(long)]
+    runtime: Option<String>,
+    #[arg(long)]
     model: Option<String>,
 }
 
@@ -161,6 +163,17 @@ pub(super) fn execute(command: Command, opts: &GlobalOpts) -> Result<(), CliErro
                 Field::check(input, registry.check(input))
             } else {
                 Field::lookup(input, registry.lookup(input)).with_adapters()
+            },
+        );
+    }
+    if let Some(input) = inputs.runtime.as_deref() {
+        let registry = agent_run_registry::runtimes().map_err(unavailable)?;
+        add(
+            "runtime",
+            if strict {
+                Field::check(input, registry.check(input))
+            } else {
+                Field::lookup(input, registry.lookup(input))
             },
         );
     }

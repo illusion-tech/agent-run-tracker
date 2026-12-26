@@ -49,6 +49,7 @@ struct Source {
     inspect_only: bool,
 }
 
+pub(super) use agent_run_tracker::identity::T3_DESKTOP as T3;
 const CLAUDE: &[&str] = &["anthropic/claude-code/cli", "anthropic/claude-code/desktop"];
 const STORE_ARGS: &[&str] = &["--file", "--source-anchor"];
 const SOURCES: &[Source] = &[
@@ -65,7 +66,7 @@ const SOURCES: &[Source] = &[
         inspect_only: false,
     },
     Source {
-        harnesses: &["openai/codex/desktop"],
+        harnesses: &["openai/codex/desktop", T3],
         adapter: CliAdapterKind::Codex.name(),
         source: CODEX_DESKTOP,
         format: "Codex Desktop session JSONL",
@@ -146,7 +147,7 @@ const SOURCES: &[Source] = &[
         inspect_only: false,
     },
     Source {
-        harnesses: &["google/antigravity/desktop"],
+        harnesses: &["google/antigravity/desktop", T3],
         adapter: CliAdapterKind::Antigravity.name(),
         source: ANTIGRAVITY,
         format: "Antigravity transcript JSONL",
@@ -215,6 +216,21 @@ const SOURCES: &[Source] = &[
     },
 ];
 
+impl Source {
+    // A capability is a supported combination, never proof about a Run.
+    fn runtime(&self) -> Option<&'static str> {
+        match self.source {
+            CODEX_CLI | CODEX_DESKTOP => Some("openai/codex"),
+            ANTIGRAVITY => Some("google/antigravity"),
+            _ => None,
+        }
+    }
+
+    fn accepts(&self, runtime: Option<&str>) -> bool {
+        runtime.is_none() || self.runtime() == runtime
+    }
+}
+
 fn sources_for(harness: &str) -> impl Iterator<Item = &'static Source> {
     SOURCES
         .iter()
@@ -260,7 +276,55 @@ pub(super) fn preview_format(
         .map(|s| (s.source, s.ranges.first().map(|r| r.unit)))
 }
 
-pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> {
+pub(super) fn check_runtime(id: &str, opts: &GlobalOpts) -> Result<(), CliError> {
+    let registry = agent_run_registry::runtimes().map_err(|e| CliError::Runtime(e.to_string()))?;
+    registry.check(id).map_err(|err| {
+        CliError::Validation(
+            opts.error_message(format!("{err} (unregistered_runtime)"), |lang| {
+                msg!(lang, "check-runtime", id = id)
+            }),
+        )
+    })
+}
+
+/// Validate a declared context before opening a file. For a multi-format
+/// reader (Codex), check the detected format again after parsing.
+pub(super) fn check_source(
+    harness: &str,
+    runtime: Option<&str>,
+    adapter: CliAdapterKind,
+    detected: Option<&str>,
+    opts: &GlobalOpts,
+) -> Result<(), CliError> {
+    let registry = agent_run_registry::harnesses().map_err(|e| CliError::Runtime(e.to_string()))?;
+    if let Err(err) = registry.check(harness) {
+        return Err(CliError::Validation(
+            opts.error_message(format!("{err} (unregistered_harness)"), |lang| {
+                msg!(lang, "check-harness", id = harness)
+            }),
+        ));
+    }
+    if let Some(runtime) = runtime {
+        check_runtime(runtime, opts)?;
+    }
+    if !sources_for(harness).any(|s| {
+        s.accepts(runtime)
+            && s.adapter == adapter.name()
+            && detected.is_none_or(|source| s.source == source)
+    }) {
+        return Err(CliError::Validation(opts.error_text(
+            "source-mismatch",
+            "入口、引擎与来源不匹配 (source_mismatch)",
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn execute(
+    harness: &str,
+    runtime: Option<&str>,
+    opts: &GlobalOpts,
+) -> Result<(), CliError> {
     let registry = agent_run_registry::harnesses().map_err(|e| CliError::Runtime(e.to_string()))?;
     let mut report = json!({
         "art_version": env!("CARGO_PKG_VERSION"),
@@ -287,13 +351,31 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
             report,
         ));
     }
-    let sources: Vec<_> = sources_for(harness).collect();
+    if let Some(runtime) = runtime {
+        check_runtime(runtime, opts)?;
+        report["runtime_id"] = json!(runtime);
+    }
+    let sources: Vec<_> = sources_for(harness)
+        .filter(|s| s.accepts(runtime))
+        .collect();
     let guidance = "按实际文件格式选来源，先用 art ingest inspect <adapter> 预览相同区间。活动日志不加 --finalize。版本未知可省略 --harness-version。";
     if opts.json {
         report["ok"] = json!(true);
         report["supported"] = json!(!sources.is_empty());
         report["sources"] = sources.iter().map(|s| {
             let mut value = json!(s);
+            value["runtime_id"] = json!(s.runtime());
+            value["version_target"] = json!(s.version_source.map(|_| {
+                if harness == T3 { "runtime_version" } else { "harness_version" }
+            }));
+            if harness == T3 {
+                value["inspect_only"] = json!(true);
+                value["integration"] = json!(match s.source {
+                    CODEX_DESKTOP => "app_server",
+                    ANTIGRAVITY => "acp",
+                    _ => unreachable!(),
+                });
+            }
             value["locate"] = match location(harness, s.source) {
                 Ok(Some(layout)) => json!({
                     "supported": true, "root": layout.root_hint(),
@@ -321,6 +403,12 @@ pub(super) fn execute(harness: &str, opts: &GlobalOpts) -> Result<(), CliError> 
             return Ok(());
         }
         for s in sources {
+            if let Some(engine) = s.runtime() {
+                lang.field("runtime", 0, engine);
+            }
+            if harness == T3 {
+                println!("{}", lang.text("host-preview"));
+            }
             println!(
                 "{} ({})  art ingest inspect {} {}",
                 s.source,
@@ -388,6 +476,9 @@ mod tests {
             }
             assert!(!s.harnesses.is_empty());
             assert!(s.harnesses.iter().all(|id| registry.contains(id)));
+            if let Some(id) = s.runtime() {
+                assert!(agent_run_registry::runtimes().unwrap().contains(id));
+            }
             for flag in s
                 .required_args
                 .iter()

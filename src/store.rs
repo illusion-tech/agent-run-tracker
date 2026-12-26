@@ -119,6 +119,9 @@ pub(crate) fn parse_pr_source(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RunListRow {
     pub run_id: String,
+    /// Root declaration only. This is not attribution of any measurements.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_root_runtime: Option<crate::schema::RootRuntime>,
     /// The work items the Run links, sorted by ID.
     pub task_ids: Vec<String>,
     /// Whether the Run links more than one work item: a report of one of
@@ -185,6 +188,8 @@ pub struct TaskSummary {
     pub observed_run_api_duration_ms: Option<u64>,
     /// 观测到的逐请求模型调用记录数（仅统计逐请求事件，不把整轮累计快照或运行级汇总算作单次请求）。
     pub single_model_requests: usize,
+    /// Distinct observed members and their independent completeness proof.
+    pub request_coverage: crate::request_coverage::RequestCounts,
     /// 运行级用量汇总记录数（如 Codex Desktop 的运行用量，不含逐请求证据）。
     pub run_level_usage_summaries: usize,
     /// 累计轮次快照数（`metric_mode = cumulative_snapshot`）。
@@ -214,6 +219,7 @@ pub struct TaskSummary {
 /// 全局汇总统计视图（`art report summary`）。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GlobalSummary {
+    pub request_coverage: crate::request_coverage::RequestCounts,
     pub total_tasks: usize,
     pub pr_rework: PrReworkSummary,
     pub total_runs: usize,
@@ -232,6 +238,7 @@ pub struct GlobalSummary {
 /// 缺口与未解析提交诊断视图（`art report doctor`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
+    pub request_coverage: crate::request_coverage::RequestCounts,
     /// Runs with a gap other than the lower bounds of
     /// [`lower_bound_only`].
     pub completeness_gaps: Vec<CompletenessGap>,
@@ -374,7 +381,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 29;
+const CACHE_SCHEMA_VERSION: u32 = 30;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -677,6 +684,8 @@ impl TelemetryDb {
                     role TEXT NOT NULL,
                     harness_id TEXT NOT NULL,
                     harness_version TEXT NOT NULL,
+                    root_runtime_id TEXT,
+                    root_runtime_version TEXT,
                     status TEXT,
                     started_at_ms INTEGER,
                     ended_at_ms INTEGER,
@@ -1699,6 +1708,28 @@ impl TelemetryDb {
                         ],
                     )
                     .map_err(|err| format!("写入 run_started 失败: {err}"))?;
+            }
+            EventPayload::ExecutionEvidence {
+                fact: crate::schema::ExecutionFact::RootRuntimeDeclared(root),
+            } => {
+                let updated = self
+                    .conn
+                    .execute(
+                        "UPDATE runs SET root_runtime_id = ?2, root_runtime_version = ?3
+                     WHERE run_id = ?1 AND root_runtime_id IS NULL AND started_at_ms = ?4",
+                        params![
+                            event.run_id,
+                            root.runtime_id,
+                            root.runtime_version,
+                            event.recorded_at_ms
+                        ],
+                    )
+                    .map_err(|err| format!("写入根主体的引擎声明失败: {err}"))?;
+                if updated != 1 {
+                    return Err(
+                        "根主体声明冲突或缺少相符的 Run 起点 (invalid_root_declaration)".into(),
+                    );
+                }
             }
             EventPayload::TaskLinked { task_id } => {
                 self.conn
@@ -3341,6 +3372,7 @@ impl TelemetryDb {
         }
 
         Ok(GlobalSummary {
+            request_coverage: self.repository_requests()?,
             total_tasks: total_tasks as usize,
             pr_rework: self.pr_rework_summary(None)?,
             total_runs: total_runs as usize,
@@ -3352,6 +3384,24 @@ impl TelemetryDb {
             model_effort_requests,
             unregistered_models: unregistered_models.into_iter().collect(),
         })
+    }
+
+    /// Visit member identities without loading or pricing usage for a
+    /// second time. Summaries and cumulative readings never name members.
+    fn repository_requests(&self) -> Result<crate::request_coverage::RequestCounts, String> {
+        let read = || -> rusqlite::Result<_> {
+            let mut members = crate::request_coverage::RequestCoverage::default();
+            let mut stmt = self.conn.prepare(
+                "SELECT request_id FROM requests WHERE metric_mode = 'delta'
+                 AND NOT (source = ?1 AND scope = 'run_self')",
+            )?;
+            let mut rows = stmt.query([DESKTOP_SOURCE])?;
+            while let Some(row) = rows.next()? {
+                members.observe_entity(&row.get::<_, String>(0)?);
+            }
+            Ok(members.resolve())
+        };
+        read().map_err(|err| format!("查询请求覆盖失败: {err}"))
     }
 
     /// 诊断采集缺口与未解析主干提交（`art report doctor`）。
@@ -3545,6 +3595,7 @@ impl TelemetryDb {
             .map(|pl| pl.pricelist_version().to_owned());
 
         Ok(DoctorReport {
+            request_coverage: self.repository_requests()?,
             completeness_gaps,
             lower_bound_runs,
             open_runs,
@@ -3613,6 +3664,7 @@ impl TelemetryDb {
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
         let mut unregistered_models: BTreeSet<String> = BTreeSet::new();
         let mut single_model_requests = 0usize;
+        let mut members = crate::request_coverage::RequestCoverage::default();
         let mut run_level_usage_summaries = 0usize;
         let mut cumulative_turn_snapshots = 0usize;
         let mut turn_usage_records = 0usize;
@@ -3631,6 +3683,7 @@ impl TelemetryDb {
                 RecordKind::Turn => turn_usage_records += 1,
                 RecordKind::Request => {
                     single_model_requests += 1;
+                    item.observe_request(&mut members);
                     observed_request_latency_count += usize::from(item.has_latency);
                 }
             }
@@ -3809,6 +3862,7 @@ impl TelemetryDb {
             run_api_duration_ms,
             observed_run_api_duration_ms,
             single_model_requests,
+            request_coverage: members.resolve(),
             run_level_usage_summaries,
             cumulative_turn_snapshots,
             turn_usage_records,

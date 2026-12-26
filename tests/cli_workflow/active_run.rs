@@ -163,6 +163,115 @@ fn start_refused(out: Output) -> String {
 }
 
 #[test]
+fn root_runtime_round_trips_without_turning_a_declaration_into_usage() {
+    let w = Workspace::new("root-runtime");
+    w.declare(&w.tree);
+    let task = work_item("one");
+    let start = |extra: &[&str]| {
+        w.run(
+            &w.tree,
+            &[
+                &[
+                    "start",
+                    "--harness",
+                    "t3tools/t3code/desktop",
+                    "--year-month",
+                    MONTH,
+                    "--task",
+                    &task,
+                ][..],
+                extra,
+            ]
+            .concat(),
+        )
+    };
+    for extra in [
+        &["--runtime", "Codex"][..],
+        &["--runtime-version", "1.2.3"],
+        &[
+            "--runtime",
+            "openai/codex",
+            "--runtime-version",
+            "1.2.3-private",
+        ],
+    ] {
+        let rejected = start(extra);
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert!(!w.pointer().exists());
+    }
+    let run = success(start(&[
+        "--runtime",
+        "openai/codex",
+        "--runtime-version",
+        "0.151.2",
+    ]));
+    let declared = serde_json::json!({"runtime_id":"openai/codex","runtime_version":"0.151.2"});
+    assert_eq!(run["declared_root_runtime"], declared);
+    let status = success(w.run(&w.tree, &["status"]));
+    assert_eq!(status["active"]["declared_root_runtime"], declared);
+    let file = w
+        .runs()
+        .join(format!("{}.jsonl", run["run_id"].as_str().unwrap()));
+    let original = fs::read_to_string(&file).unwrap();
+    let rows: Vec<Value> = original
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["event_type"], "run_started");
+    assert!(rows[0].get("runtime_id").is_none());
+    assert_eq!(rows[1]["event_type"], "execution_evidence");
+    assert_eq!(rows[1]["fact"]["kind"], "root_runtime_declared");
+    assert_eq!(rows[1]["fact"]["runtime_id"], "openai/codex");
+    let command = |args: &[&str]| {
+        w.command(&w.tree)
+            .args(["--repo", "demo", "--data-repo"])
+            .arg(&w.data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let rejected = command(&["ingest", "codex", "--file", "must-not-open.jsonl"]);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unverified_host_selection"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let ended = fs::read_to_string(&file).unwrap();
+    assert_eq!(success(command(&["validate"]))["events_checked"], 4);
+    for _ in 0..2 {
+        assert_eq!(success(command(&["sync", "rebuild"]))["events_ingested"], 4);
+        let task_report = success(command(&["report", "task", &task]));
+        assert_eq!(task_report["runs"][0]["declared_root_runtime"], declared);
+        assert_eq!(task_report["request_coverage"]["observed_request_count"], 0);
+        assert_eq!(
+            task_report["request_coverage"]["gaps"],
+            serde_json::json!(["missing_manifest"])
+        );
+        assert_eq!(
+            task_report["request_coverage"]["request_count_known"],
+            false
+        );
+        assert!(task_report["total_tokens"].is_null());
+    }
+    // Even a second valid ID cannot replace the original digest-bound declaration.
+    for corrupt in [
+        ended.replace("openai/codex", "google/antigravity"),
+        ended.replace("0.151.2", "0.151.2-local"),
+        ended.replace("\"fact\":{", "\"fact\":{\"prompt\":\"not public\","),
+    ] {
+        assert_ne!(corrupt, ended);
+        fs::write(&file, corrupt).unwrap();
+        let bad = command(&["validate"]);
+        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    }
+    fs::write(&file, ended).unwrap();
+    let only_host = success(start(&[]));
+    assert!(only_host.get("declared_root_runtime").is_none());
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    success(command(&["validate"]));
+}
+
+#[test]
 fn invalid_months_are_rejected_before_creating_or_changing_a_run() {
     let w = Workspace::new("invalid-month");
     let rejected = |out: Output| {

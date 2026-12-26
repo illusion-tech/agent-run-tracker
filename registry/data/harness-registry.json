@@ -269,6 +269,20 @@
       ]
     },
     {
+      "id": "t3tools/t3code/desktop",
+      "display_name": "T3 Code Desktop",
+      "sources": [
+        {
+          "url": "https://t3.codes/download",
+          "checked_at": "2026-12-27"
+        },
+        {
+          "url": "https://github.com/pingdotgg/t3code/blob/d79492653acde68d23e3949cd38c5c22fe6ec84d/LICENSE",
+          "checked_at": "2026-12-27"
+        }
+      ]
+    },
+    {
       "id": "tencent/workbuddy/desktop",
       "display_name": "WorkBuddy Desktop",
       "sources": [
@@ -555,6 +569,18 @@
       "input": "OpenCode Web",
       "candidates": [
         "anomalyco/opencode/web"
+      ]
+    },
+    {
+      "input": "T3 Code",
+      "candidates": [
+        "t3tools/t3code/desktop"
+      ]
+    },
+    {
+      "input": "T3 Code Desktop",
+      "candidates": [
+        "t3tools/t3code/desktop"
       ]
     },
     {

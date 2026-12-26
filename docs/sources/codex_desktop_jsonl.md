@@ -66,6 +66,13 @@ ordinals describe the entire log. The ordinals under `range` describe the
 complete lines inside the selection, context included. Usage summaries add no
 requests to `identity.observed_models`.
 
+For an authorized T3 Code Desktop session, use an explicit file and
+`--harness t3tools/t3code/desktop --runtime openai/codex` in the preview.
+The native `cli_version` identifies the runtime only. A T3 thread ID cannot
+replace a native anchor. Confirm authorization for the prefix and any
+out-of-range results the reader needs. No T3 directory lookup or unbound
+import is supported. The direct CLI format is a different source.
+
 ### Pending tools and the last line
 
 - A call with a join key is pending until its output states a structured

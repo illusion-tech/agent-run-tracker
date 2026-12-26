@@ -29,6 +29,20 @@ published, and refusing would only leave finished records on the local disk.
 Moving the pin to a new release is a change to the data repository, reviewed like
 any other.
 
+## Hosted execution declarations
+
+Version 0.11.0 cannot validate T3 Code Desktop or read the new
+`execution_evidence` event. Upgrade readers and validators, then move the
+data repository pin before publishing either change. Rebuild the local
+projection for layout 30. Existing v3 events, their identities and v1 link
+bindings require no migration. A Run without an explicit root declaration
+keeps that field absent. Its models and file formats cannot establish the
+missing declaration.
+
+The independent request counts in reports are read-time projections.
+Older records can establish observed members even when no independent
+manifest exists. Keep the exact count unknown in that case.
+
 ## Harness formats are read at their named generations
 
 An adapter reads the engine range that its source page names. It refuses anything

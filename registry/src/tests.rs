@@ -4,6 +4,32 @@ fn candidates(result: Result<(), Unregistered>) -> Vec<String> {
     result.expect_err("unregistered").candidates
 }
 
+#[test]
+fn surfaces_and_runtimes_have_independent_catalogs() {
+    let hosts = harnesses().unwrap();
+    let engines = runtimes().unwrap();
+    let t3 = "t3tools/t3code/desktop";
+    assert_eq!(hosts.display_name(t3), Some("T3 Code Desktop"));
+    assert_eq!(candidates(hosts.check("T3 Code")), [t3]);
+    assert!(!hosts.contains("t3tools/t3code/web"));
+    assert_eq!(
+        engines.ids().collect::<Vec<_>>(),
+        ["google/antigravity", "openai/codex"]
+    );
+    assert_eq!(candidates(engines.check("Codex")), ["openai/codex"]);
+    assert_eq!(engines.lookup("OPENAI/CODEX").kind, MatchKind::CaseVariant);
+    assert!(!engines.contains("openai/codex/cli"));
+    assert!(!hosts.contains("openai/codex"));
+    for invalid in [
+        "openai/codex/cli",
+        "openai",
+        "unknown/model",
+        "OpenAI/codex",
+    ] {
+        assert!(RuntimeRegistry::parse(&RUNTIME_JSON.replace("openai/codex", invalid)).is_err());
+    }
+}
+
 mod harness {
     use super::*;
 

@@ -188,6 +188,71 @@ fn runtime_error(out: Output) -> String {
 }
 
 #[test]
+fn root_declarations_are_atomic_and_immutable_across_a_git_baseline() {
+    use super::support::{append, linked, reading, started, task};
+    use agent_run_tracker::schema::{EventPayload, ExecutionFact, RootRuntime};
+    let declaration = |run: &str, runtime: &str| {
+        ExecutionFact::RootRuntimeDeclared(RootRuntime {
+            runtime_id: runtime.into(),
+            runtime_version: None,
+        })
+        .event(run, 1)
+    };
+
+    for format in FORMATS {
+        let root = repo("root-runtime", format);
+        let month = "2026-12";
+        let host_only = [started(SHORT), linked(SHORT, &task(1))];
+        append(&root, "demo", SHORT, &host_only).unwrap();
+        let base = commit(&root, "host only");
+        let err = append(&root, "demo", SHORT, &[declaration(SHORT, "openai/codex")]).unwrap_err();
+        assert!(err.contains("late_root_declaration"), "{err}");
+        let existing = run_path(&root, month, SHORT);
+        let host_bytes = fs::read_to_string(&existing).unwrap();
+        let late = serde_json::to_string(&declaration(SHORT, "openai/codex")).unwrap();
+        fs::write(&existing, format!("{host_bytes}{late}\n")).unwrap();
+        fails(
+            validate(&root, &["--base", &base]),
+            &[(SHORT, "late_root_declaration")],
+        );
+        fs::write(&existing, host_bytes).unwrap();
+        let mut start = started(RUN);
+        if let EventPayload::RunStarted { harness_id, .. } = &mut start.payload {
+            *harness_id = "t3tools/t3code/desktop".into();
+        }
+        let records = [
+            start,
+            declaration(RUN, "openai/codex"),
+            linked(RUN, &task(2)),
+        ];
+        assert_eq!(append(&root, "demo", RUN, &records).unwrap().written, 3);
+        let replay = append(&root, "demo", RUN, &records).unwrap();
+        assert_eq!((replay.written, replay.skipped_duplicates), (0, 3));
+        passes(validate(&root, &["--base", &base]), &base);
+        let pinned = commit(&root, "record root declaration");
+        let path = run_path(&root, month, RUN);
+        let original = fs::read_to_string(&path).unwrap();
+        let unbound = [linked(RUN, &task(3)), reading(RUN, "one", 5, 100, 10)];
+        let err = append(&root, "demo", RUN, &unbound).unwrap_err();
+        assert!(err.contains("unverified_host_selection"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        // A self-consistent replacement still rewrites an immutable fact.
+        let replaced = original.replace(
+            &serde_json::to_string(&records[1]).unwrap(),
+            &serde_json::to_string(&declaration(RUN, "google/antigravity")).unwrap(),
+        );
+        assert_ne!(replaced, original);
+        fs::write(&path, replaced).unwrap();
+        assert!(validate(&root, &[]).status.success());
+        fails(
+            validate(&root, &["--base", &pinned]),
+            &[(RUN, "run_record_rewritten")],
+        );
+    }
+}
+
+#[test]
 fn appends_new_files_and_record_updates_pass() {
     for format in FORMATS {
         let root = repo("pass", format);

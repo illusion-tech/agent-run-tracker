@@ -35,8 +35,8 @@ pub(super) struct Query {
 pub(super) struct Stdin {
     #[arg(long, requires_all = ["harness", "sessions_root", "source_anchor"])]
     pub(super) located_stdin: bool,
-    #[arg(long, requires = "located_stdin")]
-    harness: Option<String>,
+    #[arg(long)]
+    pub(super) harness: Option<String>,
     #[arg(long, requires = "located_stdin")]
     sessions_root: Option<PathBuf>,
 }
