@@ -18,6 +18,7 @@ runtime-version = runtime version
 host-preview = Specify an authorized native file. To import bounded requests, preview with --harness t3tools/t3code/desktop, --run, --runtime and --evidence-file, then supply --expect-selection.
 selection = selection
 host-written = records written
+host-live-polls = nonterminal polls
 host-unknown-tools = unknown results
 host-conflicting-tools = conflicting results
 host-observation = observation

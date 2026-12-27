@@ -17,6 +17,7 @@ use crate::schema::{
 use super::totals::{INCOMPLETE_FIELDS, Totals};
 use super::{CodexUsage, DesktopFilter, Diagnostics, HostedScope, HostedTools};
 
+mod code_mode;
 mod hosted;
 
 pub const SOURCE_NAME: &str = CODEX_DESKTOP;
@@ -80,7 +81,12 @@ struct ObservedResponse {
 }
 
 #[derive(Deserialize)]
-struct Item {
+struct Item<'a> {
+    namespace: Option<IgnoredAny>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
     #[serde(rename = "type")]
     kind: String,
     name: Option<String>,
@@ -218,6 +224,7 @@ struct ToolResult {
     status: ToolStatus,
     requires_call: bool,
     pending: bool,
+    poll: bool,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -254,6 +261,7 @@ pub(super) struct Rollout<'a> {
     tool_results: Vec<ToolResult>,
     hosted: Option<HostedScope>,
     observations: hosted::Results,
+    code_mode: Option<code_mode::Cells>,
     snapshots: BTreeMap<u64, (Position, Context)>,
     totals: Totals,
 }
@@ -291,6 +299,7 @@ impl<'a> Rollout<'a> {
             tool_results: Vec::new(),
             hosted,
             observations: hosted::Results::default(),
+            code_mode: None,
             snapshots: BTreeMap::new(),
             totals: Totals::default(),
         }
@@ -345,6 +354,11 @@ impl<'a> Rollout<'a> {
         match kind {
             "session_meta" => {
                 let session: Session = decode(payload, ordinal)?;
+                if self.hosted.is_some()
+                    && session.cli_version.as_ref().and_then(|v| v.as_str()) == Some("0.180.0")
+                {
+                    self.code_mode = Some(code_mode::Cells::default());
+                }
                 self.preview.observe_version(
                     session
                         .cli_version
@@ -524,6 +538,13 @@ impl<'a> Rollout<'a> {
                 | "agent_reasoning"
                 | "mcp_tool_call_end"
         );
+        if let Some(cells) = &mut self.code_mode {
+            match msg.kind.as_str() {
+                "task_started" => cells.turn = ordinal,
+                "task_complete" | "turn_aborted" => cells.turn = 0,
+                _ => (),
+            }
+        }
         if msg.kind == "token_count"
             && let Some(info) = msg.info
             && let Some(total) = decode::<Counts>(info, ordinal)?.total_token_usage
@@ -547,13 +568,17 @@ impl<'a> Rollout<'a> {
                 status,
                 requires_call: false,
                 pending: false,
+                poll: false,
             });
         }
         Ok(())
     }
 
-    fn item(&mut self, at: Position, item: Item) -> Result<(), String> {
+    fn item(&mut self, at: Position, item: Item<'_>) -> Result<(), String> {
         let ordinal = at.ordinal;
+        if let Some(cells) = &mut self.code_mode {
+            cells.observe(ordinal, &item);
+        }
         let selected = self.filter.includes(ordinal);
         match item.kind.as_str() {
             "message" | "reasoning" => self.recognized = true,
@@ -605,6 +630,7 @@ impl<'a> Rollout<'a> {
                     status,
                     requires_call: true,
                     pending,
+                    poll: false,
                 });
             }
             "web_search_call" => {
@@ -650,6 +676,9 @@ impl<'a> Rollout<'a> {
     }
 
     fn settle_tool_results(&mut self) -> Result<(), String> {
+        if let Some(cells) = &self.code_mode {
+            cells.settle(&self.calls, &mut self.tool_results, &mut self.observations)?;
+        }
         for result in self.tool_results.drain(..) {
             let ordinal = result.at.ordinal;
             let Some(call) = self.calls.get_mut(&ToolKey::Call(result.call_id)) else {
@@ -660,6 +689,9 @@ impl<'a> Rollout<'a> {
                 continue;
             };
             if call.kind == result.call_kind {
+                if result.poll {
+                    continue;
+                }
                 if self.hosted.is_some() {
                     self.observations
                         .add(call, result.at, result.status, result.pending);
@@ -675,7 +707,7 @@ impl<'a> Rollout<'a> {
         Ok(())
     }
 
-    fn web_search(&mut self, at: Position, item: Item) -> Result<(), String> {
+    fn web_search(&mut self, at: Position, item: Item<'_>) -> Result<(), String> {
         let id = item.id.filter(|id| !id.is_empty());
         let pending = id.is_some()
             && (matches!(

@@ -2815,6 +2815,9 @@ fn print_codex_diagnostics(lang: Lang, diag: &codex::Diagnostics) {
         lang.field("usage-summaries", 16, diag.usage_summaries);
         lang.field("pending-tools", 16, diag.pending_tools);
         if let Some(tools) = &diag.hosted_tools {
+            if tools.nonterminal_polls > 0 {
+                lang.field("host-live-polls", 18, tools.nonterminal_polls);
+            }
             lang.field("host-unknown-tools", 18, tools.unknown);
             lang.field("host-conflicting-tools", 18, tools.conflicts);
         }
@@ -5000,7 +5003,7 @@ fn handle_ingest(
             }
             let from_locate = located.located_stdin;
             let snapshot = located.recheck(adapter, source_anchor.as_deref())?;
-            let log = SourceLog {
+            let mut log = SourceLog {
                 adapter,
                 file: file.as_deref().unwrap_or_else(|| Path::new("")),
                 execution_id: execution_id.as_deref(),
@@ -5047,7 +5050,7 @@ fn handle_ingest(
                 }
                 let target = resolve_run_target(cwd, cfg, cli, Some(run.clone()), year_month)?;
                 let guard = hosted::Guard::read(
-                    &log,
+                    &mut log,
                     &proof,
                     runtime.as_deref(),
                     agent_ref.as_deref(),

@@ -392,8 +392,8 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-// Layout 36 adds native tool positions and the verified thread-to-agent index.
-const CACHE_SCHEMA_VERSION: u32 = 36;
+// Layout 37 keeps hosted turn coverage separate from request measurements.
+const CACHE_SCHEMA_VERSION: u32 = 37;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -424,6 +424,7 @@ const DERIVED_TABLES: &[&str] = &[
     "member_scopes",
     "member_tasks",
     "hosted_members",
+    "hosted_turns",
     "ingested_events",
     "projection_state",
     "counter_observations",
@@ -593,6 +594,10 @@ impl TelemetryDb {
                 );
                 CREATE TABLE IF NOT EXISTS member_tasks (
                     task_id TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(task_id,owner)
+                );
+                CREATE TABLE IF NOT EXISTS hosted_turns (
+                    owner TEXT NOT NULL, native_turn TEXT NOT NULL, closed INTEGER NOT NULL,
+                    compaction TEXT
                 );
                 CREATE TABLE IF NOT EXISTS hosted_members (
                     entity TEXT PRIMARY KEY,
@@ -1204,6 +1209,15 @@ impl TelemetryDb {
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason, request_id
                         FROM projected_requests WHERE completeness != 'complete'
+                        UNION ALL
+                        -- Only the matching closed turn settles an active prefix.
+                        SELECT owner, 'uncollected_tail', NULL FROM hosted_turns
+                        GROUP BY owner, native_turn HAVING MAX(closed) = 0
+                        UNION ALL
+                        SELECT DISTINCT t.owner, 'missing_compaction_response', NULL FROM hosted_turns t
+                        WHERE t.compaction IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM hosted_members m WHERE m.response=t.compaction AND m.owner=t.owner
+                        )
                         UNION ALL
                         -- A coverage-only Desktop revision has no summary row
                         -- in projected_requests. Its gap still applies to the Run.
@@ -1829,6 +1843,27 @@ impl TelemetryDb {
                     | crate::schema::ExecutionFact::WorkResult(_),
             } => {}
             EventPayload::ExecutionEvidence { fact } => {
+                if let crate::schema::ExecutionFact::Outcome(f) = fact
+                    && let crate::outcomes::Fact::CodexTurn {
+                        native_turn,
+                        closed,
+                        compactions,
+                        ..
+                    } = f.as_ref()
+                {
+                    let mut insert = self.conn.prepare_cached(
+                        "INSERT INTO hosted_turns (owner,native_turn,closed,compaction) VALUES (?1,?2,?3,?4)"
+                    ).map_err(|e|e.to_string())?;
+                    for marker in compactions
+                        .iter()
+                        .map(|id| Some(id.as_str()))
+                        .chain(compactions.is_empty().then_some(None))
+                    {
+                        insert
+                            .execute(params![event.run_id, native_turn.as_str(), closed, marker])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
                 self.conn.execute(
                     "INSERT INTO execution_observations (owner, inventory, fact) VALUES (?1, ?2, ?3)",
                     params![event.run_id, matches!(fact, crate::schema::ExecutionFact::RunInventory(_)),

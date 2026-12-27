@@ -1212,6 +1212,24 @@ then the attempt counts without an inferred predecessor. Require
 matching predecessors and an acyclic graph. Request retry edges connect
 separate requests. They cannot supply a missing request or a tool result.
 
+A version 4 private T3 observation joins one host Run and provider
+instance to a Codex root turn through a unique completed native item.
+The CLI derives the ordered request witnesses from that turn and uses
+the usual member and position checks. The public `codex_turn` observation
+references its first bound request. It stores derived host Run and
+native turn references, the inclusive window, a closure flag and the
+derived response references of any remote compactions. The activity
+item and raw identities stay local.
+
+Reserve both references for the owning ART Run. Within that Run require
+a one-to-one host Run and native turn binding, the same first position
+and subject, no overlapping turns and no extension beyond closure.
+Sort prefixes by end position on validation. Later prefixes must retain
+all earlier compaction references. Rebuild the tail gap until a matching
+closed observation arrives. A compaction gap requires its own measured
+response in that Run. Neither observation creates usage or certifies
+the population of requests.
+
 For a guarded Codex selection, derive the logical call from the provider
 instance, native session, native thread and verified call or item ID.
 Use one initial attempt with the local label `native`. An extra attempt of
@@ -1229,6 +1247,14 @@ A delegation for a tool must cover its own initiation positions.
 A request's position cannot substitute for them. Keep all distinct
 structured outcomes for the attempt. Pending or indeterminate observations
 do not erase a terminal, and incompatible terminals resolve to conflict.
+
+In a supported [Code Mode result](sources/codex_desktop_jsonl.md#guarded-tool-joins),
+a wait may return a running cell. Record the wait as `nonterminal_poll`.
+Its observation is resolved but excluded from terminal counts. The
+script stays pending until a terminal is verified. A later wait can
+supply the script's result without establishing the script's end time.
+This state is valid only on a native Codex attempt and cannot supply a
+request outcome or exit code.
 
 When writing a new end, resolve observed tool attempts under the Run
 lock. Require an explicit partial end with `unresolved_tool_results`

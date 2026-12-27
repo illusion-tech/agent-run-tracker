@@ -23,6 +23,7 @@ cargo test --locked --workspace --no-fail-fast -- --test-threads=8
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 bash .github/scripts/release_test.sh
 bash -c 'source .github/scripts/release.sh && VERSION=Unreleased release_notes < CHANGELOG.md'
+cargo test --locked --release --jobs 4 --test cli_workflow -- hosted:: --test-threads=8
 cargo test --locked --release --jobs 4 --test context --test counter_projection -- --ignored --test-threads=1
 ```
 
@@ -33,11 +34,12 @@ assertions share a fixture. The 33 rows count scenarios, not test functions.
 
 ## Verification record
 
-The 2026-12-27 Windows workspace run passed 1,162 tests with no failures,
-including 534 CLI workflow tests. Both opt-in timing comparisons passed
-separately in release mode. The 97 hosted CLI tests are part of the
-workspace total. Formatting, Clippy and Rustdoc with warnings denied,
-the release note tests and generation of the Unreleased section passed.
+The 2026-12-27 Windows workspace run passed 1,171 tests with no failures,
+including 543 CLI workflow tests. The 106 hosted cases are part of that
+total and also passed in release mode. Both opt-in timing comparisons
+passed separately in release mode. Formatting, Clippy and Rustdoc with
+warnings denied, the release note tests and generation of the Unreleased
+section passed.
 No release or publication of telemetry was part of this check.
 
 ### Evidence rejections
@@ -52,11 +54,20 @@ See [evidence rejection codes](cli-design.md#evidence-rejection-codes).
 
 ### T3 launch evidence
 
-For a guarded write, identify the ART Run, T3 thread, runtime instance,
-agent and native session and thread independently. Verify the ordered
-position and response ID of every selected request. A delegation has
-its own evidence. Repeating a native log as the launch record would
-make this check circular.
+For Codex 0.180.0 a [T3 activity observation](cli-design.md#select-a-codex-turn-from-t3)
+can establish the missing host-to-turn link. T3 supplies the host Run
+and provider instance. The [timeline item](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L655)
+belongs to that Run. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L705-L710)
+marks a native item reference as strong. Match the item ID and kind to
+one [native completion](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2269-L2277).
+Its thread and turn identify the [usage records](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2678-L2692)
+to check against the root lifecycle. Version 4 builds the ordered
+request witnesses from this independently selected turn. The caller
+still verifies the host observation and which task the work served.
+
+Other launch formats need their own ordered positions and response
+identities. A delegation requires separate evidence. The following
+signals alone cannot establish the join.
 
 - **Host.** The [T3 0.1.18 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L663)
   exposes attempts and their provider. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L2014-L2019)
@@ -101,13 +112,11 @@ read at that record yielded three requests and zero attempts. Starting
 at the verified turn boundary yielded the same requests and one attempt.
 The duplicate-ID fixture failed native validation.
 
-A future host export could bind a provider instance and T3 attempt to the
-native thread and turn. An independently collected hook stream could
-then identify responses. Deriving positions by exact unique joins needs
-a separately reviewed contract covering retries, children, resume,
-compaction, missing IDs and gaps. The current writer still requires the
-independent ordered launch record. No supported end-to-end exporter was
-established for these versions.
+The activity route works without a hook or access to a T3 database.
+It requires a unique item and a supported root lifecycle. Unobserved
+attempts, unsupported versions, branches, children and missing response
+IDs cannot be reconstructed by matching a time window. A confirmed
+turn boundary supplies no evidence that every request was metered.
 
 ### Guarded Codex ranges
 
@@ -121,12 +130,38 @@ requests and three tools retains 800 tokens. Its three attempts remain
 unlinked to individual requests. Late results resolve those same attempts
 without adding requests.
 
-A separate authorized read-only check passed a bounded native sample to
-the guarded reader in memory with a synthetic scope. Function and custom
-calls with matched outputs but no structured execution status were
-unknown. Nested command and MCP identities did not establish a result
-for the outer calls. The check created no launch record, claim or Run.
-Only synthetic launches exercised the writer.
+The nine [turn tests](../tests/cli_workflow/hosted_turn.rs) use synthetic
+projections of a T3 read. They cover stdin and private files, adjacent
+turns, duplicate host and response identities, changing usage after
+preview, script result headers, conflicting cells, intermediate polls
+and lookalike output. An active prefix reports 300 input and 100 output
+tokens with an unknown total. The closed turn reaches 800 tokens after
+replay and rebuild. A missing compaction response leaves a lower bound.
+Its matching late measurement resolves the gap even after the Run ends.
+
+A second synthetic CLI check used the [portable Skill](../skills/agent-run-tracker/references/ingestion.md#collect-a-t3-codex-turn)
+from Run start through two imports, validation and a cold rebuild.
+Replaying either selection added zero events. In a separate two-task
+fixture, two adjacent turns retained 400 and 521 tokens respectively.
+Reusing the same host Run for the second task failed with
+`conflicting_host_claim` before any write.
+
+A separate authorized read-only check used the CLI preview against
+completed T3 Runs and a growing Run in a native session. Assistant
+messages, commands and dynamic tools each identified a root turn.
+The selection's observed input, output, cache reads, cache writes and
+reasoning matched independent sums of the selected response deltas.
+The previews left the isolated target Run unchanged. All writes used
+synthetic evidence. No user session, identifiers or private observations
+are in the fixtures.
+
+In the initial reading, matched Code Mode outputs lacked a structured
+success flag. The [runtime header](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/code_mode/output.rs#L20-L70)
+and [script result mapping](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/code_mode/mod.rs#L325-L338)
+supply the state on the pinned runtime. Only a matching cell within
+one turn connects a later wait to an earlier yield. A wait returning
+a live cell is a separate observation. No nested command status or
+script output body was used to establish the outer result.
 
 ### Other reader limits
 
@@ -233,7 +268,7 @@ earlier snapshot independently.
 1. Query `art --json registry lookup --harness "T3 Code"` and
    `art --json ingest capabilities --harness t3tools/t3code/desktop`.
    The installed 0.11.0 returned an unknown lookup and exit 2 for
-   capabilities. The checkout advertises guarded Codex versions 1 and 3
+   capabilities. The checkout advertises guarded Codex versions 1, 3 and 4
    and Antigravity versions 1 and 2. Neither offers automatic location.
 2. In an isolated data repository, use the released CLI to record a
    synthetic Codex exec with 300 input and 100 output. Commit that data

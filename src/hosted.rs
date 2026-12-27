@@ -5,6 +5,7 @@ pub(super) use diagnostic::Reason;
 use diagnostic::{check_record, check_run};
 pub(super) mod meter;
 mod supplement;
+mod turn;
 use agent_run_tracker::adapters::antigravity::results as planner;
 
 use std::borrow::Cow;
@@ -59,6 +60,8 @@ fn read(path: &Path, cli: &GlobalOpts) -> Result<String, CliError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Launch {
+    #[serde(skip)]
+    turn: Option<turn::Verified>,
     schema_version: u32,
     run_id: String,
     harness_id: String,
@@ -201,6 +204,7 @@ fn usable(id: &str) -> bool {
 
 pub(super) struct Guard {
     launch: Launch,
+    activity: Option<turn::Activity>,
     proof_digest: String,
     pub snapshot: String,
     planners: BTreeMap<u64, planner::Planner>,
@@ -209,7 +213,7 @@ pub(super) struct Guard {
 
 impl Guard {
     pub fn read(
-        log: &SourceLog<'_>,
+        log: &mut SourceLog<'_>,
         path: &Path,
         runtime: Option<&str>,
         agent: Option<&str>,
@@ -233,8 +237,51 @@ impl Guard {
         {
             return Err(Reason::Range.error(cli));
         }
-        let proof = read(path, cli)?;
-        let launch: Launch = serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
+        #[derive(Deserialize)]
+        struct Version {
+            schema_version: u32,
+        }
+        let stdin = path == Path::new("-");
+        let proof = if stdin {
+            use std::io::Read;
+            let mut s = String::new();
+            std::io::stdin()
+                .take(8193)
+                .read_to_string(&mut s)
+                .map_err(|_| Reason::Format.error(cli))?;
+            if s.len() > 8192 {
+                return Err(Reason::Format.error(cli));
+            }
+            s
+        } else {
+            read(path, cli)?
+        };
+        let version: Version =
+            serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
+        let mut activity = None;
+        let mut snapshot = None;
+        let launch: Launch = if version.schema_version == 4 {
+            if !matches!(log.adapter, CliAdapterKind::Codex) || log.source_anchor.is_some() {
+                return Err(Reason::Context.error(cli));
+            }
+            let obs: turn::Activity =
+                serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
+            let raw = read(log.file, cli)?;
+            let launch = obs
+                .resolve(&raw, log.selection.finalize)
+                .map_err(|r| r.error(cli))?;
+            if log.selection.from_ordinal.is_none() && log.selection.to_ordinal.is_none() {
+                log.selection.from_ordinal = Some(launch.from);
+                log.selection.to_ordinal = Some(launch.to);
+            }
+            snapshot = Some(raw);
+            activity = Some(obs);
+            launch
+        } else if stdin {
+            return Err(Reason::Format.error(cli));
+        } else {
+            serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?
+        };
         let s = &log.selection;
         let bounds = match log.adapter {
             CliAdapterKind::Codex => s.from_ordinal.zip(s.to_ordinal),
@@ -244,7 +291,7 @@ impl Guard {
         let outcomes =
             launch.schema_version == 2 && matches!(log.adapter, CliAdapterKind::Antigravity);
         let branch = launch.schema_version == 3 && matches!(log.adapter, CliAdapterKind::Codex);
-        if !(launch.schema_version == 1 || outcomes || branch)
+        if !(launch.schema_version == 1 || outcomes || branch || activity.is_some())
             || (!outcomes && launch.ordered_tool_results)
             || (!outcomes && launch.requests.iter().any(|w| w.usage_revision.is_some()))
         {
@@ -322,12 +369,17 @@ impl Guard {
         }
         let mut guard = Self {
             launch,
+            activity,
             proof_digest: crate::content_digest(&proof),
             snapshot: String::new(),
             planners: BTreeMap::new(),
             planner_digest: None,
         };
-        guard.refresh(read(log.file, cli)?, log.selection.finalize, cli)?;
+        if let Some(raw) = snapshot {
+            guard.snapshot = raw;
+        } else {
+            guard.refresh(read(log.file, cli)?, log.selection.finalize, cli)?;
+        }
         Ok(guard)
     }
 
@@ -349,7 +401,17 @@ impl Guard {
 
     fn refresh(&mut self, raw: String, finalize: bool, cli: &GlobalOpts) -> Result<(), CliError> {
         let l = &self.launch;
-        if l.schema_version == 2 {
+        if let Some(activity) = &self.activity {
+            // A second occurrence of the chosen item, even in the tail,
+            // invalidates the join. Resolve again under the Run lock.
+            let checked = activity.resolve(&raw, finalize).map_err(|_| stale(cli))?;
+            if checked.turn != l.turn
+                || (checked.from, checked.to, &checked.session_id) != (l.from, l.to, &l.session_id)
+            {
+                return Err(stale(cli));
+            }
+            self.snapshot = raw;
+        } else if l.schema_version == 2 {
             let selection = planner::guarded(&raw, l.from, l.to, l.ordered_tool_results, finalize)
                 .ok_or_else(|| Reason::Planner.error(cli))?;
             self.snapshot = selection.measurements;
@@ -678,7 +740,7 @@ impl Guard {
         target: &RunTarget,
         held: &str,
         log: &SourceLog<'_>,
-        records: &mut [EventEnvelope],
+        records: &mut Vec<EventEnvelope>,
         diagnostics: Option<&codex::Diagnostics>,
         cli: &GlobalOpts,
     ) -> Result<Batch, CliError> {
@@ -698,6 +760,19 @@ impl Guard {
         }
         if diagnostics.is_some_and(|d| d.usage_summaries != 0) {
             return Err(Reason::Summary.error(cli));
+        }
+        // The direct reader emits a coverage-only revision when a compaction
+        // has no usage row. The bound turn retains the gap separately. An
+        // actual residual measurement must never pass as a request.
+        if l.turn.as_ref().is_some_and(|t| !t.compactions.is_empty())
+            && let Some(EventPayload::DesktopUsage {
+                usage: None,
+                provenance,
+                ..
+            }) = records.last().map(|e| &e.payload)
+            && provenance.gap_reason.as_deref() == Some("missing_compaction_response")
+        {
+            records.pop();
         }
         if records.len() != l.requests.len() {
             return Err(Reason::Count.error(cli));
@@ -787,6 +862,24 @@ impl Guard {
                 facts.push(observation.event(&target.id, now));
             }
         }
+        if let (Some(t), Some(activity)) = (&l.turn, &self.activity) {
+            let EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::HostedMember(root),
+            } = &facts[0].payload
+            else {
+                return Err(Reason::Turn.error(cli));
+            };
+            let fact = agent_run_tracker::outcomes::Fact::CodexTurn {
+                subject: root.subject(),
+                host_run: t.host_run.clone(),
+                native_turn: t.native_turn.clone(),
+                first: l.from,
+                last: l.to,
+                closed: !activity.running(),
+                compactions: t.compactions.clone(),
+            };
+            facts.push(ExecutionFact::Outcome(Box::new(fact)).event(&target.id, now));
+        }
         if let Some(tools) = tools {
             facts.extend(
                 tools
@@ -829,12 +922,22 @@ impl Guard {
         Ok(Batch {
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             members: records.len(),
-            native_tools: diagnostics.zip(tools).map(|(d, t)| {
+            observed_usage: self.activity.as_ref().map(|_|turn::observed(records)).transpose().map_err(|r| r.error(cli))?,
+            turn: self.activity.as_ref().map(|a| {
                 json!({
+                    "from": l.from, "to": l.to, "active_prefix": a.running()
+                })
+            }),
+            native_tools: diagnostics.zip(tools).map(|(d, t)| {
+                let mut counts = json!({
                     "attempts": t.attempts, "pending": d.pending_tools,
                     "unknown": t.unknown, "conflicts": t.conflicts,
-                    "confirmed": t.attempts - d.pending_tools - t.unknown - t.conflicts,
-                })
+                    "confirmed": t.attempts - d.pending_tools - t.unknown - t.conflicts - t.nonterminal_polls,
+                });
+                if t.nonterminal_polls > 0 {
+                    counts["nonterminal_polls"] = json!(t.nonterminal_polls);
+                }
+                counts
             }),
             choices,
             facts,
@@ -851,6 +954,8 @@ struct NativeSelection {
 pub(super) struct Batch {
     pub selection: String,
     members: usize,
+    observed_usage: Option<agent_run_tracker::schema::NormalizedUsage>,
+    turn: Option<Value>,
     native_tools: Option<Value>,
     choices: Vec<Value>,
     facts: Vec<EventEnvelope>,
@@ -903,6 +1008,11 @@ impl Batch {
             "sampling": self.choices,
             "basis": "local_launch_and_native_request"
         });
+        if let Some(turn) = &self.turn {
+            summary["basis"] = json!("t3_native_item_and_turn");
+            summary["codex_turn"] = turn.clone();
+            summary["observed_usage"] = json!(self.observed_usage);
+        }
         if let Some(tools) = &self.native_tools {
             summary["native_tools"] = tools.clone();
         }
@@ -945,7 +1055,7 @@ impl Import {
 
     pub(super) fn ingest(
         self,
-        log: SourceLog<'_>,
+        mut log: SourceLog<'_>,
         args: (Option<String>, Option<String>, Option<String>),
         cwd: &Path,
         cfg: &UserConfig,
@@ -966,7 +1076,7 @@ impl Import {
         };
         let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
         let mut guard = Guard::read(
-            &log,
+            &mut log,
             proof,
             self.runtime.as_deref(),
             self.agent_ref.as_deref(),
@@ -1006,19 +1116,23 @@ impl Import {
                         return Err(Reason::Deferred.error(cli));
                     }
                     // Recheck both inputs under the transaction lock before staging.
-                    if crate::content_digest(&read(proof, cli)?) != guard.proof_digest {
+                    // A piped observation is the immutable input for this process.
+                    if proof != Path::new("-")
+                        && crate::content_digest(&read(proof, cli)?) != guard.proof_digest
+                    {
                         return Err(stale(cli));
                     }
                     // A file may grow while waiting for the catalog. Reread the
                     // projection on change, including late joins beyond the end.
                     let current = read(log.file, cli)?;
-                    let mut output =
-                        if guard.launch.schema_version == 1 && current == guard.snapshot {
-                            initial
-                        } else {
-                            guard.refresh(current, log.selection.finalize, cli)?;
-                            project(&guard)?
-                        };
+                    let mut output = if matches!(guard.launch.schema_version, 1 | 4)
+                        && current == guard.snapshot
+                    {
+                        initial
+                    } else {
+                        guard.refresh(current, log.selection.finalize, cli)?;
+                        project(&guard)?
+                    };
                     let batch = guard.bind(
                         &target,
                         txn.contents(),

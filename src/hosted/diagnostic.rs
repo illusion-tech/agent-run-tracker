@@ -8,6 +8,8 @@ use serde_json::json;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Reason {
     Context,
+    Activity,
+    Turn,
     Selection,
     Format,
     Version,
@@ -57,6 +59,8 @@ impl Reason {
     pub(crate) fn error(self, cli: &GlobalOpts) -> CliError {
         let code = match self {
             Self::Context => "missing_host_context",
+            Self::Activity => "unverified_t3_item",
+            Self::Turn => "unverified_codex_turn",
             Self::Selection => "missing_host_selection",
             Self::Format => "invalid_evidence_format",
             Self::Version => "unsupported_evidence_version",

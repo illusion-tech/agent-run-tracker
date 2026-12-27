@@ -1448,11 +1448,95 @@ price can be inferred for them.
 
 Use this path only when the installed release advertises `guarded_import`
 and the data repository accepts the event generation. Use an authorized
-native file and a separate, private record of the launch and its selected
-requests. ART can check that the references agree. It cannot authenticate
-the observer or obtain a T3 export. Never derive a delegation from the
-log, model name, file path or parent ID alone. Without independent evidence
-use the ordinary preview and leave the measurements unassigned.
+native file and either a [T3 item](#select-a-codex-turn-from-t3) or a
+[verified launch](#import-a-verified-launch). ART checks that the
+references agree. It relies on the caller for the authenticity of the
+host observation. Never derive a delegation from the log, model name,
+file path or parent ID alone. Without independent evidence use the
+ordinary preview and leave the measurements unassigned.
+
+#### Select a Codex turn from T3
+
+Check `guarded_import.turn_evidence`. Version 4 supports a root turn
+from a numbered Codex 0.180.0 session. It uses the same preview and
+write commands as other guarded imports. ART needs two inputs that
+are independent of each other.
+
+1. From the T3 `t3_thread_read` tool, take the thread, the intended
+   `recentRuns` entry and a local, completed item in `items` with that
+   exact `runId`. Use `view: "messages"` for an assistant message or
+   `view: "activity"` for a command or dynamic tool. The T3 Run is
+   one host attempt. Select it by its work item and verified ID.
+2. From the authorized Codex session, supply the original native file.
+   The reader matches the T3 item's native ID and kind to exactly one
+   `item_completed` in the native thread. The event identifies its
+   `turn_id`. ART obtains the ordinal bounds, positions and response IDs
+   from that turn. It never uses message text, timing or a directory name
+   to assign work.
+
+Project only the following fields. This example is synthetic.
+`run_id` is the target ART Run returned by `art run start`.
+The two `runId` fields and `providerInstanceId` come directly from T3.
+Preserve `item.visibility` if present. Only local items qualify.
+
+```json
+{
+  "schema_version": 4,
+  "run_id": "run_01k6z8f7q2w9x4m3n5p6q7r8s9",
+  "thread": {"threadId": "host-A", "activeRunId": null},
+  "run": {
+    "runId": "run:thread:host-A:ordinal:7",
+    "ordinal": 7,
+    "providerInstanceId": "provider-A",
+    "status": "completed"
+  },
+  "item": {
+    "runId": "run:thread:host-A:ordinal:7",
+    "type": "assistant_message",
+    "itemId": "turn-item:provider:codex:native-item:msg_example0000000007"
+  }
+}
+```
+
+Store the projection privately or send the same UTF-8 JSON twice
+with `--evidence-file -` (version 4 only, up to 8192 bytes on stdin).
+In the example below `$proof` names the private projection, and `$run`
+matches its ART Run. Include `--year-month` for an earlier month.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest inspect codex \
+  --run "$run" --harness t3tools/t3code/desktop --runtime openai/codex \
+  --file "$log" --evidence-file - < "$proof"
+# Review the preview and use its selection only for this approved import.
+art --json --repo "$repo" --data-repo "$data" ingest codex \
+  --run "$run" --runtime openai/codex --file "$log" \
+  --evidence-file - --expect-selection "$selection" < "$proof"
+```
+
+Check `binding.basis = "t3_native_item_and_turn"`, the inclusive
+`binding.codex_turn` bounds, `binding.observed_usage`, tool outcomes,
+gaps and redaction. The observed fields cover only this selection.
+Cache and reasoning tokens are subsets. Never add a preview or a
+replayed receipt to a previous total. Use the task report after import.
+
+For `completed`, ART selects `task_started` through `task_complete`,
+including any response after the matched message. For `running`,
+`thread.activeRunId` must match. The upper bound is the completed item
+itself. Select an item after at least one usage record. The preview
+reports `active_prefix: true`. A prefix cannot use `--finalize`.
+After completion, refresh the T3 projection, preview the same host Run
+and write with the new selection. The matching closed turn settles
+`uncollected_tail`. Each missing remote compaction response remains a
+separate usage gap until its response is measured. Replaying existing
+requests adds no tokens.
+
+A second host Run can contribute a different turn to the same task.
+Check the task boundary for each one. Never use this procedure to
+split a turn, to attribute a child or to reconstruct a failed,
+cancelled or reverted turn. If the evidence does not qualify, keep
+the gap or use a separately verified launch below.
+
+#### Import a verified launch
 
 In the following synthetic example, replace the values with independently
 verified observations. Keep this local `--evidence-file` outside the data
@@ -1564,19 +1648,21 @@ any member. An unreadable input exits 1. A compatible tail after the upper
 bound can grow. Replaying a committed batch adds zero rows.
 
 Version 1 admits ordered requests. Antigravity needs version 2 to include
-tools. For Codex versions 1 and 3, check that `guarded_import.native_tools`
+tools. For Codex versions 1, 3 and 4, check that `guarded_import.native_tools`
 is `scoped_attempts`. Keep the whole range, including tool initiations,
-in both commands. The ordered `requests` list still names only responses.
-At least one verified request in this range is required.
+in both commands. The ordered `requests` list names only responses.
+Version 4 derives that list. At least one verified request is required.
 
 Review `binding.native_tools` in the preview and write receipt.
-`attempts` partitions into `pending`, `unknown`, `confirmed` and `conflicts`
-for the selected snapshot. The preview's `tools` includes these attempts.
+The counts for `pending`, `unknown`, `confirmed`, `conflicts` and
+`nonterminal_polls` (omitted when zero) sum to `attempts`. The preview's `tools` includes these attempts.
 They add no requests or usage. Look in `binding.outcome_observations`
 for the individual observations. Check the Run report for the result
 after joining other evidence. In a growing log, a missing output stays
-pending. An output without a structured status stays unknown. The direct
-reader's pending count can therefore differ. Re-preview the original range
+pending. A supported Code Mode result can identify script completion,
+failure, termination or a wait that returned a running cell. Without
+that evidence or a structured result, an output stays unknown. The
+direct reader's pending count can therefore differ. Re-preview the original range
 for late results and pass the new selection. If a result is unresolved
 when closing, use `--completeness partial --gap-reason unresolved_tool_results`.
 See [Codex tool joins](sources/codex_desktop_jsonl.md#guarded-tool-joins).
@@ -1628,6 +1714,8 @@ error formats. Unreadable files still exit 1.
 | `evidence_session_mismatch`, `evidence_thread_mismatch` | Match the native session and thread separately. |
 | `evidence_range_mismatch`, `evidence_request_count_mismatch` | Verify inclusive bounds and the complete ordered request list for those bounds. |
 | `evidence_position_mismatch`, `evidence_response_mismatch` | Compare each ordinal or step and each response ID with the independent record. |
+| `unverified_t3_item` | Verify the T3 thread, Run, instance and unique completed item. Exclude inherited items. |
+| `unverified_codex_turn`, `invalid_codex_turn` | Check the root turn, lifecycle, active prefix and previous assignments. Never reuse a host Run for a different turn. |
 | `unsupported_hosted_tools` | Check for missing or ambiguous native call IDs and unsupported tool kinds. Preserve the original range. |
 | `invalid_native_history`, `invalid_usage_revision` | Verify the history boundary or the predecessor of a usage correction. |
 | `conflicting_host_claim`, `missing_primary_source` | Check the owning Run and primary meter before writing. |

@@ -145,7 +145,7 @@ impl Accumulator {
                     self.report.tools.logical_calls += usize::from(calls.insert(call));
                     self.report.tools.unlinked_attempts += usize::from(request.is_none());
                 }
-                Fact::CodexToolPosition { .. } => (),
+                Fact::CodexToolPosition { .. } | Fact::CodexTurn { .. } => (),
                 Fact::ToolRetry { next, .. } => {
                     attempts.entry(next).or_default().retry = true;
                     *self.report.retries.tool_retries.get_or_insert(0) += 1;
@@ -179,7 +179,7 @@ impl Accumulator {
             if let Some(key) = a.key {
                 self.tools.insert(key, (state, a.retry));
             }
-            tools.unresolved_results += usize::from(!state.confirmed());
+            tools.unresolved_results += usize::from(!state.resolved_tool());
             *tools.results.entry(state).or_default() += 1;
             if let (Some(s), Some(e)) = (single(&a.starts), single(&a.ends))
                 && e >= s

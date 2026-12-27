@@ -1,0 +1,558 @@
+//! Synthetic projections of t3_thread_read. No live thread or workstation state.
+use super::super::T3;
+use super::*;
+use std::{io::Write, process::Stdio};
+
+const ITEM: &str = "msg_private-unique-0001";
+const TURN: &str = "private-turn";
+
+fn proof(run: &str, closed: bool) -> Value {
+    let id = format!("run:thread:{ROOT}:ordinal:7");
+    json!({
+        "schema_version":4,"run_id":run,
+        "thread":{"threadId":ROOT,"activeRunId":(!closed).then_some(&id)},
+        "run":{"runId":id,"ordinal":7,"providerInstanceId":"private-openai",
+               "status":if closed {"completed"}else{"running"}},
+        "item":{"runId":id,"type":"assistant_message",
+                "itemId":format!("turn-item:provider:codex:native-item:{ITEM}")}
+    })
+}
+fn event(n: u64, kind: &str, turn: &str) -> Value {
+    json!({"ordinal":n,"type":"event_msg","payload":{"type":kind,
+        "thread_id":SESSION,"turn_id":turn,"root_turn_id":turn}})
+}
+fn message(n: u64, id: &str) -> Value {
+    let mut v = event(n, "item_completed", TURN);
+    v["payload"]["item"] = json!({"type":"AgentMessage","id":id,"content":"private-content"});
+    v
+}
+fn usage(n: u64, turn: &str, id: &str) -> Value {
+    let mut r: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
+    r["ordinal"] = json!(n);
+    r["payload"]["turn_id"] = json!(turn);
+    r["payload"]["root_turn_id"] = json!(turn);
+    r["payload"]["response_id"] = json!(id);
+    r
+}
+fn rows() -> Vec<Value> {
+    vec![
+        json!({"ordinal":0,"type":"session_meta","payload":{
+            "session_id":SESSION,"id":SESSION,"source":"vscode","thread_source":"user","cli_version":"0.180.0"}}),
+        event(1, "task_started", "prior"),
+        usage(2, "prior", "private-old"),
+        event(3, "task_complete", "prior"),
+        event(4, "task_started", TURN),
+        usage(5, TURN, "private-first"),
+        message(6, ITEM),
+        usage(7, TURN, "private-second"),
+        event(8, "task_complete", TURN),
+        event(9, "task_started", "next"),
+        usage(10, "next", "private-next"),
+        event(11, "task_complete", "next"),
+    ]
+}
+fn source(w: &Workspace, lines: &[Value]) {
+    let log = lines.iter().map(|r| format!("{r}\n")).collect::<String>();
+    fs::write(w.tree.join("cx.jsonl"), log).unwrap()
+}
+fn read(w: &Workspace, run: &str, p: &Value, token: Option<&str>, extra: &[&str]) -> Output {
+    let mut args = vec!["ingest"];
+    if token.is_none() {
+        args.push("inspect");
+    }
+    args.extend([
+        "codex",
+        "--runtime",
+        CX,
+        "--file",
+        "cx.jsonl",
+        "--evidence-file",
+        "-",
+        "--year-month",
+        MONTH,
+        "--run",
+        run,
+    ]);
+    if let Some(sel) = token {
+        args.extend(["--expect-selection", sel]);
+    } else {
+        args.extend(["--harness", T3]);
+    }
+    let mut child = w
+        .command(&w.tree)
+        .args(["--repo", "demo", "--data-repo"])
+        .arg(&w.data)
+        .args(&args)
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(p.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains("private-"));
+    }
+    output
+}
+
+#[test]
+fn t3_native_item_selects_only_its_turn_and_replays_after_close() {
+    let (w, id) = started("turn-join");
+    let p = proof(&id, true);
+    source(&w, &rows());
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let dry = success(read(&w, &id, &p, None, &[]));
+    assert_eq!(dry["binding"]["basis"], "t3_native_item_and_turn");
+    assert_eq!(
+        dry["binding"]["codex_turn"],
+        json!({"from":4,"to":8,"active_prefix":false})
+    );
+    assert_eq!(dry["requests"], 2);
+    assert_eq!(dry["binding"]["observed_usage"]["input_tokens"], 600);
+    assert_eq!(dry["binding"]["observed_usage"]["output_tokens"], 200);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    reject(
+        read(
+            &w,
+            &id,
+            &p,
+            None,
+            &["--from-ordinal", "5", "--to-ordinal", "8"],
+        ),
+        "evidence_range_mismatch",
+    );
+    let token = dry["selection"].as_str();
+    let first = success(read(&w, &id, &p, token, &[]));
+    assert_eq!(dry["binding"], first["binding"]);
+    assert_eq!(success(read(&w, &id, &p, token, &[]))["events_written"], 0);
+    close(&w);
+    rebuild(&w);
+    let r = task(&w);
+    assert_eq!(r["total_tokens"], 800);
+    assert_eq!(r["request_coverage"]["observed_request_count"], 2);
+    assert!(!fs::read_to_string(&file).unwrap().contains("private-"));
+    // A saved private projection uses the same guarded path.
+    fs::write(w.tree.join("cx.json"), p.to_string()).unwrap();
+    let out = success(command(
+        &w,
+        &[
+            "ingest",
+            "inspect",
+            "codex",
+            "--runtime",
+            CX,
+            "--harness",
+            T3,
+            "--run",
+            &id,
+            "--year-month",
+            MONTH,
+            "--file",
+            "cx.jsonl",
+            "--evidence-file",
+            "cx.json",
+        ],
+    ));
+    assert_eq!(out["requests"], 2);
+}
+
+#[test]
+fn active_prefix_stays_fixed_while_growing_and_closed_turn_adds_the_tail_once() {
+    let (w, id) = started("turn-prefix");
+    let rows = rows();
+    source(&w, &rows[..7]);
+    let active = proof(&id, false);
+    let dry = success(read(&w, &id, &active, None, &[]));
+    assert_eq!(
+        dry["binding"]["codex_turn"],
+        json!({"from":4,"to":6,"active_prefix":true})
+    );
+    assert_eq!(dry["requests"], 1);
+    assert_eq!(dry["binding"]["observed_usage"]["input_tokens"], 300);
+    reject(
+        read(&w, &id, &active, None, &["--finalize"]),
+        "unverified_codex_turn",
+    );
+    source(&w, &rows[..8]);
+    let key = dry["selection"].as_str();
+    success(read(&w, &id, &active, key, &[]));
+    let partial = task(&w);
+    assert!(partial["total_tokens"].is_null());
+    assert_eq!(partial["observed_input_tokens"], 300);
+    assert_eq!(partial["observed_output_tokens"], 100);
+    let report = success(command(
+        &w,
+        &["report", "runs", &work_item("one"), "--run", &id],
+    ));
+    assert!(report.to_string().contains("uncollected_tail"), "{report}");
+    source(&w, &rows);
+    reject(read(&w, &id, &active, key, &[]), "unverified_codex_turn");
+    let done = proof(&id, true);
+    let final_preview = success(read(&w, &id, &done, None, &[]));
+    reject(read(&w, &id, &done, key, &[]), "stale_selection");
+    let token = final_preview["selection"].as_str();
+    success(read(&w, &id, &done, token, &[]));
+    assert_eq!(
+        success(read(&w, &id, &done, token, &[]))["events_written"],
+        0
+    );
+    close(&w);
+    rebuild(&w);
+    assert_eq!(task(&w)["total_tokens"], 800);
+    assert!(
+        !success(command(
+            &w,
+            &["report", "runs", &work_item("one"), "--run", &id]
+        ))
+        .to_string()
+        .contains("uncollected_tail")
+    );
+}
+
+#[test]
+fn a_missing_compaction_is_a_gap_beside_the_turn_not_an_extra_request() {
+    let (w, id) = started("turn-missing-compact");
+    let mut log = rows();
+    log[7] = json!({"ordinal":7,"type":"compacted","payload":{
+        "compaction_response_id":"private-missing","latest_token_usage_record":log[5]["payload"]}});
+    source(&w, &log);
+    let done = proof(&id, true);
+    let dry = success(read(&w, &id, &done, None, &[]));
+    assert_eq!(dry["requests"], 1);
+    assert!(
+        dry["gap_reasons"]
+            .to_string()
+            .contains("missing_compaction_response")
+    );
+    success(read(&w, &id, &done, dry["selection"].as_str(), &[]));
+    close(&w);
+    rebuild(&w);
+    let report = task(&w);
+    assert_eq!(report["request_coverage"]["observed_request_count"], 1);
+    assert!(report["total_tokens"].is_null());
+    assert_eq!(report["observed_input_tokens"], 300);
+    assert_eq!(report["observed_output_tokens"], 100);
+    assert!(
+        success(command(
+            &w,
+            &["report", "runs", &work_item("one"), "--run", &id]
+        ))
+        .to_string()
+        .contains("missing_compaction_response")
+    );
+}
+
+#[test]
+fn no_turn_write_for_an_ambiguous_item_wrong_attempt_or_cross_turn_response() {
+    let (w, id) = started("turn-invalid");
+    let p = proof(&id, true);
+    let log = rows();
+    source(&w, &log);
+    let dry = success(read(&w, &id, &p, None, &[]));
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    for (path, v) in [
+        ("/run/ordinal", json!(8)),
+        ("/item/runId", json!("private-mismatch")),
+        ("/item/type", json!("user_message")),
+        ("/thread/threadId", json!("private-elsewhere")),
+        ("/run/providerInstanceId", json!("")),
+        ("/run/status", json!("rolled_back")),
+    ] {
+        let mut bad = p.clone();
+        *bad.pointer_mut(path).unwrap() = v;
+        reject(read(&w, &id, &bad, None, &[]), "unverified_t3_item");
+    }
+    let mut extra = p.clone();
+    extra["item"]["text"] = json!("private-body");
+    reject(read(&w, &id, &extra, None, &[]), "invalid_evidence_format");
+    for (i, bad, reason) in [
+        (6, message(6, "private-other"), "unverified_t3_item"),
+        (10, message(10, ITEM), "unverified_t3_item"),
+        (
+            10,
+            usage(10, "next", "private-first"),
+            "evidence_response_mismatch",
+        ),
+        (
+            3,
+            event(3, "task_complete", "wrong"),
+            "unverified_codex_turn",
+        ),
+        (
+            7,
+            usage(7, "next", "private-second"),
+            "unverified_codex_turn",
+        ),
+        (
+            7,
+            usage(7, TURN, "private-first"),
+            "evidence_response_mismatch",
+        ),
+        (
+            4,
+            event(4, "task_started", "private-other"),
+            "unverified_codex_turn",
+        ),
+        (8, event(8, "turn_aborted", TURN), "unverified_codex_turn"),
+    ] {
+        let mut changed = log.clone();
+        changed[i] = bad;
+        source(&w, &changed);
+        for key in [None, dry["selection"].as_str()] {
+            reject(read(&w, &id, &p, key, &[]), reason);
+        }
+    }
+    let mut changed = log;
+    changed[7]["payload"]["usage"]["input_tokens"] = json!(301);
+    source(&w, &changed);
+    reject(
+        read(&w, &id, &p, dry["selection"].as_str(), &[]),
+        "stale_selection",
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+fn code(log: &mut Vec<Value>, wait: Option<&str>, status: &str) {
+    let n = log.len() as u64;
+    let (kind, prefix, name) = match wait {
+        None => ("custom_tool_call", "ctc", "exec"),
+        Some(_) => ("function_call", "fc", "wait"),
+    };
+    let call = format!("call_private-{n}");
+    log.push(
+        json!({"ordinal":n,"timestamp_ms":n*10,"type":"response_item","payload":{
+        "type":kind,"id":format!("{prefix}_private-{n}"),"call_id":call,"name":name,
+        "status":"completed","input":"private-input",
+        "arguments":json!({"cell_id":wait}).to_string()}}),
+    );
+    let head = format!("Script {status}\nWall time 0.1 seconds\nOutput:\n");
+    log.push(json!({"ordinal":n+1,"timestamp_ms":(n+1)*10,"type":"response_item","payload":{
+        "type":format!("{kind}_output"),"id":format!("{prefix}o_private-{n}"),"call_id":call,
+        "output":[{"type":"input_text","text":head},{"type":"input_text","text":"private-body\nScript failed"}]}}));
+}
+fn finish(log: &mut Vec<Value>) {
+    let n = log.len() as u64;
+    log.push(message(n, ITEM));
+    log.push(usage(n + 1, TURN, "private-final"));
+    log.push(event(n + 2, "task_complete", TURN));
+}
+
+#[test]
+fn code_mode_distinguishes_returned_polls_and_closes_only_the_matching_script() {
+    let (w, id) = started("cx-cell");
+    let mut log = rows()[..6].to_vec();
+    code(&mut log, None, "completed");
+    code(&mut log, None, "failed");
+    code(&mut log, None, "running with cell ID g1:17");
+    code(&mut log, None, "running with cell ID g2:17");
+    code(&mut log, Some("g1:17"), "running with cell ID g1:17");
+    log.push(message(16, "msg_private-checkpoint-01"));
+    source(&w, &log);
+    let mut live = proof(&id, false);
+    live["item"]["itemId"] =
+        json!("turn-item:provider:codex:native-item:msg_private-checkpoint-01");
+    let dry = success(read(&w, &id, &live, None, &[]));
+    assert_eq!(
+        dry["binding"]["native_tools"],
+        json!({"attempts":5,"confirmed":2,"nonterminal_polls":1,"pending":2,"unknown":0,"conflicts":0})
+    );
+    success(read(&w, &id, &live, dry["selection"].as_str(), &[]));
+    code(&mut log, Some("g2:17"), "terminated");
+    code(&mut log, Some("g1:17"), "completed");
+    log[20]["payload"]["output"] = json!(
+        "Script completed\nWall time 0.125 seconds (code-mode 0.126 seconds; overhead -0.001 seconds)\nOutput:\n"
+    );
+    finish(&mut log);
+    source(&w, &log);
+    let done = proof(&id, true);
+    let closed = success(read(&w, &id, &done, None, &[]));
+    assert_eq!(
+        closed["binding"]["native_tools"],
+        json!({"attempts":7,"confirmed":6,"nonterminal_polls":1,"pending":0,"unknown":0,"conflicts":0})
+    );
+    let key = closed["selection"].as_str();
+    success(read(&w, &id, &done, key, &[]));
+    assert_eq!(success(read(&w, &id, &done, key, &[]))["events_written"], 0);
+    close(&w);
+    rebuild(&w);
+    let report = task(&w);
+    let tools = &report["outcomes"]["tools"];
+    assert_eq!(
+        tools["results"],
+        json!({"succeeded":3,"failed":1,"nonterminal_poll":1,"cancelled":2})
+    );
+    assert_eq!(tools["unresolved_results"], 0);
+    assert_eq!(tools["timed_attempts"], 4);
+    assert_eq!(tools["cumulative_ms"], 40);
+    assert_eq!(report["total_tokens"], 800);
+    let file = fs::read_to_string(w.runs().join(format!("{id}.jsonl"))).unwrap();
+    for v in [
+        "private-",
+        "g1:17",
+        "Script completed",
+        "Wall time",
+        "call_private",
+    ] {
+        assert!(!file.contains(v));
+    }
+}
+
+#[test]
+fn code_mode_ignores_body_spoofs_unrelated_tools_and_wrong_cell_generations() {
+    let (w, id) = started("cx-cell-limits");
+    let p = proof(&id, true);
+    let mut log = rows()[..6].to_vec();
+    code(&mut log, None, "completed");
+    log[7]["payload"]["output"][0]["text"] =
+        json!("Script completed\nWall time 0.1 seconds\nOutput:\nprivate-extra");
+    code(&mut log, None, "completed");
+    log[8]["payload"]["name"] = json!("private-exec");
+    code(&mut log, None, "completed");
+    log[11]["payload"]["output"][0]["text"] = json!("private-body");
+    log[11]["payload"]["output"][1]["text"] =
+        json!("Script completed\nWall time 0.1 seconds\nOutput:\n");
+    code(&mut log, None, "completed");
+    log[13]["payload"]["output"][0]["text"] = json!(
+        "Script completed\nWall time 0.123 seconds (code-mode 0.123 seconds; overhead --0.000 seconds)\nOutput:\n"
+    );
+    code(&mut log, None, "running with cell ID g1:3");
+    code(&mut log, Some("g2:3"), "completed");
+    code(&mut log, Some("g1:3"), "completed");
+    log[18]["payload"]["namespace"] = json!("private-namespace");
+    finish(&mut log);
+    code(&mut log, Some("g1:3"), "completed");
+    source(&w, &log);
+    let dry = success(read(&w, &id, &p, None, &[]));
+    assert_eq!(
+        dry["binding"]["native_tools"],
+        json!({"attempts":7,"confirmed":1,"pending":1,"unknown":5,"conflicts":0})
+    );
+    log[0]["payload"]["cli_version"] = json!("0.181.0");
+    source(&w, &log);
+    reject(read(&w, &id, &p, None, &[]), "unsupported_evidence_version");
+}
+
+#[test]
+fn code_mode_conflicting_headers_and_ambiguous_cells_cannot_be_written() {
+    let (w, id) = started("cx-cell-conflict");
+    let p = proof(&id, true);
+    let mut log = rows()[..6].to_vec();
+    code(&mut log, None, "running with cell ID 3");
+    code(&mut log, None, "running with cell ID 4");
+    code(&mut log, Some("3"), "completed");
+    finish(&mut log);
+    source(&w, &log);
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let dry = success(read(&w, &id, &p, None, &[]));
+    for (i, key, v) in [
+        (11, "success", json!(false)),
+        (11, "status", json!("pending")),
+        (
+            9,
+            "output",
+            json!("Script running with cell ID 3\nWall time 0.1 seconds\nOutput:\n"),
+        ),
+        (
+            11,
+            "output",
+            json!("Script running with cell ID 4\nWall time 0.1 seconds\nOutput:\n"),
+        ),
+    ] {
+        let mut bad = log.clone();
+        bad[i]["payload"][key] = v;
+        source(&w, &bad);
+        for token in [None, dry["selection"].as_str()] {
+            reject(read(&w, &id, &p, token, &[]), "invalid_native_input");
+        }
+    }
+    assert_eq!(before, fs::read(file).unwrap());
+}
+
+#[test]
+fn matching_command_is_an_anchor_but_cannot_reassign_the_same_host_run() {
+    let (w, id) = started("turn-command");
+    let mut log = rows();
+    let command = "exec-00000000-0000-0000-0000-000000000012";
+    log[6]["payload"]["item"] = json!({"type":"CommandExecution","id":command});
+    let mut p = proof(&id, true);
+    p["item"]["type"] = json!("command_execution");
+    p["item"]["itemId"] = json!(format!("turn-item:provider:codex:native-item:{command}"));
+    p["item"]["visibility"] = json!("local");
+    log[11] = message(11, ITEM);
+    log[11]["payload"]["turn_id"] = json!("next");
+    log[11]["payload"]["root_turn_id"] = json!("next");
+    log.push(event(12, "task_complete", "next"));
+    source(&w, &log);
+    let dry = success(read(&w, &id, &p, None, &[]));
+    success(read(&w, &id, &p, dry["selection"].as_str(), &[]));
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let mut other = proof(&id, true);
+    reject(read(&w, &id, &other, None, &[]), "invalid_codex_turn");
+    assert_eq!(fs::read(&file).unwrap(), before);
+    let run = format!("run:thread:{ROOT}:ordinal:8");
+    other["run"]["runId"] = json!(run);
+    other["run"]["ordinal"] = json!(8);
+    other["item"]["runId"] = json!(run);
+    let next = success(read(&w, &id, &other, None, &[]));
+    assert_eq!(next["requests"], 1);
+    success(read(&w, &id, &other, next["selection"].as_str(), &[]));
+    close(&w);
+    rebuild(&w);
+    assert_eq!(task(&w)["total_tokens"], 1200);
+}
+
+#[test]
+fn a_late_compaction_response_settles_only_its_own_marker_even_after_run_end() {
+    let (w, id) = started("turn-late-usage");
+    let mut log = rows()[..6].to_vec();
+    log.push(json!({"ordinal":6,"type":"compacted","payload":{
+        "compaction_response_id":"private-later","latest_token_usage_record":log[5]["payload"]}}));
+    log.push(message(7, ITEM));
+    source(&w, &log);
+    let p = proof(&id, false);
+    let dry = success(read(&w, &id, &p, None, &[]));
+    success(read(&w, &id, &p, dry["selection"].as_str(), &[]));
+    close(&w);
+    rebuild(&w);
+    let gap = || {
+        success(command(
+            &w,
+            &["report", "runs", &work_item("one"), "--run", &id],
+        ))
+        .to_string()
+    };
+    let before = gap();
+    assert!(
+        before.contains("uncollected_tail") && before.contains("missing_compaction_response"),
+        "{before}"
+    );
+    assert_eq!(task(&w)["observed_input_tokens"], 300);
+    log.push(usage(8, TURN, "private-later"));
+    log.push(event(9, "task_complete", TURN));
+    source(&w, &log);
+    let done = proof(&id, true);
+    let dry = success(read(&w, &id, &done, None, &[]));
+    assert_eq!(dry["requests"], 2);
+    assert_eq!(dry["binding"]["observed_usage"]["input_tokens"], 600);
+    let key = dry["selection"].as_str();
+    success(read(&w, &id, &done, key, &[]));
+    assert_eq!(success(read(&w, &id, &done, key, &[]))["events_written"], 0);
+    rebuild(&w);
+    let after = gap();
+    assert!(
+        !after.contains("uncollected_tail") && !after.contains("missing_compaction_response"),
+        "{after}"
+    );
+    assert_eq!(task(&w)["total_tokens"], 800);
+}

@@ -18,6 +18,12 @@ fn state(status: ToolStatus) -> State {
 }
 
 impl Results {
+    pub(super) fn poll(&mut self, call: &Call) {
+        self.0
+            .entry(call.at.ordinal)
+            .or_default()
+            .insert((State::NonterminalPoll, None));
+    }
     pub(super) fn add(&mut self, call: &Call, at: Position, status: ToolStatus, pending: bool) {
         // A timestamp on a statusless output is not a verified completion time.
         let result = if pending && status == ToolStatus::Unknown {
@@ -109,6 +115,7 @@ impl Rollout<'_> {
             }
             tools.attempts += 1;
             match states.resolve(Outcome::Pending) {
+                Outcome::NonterminalPoll => tools.nonterminal_polls += 1,
                 Outcome::Pending => diag.pending_tools += 1,
                 Outcome::Unknown => tools.unknown += 1,
                 Outcome::Conflict => tools.conflicts += 1,

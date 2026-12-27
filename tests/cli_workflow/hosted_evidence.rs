@@ -16,6 +16,8 @@ mod members;
 mod outcomes;
 #[path = "hosted_revisions.rs"]
 mod revisions;
+#[path = "hosted_turn.rs"]
+mod turn;
 #[path = "hosted_work.rs"]
 mod work;
 

@@ -173,13 +173,21 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
         assert_eq!(source["guarded_import"]["scope"], "bounded_requests");
         if source["source"] == "codex_desktop_jsonl" {
             assert_eq!(source["guarded_import"]["native_tools"], "scoped_attempts");
+            assert_eq!(
+                source["guarded_import"]["code_mode"]["poll"],
+                "nonterminal_poll"
+            );
+            assert_eq!(
+                source["guarded_import"]["turn_evidence"]["source"],
+                "t3_thread_read"
+            );
         } else {
             assert!(source["guarded_import"].get("native_tools").is_none());
         }
         assert_eq!(
             source["guarded_import"]["launch_versions"],
             if source["source"] == "codex_desktop_jsonl" {
-                serde_json::json!([1, 3])
+                serde_json::json!([1, 3, 4])
             } else {
                 serde_json::json!([1, 2])
             }

@@ -18,6 +18,7 @@ runtime-version = 引擎版本
 host-preview = 请指定已获授权的原生文件。导入有界请求前使用 --harness t3tools/t3code/desktop、--run、--runtime、--evidence-file 预览，导入时提供 --expect-selection。
 selection = 选区摘要
 host-written = 写入记录数
+host-live-polls = 等待返回时仍在运行
 host-unknown-tools = 结果未知的工具调用
 host-conflicting-tools = 结果冲突的工具调用
 host-observation = 观测证据
