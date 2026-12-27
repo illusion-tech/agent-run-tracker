@@ -1630,7 +1630,8 @@ independently obtained [OpenAI response object](https://developers.openai.com/ap
 Do not supply a full API response. Verify the provider instance and native
 session and thread from the associated execution. The receipt must match
 an existing bound Codex response on all four identifiers. A missing member
-must be imported first. There is no equivalent Antigravity receipt reader.
+must be imported first. Antigravity has a separate [model-only
+receipt](#work-results-and-handoffs).
 
 ```json
 {
@@ -1745,7 +1746,7 @@ inspect `outcomes.retries` for distinct request retries, verified tool
 retry edges and linked Run redos. The intersection and
 union count tokens once per comparable request. Missing links or
 indivisible amounts leave those fields null. `report runs` and
-`projected_run` show only within-Run evidence.
+the request outcome preview show only within-Run retry evidence.
 
 Read `outcomes.requests` for the count and token amounts in each status
 group. `outcomes.success_rate.denominator` counts confirmed terminals. Unresolved
@@ -1837,8 +1838,10 @@ within existing links, `correct` for an independently verified replacement
 `withdraw` with an empty task list or null agent or phase to remove an
 assignment. Copy the complete corresponding cursor into `before`. Each
 entry in `edits` covers exactly one record and axis. A phase uses
-`{"axis":"phase","phase":"review"}` or another Run role. A tool attempt
-has its own key. Selecting a request never selects all its tools.
+`{"axis":"phase","phase":"review"}` with `research`, `implementation`,
+`review`, `repair`, `verification` or `triage`. The phase leaves the
+Run's initial role intact. A tool attempt has its own key. Selecting
+a request never selects all its tools.
 
 **Resolve a delegate.** Register the child with the verified parent
 (`run start --parent P`), entry surface and root runtime. Use the original
@@ -1865,6 +1868,82 @@ delegation. For an independently verified local root, use the storing
 Run ID followed by `:root`. This cannot convert a hosted delegate into
 the root. ART checks the consistency of the evidence. The operator
 remains responsible for the source of each assertion.
+
+#### Work results and handoffs
+
+Use `art --json report task TASK_ID --members` with the selected dataset
+to find the storing Run and original record keys. Take the result from
+an independent observation with an occurrence time. For example, an
+authorized delivery receipt may establish that only part of a patch
+arrived. Prepare this private export with the actual values and use the
+[two evidence commands](#independent-request-evidence) to preview, review
+and append it to the storing Run.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "run_01k6z8f7q2w9x4m3n5p6q7r8sa",
+  "observation": {
+    "source": "work_result",
+    "dataset": "demo",
+    "task_id": "gh:example/demo#1",
+    "evidence_id": "receipt-7",
+    "output_id": "patch-A",
+    "occurred_at_ms": 1796352970000,
+    "records": ["<original record_id>"],
+    "claim": {"kind":"delivery","status":"partial"}
+  }
+}
+```
+
+Supply a sorted, unique, nonempty list of records individually assigned
+to the item. Use a unique evidence ID per observation. Keep the same
+item, output ID, storing Run and records for every claim about that output.
+For a new revision with a different set of members choose a new output ID.
+ART publishes opaque references in place of the private output and receipt
+IDs. Do not include comments, patch content, account names or raw responses.
+
+| Claim kind | Other fields in `claim` |
+| --- | --- |
+| `delivery` | `status` is `delivered`, `partial` or `not_delivered`. |
+| `adoption` | `status` is `adopted`, `partial` or `not_adopted`. |
+| `acceptance` | `verdict` is `pass` or `changes`. Supply `reviewer` and, only with supporting evidence, the boolean `independent`. |
+| `handoff` | `next` identifies work by the receiving Run on the same item. |
+
+Both `reviewer` and `next` use an object with `run_id` and `record_id`.
+Review `projected_run.before`, `projected_run.after` and
+`projected_run.publication.requires_run` for the effect on outputs
+and the Run needed for publication. Confirm only the exact selection.
+A handoff records a transition between Runs. The active Run stays unchanged.
+Replaying an identical receipt adds no work. A later correction can
+detach the receipt from the current view. Check `analysis.gaps` and the
+detailed evidence for both occurrence and registration times.
+
+Read `member_work.analysis.outputs` for the contributing agents, reviewers,
+self-checks and separate results. A tool success, delivery or merge alone
+cannot prove adoption or independent approval. Positive independence
+evidence requires a distinct reviewer working in review or verification.
+A contributor to the output or a repairer on the same item cannot provide
+that independent check. Opposing claims remain `conflicting`. Missing
+evidence stays `unknown`. See [work analysis](architecture.md#work-analysis)
+for retry overlaps, cost scenarios and denominators.
+
+**A separate model receipt.** To establish a Gemini model on one
+Antigravity request, replace the whole `observation` above with a
+[verified response binding](sources/antigravity_transcript.md#provider-model-evidence)
+from an authorized source. The join must exist independently of the
+transcript. Omit the observation if the join is unavailable.
+
+```json
+{
+  "source": "gemini_generate_content",
+  "binding": {
+    "instance_id": "instance-A", "session_id": "session-A",
+    "step_index": 3, "response_id": "response-A"
+  },
+  "response": {"responseId":"response-A","modelVersion":"gemini-4-neon"}
+}
+```
 
 #### Preview identity and selection
 
@@ -2172,13 +2251,13 @@ link records of the work item. `--run` selects one Run file. ART refuses a Run
 that has not ended (`run_not_ended`) or links no work item
 (`run_without_work_item`), and a unit that selects nothing.
 
-**Corrected members.** Task selection follows original links and both
+**Corrections and results.** Task selection follows original links and both
 sides of [member changes](#member-attribution-and-corrections), even
 after a withdrawal. A file can contain work for several items. Review
 `files`, `member_scope.affected_tasks` and `member_scope.required_runs`
-with `--dry-run`. Every delegated endpoint in the history must be selected
-or already present at the baseline. A missing endpoint stops the
-publication. Review the missing Run separately. After obtaining permission
+with `--dry-run`. All delegation, reviewer and handoff endpoints in the
+history must be selected or already present at the baseline. A missing
+endpoint stops publication. Review the missing Run separately. After obtaining permission
 for the whole scope, repeat the same publication with
 `--expect-scope <member_scope.selection>` in place of `--dry-run`.
 A changed remote, base branch, baseline commit, selection or file
@@ -2549,8 +2628,8 @@ art --json --minify --repo "$repo" --data-repo "$data" report breakdown "$task" 
 ```
 
 - `--by` takes `role` (the default), `harness`, `model`, `status`, `runtime`,
-  `agent` or `all`. The last option includes the two execution distributions
-  when the task has bound requests.
+  `agent`, `reported-model` or `all`. The last option includes the additional
+  execution distributions when their evidence is present.
 - `--same-clock` states, for this query, that the Run timestamps are
   comparable. Give it only after you have verified that. It cannot resolve
   missing intervals or inconsistent measurements.
@@ -2597,6 +2676,12 @@ dimensions.
 - Groups by role, harness or status count Runs and show the sum and the count
   of reported wall times. A missing outcome keeps a null key and leaves its
   tokens unattributed.
+- `--by reported-model` groups a request by the unique provider model
+  on its own receipt. `by.reported_model` partitions the original linked
+  Run total. Missing and conflicting receipts contribute to the
+  unattributed split. Check `member_work.analysis.by_reported_model`
+  for corrected membership and separate unknown and conflicting amounts.
+  The native model label cannot fill a missing report.
 - Model groups count direct records by canonical model, effective effort and
   kind. Only requests that name a model and turn records support assignment; the
   labels of snapshots and summaries carry no token claim. Two snapshots of 9,000
@@ -2830,7 +2915,7 @@ milliseconds.
 | --- | --- |
 | `schema_version` | Integer 1. Unknown or duplicate fields are errors. |
 | `scope` | `dataset`, which matches the selected repository key, `study`, `snapshot`, `task_family`, `difficulty` and an optional common delivery `clock`. The intake window is `[start_ms, end_exclusive_ms)`. The observation period ends just before `cutoff_ms`, which is at or after the end of the intake window. |
-| `groups[]` | A unique plan `id` (`all` is reserved), `acceptance_rule`, `token_basis` and a nonempty `strategy` of role assignments. Each assignment names a `role` and optionally `harness`, `model` and `effort`, so a strategy can combine several agents. Keep tokenizer, caching and counting conventions fixed within one token basis. |
+| `groups[]` | A unique plan `id` (`all` is reserved), `acceptance_rule`, `token_basis` and a nonempty `strategy` of role assignments. A group can name a `permissions` label. Each assignment names a `role` and optionally `harness`, `runtime_id`, `model`, `model_layer` and `effort`. Keep tokenizer, caching and counting conventions fixed within one token basis. |
 | `members[]` | A unique canonical work item `task_id` in the GitHub repository that the dataset declares, its `group`, `entry_ms` inside the intake window and an optional verified `start_ms`. The start lies between the entry and the first known decision. |
 | `members[].outcome` | `accepted` or `abandoned` requires `decision_ref` and `outcome_ms`. `open` requires a `decision_ref` that confirms work still in progress at the cutoff, and takes no `outcome_ms`. Otherwise use `unknown` with neither. |
 | `members[].first` | The first independent decision under the rule of the group. `pass` and `changes` need `first_ref` and `first_at_ms`. A verified `not_submitted` requires only `first_ref`. Use `unknown` with neither when evidence is missing. |
@@ -2853,6 +2938,35 @@ of the work item or PR round count alone is no independent verdict.
   confirm compliance. A model named on a cumulative reading cannot claim all the
   work.
 
+**Member comparison.** Freeze permissions, the acceptance rule, the
+intake, the data and the cutoff together. The optional group label
+`permissions` records the study design. It cannot attest to observed
+privileges. A strategy entry can specify a registered `runtime_id` and,
+with a model, a `model_layer` of `configured`, `requested` or
+`provider_reported` (the member comparison default).
+
+Inspect `member_work.plan_assessment.dimensions` for request counts,
+token amounts and coverage. Read `role` from the member phase, `harness`
+from verified launches, and `runtime` from execution evidence. Inspect
+`effort` and all three model layers separately. `selected_layer` checks
+the declared model layer. Only a complete assignment can match
+`strategy`. A request that matches the engine of one assignment and the
+model of another may deviate from both. Coverage divides known matches
+and deviations by assessed requests. Unknowns and conflicts have their
+own groups. Unspecified criteria add no observations. If there is no
+planned assignment for the observed phase, record the role deviation
+and check the other axes against all planned alternatives.
+
+When `member_scope` appears, all groups use the same member policy for
+the per-acceptance numerator and pricing. An item without Run evidence
+prevents an exact rate. Mixed token bases suppress aggregate token
+amounts without discarding independently priced USD evidence.
+Review `member_work.boundary`,
+unassigned work and `analysis.mixed_runtime` separately. The original
+`included` and label comparisons remain available. Evidence appended
+later can change current output states. It cannot change the manifest's
+frozen `outcome` or `first` decision.
+
 **Population.** `included` counts the union of Runs and applies the same counter
 projection and tree coverage as `report task`. It includes failures,
 cancellations, retries, work on abandoned items, work after acceptance and
@@ -2871,8 +2985,8 @@ before the cutoff, unfinished work and uncommitted reviews.
   covering evidence can still prevent an exact total.
 
 **Tokens and cost per acceptance.** `per_accepted` keeps numerator and
-denominator: the whole included token amount and the number of confirmed
-acceptances. With zero acceptances or unknown outcomes it is null. An
+denominator for the chosen population. It divides the member token amount
+(or the whole included amount for a legacy study) by confirmed acceptances. With zero acceptances or unknown outcomes it is null. An
 incomplete numerator can prove a lower bound for a known positive denominator.
 `observed_tokens`, `lower_bound` and `≥` mark bounds. Without evidence the
 amount is null.

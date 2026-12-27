@@ -164,6 +164,18 @@ remain disputed. A tool outcome is independent of the planner
 outcome. The first start across all paired
 tools can bound planner latency. Replaying a result adds no time.
 
+## Provider model evidence
+
+The transcript alone cannot establish the provider model. Use the separate
+[evidence reader](../cli-design.md#work-results-and-handoffs) only when an
+independent source ties a planner step to a specific response. In Google's
+[GenerateContentResponse](https://aistudio.google.com/api-reference/generate-content),
+`responseId` identifies the response and `modelVersion` identifies the model
+used. Check the join on the same instance, session and step. Reject a response
+linked to two steps or two responses linked to one step. Conflicting model
+reports for the same binding withhold attribution. This projection supplies
+neither the usage nor the outcome. Keep the raw response and join private.
+
 ## Ranges
 
 `--from-step` and `--to-step` select responses by `step_index`, and `--since-ms`

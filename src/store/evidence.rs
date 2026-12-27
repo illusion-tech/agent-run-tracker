@@ -81,6 +81,14 @@ impl TelemetryDb {
                     observation.models.configured.observe(s.configured);
                     observation.models.requested.observe(s.requested);
                 }
+                ExecutionFact::GeminiResponse(r) => {
+                    facts
+                        .entry(r.subject.to_string())
+                        .or_default()
+                        .models
+                        .provider_reported
+                        .observe(Some(r.model));
+                }
                 ExecutionFact::OpenaiResponse(r) => {
                     let observation = facts.entry(r.subject.to_string()).or_default();
                     observation.receipts.push(usage::fields(&r.usage()));
@@ -115,7 +123,7 @@ impl Layer {
         }
     }
 
-    fn key(&self) -> &str {
+    pub(super) fn key(&self) -> &str {
         if let Some(m) = self.reported() {
             &m.id
         } else if self.0.is_empty() {
@@ -132,8 +140,8 @@ impl Layer {
 
 #[derive(Default)]
 pub(super) struct Models {
-    configured: Layer,
-    requested: Layer,
+    pub(super) configured: Layer,
+    pub(super) requested: Layer,
     pub provider_reported: Layer,
     conflicts: BTreeSet<&'static str>,
 }

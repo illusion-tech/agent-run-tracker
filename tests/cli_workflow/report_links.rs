@@ -680,9 +680,15 @@ fn repeated_output_without_reasoning_preserves_the_first_growth_after_rebuild() 
         "observed_tokens",
         9,
     );
+    // check_v1_binding added a repair link over cumulative counters.
+    // It is valid at its original scope and cannot be split into requests.
+    let mut with_link = task;
+    assert_eq!(with_link["member_work"]["analysis"]["unallocated_links"], 0);
+    with_link["member_work"]["analysis"]["unallocated_links"] = json!(1);
+    assert_eq!(read(&d, &["report", "task", TASK]), with_link);
     assert_eq!(
         read(&d, &["report", "task", TASK, "--db", "proof.db"]),
-        task
+        with_link
     );
     assert_eq!(
         read(

@@ -39,6 +39,14 @@ pub struct Response {
     pub reasoning_tokens: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeminiResponse {
+    pub subject: PublicAnchor,
+    pub response: PublicAnchor,
+    pub model: String,
+}
+
 impl Response {
     pub fn usage(&self) -> NormalizedUsage {
         NormalizedUsage {
@@ -98,6 +106,7 @@ pub(crate) fn host_fact(event: &EventEnvelope) -> Option<&ExecutionFact> {
                     | ExecutionFact::CodexMeter(_)
                     | ExecutionFact::Outcome(_)
                     | ExecutionFact::MemberChange(_)
+                    | ExecutionFact::WorkResult(_)
             ) =>
         {
             Some(fact)
@@ -112,6 +121,8 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
         ExecutionFact::CodexMeter(f) => f.valid(),
         ExecutionFact::Outcome(f) => f.valid(),
         ExecutionFact::MemberChange(c) => c.valid(),
+        ExecutionFact::WorkResult(f) => f.valid(),
+        ExecutionFact::GeminiResponse(r) => label(&r.model),
         ExecutionFact::CodexSampling(s) => {
             (s.configured.is_some() || s.requested.is_some())
                 && s.configured.as_ref().is_none_or(label)
@@ -165,6 +176,14 @@ pub(crate) fn check_targets(
                     || s.requested.as_ref().or(s.configured.as_ref()) != Some(raw_model_id)
                 {
                     return Err("invalid_sampling_source");
+                }
+            }
+            Some(ExecutionFact::GeminiResponse(r)) => {
+                if !subjects
+                    .get(&r.subject)
+                    .is_some_and(|m| m.runtime_id == crate::execution::ANTIGRAVITY_RUNTIME)
+                {
+                    return Err("missing_hosted_member");
                 }
             }
             Some(ExecutionFact::OpenaiResponse(r)) => {

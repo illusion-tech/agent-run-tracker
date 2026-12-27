@@ -16,7 +16,7 @@ use crate::usage::{FIELDS, INPUT, OUTPUT};
 pub(super) struct Snapshot {
     cutoff: i64,
     pub late: bool,
-    earliest: HashMap<String, i64>,
+    pub(super) earliest: HashMap<String, i64>,
 }
 
 impl Snapshot {

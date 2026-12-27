@@ -75,6 +75,7 @@ impl Text {
             self.section("Evidence", self.lang.text("compare-evidence"));
         }
         for (id, r) in rows {
+            let cost = r.analysis_cost();
             if r.warnings.contains("member_scope") {
                 self.member_work(&r.member_work);
             }
@@ -87,7 +88,7 @@ impl Text {
                     "incomparable".to_owned()
                 }
             } else {
-                format!("{}/{}", r.delivery_ms.len(), r.accepted)
+                self.population_ratio(r.delivery_ms.len(), r.accepted)
             };
             let failed = self.slice(&r.failed_or_cancelled);
             let abandoned = self.slice(&r.abandoned_only);
@@ -105,14 +106,8 @@ impl Text {
                         first = r.first_unknown
                     ),
                 );
-                if r.included.cost.has_amounts() || !r.included.cost.pricing_gaps.is_empty() {
-                    self.render_cost(
-                        "Estimate",
-                        "Estimated cost",
-                        "",
-                        &r.included.cost,
-                        id == "all",
-                    );
+                if cost.has_amounts() || !cost.pricing_gaps.is_empty() {
+                    self.render_cost("Estimate", "Estimated cost", "", cost, id == "all");
                     if let Some(cr) = &r.per_accepted_cost {
                         self.row("Per accepted cost", self.cost_rate(Some(cr)));
                     }
@@ -123,12 +118,9 @@ impl Text {
                         self.lang,
                         "compare-items",
                         timed = timed,
-                        with = r.with_runs,
-                        items = r.items,
-                        included = r.included.runs,
-                        linked = r.linked_runs,
-                        known = known,
-                        prs = known + pr.unknown_prs
+                        with = self.population_ratio(r.with_runs, r.items),
+                        included = self.population_ratio(r.included.runs, r.linked_runs),
+                        known = self.population_ratio(known, known + pr.unknown_prs)
                     ),
                 );
                 self.row(
@@ -142,21 +134,19 @@ impl Text {
                     ),
                 );
             } else {
-                let cost_basis = r
-                    .included
-                    .cost
+                let cost_basis = cost
                     .cost_basis
                     .map_or_else(|| "none".to_owned(), |b| b.as_str().to_owned());
-                let total_usd = self.usd_optional(r.included.cost.estimated_cost_usd);
-                let observed_usd = self.usd_optional(r.included.cost.observed_estimated_cost_usd);
+                let total_usd = self.usd_optional(cost.estimated_cost_usd);
+                let observed_usd = self.usd_optional(cost.observed_estimated_cost_usd);
                 self.row("Group", format!(
-                    "id={id} accepted={}/{} tokens={} per_accepted={} cost_basis={cost_basis} total_usd={total_usd} observed_usd={observed_usd} per_accepted_cost={} first_pass_known={} delivery_p50_ms={} p90_ms={} pr_rounds={} known_prs={known} unknown_prs={}",
-                    r.accepted, r.items, self.compare_tokens(r.included.amount), self.rate(r.per_accepted.as_ref()),
+                    "id={id} accepted={} tokens={} per_accepted={} cost_basis={cost_basis} total_usd={total_usd} observed_usd={observed_usd} per_accepted_cost={} first_pass_known={} delivery_p50_ms={} p90_ms={} pr_rounds={} known_prs={known} unknown_prs={}",
+                    self.population_ratio(r.accepted,r.items),self.compare_tokens(r.analysis_amount()), self.rate(r.per_accepted.as_ref()),
                     self.cost_rate(r.per_accepted_cost.as_ref()),
                     first(r,"unknown"), self.optional(r.p50_ms), self.optional(r.p90_ms), self.optional(pr.observed_rounds), pr.unknown_prs
                 ));
-                if r.included.cost.cost_basis == Some(ReportedCostBasis::Mixed) {
-                    for (basis, bc) in &r.included.cost.cost_by_basis {
+                if cost.cost_basis == Some(ReportedCostBasis::Mixed) {
+                    for (basis, bc) in &cost.cost_by_basis {
                         self.row(
                             "Group cost",
                             format!(
@@ -182,9 +172,9 @@ impl Text {
                     }
                 }
                 if id == "all" {
-                    self.render_pricelist_and_gaps("", &r.included.cost);
-                } else if !r.included.cost.pricing_gaps.is_empty() {
-                    self.render_pricing_gaps("", &r.included.cost);
+                    self.render_pricelist_and_gaps("", cost);
+                } else if !cost.pricing_gaps.is_empty() {
+                    self.render_pricing_gaps("", cost);
                 }
             }
             self.hosted_evidence(&r.included.request_coverage, &r.included.model_evidence);
@@ -261,6 +251,14 @@ impl Text {
         self.finish()
     }
 
+    fn population_ratio(&self, count: usize, population: usize) -> String {
+        if population == 0 {
+            self.unknown()
+        } else {
+            format!("{count}/{population}")
+        }
+    }
+
     fn compare_table<'a>(&mut self, rows: impl Iterator<Item = (&'a str, &'a Row)>) {
         let mut table = vec![
             [
@@ -278,8 +276,8 @@ impl Text {
         for (id, r) in rows {
             table.push([
                 field(id),
-                format!("{}/{}", r.accepted, r.items),
-                self.compare_tokens(r.included.amount),
+                self.population_ratio(r.accepted, r.items),
+                self.compare_tokens(r.analysis_amount()),
                 self.rate(r.per_accepted.as_ref()),
                 first(r, &self.unknown()),
                 duration(r.p50_ms, &self.unknown()),

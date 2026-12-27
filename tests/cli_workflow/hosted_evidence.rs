@@ -10,6 +10,8 @@ use std::{fs, process::Output};
 mod members;
 #[path = "hosted_outcomes.rs"]
 mod outcomes;
+#[path = "hosted_work.rs"]
+mod work;
 
 pub(super) fn evidence(
     w: &Workspace,

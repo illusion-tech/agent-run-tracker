@@ -34,7 +34,7 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 34. Writers refresh the derived claim catalog at
+projection for layout 35. Writers refresh the derived claim catalog at
 version 13. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -48,6 +48,16 @@ are no members. A historical multi-item Run has no implicit split.
 Validation, rebuild and publication reject conflicting successors and
 missing delegated endpoints. For files with corrections use the
 [whole-file preview](cli-design.md#publication-art-publish) before pushing.
+
+The new v3 `work_result` and `gemini_response` facts require updated
+readers even for ended Runs. They do not replace native measurements.
+The member phase `repair` leaves the role on the original Run intact.
+Keep legacy `observed`, `plan_deviation` and Run totals for reproducibility.
+Use the member analysis and its coverage when comparing hosted work.
+A provider gap can reduce pricing coverage even when an old model label
+had a price. Keep the registry, pricelist, manifest and frozen input fixed
+when reproducing a comparison. Rebuilding the cache cannot recover facts
+that were absent from a historical snapshot.
 
 Only a T3 Run accepts `hosted_member` facts. Each native request needs
 one matching fact in that Run. Importing an unbound file, reassigning

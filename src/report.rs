@@ -639,7 +639,8 @@ impl Text {
             + usize::from(missing_ts > 0)
             + usize::from(before_pl > 0)
             + usize::from(missing_rate > 0)
-            + usize::from(incomplete_usage > 0);
+            + usize::from(incomplete_usage > 0)
+            + usize::from(d.member_gaps.results != Default::default());
         if self.pretty {
             self.title("DOCTOR", self.quantity(total, "item"));
             for (key, n) in [

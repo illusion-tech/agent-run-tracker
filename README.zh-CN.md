@@ -210,6 +210,8 @@ Antigravity 启动证据 v2 还可保留等待结果的工具尝试。用 `repor
 成功率只统计已确认终态的请求。证据不全时报告会标明样本范围，并单列未决尝试。
 用 `report task 工作项ID --members` 分开查看保存记录的 Run、实际执行者和每笔工作的归属。
 可[预览并更正归属](docs/cli-design.md#member-attribution-and-corrections)，原始请求保持不变。
+[沿交接记录追踪产出](docs/cli-design.md#work-results-and-handoffs)，分别核对谁交付、是否采用、谁独立验收。
+按提供方实报计算的估价与配置、请求情景的假设估价分列。
 发布前请核对整份文件涉及的工作项。0.11.0 尚未登记该入口。
 
 ## 数据与隐私

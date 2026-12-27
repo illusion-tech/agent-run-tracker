@@ -1,6 +1,7 @@
 //! Compare declared plans on one frozen population. Only the manifest can
 //! establish an acceptance decision; only the projection can supply usage.
 
+pub mod assessment;
 mod cohort;
 mod evidence;
 
@@ -11,7 +12,7 @@ use serde::Serialize;
 
 use super::{PrReworkSummary, TelemetryDb, breakdown::Amount};
 use crate::pricing::{CostEvidence, ReportedCostBasis};
-pub use cohort::{Assignment, Cohort, Plan, Scope};
+pub use cohort::{Assignment, Cohort, ModelLayer, Plan, Scope};
 use cohort::{First, Member, Outcome};
 use evidence::{Population, Snapshot};
 
@@ -131,6 +132,30 @@ pub struct TreeObservation {
 }
 
 impl Row {
+    /// The text view and the rate numerator must describe the same population.
+    pub fn analysis_amount(&self) -> Amount {
+        let work = &self.member_work;
+        if work.revised {
+            Amount {
+                tokens: work.total_tokens,
+                observed_tokens: work
+                    .total_tokens
+                    .is_none()
+                    .then(|| work.assigned.tokens.or(work.assigned.observed_tokens))
+                    .flatten()
+                    .filter(|_| work.assigned.requests > 0),
+            }
+        } else {
+            self.included.amount
+        }
+    }
+    pub fn analysis_cost(&self) -> &CostEvidence {
+        if self.member_work.revised {
+            &self.member_work.assigned.cost
+        } else {
+            &self.included.cost
+        }
+    }
     fn count(&mut self, m: &Member, clock: bool) {
         self.items += 1;
         match m.outcome {
@@ -172,6 +197,20 @@ impl Row {
     }
 
     fn finish(&mut self, mixed_rules: bool) {
+        if self.member_work.revised {
+            self.warnings.insert("member_scope");
+            if self.open > 0 || self.warnings.contains("unfinished_run") {
+                self.member_work.total_tokens = None;
+                self.member_work.exact_request_count = None;
+                self.member_work.request_count_known = false;
+            }
+            if self.member_work.boundary.requests > 0 {
+                self.warnings.insert("member_scope_boundary");
+            }
+            if self.member_work.analysis.mixed_runtime {
+                self.warnings.insert("mixed_runtime");
+            }
+        }
         self.delivery_ms.sort_unstable();
         if self.items == 0 {
             self.warnings.insert("empty_group");
@@ -208,32 +247,13 @@ impl Row {
             self.p90_ms = Some(self.delivery_ms[self.accepted - self.accepted / 10 - 1]);
         }
         let work = &self.member_work;
-        let a = if work.revised {
-            self.warnings.insert("member_scope");
-            if work.boundary.requests > 0 {
-                self.warnings.insert("member_scope_boundary");
-            }
-            Amount {
-                tokens: work.total_tokens,
-                observed_tokens: work
-                    .assigned
-                    .tokens
-                    .or(work.assigned.observed_tokens)
-                    .filter(|_| work.assigned.requests > 0),
-            }
-        } else {
-            self.included.amount
-        };
+        let a = self.analysis_amount();
         self.per_accepted = a.tokens.or(a.observed_tokens).map(|n| Rate {
             numerator: n,
             denominator: self.accepted,
             lower_bound: a.tokens.is_none(),
         });
-        let c = if work.revised {
-            &work.assigned.cost
-        } else {
-            &self.included.cost
-        };
+        let c = self.analysis_cost();
         if let Some(basis) = c.cost_basis
             && basis != ReportedCostBasis::Mixed
             && let Some(usd) = c.estimated_cost_usd.or(c.observed_estimated_cost_usd)
@@ -344,23 +364,59 @@ impl TelemetryDb {
         if mixed_basis {
             all.warnings.insert("token_basis_mismatch");
         }
+        // Membership is evaluated at the same cutoff. A boundary may be
+        // internal to the whole cohort but external to either subgroup.
+        let mut grouped = vec![Vec::new(); rows.len()];
+        let mut union = Vec::new();
+        for (id, (idx, _)) in &tasks {
+            union.push((*id).to_owned());
+            grouped[*idx].push((*id).to_owned());
+        }
+        let entries = tasks
+            .iter()
+            .map(|(task, (_, m))| (*task, m.entry_ms))
+            .collect();
+        let project = |group: &[String], plan| {
+            self.select_members(
+                group,
+                false,
+                Default::default(),
+                Some(super::members::CohortScope {
+                    plan,
+                    entries: &entries,
+                    earliest: &snapshot.earliest,
+                }),
+            )
+        };
+        all.member_work = project(&union, None)?;
+        for ((group, row), plan) in grouped.iter().zip(&mut rows).zip(&cohort.groups) {
+            row.member_work = project(group, Some(plan))?;
+            all.member_work.revised |= row.member_work.revised;
+        }
+        // Do not compare a neighboring plan's historical label estimate
+        // with a member-only numerator in the same study.
+        if all.member_work.revised {
+            for row in &mut rows {
+                row.member_work.revised = true;
+            }
+        }
         let basis_set: BTreeSet<_> = rows
             .iter()
-            .filter_map(|r| r.included.cost.cost_basis)
+            .filter_map(|r| r.analysis_cost().cost_basis)
             .collect();
         if basis_set.contains(&ReportedCostBasis::Mixed)
             || basis_set.len() > 1
-            || all.included.cost.cost_basis == Some(ReportedCostBasis::Mixed)
+            || all.analysis_cost().cost_basis == Some(ReportedCostBasis::Mixed)
         {
             warnings.insert("cost_basis_mismatch");
             all.warnings.insert("cost_basis_mismatch");
         }
         let version_sets: BTreeSet<&[String]> = rows
             .iter()
-            .filter(|r| !r.included.cost.pricelist_versions.is_empty())
-            .map(|r| r.included.cost.pricelist_versions.as_slice())
+            .filter(|r| !r.analysis_cost().pricelist_versions.is_empty())
+            .map(|r| r.analysis_cost().pricelist_versions.as_slice())
             .collect();
-        if all.included.cost.pricelist_versions.len() > 1 || version_sets.len() > 1 {
+        if all.analysis_cost().pricelist_versions.len() > 1 || version_sets.len() > 1 {
             warnings.insert("pricelist_version_mismatch");
             all.warnings.insert("pricelist_version_mismatch");
         }
@@ -383,19 +439,11 @@ impl TelemetryDb {
                 break;
             }
         }
-        // Membership is evaluated at the same cutoff. A boundary may be
-        // internal to the whole cohort but external to either subgroup.
-        let mut grouped = vec![Vec::new(); rows.len()];
-        let mut union = Vec::new();
-        for (id, (idx, _)) in &tasks {
-            union.push((*id).to_owned());
-            grouped[*idx].push((*id).to_owned());
-        }
-        all.member_work = self.select_members(&union, false, Default::default(), true)?;
-        for (group, row) in grouped.iter().zip(&mut rows) {
-            row.member_work = self.select_members(group, false, Default::default(), true)?;
-        }
         all.finish(mixed_rules);
+        if mixed_basis {
+            all.per_accepted = None;
+            all.member_work.withhold_mixed_tokens();
+        }
         let groups = cohort
             .groups
             .into_iter()
@@ -442,7 +490,7 @@ fn detect_pricelist_mismatches(
     let mut by_model_group: BTreeMap<String, BTreeMap<String, BTreeSet<PricelistEntryKey>>> =
         BTreeMap::new();
     for (plan, row) in plans.iter().zip(rows.iter()) {
-        if let Some(pricelist) = &row.included.cost.pricelist {
+        if let Some(pricelist) = &row.analysis_cost().pricelist {
             for model in &pricelist.models {
                 let entry = PricelistEntryKey {
                     effective_date: model.effective_date.clone(),
@@ -461,7 +509,7 @@ fn detect_pricelist_mismatches(
             }
         }
     }
-    if let Some(pricelist) = &all.included.cost.pricelist {
+    if let Some(pricelist) = &all.analysis_cost().pricelist {
         for model in &pricelist.models {
             union_by_model
                 .entry(model.canonical_model.clone())
@@ -482,7 +530,7 @@ fn detect_pricelist_mismatches(
     }
     warnings.insert("pricelist_entry_mismatch");
     for row in rows.iter_mut() {
-        if let Some(pricelist) = &row.included.cost.pricelist
+        if let Some(pricelist) = &row.analysis_cost().pricelist
             && pricelist
                 .models
                 .iter()

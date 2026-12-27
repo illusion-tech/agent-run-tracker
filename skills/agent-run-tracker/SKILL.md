@@ -208,8 +208,10 @@ models separate. Report a missing provider model as unknown.
 
 On releases with `report task --members`, [inspect assignments](references/ingestion.md#fixed-members)
 before attributing work to an agent or item. Keep the storing Run intact.
-For a publication containing corrections, review both ends and every
-affected file before confirming the exact scope.
+For [work results](references/ingestion.md#work-results), check delivery,
+adoption and independent review separately. When publishing corrections
+or work results, review both ends and every affected file before
+confirming the exact scope.
 
 If the file is unknown, check `sources[].locate.supported` for the verified
 surface and format. [Locate the session](references/locating.md) only with

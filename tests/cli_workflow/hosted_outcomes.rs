@@ -358,6 +358,18 @@ fn a16_retry_layers_do_not_add_the_same_request_twice() {
     assert_eq!(r["request_tokens"], 600);
     assert_eq!(r["intersection_tokens"], 600, "{r}");
     assert_eq!(r["union_tokens"], 800);
+    let split = &report["member_work"]["analysis"]["by_agent"];
+    let child = &split[format!("{run}:child-1")];
+    assert_eq!(child["requests"]["succeeded"]["tokens"], 600);
+    assert_eq!(child["request_retries"]["tokens"], 600);
+    assert_eq!(child["run_redos"]["tokens"], 600);
+    assert_eq!(child["retry_intersection"]["tokens"], 600);
+    assert_eq!(child["retry_union"]["tokens"], 600);
+    assert_eq!(split["unknown"]["tool_retries"], 1);
+    assert_eq!(
+        split[format!("{run}:root")]["requests"]["failed"]["tokens"],
+        200
+    );
     assert_eq!(report["tool_logical_calls"], 1);
     assert_eq!(report["tool_total_attempts"], 2);
     // A second reference to the same redo with unresolved membership
@@ -374,6 +386,11 @@ fn a16_retry_layers_do_not_add_the_same_request_twice() {
     assert_eq!(retries["tool_retries"], 1);
     assert!(retries["intersection_tokens"].is_null());
     assert!(retries["union_tokens"].is_null());
+    assert_eq!(partial["member_work"]["analysis"]["unallocated_links"], 1);
+    assert!(
+        partial["member_work"]["analysis"]["by_agent"][format!("{run}:child-1")]["retry_union"]
+            .is_null()
+    );
 }
 
 #[test]

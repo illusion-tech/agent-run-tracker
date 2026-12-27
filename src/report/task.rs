@@ -68,6 +68,111 @@ impl Text {
         };
         self.row("Member work", line);
         self.member_gaps(&m.gaps);
+        let analysis = &m.analysis;
+        for h in &analysis.handoffs {
+            let from = h.from_agents.iter().cloned().collect::<Vec<_>>().join(", ");
+            let to = h.to_agent.clone().unwrap_or_else(|| self.unknown());
+            let task = h.task_id.clone();
+            let line = if self.pretty {
+                msg!(self.lang, "work-link", from = from, to = to, task = task)
+            } else {
+                format!("task={task} from={from} to={to}")
+            };
+            self.row("Handoff", line);
+        }
+        for o in &analysis.outputs {
+            let agents = o.agents.iter().cloned().collect::<Vec<_>>().join(", ");
+            let status = |s: &str| self.lang.text(&format!("work-{s}"));
+            let line = if self.pretty {
+                msg!(
+                    self.lang,
+                    "work-output",
+                    task = o.task_id.clone(),
+                    agents = agents,
+                    delivery = status(o.delivery),
+                    adoption = status(o.adoption),
+                    review = status(o.acceptance),
+                    independent = status(o.independent_acceptance),
+                    checks = o.self_checks
+                )
+            } else {
+                format!(
+                    "task={} output={} agents={agents} delivery={} adoption={} acceptance={} independent={} self_checks={}",
+                    o.task_id,
+                    o.output,
+                    o.delivery,
+                    o.adoption,
+                    o.acceptance,
+                    o.independent_acceptance,
+                    o.self_checks
+                )
+            };
+            self.row("Output", line);
+        }
+        for (actor, activity) in &analysis.by_agent {
+            for (stage, a) in &activity.by_phase {
+                if stage == "unknown" && m.members.is_empty() {
+                    continue;
+                }
+                let tokens = self.amount("tokens", a.tokens, a.observed_tokens);
+                let line = if self.pretty {
+                    msg!(
+                        self.lang,
+                        "work-stage",
+                        actor = actor.clone(),
+                        stage = stage.clone(),
+                        tokens = tokens,
+                        requests = a.requests,
+                        attempts = a.tool_attempts
+                    )
+                } else {
+                    format!(
+                        "actor={actor} phase={stage} {tokens} requests={} attempts={}",
+                        a.requests, a.tool_attempts
+                    )
+                };
+                self.row("Agent phase", line);
+            }
+        }
+        for (layer, cost) in [
+            ("configured", &analysis.hypothetical_configured),
+            ("requested", &analysis.hypothetical_requested),
+        ] {
+            let usd = if let Some(n) = cost.estimated_cost_usd {
+                self.format_usd(n)
+            } else if let Some(n) = cost.observed_estimated_cost_usd {
+                format!("≥{}", self.format_usd(n))
+            } else {
+                continue;
+            };
+            let line = if self.pretty {
+                msg!(self.lang, "work-scenario", layer = layer, usd = usd)
+            } else {
+                format!("layer={layer} hypothetical_usd={usd}")
+            };
+            self.row("Scenario", line);
+        }
+        if let Some(plan) = &m.plan_assessment {
+            for (axis, d) in &plan.dimensions {
+                let line = if self.pretty {
+                    msg!(
+                        self.lang,
+                        "work-plan",
+                        dimension = *axis,
+                        known = d.known,
+                        all = d.requests,
+                        deviations = d.deviations,
+                        conflicts = d.conflicts
+                    )
+                } else {
+                    format!(
+                        "axis={axis} known={}/{} deviations={} conflicts={}",
+                        d.known, d.requests, d.deviations, d.conflicts
+                    )
+                };
+                self.row("Plan coverage", line);
+            }
+        }
         for row in &m.members {
             let actor = match &row.agent.value {
                 agent_run_tracker::attribution::Value::Agent { agent: Some(name) } => name.clone(),
@@ -99,7 +204,31 @@ impl Text {
     }
 
     pub(super) fn member_gaps(&mut self, g: &agent_run_tracker::store::members::Gaps) {
-        if g == &Default::default() {
+        let r = &g.results;
+        if r != &Default::default() {
+            let line = if self.pretty {
+                msg!(
+                    self.lang,
+                    "work-gaps",
+                    delivery = r.missing_delivery,
+                    adoption = r.missing_adoption,
+                    review = r.missing_independent_review,
+                    conflicts = r.conflicting_outputs,
+                    detached = r.detached_evidence
+                )
+            } else {
+                format!(
+                    "delivery_unknown={} adoption_unknown={} independent_unknown={} conflicts={} detached={}",
+                    r.missing_delivery,
+                    r.missing_adoption,
+                    r.missing_independent_review,
+                    r.conflicting_outputs,
+                    r.detached_evidence
+                )
+            };
+            self.row("Output gaps", line);
+        }
+        if g.unallocated_members + g.unresolved_agents + g.unmeasured_records == 0 {
             return;
         }
         let detail = if self.pretty {

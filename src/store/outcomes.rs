@@ -19,7 +19,7 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    fn add(&mut self, amount: Amount) {
+    pub(super) fn add(&mut self, amount: Amount) {
         self.tokens = if self.requests == 0 {
             amount.tokens
         } else {
@@ -92,6 +92,8 @@ struct Request {
 #[derive(Default)]
 struct Attempt {
     request: Option<PublicAnchor>,
+    key: Option<String>,
+    retry: bool,
     states: States,
     starts: BTreeSet<i64>,
     ends: BTreeSet<i64>,
@@ -101,6 +103,7 @@ struct Attempt {
 pub(super) struct Accumulator {
     report: Report,
     requests: HashMap<String, Request>,
+    tools: HashMap<String, (Outcome, bool)>,
     intervals: HashMap<String, Vec<(i64, i64)>>,
     retries: BTreeSet<String>,
     tokens: HashMap<String, u64>,
@@ -120,6 +123,8 @@ impl Accumulator {
         let mut attempts = HashMap::<PublicAnchor, Attempt>::new();
         let mut calls = BTreeSet::new();
         for fact in db.observations(run, false)? {
+            let attempt_key=matches!(&fact, ExecutionFact::Outcome(f) if matches!(f.as_ref(),Fact::ToolAttempt{..}))
+                .then(||fact.clone().event(run,0).ingest_event_id);
             let ExecutionFact::Outcome(f) = fact else {
                 continue;
             };
@@ -134,11 +139,16 @@ impl Accumulator {
                     request,
                     ..
                 } => {
-                    attempts.entry(attempt).or_default().request = request.clone();
+                    let a = attempts.entry(attempt).or_default();
+                    a.request = request.clone();
+                    a.key = attempt_key;
                     self.report.tools.logical_calls += usize::from(calls.insert(call));
                     self.report.tools.unlinked_attempts += usize::from(request.is_none());
                 }
-                Fact::ToolRetry { .. } => *self.report.retries.tool_retries.get_or_insert(0) += 1,
+                Fact::ToolRetry { next, .. } => {
+                    attempts.entry(next).or_default().retry = true;
+                    *self.report.retries.tool_retries.get_or_insert(0) += 1;
+                }
                 Fact::ToolResult {
                     exit,
                     attempt,
@@ -174,6 +184,9 @@ impl Accumulator {
             let tools = &mut self.report.tools;
             tools.attempts += 1;
             let state = a.states.resolve(Outcome::Pending);
+            if let Some(key) = a.key {
+                self.tools.insert(key, (state, a.retry));
+            }
             tools.unresolved_results += usize::from(!state.confirmed());
             *tools.results.entry(state).or_default() += 1;
             if let (Some(s), Some(e)) = (single(&a.starts), single(&a.ends))
@@ -251,6 +264,21 @@ impl Accumulator {
             return Err("unbound_outcome".into());
         }
         Ok(())
+    }
+
+    pub(super) fn member_state(
+        &self,
+        record: &str,
+        measurement: Option<&Measurement>,
+    ) -> (Outcome, bool) {
+        match measurement {
+            Some(m) => self
+                .requests
+                .get(&m.request_id)
+                .map(|r| (r.states.resolve(Outcome::Unknown), r.retry)),
+            None => self.tools.get(record).copied(),
+        }
+        .unwrap_or((Outcome::Unknown, false))
     }
 
     pub fn intervals(&mut self, run: &str) -> Vec<(i64, i64)> {

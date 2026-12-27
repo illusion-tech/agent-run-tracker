@@ -31,8 +31,9 @@ accepts an authorized projection from an independent inventory or a
 matched OpenAI response. It can also record [tool attempts and retry edges](cli-design.md#request-outcomes-and-retries)
 within a verified scope. It has no locator, network access or ability to
 create requests. The launch evidence file binds a selection and cannot
-serve as its own complete inventory. Antigravity planner labels remain
-native labels without a provider receipt contract.
+serve as its own complete inventory. For Antigravity, accept an independently
+matched [Gemini response](sources/antigravity_transcript.md#provider-model-evidence)
+as evidence for one step. The native planner label alone remains unverified.
 
 A direct Codex CLI Run can opt into [process metering](cli-design.md#verified-codex-process-metering)
 when the source advertises `process_meter`. A verified rollout can
