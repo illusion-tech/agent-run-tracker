@@ -138,12 +138,13 @@ fn matched(
     Ok((session.to_owned(), selected))
 }
 
-pub(super) fn select(
-    run: &str,
-    producer: &str,
-    raw: &str,
-    items: &[&Item],
-) -> Result<Vec<EventEnvelope>, Reason> {
+struct Selection {
+    session: String,
+    selected: HashSet<String>,
+    lines: Vec<(usize, Value)>,
+}
+
+fn selection(raw: &str, items: &[&Item]) -> Result<Selection, Reason> {
     let keys: HashMap<_, _> = items.iter().filter_map(|item| reference(item)).collect();
     if keys.is_empty() {
         return Err(Reason::Activity);
@@ -165,6 +166,28 @@ pub(super) fn select(
     let (session, selected) = matched(&lines, &keys)?;
     // A different session in a fork cannot close this session's active tail.
     lines.retain(|(_, row)| row["sessionId"] == session);
+    Ok(Selection {
+        session,
+        selected,
+        lines,
+    })
+}
+
+pub(super) fn session(raw: &str, items: &[&Item]) -> Result<String, Reason> {
+    Ok(selection(raw, items)?.session)
+}
+
+pub(super) fn select(
+    run: &str,
+    producer: &str,
+    raw: &str,
+    items: &[&Item],
+) -> Result<Vec<EventEnvelope>, Reason> {
+    let Selection {
+        session,
+        selected,
+        lines,
+    } = selection(raw, items)?;
     let mut events = claude_transcript::parse(run, producer, Some(&session), false, &lines)
         .map_err(|_| Reason::Native)?;
     events.retain(|event| {

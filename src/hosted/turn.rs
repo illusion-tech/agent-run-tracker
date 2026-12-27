@@ -141,6 +141,26 @@ enum Record {
     Compaction(u64, Compacted),
 }
 
+/// Group launches by session. Resolution still checks the full header,
+/// selected item and each response.
+pub(super) fn session(raw: &str) -> Result<String, Reason> {
+    let text = raw
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .lines()
+        .next()
+        .ok_or(Reason::Native)?;
+    let row: Line<'_> = serde_json::from_str(text).map_err(|_| Reason::Native)?;
+    if row.kind != "session_meta" || row.ordinal != 0 {
+        return Err(Reason::Session);
+    }
+    let h: Header = decode(&row)?;
+    if h.id != h.session_id || !usable(&h.id) {
+        return Err(Reason::Session);
+    }
+    Ok(h.id)
+}
+
 impl Activity {
     pub(super) fn ordinal(&self) -> u64 {
         self.run.ordinal

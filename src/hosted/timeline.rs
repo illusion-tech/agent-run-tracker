@@ -228,24 +228,59 @@ impl Plan {
     /// Each change of engine or provider instance starts a separate
     /// execution identity. Preserve the full expected task span on every
     /// segment, including when a later write is interrupted.
-    fn partition(mut self, targets: &[RunTarget], files: usize) -> Result<Vec<Self>, Reason> {
-        self.validate(&targets[0], files)?;
+    fn partition(
+        mut self,
+        targets: &[RunTarget],
+        files: &[PathBuf],
+        cli: &GlobalOpts,
+    ) -> Result<Vec<Self>, CliError> {
+        self.validate(&targets[0], files.len())
+            .map_err(|r| r.error(cli))?;
         self.recent_runs.sort_by_key(|r| r.ordinal);
         let mut segments: Vec<Self> = Vec::new();
         let mut items: HashMap<String, Vec<Item>> = HashMap::new();
         for item in self.items {
             items.entry(item.run_id.clone()).or_default().push(item);
         }
+        // A provider restart requires a distinct target. Every session
+        // key is independently checked again on the native read path.
+        let mut native = None;
+        let mut logs = HashMap::new();
         for run in self.recent_runs {
-            if segments
+            let changed = segments
                 .last()
                 .and_then(|p| p.recent_runs.last())
                 .is_none_or(|prev| {
                     prev.provider_instance_id != run.provider_instance_id
                         || prev.engine() != run.engine()
-                })
-            {
-                let target = targets.get(segments.len()).ok_or(Reason::Segment)?;
+                });
+            if changed {
+                native = None;
+            }
+            let mut restarted = false;
+            if let Some(i) = run.file_index {
+                let refs: Vec<_> = items.get(&run.run_id).into_iter().flatten().collect();
+                let key = if run.engine() == Some(ANTIGRAVITY_RUNTIME) {
+                    antigravity::session(&refs, &run.provider_instance_id)
+                } else {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = logs.entry(i) {
+                        slot.insert(read(&files[i], cli)?);
+                    }
+                    let raw = &logs[&i];
+                    if run.engine() == Some(CLAUDE) {
+                        claude::session(raw, &refs)
+                    } else {
+                        turn::session(raw)
+                    }
+                }
+                .map_err(|r| r.error(cli))?;
+                restarted = native.as_ref().is_some_and(|old| old != &key);
+                native = Some(key);
+            }
+            if changed || restarted {
+                let target = targets
+                    .get(segments.len())
+                    .ok_or_else(|| Reason::Segment.error(cli))?;
                 let from = if let Some(last) = segments.last_mut() {
                     last.to_ordinal = run.ordinal - 1;
                     run.ordinal
@@ -263,14 +298,16 @@ impl Plan {
                     task_interval: [self.from_ordinal, self.to_ordinal],
                 });
             }
-            let segment = segments.last_mut().ok_or(Reason::Segment)?;
+            let segment = segments
+                .last_mut()
+                .ok_or_else(|| Reason::Segment.error(cli))?;
             if let Some(rows) = items.remove(&run.run_id) {
                 segment.items.extend(rows);
             }
             segment.recent_runs.push(run);
         }
         if segments.len() != targets.len() {
-            return Err(Reason::Segment);
+            return Err(Reason::Segment.error(cli));
         }
         Ok(segments)
     }
@@ -722,9 +759,7 @@ impl Input {
             read(&self.evidence_file, cli)?
         };
         let plan: Plan = serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
-        let segments = plan
-            .partition(&targets, self.file.len())
-            .map_err(|r| r.error(cli))?;
+        let segments = plan.partition(&targets, &self.file, cli)?;
         let collect = |i: usize, held: &str| {
             Reader {
                 cli,
