@@ -20,6 +20,13 @@ Antigravity transcript. Both expose `guarded_import` for
 evidence and the selected native members separately. Neither combination
 enables directory discovery. Direct imports keep their existing interfaces.
 
+The separate [evidence reader](cli-design.md#independent-request-evidence)
+accepts an authorized projection from an independent inventory or a
+matched OpenAI response. It has no locator, network access or ability to
+create requests. The launch evidence file binds a selection and cannot
+serve as its own complete inventory. Antigravity planner labels remain
+native labels without a provider receipt contract.
+
 ## Sources
 
 | Source | Adapter version | Reads | Command | Selects a Run by |

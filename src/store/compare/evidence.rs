@@ -78,6 +78,7 @@ struct Selection<'a> {
 // here; in particular, a service duration is not a delivery clock.
 #[derive(Default)]
 pub(super) struct Population<'a> {
+    models: HashMap<&'a str, crate::store::evidence::ModelEvidence>,
     members: HashMap<&'a str, crate::request_coverage::RequestCoverage>,
     tree_members: HashMap<&'a str, crate::request_coverage::RequestCoverage>,
     usage: HashMap<&'a str, RunUsage>,
@@ -136,13 +137,16 @@ impl<'a> Population<'a> {
                 }
                 let identities = p.identity.entry(id).or_default();
                 for record in db.measurements(id)? {
+                    if record.hosted_models.is_some() {
+                        p.models.entry(id).or_default().observe(&record);
+                    }
                     let members = if record.row.scope.is_tree() {
                         &mut p.tree_members
                     } else {
                         &mut p.members
                     };
                     record.observe_request(members.entry(id).or_default());
-                    let key = ModelKey::from_record(&record);
+                    let key = ModelKey::from_label(&record);
                     if record.missing_baseline {
                         p.baseline_gaps.insert(id);
                     }
@@ -324,6 +328,9 @@ impl<'a> Population<'a> {
             || row.open > 0
             || row.warnings.contains("unfinished_run");
         let mut totals = self.slice(runs, false, mixed);
+        if partial {
+            totals.request_coverage.mark_incomplete();
+        }
         row.warnings.append(&mut totals.warnings);
         if !mixed && !runs.is_empty() {
             if totals.amount.tokens.is_none() {
@@ -369,11 +376,19 @@ impl<'a> Population<'a> {
             if let Some(seen) = self.members.get(id) {
                 members.include_observations(seen);
             }
+            if let Some(models) = self.models.get(id) {
+                result.model_evidence.include(models);
+            }
             if !direct && let Some(seen) = self.tree_members.get(id) {
                 members.include_observations(seen);
             }
         }
-        result.request_coverage = members.resolve();
+        result.request_coverage = if direct {
+            // A filtered direct-only slice has no independent inventory.
+            members.resolve()
+        } else {
+            members.for_runs(runs.iter().map(|r| &r.proof))
+        };
         let nodes: Vec<_> = runs.iter().copied().map(node).collect();
         let coverage = cover(&nodes, usage);
         let mut record_warnings = |messages: Vec<String>| {

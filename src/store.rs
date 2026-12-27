@@ -35,6 +35,7 @@ use crate::usage::{self, Bounds, Semantics};
 pub mod breakdown;
 pub mod compare;
 mod details;
+pub mod evidence;
 pub mod links;
 mod measurements;
 mod rewrites;
@@ -148,6 +149,8 @@ pub struct PrReworkSummary {
 /// 按 Task 汇总的可信统计视图。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskSummary {
+    #[serde(skip_serializing_if = "evidence::ModelEvidence::is_empty")]
+    pub model_evidence: evidence::ModelEvidence,
     pub task_id: String,
     pub total_runs: usize,
     /// Runs that also link other work items. Their usage counts whole here
@@ -238,6 +241,8 @@ pub struct GlobalSummary {
 /// 缺口与未解析提交诊断视图（`art report doctor`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
+    #[serde(skip_serializing_if = "evidence::ModelEvidence::is_empty")]
+    pub model_evidence: evidence::ModelEvidence,
     pub request_coverage: crate::request_coverage::RequestCounts,
     /// Runs with a gap other than the lower bounds of
     /// [`lower_bound_only`].
@@ -381,7 +386,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 31;
+const CACHE_SCHEMA_VERSION: u32 = 32;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -406,6 +411,7 @@ const INVALID_CONTEXT: &str = "invalid_context";
 
 /// Derived tables, cleared when a business repo is loaded again.
 const DERIVED_TABLES: &[&str] = &[
+    "execution_observations",
     "hosted_members",
     "ingested_events",
     "projection_state",
@@ -573,11 +579,20 @@ impl TelemetryDb {
                 );
                 CREATE TABLE IF NOT EXISTS hosted_members (
                     entity TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    subject TEXT NOT NULL,
                     record_id TEXT NOT NULL UNIQUE,
                     response TEXT UNIQUE,
                     runtime_id TEXT NOT NULL,
-                    agent_ref TEXT NOT NULL
+                    agent_ref TEXT NOT NULL,
+                    UNIQUE(owner,subject)
                 );
+                CREATE TABLE IF NOT EXISTS execution_observations (
+                    owner TEXT NOT NULL,
+                    inventory INTEGER NOT NULL,
+                    fact TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_observations_run ON execution_observations(owner, inventory);
                 -- Records of retired sources: never usage, only a usage gap
                 -- of their Run.
                 CREATE TABLE IF NOT EXISTS retired_records (
@@ -710,6 +725,7 @@ impl TelemetryDb {
                 CREATE INDEX IF NOT EXISTS run_tasks_by_task ON run_tasks (task_id);
                 CREATE TABLE IF NOT EXISTS requests (
                     request_id TEXT PRIMARY KEY,
+                    native_bounds TEXT,
                     run_id TEXT NOT NULL,
                     native_message_id TEXT,
                     source TEXT NOT NULL DEFAULT '',
@@ -888,7 +904,7 @@ impl TelemetryDb {
                            r.lo_reasoning_output_tokens, r.ended_at_ms,
                            r.lo_cost_usd, r.cost_share_nanos, r.cost_share_after,
                            r.uncached_input_tokens, r.lo_uncached_input_tokens,
-                           r.cost_basis, r.started_at_ms, r.recorded_at_ms
+                           r.cost_basis, r.started_at_ms, r.recorded_at_ms, r.native_bounds
                     FROM requests r
                     WHERE NOT (r.source = 'codex_desktop_jsonl' AND r.scope = 'run_self' AND EXISTS (
                         SELECT 1 FROM desktop_usage d WHERE d.run_id = r.run_id
@@ -903,7 +919,7 @@ impl TelemetryDb {
                            source_anchor, input_tokens, cache_read_input_tokens,
                            cache_write_input_tokens, output_tokens, reasoning_output_tokens, NULL,
                            NULL, NULL, NULL, NULL, NULL,
-                           NULL, NULL, NULL
+                           NULL, NULL, NULL, NULL
                     FROM desktop_usage WHERE has_summary;
                 -- The proofs of one file and selection in a Run, merged:
                 -- the files only grow, so what any import showed holds. A
@@ -1722,14 +1738,16 @@ impl TelemetryDb {
             } => {
                 let entity = RecordKey::decode(&m.record_id)?.entity(&event.run_id);
                 self.conn.execute(
-                    "INSERT INTO hosted_members (entity, record_id, response, runtime_id, agent_ref)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO hosted_members (entity, record_id, response, runtime_id, agent_ref, owner, subject)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         entity,
                         m.record_id,
                         m.response.as_ref().map(|r| r.as_str()),
                         m.runtime_id,
                         m.agent_ref,
+                        event.run_id,
+                        m.subject().as_str(),
                     ],
                 ).map_err(|_| "执行归属冲突 (conflicting_host_binding)".to_owned())?;
             }
@@ -1754,6 +1772,13 @@ impl TelemetryDb {
                         "根主体声明冲突或缺少相符的 Run 起点 (invalid_root_declaration)".into(),
                     );
                 }
+            }
+            EventPayload::ExecutionEvidence { fact } => {
+                self.conn.execute(
+                    "INSERT INTO execution_observations (owner, inventory, fact) VALUES (?1, ?2, ?3)",
+                    params![event.run_id, matches!(fact, crate::schema::ExecutionFact::RunInventory(_)),
+                        serde_json::to_string(fact).map_err(|e| e.to_string())?]
+                ).map_err(|e| e.to_string())?;
             }
             EventPayload::TaskLinked { task_id } => {
                 self.conn
@@ -2153,6 +2178,10 @@ impl TelemetryDb {
 
     /// Insert a request, or apply a later metadata revision of it.
     fn upsert_request(&self, fact: &RequestFact) -> Result<(), String> {
+        // Reconcile supplements against the disclosed values, before a zero
+        // total can imply an otherwise unstated subset.
+        let native_bounds = (fact.source == DESKTOP_SOURCE && fact.scope == "request")
+            .then(|| serde_json::to_string(&fact.bounds).expect("six scalar ranges"));
         let mut fact = fact.clone();
         let (bounds, conflicts) = fact.bounds.project(Semantics::of(&fact.source));
         if !conflicts.is_empty() {
@@ -2187,10 +2216,10 @@ impl TelemetryDb {
                     lo_input_tokens, lo_cache_read_input_tokens, lo_cache_write_input_tokens,
                     lo_output_tokens, lo_reasoning_output_tokens, metadata_revision, ended_at_ms,
                     lo_cost_usd, uncached_input_tokens, lo_uncached_input_tokens,
-                    cost_basis, started_at_ms, recorded_at_ms
+                    cost_basis, started_at_ms, recorded_at_ms, native_bounds
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                          ?30, ?31, ?32, ?33, ?34)
+                          ?30, ?31, ?32, ?33, ?34, ?35)
                 ON CONFLICT(request_id) DO UPDATE SET
                     raw_model_id = excluded.raw_model_id,
                     effective_effort = excluded.effective_effort,
@@ -2234,6 +2263,7 @@ impl TelemetryDb {
                     fact.cost_basis,
                     fact.started_at_ms,
                     fact.recorded_at_ms,
+                    native_bounds,
                 ],
             )
             .map_err(|err| format!("写入 request_completed 失败: {err}"))?;
@@ -3075,12 +3105,15 @@ impl TelemetryDb {
                 events.push(ev);
             }
             if events.iter().any(|e| {
-                crate::execution::member(e).is_some()
+                crate::observations::host_fact(e).is_some()
                     || matches!(&e.payload, EventPayload::RunStarted { harness_id, .. }
                         if harness_id == crate::identity::T3_DESKTOP)
             }) {
                 let mut checker = crate::rules::RunChecker::new(&events[0].run_id);
                 for (i, event) in events.iter().enumerate() {
+                    if let Some(problem) = crate::rules::record_violations(event).first() {
+                        return Err(format!("{}:{}: {problem}", file.display(), i + 1));
+                    }
                     checker.push(i + 1, event);
                 }
                 if let Some((line, violation)) = checker.finish().first() {
@@ -3444,9 +3477,24 @@ impl TelemetryDb {
             while let Some(row) = rows.next()? {
                 members.observe_entity(&row.get::<_, String>(0)?);
             }
-            Ok(members.resolve())
+            Ok(members)
         };
-        read().map_err(|err| format!("查询请求覆盖失败: {err}"))
+        let members = read().map_err(|err| format!("查询请求覆盖失败: {err}"))?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT run_id, harness_id FROM runs")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut proofs = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let harness: String = row.get(1).map_err(|e| e.to_string())?;
+            proofs.push(if harness == crate::identity::T3_DESKTOP {
+                self.run_proof(&row.get::<_, String>(0).map_err(|e| e.to_string())?)?
+            } else {
+                Default::default()
+            });
+        }
+        Ok(members.for_runs(&proofs))
     }
 
     /// 诊断采集缺口与未解析主干提交（`art report doctor`）。
@@ -3607,8 +3655,17 @@ impl TelemetryDb {
         let mut unpriced_missing_rate_requests = 0_u64;
         let mut unpriced_missing_rates = BTreeSet::new();
         let mut unpriced_incomplete_usage_requests = 0_u64;
+        let mut model_evidence = evidence::ModelEvidence::default();
         for run_id in diag_run_ids {
             for record in self.measurements(&run_id)? {
+                model_evidence.observe(&record);
+                if let Some(model) = record
+                    .hosted_models
+                    .as_ref()
+                    .and_then(|m| m.provider_reported.reported())
+                {
+                    note_unregistered(&mut unregistered_models, model);
+                }
                 let mut saw_missing_timestamp = false;
                 let mut saw_before_pricelist = false;
                 let mut saw_missing_rate = false;
@@ -3626,6 +3683,8 @@ impl TelemetryDb {
                         }
                         PricingGap::IncompleteUsage => saw_incomplete_usage = true,
                         PricingGap::UnregisteredOrUnknownModel
+                        | PricingGap::MissingProviderModel
+                        | PricingGap::ConflictingProviderModels
                         | PricingGap::HistoricalPricelistVersionUnknown => {}
                     }
                 }
@@ -3640,6 +3699,7 @@ impl TelemetryDb {
             .map(|pl| pl.pricelist_version().to_owned());
 
         Ok(DoctorReport {
+            model_evidence,
             request_coverage: self.repository_requests()?,
             completeness_gaps,
             lower_bound_runs,
@@ -3718,7 +3778,16 @@ impl TelemetryDb {
         let mut inferred_initial_output = false;
         let mut pricing_gaps: BTreeSet<String> = BTreeSet::new();
 
+        let mut model_evidence = evidence::ModelEvidence::default();
         let coverage = self.task_coverage(&runs, |run, item| {
+            model_evidence.observe(item);
+            if let Some(m) = item
+                .hosted_models
+                .as_ref()
+                .and_then(|m| m.provider_reported.reported())
+            {
+                note_unregistered(&mut unregistered_models, m);
+            }
             for gap in &item.pricing_gaps {
                 pricing_gaps.insert(gap.code());
             }
@@ -3866,13 +3935,22 @@ impl TelemetryDb {
         let run_api_duration_ms = coverage.api.and_then(|a| a.exact);
         let observed_run_api_duration_ms = coverage.api.map(|a| a.lo);
 
-        let request_count_known = single_model_requests > 0
-            && run_level_usage_summaries == 0
-            && cumulative_turn_snapshots == 0
-            && turn_usage_records == 0
-            && !runs.iter().any(|run| run.missing_usage);
-        let request_latency_known =
-            request_count_known && observed_request_latency_count == single_model_requests;
+        let request_coverage = members.for_runs(runs.iter().map(|r| &r.proof));
+        let request_count_known = if runs
+            .iter()
+            .any(|r| r.harness_id == crate::identity::T3_DESKTOP)
+        {
+            request_coverage.request_count_known
+        } else {
+            single_model_requests > 0
+                && run_level_usage_summaries == 0
+                && cumulative_turn_snapshots == 0
+                && turn_usage_records == 0
+                && !runs.iter().any(|run| run.missing_usage)
+        };
+        let request_latency_known = request_count_known
+            && single_model_requests > 0
+            && observed_request_latency_count == single_model_requests;
         if single_model_requests == 0 && run_level_usage_summaries + turn_usage_records > 0 {
             coverage_warnings.push("观测到 0 条逐请求记录，实际请求数与单次延迟未知".to_string());
         }
@@ -3907,7 +3985,8 @@ impl TelemetryDb {
             run_api_duration_ms,
             observed_run_api_duration_ms,
             single_model_requests,
-            request_coverage: members.resolve(),
+            model_evidence,
+            request_coverage,
             run_level_usage_summaries,
             cumulative_turn_snapshots,
             turn_usage_records,

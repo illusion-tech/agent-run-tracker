@@ -61,6 +61,7 @@ pub(super) struct Measurement {
     pub request_id: String,
     pub runtime_id: Option<String>,
     pub agent_ref: Option<String>,
+    pub hosted_models: Option<super::evidence::Models>,
     pub splittable: bool,
     pub model: Option<ModelId>,
     pub effort: String,
@@ -336,6 +337,11 @@ impl TelemetryDb {
         report_mode: bool,
     ) -> Result<Vec<Measurement>, String> {
         let mut reports = self.resumed_outputs(run_id)?;
+        let mut observations = if report_mode {
+            self.observations_by_request(run_id)?
+        } else {
+            HashMap::new()
+        };
         let registry = if report_mode {
             Some(agent_run_registry::pricelist().map_err(|err| err.to_string())?)
         } else {
@@ -355,7 +361,8 @@ impl TelemetryDb {
                         request_id, lo_cost_usd, cost_share_nanos,
                         cost_share_after, uncached_input_tokens,
                         lo_uncached_input_tokens, cost_basis, started_at_ms,
-                        recorded_at_ms, ended_at_ms, hosted.runtime_id, hosted.agent_ref
+                        recorded_at_ms, ended_at_ms, hosted.runtime_id, hosted.agent_ref,
+                        hosted.subject, native_bounds
                  FROM projected_requests
                  LEFT JOIN hosted_members hosted ON hosted.entity = request_id
                  WHERE run_id = ?1",
@@ -421,6 +428,29 @@ impl TelemetryDb {
                     usage
                 };
                 let lo_cost_usd: Option<f64> = row.get(23)?;
+                let (hosted_models, usage) = match row.get::<_, Option<String>>(34)? {
+                    Some(subject) if report_mode => {
+                        let native = row
+                            .get::<_, Option<String>>(35)?
+                            .map(|s| {
+                                serde_json::from_str::<Bounds>(&s).map_err(|e| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        35,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(e),
+                                    )
+                                })
+                            })
+                            .transpose()?
+                            .unwrap_or(usage);
+                        let (models, bounds) = observations
+                            .remove(&subject)
+                            .unwrap_or_default()
+                            .reconcile(native);
+                        (Some(models), bounds)
+                    }
+                    _ => (None, usage),
+                };
                 let native_cost_basis: Option<String> = row.get(28)?;
                 let started_at_ms: Option<i64> = row.get(29)?;
                 let recorded_at_ms: Option<i64> = row.get(30)?;
@@ -450,10 +480,14 @@ impl TelemetryDb {
                     None => effort,
                 };
                 let (cost, pricing_gaps, share_basis) = if report_mode {
-                    let priced = pricing::price_record(
+                    let pricing_model = match &hosted_models {
+                        Some(m) => m.provider_reported.reported(),
+                        None => model.as_ref(),
+                    };
+                    let mut priced = pricing::price_record(
                         kind,
                         &source,
-                        model.as_ref(),
+                        pricing_model,
                         &usage,
                         started_at_ms,
                         ended_at_ms,
@@ -463,6 +497,16 @@ impl TelemetryDb {
                         native_cost_basis.as_deref(),
                         registry,
                     );
+                    if let Some(m) = &hosted_models
+                        && pricing_model.is_none()
+                        && matches!(priced.outcome, RecordCostOutcome::Unpriced)
+                    {
+                        priced.gaps = vec![if m.provider_reported.conflicting() {
+                            PricingGap::ConflictingProviderModels
+                        } else {
+                            PricingGap::MissingProviderModel
+                        }];
+                    }
                     let gap_codes: Vec<String> = priced.gaps.iter().map(PricingGap::code).collect();
                     match priced.outcome {
                         RecordCostOutcome::Native { basis, scalar } => (
@@ -517,6 +561,7 @@ impl TelemetryDb {
                     request_id,
                     runtime_id: row.get(32)?,
                     agent_ref: row.get(33)?,
+                    hosted_models,
                     splittable: request_delta && scope == "run_self",
                     model,
                     effort,

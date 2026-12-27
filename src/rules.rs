@@ -146,6 +146,18 @@ fn execution_evidence_shape(
             return;
         }
         ExecutionFact::RootRuntimeDeclared(root) => root,
+        other => {
+            if !crate::observations::valid(other)
+                || event.native_event_id.is_some()
+                || event.recorded_at_ms.is_none()
+            {
+                out.push(Violation::new(
+                    "invalid_execution_evidence",
+                    "无效的请求补证",
+                ));
+            }
+            return;
+        }
     };
     match agent_run_registry::runtimes() {
         Err(err) => out.push(Violation::new("runtime_registry", err.to_string())),
@@ -1157,7 +1169,7 @@ impl RunChecker {
                 held.push(share);
             }
         }
-        if crate::execution::member(event).is_some() {
+        if crate::observations::host_fact(event).is_some() {
             self.hosted_line.get_or_insert(line);
         }
         match &event.payload {

@@ -881,6 +881,25 @@ impl<'a> Rollout<'a> {
         for response in &self.responses {
             let event = self.request_event(response)?;
             if self.filter.includes(response.at.ordinal) {
+                if let [record] = response.records.as_slice() {
+                    let configured = record
+                        .turn_context
+                        .as_ref()
+                        .or(response.fallback_context.as_ref())
+                        .and_then(|c| c.model.as_deref())
+                        .filter(|m| model_label(m).is_ok())
+                        .map(str::to_owned);
+                    let requested = record.model.clone().filter(|m| !m.is_empty());
+                    if configured.is_some() || requested.is_some() {
+                        diag.sampling.insert(
+                            response.at.ordinal,
+                            crate::observations::Selection {
+                                configured,
+                                requested,
+                            },
+                        );
+                    }
+                }
                 events.push(event.clone());
             }
             if defer_usage {
@@ -966,7 +985,7 @@ impl<'a> Rollout<'a> {
 
 /// A model name is a safe label, or two safe labels joined by one `/`: a
 /// provider and its model, such as `moonshotai/kimi-k3`.
-fn model_label(value: &str) -> Result<(), String> {
+pub(crate) fn model_label(value: &str) -> Result<(), String> {
     match value.split_once('/') {
         Some((provider, model)) if !model.contains('/') => {
             label(provider)?;

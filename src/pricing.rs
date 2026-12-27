@@ -231,6 +231,8 @@ impl Serialize for CostEvidence {
 /// Specific reason why exact (or any) pricelist cost could not be determined for a request.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PricingGap {
+    MissingProviderModel,
+    ConflictingProviderModels,
     UnregisteredOrUnknownModel,
     ModelNotInPricelist(String),
     MissingTimestamp,
@@ -244,6 +246,8 @@ impl PricingGap {
     pub fn code(&self) -> String {
         match self {
             Self::UnregisteredOrUnknownModel => "unregistered_or_unknown_model".to_owned(),
+            Self::MissingProviderModel => "missing_provider_model".to_owned(),
+            Self::ConflictingProviderModels => "conflicting_provider_models".to_owned(),
             Self::ModelNotInPricelist(model) => format!("model_not_in_pricelist:{model}"),
             Self::MissingTimestamp => "missing_timestamp".to_owned(),
             Self::BeforeEarliestEffectiveDate => "before_pricelist_effective_date".to_owned(),

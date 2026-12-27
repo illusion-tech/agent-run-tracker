@@ -17,6 +17,12 @@ are described on their GitHub Release pages.
   Reports distinguish observed requests from an independently established
   total. Files with mixed tools, unresolved overlap or unsupported history
   still need further evidence and have no guarded write path.
+- **Independent evidence for T3 requests** (#188). Preview an upstream
+  Run inventory or a minimal OpenAI response receipt with `ingest evidence`.
+  Reconcile missing usage on an existing request. Reports distinguish
+  configuration, sampling choice and the model reported by the provider.
+  A conflicting receipt keeps its own record and withholds the disputed
+  exact value.
 
 ### Upgrading
 
@@ -24,6 +30,10 @@ are described on their GitHub Release pages.
   T3 Runs or the new v3 `execution_evidence` records. Rebuild the local
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime.
+- T3 request counts now require independent coverage. Cost estimates and
+  cost-bearing model groups for bound requests use provider evidence.
+  An unconfirmed model can therefore leave a cost unknown. Direct imports
+  retain their existing interpretation.
 - Codex logs with both session and thread metadata now check each identity
   separately. Contradictions, a self-parent and late re-keying are rejected.
   An overlapping CLI meter blocks T3 Codex attribution in either order.

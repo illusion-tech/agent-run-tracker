@@ -86,6 +86,15 @@ independent delegation observation. A rollback marker, a fork or a missing
 initial baseline blocks this write path. Unnumbered files, tool batches
 and usage summaries also remain outside it.
 
+For a bound request on version `0.179.0`, `turn_context.model` supplies
+`configured`. An explicit `token_usage_record.model` supplies `requested`.
+The client may have fallen back to the turn model before recording this
+choice. ART's own fallback cannot establish a sampling choice. An
+unrecognized runtime version leaves both evidence layers unknown.
+The response ID identifies a possible join and says nothing about the
+executing model. See [independent request evidence](../cli-design.md#independent-request-evidence)
+for provider receipts. Direct imports and their native labels are unchanged.
+
 ### Pending tools and the last line
 
 - A call with a join key is pending until its output states a structured

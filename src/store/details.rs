@@ -96,6 +96,8 @@ pub struct RunUsageDetail {
 /// The original Run fields plus the available measurements for that Run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunDetail {
+    #[serde(skip_serializing_if = "super::evidence::ModelEvidence::is_empty")]
+    pub model_evidence: super::evidence::ModelEvidence,
     #[serde(flatten)]
     pub run: RunListRow,
     pub harness_id: String,
@@ -119,6 +121,19 @@ pub(super) struct ModelKey {
 
 impl ModelKey {
     pub fn from_record(record: &measurements::Measurement) -> Self {
+        let mut key = Self::from_label(record);
+        // Cost-bearing distributions must use the same model as pricing.
+        if let Some(layers) = &record.hosted_models {
+            key.model_id = layers
+                .provider_reported
+                .reported()
+                .map(|model| model.id.clone());
+        }
+        key
+    }
+
+    /// The legacy cohort's observed and plan_deviation fields use native labels.
+    pub fn from_label(record: &measurements::Measurement) -> Self {
         Self {
             model_id: record
                 .model
@@ -236,6 +251,7 @@ pub struct RunDetails {
 }
 
 pub(super) struct RunInfo {
+    pub proof: crate::request_coverage::RunProof,
     pub row: RunListRow,
     pub parent_run_id: Option<String>,
     pub harness_id: String,
@@ -291,7 +307,9 @@ impl TelemetryDb {
                 let mut direct = Accumulator::default();
                 let mut tree = Accumulator::default();
                 let mut members = crate::request_coverage::RequestCoverage::default();
+                let mut model_evidence = super::evidence::ModelEvidence::default();
                 for record in self.measurements(&info.row.run_id)? {
+                    model_evidence.observe(&record);
                     record.observe_request(&mut members);
                     if record.row.scope.is_tree() {
                         tree.push(record);
@@ -301,7 +319,8 @@ impl TelemetryDb {
                 }
                 Ok(RunDetail {
                     run: info.row,
-                    request_coverage: members.resolve(),
+                    model_evidence,
+                    request_coverage: members.for_runs([&info.proof]),
                     harness_id: info.harness_id,
                     started_at_ms: info.started_at_ms,
                     ended_at_ms: info.ended_at_ms,
@@ -367,6 +386,7 @@ impl TelemetryDb {
                         gap_reason.as_deref(),
                     );
                     Ok(RunInfo {
+                        proof: Default::default(),
                         parent_run_id: row.get(12)?,
                         harness_id: row.get(8)?,
                         started_at_ms: row.get(9)?,
@@ -402,6 +422,12 @@ impl TelemetryDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("读取 list_runs 失败: {err}"))?;
         for info in &mut runs {
+            // A whole-Run inventory cannot allocate requests among its work items.
+            if info.harness_id == crate::identity::T3_DESKTOP
+                && !(task_filter.is_some() && info.row.shared)
+            {
+                info.proof = self.run_proof(&info.row.run_id)?;
+            }
             self.resumed_gap_reason(&info.row.run_id, &mut info.row.gap_reason)?;
         }
         Ok(runs)

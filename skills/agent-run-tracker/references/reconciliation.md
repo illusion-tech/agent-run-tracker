@@ -178,6 +178,14 @@ Keep work without an execution binding unassigned even if the Run has a
 declared root engine. Never add different distributions together or sum
 work item totals that share Runs.
 
+For bound T3 requests read `model_evidence.configured`, `requested`
+and `provider_reported` as three views of the same calls. Never add
+them together. Only the provider view can support a model cost estimate.
+Check `routing_differences` and `usage_conflicts`. An independently
+verified exact request count can coexist with partial usage, and an
+exact token total can coexist with an unknown count. A shared Run's
+inventory cannot tell you how many requests belong to each work item.
+
 - Use the whole task as the denominator only if both values are exact and the
   total is positive. Never subtract two lower bounds.
 - The model label of a snapshot does not establish its share of tokens.

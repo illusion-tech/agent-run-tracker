@@ -534,6 +534,12 @@ pub enum ExecutionFact {
     RootRuntimeDeclared(RootRuntime),
     /// An independently supplied host observation joined to a native record.
     HostedMember(Box<crate::execution::HostedMember>),
+    /// Only the native turn configuration and sampling selection.
+    CodexSampling(crate::observations::Sampling),
+    /// An independently observed provider response for one bound call.
+    OpenaiResponse(crate::observations::Response),
+    /// A complete upstream enumeration for one closed Run.
+    RunInventory(Box<crate::observations::Inventory>),
 }
 
 impl ExecutionFact {

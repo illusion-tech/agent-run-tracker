@@ -34,7 +34,7 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 31. Writers refresh the derived claim catalog at
+projection for layout 32. Writers refresh the derived claim catalog at
 version 11. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -51,6 +51,16 @@ original interpretation. An incompatible late header fails the read.
 The independent request counts in reports are read-time projections.
 Older records can establish observed members even when no independent
 manifest exists. Keep the exact count unknown in that case.
+
+The development reader accepts three additional v3 `execution_evidence`
+facts for T3 Runs. They are `run_inventory`, `codex_sampling` and
+`openai_response`. Rebuild earlier development caches even if no new
+facts have arrived. The reader never upgrades `raw_model_id` to provider
+evidence. For a bound request, an estimate or model cost group that
+previously used the native label can now be unknown. Its original label
+remains in legacy cohort comparisons. Direct imports keep their prior
+pricing rules. The documented [independent evidence procedure](cli-design.md#independent-request-evidence)
+requires a compatible writer, reader and validator.
 
 ## Harness formats are read at their named generations
 

@@ -31,6 +31,7 @@ mod desktop;
 mod projection;
 mod totals;
 pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
+pub(crate) use desktop::model_label;
 pub(crate) use totals::complete_summary_usage;
 
 /// The ordinal and revision of a Desktop response record, from its decoded
@@ -136,6 +137,9 @@ pub(crate) fn source_anchor(provenance: &Provenance) -> &str {
 /// Non-sensitive diagnostics shared by preview and import.
 #[derive(Debug, Default, Serialize)]
 pub struct Diagnostics {
+    /// Captured before the compatibility label falls back to turn context.
+    #[serde(skip)]
+    pub sampling: BTreeMap<u64, crate::observations::Selection>,
     #[serde(skip)]
     pub preview: super::preview::Evidence,
     pub source: Option<&'static str>,
