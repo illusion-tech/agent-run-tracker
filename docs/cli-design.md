@@ -1970,10 +1970,18 @@ Read `member_work.analysis.outputs` for the contributing agents, reviewers,
 self-checks and separate results. A tool success, delivery or merge alone
 cannot prove adoption or independent approval. Positive independence
 evidence requires a distinct reviewer working in review or verification.
-A contributor to the output or a repairer on the same item cannot provide
-that independent check. Opposing claims remain `conflicting`. Missing
-evidence stays `unknown`. See [work analysis](architecture.md#work-analysis)
-for retry overlaps, cost scenarios and denominators.
+A contributor to the output cannot provide that independent check. Nor
+can a reviewer who had begun a repair on the same item when the verdict
+was reached. That verdict counts as a self-check. A verdict reached
+before the reviewer's first repair record stays independent. Set
+`occurred_at_ms` to the time the verdict was reached, read on the clock
+of the native records. Do not use the time you register it. ART never
+places a verdict before the cited review record. When one of the
+reviewer's repair records states no native time, an otherwise earlier
+verdict supports neither result. Opposing claims remain `conflicting`.
+Missing evidence stays `unknown`. See
+[work analysis](architecture.md#work-analysis) for the ordering rule,
+retry overlaps, cost scenarios and denominators.
 
 **A separate model receipt.** To establish a Gemini model on one
 Antigravity request, replace the whole `observation` above with a

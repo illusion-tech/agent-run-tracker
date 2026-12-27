@@ -176,8 +176,10 @@ original record set fixed. Use a separate receipt for each fact.
 - A `handoff` needs the receiving Run and record in `next`. It leaves
   the worktree's active Run unchanged.
 - For `acceptance`, verify the `reviewer` Run and record, the verdict
-  and any explicit independence attestation. A repairer's self-check
-  cannot prove an independent pass. A merge cannot supply a verdict.
+  and any explicit independence attestation. Set `occurred_at_ms` to
+  the time the verdict was reached. A reviewer's recheck after starting
+  a repair of the item is a self-check. It cannot prove an independent
+  pass. A merge cannot supply a verdict.
 
 Review `before`, `after` and `publication` under `projected_run` before
 confirming. Compare agents and gaps under `member_work.analysis` afterwards.

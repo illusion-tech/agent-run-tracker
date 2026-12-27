@@ -1,5 +1,6 @@
 //! Project outcomes and costs onto the same included members used by the
-//! item, Run, breakdown and cohort queries. No joining on timestamps.
+//! item, Run, breakdown and cohort queries. No joining on timestamps:
+//! native times only order a review verdict against its reviewer's repair.
 use super::{Amounts, Sum};
 use crate::{
     attribution::{Run, Value},
@@ -10,8 +11,9 @@ use crate::{
     store::{TelemetryDb, links, measurements::Measurement},
     work::{Adoption, Claim, Delivery, Observation, Phase, Verdict},
 };
+use rusqlite::OptionalExtension;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct Activity {
@@ -311,6 +313,85 @@ fn status(set: BTreeSet<&'static str>) -> &'static str {
     }
 }
 
+/// One agent's repair of one work item, over every storing Run.
+#[derive(Default)]
+struct Repair {
+    records: BTreeSet<(String, String)>,
+    /// The earliest native time that any of the records states.
+    began: Option<i64>,
+    /// A record without a native time can precede all the others.
+    untimed: bool,
+}
+
+/// When a review verdict was reached, relative to the start of its
+/// reviewer's repair of the same work item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Before,
+    After,
+    Unknown,
+}
+
+impl Repair {
+    fn observe(&mut self, owner: &str, key: &str, times: &[i64]) {
+        self.records.insert((owner.to_owned(), key.to_owned()));
+        match times.iter().min() {
+            Some(&first) => self.began = Some(self.began.map_or(first, |t| t.min(first))),
+            None => self.untimed = true,
+        }
+    }
+
+    /// `at` is the latest of the verdict's occurrence time and the native
+    /// times of the cited record. A tie cannot prove the verdict came first.
+    fn order(&self, cited: &(String, String), at: i64) -> Order {
+        if self.records.contains(cited) || self.began.is_some_and(|start| start <= at) {
+            Order::After
+        } else if self.untimed {
+            Order::Unknown
+        } else {
+            Order::Before
+        }
+    }
+}
+
+/// Native times of members: the start, end and record time of a request,
+/// the start and end of a tool call. Never a registration time.
+struct Times<'a> {
+    db: &'a TelemetryDb,
+    attempts: BTreeMap<String, HashMap<String, Vec<i64>>>,
+}
+
+impl Times<'_> {
+    fn of(&mut self, owner: &str, key: &str, tool: bool) -> Result<Vec<i64>, String> {
+        let stated = self
+            .db
+            .conn
+            .prepare_cached(if tool {
+                "SELECT started_at_ms, ended_at_ms, NULL FROM tool_calls WHERE tool_call_id=?1"
+            } else {
+                "SELECT started_at_ms, ended_at_ms, recorded_at_ms FROM requests
+                 WHERE request_id=?1"
+            })
+            .map_err(super::sql)?
+            .query_row([format!("{owner}:{key}")], |row| {
+                Ok([row.get::<_, Option<i64>>(0)?, row.get(1)?, row.get(2)?])
+            })
+            .optional()
+            .map_err(super::sql)?;
+        if let Some(times) = stated {
+            return Ok(times.into_iter().flatten().collect());
+        }
+        if !tool {
+            return Ok(Vec::new());
+        }
+        if !self.attempts.contains_key(owner) {
+            self.attempts
+                .insert(owner.to_owned(), self.db.attempt_times(owner)?);
+        }
+        Ok(self.attempts[owner].get(key).cloned().unwrap_or_default())
+    }
+}
+
 fn actor(run: &Run, owner: &str, key: &str) -> Option<String> {
     let [_, agent, _] = run.cursors(owner, key);
     match agent.value {
@@ -338,7 +419,11 @@ impl Analysis {
         // Inspect all storing Runs for a reviewer, even for a filtered
         // report. A child may have repairs held by its parent as well as
         // verification requests in its own Run.
-        let mut repairs = BTreeMap::<&String, BTreeSet<String>>::new();
+        let mut times = Times {
+            db,
+            attempts: BTreeMap::new(),
+        };
+        let mut repairs = BTreeMap::<&String, BTreeMap<String, Repair>>::new();
         let review_tasks = observations
             .iter()
             .filter_map(|(_, o)| {
@@ -357,7 +442,7 @@ impl Analysis {
             {
                 let owner = owner.map_err(super::sql)?;
                 let run = db.member_scope(&owner)?;
-                for key in run.seeds.keys() {
+                for (key, seed) in &run.seeds {
                     if (phase(&run, &owner, key) == Some(Phase::Repair)
                         || links[task]
                             .repairs
@@ -365,7 +450,11 @@ impl Analysis {
                         && run.assigned(&owner, key, task)
                         && let Some(subject) = actor(&run, &owner, key)
                     {
-                        agents.insert(subject);
+                        agents.entry(subject).or_default().observe(
+                            &owner,
+                            key,
+                            &times.of(&owner, key, seed.tool)?,
+                        );
                     }
                 }
             }
@@ -454,12 +543,27 @@ impl Analysis {
                         .entry((r.clone(), k.clone()))
                         .or_default()
                         .extend(*independent);
-                    // The role on RunStarted cannot prove a review. A repair
-                    // on the same work item disqualifies a self-check even
-                    // when the verification attempt has another record key.
-                    if result.agents.contains(&subject) || repairs[task].contains(&subject) {
+                    // The role on RunStarted cannot prove a review. A verdict
+                    // reached once its reviewer had begun a repair of the
+                    // work item is that reviewer's own recheck, even when
+                    // the verification attempt has another record key. An
+                    // earlier verdict keeps its standing. A repair record
+                    // without a native time leaves the order unknown, which
+                    // supports neither a self-check nor independence.
+                    let order = match repairs[task].get(&subject) {
+                        None => Order::Before,
+                        Some(repair) => {
+                            let at = times
+                                .of(r, k, review.seeds[k].tool)?
+                                .into_iter()
+                                .fold(f.occurred_at_ms, i64::max);
+                            repair.order(&(r.clone(), k.clone()), at)
+                        }
+                    };
+                    if result.agents.contains(&subject) || order == Order::After {
                         result.self_checks += 1;
-                    } else if *independent == Some(true)
+                    } else if order == Order::Before
+                        && *independent == Some(true)
                         && !result.agents.contains("unknown")
                         && matches!(
                             phase(review, r, k),
@@ -506,5 +610,75 @@ impl Analysis {
             .sort_by(|a, b| (a.occurred_at_ms, &a.evidence).cmp(&(b.occurred_at_ms, &b.evidence)));
         self.evidence.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Order, Repair, Times};
+    use crate::store::TelemetryDb;
+
+    #[test]
+    fn member_times_come_from_the_native_record_of_the_same_kind() {
+        let db = TelemetryDb::open_in_memory().unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO requests (request_id, run_id, raw_model_id, scope, metric_mode,
+                     completeness, started_at_ms, ended_at_ms, recorded_at_ms)
+                 VALUES ('run:timed', 'run', 'm', 'request', 'delta', 'complete', 10, 30, 20),
+                        ('run:silent', 'run', 'm', 'request', 'delta', 'complete', NULL, NULL, NULL);
+                 INSERT INTO tool_calls (tool_call_id, run_id, tool_name, tool_category, status,
+                     attempt_count, started_at_ms, ended_at_ms, completeness)
+                 VALUES ('run:tool', 'run', 't', 'c', 'succeeded', 1, 40, NULL, 'complete');",
+            )
+            .unwrap();
+        let mut times = Times {
+            db: &db,
+            attempts: Default::default(),
+        };
+        let mut of = |key: &str, tool: bool| {
+            let mut stated = times.of("run", key, tool).unwrap();
+            stated.sort_unstable();
+            stated
+        };
+        assert_eq!(of("timed", false), [10, 20, 30]);
+        assert!(of("silent", false).is_empty());
+        assert!(of("absent", false).is_empty());
+        assert_eq!(of("tool", true), [40]);
+        assert!(of("absent", true).is_empty());
+        assert!(of("tool", false).is_empty());
+        assert!(of("timed", true).is_empty());
+    }
+
+    fn repair(records: &[(&str, &[i64])]) -> Repair {
+        let mut repair = Repair::default();
+        for (key, times) in records {
+            repair.observe("run", key, times);
+        }
+        repair
+    }
+
+    fn cited(key: &str) -> (String, String) {
+        ("run".to_owned(), key.to_owned())
+    }
+
+    #[test]
+    fn a_verdict_is_a_recheck_only_once_its_reviewer_had_begun_the_repair() {
+        let timed = repair(&[("fix-1", &[30, 20]), ("fix-2", &[40])]);
+        assert_eq!(timed.order(&cited("review"), 19), Order::Before);
+        assert_eq!(timed.order(&cited("review"), 20), Order::After);
+        assert_eq!(timed.order(&cited("review"), 50), Order::After);
+        // The cited record is part of the repair itself.
+        assert_eq!(timed.order(&cited("fix-2"), 1), Order::After);
+    }
+
+    #[test]
+    fn a_repair_record_without_a_native_time_cannot_prove_an_earlier_verdict() {
+        let partial = repair(&[("fix-1", &[20]), ("fix-2", &[])]);
+        assert_eq!(partial.order(&cited("review"), 19), Order::Unknown);
+        assert_eq!(partial.order(&cited("review"), 20), Order::After);
+        let untimed = repair(&[("fix", &[])]);
+        assert_eq!(untimed.order(&cited("review"), i64::MAX), Order::Unknown);
+        assert_eq!(untimed.order(&cited("fix"), 1), Order::After);
     }
 }

@@ -46,6 +46,11 @@ are described on their GitHub Release pages.
   by agent. Check how often a request matches a complete planned strategy.
   Separate provider estimates from hypothetical costs. A verified Gemini
   response can identify the model for a single Antigravity planner step.
+  An independent review keeps its standing if the reviewer later repairs
+  the work. A verdict at or after the first repair counts as a self-check.
+  Record the decision time in `occurred_at_ms`, even when adding evidence
+  later. If missing repair times prevent ordering, the verdict establishes
+  neither independence nor a self-check.
 
 ### Upgrading
 

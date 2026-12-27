@@ -40,6 +40,12 @@ Clippy with warnings denied, Rustdoc with warnings denied and release
 note generation passed. No live provider integration, platform CI or
 release was performed.
 
+The rule that orders a review verdict against its reviewer's repair was
+revised later the same day. One hosted CLI test and four library tests
+were added. All 86 hosted CLI tests and 223 library tests passed, as did
+formatting, Clippy and Rustdoc with warnings denied. The full workspace
+run was not repeated for this revision.
+
 ## Request, attribution and result checks
 
 The CLI tests use temporary files, actual reader and writer processes,
@@ -118,8 +124,12 @@ earlier snapshot independently.
   `joint_return_to_the_first_engine` records Antigravity, Codex and
   Antigravity in three Runs with two directed handoffs. The patch and
   review have distinct output identities. `joint_tool_results` requires
-  explicit reviewer evidence. These tests exercise recorded handoffs,
-  not automatic migration of an active worktree pointer.
+  explicit reviewer evidence. `a_verdict_reached_before` keeps a review
+  independent when its reviewer repairs afterwards. The later recheck,
+  a tie and a verdict citing a record after the repair count as
+  self-checks. A repair record without a native time leaves the earlier
+  verdict unknown. These tests exercise recorded handoffs, not automatic
+  migration of an active worktree pointer.
 
 ## Upgrade and privacy
 
