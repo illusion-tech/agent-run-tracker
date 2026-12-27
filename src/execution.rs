@@ -228,6 +228,23 @@ pub fn check_other_claims<'a>(
     run: &str,
     incoming: impl Iterator<Item = &'a EventEnvelope>,
 ) -> Result<(), String> {
+    check_other_claims_with_desktop(root, run, incoming, &[])
+}
+
+/// Include the same per-anchor Codex Desktop overlap checks used inside
+/// the writer lock. Scan each published file once, without a catalog.
+///
+/// # Errors
+/// Rejects unreadable records, conflicting claims and ambiguous usage.
+pub fn check_other_claims_with_desktop<'a>(
+    root: &Path,
+    run: &str,
+    incoming: impl Iterator<Item = &'a EventEnvelope>,
+    desktop: &[(
+        crate::adapters::codex::DesktopFilter,
+        &crate::adapters::codex::Diagnostics,
+    )],
+) -> Result<(), String> {
     use crate::layout::{ReadLayout, repo_sources, repos_dir};
     let repos = repos_dir(root);
     let mut layout = ReadLayout::new(&repos);
@@ -249,14 +266,31 @@ pub fn check_other_claims<'a>(
             continue;
         }
         let contents = std::fs::read_to_string(&file).map_err(|_| "unreadable_run")?;
+        let mut anchors = HashSet::new();
         for line in contents.lines().filter(|s| !s.trim().is_empty()) {
             let held: EventEnvelope = serde_json::from_str(line).map_err(|_| "invalid_run")?;
+            if !desktop.is_empty()
+                && held.source() == Some(CODEX_DESKTOP)
+                && let Some(anchor) = held.source_anchor()
+            {
+                anchors.insert(anchor.to_owned());
+            }
             if meter_anchors(&held).any(|(s, a)| meters.get(a).is_some_and(|claimed| *claimed != s))
                 || crate::identity::claims(&held)
                     .iter()
                     .any(|c| claims.contains(&c.key()))
             {
                 return Err("conflicting_host_claim".into());
+            }
+        }
+        for (range, diag) in desktop {
+            if diag
+                .source_anchor
+                .as_ref()
+                .is_some_and(|a| anchors.contains(a))
+            {
+                diag.check_other_desktop_usage(range, &contents)
+                    .map_err(|_| "ambiguous_usage_overlap")?;
             }
         }
     }

@@ -450,7 +450,7 @@ impl Reader<'_> {
         producer: &str,
         guard: &Guard,
         checked: &mut Checked,
-    ) -> Result<(), CliError> {
+    ) -> Result<Value, CliError> {
         let l = &guard.launch;
         let (adapter, selection) = if l.runtime_id == CODEX {
             (
@@ -497,13 +497,18 @@ impl Reader<'_> {
             output.codex.as_ref(),
             self.cli,
         )?;
+        let mut details = json!({});
         if let Some(d) = output.codex {
+            details["codex_turn"] = json!(batch.turn);
+            details["native_tools"] = json!(batch.native_tools);
+            details["gap_reasons"] = json!(d.gap_reasons);
+            details["sampling"] = json!(batch.choices);
             checked.codex.push((selection, d));
         }
         checked.bindings.push(batch.selection);
         checked.events.extend(output.events);
         checked.events.extend(batch.facts);
-        Ok(())
+        Ok(details)
     }
 
     fn measure(
@@ -528,7 +533,7 @@ impl Reader<'_> {
         match r.engine() {
             Some(CODEX) => {
                 let guard = self.plan.codex(r, items, raw).map_err(err)?;
-                self.native(file, producer, &guard, checked)?;
+                details = self.native(file, producer, &guard, checked)?;
             }
             Some(CLAUDE) => {
                 let (events, pending) = self.plan.claude(r, items, raw, producer).map_err(err)?;
@@ -791,8 +796,18 @@ impl Input {
             {
                 return Err(Reason::Task.error(cli));
             }
-            execution::check_other_claims(&target.root, &target.id, checked.events.iter())
-                .map_err(|e| Reason::claim(e).error(cli))?;
+            let desktop: Vec<_> = checked
+                .codex
+                .iter()
+                .map(|(range, diag)| (range.desktop(), diag))
+                .collect();
+            execution::check_other_claims_with_desktop(
+                &target.root,
+                &target.id,
+                checked.events.iter(),
+                &desktop,
+            )
+            .map_err(|e| Reason::claim(e).error(cli))?;
             for claim in checked
                 .events
                 .iter()

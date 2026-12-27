@@ -5124,7 +5124,12 @@ fn handle_ingest(
                     diagnostics.as_ref(),
                     cli,
                 )?;
-                batch.preview(&target, &events, cli)?;
+                batch.preview(
+                    &target,
+                    &events,
+                    diagnostics.as_ref().map(|d| (log.selection.desktop(), d)),
+                    cli,
+                )?;
                 Some(batch)
             } else {
                 None

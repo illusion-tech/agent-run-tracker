@@ -723,3 +723,79 @@ fn only_a_terminal_claude_tail_is_settled_by_a_closed_host() {
         "stale_selection",
     );
 }
+
+#[test]
+fn desktop_totals_overlap_fails_preflight_including_a_later_target() {
+    let (w, runs, proof) = fixture("timeline-summary");
+    let good = success(ingest(&w, &runs, &proof, &FILES, None));
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let direct = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            "openai/codex/desktop",
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("one"),
+        ],
+    ));
+    let key = direct["run_id"].as_str().unwrap();
+    let summary = json!({"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"output_tokens":100}}}});
+    let short = codex_log(4).lines().take(2).collect::<Vec<_>>().join("\n");
+    fs::write(
+        w.tree.join("summary.jsonl"),
+        format!("{short}\n{summary}\n"),
+    )
+    .unwrap();
+    success(command(
+        &w,
+        &[
+            "ingest",
+            "codex",
+            "--run",
+            key,
+            "--year-month",
+            MONTH,
+            "--file",
+            "summary.jsonl",
+        ],
+    ));
+    let held = snapshot(&w, &runs);
+    for sel in [None, good["selection"].as_str()] {
+        reject(
+            ingest(&w, &runs, &proof, &FILES, sel),
+            "ambiguous_usage_overlap",
+        );
+        assert_eq!(held, snapshot(&w, &runs));
+    }
+}
+
+#[test]
+fn timeline_previews_tools_and_compaction_gaps() {
+    let (w, runs, proof) = fixture("timeline-compaction");
+    let mut rows = codex_log(1)
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    rows[4]["ordinal"] = json!(5);
+    rows.insert(4,json!({"ordinal":4,"type":"compacted","payload":{"compaction_response_id":"private-missing"}}));
+    fs::write(
+        w.tree.join(FILES[0]),
+        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let preview = success(ingest(&w, &runs, &proof, &FILES, None));
+    let t = &preview["turns"][0];
+    assert_eq!(t["codex_turn"]["to"], 5);
+    assert_eq!(t["native_tools"]["attempts"], 0);
+    assert_eq!(t["sampling"][0]["requested"], "openai/gpt-5.4");
+    assert!(
+        t["gap_reasons"]
+            .to_string()
+            .contains("missing_compaction_response"),
+        "{t}"
+    );
+    assert!(!preview.to_string().contains("private-"));
+}

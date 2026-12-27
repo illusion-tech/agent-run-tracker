@@ -118,6 +118,7 @@ impl Reason {
     pub(super) fn claim(message: String) -> Self {
         match message.as_str() {
             "conflicting_host_claim" => Self::Claim,
+            "ambiguous_usage_overlap" => Self::Overlap,
             _ => Self::Held,
         }
     }
