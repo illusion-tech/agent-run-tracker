@@ -66,7 +66,7 @@ fn localized_summary_retains_unknown_versus_observed_and_columns() {
             [
                 "2 次 Run 中有 0 次记录完整",
                 "总量 未知",
-                "输入 1,200 Token  ·  输出 300 Token",
+                "输入 0 Token  ·  输出 0 Token",
             ],
         ),
         (
@@ -74,7 +74,7 @@ fn localized_summary_retains_unknown_versus_observed_and_columns() {
             [
                 "0 / 2 runs",
                 "unknown total",
-                "1,200 input tokens  ·  300 output tokens",
+                "0 input tokens  ·  0 output tokens",
             ],
         ),
     ] {

@@ -49,10 +49,12 @@ fn the_same_task_totals_preserve_different_role_shares_and_intervals() {
         let events = [
             a_start,
             linked(&a, &t),
+            thread_reading(&a, "A", "I0", 2, 0, 0),
             thread_reading(&a, "A", "I", 100, x * 4 / 5, x / 5),
             a_end,
             b_start,
             linked(&b, &t),
+            thread_reading(&b, "B", "R0", 2 + offset, 0, 0),
             thread_reading(&b, "B", "R", 101 + offset, y * 4 / 5, y / 5),
             b_end,
         ];
@@ -399,6 +401,7 @@ fn the_cache_and_reasoning_parts_do_not_inflate_usage() {
     assert_eq!(actual.total_tokens, Some(57));
     let other = run(3);
     let log = r#"{"type":"thread.started","thread_id":"cache"}
+{"timestamp_ms":1,"type":"turn.completed","model":"m","usage":{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}
 {"timestamp_ms":10,"type":"turn.completed","model":"m","usage":{"input_tokens":50,"cached_input_tokens":25,"cache_write_input_tokens":15,"output_tokens":7,"reasoning_output_tokens":5}}
 "#;
     db.ingest_events(&[started(&other), linked(&other, &task(3))])

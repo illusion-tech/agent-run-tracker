@@ -282,7 +282,7 @@ fn across_groups_and_outside_the_queue_have_different_totals() {
 fn missing_members_open_members_and_mixed_clocks_do_not_meet_the_same_gates() {
     let d = fixture();
     let mut c = cohort(&["A"], vec![member(42, "A", 300), member(43, "A", 200)]);
-    put(&d, IMPL, &sample(IMPL));
+    put(&d, IMPL, &super::implementation_with_origin());
     let row = &read(&d, &c)["all"];
     assert_eq!(row["with_runs"], 1);
     assert_eq!(
@@ -310,7 +310,7 @@ fn missing_members_open_members_and_mixed_clocks_do_not_meet_the_same_gates() {
     let d = fixture();
     let mut c = cohort(&["A"], vec![member(42, "A", 300)]);
     c["scope"]["clock"] = Value::Null;
-    put(&d, IMPL, &sample(IMPL));
+    put(&d, IMPL, &super::implementation_with_origin());
     put(&d, REVIEW, &sample(REVIEW));
     let row = &read(&d, &c)["all"];
     assert_eq!(
@@ -339,6 +339,19 @@ fn one_counter_stream_across_tasks_uses_projected_deltas_and_each_pr_once() {
             })
             .collect();
         events.insert(1, json!(linked(id, &task(n))));
+        if n == 42 {
+            events.insert(
+                2,
+                json!(thread_reading(
+                    id,
+                    "stream",
+                    "origin",
+                    (BASE + 323_000) as i64,
+                    0,
+                    0
+                )),
+            );
+        }
         events.insert(
             2,
             json!(thread_reading(
@@ -810,7 +823,7 @@ fn invalid_manifests_and_arguments_are_private_and_precede_cache_writes() {
 fn empty_cohort_is_empty_even_when_the_cache_already_contains_another_run() {
     let d = fixture();
     let mut c = cohort(&["A"], vec![member(42, "A", 240)]);
-    put(&d, IMPL, &sample(IMPL));
+    put(&d, IMPL, &super::implementation_with_origin());
     assert_eq!(read(&d, &c)["all"]["included"]["observed_tokens"], 1500);
     c["members"] = json!([]);
     let r = read(&d, &c);
@@ -824,7 +837,7 @@ fn empty_cohort_is_empty_even_when_the_cache_already_contains_another_run() {
 fn late_evidence_rejects_the_snapshot_and_rolls_back_the_cache() {
     let d = fixture();
     let c = cohort(&["A"], vec![member(42, "A", 240)]);
-    put(&d, IMPL, &sample(IMPL));
+    put(&d, IMPL, &super::implementation_with_origin());
     assert_eq!(read(&d, &c)["all"]["included"]["observed_tokens"], 1500);
     put(
         &d,

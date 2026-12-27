@@ -163,7 +163,7 @@ fn shared_and_absent_runs_and_cache_refresh() {
         json!({"task_id":second,"total_runs":0,"matched_runs":0,"runs":[]})
     );
     let mut lines = Vec::new();
-    for line in sample(IMPL).lines() {
+    for line in super::implementation_with_origin().lines() {
         lines.push(line.to_owned());
         if line.contains("task_linked") {
             lines.push(line.replace("widget#42", "widget#43"));
@@ -223,6 +223,14 @@ fn unknown_is_not_zero_and_role_token_shares_remain_visible() {
                 total * 4 / 5,
                 total / 5,
             );
+            events.push(json!(thread_reading(
+                id,
+                thread,
+                "origin",
+                end["ended_at_ms"].as_i64().unwrap() - 2,
+                0,
+                0
+            )));
             events.push(serde_json::to_value(request).unwrap());
             let mut end = end;
             end["provenance"]["completeness"] = json!("complete");

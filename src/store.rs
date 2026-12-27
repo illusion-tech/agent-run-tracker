@@ -399,7 +399,8 @@ pub struct TelemetryDb {
 // Layout 38 replays observed T3 launch coverage and missing ordinals.
 // Layout 39 reconciles hosted request gaps and tool retry attribution.
 // Layout 40 retains the same ownership checks for subsequent incremental imports.
-const CACHE_SCHEMA_VERSION: u32 = 40;
+// Layout 41 rechecks Desktop ownership and withholds unproven CLI prefixes.
+const CACHE_SCHEMA_VERSION: u32 = 41;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -1486,7 +1487,11 @@ impl TelemetryDb {
         let key_json = key
             .stream_json()
             .map_err(|err| format!("序列化计数流键失败: {err}"))?;
-        let fresh = !provenance.gap_reason.as_deref().is_some_and(lacks_baseline);
+        // thread.started identifies a thread on both exec and resume. Neither
+        // the execution ID nor an absent gap proves a zero origin. Only the
+        // separately verified process meter can attest a fresh CLI launch.
+        let fresh = key.source != crate::identity::CODEX_CLI
+            && !provenance.gap_reason.as_deref().is_some_and(lacks_baseline);
         let changed = self
             .conn
             .execute(
@@ -1674,6 +1679,7 @@ impl TelemetryDb {
             let (bounds, conflicts) = share.bounds().project(semantics);
             let mut uncertain = false;
             for (flag, gap) in [
+                (share.missing_initial_baseline, "missing_initial_baseline"),
                 (!conflicts.is_empty(), "usage_field_conflict"),
                 (share.undisclosed_growth, "undisclosed_field_growth"),
                 (share.ambiguous_order, "ambiguous_counter_order"),

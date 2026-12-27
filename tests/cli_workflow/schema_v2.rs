@@ -291,7 +291,7 @@ fn a_cumulative_counter_spans_runs_and_worktrees() {
     env.json("demo", &["validate"]);
     env.json("demo", &["sync", "rebuild", "--db", "cache.sqlite"]);
     let report = env.json("demo", &["report", "task", &item("demo")]);
-    assert_eq!(report["observed_input_tokens"], 15, "{report}");
+    assert_eq!(report["observed_input_tokens"], 5, "{report}");
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn a_counter_continued_in_another_repo_counts_once() {
     let observed = |repo: &str, task: &str| {
         env.json(repo, &["report", "task", &item(task)])["observed_input_tokens"].clone()
     };
-    assert_eq!(observed("demo", "alpha"), 10);
+    assert_eq!(observed("demo", "alpha"), 0);
     assert_eq!(observed("demo2", "beta"), 5);
 }
 

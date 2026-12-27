@@ -933,7 +933,7 @@ fn ordinary_codex_sources_share_a_thread_claim_in_both_orders() {
         reject_other(import(!first), "anchor_source_conflict");
         success(command(&w, &["validate"]));
         success(command(&w, &["sync", "rebuild"]));
-        amount(&w, "one", 400);
+        amount(&w, "one", if first { 0 } else { 400 });
     }
 }
 
@@ -971,9 +971,7 @@ fn historical_cli_without_an_alias_does_not_inflate_desktop_usage() {
     assert_eq!(fs::read_to_string(file).unwrap(), old);
 }
 
-#[test]
-fn matching_root_declaration_allows_a_codex_meter() {
-    let w = Workspace::new("declared-meter");
+fn declared_cli(w: &Workspace) -> String {
     w.declare(&w.tree);
     let run = success(w.run(
         &w.tree,
@@ -983,6 +981,8 @@ fn matching_root_declaration_allows_a_codex_meter() {
             "openai/codex/cli",
             "--runtime",
             CX,
+            "--runtime-version",
+            "0.179.0",
             "--task",
             &work_item("one"),
             "--year-month",
@@ -993,6 +993,13 @@ fn matching_root_declaration_allows_a_codex_meter() {
         .unwrap()
         .to_owned();
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    run
+}
+
+#[test]
+fn matching_root_declaration_allows_a_codex_meter() {
+    let w = Workspace::new("declared-meter");
+    let run = declared_cli(&w);
     exec(&run, "private-A", fresh(), &[(300, 100)]).append(&w);
     rollout(&w, &run, &[(300, 100, false)]).append(&w);
     success(command(&w, &["sync", "rebuild"]));
@@ -1114,5 +1121,42 @@ fn conflicting_subsets_at_the_parent_ceiling_stay_unknown_after_rebuild() {
             r["cache_read_input_tokens"].is_null() && r["reasoning_output_tokens"].is_null(),
             "{r}"
         );
+    }
+}
+
+#[test]
+fn a09_ordinary_cli_cannot_attest_to_a_fresh_start() {
+    for (marker, declared) in [
+        (None, false),
+        (None, true),
+        (Some(false), false),
+        (Some(true), false),
+    ] {
+        let w = Workspace::new("ordinary-no-origin");
+        let run = if declared {
+            declared_cli(&w)
+        } else {
+            closed(&w, "one")
+        };
+        let mut turn = json!({"type":"turn.completed","timestamp_ms":1796351970000_i64,
+            "usage":{"input_tokens":525,"output_tokens":175}});
+        if let Some(value) = marker {
+            turn["missing_initial_baseline"] = json!(value);
+        }
+        let header = json!({"type":"thread.started","thread_id":SESSION});
+        fs::write(w.tree.join("exec.jsonl"), format!("{header}\n{turn}\n")).unwrap();
+        let import = || success(ordinary(&w, &run, true));
+        assert_eq!(import()["events_written"], 1);
+        let check = || {
+            let r = amount(&w, "one", 0);
+            assert!(r["total_tokens"].is_null());
+            assert!(r.to_string().contains("missing_initial_baseline"), "{r}");
+            assert_eq!(r["request_coverage"]["observed_request_count"], 0);
+        };
+        check();
+        assert_eq!(import()["events_written"], 0);
+        success(command(&w, &["validate"]));
+        success(command(&w, &["sync", "rebuild"]));
+        check();
     }
 }

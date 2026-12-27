@@ -595,13 +595,17 @@ fn a04_possible_cli_overlap_blocks_the_second_channel_across_runs() {
             let by = &split["by"]["runtime"];
             assert!(by["attributed_tokens"].is_null());
             assert!(by["unattributed_tokens"].is_null());
-            assert_eq!(by["observed_unattributed_tokens"], 400);
+            assert_eq!(by["observed_unattributed_tokens"], 0);
         }
         success(command(&w, &["validate"]));
         let total = success(command(&w, &["report", "task", &work_item("one")]));
-        assert_eq!(total["observed_input_tokens"], 300, "{total}");
-        assert_eq!(total["observed_output_tokens"], 100, "{total}");
-        if !native_first {
+        if native_first {
+            assert_eq!(total["observed_input_tokens"], 300, "{total}");
+            assert_eq!(total["observed_output_tokens"], 100, "{total}");
+        } else {
+            assert_eq!(total["observed_input_tokens"], 0, "{total}");
+            assert_eq!(total["observed_output_tokens"], 0, "{total}");
+            assert!(total.to_string().contains("missing_initial_baseline"));
             assert!(total["total_tokens"].is_null());
         }
     }

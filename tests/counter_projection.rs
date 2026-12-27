@@ -88,6 +88,7 @@ fn cli_counters_cannot_prove_remote_compaction_coverage() {
     db.ingest_events(&[
         started(&id),
         linked(&id, &task(1)),
+        reading(&id, "origin", Some(1), Some(0), 0),
         reading(&id, "exec", Some(10), Some(28200), 136),
     ])
     .unwrap();
@@ -95,7 +96,7 @@ fn cli_counters_cannot_prove_remote_compaction_coverage() {
     assert_eq!(summary.observed_input_tokens, Some(28200));
     assert_eq!(summary.observed_output_tokens, Some(136));
     assert_eq!(summary.total_tokens, None);
-    assert_eq!(summary.cumulative_turn_snapshots, 1);
+    assert_eq!(summary.cumulative_turn_snapshots, 2);
     assert!(!summary.request_count_known);
     assert_eq!(
         summary.runs[0].gap_reason.as_deref(),
@@ -114,6 +115,9 @@ fn project(batches: &[Vec<EventEnvelope>], reopen: bool) -> [(Option<u64>, Optio
         linked(&a, &task(1)),
         started(&b),
         linked(&b, &task(2)),
+        // Test growth and ordering from an observed zero, independent of
+        // whether an arbitrary first positive reading has an origin.
+        reading(&a, "origin", Some(0), Some(0), 0),
     ])
     .unwrap();
     for batch in batches {
@@ -245,7 +249,7 @@ fn codex_model_or_effort_changes_do_not_split_the_thread_counter() {
             )
             .unwrap(),
         );
-        assert_every_shape(&events, [(Some(10), Some(2)), (Some(5), Some(1))]);
+        assert_every_shape(&events, [(Some(0), Some(0)), (Some(5), Some(1))]);
     }
 }
 
@@ -324,8 +328,8 @@ fn a_failed_batch_projects_nothing_and_can_be_retried() {
         .unwrap();
     let retried = db.task_summary(&task(1)).unwrap();
     assert_eq!(retried, fresh.task_summary(&task(1)).unwrap());
-    assert_eq!(retried.observed_input_tokens, Some(15));
-    assert_eq!(retried.observed_output_tokens, Some(7));
+    assert_eq!(retried.observed_input_tokens, Some(5));
+    assert_eq!(retried.observed_output_tokens, Some(2));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -356,7 +360,7 @@ fn a_context_reading_becomes_local_when_its_run_is_projected() {
     db.load_repo_dir(&root.join("data/v1/repos/demo")).unwrap();
     assert_eq!(
         db.task_summary(&task(1)).unwrap().observed_input_tokens,
-        Some(10)
+        Some(0)
     );
     // The reading of `other` set a baseline above; now its Run is reported.
     db.ingest_events(&[started(&b), linked(&b, &task(2)), later])
@@ -408,10 +412,9 @@ fn reading_without_baseline(
 }
 
 #[test]
-fn a_fresh_start_does_not_depend_on_record_spelling() {
+fn a_missing_origin_does_not_depend_on_record_spelling() {
     let (a, _) = runs();
-    // Two readings of one value at one time: one starts from zero, the other
-    // misses its baseline. Swapping their native IDs changes nothing.
+    // An unlabeled reading cannot vouch for a second reading of the same value.
     for (fresh, unseen) in [("a", "b"), ("b", "a")] {
         let mut db = TelemetryDb::open_in_memory().unwrap();
         db.ingest_events(&[
@@ -422,8 +425,8 @@ fn a_fresh_start_does_not_depend_on_record_spelling() {
         ])
         .unwrap();
         let summary = db.task_summary(&task(1)).unwrap();
-        assert_eq!(summary.observed_input_tokens, Some(10), "{fresh}");
-        assert_eq!(summary.observed_output_tokens, Some(2), "{fresh}");
+        assert_eq!(summary.observed_input_tokens, Some(0), "{fresh}");
+        assert_eq!(summary.observed_output_tokens, Some(0), "{fresh}");
         assert_eq!(summary.input_tokens, None, "{fresh}");
         assert_eq!(summary.output_tokens, None, "{fresh}");
     }
@@ -511,7 +514,7 @@ fn a_persistent_projection_follows_the_current_context_files() {
     db.load_repo_dir(&demo).unwrap();
     let mut fresh = TelemetryDb::open_in_memory().unwrap();
     fresh.load_repo_dir(&demo).unwrap();
-    assert_eq!(share(&db), (Some(15), Some(7)));
+    assert_eq!(share(&db), (Some(0), Some(0)));
     assert_eq!(
         db.task_summary(&task(2)).unwrap(),
         fresh.task_summary(&task(2)).unwrap()
@@ -526,6 +529,18 @@ fn a_context_candidate_blocks_the_joint_total_until_it_is_known_to_be_later() {
     let (a, b) = runs();
     let c = encode_run_id(1_800_000_000_002, [3; 10]).unwrap();
     let data = temp("context-candidates");
+    let origin = encode_run_id(1_800_000_000_010, [9; 10]).unwrap();
+    append_events_to_run_file(
+        &data,
+        "demo",
+        "2026-12",
+        &origin,
+        &[
+            started(&origin),
+            reading(&origin, "origin", Some(1), Some(0), 0),
+        ],
+    )
+    .unwrap();
     for (id, exec) in [(&a, "a"), (&b, "b")] {
         append_events_to_run_file(
             &data,

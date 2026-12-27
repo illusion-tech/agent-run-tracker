@@ -94,6 +94,22 @@ fn reports(events: &[EventEnvelope], tasks: &[u32]) -> Vec<TaskSummary> {
     }
     // Replay and rebuild above always exercise the unmodified adapter output.
     let covered = query(&covered_counter(events));
+    // The finite models below still exercise both proven and missing origins.
+    // For the ordinary CLI comparison, give the control the same lack of
+    // launch evidence as stdout, including lines carrying an explicit false.
+    let mut unknown = events.to_vec();
+    for event in &mut unknown {
+        if let EventPayload::RequestCompleted {
+            counter_stream: Some(_),
+            provenance,
+            ..
+        } = &mut event.payload
+        {
+            provenance.gap_reason = Some("missing_initial_baseline".into());
+            provenance.completeness = agent_run_tracker::schema::Completeness::Partial;
+        }
+    }
+    let without_origin = query(&covered_counter(&unknown));
     // An entirely undisclosed field stays unknown in the CLI report,
     // even when the fully covered control fills it with zero.
     let mut input = false;
@@ -106,7 +122,7 @@ fn reports(events: &[EventEnvelope], tasks: &[u32]) -> Vec<TaskSummary> {
             output |= usage.output_tokens.is_some() || usage.reasoning_output_tokens.is_some();
         }
     }
-    for (cli, control) in reference.iter().zip(&covered) {
+    for (cli, control) in reference.iter().zip(&without_origin) {
         assert_eq!(
             cli.observed_input_tokens,
             control.observed_input_tokens.filter(|_| input)
