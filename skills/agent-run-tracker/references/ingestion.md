@@ -94,10 +94,15 @@ its own launch evidence.
    `acpLogIndex` to that file's zero-based index. Check the
    T3 provider's own Antigravity data directory for `brain/` and `log/`.
    ART verifies response IDs using the T3 message step and the ACP send.
-   A changed diagnostic requires a fresh preview. Alternatively, supply
+   Use one distinct send per launch. If native tool matches contradict
+   the receipt, stop and verify the selection. A changed diagnostic
+   requires a fresh preview. Alternatively, supply
    independently verified `steps` with native `position` and `created_at_ms` pairs.
    A session ID alone proves no planner step. Withhold `fileIndex` if a
    source cannot be verified. Never copy amounts from T3 usage totals.
+   Omit the file for queued, starting, preparing and rolled-back launches.
+   Preserve the interval if every launch is missing on a previously
+   verified thread. Revisit that interval when native evidence arrives.
 4. Use the latest header as `view` and include that page in `pages`.
    This example returns only the private input for the CLI. Do not print
    the returned string. Use it as stdin for both preview and write.

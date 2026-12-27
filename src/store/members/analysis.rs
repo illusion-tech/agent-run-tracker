@@ -444,6 +444,7 @@ impl Analysis {
                 let run = db.member_scope(&owner)?;
                 for (key, seed) in &run.seeds {
                     if (phase(&run, &owner, key) == Some(Phase::Repair)
+                        || links[task].repair_runs.contains(&owner)
                         || links[task]
                             .repairs
                             .contains_key(&links::request_ref(&owner, &format!("{owner}:{key}"))))
@@ -538,11 +539,6 @@ impl Analysis {
                         continue;
                     };
                     result.reviewers.insert(subject.clone());
-                    result
-                        .attestations
-                        .entry((r.clone(), k.clone()))
-                        .or_default()
-                        .extend(*independent);
                     // The role on RunStarted cannot prove a review. A verdict
                     // reached once its reviewer had begun a repair of the
                     // work item is that reviewer's own recheck, even when
@@ -560,6 +556,13 @@ impl Analysis {
                             repair.order(&(r.clone(), k.clone()), at)
                         }
                     };
+                    if !result.agents.contains(&subject) && order == Order::Before {
+                        result
+                            .attestations
+                            .entry((r.clone(), k.clone()))
+                            .or_default()
+                            .extend(*independent);
+                    }
                     if result.agents.contains(&subject) || order == Order::After {
                         result.self_checks += 1;
                     } else if order == Order::Before

@@ -199,6 +199,9 @@ impl Row {
     fn finish(&mut self, mixed_rules: bool) {
         if self.member_work.revised {
             self.warnings.insert("member_scope");
+            if self.member_work.unfinished {
+                self.warnings.insert("unfinished_run");
+            }
             if self.open > 0 || self.warnings.contains("unfinished_run") {
                 self.member_work.total_tokens = None;
                 self.member_work.exact_request_count = None;

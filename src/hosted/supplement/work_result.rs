@@ -145,7 +145,9 @@ pub(super) fn check(
         .member_work(scope, false, RunFilter::default())
         .map_err(|_| Reason::Projection)?;
     let selection = serde_json::to_vec(&(
-        "art-work-selection-v1",
+        "art-work-selection-v2",
+        &after.analysis.outputs,
+        &after.assigned,
         &target.month,
         &target.id,
         crate::content_digest(raw),

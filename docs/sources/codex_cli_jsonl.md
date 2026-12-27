@@ -33,6 +33,13 @@ when that output is replayed or copied. Only its digest is published.
   `item_0`, for both `item.started` and `item.completed`, and starts the numbers
   again after a restart.
 
+New CLI readings include the corresponding blinded Desktop identity in
+`counter_stream.desktop_thread`. It is excluded from stream grouping.
+Direct CLI and Desktop usage for one thread cannot be added safely.
+Use the verified process meter if both files describe the same work.
+See [historical data](../compatibility.md#hosted-execution-declarations)
+for readings that predate the alias.
+
 ## Usage
 
 ### Verified processes

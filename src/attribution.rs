@@ -158,6 +158,52 @@ impl Change {
     }
 }
 
+pub(crate) fn needs_graph<'a>(
+    mut held: impl Iterator<Item = &'a EventEnvelope>,
+    incoming: impl Iterator<Item = &'a EventEnvelope>,
+) -> bool {
+    let mut member = false;
+    for e in incoming {
+        if cross_run(e) {
+            return true;
+        }
+        member |= crate::execution::member(e).is_some();
+    }
+    member
+        && held.any(|e| {
+            matches!(
+                e.payload,
+                EventPayload::RunStarted {
+                    parent_run_id: Some(_),
+                    ..
+                }
+            )
+        })
+}
+
+/// Apply the same delegation preconditions before the first segment
+/// is written. The normal transaction repeats them with the lock held.
+pub fn preflight_append<'a>(
+    root: &std::path::Path,
+    dataset: &str,
+    owner: &str,
+    held: &'a [EventEnvelope],
+    incoming: impl Iterator<Item = &'a EventEnvelope>,
+) -> Result<()> {
+    let next: Vec<_> = incoming.collect();
+    if needs_graph(held.iter(), next.iter().copied()) {
+        let datasets = Datasets::load(root).map_err(|_| "invalid_member_dataset")?;
+        check_append(
+            root,
+            dataset,
+            owner,
+            held.iter().chain(next),
+            datasets.as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Recheck the other endpoints under the repository writer lock. No other
 /// Run file is rewritten, even for a child registered after its parent.
 pub(crate) fn check_append<'a>(
@@ -213,7 +259,7 @@ pub(crate) fn cross_run(e: &EventEnvelope) -> bool {
         || matches!(
             &e.payload,
             EventPayload::ExecutionEvidence {
-                fact: ExecutionFact::GeminiResponse(_)
+                fact: ExecutionFact::GeminiResponse(_) | ExecutionFact::PlannerBinding(_)
             }
         )
 }
@@ -267,6 +313,8 @@ pub(crate) struct Run {
     thread_hosts: BTreeMap<PublicAnchor, String>,
     #[serde(default)]
     tool_positions: BTreeMap<PublicAnchor, (PublicAnchor, BTreeSet<u64>)>,
+    #[serde(default)]
+    native_attempts: BTreeMap<PublicAnchor, PublicAnchor>,
     subjects: BTreeMap<PublicAnchor, String>,
     evidence: BTreeSet<PublicAnchor>,
     edges: Vec<Edge>,
@@ -314,11 +362,11 @@ impl Run {
 
     pub(crate) fn host(&self, id: &str) -> Option<&HostedMember> {
         let seed = self.seeds.get(id)?;
-        if let Some((thread, _)) = seed
-            .attempt
-            .as_ref()
-            .and_then(|a| self.tool_positions.get(a))
-        {
+        if let Some((thread, _)) = seed.attempt.as_ref().and_then(|a| {
+            self.tool_positions
+                .get(a)
+                .or_else(|| self.tool_positions.get(self.native_attempts.get(a)?))
+        }) {
             return self.hosts.get(self.thread_hosts.get(thread)?);
         }
         let request = seed
@@ -378,6 +426,11 @@ impl Run {
         let covered = if let Some((_, ordinals)) = positions {
             ordinals.iter().all(within)
         } else {
+            // A response can identify an executor but cannot locate a
+            // separately reported Codex tool invocation.
+            if self.seeds[id].tool && host.runtime_id == crate::execution::CODEX {
+                return Err("invalid_delegation");
+            }
             let position = match RecordKey::decode(&host.record_id) {
                 Ok(RecordKey::CodexDesktop {
                     record: DesktopRecord::Position(n),
@@ -579,6 +632,12 @@ impl Run {
                 fact: ExecutionFact::WorkResult(f),
             } => return self.observe_work(e, f),
             EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::PlannerBinding(r),
+            } => {
+                self.responses.push((r.response.clone(), r.subject.clone()));
+                return Ok(());
+            }
+            EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::GeminiResponse(r),
             } => {
                 self.responses.push((r.response.clone(), r.subject.clone()));
@@ -590,8 +649,13 @@ impl Run {
                 crate::outcomes::Fact::ToolAttempt {
                     request: link,
                     attempt: key,
+                    call,
                     ..
                 } => {
+                    // The outcome graph checks scope, call and retry lineage.
+                    // Share the verified thread, never the initiation position.
+                    self.native_attempts
+                        .insert(key.clone(), crate::outcomes::native_attempt(call));
                     request.clone_from(link);
                     attempt = Some(key.clone());
                     true

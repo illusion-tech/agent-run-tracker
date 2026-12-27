@@ -921,6 +921,7 @@ impl<'a> Rollout<'a> {
         match self.anchor.public() {
             Ok(anchor) => {
                 diag.source_anchor = Some(anchor.to_string());
+                diag.cli_thread = self.anchor.alias(super::SOURCE_NAME);
                 self.public_anchor = Some(anchor);
             }
             Err(err)

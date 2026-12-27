@@ -52,6 +52,7 @@ fn a21_native_partial_fields_merge_in_both_orders_and_revisions_retire_only_thei
         update(&w, &id);
         let full = task(&w);
         assert_eq!(full["total_tokens"], 400, "{full}");
+        assert!(!full.to_string().contains("missing_usage"), "{full}");
         let mut keys = vec![];
         for n in [0, 120] {
             snapshot(&w, &id, Some(300), Some(n), Value::Null);
@@ -166,26 +167,28 @@ fn s08_zero_work_and_unexpected_members_require_an_explicit_inventory_revision()
         third["step_index"] = json!(4);
         let mut rival = inventory(&w, &id, vec![root(), third.clone()]);
         rival["inventory_id"] = json!("private-rival");
-        let check = |count, exact: Value| {
+        let check = |count, exact: Value, complete: bool| {
             let r = task(&w);
-            assert_eq!(r["total_tokens"], 200, "{r}");
+            let expected = if complete { json!(200) } else { Value::Null };
+            assert_eq!(r["total_tokens"], expected, "{r}");
+            assert_eq!(r["member_work"]["total_tokens"], expected, "{r}");
             assert_eq!(r["request_coverage"]["observed_request_count"], count);
             assert_eq!(r["request_coverage"]["exact_request_count"], exact);
         };
         ingest(&w, &id, CX);
-        check(1, Value::Null);
+        check(1, Value::Null, true);
         if reverse {
             append(&w, &id, &rival);
         }
         append(&w, &id, &full);
-        check(1, Value::Null);
+        check(1, Value::Null, false);
         ingest(&w, &id, AG);
-        check(2, if reverse { Value::Null } else { json!(2) });
+        check(2, if reverse { Value::Null } else { json!(2) }, !reverse);
         if !reverse {
             append(&w, &id, &rival);
         }
         rebuild(&w);
-        check(2, Value::Null);
+        check(2, Value::Null, false);
         assert_eq!(
             task(&w)["request_coverage"]["gaps"],
             json!(["conflicting_manifests"])
@@ -218,7 +221,7 @@ fn s08_zero_work_and_unexpected_members_require_an_explicit_inventory_revision()
             &id,
             &revision("private-rival", "private-fixed", full.clone()),
         );
-        check(2, json!(2));
+        check(2, json!(2), true);
         let mut proof = ag(&id);
         for key in ["from", "to"] {
             proof[key] = json!(4);
@@ -232,16 +235,16 @@ fn s08_zero_work_and_unexpected_members_require_an_explicit_inventory_revision()
         )
         .unwrap();
         super::members::ingest_child(&w, &id, "child-1", proof);
-        check(3, Value::Null);
+        check(3, Value::Null, true);
         let all = inventory(&w, &id, vec![root(), child(), third]);
         append(
             &w,
             &id,
             &revision("private-book", "private-three", all.clone()),
         );
-        check(3, Value::Null);
+        check(3, Value::Null, true);
         append(&w, &id, &revision("private-fixed", "private-complete", all));
         rebuild(&w);
-        check(3, json!(3));
+        check(3, json!(3), true);
     }
 }

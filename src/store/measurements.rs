@@ -44,6 +44,7 @@ pub(super) fn report_missing_usage(
             "missing_compaction_response",
             "missing_t3_turn",
             "partial_t3_turn",
+            "ambiguous_usage_overlap",
         ]
         .iter()
         .any(|reason| super::declares_gap(effective, reason))
@@ -198,7 +199,8 @@ impl<'a> TaskCounters<'a> {
             .prepare_cached(
                 "SELECT DISTINCT c.stream_key_json
              FROM counter_observations c JOIN requests r ON r.request_id = c.request_id
-             WHERE c.run_id = ?1 AND instr(r.gap_reason, 'ambiguous_counter_order') > 0",
+             WHERE c.run_id = ?1 AND instr(r.gap_reason, 'ambiguous_counter_order') > 0
+               AND NOT EXISTS (SELECT 1 FROM unpaired_codex u WHERE u.request_id=c.request_id)",
             )
             .map_err(read_error)?;
         let mut streams = HashSet::new();
@@ -386,6 +388,43 @@ impl TelemetryDb {
         Ok(())
     }
 
+    // Keep source gaps immutable. Project only the missing-usage component
+    // for which the effective measurements now prove both totals.
+    pub(super) fn refresh_usage_gaps(&self, run: &str) -> Result<(), String> {
+        let mut rows = self
+            .conn
+            .prepare_cached(
+                "SELECT request_id FROM requests WHERE run_id=?1
+              AND instr(',' || gap_reason || ',', ',missing_usage,') > 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let pending = rows
+            .query_map([run], |r| r.get::<_, String>(0))
+            .and_then(|r| r.collect::<rusqlite::Result<HashSet<_>>>())
+            .map_err(|e| e.to_string())?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for row in self.measurements(run)? {
+            if pending.contains(&row.request_id) {
+                let known = row.row.usage.is_some_and(|b| {
+                    b.exact[usage::INPUT].is_some() && b.exact[usage::OUTPUT].is_some()
+                });
+                self.conn
+                    .execute(
+                        if known {
+                            "INSERT OR IGNORE INTO settled_usage VALUES (?1)"
+                        } else {
+                            "DELETE FROM settled_usage WHERE entity=?1"
+                        },
+                        [row.request_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
         self.read_measurements(run_id, true)
     }
@@ -431,7 +470,8 @@ impl TelemetryDb {
                         cost_share_after, uncached_input_tokens,
                         lo_uncached_input_tokens, cost_basis, started_at_ms,
                         recorded_at_ms, ended_at_ms, hosted.runtime_id, hosted.agent_ref,
-                        hosted.subject, native_bounds, meter.entity IS NOT NULL
+                        hosted.subject, native_bounds, meter.entity IS NOT NULL,
+                        EXISTS (SELECT 1 FROM unpaired_codex u WHERE u.request_id=projected_requests.request_id)
                  FROM projected_requests
                  LEFT JOIN hosted_members hosted ON hosted.entity = request_id
                  LEFT JOIN codex_meter_rows meter ON meter.entity = request_id
@@ -451,7 +491,8 @@ impl TelemetryDb {
                     row.get::<_, Option<i64>>(7)?.map(|v| v as u64);
                 let run_api_duration_ms: Option<u64> =
                     row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
-                let cost_exact: Option<f64> = row.get(9)?;
+                let unpaired = report_mode && row.get::<_, bool>(37)?;
+                let cost_exact: Option<f64> = if unpaired { None } else { row.get(9)? };
                 let observed = NormalizedUsage {
                     uncached_input_tokens: row.get::<_, Option<i64>>(26)?.map(|v| v as u64),
                     input_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
@@ -486,18 +527,23 @@ impl TelemetryDb {
                 let mut reported = reports
                     .remove(&request_id)
                     .map(|r| Box::new(r.apply(usage)));
+                if unpaired {
+                    reported = None;
+                }
                 let inferred_initial_output = exact.output_tokens.is_none()
                     && reported
                         .as_ref()
                         .is_some_and(|b| b.exact[usage::OUTPUT].is_some());
-                let usage = if report_mode {
+                let usage = if unpaired {
+                    Bounds::default()
+                } else if report_mode {
                     reported
                         .take()
                         .map_or_else(|| usage.for_report(None), |r| *r)
                 } else {
                     usage
                 };
-                let lo_cost_usd: Option<f64> = row.get(23)?;
+                let lo_cost_usd: Option<f64> = if unpaired { None } else { row.get(23)? };
                 let metered = row.get::<_, bool>(36)?;
                 let (hosted_models, usage) = match row.get::<_, Option<String>>(34)? {
                     Some(subject) if report_mode => {
@@ -517,7 +563,7 @@ impl TelemetryDb {
                         let (models, bounds) = observations
                             .remove(&subject)
                             .unwrap_or_default()
-                            .reconcile(native);
+                            .reconcile(native, usage::Semantics::of(&source));
                         (Some(models), bounds)
                     }
                     _ if metered && report_mode && source == DESKTOP_SOURCE => {
@@ -529,7 +575,7 @@ impl TelemetryDb {
                 let started_at_ms: Option<i64> = row.get(29)?;
                 let recorded_at_ms: Option<i64> = row.get(30)?;
                 let ended_at_ms: Option<i64> = row.get(31)?;
-                let share_nanos: Option<i64> = row.get(24)?;
+                let share_nanos: Option<i64> = if unpaired { None } else { row.get(24)? };
                 let share_after: Option<String> = row.get(25)?;
                 let desktop = source == DESKTOP_SOURCE && scope == "run_self";
                 let tree = scope == "run_tree";

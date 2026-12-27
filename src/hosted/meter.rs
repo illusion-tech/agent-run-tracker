@@ -246,7 +246,8 @@ impl Input<'_> {
                 for ((key, fields), m) in records.into_iter().zip(requests) {
                     let RecordKey::CodexDesktop {
                         anchor,
-                        record: DesktopRecord::Position(ordinal),
+                        record:
+                            DesktopRecord::Position(ordinal) | DesktopRecord::Revision { ordinal, .. },
                     } = key
                     else {
                         return Err(Reason::MeterRollout);

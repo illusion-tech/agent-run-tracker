@@ -5,16 +5,41 @@ use agent_run_tracker::{
     execution::CODEX,
     identity::{PublicAnchor, T3_DESKTOP},
     observations,
-    schema::{EventEnvelope, EventPayload, NormalizedUsage},
+    schema::{EventEnvelope, EventPayload, ExecutionFact, NormalizedUsage},
     usage::{self, Bounds, Semantics},
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Only the observed lower bounds of the requests in this selection.
 /// No extra charge for cache hits, reasoning or a compaction marker.
-pub(super) fn observed(records: &[EventEnvelope]) -> Result<NormalizedUsage, Reason> {
+pub(super) fn observed<'a>(
+    records: &'a [EventEnvelope],
+    facts: &'a [EventEnvelope],
+    held: impl Iterator<Item = &'a EventEnvelope>,
+) -> Result<NormalizedUsage, Reason> {
+    let mut subjects = HashMap::new();
+    let mut updates = HashMap::<_, Vec<_>>::new();
+    for event in records.iter().chain(facts) {
+        if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::HostedMember(m),
+        } = &event.payload
+        {
+            subjects.insert(&m.record_id, m.subject());
+        }
+    }
+    for event in held.chain(records).chain(facts) {
+        if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::PlannerUsage(u),
+        } = &event.payload
+        {
+            updates
+                .entry(u.subject.clone())
+                .or_default()
+                .push((**u).clone());
+        }
+    }
     let mut sum: usage::Fields = [None; usage::FIELDS];
     for e in records {
         if matches!(e.payload, EventPayload::ExecutionEvidence { .. }) {
@@ -34,7 +59,11 @@ pub(super) fn observed(records: &[EventEnvelope]) -> Result<NormalizedUsage, Rea
         if let Some(lower) = observed_usage {
             amount = amount.at_least(&Bounds::disclosed(lower));
         }
-        let (amount, _) = amount.close(semantics);
+        let rows = subjects
+            .get(&e.ingest_event_id)
+            .and_then(|s| updates.remove(s))
+            .unwrap_or_default();
+        let (amount, _) = observations::planner::reconcile(amount, rows, Vec::new(), semantics);
         for (field, n) in sum.iter_mut().zip(amount.lower) {
             if let Some(v) = n {
                 *field = Some(
@@ -394,10 +423,10 @@ impl Activity {
                     if r.root_turn_id != turn || r.session_id != thread || r.thread_id != thread {
                         return Err(Reason::Turn);
                     }
-                    if !usable(&r.response_id) || !responses.insert(r.response_id.clone()) {
+                    if !usable(&r.response_id) {
                         return Err(Reason::Response);
                     }
-                    if !self.running() || n <= point {
+                    if responses.insert(r.response_id.clone()) && (!self.running() || n <= point) {
                         requests.push(Witness {
                             position: n,
                             response_id: Some(r.response_id),

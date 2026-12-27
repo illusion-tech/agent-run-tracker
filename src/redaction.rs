@@ -219,6 +219,7 @@ const NORMALIZED_USAGE_KEYS: &[&str] = &[
 const EFFORT_TRIPLE_KEYS: &[&str] = &["configured_effort", "requested_effort", "reported_effort"];
 
 const COUNTER_STREAM_KEYS: &[&str] = &[
+    "desktop_thread",
     "source",
     "source_anchor",
     "scope",
@@ -315,7 +316,10 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
                         Some("outcome") => crate::outcomes::KEYS,
                         Some("member_change") => crate::attribution::KEYS,
                         Some("work_result") => crate::work::KEYS,
-                        Some("planner_usage") => &["kind", "subject", "fields", "revision"],
+                        Some("planner_binding") => &["kind", "subject", "response", "send"],
+                        Some("planner_usage") => {
+                            &["kind", "subject", "fields", "observed", "revision"]
+                        }
                         Some("gemini_response") => &["kind", "subject", "response", "model"],
                         Some("codex_sampling") => &["kind", "subject", "configured", "requested"],
                         Some("openai_response") => &[

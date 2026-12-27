@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 14;
+const CATALOG_VERSION: u32 = 15;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -728,7 +728,7 @@ impl Indexed {
             // anchor joins nothing.
             if crate::identity::retired_source(&event.ingest_event_id).is_none() {
                 for (source, anchor) in crate::execution::meter_anchors(&event) {
-                    out.anchors.insert((source.to_owned(), anchor.to_owned()));
+                    out.anchors.insert((source.to_owned(), anchor.into_owned()));
                 }
             }
             match crate::rules::counter_class(&event) {
@@ -956,15 +956,15 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            14,
+            15,
             vec![
                 (
                     "reading",
-                    r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[{"source":"codex_cli_jsonl","source_anchor":"src_a69b32d57f1a6e9ead31b3687f1504e0","scope":"session_total","owner_id":"src_a69b32d57f1a6e9ead31b3687f1504e0","metric_name":"turn.completed.usage","dimensions_canonical":{},"counter_start_time":"0"}] unclassified=false"#,
+                    r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/codex-usage:src_9734860a082e074b2c707dac72030b97 codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[{"source":"codex_cli_jsonl","source_anchor":"src_a69b32d57f1a6e9ead31b3687f1504e0","scope":"session_total","owner_id":"src_a69b32d57f1a6e9ead31b3687f1504e0","metric_name":"turn.completed.usage","dimensions_canonical":{},"counter_start_time":"0"}] unclassified=false"#,
                 ),
                 (
                     "forged owner",
-                    r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[suspect] unclassified=false"#,
+                    r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/codex-usage:src_9734860a082e074b2c707dac72030b97 codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[suspect] unclassified=false"#,
                 ),
                 (
                     "no stream key",

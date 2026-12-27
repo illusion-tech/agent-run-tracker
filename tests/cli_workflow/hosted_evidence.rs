@@ -149,8 +149,11 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
         assert_eq!(task(&w)["request_count_known"], false);
     };
     counts(0, "missing_members");
+    assert!(task(&w)["member_work"]["total_tokens"].is_null());
     ingest(&w, &run, AG);
     counts(1, "missing_members");
+    assert!(task(&w)["total_tokens"].is_null());
+    assert!(task(&w)["member_work"]["total_tokens"].is_null());
     ingest(&w, &run, CX);
     rebuild(&w);
     let report = task(&w);

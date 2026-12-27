@@ -2,8 +2,11 @@
 //! Codex session. Both Codex files deliberately use the same ordinal window.
 use super::*;
 
+#[path = "hosted_reconciliation.rs"]
+mod reconciliation;
+
 const CC: &str = "anthropic/claude-code";
-const FILES: [&str; 4] = [
+pub(super) const FILES: [&str; 4] = [
     "first.jsonl",
     "cc.jsonl",
     "brain/private-ag/.system_generated/logs/transcript.jsonl",
@@ -80,13 +83,13 @@ fn codex_log(n: usize) -> String {
     .collect()
 }
 
-fn snapshot(w: &Workspace, runs: &[String]) -> Vec<String> {
+pub(super) fn snapshot(w: &Workspace, runs: &[String]) -> Vec<String> {
     runs.iter()
         .map(|id| fs::read_to_string(w.runs().join(format!("{id}.jsonl"))).unwrap())
         .collect()
 }
 
-fn fixture(label: &str) -> (Workspace, Vec<String>, Value) {
+pub(super) fn fixture(label: &str) -> (Workspace, Vec<String>, Value) {
     let (w, first) = started(label);
     let mut runs = vec![first];
     for runtime in [CC, AG, CX] {
@@ -155,7 +158,7 @@ fn fixture(label: &str) -> (Workspace, Vec<String>, Value) {
     (w, runs, proof)
 }
 
-fn ingest(
+pub(super) fn ingest(
     w: &Workspace,
     runs: &[String],
     proof: &Value,
@@ -679,6 +682,21 @@ fn a_restart_on_the_same_codex_instance_requires_a_distinct_run() {
         ingest(&w, &targets[..1], &p, &FILES, None),
         "t3_segment_mismatch",
     );
+    // A missing file is not an irrevocable assignment to the previous session.
+    let mut incomplete = p.clone();
+    incomplete["recentRuns"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("fileIndex");
+    incomplete["items"].as_array_mut().unwrap().truncate(1);
+    let dry = success(ingest(&w, &targets[..1], &incomplete, &FILES[..1], None));
+    success(ingest(
+        &w,
+        &targets[..1],
+        &incomplete,
+        &FILES[..1],
+        dry["selection"].as_str(),
+    ));
     let preview = success(ingest(&w, &targets, &p, &FILES, None));
     for (i, target) in targets.iter().enumerate() {
         assert_eq!(preview["turns"][i]["run_id"], *target);
@@ -693,6 +711,7 @@ fn a_restart_on_the_same_codex_instance_requires_a_distinct_run() {
     success(command(&w, &["validate"]));
     let report = success(command(&w, &["report", "task", &work_item("one")]));
     assert_eq!(report["request_coverage"]["observed_request_count"], 2);
+    assert!(!report.to_string().contains("missing_t3_turn"));
 }
 
 #[test]
@@ -770,6 +789,29 @@ fn desktop_totals_overlap_fails_preflight_including_a_later_target() {
         );
         assert_eq!(held, snapshot(&w, &runs));
     }
+    // Each side is valid on its own. A merge must fail even when
+    // no record ID collides with a record from the other writer.
+    let direct_file = w.runs().join(format!("{key}.jsonl"));
+    let native = fs::read(&direct_file).unwrap();
+    let other = w.data.join("offline.jsonl");
+    fs::rename(&direct_file, &other).unwrap();
+    let good = success(ingest(&w, &runs, &proof, &FILES, None));
+    success(ingest(
+        &w,
+        &runs,
+        &proof,
+        &FILES,
+        good["selection"].as_str(),
+    ));
+    success(command(&w, &["validate"]));
+    fs::write(&direct_file, native).unwrap();
+    reject_other(command(&w, &["validate"]), "ambiguous_usage_overlap");
+    let rebuilt = command(&w, &["sync", "rebuild"]);
+    assert!(!rebuilt.status.success());
+    assert!(
+        String::from_utf8_lossy(&rebuilt.stderr).contains("ambiguous_usage_overlap"),
+        "{rebuilt:?}"
+    );
 }
 
 #[test]
@@ -908,4 +950,91 @@ fn overlapping_host_windows_keep_early_turns_when_they_roll_out_of_view() {
     let report = success(command(&w, &["report", "task", &work_item("one")]));
     assert_eq!(report["request_coverage"]["observed_request_count"], 60);
     assert_eq!(report["total_tokens"], 24000);
+}
+
+#[test]
+fn empty_host_windows_and_pending_states_never_hide_the_gap() {
+    let (w, runs, full) = fixture("timeline-late-window");
+    let targets = &runs[..1];
+    let mut p = full.clone();
+    p["toOrdinal"] = json!(1);
+    p["recentRuns"] = json!([full["recentRuns"][0]]);
+    p["items"] = json!([full["items"][0]]);
+    let dry = success(ingest(&w, targets, &p, &FILES[..1], None));
+    success(ingest(
+        &w,
+        targets,
+        &p,
+        &FILES[..1],
+        dry["selection"].as_str(),
+    ));
+    let mut missing = projection(&targets[0]);
+    missing["fromOrdinal"] = json!(2);
+    missing["toOrdinal"] = json!(3);
+    missing["recentRuns"] = json!([]);
+    missing["items"] = json!([]);
+    let dry = success(ingest(&w, targets, &missing, &[], None));
+    success(ingest(
+        &w,
+        targets,
+        &missing,
+        &[],
+        dry["selection"].as_str(),
+    ));
+    let report = success(command(&w, &["report", "task", &work_item("one")]));
+    assert!(report["total_tokens"].is_null());
+    assert!(report.to_string().contains("missing_t3_turn"));
+    for state in ["rolled_back", "queued", "starting", "preparing"] {
+        p["toOrdinal"] = json!(2);
+        p["recentRuns"] = json!([full["recentRuns"][0],{"runId":host(2),"ordinal":2,"providerInstanceId":"codex","status":state}]);
+        let preview = success(ingest(&w, targets, &p, &FILES[..1], None));
+        assert_eq!(preview["turns"][0]["coverage"], "turn");
+        assert_eq!(preview["turns"][1]["coverage"], "missing");
+    }
+}
+
+#[test]
+fn disjoint_imports_cannot_reuse_the_first_target_after_an_engine_switch() {
+    let (w, runs, full) = fixture("split-switch");
+    let part = |idx: usize, owner: usize| {
+        let mut p = projection(&runs[owner]);
+        p["fromOrdinal"] = json!(idx + 1);
+        p["toOrdinal"] = json!(idx + 1);
+        p["recentRuns"] = json!([full["recentRuns"][idx]]);
+        if idx == 0 {
+            p["recentRuns"][0]["fileIndex"] = Value::Null;
+            p["items"] = json!([]);
+        } else {
+            p["recentRuns"][0]["fileIndex"] = json!(0);
+            p["items"] = json!(
+                full["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["runId"] == host(idx + 1))
+                    .collect::<Vec<_>>()
+            );
+        }
+        p
+    };
+    for i in [0, 1, 3] {
+        let files = if i == 0 { &FILES[..0] } else { &FILES[i..=i] };
+        if i == 3 {
+            let prior = snapshot(&w, &runs);
+            reject(
+                ingest(&w, &runs[..1], &part(i, 0), files, None),
+                "invalid_t3_timeline",
+            );
+            assert_eq!(prior, snapshot(&w, &runs));
+        }
+        let p = part(i, i);
+        let dry = success(ingest(&w, &runs[i..=i], &p, files, None));
+        success(ingest(
+            &w,
+            &runs[i..=i],
+            &p,
+            files,
+            dry["selection"].as_str(),
+        ));
+    }
 }

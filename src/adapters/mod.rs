@@ -59,6 +59,14 @@ impl AnchorResolver {
         Ok(())
     }
 
+    pub(crate) fn alias(&self, source: &str) -> Option<PublicAnchor> {
+        self.native
+            .as_deref()
+            .or(self.explicit.as_deref())
+            .filter(|v| !v.is_empty())
+            .map(|v| PublicAnchor::derive(source, v))
+    }
+
     /// Public anchor for identities and counter streams.
     ///
     /// # Errors

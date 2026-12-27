@@ -46,6 +46,10 @@ pub(super) fn gemini() -> Value {
 }
 
 fn handoff_pair(label: &str) -> (Workspace, String, String, Value, Value) {
+    pair_with_reviewer(label, CODEX)
+}
+
+fn pair_with_reviewer(label: &str, reviewer: &str) -> (Workspace, String, String, Value, Value) {
     let w = Workspace::new(label);
     w.declare(&w.tree);
     let a = start(&w, AG, "implementation");
@@ -57,7 +61,7 @@ fn handoff_pair(label: &str) -> (Workspace, String, String, Value, Value) {
     close(&w);
     let b = start(&w, CX, "review");
     fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
-    fs::write(w.tree.join("cx.jsonl"), CODEX).unwrap();
+    fs::write(w.tree.join("cx.jsonl"), reviewer).unwrap();
     ingest(&w, &b, CX);
     close(&w);
     let data = rows(&w);
@@ -926,7 +930,9 @@ fn a_verdict_reached_before_the_reviewers_repair_stays_independent_and_a_recheck
     assert_eq!(early["self_checks"], 0);
     assert_eq!(early["reviewers"], json!([format!("{b}:root")]));
     // A tie with that record cannot prove that the verdict came first.
-    write(&w, &a, &verdict("tie", review, "pass", 1796351971000));
+    let mut self_check = verdict("tie", review, "pass", 1796351971000);
+    self_check["claim"]["independent"] = json!(false);
+    write(&w, &a, &self_check);
     assert_eq!(view()["self_checks"], 1);
     // The cited record follows the repair, whatever time the claim states.
     write(&w, &a, &verdict("recheck", verify, "pass", 1796351970999));
@@ -1068,5 +1074,78 @@ fn a17_timed_out_and_unadopted_work_is_never_removed_from_the_total() {
     assert_eq!(analysis["outputs"][0]["delivery"], "not_delivered");
     for key in ["adoption", "acceptance", "independent_acceptance"] {
         assert_eq!(analysis["outputs"][0][key], "unknown");
+    }
+}
+
+#[test]
+fn a_late_repair_time_invalidates_the_original_acceptance_preview() {
+    let (w, a, b, patch, review) = handoff_pair("late-evidence");
+    let mut tool = super::outcomes::tool("private-fix", "first", None, None);
+    tool["tool"]["response_id"] = json!("private-response");
+    tool["tool"]["result"] = json!({"status":"success"});
+    let record = |e: &Value| {
+        let dry = success(evidence(&w, &b, e, None));
+        success(evidence(&w, &b, e, dry["selection"].as_str()));
+    };
+    record(&tool);
+    let fix = rows(&w).into_iter().find(|m| m["is_tool"] == true).unwrap();
+    write(
+        &w,
+        &b,
+        &change(
+            "phases",
+            "bind",
+            vec![phase(&review, "review"), phase(&fix, "repair")],
+        ),
+    );
+    let mut claim = proof(&patch, "verdict", accept(&review));
+    claim["occurred_at_ms"] = json!(1796351970500_i64);
+    let old = success(evidence(&w, &a, &claim, None));
+    tool["tool"]["result"] = json!({"status":"success","started_at_ms":1796351971000_i64,"ended_at_ms":1796351971100_i64});
+    record(&tool);
+    let current = success(evidence(&w, &a, &claim, None));
+    assert_ne!(old["selection"], current["selection"]);
+    reject(
+        evidence(&w, &a, &claim, old["selection"].as_str()),
+        "stale_selection",
+    );
+    write(&w, &a, &claim);
+    rebuild(&w);
+    assert_eq!(
+        task(&w)["member_work"]["analysis"]["outputs"][0]["independent_acceptance"],
+        "pass"
+    );
+}
+
+#[test]
+fn a_whole_run_repair_precludes_independent_review_even_without_usage() {
+    for partial in [false, true] {
+        let log = if partial {
+            CODEX.replace(r#","output_tokens":100"#, "")
+        } else {
+            CODEX.to_string()
+        };
+        let (w, a, b, patch, reviewer) = pair_with_reviewer("repair-identity", &log);
+        let dir = w.data.join("data/v1/repos/demo/prs/0000-0999");
+        fs::create_dir_all(&dir).unwrap();
+        let pr = json!({"schema_version":1,"repo":"demo","pr_number":7,"task_id":work_item("one"),
+            "merged":true,"review_rework_rounds":1,"first_review_passed":false,"commit_mappings":[]});
+        fs::write(dir.join("pr-7.json"), pr.to_string()).unwrap();
+        write(
+            &w,
+            &b,
+            &change("phase", "bind", vec![phase(&reviewer, "review")]),
+        );
+        let links = json!({"schema_version":1,"repo":"demo","task_id":work_item("one"),"links":[
+            {"id":"101","run":b,"kind":"repair","scope":{"kind":"run"},
+             "source":{"kind":"github_review","pr":7,"round":1,"id":"7001"}}]});
+        fs::write(w.tree.join("links.json"), links.to_string()).unwrap();
+        success(command(&w, &["sync", "links", "--file", "links.json"]));
+        write(&w, &a, &proof(&patch, "review", accept(&reviewer)));
+        rebuild(&w);
+        let r = task(&w);
+        let row = &r["member_work"]["analysis"]["outputs"][0];
+        assert_eq!(row["independent_acceptance"], "unknown", "{r}");
+        assert_eq!(row["self_checks"], 1, "{r}");
     }
 }

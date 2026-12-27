@@ -319,8 +319,8 @@ impl Observation {
                 if !usable(&response_id) || response_id != response.response_id {
                     return Err(Reason::Response);
                 }
-                let key = serde_json::to_string(&(&instance_id, &response_id))
-                    .map_err(|_| Reason::Receipt)?;
+                let key =
+                    agent_run_tracker::observations::planner::response(&instance_id, &response_id);
                 let subject = Entry::Antigravity {
                     instance_id,
                     session_id,
@@ -331,7 +331,7 @@ impl Observation {
                 Ok(vec![ExecutionFact::GeminiResponse(Box::new(
                     agent_run_tracker::observations::GeminiResponse {
                         subject,
-                        response: PublicAnchor::derive("art-gemini-response-v1", &key),
+                        response: key,
                         model: response.model_version,
                     },
                 ))])
@@ -637,11 +637,12 @@ struct Checked {
 impl Checked {
     /// Use the report projection for this Run only. Never echo arbitrary
     /// model labels from a supplied file or touch a persistent cache.
-    fn impact(&self) -> Option<serde_json::Value> {
+    fn impact(&self, target: &RunTarget) -> Option<serde_json::Value> {
         if let Some(projection) = &self.member_impact {
             return Some(projection.clone());
         }
-        let mut db = TelemetryDb::open_in_memory().ok()?;
+        let mut db =
+            TelemetryDb::preview_in(&agent_run_tracker::layout::repos_dir(&target.root)).ok()?;
         db.ingest_events(&self.events).ok()?;
         let report = db.doctor_report().ok()?;
         let models = report.model_evidence;
@@ -768,13 +769,18 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Result<Checked, Reason> {
         state,
     ))
     .map_err(|_| Reason::Projection)?;
-    Ok(Checked {
+    let mut checked = Checked {
         member_impact: None,
         batch,
         events,
-        selection: format!("sel_{}", crate::bytes_digest(&bound)),
+        selection: String::new(),
         summary,
-    })
+    };
+    let impact = checked.impact(target).ok_or(Reason::Projection)?;
+    let keyed = serde_json::to_vec(&(bound, &impact)).map_err(|_| Reason::Projection)?;
+    checked.selection = format!("sel_{}", crate::bytes_digest(&keyed));
+    checked.member_impact = Some(impact);
+    Ok(checked)
 }
 
 impl Evidence {
@@ -791,7 +797,7 @@ impl Evidence {
         let raw = read(&self.evidence_file, cli)?;
         let checked = check(&target, &target.contents()?, &raw).map_err(|r| r.error(cli))?;
         let impact = checked
-            .impact()
+            .impact(&target)
             .ok_or_else(|| Reason::Projection.error(cli))?;
         let mut result = json!({"ok":true, "run_id":target.id, "selection":checked.selection,
             "observation":checked.summary, "projected_run":impact, "dry_run":self.expect_selection.is_none()});

@@ -141,6 +141,9 @@ pub enum Fact {
         last: u64,
         closed: bool,
         compactions: Vec<PublicAnchor>,
+        /// Bound in increasing native position order, including every
+        /// witnessed request, not just the first response in this turn.
+        members: Vec<PublicAnchor>,
     },
     RequestResult {
         subject: PublicAnchor,
@@ -194,6 +197,7 @@ pub(crate) const KEYS: &[&str] = &[
     "last",
     "closed",
     "compactions",
+    "members",
     "basis",
     "state",
     "exit",
@@ -283,6 +287,11 @@ impl Fact {
     }
     pub(crate) fn claims(&self) -> Vec<Claim> {
         if let Self::T3Run(r) = self {
+            // An expected ordinal is a task coverage obligation only.
+            // Native evidence may later reveal a new session and owner.
+            if r.subjects.is_empty() {
+                return vec![];
+            }
             return vec![
                 Claim::Message {
                     source: "art-t3-run".into(),
@@ -442,7 +451,21 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                 last,
                 closed,
                 compactions,
+                members,
             } => {
+                let mut cursor = *first;
+                if members.first() != Some(subject)
+                    || !members.iter().all(|id| {
+                        let Some(&n) = roots.get(id) else {
+                            return false;
+                        };
+                        let valid = cursor < n && n <= *last;
+                        cursor = n;
+                        valid
+                    })
+                {
+                    return Err("invalid_codex_turn");
+                }
                 let binding = (subject, host_run, first);
                 if !roots.get(subject).is_some_and(|n| first < n && n <= last)
                     || turns
@@ -452,7 +475,10 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                         .insert(host_run, native_turn)
                         .is_some_and(|old| old != native_turn)
                     || windows
-                        .insert((*first, *last), (native_turn, *closed, compactions))
+                        .insert(
+                            (*first, *last),
+                            (native_turn, *closed, compactions, members),
+                        )
                         .is_some()
                 {
                     return Err("invalid_codex_turn");
@@ -509,16 +535,19 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             Fact::T3Run(_) | Fact::ToolResult { .. } | Fact::CodexToolPosition { .. } => (),
         }
     }
-    let mut previous: Option<(&PublicAnchor, u64, bool, &[PublicAnchor])> = None;
-    for ((first, last), (turn, closed, ids)) in windows {
-        if let Some((old, end, done, markers)) = previous
+    let mut previous: Option<(_, _, _, &[PublicAnchor], &[PublicAnchor])> = None;
+    for ((first, last), (turn, closed, ids, members)) in windows {
+        if let Some((old, end, done, markers, prefix)) = previous
             && ((turn != old && first <= end)
                 || (turn == old
-                    && (done || markers.iter().any(|id| ids.binary_search(id).is_err()))))
+                    && (done
+                        || !members.starts_with(prefix)
+                        || members.get(prefix.len()).is_some_and(|s| roots[s] <= end)
+                        || markers.iter().any(|id| ids.binary_search(id).is_err()))))
         {
             return Err("invalid_codex_turn");
         }
-        previous = Some((turn, last, closed, ids));
+        previous = Some((turn, last, closed, ids.as_slice(), members.as_slice()));
     }
     let mut native_calls = HashMap::new();
     for f in records.values().filter_map(fact) {

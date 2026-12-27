@@ -149,3 +149,36 @@ fn history_180_requires_the_same_verified_base() {
     success(take(&w, &id, dry["selection"].as_str()));
     success(command(&w, &["validate"]));
 }
+
+#[test]
+fn two_verified_rollouts_can_own_the_same_reverted_position_across_runs() {
+    for reversed in [false, true] {
+        let (w, a) = started("separate-branches");
+        close(&w);
+        let b = success(w.run(
+            &w.tree,
+            &[
+                "start",
+                "--harness",
+                T3,
+                "--runtime",
+                CX,
+                "--year-month",
+                MONTH,
+                "--task",
+                &work_item("one"),
+            ],
+        ))["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        close(&w);
+        for (run, branch) in [(&a, reversed), (&b, !reversed)] {
+            log(&w, run, branch, false);
+            let preview = success(take(&w, run, None));
+            success(take(&w, run, preview["selection"].as_str()));
+        }
+        rebuild(&w);
+        assert_eq!(task(&w)["total_tokens"], 800);
+    }
+}

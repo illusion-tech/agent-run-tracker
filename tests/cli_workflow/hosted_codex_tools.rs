@@ -575,3 +575,113 @@ fn the_same_native_call_id_on_two_child_threads_keeps_two_agents() {
         assert_eq!(group["tokens"], 400);
     }
 }
+
+#[test]
+fn a_retry_keeps_its_native_actor_but_a_request_position_cannot_transfer_a_tool() {
+    use super::super::T3;
+    for with_position in [false, true] {
+        let (w, id) = started("retry-actor");
+        let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
+        let thread = "private-alpha";
+        meta["payload"]["id"] = json!(thread);
+        meta["payload"]["parent_thread_id"] = json!(SESSION);
+        let mut q = request(1, "private-response");
+        q["payload"]["thread_id"] = json!(thread);
+        let mut p = cx(&id);
+        p["thread_id"] = json!(thread);
+        p["agent_ref"] = json!("child-1");
+        let to = if with_position { "2" } else { "1" };
+        p["to"] = json!(if with_position { 2 } else { 1 });
+        let delegation = json!({"parent_thread_id":SESSION,"child_thread_id":thread,"delegation_id":"private-delegate"});
+        p["native_delegation"] = delegation.clone();
+        fs::write(w.tree.join("cx.json"), p.to_string()).unwrap();
+        let mut log = format!("{meta}\n{q}\n");
+        if with_position {
+            let c = call(2, "private-abc", CUSTOM);
+            let out = result(3, "private-abc", CUSTOM, Some(false));
+            log += &format!("{c}\n{out}\n");
+        }
+        fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+        let import = |token: Option<&str>| {
+            super::super::collect_range(&w, &id, CX, token, Some("child-1"), to)
+        };
+        let dry = success(import(None));
+        success(import(dry["selection"].as_str()));
+        close(&w);
+        let mut attempt = json!({"source":"codex_tool","instance_id":"private-openai","session_id":SESSION,
+           "thread_id":thread,"tool":{"call_id":"private-abc","attempt_id":"attempt-1","result":{"status":"success","started_at_ms":120,"ended_at_ms":130}}});
+        if with_position {
+            attempt["tool"]["previous_attempt_id"] = json!("native");
+        } else {
+            attempt["tool"]["ordinal"] = json!(99);
+            attempt["tool"]["response_id"] = json!("private-response");
+        }
+        let preview = success(evidence(&w, &id, &attempt, None));
+        let result = success(evidence(&w, &id, &attempt, preview["selection"].as_str()));
+        assert_eq!(result["projected_run"], preview["projected_run"]);
+        rebuild(&w);
+        let tools = members::rows(&w)
+            .into_iter()
+            .filter(|row| row["is_tool"] == true)
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), if with_position { 2 } else { 1 });
+        for row in &tools {
+            assert_eq!(row["runtime"], CX);
+            assert_eq!(row["agent"]["value"]["agent"], format!("{id}:child-1"));
+        }
+        let child = success(w.run(
+            &w.tree,
+            &[
+                "start",
+                "--harness",
+                T3,
+                "--runtime",
+                CX,
+                "--parent",
+                &id,
+                "--role",
+                "review",
+                "--year-month",
+                MONTH,
+                "--task",
+                &work_item("one"),
+            ],
+        ))["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        close(&w);
+        let mut change = members::change(
+            "move",
+            "correct",
+            vec![members::edit(
+                &tools[0],
+                "agent",
+                json!({"axis":"agent","agent":format!("{child}:root")}),
+            )],
+        );
+        change["delegation"] = delegation;
+        change["delegation"]["target_run"] = json!(child);
+        change["delegation"]["native_codex"] = json!(true);
+        change["delegation"]["first"] = json!(1);
+        change["delegation"]["last"] = json!(1);
+        reject(evidence(&w, &id, &change, None), "invalid_delegation");
+        if with_position {
+            change["delegation"]["first"] = json!(2);
+            change["delegation"]["last"] = json!(2);
+            // Only the native attempt has an independent initiation position.
+            let valid = tools
+                .iter()
+                .filter(|row| {
+                    change["edits"][0] = members::edit(
+                        row,
+                        "agent",
+                        json!({"axis":"agent","agent":format!("{child}:root")}),
+                    );
+                    evidence(&w, &id, &change, None).status.success()
+                })
+                .count();
+            assert_eq!(valid, 1);
+        }
+    }
+}

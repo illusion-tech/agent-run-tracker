@@ -22,7 +22,9 @@ in `pending_requests`. No tool outcome is implied by the match.
 A matched subset gives no evidence of whole-file
 coverage. Hosted requests have derived message keys and reserve the
 corresponding direct claims. Never import the same message through both
-paths. The remaining instructions describe direct imports.
+paths. Later guarded snapshots can supply missing usage fields on
+the same verified message. Zero is evidence. Conflicting amounts remain
+disputed. The remaining instructions describe direct imports.
 
 Every direct import also writes [coverage proofs](#coverage-proof), which carry
 `claude-code-transcript-0.3`.

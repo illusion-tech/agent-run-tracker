@@ -94,11 +94,11 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 38. For member changes and work results,
+  Refresh the projection to layout 39. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 14. Validation and rebuild
+  The claim catalog refreshes to version 15. Validation and rebuild
   reject attempts assigned to another Run's logical tool call. Before
   sharing Codex tool positions, verify that all readers support the new
   `codex_tool_position` observation. The writer advertises
@@ -106,6 +106,28 @@ are described on their GitHub Release pages.
   check `guarded_import.turn_evidence` and support for `codex_turn` and
   `nonterminal_poll`. Rebuilding alone cannot recover the execution
   status of older calls. Re-preview the authorized source to add evidence.
+- **Historical Codex usage.** New CLI imports reserve the corresponding
+  Desktop thread. Ordinary imports of the same thread through both
+  sources now fail in either order. A rebuild can lower historical
+  totals. If a CLI reading lacks the cross-source identity and a direct
+  Desktop measurement shares its Run or task, ART keeps the Desktop
+  usage and withholds the unverified CLI contribution. For example, two
+  records of 400 can change from 800 observed to 400 observed with
+  `ambiguous_usage_overlap`. They could also be distinct. The old
+  records alone cannot prove that. The ledger and counter stream stay
+  intact.
+- **Coverage and corrections.** A missing inventory member, T3 launch
+  or compaction response can withdraw an exact total. Affected success
+  rates describe the observed sample. Member corrections can expose a
+  missing launch or an unfinished Run in comparisons. Later measurements
+  clear only the gaps they resolve. Rebuild to apply these rules to
+  existing reports. A self-check cannot certify independent acceptance
+  even when the repair has no measured usage.
+- **Development snapshots.** The unpublished T3 format now records
+  ordered Codex turn members and verified Antigravity response bindings.
+  For trial data from earlier drafts without the required turn members,
+  collect again from authorized inputs into a fresh trial data root.
+  Rebuilding cannot reconstruct missing identities.
 - **T3 timeline compatibility.** Require support for the `t3_run`
   observation and check `timeline.schema_version = 5`. New Codex turn
   imports also record the T3 ordinal. Old files lack these boundaries.

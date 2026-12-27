@@ -269,7 +269,7 @@ fn a_foreign_database_at_the_catalog_path_keeps_its_bytes() {
 
 #[test]
 fn a_catalog_of_an_earlier_rule_is_never_used() {
-    for previous in [10, 11, 12, 13] {
+    for previous in [10, 11, 12, 13, 14] {
         assert_catalog_rebuilt(previous);
     }
 }
@@ -317,7 +317,7 @@ fn assert_catalog_rebuilt(previous: u32) {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (14, 0));
+    assert_eq!((version, earlier), (15, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }

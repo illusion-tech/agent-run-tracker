@@ -127,3 +127,52 @@ impl Timeline {
             .collect()
     }
 }
+
+// Corrected recipients need their own bounds. Only measured intervening
+// launches can explain a jump, even if they belong to another work item.
+impl TelemetryDb {
+    pub(super) fn missing_member_turn(
+        &self,
+        contributors: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) -> Result<bool, String> {
+        let mut windows = self.conn.prepare_cached(
+            "SELECT thread,MIN(ordinal),MAX(ordinal) FROM t3_runs WHERE owner=?1 AND measured GROUP BY thread"
+        ).map_err(|e|e.to_string())?;
+        let mut count = self.conn.prepare_cached(
+            "SELECT COUNT(DISTINCT ordinal) FROM t3_runs WHERE thread=?1 AND measured AND ordinal BETWEEN ?2 AND ?3"
+        ).map_err(|e|e.to_string())?;
+        for owners in contributors.values() {
+            if owners.len() < 2 {
+                continue;
+            }
+            let mut spans = HashMap::<String, (i64, i64)>::new();
+            for id in owners {
+                let rows = windows
+                    .query_map([id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (thread, lo, hi) = row.map_err(|e| e.to_string())?;
+                    spans
+                        .entry(thread)
+                        .and_modify(|s| *s = (lo.min(s.0), hi.max(s.1)))
+                        .or_insert((lo, hi));
+                }
+            }
+            for (thread, (lo, hi)) in spans {
+                let n: i64 = count
+                    .query_row(rusqlite::params![thread, lo, hi], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                if n != hi - lo + 1 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}

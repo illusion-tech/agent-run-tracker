@@ -362,9 +362,9 @@ pub(crate) fn counter_class(event: &EventEnvelope) -> CounterClass {
     counter_stream_anchor(event, None, &mut broken);
     counter_shape(event, None, &mut broken);
     match counter_stream.as_deref() {
-        Some(key) if broken.is_empty() => {
-            serde_json::to_string(key).map_or(CounterClass::Suspect, CounterClass::Stream)
-        }
+        Some(key) if broken.is_empty() => key
+            .stream_json()
+            .map_or(CounterClass::Suspect, CounterClass::Stream),
         _ => CounterClass::Suspect,
     }
 }
@@ -380,6 +380,16 @@ fn counter_shape(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Vio
     else {
         return;
     };
+    if counter_stream
+        .as_ref()
+        .is_some_and(|k| k.desktop_thread.is_some())
+        && provenance.source != crate::identity::CODEX_CLI
+    {
+        out.push(Violation::new(
+            "counter_stream_shape",
+            "只有 Codex CLI 可声明原生线程关联",
+        ));
+    }
     let broken = match (provenance.metric_mode, counter_stream.as_deref()) {
         (MetricMode::Delta, None) => None,
         (MetricMode::Delta, Some(_)) => Some("delta 记录不得带 counter_stream"),
@@ -1127,10 +1137,10 @@ impl RunChecker {
         for (incoming, anchor) in crate::execution::meter_anchors(event) {
             let source = self
                 .anchor_sources
-                .entry(anchor.to_owned())
+                .entry(anchor.to_string())
                 .or_insert_with(|| incoming.to_owned());
             if source != incoming {
-                found.push(anchor_source_conflict(anchor, source, incoming));
+                found.push(anchor_source_conflict(&anchor, source, incoming));
             }
         }
         if let EventPayload::RequestCompleted {

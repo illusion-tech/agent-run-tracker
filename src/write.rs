@@ -420,20 +420,7 @@ impl<'r> RunTxn<'r> {
 
         let (to_write, skipped) = replay(open, events)?;
 
-        if to_write.iter().any(crate::attribution::cross_run)
-            || (to_write
-                .iter()
-                .any(|e| crate::execution::member(e).is_some())
-                && open.all().any(|e| {
-                    matches!(
-                        &e.payload,
-                        EventPayload::RunStarted {
-                            parent_run_id: Some(_),
-                            ..
-                        }
-                    )
-                }))
-        {
+        if crate::attribution::needs_graph(open.all(), to_write.iter()) {
             // The ingest lock protects both endpoints. Check the whole proposed
             // history, including earlier calls to stage() in this transaction.
             crate::attribution::check_append(
@@ -471,10 +458,10 @@ impl<'r> RunTxn<'r> {
                 for (source, anchor) in crate::execution::meter_anchors(event) {
                     if let Some((held, owner)) = self
                         .catalog
-                        .other_anchor_source(source, anchor, &open.path)
+                        .other_anchor_source(source, &anchor, &open.path)
                         .map_err(runtime)?
                     {
-                        let mut violation = anchor_source_conflict(anchor, &held, source);
+                        let mut violation = anchor_source_conflict(&anchor, &held, source);
                         violation.message = format!("{}（{}）", violation.message, owner.display());
                         return Err(rejected(&[violation]));
                     }

@@ -507,6 +507,9 @@ pub enum CoverageProof {
 /// 独立累计计数流键，用于 `metric_mode == CumulativeSnapshot` 的基线求差。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CounterStreamKey {
+    /// Corroborating alias for cross-reader exclusion. Not a dimension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_thread: Option<crate::identity::PublicAnchor>,
     pub source: String,
     /// Separates independent upstream counters, even with equal session and start time.
     pub source_anchor: String,
@@ -524,6 +527,15 @@ pub struct CounterStreamKey {
 pub struct RootRuntime {
     pub runtime_id: String,
     pub runtime_version: Option<String>,
+}
+
+impl CounterStreamKey {
+    /// Preserve the stream namespace of historical readings.
+    pub(crate) fn stream_json(&self) -> serde_json::Result<String> {
+        let mut identity = self.clone();
+        identity.desktop_thread = None;
+        serde_json::to_string(&identity)
+    }
 }
 
 /// Immutable execution observations. A meter contributes only through its
@@ -548,6 +560,8 @@ pub enum ExecutionFact {
     MemberChange(Box<crate::attribution::Change>),
     /// A scoped delivery, adoption, review or independently evidenced handoff.
     WorkResult(Box<crate::work::Fact>),
+    /// An observed planner response identity, without a provider model claim.
+    PlannerBinding(Box<crate::observations::planner::Binding>),
     /// A separately joined GenerateContent response, never the planner label.
     GeminiResponse(Box<crate::observations::GeminiResponse>),
     /// A later native measurement with an optional upstream predecessor.
@@ -889,6 +903,19 @@ impl EventPayload {
 }
 
 impl EventEnvelope {
+    /// Whether this record can contribute direct Codex usage.
+    #[must_use]
+    pub fn is_codex_measurement(&self) -> bool {
+        matches!(
+            self.source(),
+            Some(crate::identity::CODEX_CLI | crate::identity::CODEX_DESKTOP)
+        ) && matches!(
+            self.payload,
+            EventPayload::RequestCompleted { .. }
+                | EventPayload::DesktopUsage { usage: Some(_), .. }
+        )
+    }
+
     /// The source that wrote this record, such as `claude_code_transcript`
     /// or `art_cli`, for a record that names one.
     pub fn source(&self) -> Option<&str> {
@@ -935,6 +962,21 @@ impl EventEnvelope {
             .payload
             .provenance()
             .and_then(|p| p.source_anchor.clone());
+        if let (
+            EventPayload::RequestCompleted {
+                counter_stream: Some(a),
+                ..
+            },
+            EventPayload::RequestCompleted {
+                counter_stream: Some(b),
+                ..
+            },
+        ) = (&mut left.payload, &mut right.payload)
+            && (a.desktop_thread.is_none() || b.desktop_thread.is_none())
+        {
+            a.desktop_thread = None;
+            b.desktop_thread = None;
+        }
         let compatible = left_anchor.is_none() || right_anchor.is_none();
         for event in [&mut left, &mut right] {
             if let Some(provenance) = event.payload.provenance_mut() {

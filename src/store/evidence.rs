@@ -6,7 +6,7 @@ use crate::{
     model::{self, ModelId},
     request_coverage::RunProof,
     schema::ExecutionFact,
-    usage::{self, Bounds, FIELD_NAMES, FIELDS, INPUT, OUTPUT, Semantics},
+    usage::{self, Bounds, INPUT, OUTPUT, Semantics},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -63,6 +63,12 @@ impl TelemetryDb {
             if retired.contains(&inventory.inventory) {
                 continue;
             }
+            // Missing members do not have zero usage. A closed Run
+            // inventory supplies identities only, never a usage total.
+            proof.unmeasured |= inventory
+                .members
+                .iter()
+                .any(|id| !bindings.contains_key(id.as_str()));
             proof.manifests.push(
                 inventory
                     .members
@@ -76,6 +82,12 @@ impl TelemetryDb {
                     .collect(),
             );
         }
+        // A manifest on an observed Run cannot enumerate work outside
+        // its own scope, or erase a known outstanding compaction.
+        (proof.missing_turn,proof.missing_compaction) = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_gaps WHERE run_id=?1 AND reason='missing_t3_turn'),
+                    EXISTS(SELECT 1 FROM run_gaps WHERE run_id=?1 AND reason='missing_compaction_response')",
+            [run], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
         Ok(proof)
     }
 
@@ -111,7 +123,7 @@ impl TelemetryDb {
                     observation.receipts.push(usage::fields(&r.usage()));
                     observation.models.provider_reported.observe(r.model);
                 }
-                ExecutionFact::Outcome(_) => (),
+                ExecutionFact::Outcome(_) | ExecutionFact::PlannerBinding(_) => (),
                 _ => return Err("invalid_execution_evidence".into()),
             }
         }
@@ -173,39 +185,10 @@ pub(super) struct RequestFacts {
 impl RequestFacts {
     /// Collect all values before closing the ranges. A third witness
     /// repeating either side cannot turn a conflict back into agreement.
-    pub(super) fn reconcile(mut self, mut bounds: Bounds) -> (Models, Bounds) {
-        if !self.planner.is_empty() {
-            let (native, rows) = crate::observations::planner::active(self.planner);
-            if !native {
-                bounds = Bounds::default();
-            }
-            self.receipts.extend(rows);
-        }
-        let mut conflict = [false; FIELDS];
-        for receipt in self.receipts {
-            for (i, value) in receipt.into_iter().enumerate() {
-                let Some(n) = value else { continue };
-                bounds.lower[i] = bounds.lower[i].max(Some(n));
-                match bounds.exact[i] {
-                    Some(v) if v != n => conflict[i] = true,
-                    None => bounds.exact[i] = Some(n),
-                    _ => {}
-                }
-            }
-        }
-        for (i, disputed) in conflict.iter().enumerate() {
-            if *disputed {
-                bounds.exact[i] = None;
-            }
-        }
-        let (mut closed, withdrawn) = bounds.close(Semantics::ANY);
-        self.models.conflicts.extend(withdrawn);
-        for (i, disputed) in conflict.iter().enumerate() {
-            if *disputed {
-                closed.exact[i] = None;
-                self.models.conflicts.insert(FIELD_NAMES[i]);
-            }
-        }
+    pub(super) fn reconcile(mut self, bounds: Bounds, semantics: Semantics) -> (Models, Bounds) {
+        let (closed, conflicts) =
+            crate::observations::planner::reconcile(bounds, self.planner, self.receipts, semantics);
+        self.models.conflicts.extend(conflicts);
         (self.models, closed)
     }
 }

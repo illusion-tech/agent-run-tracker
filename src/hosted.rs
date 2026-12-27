@@ -153,44 +153,75 @@ struct Witness {
 /// A second native view can change only usage and its completeness gap.
 /// Compare all other fields, then replay the first envelope and bind an
 /// independent observation to it. The input supplies no amount override.
-fn planner_update(
+fn native_update(
     record: &mut EventEnvelope,
     original: Option<&EventEnvelope>,
-    witness: &Witness,
-) -> Option<Option<agent_run_tracker::usage::Fields>> {
+    member: &mut HostedMember,
+    revision: Option<&observations::planner::Revision>,
+) -> Result<Option<ExecutionFact>, Reason> {
     let Some(old) = original else {
-        return witness.usage_revision.is_none().then_some(None);
+        return if revision.is_none() {
+            Ok(None)
+        } else {
+            Err(Reason::Revision)
+        };
     };
-    if old.same_record(record) && witness.usage_revision.is_none() {
-        return Some(None);
+    if old.same_record(record) && revision.is_none() {
+        return Ok(None);
     }
     let EventPayload::RequestCompleted {
         usage: base,
+        observed_usage: base_observed,
         raw_usage: raw,
         provenance: source,
         ..
     } = &old.payload
     else {
-        return None;
+        return Err(Reason::Changed);
     };
     let EventPayload::RequestCompleted {
         usage,
+        observed_usage,
         raw_usage,
         provenance,
         ..
     } = &mut record.payload
     else {
-        return None;
+        return Err(Reason::Changed);
     };
     let fields = agent_run_tracker::usage::fields(usage);
+    let observed = observed_usage
+        .as_deref()
+        .map(agent_run_tracker::usage::fields);
+    let unchanged = usage == base && observed_usage == base_observed;
     *usage = base.clone();
+    observed_usage.clone_from(base_observed);
     raw_usage.clone_from(raw);
     provenance.completeness = source.completeness;
     provenance.gap_reason.clone_from(&source.gap_reason);
     if !old.same_record(record) {
-        return None;
+        return Err(if member.runtime_id == execution::ANTIGRAVITY_RUNTIME {
+            Reason::Revision
+        } else {
+            Reason::Changed
+        });
     }
-    Some(Some(fields))
+    member.record_digest = execution::record_digest(record);
+    // A terminal-only snapshot supplies an outcome, never an empty
+    // measurement or an implicit retraction of the earlier counters.
+    if revision.is_none()
+        && (unchanged || (fields.iter().all(Option::is_none) && observed.is_none()))
+    {
+        return Ok(None);
+    }
+    Ok(Some(ExecutionFact::PlannerUsage(Box::new(
+        observations::planner::PlannerUsage {
+            subject: member.subject(),
+            fields,
+            observed,
+            revision: revision.cloned(),
+        },
+    ))))
 }
 
 // Keep unregistered labels out of previews of private inputs.
@@ -210,6 +241,7 @@ pub(super) struct Guard {
     pub snapshot: String,
     planners: BTreeMap<u64, planner::Planner>,
     planner_digest: Option<String>,
+    acp_send: Option<PublicAnchor>,
 }
 
 impl Guard {
@@ -375,6 +407,7 @@ impl Guard {
             snapshot: String::new(),
             planners: BTreeMap::new(),
             planner_digest: None,
+            acp_send: None,
         };
         if let Some(raw) = snapshot {
             guard.snapshot = raw;
@@ -465,6 +498,7 @@ impl Guard {
             kind: String,
             ordinal: Option<u64>,
             step_index: Option<u64>,
+            response_id: Option<String>,
             #[serde(default)]
             missing_initial_baseline: bool,
             source: Option<String>,
@@ -498,6 +532,7 @@ impl Guard {
         }
         let mut digest = Sha256::new();
         let mut responses = BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
         let mut meta = false;
         let mut version = None;
         let mut last = None;
@@ -600,8 +635,13 @@ impl Guard {
                         if !usable(&r.response_id) {
                             return Err(Reason::Response);
                         }
-                        responses.insert(position, r.response_id);
-                        selected += 1;
+                        // The Desktop reader checks all repeated rows for
+                        // conflicting usage and metadata. Only the original
+                        // ordinal identifies the logical response.
+                        if seen.insert(r.response_id.clone()) {
+                            responses.insert(position, r.response_id);
+                            selected += 1;
+                        }
                     }
                     _ => (),
                 }
@@ -610,6 +650,12 @@ impl Guard {
                 // to success. Do not admit that fallback as a hosted result.
                 if line.status.is_none() || line.source.as_deref().is_some_and(|s| s != "MODEL") {
                     return Err(Reason::Planner);
+                }
+                if let Some(id) = line.response_id {
+                    if !usable(&id) || !seen.insert(id.clone()) {
+                        return Err(Reason::Response);
+                    }
+                    responses.insert(position, id);
                 }
                 selected += 1;
             }
@@ -646,7 +692,7 @@ impl Guard {
         let (session, cli_thread, response) = match native {
             RecordKey::CodexDesktop {
                 anchor,
-                record: DesktopRecord::Position(ordinal),
+                record: DesktopRecord::Position(ordinal) | DesktopRecord::Revision { ordinal, .. },
             } => {
                 let thread = l.thread_id.as_deref().ok_or(Reason::Thread)?;
                 let id = selection.responses.get(&ordinal).ok_or(Reason::Position)?;
@@ -659,6 +705,13 @@ impl Guard {
                 if anchor != PublicAnchor::derive(CODEX_DESKTOP, thread) {
                     return Err(Reason::Thread);
                 }
+                // Collapse a reconnect revision to the first observation's
+                // identity before checking the immutable hosted binding.
+                record.ingest_event_id = RecordKey::CodexDesktop {
+                    anchor,
+                    record: DesktopRecord::Position(ordinal),
+                }
+                .encode();
                 (
                     PublicAnchor::derive(CODEX_DESKTOP, &l.session_id),
                     Some(PublicAnchor::derive(CODEX_CLI, thread)),
@@ -825,15 +878,27 @@ impl Guard {
         let mut choices = Vec::new();
         let now = crate::now_ms();
         for (record, witness) in records.iter_mut().zip(&l.requests) {
-            let update = if l.schema_version == 2 {
-                let old = known.get(&record.ingest_event_id);
-                planner_update(record, old, witness).ok_or_else(|| Reason::Revision.error(cli))?
+            let mut member = self
+                .join(record, witness, &selection)
+                .map_err(|r| r.error(cli))?;
+            let usage = native_update(
+                record,
+                known.get(&record.ingest_event_id),
+                &mut member,
+                witness.usage_revision.as_ref(),
+            )
+            .map_err(|r| r.error(cli))?;
+            let binding = if member.runtime_id == execution::ANTIGRAVITY_RUNTIME {
+                selection.responses.get(&witness.position).map(|id| {
+                    ExecutionFact::PlannerBinding(Box::new(observations::planner::Binding {
+                        subject: member.subject(),
+                        response: observations::planner::response(&l.instance_id, id),
+                        send: self.acp_send.clone(),
+                    }))
+                })
             } else {
                 None
             };
-            let member = self
-                .join(record, witness, &selection)
-                .map_err(|r| r.error(cli))?;
             let sampling = diagnostics
                 .and_then(|d| d.sampling.get(&witness.position))
                 .filter(|_| {
@@ -863,15 +928,9 @@ impl Guard {
             } else {
                 vec![]
             };
-            let usage = update.map(|fields| {
-                ExecutionFact::PlannerUsage(Box::new(observations::planner::PlannerUsage {
-                    subject: member.subject(),
-                    fields,
-                    revision: witness.usage_revision.clone(),
-                }))
-            });
             for observation in std::iter::once(ExecutionFact::HostedMember(Box::new(member)))
                 .chain(sampling)
+                .chain(binding)
                 .chain(usage)
                 .chain(
                     outcomes
@@ -897,6 +956,15 @@ impl Guard {
                 last: l.to,
                 closed: activity.complete(),
                 compactions: t.compactions.clone(),
+                members: facts
+                    .iter()
+                    .filter_map(|e| match &e.payload {
+                        EventPayload::ExecutionEvidence {
+                            fact: ExecutionFact::HostedMember(m),
+                        } => Some(m.subject()),
+                        _ => None,
+                    })
+                    .collect(),
             };
             facts.push(ExecutionFact::Outcome(Box::new(fact)).event(&target.id, now));
             facts.push(timeline::launch_event(
@@ -933,6 +1001,8 @@ impl Guard {
                 checker.push(0, event);
             }
         }
+        let observed_usage =
+            turn::observed(records, &facts, known.values()).map_err(|r| r.error(cli))?;
         let payloads: Vec<_> = facts.iter().map(|f| &f.payload).collect();
         let bytes = serde_json::to_vec(&(
             "art-t3-selection-v1",
@@ -942,6 +1012,7 @@ impl Guard {
             lifecycle,
             log.selection,
             &self.proof_digest,
+            &observed_usage,
             self.planner_digest.as_ref().unwrap_or(&selection.prefix),
             &payloads,
         ))
@@ -949,7 +1020,7 @@ impl Guard {
         Ok((Batch {
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             members: records.len(),
-            observed_usage: self.activity.as_ref().map(|_|turn::observed(records)).transpose().map_err(|r| r.error(cli))?,
+            observed_usage,
             turn: self.activity.as_ref().map(|a| {
                 let mut summary=json!({
                     "from": l.from, "to": l.to, "active_prefix": a.running()
@@ -985,7 +1056,7 @@ struct NativeSelection {
 pub(super) struct Batch {
     pub selection: String,
     members: usize,
-    observed_usage: Option<agent_run_tracker::schema::NormalizedUsage>,
+    observed_usage: agent_run_tracker::schema::NormalizedUsage,
     turn: Option<Value>,
     native_tools: Option<Value>,
     choices: Vec<Value>,
@@ -1027,6 +1098,7 @@ impl Batch {
             .collect();
         let mut summary = json!({
             "usage_observations":updates,
+            "observed_usage":self.observed_usage,
             "history":m.history,
             "outcome_observations":results,
             "agent_ref": m.agent_ref,
@@ -1042,7 +1114,6 @@ impl Batch {
         if let Some(turn) = &self.turn {
             summary["basis"] = json!("t3_native_item_and_turn");
             summary["codex_turn"] = turn.clone();
-            summary["observed_usage"] = json!(self.observed_usage);
         }
         if let Some(tools) = &self.native_tools {
             summary["native_tools"] = tools.clone();

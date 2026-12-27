@@ -1232,8 +1232,12 @@ disjoint intervals, a measured launch assigned to another work item
 accounts for its ordinal alone. It cannot fill an explicitly selected
 interval or supply any of its usage. Apply the same usage gaps to task,
 member and comparison totals. Timing-only gaps leave token sums intact.
-No scope
-can prove what happened before the first bound or after the last one.
+A missing-file observation reserves an interval without claiming its
+requests. A later native restart can therefore fill the gap in another
+Run for the same work item. The combined launch history must still
+keep one consecutive provider segment per Run. Recheck the history
+at admission, validation and rebuild, including independent data copies.
+No scope can prove what happened before the first bound or after the last one.
 The per-Run detail joins unique member subjects to the same reconciled
 measurements as the task report. No token count comes from a host summary.
 
@@ -1248,7 +1252,8 @@ A version 4 private T3 observation joins one host Run and provider
 instance to a Codex root turn through a unique completed native item.
 The CLI derives the ordered request witnesses from that turn and uses
 the usual member and position checks. The public `codex_turn` observation
-references its first bound request. It stores derived host Run and
+references its first bound request and the ordered list of all root
+requests in the selection. It stores derived host Run and
 native turn references, the inclusive window, a closure flag and the
 derived response references of any remote compactions. The activity
 item and raw identities stay local.
@@ -1257,7 +1262,8 @@ Reserve both references for the owning ART Run. Within that Run require
 a one-to-one host Run and native turn binding, the same first position
 and subject, no overlapping turns and no extension beyond closure.
 Sort prefixes by end position on validation. Later prefixes must retain
-all earlier compaction references. Rebuild the tail gap until a matching
+all earlier compaction references and the earlier request sequence as
+a prefix. Reconnect duplicates require agreement on usage. Rebuild the tail gap until a matching
 closed observation arrives. A compaction gap requires its own measured
 response in that Run. Neither observation creates usage or certifies
 the population of requests.
@@ -1272,6 +1278,11 @@ in the same log can identify the same attempt. Another call cannot occupy
 that position. Reject reuse of one call ID across ambiguous branches.
 Check the scoped attempt against a bound thread and any suffix boundary
 on validation and cold rebuild.
+
+A verified retry can retain the original tool's agent and runtime.
+It does not inherit a request, phase or task from that edge. A tool
+transfer requires its own position inside the delegation interval.
+The parent request's position cannot establish this.
 
 The verified launch supplies the agent and runtime for this thread.
 The tool's request reference stays empty without an independent link.

@@ -108,7 +108,9 @@ pub fn reconcile<'a>(
     };
     let mut main = part(Part::Main)?;
     let mut children = part(Part::Descendants)?;
-    let mut tree = Constraint::default();
+    // A later disagreement within a part cannot erase an already
+    // complete, independent total derived from the request list.
+    let mut tree = main.sum(children)?;
     for s in summaries.iter().filter(|s| s.scope == scope) {
         let target = match s.part {
             Some(Part::Main) => &mut main,
