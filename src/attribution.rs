@@ -232,6 +232,8 @@ pub(crate) struct Seed {
     pub origin: PublicAnchor,
     pub tool: bool,
     request: Option<PublicAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<PublicAnchor>,
     tasks: Option<Cursor>,
     actor: Option<Cursor>,
     phase: Option<Cursor>,
@@ -260,6 +262,11 @@ pub(crate) struct Run {
     pub affected: BTreeSet<String>,
     pub seeds: BTreeMap<String, Seed>,
     hosts: BTreeMap<String, HostedMember>,
+    // The verified thread fixes the actor independently of any request link.
+    #[serde(default)]
+    thread_hosts: BTreeMap<PublicAnchor, String>,
+    #[serde(default)]
+    tool_positions: BTreeMap<PublicAnchor, (PublicAnchor, BTreeSet<u64>)>,
     subjects: BTreeMap<PublicAnchor, String>,
     evidence: BTreeSet<PublicAnchor>,
     edges: Vec<Edge>,
@@ -306,9 +313,15 @@ impl Run {
     }
 
     pub(crate) fn host(&self, id: &str) -> Option<&HostedMember> {
-        let request = self
-            .seeds
-            .get(id)?
+        let seed = self.seeds.get(id)?;
+        if let Some((thread, _)) = seed
+            .attempt
+            .as_ref()
+            .and_then(|a| self.tool_positions.get(a))
+        {
+            return self.hosts.get(self.thread_hosts.get(thread)?);
+        }
+        let request = seed
             .request
             .as_ref()
             .and_then(|s| self.subjects.get(s))
@@ -320,7 +333,10 @@ impl Run {
         let seed = &self.seeds[id];
         let host = self.host(id);
         let initial = |value: Value| {
-            let launch = matches!(value, Value::Agent { .. })
+            // A native tool's origin already binds its scope. Its agent
+            // cursor must not depend on which request arrived first.
+            let unlinked_tool = seed.tool && seed.request.is_none();
+            let launch = (matches!(value, Value::Agent { .. }) && !unlinked_tool)
                 .then_some(host)
                 .flatten();
             let scope = serde_json::to_string(&(owner, id, &seed.origin, &value, launch))
@@ -353,17 +369,28 @@ impl Run {
 
     fn verify_transfer(&self, id: &str, target: &str, proof: &Delegation) -> Result<Edge> {
         let host = self.host(id).ok_or("missing_delegation")?;
-        let position = match RecordKey::decode(&host.record_id) {
-            Ok(RecordKey::CodexDesktop {
-                record: DesktopRecord::Position(n),
-                ..
-            }) => n,
-            Ok(RecordKey::CodexDesktop {
-                record: DesktopRecord::Response(_),
-                ..
-            }) => host.history.as_ref().ok_or("missing_history")?.ordinal,
-            Ok(RecordKey::Antigravity { step, .. }) => step,
-            _ => return Err("missing_delegation"),
+        let positions = self
+            .seeds
+            .get(id)
+            .and_then(|s| s.attempt.as_ref())
+            .and_then(|a| self.tool_positions.get(a));
+        let within = |n: &u64| (proof.first..=proof.last).contains(n);
+        let covered = if let Some((_, ordinals)) = positions {
+            ordinals.iter().all(within)
+        } else {
+            let position = match RecordKey::decode(&host.record_id) {
+                Ok(RecordKey::CodexDesktop {
+                    record: DesktopRecord::Position(n),
+                    ..
+                }) => n,
+                Ok(RecordKey::CodexDesktop {
+                    record: DesktopRecord::Response(_),
+                    ..
+                }) => host.history.as_ref().ok_or("missing_history")?.ordinal,
+                Ok(RecordKey::Antigravity { step, .. }) => step,
+                _ => return Err("missing_delegation"),
+            };
+            within(&position)
         };
         let native = host.native_parent.is_some();
         let (parent, child) = if let Some(parent) = &host.native_parent {
@@ -383,7 +410,7 @@ impl Run {
                 .delegation
                 .as_ref()
                 .is_some_and(|d| *d != proof.delegation)
-            || !(proof.first..=proof.last).contains(&position)
+            || !covered
         {
             return Err("invalid_delegation");
         }
@@ -469,6 +496,7 @@ impl Run {
     }
 
     pub fn observe(&mut self, e: &EventEnvelope) -> Result<()> {
+        let mut request = None;
         let mut attempt = None;
         let tool = match &e.payload {
             EventPayload::RunStarted {
@@ -509,6 +537,12 @@ impl Run {
             } => {
                 self.header.root = Some(m.root_thread.clone());
                 self.subjects.insert(m.subject(), m.record_id.clone());
+                if let Ok(RecordKey::CodexDesktop { anchor, .. }) = RecordKey::decode(&m.record_id)
+                {
+                    self.thread_hosts
+                        .entry(anchor)
+                        .or_insert_with(|| m.record_id.clone());
+                }
                 self.hosts.insert(m.record_id.clone(), *m.clone());
                 return Ok(());
             }
@@ -529,6 +563,7 @@ impl Run {
                             origin,
                             tool: false,
                             request: None,
+                            attempt: None,
                             tasks: None,
                             actor: None,
                             phase: None,
@@ -551,13 +586,31 @@ impl Run {
             }
             EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::Outcome(f),
-            } => {
-                let crate::outcomes::Fact::ToolAttempt { request, .. } = f.as_ref() else {
+            } => match f.as_ref() {
+                crate::outcomes::Fact::ToolAttempt {
+                    request: link,
+                    attempt: key,
+                    ..
+                } => {
+                    request.clone_from(link);
+                    attempt = Some(key.clone());
+                    true
+                }
+                crate::outcomes::Fact::CodexToolPosition {
+                    attempt,
+                    thread,
+                    ordinal,
+                    ..
+                } => {
+                    self.tool_positions
+                        .entry(attempt.clone())
+                        .or_insert_with(|| (thread.clone(), BTreeSet::new()))
+                        .1
+                        .insert(*ordinal);
                     return Ok(());
-                };
-                attempt.clone_from(request);
-                true
-            }
+                }
+                _ => return Ok(()),
+            },
             EventPayload::ToolCallCompleted { .. } => true,
             EventPayload::RequestCompleted { provenance, .. }
                 if provenance.metric_mode == MetricMode::Delta
@@ -578,7 +631,8 @@ impl Run {
             .or_insert_with(|| Seed {
                 origin: record_digest(e),
                 tool,
-                request: attempt,
+                request,
+                attempt,
                 tasks: None,
                 actor: None,
                 phase: None,

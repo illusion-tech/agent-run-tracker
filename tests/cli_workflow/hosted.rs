@@ -252,45 +252,6 @@ fn launch_errors_match_in_preview_and_write_without_exposing_input() {
 }
 
 #[test]
-fn codex_ranges_with_pending_or_completed_tools_explain_the_refusal() {
-    let (w, run) = started("hosted-tools");
-    let file = w.runs().join(format!("{run}.jsonl"));
-    let before = fs::read(&file).unwrap();
-    let selection = preview(&w, &run, CX);
-    let mut proof = cx(&run);
-    proof["to"] = json!(4);
-    proof["requests"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"position":4,"response_id":"private-next"}));
-    fs::write(w.tree.join("cx.json"), proof.to_string()).unwrap();
-    let second = CODEX
-        .lines()
-        .nth(1)
-        .unwrap()
-        .replace("\"ordinal\":1", "\"ordinal\":4")
-        .replace("private-response", "private-next");
-    let call = json!({"ordinal":2,"type":"response_item","payload":{"type":"function_call","call_id":"private-tool","name":"exec"}});
-    for tail in [
-        json!({"ordinal":3,"type":"turn_context","payload":{"model":"gpt-5.4"}}),
-        json!({"ordinal":3,"type":"response_item","payload":{"type":"function_call_output","call_id":"private-tool","success":true}}),
-    ] {
-        fs::write(
-            w.tree.join("cx.jsonl"),
-            format!("{CODEX}{call}\n{tail}\n{second}\n"),
-        )
-        .unwrap();
-        for token in [None, Some(selection.as_str())] {
-            reject(
-                collect_range(&w, &run, CX, token, None, "4"),
-                "unsupported_hosted_tools",
-            );
-        }
-        assert_eq!(fs::read(&file).unwrap(), before);
-    }
-}
-
-#[test]
 fn evidence_messages_localize_the_hint_and_preserve_the_code() {
     let (w, run) = started("hosted-language");
     fs::write(

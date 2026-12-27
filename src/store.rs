@@ -392,7 +392,8 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 35;
+// Layout 36 adds native tool positions and the verified thread-to-agent index.
+const CACHE_SCHEMA_VERSION: u32 = 36;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.

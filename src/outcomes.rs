@@ -1,7 +1,7 @@
 //! Immutable results for verified model requests and tool attempts.
 //! A status changes one partition of observed work. It never creates usage.
 use crate::execution::{self, ANTIGRAVITY_RUNTIME, CODEX};
-use crate::identity::{Claim, PublicAnchor, RecordKey};
+use crate::identity::{Claim, DesktopRecord, PublicAnchor, RecordKey};
 use crate::observations;
 use crate::schema::{EventEnvelope, EventPayload, ExecutionFact};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,14 @@ pub enum Fact {
         attempt: PublicAnchor,
         request: Option<PublicAnchor>,
     },
+    /// A locator for a native initiation. Replaying at a new position cannot
+    /// create another attempt. The locator also reserves the legacy key.
+    CodexToolPosition {
+        attempt: PublicAnchor,
+        thread: PublicAnchor,
+        log: Option<PublicAnchor>,
+        ordinal: u64,
+    },
     ToolRetry {
         previous: PublicAnchor,
         next: PublicAnchor,
@@ -163,6 +171,9 @@ pub(crate) const KEYS: &[&str] = &[
     "scope",
     "call",
     "attempt",
+    "thread",
+    "log",
+    "ordinal",
     "request",
     "started_at_ms",
     "ended_at_ms",
@@ -187,6 +198,23 @@ pub fn attempt(call: &PublicAnchor, id: &str) -> PublicAnchor {
     PublicAnchor::derive("art-tool-attempt-v1", &format!("{call}:{id}"))
 }
 
+/// The initial native attempt has no independent attempt ID in the rollout.
+/// This key is also available to later, independently verified tool results.
+pub fn native_attempt(call: &PublicAnchor) -> PublicAnchor {
+    attempt(call, "native")
+}
+
+fn position_key(thread: &PublicAnchor, log: Option<&PublicAnchor>, ordinal: u64) -> String {
+    match log {
+        Some(log) => format!("codex-rollout:{log}:{ordinal}"),
+        None => RecordKey::CodexDesktop {
+            anchor: thread.clone(),
+            record: DesktopRecord::Position(ordinal),
+        }
+        .encode(),
+    }
+}
+
 impl Fact {
     pub(crate) fn valid(&self) -> bool {
         match self {
@@ -202,10 +230,21 @@ impl Fact {
                     && ended_at_ms.is_none_or(|e| e >= 0)
                     && started_at_ms.zip(*ended_at_ms).is_none_or(|(s, e)| s <= e)
             }
-            Self::RequestResult { .. } | Self::ToolAttempt { .. } => true,
+            Self::RequestResult { .. }
+            | Self::ToolAttempt { .. }
+            | Self::CodexToolPosition { .. } => true,
         }
     }
     pub(crate) fn claims(&self) -> Vec<Claim> {
+        if let Self::CodexToolPosition {
+            thread,
+            log,
+            ordinal,
+            ..
+        } = self
+        {
+            return vec![Claim::Record(position_key(thread, log.as_ref(), *ordinal))];
+        }
         let Self::ToolAttempt { call, attempt, .. } = self else {
             return vec![];
         };
@@ -269,6 +308,8 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
     }
     let mut requests = HashMap::new();
     let mut scopes = HashMap::new();
+    let mut launches = HashMap::new();
+    let mut positions = HashSet::new();
     let mut attempts = HashMap::new();
     let mut calls = HashMap::new();
     let mut model_edges = HashMap::new();
@@ -278,6 +319,18 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             let key = RecordKey::decode(&m.record_id).map_err(|_| "invalid_outcome_member")?;
             let thread = key.anchor().ok_or("invalid_outcome_member")?;
             let owner = scope(&m.instance, &m.session, thread);
+            if m.runtime_id == CODEX {
+                let log = m.history.as_ref().map(|h| &h.log);
+                launches.insert(
+                    (thread.clone(), log),
+                    (owner.clone(), m.history.as_ref().map(|h| h.first)),
+                );
+                if let Some(h) = &m.history {
+                    positions.insert(position_key(thread, log, h.ordinal));
+                } else {
+                    positions.insert(m.record_id.clone());
+                }
+            }
             scopes.insert(owner.clone(), m.runtime_id.as_str());
             requests.insert(m.subject(), (owner, m.runtime_id.as_str()));
         }
@@ -344,14 +397,50 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                     return Err("invalid_tool_retry");
                 }
             }
-            Fact::ToolResult { .. } => (),
+            Fact::ToolResult { .. } | Fact::CodexToolPosition { .. } => (),
         }
     }
+    let mut native_calls = HashMap::new();
     for f in records.values().filter_map(fact) {
+        if let Fact::CodexToolPosition {
+            attempt,
+            thread,
+            log,
+            ordinal,
+        } = f
+        {
+            let (scope, base) = launches
+                .get(&(thread.clone(), log.as_ref()))
+                .ok_or("invalid_tool_scope")?;
+            let call = attempts.get(attempt).ok_or("invalid_tool_attempt")?;
+            if native_calls
+                .insert(*call, log)
+                .is_some_and(|previous| previous != log)
+            {
+                return Err("conflicting_tool_call");
+            }
+            if native_attempt(call) != *attempt
+                || calls.get(call) != Some(&(scope, &None))
+                || base.is_some_and(|start| *ordinal <= start)
+                || !positions.insert(position_key(thread, log.as_ref(), *ordinal))
+            {
+                return Err("invalid_tool_attempt");
+            }
+        }
         if let Fact::ToolResult { attempt, .. } = f
             && !attempts.contains_key(attempt)
         {
             return Err("unbound_tool_result");
+        }
+    }
+    // A previously supplied, unrelated attempt label cannot silently turn a
+    // single native initiation into two attempts. Require an explicit retry.
+    for (id, call) in &attempts {
+        if native_calls.contains_key(call)
+            && **id != native_attempt(call)
+            && !tool_edges.contains_key(id)
+        {
+            return Err("invalid_tool_attempt");
         }
     }
     for (next, prev) in &tool_edges {

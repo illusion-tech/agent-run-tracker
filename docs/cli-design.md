@@ -1563,8 +1563,25 @@ ingest lock. A changed selection or a conflict exits 2 without appending
 any member. An unreadable input exits 1. A compatible tail after the upper
 bound can grow. Replaying a committed batch adds zero rows.
 
-Version 1 admits ordered, request-only selections. A mixed tool batch,
-usage summary, marked rollback, fork, missing baseline, missing member,
+Version 1 admits ordered requests. Antigravity needs version 2 to include
+tools. For Codex versions 1 and 3, check that `guarded_import.native_tools`
+is `scoped_attempts`. Keep the whole range, including tool initiations,
+in both commands. The ordered `requests` list still names only responses.
+At least one verified request in this range is required.
+
+Review `binding.native_tools` in the preview and write receipt.
+`attempts` partitions into `pending`, `unknown`, `confirmed` and `conflicts`
+for the selected snapshot. The preview's `tools` includes these attempts.
+They add no requests or usage. Look in `binding.outcome_observations`
+for the individual observations. Check the Run report for the result
+after joining other evidence. In a growing log, a missing output stays
+pending. An output without a structured status stays unknown. The direct
+reader's pending count can therefore differ. Re-preview the original range
+for late results and pass the new selection. If a result is unresolved
+when closing, use `--completeness partial --gap-reason unresolved_tool_results`.
+See [Codex tool joins](sources/codex_desktop_jsonl.md#guarded-tool-joins).
+
+A usage summary, marked rollback, fork, missing baseline, missing member,
 ambiguous revision or unverified delegation must stay in preview. The
 private request list does not prove completeness. No independent child
 Run is linked by these flags. The binding establishes execution and
@@ -1611,7 +1628,7 @@ error formats. Unreadable files still exit 1.
 | `evidence_session_mismatch`, `evidence_thread_mismatch` | Match the native session and thread separately. |
 | `evidence_range_mismatch`, `evidence_request_count_mismatch` | Verify inclusive bounds and the complete ordered request list for those bounds. |
 | `evidence_position_mismatch`, `evidence_response_mismatch` | Compare each ordinal or step and each response ID with the independent record. |
-| `unsupported_hosted_tools` | The range has tool records or pending results. Preserve the gap. Keep the original range intact. |
+| `unsupported_hosted_tools` | Check for missing or ambiguous native call IDs and unsupported tool kinds. Preserve the original range. |
 | `invalid_native_history`, `invalid_usage_revision` | Verify the history boundary or the predecessor of a usage correction. |
 | `conflicting_host_claim`, `missing_primary_source` | Check the owning Run and primary meter before writing. |
 | `stale_selection`, `stale_member_binding` | Review the current selection or predecessor and preview again. |
@@ -1797,6 +1814,12 @@ and replace its `observation` with a minimal projection such as this one.
   }
 }
 ```
+
+To supplement a guarded native Codex attempt, use the original `call_id`
+(or stable item ID), `attempt_id: "native"` and the same instance, session
+and thread. Omit `response_id` for that unlinked attempt. A distinct retry
+needs a new attempt ID and `previous_attempt_id` pointing to its predecessor.
+Never introduce another label for the same execution.
 
 Omit `previous_attempt_id` for the first attempt or when the previous
 attempt is unknown. A later submission can supply this relation on the

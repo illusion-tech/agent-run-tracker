@@ -331,6 +331,22 @@ impl Guard {
         Ok(guard)
     }
 
+    pub fn codex_usage(&self) -> CodexUsage {
+        let l = &self.launch;
+        let Some(thread) = &l.thread_id else {
+            return CodexUsage::Project;
+        };
+        let instance = observations::instance(&l.runtime_id, &l.instance_id);
+        CodexUsage::Hosted(codex::HostedScope {
+            scope: agent_run_tracker::outcomes::scope(
+                &instance,
+                &PublicAnchor::derive(CODEX_DESKTOP, &l.session_id),
+                &PublicAnchor::derive(CODEX_DESKTOP, thread),
+            ),
+            log: l.history.as_ref().map(|b| b.history(&instance, l.from).log),
+        })
+    }
+
     fn refresh(&mut self, raw: String, finalize: bool, cli: &GlobalOpts) -> Result<(), CliError> {
         let l = &self.launch;
         if l.schema_version == 2 {
@@ -348,10 +364,17 @@ impl Guard {
     /// Hash the authorized prefix locally. No log digest, private ID or path
     /// goes into the public evidence. The reader still sees the whole file to
     /// join late results and reject contradictions beyond the selected end.
-    fn native(&self) -> Result<NativeSelection, Reason> {
+    fn native(&self, incomplete_tail: bool) -> Result<NativeSelection, Reason> {
         let launch = &self.launch;
+        // Only the native reader can certify an unfinished last line. The
+        // requested upper bound must still be present among complete records.
+        let snapshot = if incomplete_tail {
+            self.snapshot.rsplit_once('\n').ok_or(Reason::Native)?.0
+        } else {
+            &self.snapshot
+        };
         Self::window(
-            &self.snapshot,
+            snapshot,
             &launch.session_id,
             launch.thread_id.as_ref(),
             launch
@@ -493,6 +516,7 @@ impl Guard {
                             .map(str::to_owned);
                         meta = true;
                     }
+                    "response_item" if position >= from && !meta => return Err(Reason::Session),
                     "token_usage_record" if position >= from => {
                         let r: Response =
                             serde_json::from_str(line.payload.ok_or(Reason::Native)?.get())
@@ -662,7 +686,10 @@ impl Guard {
         if diagnostics.is_some_and(|d| d.source != Some(CODEX_DESKTOP)) {
             return Err(Reason::Native.error(cli));
         }
-        if diagnostics.is_some_and(|d| d.pending_tools != 0)
+        // A hosted reader replaces legacy tool rows with complete sets of
+        // scoped facts. Never silently discard a call without a stable key.
+        let tools = diagnostics.and_then(|d| d.hosted_tools.as_ref());
+        if (l.thread_id.is_some() && tools.is_none())
             || records
                 .iter()
                 .any(|e| matches!(e.payload, EventPayload::ToolCallCompleted { .. }))
@@ -675,7 +702,9 @@ impl Guard {
         if records.len() != l.requests.len() {
             return Err(Reason::Count.error(cli));
         }
-        let selection = self.native().map_err(|r| r.error(cli))?;
+        let selection = self
+            .native(diagnostics.is_some_and(|d| d.incomplete_tail))
+            .map_err(|r| r.error(cli))?;
         let mut known = HashMap::new();
         let mut lifecycle = Vec::new();
         let mut checker = RunChecker::new(&target.id);
@@ -746,7 +775,6 @@ impl Guard {
                     revision: witness.usage_revision.clone(),
                 }))
             });
-            let start = facts.len();
             for observation in std::iter::once(ExecutionFact::HostedMember(Box::new(member)))
                 .chain(sampling)
                 .chain(usage)
@@ -756,23 +784,32 @@ impl Guard {
                         .map(|outcome| ExecutionFact::Outcome(Box::new(outcome))),
                 )
             {
-                let mut fact = observation.event(&target.id, now);
-                // The time of first recording is immutable and is not an input
-                // to the preview token. A replay takes the original envelope.
-                if let Some(old) = known.get(&fact.ingest_event_id) {
-                    fact.recorded_at_ms = old.recorded_at_ms;
-                }
-                facts.push(fact);
+                facts.push(observation.event(&target.id, now));
             }
-            for event in std::iter::once(&*record).chain(&facts[start..]) {
-                check_record(event).map_err(|r| r.error(cli))?;
-                if let Some(old) = known.get(&event.ingest_event_id) {
-                    if !old.same_record(event) {
-                        return Err(Reason::Changed.error(cli));
-                    }
-                } else {
-                    checker.push(0, event);
+        }
+        if let Some(tools) = tools {
+            facts.extend(
+                tools
+                    .facts
+                    .iter()
+                    .map(|f| ExecutionFact::Outcome(Box::new(f.clone())).event(&target.id, now)),
+            );
+        }
+        // Keep first registration times on replay. All facts, including late
+        // tool results, participate in the same checks and selection digest.
+        for fact in &mut facts {
+            if let Some(old) = known.get(&fact.ingest_event_id) {
+                fact.recorded_at_ms = old.recorded_at_ms;
+            }
+        }
+        for event in records.iter().chain(&facts) {
+            check_record(event).map_err(|r| r.error(cli))?;
+            if let Some(old) = known.get(&event.ingest_event_id) {
+                if !old.same_record(event) {
+                    return Err(Reason::Changed.error(cli));
                 }
+            } else {
+                checker.push(0, event);
             }
         }
         check_run(checker).map_err(|r| r.error(cli))?;
@@ -792,6 +829,13 @@ impl Guard {
         Ok(Batch {
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             members: records.len(),
+            native_tools: diagnostics.zip(tools).map(|(d, t)| {
+                json!({
+                    "attempts": t.attempts, "pending": d.pending_tools,
+                    "unknown": t.unknown, "conflicts": t.conflicts,
+                    "confirmed": t.attempts - d.pending_tools - t.unknown - t.conflicts,
+                })
+            }),
             choices,
             facts,
         })
@@ -807,6 +851,7 @@ struct NativeSelection {
 pub(super) struct Batch {
     pub selection: String,
     members: usize,
+    native_tools: Option<Value>,
     choices: Vec<Value>,
     facts: Vec<EventEnvelope>,
 }
@@ -844,7 +889,7 @@ impl Batch {
                 _ => None,
             })
             .collect();
-        json!({
+        let mut summary = json!({
             "usage_observations":updates,
             "history":m.history,
             "outcome_observations":results,
@@ -857,7 +902,11 @@ impl Batch {
             "members": self.members,
             "sampling": self.choices,
             "basis": "local_launch_and_native_request"
-        })
+        });
+        if let Some(tools) = &self.native_tools {
+            summary["native_tools"] = tools.clone();
+        }
+        summary
     }
 
     pub fn preview(
@@ -929,19 +978,19 @@ impl Import {
             Some(p) => (p, false),
             None => crate::resolve_or_prepare_producer_id(&target.id, name, log.file)?,
         };
-        let project = |snapshot: &str| {
+        let project = |guard: &Guard| {
             crate::read_source(
                 &log,
                 &target.id,
                 &producer,
-                CodexUsage::Project,
-                Some(snapshot),
+                guard.codex_usage(),
+                Some(&guard.snapshot),
                 None,
                 CopilotScope::default(),
             )
             .map_err(|_| Reason::Native.error(cli))
         };
-        let initial = project(&guard.snapshot)?;
+        let initial = project(&guard)?;
         let common = agent_run_tracker::config::current_git_dir(cwd)
             .ok()
             .and_then(|d| crate::common_git_dir(&d).ok());
@@ -968,7 +1017,7 @@ impl Import {
                             initial
                         } else {
                             guard.refresh(current, log.selection.finalize, cli)?;
-                            project(&guard.snapshot)?
+                            project(&guard)?
                         };
                     let batch = guard.bind(
                         &target,
@@ -986,18 +1035,8 @@ impl Import {
                         && let others = txn.records_with_anchor(CODEX_DESKTOP, anchor)?
                         && !others.is_empty()
                     {
-                        let (_, full) = crate::read_codex(
-                            guard.snapshot.as_bytes(),
-                            &target.id,
-                            None,
-                            (&producer, log.source_anchor),
-                            "0",
-                            &log.selection.desktop(),
-                            CodexUsage::Defer,
-                        )
-                        .map_err(|_| Reason::Native.error(cli))?;
                         for other in others {
-                            full.check_other_desktop_usage(&log.selection.desktop(), &other)
+                            diag.check_other_desktop_usage(&log.selection.desktop(), &other)
                                 .map_err(|_| Reason::Overlap.error(cli))?;
                         }
                     }

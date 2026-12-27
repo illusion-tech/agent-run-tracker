@@ -34,7 +34,7 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 35. Writers refresh the derived claim catalog at
+projection for layout 36. Writers refresh the derived claim catalog at
 version 13. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -107,6 +107,16 @@ Use the same launch version for replays. A new launch version does not
 authorize changes to an existing request. Keep legacy tool records
 separate when their initiation cannot be verified. The new call
 ownership checks apply only to the new attempt records.
+
+Guarded Codex imports can append a `codex_tool_position` observation
+for each native initiation. The private launch formats stay at versions
+1 and 3. Require `guarded_import.native_tools = "scoped_attempts"` on the
+Codex source. The member projection stores verified thread and position
+references. Rebuild even if you used development layout 35. Direct
+Desktop imports and their ordinal keys are unchanged. An existing ordinal
+claim blocks a second owner in either import order. Avoid importing
+unverified copies with changed positions. Legacy rows alone cannot
+establish a stable native call ID.
 
 The optional [Codex process meter](cli-design.md#verified-codex-process-metering)
 also uses v3 `execution_evidence`. Upgrade all readers and validators

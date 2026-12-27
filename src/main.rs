@@ -2594,6 +2594,7 @@ fn active_data_root(
 
 enum CodexUsage {
     Project,
+    Hosted(codex::HostedScope),
     Defer,
 }
 
@@ -2609,6 +2610,10 @@ fn read_codex(
     // Both readers are read-only. The deferred reader validates the native
     // records without attributing cumulative usage to an assumed range.
     let read = match usage {
+        CodexUsage::Hosted(scope) => {
+            return codex::read_hosted(run, producer, source_anchor, reader, filter, scope)
+                .map_err(CliError::Validation);
+        }
         CodexUsage::Project => codex::read_codex_jsonl,
         CodexUsage::Defer => codex::read_codex_for_import,
     };
@@ -2809,6 +2814,10 @@ fn print_codex_diagnostics(lang: Lang, diag: &codex::Diagnostics) {
         lang.field("log-ordinals", 13, format_args!("{first}..={last}"));
         lang.field("usage-summaries", 16, diag.usage_summaries);
         lang.field("pending-tools", 16, diag.pending_tools);
+        if let Some(tools) = &diag.hosted_tools {
+            lang.field("host-unknown-tools", 18, tools.unknown);
+            lang.field("host-conflicting-tools", 18, tools.conflicts);
+        }
     }
     if diag.incomplete_tail {
         println!("  {}", lang.text("deferred"));
@@ -5068,7 +5077,9 @@ fn handle_ingest(
                 &log,
                 &run,
                 &producer_id,
-                CodexUsage::Project,
+                context
+                    .as_ref()
+                    .map_or(CodexUsage::Project, |(_, guard)| guard.codex_usage()),
                 context
                     .as_ref()
                     .map(|(_, g)| g.snapshot.as_str())
@@ -5111,7 +5122,13 @@ fn handle_ingest(
             } else {
                 None
             };
-            let counts = record_counts(&events);
+            let mut counts = record_counts(&events);
+            let attempts = diagnostics
+                .as_ref()
+                .and_then(|d| d.hosted_tools.as_ref())
+                .map_or(0, |t| t.attempts);
+            counts.tools += attempts;
+            let parsed = events.len() + attempts;
             let request_coverage = (harness.is_some()
                 || matches!(adapter, CliAdapterKind::Codex | CliAdapterKind::Antigravity))
             .then(|| agent_run_tracker::request_coverage::selected(&events).resolve());
@@ -5135,7 +5152,7 @@ fn handle_ingest(
                     "dry_run": true,
                     "identity": report.identity,
                     "range": report.range,
-                    "events": events.len(),
+                    "events": parsed,
                     "requests": counts.requests,
                     "tools": counts.tools,
                     "child_tools": counts.child_tools,
@@ -5175,7 +5192,7 @@ fn handle_ingest(
                     })
                 );
             } else {
-                println!("{}", msg!(cli.lang, "parsed", n = events.len()));
+                println!("{}", msg!(cli.lang, "parsed", n = parsed));
                 if let Some(batch) = &authorization {
                     cli.lang.field("selection", 18, &batch.selection);
                 }

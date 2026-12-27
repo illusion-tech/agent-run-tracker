@@ -15,8 +15,13 @@ are described on their GitHub Release pages.
   Import bounded native requests with independent launch and
   delegation evidence. Compare the work by runtime or executing agent.
   Reports distinguish observed requests from an independently established
-  total. Codex selections containing tool records, unresolved overlap or
-  unsupported history still have no guarded write path.
+  total. Leave unresolved overlap and unsupported history in preview.
+- **Codex tools in T3 selections** (#188). Include calls that start in a
+  verified request range. Later results can resolve the original attempt
+  even outside that range or after a partial end. Missing output stays
+  pending on a live log. Output without a structured result counts as
+  unknown. Check `binding.native_tools` before writing. Conflicting results
+  stay visible. Tools add no requests or tokens.
 - **Independent evidence for T3 requests** (#188). Preview an upstream
   Run inventory or a minimal OpenAI response receipt with `ingest evidence`.
   Reconcile missing usage on an existing request. Reports distinguish
@@ -64,12 +69,15 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 35. For member changes and work results,
+  Refresh the projection to layout 36. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
   The claim catalog refreshes to version 13. Validation and rebuild
-  reject attempts assigned to another Run's logical tool call.
+  reject attempts assigned to another Run's logical tool call. Before
+  sharing Codex tool positions, verify that all readers support the new
+  `codex_tool_position` observation. The writer advertises
+  `guarded_import.native_tools` as `scoped_attempts`.
 - **Historical reports change too.** Without an independent inventory,
   the default `report task` display can change from a total of 37 requests
   to 37 observed and an unknown total. The original records and token
