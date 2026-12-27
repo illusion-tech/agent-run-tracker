@@ -13,7 +13,6 @@ struct Native {
     // Ordinary Desktop record IDs cannot establish branch identity.
     positions: HashMap<String, String>,
     bound: HashSet<String>,
-    branched: bool,
     summary: bool,
 }
 
@@ -141,7 +140,6 @@ impl Ownership {
             let thread = self.native.entry(anchor.to_string()).or_default();
             if let Some(h) = &m.history {
                 self.branches.observe(h, anchor.as_str(), &m.instance)?;
-                thread.branched = true;
             }
             thread.bound.insert(m.record_id.clone());
         }
@@ -183,12 +181,11 @@ impl Ownership {
         self.branches.check()?;
         for thread in self.native.values() {
             if !thread.bound.is_empty()
-                && (thread.summary
-                    || (thread.branched
-                        && thread.positions.keys().any(|k| !thread.bound.contains(k))))
+                && (thread.summary || thread.positions.keys().any(|k| !thread.bound.contains(k)))
             {
-                // With no legacy response ID or branch proof we cannot
-                // prove a disjoint contribution to the hosted population.
+                // A plain Desktop position may come from a reverted suffix.
+                // Without a binding it cannot prove a distinct response,
+                // even when only the ordinary writer saw the branch.
                 return Err("ambiguous_usage_overlap");
             }
         }

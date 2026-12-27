@@ -10,7 +10,7 @@ mod turn;
 use agent_run_tracker::adapters::antigravity::results as planner;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -253,7 +253,11 @@ struct PlannerOrigin {
 
 // Read only the native identity fields before the guarded adapter
 // removes mutable tool payloads. Both ledger entry points use this join.
-fn planner_origins(raw: &str, launch: &Launch) -> Result<BTreeMap<u64, PlannerOrigin>, Reason> {
+fn planner_origins(
+    raw: &str,
+    launch: &Launch,
+    timeline_steps: Option<&HashSet<u64>>,
+) -> Result<BTreeMap<u64, PlannerOrigin>, Reason> {
     #[derive(Deserialize)]
     struct Call {
         #[serde(alias = "call_id")]
@@ -264,6 +268,7 @@ fn planner_origins(raw: &str, launch: &Launch) -> Result<BTreeMap<u64, PlannerOr
         step_index: u64,
         #[serde(rename = "type")]
         kind: String,
+        response_id: Option<String>,
         tool_calls: Option<Vec<Call>>,
     }
     let scoped = |kind, key: &str| {
@@ -274,6 +279,8 @@ fn planner_origins(raw: &str, launch: &Launch) -> Result<BTreeMap<u64, PlannerOr
         )
     };
     let mut interval = None;
+    let mut witnessed = None;
+    let mut responses = HashMap::new();
     let mut origins = BTreeMap::new();
     for line in raw
         .trim_start_matches('\u{feff}')
@@ -283,9 +290,30 @@ fn planner_origins(raw: &str, launch: &Launch) -> Result<BTreeMap<u64, PlannerOr
         let step: Step = serde_json::from_str(line).map_err(|_| Reason::Native)?;
         if step.kind == "USER_INPUT" {
             interval = Some(scoped("art-ag-interval-v1", &step.step_index.to_string()));
-        } else if step.kind == "PLANNER_RESPONSE"
-            && (launch.from..=launch.to).contains(&step.step_index)
-        {
+        } else if step.kind == "PLANNER_RESPONSE" {
+            let selected = (launch.from..=launch.to).contains(&step.step_index);
+            let same_launch = timeline_steps.is_some_and(|steps| steps.contains(&step.step_index));
+            // A later transcript may reveal the identity or user input
+            // of a step imported earlier from a prefix or a fragment.
+            if same_launch
+                && witnessed
+                    .replace(interval.clone())
+                    .is_some_and(|old| old != interval)
+            {
+                return Err(Reason::Rule("invalid_t3_timeline"));
+            }
+            let relevant = selected || same_launch;
+            if let Some(id) = step.response_id
+                && !id.is_empty()
+                && responses
+                    .insert(id, relevant)
+                    .is_some_and(|prior| prior || relevant)
+            {
+                return Err(Reason::Rule("conflicting_response_binding"));
+            }
+            if !selected {
+                continue;
+            }
             let mut tools: Vec<_> = step
                 .tool_calls
                 .into_iter()
@@ -479,7 +507,7 @@ impl Guard {
         if let Some(raw) = snapshot {
             guard.snapshot = raw;
         } else {
-            guard.refresh(read(log.file, cli)?, log.selection.finalize, cli)?;
+            guard.refresh(read(log.file, cli)?, log.selection.finalize, None, cli)?;
         }
         Ok(guard)
     }
@@ -500,10 +528,16 @@ impl Guard {
         })
     }
 
-    fn refresh(&mut self, raw: String, finalize: bool, cli: &GlobalOpts) -> Result<(), CliError> {
+    fn refresh(
+        &mut self,
+        raw: String,
+        finalize: bool,
+        timeline_steps: Option<&HashSet<u64>>,
+        cli: &GlobalOpts,
+    ) -> Result<(), CliError> {
         let l = &self.launch;
         if l.runtime_id == execution::ANTIGRAVITY_RUNTIME {
-            self.origins = planner_origins(&raw, l).map_err(|r| r.error(cli))?;
+            self.origins = planner_origins(&raw, l, timeline_steps).map_err(|r| r.error(cli))?;
         }
         if let Some(activity) = &self.activity {
             // A second occurrence of the chosen item, even in the tail,
@@ -1348,7 +1382,7 @@ impl Import {
                     {
                         initial
                     } else {
-                        guard.refresh(current, log.selection.finalize, cli)?;
+                        guard.refresh(current, log.selection.finalize, None, cli)?;
                         project(&guard)?
                     };
                     let batch = guard.bind(

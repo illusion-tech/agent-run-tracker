@@ -232,7 +232,7 @@ impl Diagnostics {
             return Ok(None);
         };
         let events = read_run(existing)?;
-        check_published_responses(source, &events, |id| id == anchor)?;
+        check_published_responses(source, &events, |id, _| id == anchor)?;
         self.refresh_request_metadata(anchor, filter, &events, incoming)?;
         let revisions = latest_revisions(&events)?;
         let previous = revisions.get(anchor);
@@ -455,6 +455,14 @@ impl Diagnostics {
         filter: &DesktopFilter,
         existing: &str,
     ) -> Result<(), String> {
+        self.check_other_desktop_records(filter, &read_run(existing)?)
+    }
+
+    pub(crate) fn check_other_desktop_records(
+        &self,
+        filter: &DesktopFilter,
+        events: &[EventEnvelope],
+    ) -> Result<(), String> {
         let (Some(source), Some(current), Some(target)) = (
             &self.desktop_totals,
             self.current_range(filter),
@@ -465,7 +473,7 @@ impl Diagnostics {
         let claims_source = source.overlaps_admission(current, &[current]);
         let first = self.first_ordinal.unwrap_or(0);
         let source_last = self.last_ordinal.unwrap_or(0);
-        let events = read_run(existing)?;
+        let mut bound = BTreeSet::new();
         // Two independently guarded branches may reuse an ordinal.
         // Hosted ownership already checks the response and log identities.
         // Never relax the ordinal check on unbound legacy observations.
@@ -478,6 +486,7 @@ impl Diagnostics {
                         .is_ok_and(|k| k.anchor().is_some_and(|a| a.as_str() == target))
                 })
                 .collect();
+            bound.extend(held.iter().map(|m| m.record_id.as_str()));
             if !held.is_empty()
                 && (self.reverted || held.iter().any(|m| m.history.is_some()))
                 && events
@@ -490,12 +499,18 @@ impl Diagnostics {
                 return Ok(());
             }
         }
-        let request_anchors = check_published_responses(source, &events, |id| id == target)?;
+        let request_anchors = check_published_responses(source, events, |id, event| {
+            // A hosted prefix cannot attest to future bound turns. The
+            // longer snapshot must still agree on the entire shared prefix.
+            id == target
+                && !(bound.contains(event.ingest_event_id.as_str())
+                    && desktop_request_identity(event).is_some_and(|(n, _)| n > source_last))
+        })?;
         let declared_gap = events.iter().any(|event| {
             matches!(&event.payload, EventPayload::RunEnded { provenance, .. }
                 if has_declared_usage_gap(provenance.gap_reason.as_deref()))
         });
-        for event in &events {
+        for event in events {
             let EventPayload::ToolCallCompleted { provenance, .. } = &event.payload else {
                 continue;
             };
@@ -508,7 +523,7 @@ impl Diagnostics {
                 return Err(format!("Codex Desktop 工具调用已归属另一 Run ({OVERLAP})"));
             }
         }
-        for (anchor, previous) in latest_revisions(&events)? {
+        for (anchor, previous) in latest_revisions(events)? {
             if anchor != target {
                 continue;
             }
@@ -550,8 +565,8 @@ impl Diagnostics {
                 ));
             }
         }
-        if claims_source {
-            self.check_existing_usage(false, existing)?;
+        if claims_source && let Some(audit) = &self.snapshot_audit {
+            self.check_usage_records(false, events, target, audit)?;
         }
         Ok(())
     }
@@ -560,7 +575,7 @@ impl Diagnostics {
 fn check_published_responses<'a>(
     source: &totals::Totals,
     events: &'a [EventEnvelope],
-    includes_anchor: impl Fn(&str) -> bool,
+    includes: impl Fn(&str, &EventEnvelope) -> bool,
 ) -> Result<BTreeSet<&'a str>, String> {
     let mut anchors = BTreeSet::new();
     for event in events {
@@ -573,7 +588,7 @@ fn check_published_responses<'a>(
         let anchor = source_anchor(provenance);
         if provenance.source != DESKTOP_SOURCE
             || provenance.scope != MetricScope::Request
-            || !includes_anchor(anchor)
+            || !includes(anchor, event)
         {
             continue;
         }

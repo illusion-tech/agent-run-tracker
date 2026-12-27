@@ -288,7 +288,7 @@ pub fn check_timeline_claims<'a>(
         crate::adapters::codex::DesktopFilter,
         &crate::adapters::codex::Diagnostics,
     )],
-    planned: impl Iterator<Item = &'a EventEnvelope>,
+    planned: impl Iterator<Item = &'a [EventEnvelope]>,
 ) -> Result<(), String> {
     use crate::layout::{ReadLayout, repo_sources, repos_dir};
     let repos = repos_dir(root);
@@ -297,8 +297,20 @@ pub fn check_timeline_claims<'a>(
     let mut claims = HashSet::new();
     let mut meters = HashMap::new();
     let mut ownership = Ownership::default();
-    for event in planned {
-        ownership.observe(event)?;
+    for batch in planned {
+        for event in batch {
+            ownership.observe(event)?;
+        }
+        for (range, diag) in desktop {
+            if let Some(anchor) = diag.source_anchor.as_deref()
+                && batch
+                    .iter()
+                    .any(|e| e.source() == Some(CODEX_DESKTOP) && e.source_anchor() == Some(anchor))
+            {
+                diag.check_other_desktop_records(range, batch)
+                    .map_err(|_| "ambiguous_usage_overlap")?;
+            }
+        }
     }
     for event in incoming {
         ownership.observe(event)?;

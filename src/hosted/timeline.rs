@@ -264,8 +264,26 @@ impl Plan {
         let mut native = None;
         let mut logs = HashMap::new();
         let mut pending = false;
-        let mut measured = None;
+        // Preserve the measured owner of each launch across gap repair.
+        // Placeholder rows do not establish an ownership boundary.
+        let mut measured = HashMap::new();
+        for (index, target) in targets.iter().enumerate() {
+            for line in target.contents()?.lines().filter(|l| !l.trim().is_empty()) {
+                let event: EventEnvelope =
+                    serde_json::from_str(line).map_err(|_| Reason::Projection.error(cli))?;
+                if let Some(Fact::T3Run(t)) = agent_run_tracker::outcomes::fact(&event)
+                    && !t.subjects.is_empty()
+                    && measured
+                        .insert(t.host_run.clone(), index)
+                        .is_some_and(|old| old != index)
+                {
+                    return Err(Reason::Claim.error(cli));
+                }
+            }
+        }
         for run in self.recent_runs {
+            let key = PublicAnchor::derive("art-t3-run-v1", &run.run_id);
+            let owner = measured.get(&key).copied();
             let changed = segments
                 .last()
                 .and_then(|p| p.recent_runs.last())
@@ -274,6 +292,7 @@ impl Plan {
                         || prev.provider_instance_id != run.provider_instance_id
                         || prev.engine() != run.engine()
                 });
+            let changed = changed || owner == Some(segments.len());
             if changed {
                 native = None;
                 pending = false;
@@ -282,24 +301,7 @@ impl Plan {
             // the provider name does not change. A measured turn already
             // held by this Run remains a witness after a host rollback.
             if run.file_index.is_none() && native.is_some() && !pending {
-                let measured = match &measured {
-                    Some(held) => held,
-                    None => {
-                        let target = &targets[segments.len() - 1];
-                        let mut keys = HashSet::new();
-                        for line in target.contents()?.lines().filter(|l| !l.trim().is_empty()) {
-                            let event: EventEnvelope = serde_json::from_str(line)
-                                .map_err(|_| Reason::Projection.error(cli))?;
-                            if let Some(Fact::T3Run(t)) = agent_run_tracker::outcomes::fact(&event)
-                                && !t.subjects.is_empty()
-                            {
-                                keys.insert(t.host_run.clone());
-                            }
-                        }
-                        measured.insert(keys)
-                    }
-                };
-                pending = !measured.contains(&PublicAnchor::derive("art-t3-run-v1", &run.run_id));
+                pending = owner != Some(segments.len() - 1);
             }
             let mut restarted = false;
             if let Some(i) = run.file_index {
@@ -323,7 +325,6 @@ impl Plan {
                 native = Some(key);
             }
             if changed || restarted {
-                measured = None;
                 let target = targets
                     .get(segments.len())
                     .ok_or_else(|| Reason::Segment.error(cli))?;
@@ -621,10 +622,12 @@ impl Reader<'_> {
                 if anchor.as_ref() != Some(&session) {
                     return Err(err(Reason::Session));
                 }
+                let mut witnessed = checked.planner_steps(r, &session);
+                witnessed.extend(steps.iter().map(|&(position, _)| position));
                 for (position, created) in steps {
                     let mut g = self.plan.planner(r, &session, position, created);
                     g.acp_send.clone_from(&acp_send);
-                    g.refresh(raw.to_owned(), false, cli)?;
+                    g.refresh(raw.to_owned(), false, Some(&witnessed), cli)?;
                     self.native(file, producer, &g, checked)?;
                 }
             }
@@ -651,7 +654,10 @@ impl Reader<'_> {
                 event.payload,
                 EventPayload::RequestCompleted { .. }
                     | EventPayload::ExecutionEvidence {
-                        fact: ExecutionFact::PlannerUsage(_) | ExecutionFact::OpenaiResponse(_)
+                        fact: ExecutionFact::PlannerUsage(_)
+                            | ExecutionFact::OpenaiResponse(_)
+                            | ExecutionFact::HostedMember(_)
+                            | ExecutionFact::Outcome(_)
                     }
             ) {
                 checked.held.insert(event.ingest_event_id.clone(), event);
@@ -736,6 +742,46 @@ impl Reader<'_> {
 }
 
 impl Checked {
+    // Use only steps already measured for this exact launch and native
+    // session. Their newly visible metadata constrains the import without
+    // adding their amounts or reassigning the previous requests.
+    fn planner_steps(&self, run: &Run, session: &str) -> HashSet<u64> {
+        let host = PublicAnchor::derive("art-t3-run-v1", &run.run_id);
+        let instance = observations::instance(ANTIGRAVITY_RUNTIME, &run.provider_instance_id);
+        let session = PublicAnchor::derive(super::ANTIGRAVITY, session);
+        let subjects: HashSet<_> = self
+            .held
+            .values()
+            .filter_map(agent_run_tracker::outcomes::fact)
+            .filter_map(|f| match f {
+                Fact::T3Run(t) if t.host_run == host => Some(&t.subjects),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        self.held
+            .values()
+            .filter_map(|e| {
+                let EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::HostedMember(m),
+                } = &e.payload
+                else {
+                    return None;
+                };
+                if m.instance != instance
+                    || m.session != session
+                    || !subjects.contains(&m.subject())
+                {
+                    return None;
+                }
+                match RecordKey::decode(&m.record_id).ok()? {
+                    RecordKey::Antigravity { step, .. } => Some(step),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     fn verify(
         &mut self,
         target: &RunTarget,
@@ -901,9 +947,14 @@ impl Input {
         let mut turns = vec![];
         let mut tasks = None;
         let mut claims = HashMap::new();
-        let mut planned = Vec::new();
-        for (i, target) in targets.iter().enumerate() {
-            let checked = collect(i, &target.contents()?)?;
+        // Each native snapshot must agree with the other segments in
+        // both directions, including segments that have not been written.
+        let planned = targets
+            .iter()
+            .enumerate()
+            .map(|(i, target)| collect(i, &target.contents()?))
+            .collect::<Result<Vec<_>, CliError>>()?;
+        for (i, (target, checked)) in targets.iter().zip(&planned).enumerate() {
             if checked.tasks.is_empty()
                 || tasks.get_or_insert_with(|| checked.tasks.clone()) != &checked.tasks
             {
@@ -919,7 +970,10 @@ impl Input {
                 &target.id,
                 checked.events.iter(),
                 &desktop,
-                planned.iter(),
+                planned
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, other)| (i != j).then_some(other.events.as_slice())),
             )
             .map_err(|e| Reason::claim(e).error(cli))?;
             for claim in checked
@@ -931,9 +985,8 @@ impl Input {
                     return Err(Reason::Claim.error(cli));
                 }
             }
-            if i + 1 < targets.len() {
-                planned.extend(checked.events);
-            }
+        }
+        for checked in planned {
             choices.push(checked.selection);
             turns.extend(checked.turns);
         }

@@ -455,3 +455,202 @@ fn explicit_planner_selection_respects_message_intervals() {
     check_message_interval(true, true);
     check_message_interval(true, false);
 }
+
+fn extend_session(w: &Workspace, n: usize, session: usize, offset: u64) -> Vec<Value> {
+    rows(w, n - 1)
+        .into_iter()
+        .skip(1)
+        .map(|row| {
+            let mut row: Value = serde_json::from_str(&row.to_string().replace(
+                &format!("private-session-{n}"),
+                &format!("private-session-{session}"),
+            ))
+            .unwrap();
+            row["ordinal"] = json!(row["ordinal"].as_u64().unwrap() + offset);
+            row
+        })
+        .collect()
+}
+
+#[test]
+fn timelines_preflight_all_desktop_snapshots_and_replay_shorter_prefixes() {
+    let (w, runs, proof) = fixture("return-prefix");
+    let early = rows(&w, 0);
+    let mut full = early.clone();
+    full.extend(extend_session(&w, 4, 1, 4));
+    write(&w, 3, &full);
+    let before = snapshot(&w, &runs);
+    let dry = success(ingest(&w, &runs, &proof, &FILES, None));
+    for changed in [Some(json!(301)), None] {
+        let mut older = early.clone();
+        let usage = older[2]["payload"]["usage"].as_object_mut().unwrap();
+        if let Some(n) = changed {
+            usage.insert("input_tokens".into(), n);
+        } else {
+            usage.remove("output_tokens");
+        }
+        write(&w, 0, &older);
+        for token in [None, Some(dry["selection"].as_str().unwrap())] {
+            reject(
+                ingest(&w, &runs, &proof, &FILES, token),
+                "ambiguous_usage_overlap",
+            );
+            assert_eq!(before, snapshot(&w, &runs));
+        }
+    }
+    write(&w, 0, &early);
+    commit(&w, &runs, &proof, &FILES);
+    success(command(&w, &["sync", "rebuild"]));
+    assert_eq!(commit(&w, &runs, &proof, &FILES)["events_written"], 0);
+}
+
+fn one_planner(id: &str, n: usize, tool: bool) -> Value {
+    let mut p = acp(id, 3, n);
+    let launch = &mut p["recentRuns"][0];
+    launch.as_object_mut().unwrap().remove("acpLogIndex");
+    if tool {
+        p["items"] = json!([item(
+            3,
+            "antigravity",
+            "dynamic_tool",
+            &format!("provider-instance%3Aantigravity%3Aprivate-ag%3Atool%3Aprivate-call-{n}")
+        )]);
+    } else {
+        launch["steps"] = json!([{"position":n,"created_at_ms":1796351970000_i64}]);
+    }
+    p
+}
+
+fn callable(n: usize) -> Value {
+    let mut row = planner(n, &format!("private-response-{n}"));
+    row["tool_calls"] = json!([{"id":format!("private-call-{n}"),"name":"read_file"}]);
+    row
+}
+
+#[test]
+fn late_response_id_on_an_unselected_step_invalidates_a_second_charge() {
+    for (first, second) in [(2, 3), (3, 2)] {
+        let (w, runs, _) = fixture("late-planner-response");
+        let target = &runs[2..3];
+        let mut transcript = [prompt(1), callable(2), callable(3)];
+        transcript[2].as_object_mut().unwrap().remove("response_id");
+        write(&w, 2, &transcript);
+        commit(&w, target, &one_planner(&runs[2], first, true), &LOGS[..1]);
+        let before = snapshot(&w, &runs);
+        for tool in [true, false] {
+            let p = one_planner(&runs[2], second, tool);
+            write(&w, 2, &transcript);
+            let dry = success(ingest(&w, target, &p, &LOGS[..1], None));
+            let mut repeated = transcript.clone();
+            repeated[2]["response_id"] = repeated[1]["response_id"].clone();
+            write(&w, 2, &repeated);
+            for key in [None, Some(dry["selection"].as_str().unwrap())] {
+                reject(
+                    ingest(&w, target, &p, &LOGS[..1], key),
+                    "conflicting_response_binding",
+                );
+                assert_eq!(before, snapshot(&w, &runs));
+            }
+        }
+        transcript[2] = callable(3);
+        write(&w, 2, &transcript);
+        commit(
+            &w,
+            target,
+            &one_planner(&runs[2], second, false),
+            &LOGS[..1],
+        );
+        success(command(&w, &["sync", "rebuild"]));
+    }
+}
+
+#[test]
+fn a_full_transcript_rechecks_the_user_interval_of_an_earlier_partial_import() {
+    for (first, second) in [(2, 4), (4, 2)] {
+        let (w, runs, _) = fixture("late-planner-interval");
+        let target = &runs[2..3];
+        write(&w, 2, &[callable(first)]);
+        commit(&w, target, &one_planner(&runs[2], first, true), &LOGS[..1]);
+        let before = snapshot(&w, &runs);
+        write(&w, 2, &[prompt(1), callable(2), prompt(3), callable(4)]);
+        fs::write(
+            w.tree.join(LOGS[1]),
+            format!(
+                "{SEND}{}{SEND}{}",
+                receipt("private-response-2"),
+                receipt("private-response-4")
+            ),
+        )
+        .unwrap();
+        for (p, files) in [
+            (one_planner(&runs[2], second, true), &LOGS[..1]),
+            (one_planner(&runs[2], second, false), &LOGS[..1]),
+            (acp(&runs[2], 3, second), &LOGS[..]),
+        ] {
+            for key in [
+                None,
+                Some("sel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ] {
+                reject(ingest(&w, target, &p, files, key), "invalid_t3_timeline");
+                assert_eq!(before, snapshot(&w, &runs));
+            }
+        }
+        write(&w, 2, &[prompt(1), callable(2), callable(4)]);
+        commit(
+            &w,
+            target,
+            &one_planner(&runs[2], second, false),
+            &LOGS[..1],
+        );
+    }
+}
+
+#[test]
+fn filling_a_same_session_gap_preserves_the_two_existing_run_boundaries() {
+    for missing_header in [false, true] {
+        let (w, runs, mut full) = fixture("same-session-gap");
+        let mut log = rows(&w, 0);
+        for n in [2, 3] {
+            for line in codex_log(n).lines().skip(1) {
+                let mut row: Value = serde_json::from_str(
+                    &line.replace(&format!("private-session-{n}"), "private-session-1"),
+                )
+                .unwrap();
+                row["ordinal"] = json!(log.len());
+                log.push(row);
+            }
+        }
+        write(&w, 0, &log);
+        let targets = [runs[0].clone(), runs[3].clone()];
+        full["toOrdinal"] = json!(3);
+        full["thread"]["runCount"] = json!(3);
+        full["recentRuns"]=json!((1..=3).map(|n|json!({"runId":host(n),"ordinal":n,"providerInstanceId":"codex","status":"completed","fileIndex":0})).collect::<Vec<_>>());
+        full["items"] = json!(
+            (1..=3)
+                .map(|n| item(
+                    n,
+                    "codex",
+                    "assistant_message",
+                    &format!("msg_private-codex-{n:04}")
+                ))
+                .collect::<Vec<_>>()
+        );
+        let mut sparse = full.clone();
+        sparse["items"].as_array_mut().unwrap().remove(1);
+        if missing_header {
+            sparse["recentRuns"].as_array_mut().unwrap().remove(1);
+        } else {
+            sparse["recentRuns"][1]["fileIndex"] = Value::Null;
+        }
+        commit(&w, &targets, &sparse, &FILES[..1]);
+        let saved = commit(&w, &targets, &full, &FILES[..1]);
+        assert_eq!(saved["turns"][2]["run_id"], targets[1]);
+        success(command(&w, &["sync", "rebuild"]));
+        assert_eq!(
+            commit(&w, &targets, &full, &FILES[..1])["events_written"],
+            0
+        );
+        let report = success(command(&w, &["report", "task", &work_item("one")]));
+        assert_eq!(report["total_tokens"], 1200);
+    }
+}
