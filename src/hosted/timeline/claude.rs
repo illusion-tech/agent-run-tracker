@@ -14,6 +14,7 @@ enum Key {
     Message,
     Block,
     Tool,
+    ServerSearch,
 }
 
 fn identifier(id: &str, prefix: &str) -> bool {
@@ -41,6 +42,9 @@ fn reference(item: &Item) -> Option<(String, Key)> {
         "assistant_message" if uuid(&native) => return Some((native, Key::Block)),
         "assistant_message" => "text",
         "reasoning" => "thinking",
+        "web_search" | "dynamic_tool" if identifier(&native, "srvtoolu_") => {
+            return Some((native, Key::ServerSearch));
+        }
         "command_execution" | "file_change" | "dynamic_tool" | "web_search" => {
             return identifier(&native, "toolu_").then_some((native, Key::Tool));
         }
@@ -83,8 +87,13 @@ fn matched(
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|b| b["type"] == "tool_use")
-            .map(|b| (b["id"].as_str(), Key::Tool));
+            .filter_map(|b| match b["type"].as_str()? {
+                "tool_use" => Some((b["id"].as_str(), Key::Tool)),
+                "server_tool_use" if b["name"] == "web_search" => {
+                    Some((b["id"].as_str(), Key::ServerSearch))
+                }
+                _ => None,
+            });
         for (key, kind) in [(Some(id), Key::Message), (row["uuid"].as_str(), Key::Block)]
             .into_iter()
             .chain(tools)
@@ -182,23 +191,37 @@ pub(super) fn select(
     producer: &str,
     raw: &str,
     items: &[&Item],
-) -> Result<Vec<EventEnvelope>, Reason> {
+    ended: bool,
+) -> Result<(Vec<EventEnvelope>, usize), Reason> {
     let Selection {
         session,
         selected,
         lines,
     } = selection(raw, items)?;
-    let mut events = claude_transcript::parse(run, producer, Some(&session), false, &lines)
+    // Host completion settles a terminal block at EOF. Never promote
+    // a forced incomplete request, an unanswered attempt or a tool.
+    let terminal: HashSet<_> = lines
+        .iter()
+        .filter(|(_, v)| {
+            v["type"] == "assistant"
+                && v["message"]["stop_reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+        })
+        .filter_map(|(_, v)| v["message"]["id"].as_str())
+        .collect();
+    let mut events = claude_transcript::parse(run, producer, Some(&session), ended, &lines)
         .map_err(|_| Reason::Native)?;
     events.retain(|event| {
         matches!(&event.payload,
             EventPayload::RequestCompleted { native_message_id: Some(id), provenance, .. }
-            if selected.contains(id) && provenance.scope == MetricScope::RunSelf)
+            if selected.contains(id) && terminal.contains(id.as_str()) && provenance.scope == MetricScope::RunSelf)
     });
-    if events.is_empty() {
-        return Err(Reason::Activity);
-    }
-    Ok(events)
+    let pending = selected
+        .len()
+        .checked_sub(events.len())
+        .ok_or(Reason::Response)?;
+    Ok((events, pending))
 }
 
 #[cfg(test)]
@@ -239,7 +262,7 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        select("sample", "producer", &raw, items)
+        select("sample", "producer", &raw, items, false).map(|(events, _)| events)
     }
 
     #[test]
@@ -288,15 +311,28 @@ mod tests {
         let mut row = block("msg_one", UUID, json!({"type":"text"}));
         let mut other = after();
         other["sessionId"] = json!("another");
-        assert!(read(&[row.clone(), other], &[&item]).is_err());
+        assert!(read(&[row.clone(), other], &[&item]).unwrap().is_empty());
         row["isSidechain"] = json!(true);
         assert!(read(&[row.clone(), after()], &[&item]).is_err());
         row["isSidechain"] = json!(false);
         row["message"]["stop_reason"] = Value::Null;
-        assert!(read(&[row.clone(), after()], &[&item]).is_err());
+        assert!(read(&[row.clone(), after()], &[&item]).unwrap().is_empty());
         row["message"]["stop_reason"] = json!("end_turn");
         row["message"]["model"] = json!("<synthetic>");
         assert!(read(&[row, after()], &[&item]).is_err());
+    }
+
+    #[test]
+    fn server_search_is_scoped_to_the_named_tool() {
+        let id = item("web_search", "srvtoolu_lookup");
+        let mut msg = block(
+            "msg_search",
+            UUID,
+            json!({"type":"server_tool_use","name":"web_search","id":"srvtoolu_lookup"}),
+        );
+        assert_eq!(read(&[msg.clone(), after()], &[&id]).unwrap().len(), 1);
+        msg["message"]["content"][0]["name"] = json!("another");
+        assert!(read(&[msg, after()], &[&id]).is_err());
     }
 
     #[test]
@@ -342,7 +378,8 @@ mod tests {
                 "sample",
                 "producer",
                 "{}",
-                &[&item("dynamic_tool", "toolu_7")]
+                &[&item("dynamic_tool", "toolu_7")],
+                false
             ),
             Err(Reason::Native)
         ));

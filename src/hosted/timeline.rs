@@ -342,8 +342,12 @@ impl Plan {
         items: &[&Item],
         raw: &str,
         producer: &str,
-    ) -> Result<Vec<EventEnvelope>, Reason> {
-        let mut events = claude::select(&self.run_id, producer, raw, items)?;
+    ) -> Result<(Vec<EventEnvelope>, usize), Reason> {
+        let ended = matches!(
+            r.status.as_str(),
+            "completed" | "interrupted" | "failed" | "cancelled"
+        );
+        let (mut events, pending) = claude::select(&self.run_id, producer, raw, items, ended)?;
         let thread = PublicAnchor::derive("art-t3-thread-v1", &self.thread.thread_id);
         let mut facts = Vec::new();
         for event in &mut events {
@@ -383,7 +387,7 @@ impl Plan {
             );
         }
         events.extend(facts);
-        Ok(events)
+        Ok((events, pending))
     }
 
     fn planner(&self, r: &Run, session: &str, position: u64, created_at_ms: i64) -> Guard {
@@ -510,8 +514,9 @@ impl Reader<'_> {
         items: &[&Item],
         diagnostic: Option<&str>,
         checked: &mut Checked,
-    ) -> Result<(), CliError> {
+    ) -> Result<Value, CliError> {
         let cli = self.cli;
+        let mut details = json!({});
         let err = |reason: Reason| reason.error(cli);
         // The provider instance identifies the producer independently of a
         // path's spelling and of the order of --file options.
@@ -526,9 +531,9 @@ impl Reader<'_> {
                 self.native(file, producer, &guard, checked)?;
             }
             Some(CLAUDE) => {
-                checked
-                    .events
-                    .extend(self.plan.claude(r, items, raw, producer).map_err(err)?);
+                let (events, pending) = self.plan.claude(r, items, raw, producer).map_err(err)?;
+                details["pending_requests"] = json!(pending);
+                checked.events.extend(events);
             }
             Some(ANTIGRAVITY_RUNTIME) => {
                 let provider = &r.provider_instance_id;
@@ -563,7 +568,7 @@ impl Reader<'_> {
             }
             _ => return Err(err(Reason::Runtime)),
         }
-        Ok(())
+        Ok(details)
     }
 
     fn collect(&self, files: &[PathBuf], proof: &str) -> Result<Checked, CliError> {
@@ -581,7 +586,7 @@ impl Reader<'_> {
             let start = checked.events.len();
             let r = runs.get(&ordinal).copied();
             let engine = r.and_then(|r| Some((r.engine()?, r.provider_instance_id.as_str())));
-            if let Some(r) = r
+            let mut details = if let Some(r) = r
                 && let Some(index) = r.file_index
             {
                 let path = &files[index];
@@ -598,8 +603,10 @@ impl Reader<'_> {
                     items,
                     r.acp_log_index.map(|i| logs[&i].as_str()),
                     &mut checked,
-                )?;
-            }
+                )?
+            } else {
+                json!({})
+            };
             let rows = &checked.events[start..];
             let requests = rows
                 .iter()
@@ -616,10 +623,13 @@ impl Reader<'_> {
                 .then(|| turn::observed(rows))
                 .transpose()
                 .map_err(|r| r.error(self.cli))?;
-            checked.turns.push(json!({
-                "ordinal":ordinal, "runtime_id":engine.map(|(id,_)|id), "requests":requests,
-                "coverage":coverage, "observed_usage":observed
-            }));
+            details["ordinal"] = json!(ordinal);
+            details["runtime_id"] = json!(engine.map(|(id, _)| id));
+            details["requests"] = json!(requests);
+            details["coverage"] = json!(coverage);
+            details["observed_usage"] = json!(observed);
+            details["run_id"] = json!(r.map(|_| &self.target.id));
+            checked.turns.push(details);
             // Codex v4 and the timeline share the exact same launch receipt.
             if r.is_some() && (requests == 0 || engine.map(|e| e.0) != Some(CODEX)) {
                 let row = launch_event(
@@ -704,6 +714,7 @@ impl Checked {
             &target.month,
             &target.id,
             lifecycle,
+            &self.turns,
             crate::content_digest(proof),
             &self.bindings,
             payloads,
@@ -792,10 +803,7 @@ impl Input {
                 }
             }
             choices.push(checked.selection);
-            for mut turn in checked.turns {
-                turn["run_id"] = json!(target.id);
-                turns.push(turn);
-            }
+            turns.extend(checked.turns);
         }
         let selection = format!(
             "sel_{}",
