@@ -330,3 +330,22 @@ fn conflicting_parts_cannot_restore_a_disputed_tree_total() {
         );
     }
 }
+
+#[test]
+fn conflicting_main_totals_cannot_restore_the_whole_tree() {
+    let a = summary(Some(Main), 100);
+    let b = summary(Some(Main), 200);
+    let children = summary(Some(Descendants), 50);
+    let tree = summary(None, 300);
+    for claims in [
+        [tree, a, b, children],
+        [b, children, a, tree],
+        [a, children, tree, b],
+    ] {
+        let r = reconcile(TREE, [], &[], &claims).unwrap();
+        assert_eq!(
+            (r.lower, r.exact, r.unassigned, r.conflict),
+            (Some(300), None, None, true)
+        );
+    }
+}

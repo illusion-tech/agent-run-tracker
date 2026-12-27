@@ -400,6 +400,23 @@ fn actor(run: &Run, owner: &str, key: &str) -> Option<String> {
     }
 }
 
+/// A registration change may rename an executor, but cannot establish
+/// independence from another member of the same verified native child.
+fn identities(run: &Run, owner: &str, key: &str) -> BTreeSet<String> {
+    let Some(label) = actor(run, owner, key) else {
+        return BTreeSet::new();
+    };
+    let mut names = BTreeSet::from([label]);
+    if let Some(host) = run.host(key)
+        && host.native_parent.is_some()
+        && let Ok(crate::identity::RecordKey::CodexDesktop { anchor, .. }) =
+            crate::identity::RecordKey::decode(&host.record_id)
+    {
+        names.insert(format!("native:{}:{anchor}", host.instance));
+    }
+    names
+}
+
 fn phase(run: &Run, owner: &str, key: &str) -> Option<Phase> {
     let [_, _, stage] = run.cursors(owner, key);
     match stage.value {
@@ -449,13 +466,11 @@ impl Analysis {
                             .repairs
                             .contains_key(&links::request_ref(&owner, &format!("{owner}:{key}"))))
                         && run.assigned(&owner, key, task)
-                        && let Some(subject) = actor(&run, &owner, key)
                     {
-                        agents.entry(subject).or_default().observe(
-                            &owner,
-                            key,
-                            &times.of(&owner, key, seed.tool)?,
-                        );
+                        let at = times.of(&owner, key, seed.tool)?;
+                        for subject in identities(&run, &owner, key) {
+                            agents.entry(subject).or_default().observe(&owner, key, &at);
+                        }
                     }
                 }
             }
@@ -546,24 +561,34 @@ impl Analysis {
                     // earlier verdict keeps its standing. A repair record
                     // without a native time leaves the order unknown, which
                     // supports neither a self-check nor independence.
-                    let order = match repairs[task].get(&subject) {
-                        None => Order::Before,
-                        Some(repair) => {
-                            let at = times
-                                .of(r, k, review.seeds[k].tool)?
-                                .into_iter()
-                                .fold(f.occurred_at_ms, i64::max);
-                            repair.order(&(r.clone(), k.clone()), at)
+                    let reviewers = identities(review, r, k);
+                    let own = f
+                        .records
+                        .iter()
+                        .any(|m| !identities(scope, owner, &m.record_id).is_disjoint(&reviewers));
+                    let at = times
+                        .of(r, k, review.seeds[k].tool)?
+                        .into_iter()
+                        .fold(f.occurred_at_ms, i64::max);
+                    let mut order = Order::Before;
+                    for repair in reviewers.iter().filter_map(|id| repairs[task].get(id)) {
+                        match repair.order(&(r.clone(), k.clone()), at) {
+                            Order::After => {
+                                order = Order::After;
+                                break;
+                            }
+                            Order::Unknown => order = Order::Unknown,
+                            Order::Before => (),
                         }
-                    };
-                    if !result.agents.contains(&subject) && order == Order::Before {
+                    }
+                    if !own && order == Order::Before {
                         result
                             .attestations
                             .entry((r.clone(), k.clone()))
                             .or_default()
                             .extend(*independent);
                     }
-                    if result.agents.contains(&subject) || order == Order::After {
+                    if own || order == Order::After {
                         result.self_checks += 1;
                     } else if order == Order::Before
                         && *independent == Some(true)

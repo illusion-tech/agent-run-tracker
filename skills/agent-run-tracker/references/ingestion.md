@@ -62,8 +62,13 @@ normal ART lifecycle on the same verified work item. Keep the Run when
 only the model changes in the same session. When the root engine,
 provider instance or native session changes, end the preceding Run and
 use a new one.
-Returning to Codex after Claude Code is another segment. Preserve the
-earlier Run IDs and their months. Only use this procedure for one
+Returning to Codex after Claude Code is another segment. If an ordinal
+is missing or an intermediate file has never been verified, start a new
+ART Run for the next verified segment. Even identical session IDs on
+both sides cannot rule out a switch in between. Keep both Run IDs for
+backfill and replay. A previously measured middle launch remains valid
+when the host later omits its file. Preserve the earlier Run IDs and
+their months. Only use this procedure for one
 continuous task interval on the root thread. Handle delegated work with
 its own launch evidence.
 
@@ -176,7 +181,8 @@ art --json --repo "$repo" --data-repo "$data" ingest t3 \
 
 Repeat with identical input and `--expect-selection "$selection"`.
 Use `--year-month` once for a common month or once per Run, in order.
-All segments are checked before writing. A commit is atomic for one
+The preview and commit check all proposed segments together against the
+stored history before writing. A commit is atomic for one
 Run. Re-preview and replay the full interval after an interruption.
 Report `missing_t3_turn`, `partial_t3_turn`, any remaining tail and
 observed usage. A matched subset is a lower bound. If this capability

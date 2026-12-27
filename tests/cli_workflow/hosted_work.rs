@@ -50,6 +50,14 @@ fn handoff_pair(label: &str) -> (Workspace, String, String, Value, Value) {
 }
 
 fn pair_with_reviewer(label: &str, reviewer: &str) -> (Workspace, String, String, Value, Value) {
+    pair_with_links(label, reviewer, false)
+}
+
+fn pair_with_links(
+    label: &str,
+    reviewer: &str,
+    shared: bool,
+) -> (Workspace, String, String, Value, Value) {
     let w = Workspace::new(label);
     w.declare(&w.tree);
     let a = start(&w, AG, "implementation");
@@ -63,7 +71,33 @@ fn pair_with_reviewer(label: &str, reviewer: &str) -> (Workspace, String, String
     fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
     fs::write(w.tree.join("cx.jsonl"), reviewer).unwrap();
     ingest(&w, &b, CX);
+    if shared {
+        success(w.run(
+            &w.tree,
+            &[
+                "link-task",
+                "--run",
+                &b,
+                "--year-month",
+                MONTH,
+                "--task",
+                &work_item("two"),
+            ],
+        ));
+    }
     close(&w);
+    if shared {
+        let pooled = rows(&w)
+            .into_iter()
+            .find(|r| r["storing_run"] == b)
+            .unwrap();
+        let fixed = edit(
+            &pooled,
+            "tasks",
+            json!({"axis":"tasks","tasks":[work_item("one")],"shared":false}),
+        );
+        write(&w, &b, &change("fixed", "correct", vec![fixed]));
+    }
     let data = rows(&w);
     let find = |r: &str| data.iter().find(|m| m["storing_run"] == r).unwrap().clone();
     let (first, second) = (find(&a), find(&b));
@@ -1119,13 +1153,13 @@ fn a_late_repair_time_invalidates_the_original_acceptance_preview() {
 
 #[test]
 fn a_whole_run_repair_precludes_independent_review_even_without_usage() {
-    for partial in [false, true] {
+    for (partial, shared) in [(false, false), (true, false), (false, true)] {
         let log = if partial {
             CODEX.replace(r#","output_tokens":100"#, "")
         } else {
             CODEX.to_string()
         };
-        let (w, a, b, patch, reviewer) = pair_with_reviewer("repair-identity", &log);
+        let (w, a, b, patch, reviewer) = pair_with_links("repair-identity", &log, shared);
         let dir = w.data.join("data/v1/repos/demo/prs/0000-0999");
         fs::create_dir_all(&dir).unwrap();
         let pr = json!({"schema_version":1,"repo":"demo","pr_number":7,"task_id":work_item("one"),
@@ -1147,5 +1181,99 @@ fn a_whole_run_repair_precludes_independent_review_even_without_usage() {
         let row = &r["member_work"]["analysis"]["outputs"][0];
         assert_eq!(row["independent_acceptance"], "unknown", "{r}");
         assert_eq!(row["self_checks"], 1, "{r}");
+    }
+}
+
+#[test]
+fn a_native_child_keeps_its_identity_across_partial_and_split_registration() {
+    let (w, parent) = started("native-review-alias");
+    let thread = "private-native";
+    let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
+    meta["payload"]["id"] = json!(thread);
+    meta["payload"]["parent_thread_id"] = json!(SESSION);
+    let mut a: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
+    a["payload"]["thread_id"] = json!(thread);
+    let mut b = a.clone();
+    b["ordinal"] = json!(2);
+    b["payload"]["response_id"] = json!("private-review");
+    let mut launch = cx(&parent);
+    let transfer = json!({"parent_thread_id":SESSION,"child_thread_id":thread,"delegation_id":"private-delegate"});
+    launch["native_delegation"] = transfer.clone();
+    launch["thread_id"] = json!(thread);
+    launch["agent_ref"] = json!("child-1");
+    launch["to"] = json!(2);
+    launch["requests"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"position":2,"response_id":"private-review"}));
+    fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+    fs::write(w.tree.join("cx.jsonl"), format!("{meta}\n{a}\n{b}\n")).unwrap();
+    let take =
+        |sel: Option<&str>| super::super::collect_range(&w, &parent, CX, sel, Some("child-1"), "2");
+    let dry = success(take(None));
+    success(take(dry["selection"].as_str()));
+    close(&w);
+    let mut records = rows(&w);
+    records.sort_by_key(|m| m["record_id"].to_string());
+    write(
+        &w,
+        &parent,
+        &change(
+            "phases",
+            "bind",
+            vec![
+                phase(&records[0], "implementation"),
+                phase(&records[1], "review"),
+            ],
+        ),
+    );
+    write(
+        &w,
+        &parent,
+        &proof(&records[0], "review", accept(&records[1])),
+    );
+    for (n, record) in records.iter().enumerate() {
+        let child = success(w.run(
+            &w.tree,
+            &[
+                "start",
+                "--harness",
+                T3,
+                "--runtime",
+                CX,
+                "--parent",
+                &parent,
+                "--role",
+                "review",
+                "--year-month",
+                MONTH,
+                "--task",
+                &work_item("one"),
+            ],
+        ))["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        close(&w);
+        let mut correction = change(
+            &format!("split-{n}"),
+            "correct",
+            vec![edit(
+                record,
+                "agent",
+                json!({"axis":"agent","agent":format!("{child}:root")}),
+            )],
+        );
+        correction["delegation"] = transfer.clone();
+        correction["delegation"]["target_run"] = json!(child);
+        correction["delegation"]["native_codex"] = json!(true);
+        correction["delegation"]["first"] = json!(1);
+        correction["delegation"]["last"] = json!(2);
+        write(&w, &parent, &correction);
+        rebuild(&w);
+        let result = task(&w);
+        let verdict = &result["member_work"]["analysis"]["outputs"][0];
+        assert_eq!(verdict["independent_acceptance"], "unknown", "{verdict}");
+        assert_eq!(verdict["self_checks"], 1);
     }
 }

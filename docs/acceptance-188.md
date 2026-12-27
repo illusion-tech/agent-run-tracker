@@ -186,14 +186,20 @@ The task observes 1,200 input and 350 output tokens. Its three runtime
 groups and four root agents each conserve 1,550 tokens. A continuing
 Codex session can change model in one Run. Switching provider instances
 or starting a new native session on the same instance requires another
-target.
+target. A missing ordinal or unverified middle file also separates
+two sessions, including a return to the same native session. The
+late-switch test records two Codex turns, inserts a Claude Code turn
+between them and replays the full selection. The three requests retain
+700 input and 250 output tokens after a rebuild, with no further writes.
 
 The tests omit an intermediate launch, omit its file, truncate the
 metadata window and provide later observations. A missing turn blocks
 a total even between separate imports. Replay, opposite import orders,
 direct Claude overlap, stale selections and the privacy of the ledger
 are checked after rebuilding the projection. A whole-task preview checks
-all targets before writes. Interrupted writes recover per Run. Member
+all targets together before writes. Conflicting Desktop summary and
+reconnect owners are rejected in either incremental order and on
+offline rebuild. Interrupted writes recover per Run. Member
 and comparison reports preserve missing usage. An interleaved task can
 explain a measured ordinal between batches without transferring tokens.
 The Claude tests distinguish terminal messages from a pending tail and

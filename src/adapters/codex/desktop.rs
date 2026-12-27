@@ -948,15 +948,35 @@ impl<'a> Rollout<'a> {
         for response in &self.responses {
             let event = self.request_event(response)?;
             if self.filter.includes(response.at.ordinal) {
-                if let [record] = response.records.as_slice() {
-                    let configured = record
-                        .turn_context
-                        .as_ref()
-                        .or(response.fallback_context.as_ref())
-                        .and_then(|c| c.model.as_deref())
-                        .filter(|m| model_label(m).is_ok())
-                        .map(str::to_owned);
-                    let requested = record.model.clone().filter(|m| !m.is_empty());
+                {
+                    let configured = agreeing_models(
+                        response
+                            .records
+                            .iter()
+                            .filter_map(|r| r.turn_context.as_ref()?.model.as_deref()),
+                        response.at.ordinal,
+                    )
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        response
+                            .records
+                            .iter()
+                            .all(|r| r.turn_context.is_none())
+                            .then(|| response.fallback_context.as_ref()?.model.as_deref())
+                            .flatten()
+                    })
+                    .filter(|m| model_label(m).is_ok())
+                    .map(str::to_owned);
+                    let requested = agreeing_models(
+                        response
+                            .records
+                            .iter()
+                            .filter_map(|r| r.model.as_deref())
+                            .filter(|m| !m.is_empty()),
+                        response.at.ordinal,
+                    )?
+                    .map(str::to_owned);
                     if configured.is_some() || requested.is_some() {
                         diag.sampling.insert(
                             response.at.ordinal,

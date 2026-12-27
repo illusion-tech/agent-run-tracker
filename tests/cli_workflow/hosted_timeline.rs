@@ -745,6 +745,15 @@ fn only_a_terminal_claude_tail_is_settled_by_a_closed_host() {
 
 #[test]
 fn desktop_totals_overlap_fails_preflight_including_a_later_target() {
+    offline_overlap(false, "ambiguous_usage_overlap");
+}
+
+#[test]
+fn desktop_reconnect_cannot_hide_an_ordinal_owned_by_a_different_run() {
+    offline_overlap(true, "conflicting_host_claim");
+}
+
+fn offline_overlap(reconnect: bool, conflict: &str) {
     let (w, runs, proof) = fixture("timeline-summary");
     let good = success(ingest(&w, &runs, &proof, &FILES, None));
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
@@ -762,12 +771,20 @@ fn desktop_totals_overlap_fails_preflight_including_a_later_target() {
     ));
     let key = direct["run_id"].as_str().unwrap();
     let summary = json!({"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"output_tokens":100}}}});
-    let short = codex_log(4).lines().take(2).collect::<Vec<_>>().join("\n");
-    fs::write(
-        w.tree.join("summary.jsonl"),
-        format!("{short}\n{summary}\n"),
-    )
-    .unwrap();
+    let native = codex_log(4);
+    let short = native.lines().take(2).collect::<Vec<_>>().join("\n");
+    let log = if reconnect {
+        let mut response: Value = serde_json::from_str(native.lines().nth(2).unwrap()).unwrap();
+        let later = response.clone();
+        response["payload"].as_object_mut().unwrap().remove("model");
+        let mut later = later;
+        later["ordinal"] = json!(3);
+        later["payload"]["model"] = json!("gpt-5.4");
+        format!("{short}\n{response}\n{later}\n")
+    } else {
+        format!("{short}\n{summary}\n")
+    };
+    fs::write(w.tree.join("summary.jsonl"), log).unwrap();
     success(command(
         &w,
         &[
@@ -783,10 +800,7 @@ fn desktop_totals_overlap_fails_preflight_including_a_later_target() {
     ));
     let held = snapshot(&w, &runs);
     for sel in [None, good["selection"].as_str()] {
-        reject(
-            ingest(&w, &runs, &proof, &FILES, sel),
-            "ambiguous_usage_overlap",
-        );
+        reject(ingest(&w, &runs, &proof, &FILES, sel), conflict);
         assert_eq!(held, snapshot(&w, &runs));
     }
     // Each side is valid on its own. A merge must fail even when
@@ -805,11 +819,29 @@ fn desktop_totals_overlap_fails_preflight_including_a_later_target() {
     ));
     success(command(&w, &["validate"]));
     fs::write(&direct_file, native).unwrap();
-    reject_other(command(&w, &["validate"]), "ambiguous_usage_overlap");
+    // The incremental projection must make the same decision on a later
+    // batch and roll the whole batch back, independent of owner order.
+    let read_events = |id: &str| {
+        fs::read_to_string(w.runs().join(format!("{id}.jsonl")))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<agent_run_tracker::schema::EventEnvelope>(s).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let a = read_events(key);
+    let b = read_events(&runs[3]);
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let mut db = agent_run_tracker::store::TelemetryDb::open_in_memory().unwrap();
+        assert!(db.ingest_events(first).unwrap() > 0);
+        assert_eq!(db.ingest_events(second).unwrap_err(), conflict);
+        assert_eq!(db.ingest_events(first).unwrap(), 0);
+        assert_eq!(db.global_summary().unwrap().total_runs, 1);
+    }
+    reject_other(command(&w, &["validate"]), conflict);
     let rebuilt = command(&w, &["sync", "rebuild"]);
     assert!(!rebuilt.status.success());
     assert!(
-        String::from_utf8_lossy(&rebuilt.stderr).contains("ambiguous_usage_overlap"),
+        String::from_utf8_lossy(&rebuilt.stderr).contains(conflict),
         "{rebuilt:?}"
     );
 }
@@ -1036,5 +1068,74 @@ fn disjoint_imports_cannot_reuse_the_first_target_after_an_engine_switch() {
             files,
             dry["selection"].as_str(),
         ));
+    }
+}
+
+#[test]
+fn an_unverified_middle_launch_does_not_pin_a_later_session_to_the_first_run() {
+    let (w, runs, mut p) = fixture("timeline-late-switch");
+    let mut raw = codex_log(1);
+    for line in codex_log(3).lines().skip(1) {
+        let mut row: Value =
+            serde_json::from_str(&line.replace("private-session-3", "private-session-1")).unwrap();
+        row["ordinal"] = json!(row["ordinal"].as_u64().unwrap() + 4);
+        raw.push_str(&format!("{row}\n"));
+    }
+    fs::write(w.tree.join(FILES[0]), raw).unwrap();
+    p["thread"]["runCount"] = json!(3);
+    p["toOrdinal"] = json!(3);
+    p["recentRuns"].as_array_mut().unwrap().truncate(3);
+    p["recentRuns"][2]["providerInstanceId"] = json!("codex");
+    p["recentRuns"][2]["fileIndex"] = json!(0);
+    p["items"].as_array_mut().unwrap().truncate(3);
+    p["items"].as_array_mut().unwrap().push(item(
+        3,
+        "codex",
+        "assistant_message",
+        "msg_private-codex-0003",
+    ));
+    let mut missing = p.clone();
+    missing["recentRuns"].as_array_mut().unwrap().remove(1);
+    missing["items"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["runId"] != host(2));
+    let edges = [runs[0].clone(), runs[3].clone()];
+    let before = snapshot(&w, &runs);
+    reject(
+        ingest(&w, &edges[..1], &missing, &FILES[..1], None),
+        "t3_segment_mismatch",
+    );
+    assert_eq!(before, snapshot(&w, &runs));
+    let dry = success(ingest(&w, &edges, &missing, &FILES[..1], None));
+    assert_eq!(dry["turns"][1]["coverage"], "missing");
+    success(ingest(
+        &w,
+        &edges,
+        &missing,
+        &FILES[..1],
+        dry["selection"].as_str(),
+    ));
+    let targets = [edges[0].clone(), runs[1].clone(), edges[1].clone()];
+    for i in 0..2 {
+        let before = snapshot(&w, &runs);
+        let dry = success(ingest(&w, &targets, &p, &FILES[..2], None));
+        success(ingest(
+            &w,
+            &targets,
+            &p,
+            &FILES[..2],
+            dry["selection"].as_str(),
+        ));
+        if i > 0 {
+            assert_eq!(before, snapshot(&w, &runs));
+        }
+        success(command(&w, &["validate"]));
+        success(command(&w, &["sync", "rebuild"]));
+        let r = success(command(&w, &["report", "task", &work_item("one")]));
+        assert_eq!(r["request_coverage"]["observed_request_count"], 3, "{r}");
+        assert_eq!(r["observed_input_tokens"], 700);
+        assert_eq!(r["observed_output_tokens"], 250);
+        assert!(!r.to_string().contains("missing_t3_turn"), "{r}");
     }
 }

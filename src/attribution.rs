@@ -163,21 +163,28 @@ pub(crate) fn needs_graph<'a>(
     incoming: impl Iterator<Item = &'a EventEnvelope>,
 ) -> bool {
     let mut member = false;
+    let mut position = false;
     for e in incoming {
+        position |= matches!(
+            crate::outcomes::fact(e),
+            Some(crate::outcomes::Fact::CodexToolPosition { .. })
+        );
         if cross_run(e) {
             return true;
         }
         member |= crate::execution::member(e).is_some();
     }
-    member
+    (member || position)
         && held.any(|e| {
-            matches!(
-                e.payload,
-                EventPayload::RunStarted {
-                    parent_run_id: Some(_),
-                    ..
-                }
-            )
+            (position && change(e).is_some())
+                || (member
+                    && matches!(
+                        e.payload,
+                        EventPayload::RunStarted {
+                            parent_run_id: Some(_),
+                            ..
+                        }
+                    ))
         })
 }
 
@@ -315,6 +322,8 @@ pub(crate) struct Run {
     tool_positions: BTreeMap<PublicAnchor, (PublicAnchor, BTreeSet<u64>)>,
     #[serde(default)]
     native_attempts: BTreeMap<PublicAnchor, PublicAnchor>,
+    #[serde(default)]
+    tool_transfers: BTreeMap<PublicAnchor, (u64, u64)>,
     subjects: BTreeMap<PublicAnchor, String>,
     evidence: BTreeSet<PublicAnchor>,
     edges: Vec<Edge>,
@@ -536,7 +545,17 @@ impl Run {
                     }
                     seed.tasks = Some(cursor);
                 }
-                1 => seed.actor = Some(cursor),
+                1 => {
+                    if let Some(attempt) = &seed.attempt {
+                        if let Some(d) = &c.delegation {
+                            self.tool_transfers
+                                .insert(attempt.clone(), (d.first, d.last));
+                        } else {
+                            self.tool_transfers.remove(attempt);
+                        }
+                    }
+                    seed.actor = Some(cursor);
+                }
                 _ => seed.phase = Some(cursor),
             }
         }
@@ -666,6 +685,15 @@ impl Run {
                     ordinal,
                     ..
                 } => {
+                    // A later observation of the same call must satisfy the
+                    // active delegation just as an earlier one must.
+                    if self
+                        .tool_transfers
+                        .get(attempt)
+                        .is_some_and(|&(first, last)| !(first..=last).contains(ordinal))
+                    {
+                        return Err("invalid_delegation");
+                    }
                     self.tool_positions
                         .entry(attempt.clone())
                         .or_insert_with(|| (thread.clone(), BTreeSet::new()))

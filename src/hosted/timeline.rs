@@ -263,16 +263,43 @@ impl Plan {
         // key is independently checked again on the native read path.
         let mut native = None;
         let mut logs = HashMap::new();
+        let mut pending = false;
+        let mut measured = None;
         for run in self.recent_runs {
             let changed = segments
                 .last()
                 .and_then(|p| p.recent_runs.last())
                 .is_none_or(|prev| {
-                    prev.provider_instance_id != run.provider_instance_id
+                    prev.ordinal + 1 != run.ordinal
+                        || prev.provider_instance_id != run.provider_instance_id
                         || prev.engine() != run.engine()
                 });
             if changed {
                 native = None;
+                pending = false;
+            }
+            // A gap between two files can hide a restart even when
+            // the provider name does not change. A measured turn already
+            // held by this Run remains a witness after a host rollback.
+            if run.file_index.is_none() && native.is_some() && !pending {
+                let measured = match &measured {
+                    Some(held) => held,
+                    None => {
+                        let target = &targets[segments.len() - 1];
+                        let mut keys = HashSet::new();
+                        for line in target.contents()?.lines().filter(|l| !l.trim().is_empty()) {
+                            let event: EventEnvelope = serde_json::from_str(line)
+                                .map_err(|_| Reason::Projection.error(cli))?;
+                            if let Some(Fact::T3Run(t)) = agent_run_tracker::outcomes::fact(&event)
+                                && !t.subjects.is_empty()
+                            {
+                                keys.insert(t.host_run.clone());
+                            }
+                        }
+                        measured.insert(keys)
+                    }
+                };
+                pending = !measured.contains(&PublicAnchor::derive("art-t3-run-v1", &run.run_id));
             }
             let mut restarted = false;
             if let Some(i) = run.file_index {
@@ -291,10 +318,12 @@ impl Plan {
                     }
                 }
                 .map_err(|r| r.error(cli))?;
-                restarted = native.as_ref().is_some_and(|old| old != &key);
+                restarted = pending || native.as_ref().is_some_and(|old| old != &key);
+                pending = false;
                 native = Some(key);
             }
             if changed || restarted {
+                measured = None;
                 let target = targets
                     .get(segments.len())
                     .ok_or_else(|| Reason::Segment.error(cli))?;
@@ -349,6 +378,7 @@ impl Plan {
             proof_digest: String::new(),
             snapshot: raw.to_owned(),
             planners: BTreeMap::new(),
+            origins: BTreeMap::new(),
             planner_digest: None,
             acp_send: None,
         })
@@ -445,6 +475,7 @@ impl Plan {
             proof_digest: String::new(),
             snapshot: String::new(),
             planners: BTreeMap::new(),
+            origins: BTreeMap::new(),
             planner_digest: None,
             acp_send: None,
         }
@@ -524,7 +555,10 @@ impl Reader<'_> {
             self.cli,
         )?;
         let mut details = json!({});
-        if let Some(d) = output.codex {
+        if let Some(mut d) = output.codex {
+            if batch.complete_usage {
+                d.gap_reasons.remove("missing_usage");
+            }
             details["codex_turn"] = json!(batch.turn);
             details["native_tools"] = json!(batch.native_tools);
             details["gap_reasons"] = json!(d.gap_reasons);
@@ -583,13 +617,7 @@ impl Reader<'_> {
                 } else {
                     // The v2 independent launch witness is also usable for
                     // ACP sessions whose tool IDs never reach the transcript.
-                    (
-                        antigravity::session(items, provider).map_err(err)?,
-                        r.steps
-                            .iter()
-                            .map(|s| (s.position, s.created_at_ms))
-                            .collect(),
-                    )
+                    antigravity::explicit(raw, items, provider, &r.steps).map_err(err)?
                 };
                 let anchor =
                     agent_run_tracker::adapters::antigravity::resolve_source_anchor(file, None)
@@ -627,7 +655,7 @@ impl Reader<'_> {
                 event.payload,
                 EventPayload::RequestCompleted { .. }
                     | EventPayload::ExecutionEvidence {
-                        fact: ExecutionFact::PlannerUsage(_)
+                        fact: ExecutionFact::PlannerUsage(_) | ExecutionFact::OpenaiResponse(_)
                     }
             ) {
                 checked.held.insert(event.ingest_event_id.clone(), event);
@@ -678,7 +706,7 @@ impl Reader<'_> {
             details["runtime_id"] = json!(engine.map(|(id, _)| id));
             details["requests"] = json!(requests);
             details["coverage"] = json!(coverage);
-            details["observed_usage"] = json!(observed);
+            details["observed_usage"] = json!(observed.map(|(usage, _)| usage));
             details["run_id"] = json!(r.map(|_| &self.target.id));
             checked.turns.push(details);
             // Codex v4 and the timeline share the exact same launch receipt.
@@ -877,6 +905,7 @@ impl Input {
         let mut turns = vec![];
         let mut tasks = None;
         let mut claims = HashMap::new();
+        let mut planned = Vec::new();
         for (i, target) in targets.iter().enumerate() {
             let checked = collect(i, &target.contents()?)?;
             if checked.tasks.is_empty()
@@ -889,11 +918,12 @@ impl Input {
                 .iter()
                 .map(|(range, diag)| (range.desktop(), diag))
                 .collect();
-            execution::check_other_claims_with_desktop(
+            execution::check_timeline_claims(
                 &target.root,
                 &target.id,
                 checked.events.iter(),
                 &desktop,
+                planned.iter(),
             )
             .map_err(|e| Reason::claim(e).error(cli))?;
             for claim in checked
@@ -904,6 +934,9 @@ impl Input {
                 if claims.insert(claim.key(), i).is_some_and(|prev| prev != i) {
                     return Err(Reason::Claim.error(cli));
                 }
+            }
+            if i + 1 < targets.len() {
+                planned.extend(checked.events);
             }
             choices.push(checked.selection);
             turns.extend(checked.turns);

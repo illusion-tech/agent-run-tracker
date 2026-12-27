@@ -562,6 +562,8 @@ pub enum ExecutionFact {
     WorkResult(Box<crate::work::Fact>),
     /// An observed planner response identity, without a provider model claim.
     PlannerBinding(Box<crate::observations::planner::Binding>),
+    /// Independent native references, including steps without a response ID.
+    PlannerOrigin(Box<crate::observations::planner::Origin>),
     /// A separately joined GenerateContent response, never the planner label.
     GeminiResponse(Box<crate::observations::GeminiResponse>),
     /// A later native measurement with an optional upstream predecessor.

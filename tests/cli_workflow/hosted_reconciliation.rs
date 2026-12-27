@@ -270,3 +270,124 @@ fn a_reconnected_rollout_consumes_one_logical_witness() {
     fs::write(w.tree.join("cx.jsonl"), format!("{CODEX}{conflict}\n")).unwrap();
     reject(take(None), "invalid_native_input");
 }
+
+#[test]
+fn native_tools_and_user_intervals_survive_disjoint_imports() {
+    for reversed in [false, true] {
+        let (w, runs, full) = fixture("ag-split-proof");
+        let target = &runs[2..3];
+        let mut tool = acp(&runs[2], 3, 2);
+        tool["recentRuns"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("acpLogIndex");
+        tool["items"] = json!([full["items"][3]]);
+        let witness = acp(&runs[2], 3, 2);
+        let mut first = planner(2, "private-first");
+        first["tool_calls"] = json!([]);
+        let mut last = planner(4, "private-second");
+        last["tool_calls"] = json!([{"id":"private-ag-tool","name":"read_file"}]);
+        write(&w, 2, &[prompt(1), first.clone(), prompt(3), last.clone()]);
+        fs::write(
+            w.tree.join(LOGS[1]),
+            format!(
+                "{SEND}{}{SEND}{}",
+                receipt("private-first"),
+                receipt("private-second")
+            ),
+        )
+        .unwrap();
+        let mut explicit = tool.clone();
+        explicit["recentRuns"][0]["steps"] =
+            json!([{"position":2,"created_at_ms":1796351970000_i64}]);
+        reject(
+            ingest(&w, target, &explicit, &LOGS[..1], None),
+            "invalid_planner_evidence",
+        );
+        let pair = [(&tool, &LOGS[..1]), (&witness, &LOGS[..])];
+        let (a, files) = pair[usize::from(reversed)];
+        commit(&w, target, a, files);
+        let (b, files) = pair[usize::from(!reversed)];
+        reject(ingest(&w, target, b, files, None), "invalid_t3_timeline");
+        let (w, runs, _) = fixture("ag-moved-call");
+        tool["run_id"] = json!(runs[2]);
+        let mut moved = planner(3, "private-alternate");
+        moved.as_object_mut().unwrap().remove("response_id");
+        let mut entries = [planner(2, "private-first"), moved];
+        for e in &mut entries {
+            e["tool_calls"] = json!([{"id":"private-ag-tool","name":"read_file"}]);
+        }
+        if reversed {
+            entries.reverse();
+        }
+        write(&w, 2, &[prompt(1), entries[0].clone()]);
+        commit(&w, &runs[2..3], &tool, &LOGS[..1]);
+        write(&w, 2, &[prompt(1), entries[1].clone()]);
+        reject(
+            ingest(&w, &runs[2..3], &tool, &LOGS[..1], None),
+            "conflicting_response_binding",
+        );
+        success(command(&w, &["sync", "rebuild"]));
+    }
+}
+
+#[test]
+fn combined_preflight_rejects_the_return_to_a_used_run_before_either_write() {
+    for missing in [false, true] {
+        let (w, runs, full) = fixture("combined-segments");
+        let mut one = full.clone();
+        one["toOrdinal"] = json!(1);
+        one["recentRuns"] = json!([full["recentRuns"][0]]);
+        one["items"] = json!([full["items"][0]]);
+        if missing {
+            one["recentRuns"][0]["fileIndex"] = Value::Null;
+            one["items"] = json!([]);
+        }
+        commit(
+            &w,
+            &runs[..1],
+            &one,
+            if missing { &[] } else { &FILES[..1] },
+        );
+        let mut p = full.clone();
+        p["fromOrdinal"] = json!(2);
+        p["toOrdinal"] = json!(3);
+        p["run_id"] = json!(runs[1]);
+        p["recentRuns"] = json!([full["recentRuns"][1],{"runId":host(3),"ordinal":3,"status":"completed","providerInstanceId":"codex","fileIndex":0}]);
+        p["items"] = json!([
+            full["items"][1],
+            full["items"][2],
+            item(3, "codex", "assistant_message", "msg_private-codex-0003")
+        ]);
+        fs::write(
+            w.tree.join(FILES[0]),
+            codex_log(1)
+                + &codex_log(3)
+                    .replace("private-session-3", "private-session-1")
+                    .lines()
+                    .skip(1)
+                    .map(|line| {
+                        let mut x: Value = serde_json::from_str(line).unwrap();
+                        if x["ordinal"] != 0 {
+                            x["ordinal"] = json!(x["ordinal"].as_u64().unwrap() + 4);
+                        }
+                        format!("{x}\n")
+                    })
+                    .collect::<String>(),
+        )
+        .unwrap();
+        let targets = [runs[1].clone(), runs[0].clone()];
+        let before = snapshot(&w, &runs);
+        for selection in [
+            None,
+            Some("sel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ] {
+            reject(
+                ingest(&w, &targets, &p, &FILES[..2], selection),
+                "invalid_t3_timeline",
+            );
+            assert_eq!(before, snapshot(&w, &runs));
+        }
+        commit(&w, &[runs[1].clone(), runs[3].clone()], &p, &FILES[..2]);
+    }
+}

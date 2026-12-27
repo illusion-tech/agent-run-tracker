@@ -123,7 +123,9 @@ impl TelemetryDb {
                     observation.receipts.push(usage::fields(&r.usage()));
                     observation.models.provider_reported.observe(r.model);
                 }
-                ExecutionFact::Outcome(_) | ExecutionFact::PlannerBinding(_) => (),
+                ExecutionFact::Outcome(_)
+                | ExecutionFact::PlannerBinding(_)
+                | ExecutionFact::PlannerOrigin(_) => (),
                 _ => return Err("invalid_execution_evidence".into()),
             }
         }

@@ -1024,6 +1024,14 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     if let Some(f) = crate::outcomes::fact(event) {
         out.extend(f.claims());
     }
+    if let Some(origin) = crate::observations::planner::origin(event) {
+        for id in origin.tools.iter().chain(&origin.interval) {
+            out.push(Claim::Message {
+                source: "art-planner-origin".into(),
+                message: id.to_string(),
+            });
+        }
+    }
     // A planner response cannot move between Run files. Multiple facts
     // about one response (or send) can coexist inside the same file.
     if let Some((response, send)) = crate::observations::planner::binding(event) {

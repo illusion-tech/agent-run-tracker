@@ -328,7 +328,7 @@ impl TelemetryDb {
         cohort: Option<CohortScope<'_>>,
     ) -> Result<Report, String> {
         let mut selected = BTreeSet::new();
-        let mut owners = BTreeSet::new();
+        let mut owners = BTreeMap::new();
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -364,7 +364,14 @@ impl TelemetryDb {
                             super::measurements::report_missing_usage(
                                 &row.get::<_, String>(1)?,
                                 row.get::<_, Option<String>>(2)?.as_deref(),
-                                row.get::<_, Option<String>>(3)?.as_deref(),
+                                row.get::<_, Option<String>>(3)?
+                                    .map(|s| {
+                                        s.split(',')
+                                            .filter(|r| *r != "missing_t3_turn")
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                    .as_deref(),
                             ),
                         ))
                     },
@@ -373,8 +380,7 @@ impl TelemetryDb {
             let mut found = false;
             for id in ids {
                 let (owner, gap) = id.map_err(sql)?;
-                usage_gap |= gap;
-                owners.insert(owner);
+                owners.insert(owner, gap);
                 found = true;
             }
             missing |= !found;
@@ -395,7 +401,7 @@ impl TelemetryDb {
         let mut limits = [0_u64; crate::usage::FIELDS];
         let mut proofs = Vec::new();
         let mut same_scope = !missing;
-        let mut contributors = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut current_tasks = BTreeSet::new();
         let (mut assigned, mut shared, mut pooled, mut unassigned) = (
             Sum::default(),
             Sum::default(),
@@ -409,9 +415,36 @@ impl TelemetryDb {
             .conn
             .prepare_cached("SELECT role FROM runs WHERE run_id=?1")
             .map_err(sql)?;
-        for id in owners {
+        for (id, gap) in owners {
             let run = self.member_scope(&id)?;
+            // The index also retains previous recipients for audit. Use
+            // current assignments for both completeness and measurement.
+            let mut relevant = false;
+            let mut has_requests = false;
+            let mut unresolved = false;
+            for (record, seed) in &run.seeds {
+                has_requests |= !seed.tool;
+                let [tasks, _, _] = run.cursors(&id, record);
+                if let Value::Tasks { tasks, .. } = tasks.value {
+                    unresolved |= tasks.is_empty();
+                    for task in tasks.into_iter().filter(|t| selected.contains(t)) {
+                        relevant = true;
+                        current_tasks.insert(task);
+                    }
+                }
+            }
+            if !has_requests || unresolved {
+                for task in run.linked.intersection(&selected) {
+                    relevant = true;
+                    current_tasks.insert(task.clone());
+                }
+            }
+            // Moving the final member away is still a revision. Falling
+            // back to the historical Run totals would undo the correction.
             out.revised |= run.changed() || run.has_execution_context();
+            if !relevant && !details {
+                continue;
+            }
             let (harness, unfinished): (String, bool) = self
                 .conn
                 .query_row(
@@ -423,9 +456,12 @@ impl TelemetryDb {
             activity.owner(&id, &run);
             let mut states = Accumulator::default();
             states.load(self, &id)?;
-            let proof = self.run_proof(&id)?;
-            usage_gap |= proof.unmeasured;
-            proofs.push(proof);
+            if relevant {
+                let mut proof = self.run_proof(&id)?;
+                proof.missing_turn = false;
+                usage_gap |= gap || proof.unmeasured;
+                proofs.push(proof);
+            }
             let mut measured: BTreeMap<_, _> = self
                 .measurements(&id)?
                 .into_iter()
@@ -486,8 +522,8 @@ impl TelemetryDb {
                     boundary.add(item);
                 }
                 if !seed.tool {
-                    same_scope &= included;
-                    missing |= recipients.is_empty() || (intersects && !included);
+                    same_scope &= !relevant || included;
+                    missing |= relevant && (recipients.is_empty() || (intersects && !included));
                     if included {
                         observed.observe_record(record_id);
                     }
@@ -506,12 +542,6 @@ impl TelemetryDb {
                 let (state, retry) = states.member_state(record_id, item);
                 if included {
                     out.unfinished |= unfinished;
-                    for task in recipients.iter().filter(|t| selected.contains(*t)) {
-                        contributors
-                            .entry(task.clone())
-                            .or_default()
-                            .insert(id.clone());
-                    }
                     assigned.add(item);
                     if *explicit {
                         shared.add(item);
@@ -581,14 +611,20 @@ impl TelemetryDb {
                     });
                 }
             }
-            out.gaps.unmeasured_records += measured.len();
+            if relevant {
+                out.gaps.unmeasured_records += measured.values().filter(|m| !m.subset_only).count();
+            }
         }
         let finish =
             |m: BTreeMap<String, Sum>| m.into_iter().map(|(k, v)| (k, v.finish())).collect();
         out.analysis = activity.finish(self, details)?;
         out.gaps.results = out.analysis.gaps.clone();
+        missing |= !selected.is_subset(&current_tasks);
+        same_scope &= !missing;
         out.tasks = selected.into_iter().collect();
-        out.gaps.missing_t3_turn = self.missing_member_turn(&contributors)?;
+        for task in &out.tasks {
+            out.gaps.missing_t3_turn |= self.missing_member_turn(Some(task))?;
+        }
         usage_gap |= out.gaps.missing_t3_turn;
         same_scope &= !out.gaps.missing_t3_turn;
         out.assigned = assigned.finish();
@@ -605,10 +641,12 @@ impl TelemetryDb {
             .exact_request_count
             .filter(|_| same_scope && out.gaps.unmeasured_records == 0);
         out.request_count_known = out.exact_request_count.is_some();
-        out.total_tokens = out
-            .assigned
-            .tokens
-            .filter(|_| !missing && out.gaps.unmeasured_records == 0 && !proofs.is_empty());
+        out.total_tokens = out.assigned.tokens.filter(|_| {
+            !missing
+                && out.gaps.unmeasured_records == 0
+                && !proofs.is_empty()
+                && (out.assigned.requests > 0 || out.exact_request_count == Some(0))
+        });
         out.shared = shared.finish();
         out.pooled = pooled.finish();
         out.unassigned = unassigned.finish();

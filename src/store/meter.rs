@@ -67,10 +67,15 @@ impl TelemetryDb {
                 let key = RecordKey::decode(&id).map_err(|_| "invalid_meter_key")?;
                 let cli = matches!(key, RecordKey::CodexCli { .. });
                 let entity = key.entity(&projection.owner);
+                let subset_only = cli
+                    && index > 0
+                    && [crate::usage::INPUT, crate::usage::OUTPUT]
+                        .iter()
+                        .all(|&i| bounds.lower[i].unwrap_or_default() == 0);
                 self.conn
                     .execute(
-                        "INSERT INTO codex_meter_rows(entity) VALUES(?1)",
-                        params![entity],
+                        "INSERT INTO codex_meter_rows(entity,subset_only) VALUES(?1,?2)",
+                        params![entity, subset_only],
                     )
                     .map_err(|e| e.to_string())?;
                 let mut fact = RequestFact {
@@ -102,13 +107,10 @@ impl TelemetryDb {
                         fact.mark(gap);
                     }
                 }
-                if cli && index > 0 {
-                    // Component-wise residual after reconciliation with native
-                    // detail. Closing its subsets again would double count them.
-                    self.store_projected_request(&fact, None)?;
-                } else {
-                    self.upsert_request(&fact)?;
-                }
+                // The ledger closed each detail before it reconciled the
+                // two sources. A second closure would re-infer a disputed
+                // subset at its parent ceiling or inflate a residual.
+                self.store_projected_request(&fact, None)?;
             }
         }
         Ok(())

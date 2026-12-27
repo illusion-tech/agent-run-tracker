@@ -339,6 +339,11 @@ impl Ledger {
             inventories.extend(p.inventories.iter().map(|list| (&scope.meter, list)));
         }
         for (meter, members) in inventories {
+            // A Run inventory can name another launch. Resolve the union
+            // only after collecting every process on this meter.
+            proof.unmeasured |= members
+                .iter()
+                .any(|id| !bindings.contains_key(&(meter, id)));
             proof.manifests.push(
                 members
                     .iter()

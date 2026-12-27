@@ -466,6 +466,9 @@ fn tree_reading(d: &Path, id: &str, parent: Option<&str>) {
                 e["parent_run_id"] = json!(parent);
                 e["harness_id"] = json!("openai/codex/desktop");
             }
+            // The sample's CLI tool belongs to the original CLI source.
+            // The synthetic tree below has only a Desktop reading.
+            "tool_call_completed" => continue,
             "request_completed" => {
                 let mut record = serde_json::from_value(e).unwrap();
                 crate::support::cover_reading(&mut record, 1);

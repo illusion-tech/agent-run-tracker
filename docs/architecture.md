@@ -1073,7 +1073,8 @@ For a verified Codex revert, keep the original thread and session and
 give the suffix an opaque log, predecessor and inheritance boundary.
 The boundary binds the source instance, predecessor log and exclusive
 ordinal and byte positions. Reserve each log position and reject cycles
-and inconsistent origins within a Run. The new request key uses the scoped
+and inconsistent origins across all Runs, including separately imported
+suffixes. The new request key uses the scoped
 response. The older ordinal key remains valid for its original request.
 Never carry a cumulative endpoint across that branch. The exact native
 evidence required is in [the Codex source contract](sources/codex_desktop_jsonl.md#reverted-threads).
@@ -1166,7 +1167,11 @@ separate decisions. Keep opposing decisions visible. Require an explicit
 independence attestation and a distinct known review or verification
 agent. An agent that contributed to the output counts as a self-check.
 Inspect repairs on the same item across all storing Runs, including
-delegated work and bound repair links. A verdict reached once its
+delegated work and bound repair links. A shared repair still identifies
+the contributor when the amount cannot be assigned. Compare both the
+current agent and a verified native identity scoped to its provider
+instance, so relabeling a child cannot establish independence.
+A verdict reached once its
 reviewer had begun such a repair is that reviewer's own recheck and
 counts as a self-check. An earlier verdict keeps its standing.
 
@@ -1235,8 +1240,12 @@ member and comparison totals. Timing-only gaps leave token sums intact.
 A missing-file observation reserves an interval without claiming its
 requests. A later native restart can therefore fill the gap in another
 Run for the same work item. The combined launch history must still
-keep one consecutive provider segment per Run. Recheck the history
-at admission, validation and rebuild, including independent data copies.
+keep one consecutive native session segment per Run. A missing ordinal or
+unverified intermediate launch breaks the proof of continuity. Check the
+combined candidates against stored claims before writing the first file.
+Recheck the history on incremental import, validation and rebuild,
+including independent data copies. Derive member coverage from current
+assignments while keeping the original task interval for each contributor.
 No scope can prove what happened before the first bound or after the last one.
 The per-Run detail joins unique member subjects to the same reconciled
 measurements as the task report. No token count comes from a host summary.

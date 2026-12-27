@@ -5090,7 +5090,7 @@ fn handle_ingest(
             let SourceOutput {
                 preview,
                 mut events,
-                codex: diagnostics,
+                codex: mut diagnostics,
                 pending,
                 otel,
                 claude_events,
@@ -5152,6 +5152,11 @@ fn handle_ingest(
                     diagnostics.as_ref().map(|d| (log.selection.desktop(), d)),
                     cli,
                 )?;
+                if batch.complete_usage
+                    && let Some(diag) = &mut diagnostics
+                {
+                    diag.gap_reasons.remove("missing_usage");
+                }
                 Some(batch)
             } else {
                 None

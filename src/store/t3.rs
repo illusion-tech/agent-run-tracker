@@ -128,51 +128,51 @@ impl Timeline {
     }
 }
 
-// Corrected recipients need their own bounds. Only measured intervening
-// launches can explain a jump, even if they belong to another work item.
+// The Run view keeps the original links. In the member view, each
+// measured ordinal follows its current recipients. An explicit interval
+// still needs all of its own turns, even if some are held by another Run.
 impl TelemetryDb {
-    pub(super) fn missing_member_turn(
+    pub(super) fn refresh_member_turns(
         &self,
-        contributors: &BTreeMap<String, std::collections::BTreeSet<String>>,
-    ) -> Result<bool, String> {
-        let mut windows = self.conn.prepare_cached(
-            "SELECT thread,MIN(ordinal),MAX(ordinal) FROM t3_runs WHERE owner=?1 AND measured GROUP BY thread"
-        ).map_err(|e|e.to_string())?;
-        let mut count = self.conn.prepare_cached(
-            "SELECT COUNT(DISTINCT ordinal) FROM t3_runs WHERE thread=?1 AND measured AND ordinal BETWEEN ?2 AND ?3"
-        ).map_err(|e|e.to_string())?;
-        for owners in contributors.values() {
-            if owners.len() < 2 {
+        id: &str,
+        run: &crate::attribution::Run,
+    ) -> Result<(), String> {
+        use crate::attribution::Value;
+        let map = Timeline::read(self, id)?;
+        self.conn
+            .execute("DELETE FROM member_turns WHERE owner=?1", [id])
+            .map_err(|e| e.to_string())?;
+        let mut write = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO member_turns(owner,ordinal,task_id) VALUES(?1,?2,?3)",
+            )
+            .map_err(|e| e.to_string())?;
+        for (entity, n) in map.pending {
+            let Some((_, key)) = entity.split_once(':') else {
+                continue;
+            };
+            if !run.seeds.contains_key(key) {
                 continue;
             }
-            let mut spans = HashMap::<String, (i64, i64)>::new();
-            for id in owners {
-                let rows = windows
-                    .query_map([id], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(|e| e.to_string())?;
-                for row in rows {
-                    let (thread, lo, hi) = row.map_err(|e| e.to_string())?;
-                    spans
-                        .entry(thread)
-                        .and_modify(|s| *s = (lo.min(s.0), hi.max(s.1)))
-                        .or_insert((lo, hi));
-                }
-            }
-            for (thread, (lo, hi)) in spans {
-                let n: i64 = count
-                    .query_row(rusqlite::params![thread, lo, hi], |r| r.get(0))
-                    .map_err(|e| e.to_string())?;
-                if n != hi - lo + 1 {
-                    return Ok(true);
+            let [tasks, _, _] = run.cursors(id, key);
+            if let Value::Tasks { tasks, .. } = tasks.value {
+                for task in tasks {
+                    write
+                        .execute(rusqlite::params![id, n, task])
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }
-        Ok(false)
+        Ok(())
+    }
+    pub(super) fn missing_member_turn(&self, task: Option<&str>) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM member_turn_gaps WHERE ?1 IS NULL OR task_id=?1)",
+                [task],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 }

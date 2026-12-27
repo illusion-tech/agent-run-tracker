@@ -398,7 +398,8 @@ pub struct TelemetryDb {
 // Layout 37 keeps hosted turn coverage separate from request measurements.
 // Layout 38 replays observed T3 launch coverage and missing ordinals.
 // Layout 39 reconciles hosted request gaps and tool retry attribution.
-const CACHE_SCHEMA_VERSION: u32 = 39;
+// Layout 40 retains the same ownership checks for subsequent incremental imports.
+const CACHE_SCHEMA_VERSION: u32 = 40;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -416,6 +417,51 @@ fn may_abbreviate(oid: &str) -> bool {
         && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// Keep only scoped, public references in the projection. In particular,
+// a snapshot with a different record ID may name the same logical request.
+const ADMISSION: &str = "execution_admission";
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Admission {
+    ownership: crate::execution::Ownership,
+    meters: std::collections::HashMap<String, String>,
+}
+impl Admission {
+    fn relevant(event: &EventEnvelope) -> bool {
+        matches!(
+            event.source(),
+            Some(crate::identity::CODEX_CLI | crate::identity::CODEX_DESKTOP)
+        ) || crate::execution::member(event).is_some()
+            || crate::codex_meter::fact(event).is_some()
+            || matches!(
+                crate::outcomes::fact(event),
+                Some(crate::outcomes::Fact::T3Run(_))
+            )
+    }
+
+    fn observe(&mut self, event: &EventEnvelope) -> Result<(), String> {
+        if !Self::relevant(event) {
+            return Ok(());
+        }
+        self.ownership.observe(event)?;
+        for (src, anchor) in crate::execution::meter_anchors(event) {
+            if let Some(old) = self.meters.insert(anchor.to_string(), src.to_owned())
+                && old != src
+            {
+                return Err(crate::rules::anchor_source_conflict(&anchor, &old, src).to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self, db: &TelemetryDb) -> Result<(), String> {
+        self.ownership.check()?;
+        db.set_state(
+            ADMISSION,
+            &serde_json::to_string(self).map_err(|e| e.to_string())?,
+        )
+    }
+}
+
 /// `projection_state` key: why context readings could not all be read.
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
@@ -430,6 +476,7 @@ const DERIVED_TABLES: &[&str] = &[
     "execution_observations",
     "member_scopes",
     "member_tasks",
+    "member_turns",
     "hosted_members",
     "hosted_turns",
     "t3_runs",
@@ -613,6 +660,10 @@ impl TelemetryDb {
                 CREATE TABLE IF NOT EXISTS member_tasks (
                     task_id TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(task_id,owner)
                 );
+                CREATE TABLE IF NOT EXISTS member_turns (
+                    owner TEXT NOT NULL, ordinal INTEGER NOT NULL, task_id TEXT NOT NULL,
+                    PRIMARY KEY(owner,ordinal,task_id)
+                );
                 CREATE TABLE IF NOT EXISTS t3_runs (
                     owner TEXT NOT NULL, ordinal INTEGER NOT NULL, runtime_id TEXT,
                     measured INTEGER NOT NULL, thread TEXT NOT NULL,
@@ -638,7 +689,7 @@ impl TelemetryDb {
                 );
                 CREATE INDEX IF NOT EXISTS idx_meter_run ON codex_meter_facts(owner);
                 CREATE TABLE IF NOT EXISTS settled_usage (entity TEXT PRIMARY KEY);
-                CREATE TABLE IF NOT EXISTS codex_meter_rows (entity TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS codex_meter_rows (entity TEXT PRIMARY KEY, subset_only INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS execution_observations (
                     owner TEXT NOT NULL,
                     inventory INTEGER NOT NULL,
@@ -1254,6 +1305,28 @@ impl TelemetryDb {
                               WHERE a.run_id=c.run_id AND b.run_id=d.run_id
                           ))
                       );
+                CREATE TEMP VIEW IF NOT EXISTS member_turn_gaps AS
+                    WITH linked AS (
+                        SELECT t.task_id,x.thread,x.ordinal,x.first,x.last,x.measured
+                        FROM t3_runs x JOIN member_turns t USING(owner,ordinal) WHERE x.measured
+                        UNION ALL
+                        SELECT t.task_id,x.thread,x.ordinal,x.first,x.last,0
+                        FROM t3_runs x JOIN run_tasks t ON t.run_id=x.owner
+                        WHERE NOT x.measured AND (x.first!=x.last OR NOT EXISTS(
+                            SELECT 1 FROM t3_runs y WHERE y.owner=x.owner
+                            AND y.ordinal=x.ordinal AND y.measured
+                        ))
+                    ), spans AS (
+                        SELECT task_id,thread,MIN(first) lo,MAX(last) hi
+                        FROM linked GROUP BY task_id,thread
+                    )
+                    SELECT s.task_id,s.thread FROM spans s
+                    LEFT JOIN t3_runs k ON k.thread=s.thread AND k.measured AND k.ordinal BETWEEN s.lo AND s.hi
+                    AND (EXISTS(SELECT 1 FROM member_turns v WHERE v.owner=k.owner AND v.ordinal=k.ordinal AND v.task_id=s.task_id)
+                        OR NOT EXISTS(SELECT 1 FROM linked e WHERE e.task_id=s.task_id AND e.thread=s.thread
+                                     AND k.ordinal BETWEEN e.first AND e.last))
+                    GROUP BY s.task_id,s.thread,s.lo,s.hi
+                    HAVING s.hi-s.lo+1 != COUNT(DISTINCT k.ordinal);
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
                         SELECT run_id, 'ambiguous_usage_overlap' AS reason, request_id
                         FROM unpaired_codex
@@ -1261,7 +1334,7 @@ impl TelemetryDb {
                         SELECT run_id, reason, request_id FROM (
                             SELECT run_id, request_id,
                                 CASE WHEN settled.entity IS NOT NULL THEN
-                                    NULLIF(trim(replace(',' || gap_reason || ',', ',missing_usage,', ','), ','), '')
+                                    NULLIF(trim(replace(replace(',' || gap_reason || ',', ',missing_usage,', ','), ',missing_terminal_usage,', ','), ','), '')
                                 ELSE COALESCE(gap_reason, 'request_' || completeness) END AS reason
                             FROM projected_requests
                             LEFT JOIN settled_usage settled ON settled.entity=request_id
@@ -1724,7 +1797,23 @@ impl TelemetryDb {
         for (idx, event) in events.iter().enumerate() {
             admit(event, Path::new("待投影批次"), idx + 1)?;
         }
-        self.atomically(|db| db.ingest_batch(events))
+        self.atomically(|db| {
+            // During a file rebuild, the caller gathers the very same
+            // claims once across all batches, regardless of file order.
+            if !db.defer_recompute && events.iter().any(Admission::relevant) {
+                let mut held: Admission = db
+                    .state(ADMISSION)?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                for event in events {
+                    held.observe(event)?;
+                }
+                held.finish(db)?;
+            }
+            db.ingest_batch(events)
+        })
     }
 
     /// Run `apply` as one unit. Outside a transaction it begins one that takes
@@ -1827,6 +1916,7 @@ impl TelemetryDb {
             self.save_scope(&owner, &scope)?;
             if scope.has_execution_context() {
                 self.refresh_usage_gaps(&owner)?;
+                self.refresh_member_turns(&owner, &scope)?;
             }
         }
         if !self.defer_recompute {
@@ -3304,8 +3394,7 @@ impl TelemetryDb {
         inspect: &mut impl FnMut(&EventEnvelope, bool),
     ) -> Result<usize, String> {
         let mut total = 0;
-        let mut meters = crate::rules::AnchorRegistry::default();
-        let mut ownership = crate::execution::Ownership::default();
+        let mut admission = Admission::default();
         let mut tools = crate::rules::ClaimRegistry::default();
         for file in files {
             let text = fs::read_to_string(file)
@@ -3319,21 +3408,10 @@ impl TelemetryDb {
                     format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
                 })?;
                 require_event_version(&ev, file, idx + 1)?;
-                ownership.observe(&ev)?;
-                if matches!(
-                    ev.source(),
-                    Some(crate::identity::CODEX_CLI | crate::identity::CODEX_DESKTOP)
-                ) || crate::execution::member(&ev).is_some()
-                    || crate::codex_meter::fact(&ev).is_some()
-                {
-                    for (src, anchor) in crate::execution::meter_anchors(&ev) {
-                        if let Some(violation) = meters.insert(src, &anchor, file) {
-                            return Err(violation.to_string());
-                        }
-                    }
-                }
+                admission.observe(&ev)?;
                 if (crate::outcomes::fact(&ev).is_some()
                     || crate::observations::planner::binding(&ev).is_some()
+                    || crate::observations::planner::origin(&ev).is_some()
                     || crate::execution::member(&ev).is_some())
                     && let Some(problem) = tools.insert(&crate::identity::claims(&ev), file).first()
                 {
@@ -3377,7 +3455,7 @@ impl TelemetryDb {
             }
             total += self.ingest_events(&events)?;
         }
-        ownership.check()?;
+        admission.finish(self)?;
         Ok(total)
     }
 
@@ -3728,6 +3806,29 @@ impl TelemetryDb {
         })
     }
 
+    /// Project a single Run without borrowing counts or model observations
+    /// from the other Runs that establish its T3 interval coverage.
+    pub fn run_evidence(
+        &self,
+        run: &str,
+    ) -> Result<
+        (
+            crate::request_coverage::RequestCounts,
+            evidence::ModelEvidence,
+        ),
+        String,
+    > {
+        let mut counts = crate::request_coverage::RequestCoverage::default();
+        let mut models = evidence::ModelEvidence::default();
+        for record in self.measurements(run)? {
+            if record.kind == RecordKind::Request {
+                counts.observe_entity(&record.request_id);
+            }
+            models.observe(&record);
+        }
+        Ok((counts.for_runs(&[self.run_proof(run)?]), models))
+    }
+
     /// Visit member identities without loading or pricing usage for a
     /// second time. Summaries and cumulative readings never name members.
     fn repository_requests(&self) -> Result<crate::request_coverage::RequestCounts, String> {
@@ -3762,6 +3863,9 @@ impl TelemetryDb {
                     Default::default()
                 },
             );
+        }
+        if let Some(proof) = proofs.first_mut() {
+            proof.missing_turn |= self.missing_member_turn(None)?;
         }
         Ok(members.for_runs(&proofs))
     }
@@ -3936,10 +4040,11 @@ impl TelemetryDb {
             member_gaps.observe(&run_id, &scope);
             receipts.extend(scope.results.into_iter().map(|obs| (run_id.clone(), obs)));
             for record in self.measurements(&run_id)? {
-                if !record
-                    .request_id
-                    .split_once(':')
-                    .is_some_and(|(_, k)| scope.seeds.contains_key(k))
+                if !record.subset_only
+                    && !record
+                        .request_id
+                        .split_once(':')
+                        .is_some_and(|(_, k)| scope.seeds.contains_key(k))
                 {
                     member_gaps.unmeasured_records += 1;
                 }
@@ -3984,6 +4089,7 @@ impl TelemetryDb {
             .map(|pl| pl.pricelist_version().to_owned());
 
         member_gaps.results = members::analysis::result_gaps(self, receipts)?;
+        member_gaps.missing_t3_turn = self.missing_member_turn(None)?;
         Ok(DoctorReport {
             member_gaps,
             model_evidence,

@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 15;
+const CATALOG_VERSION: u32 = 16;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -948,6 +948,22 @@ mod tests {
                 .to_string(),
             ),
             ("session event turn", turn),
+            (
+                "planner origin",
+                serde_json::to_string(
+                    &crate::schema::ExecutionFact::PlannerOrigin(Box::new(
+                        crate::observations::planner::Origin {
+                            subject: crate::identity::PublicAnchor::derive("test", "subject"),
+                            interval: Some(crate::identity::PublicAnchor::derive(
+                                "test", "interval",
+                            )),
+                            tools: vec![crate::identity::PublicAnchor::derive("test", "tool")],
+                        },
+                    ))
+                    .event(&run, 1),
+                )
+                .unwrap(),
+            ),
             ("identity only", r#"{"ingest_event_id":"X"}"#.to_owned()),
             ("not JSON", "{".to_owned()),
         ];
@@ -956,7 +972,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            15,
+            16,
             vec![
                 (
                     "reading",
@@ -993,6 +1009,10 @@ mod tests {
                 (
                     "session event turn",
                     "claims=[id:claude_code_session_events:turn:r1:claude-opus-5-6 turn:claude_code_session_events:r1] anchors=[claude_code_session_events/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[] unclassified=false",
+                ),
+                (
+                    "planner origin",
+                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:execution:ctx_53b2e2c7f625d993d160db93f8e08fa2 msg:art-planner-origin:src_6824dd2267b938d69f7315d5ffb7b840 msg:art-planner-origin:src_fa5522189d9b534b45c2f84db0ee8045] anchors=[] streams=[] unclassified=false",
                 ),
                 (
                     "identity only",

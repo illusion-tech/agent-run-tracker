@@ -682,6 +682,29 @@ fn a_retry_keeps_its_native_actor_but_a_request_position_cannot_transfer_a_tool(
                 })
                 .count();
             assert_eq!(valid, 1);
+            for row in &tools {
+                change["edits"][0] = members::edit(
+                    row,
+                    "agent",
+                    json!({"axis":"agent","agent":format!("{child}:root")}),
+                );
+                if evidence(&w, &id, &change, None).status.success() {
+                    members::write(&w, &id, &change);
+                    break;
+                }
+            }
+            p["to"] = json!(4);
+            fs::write(w.tree.join("cx.json"), p.to_string()).unwrap();
+            let moved = call(4, "private-abc", CUSTOM);
+            fs::write(w.tree.join("cx.jsonl"), format!("{meta}\n{q}\n{moved}\n")).unwrap();
+            let saved = w.runs().join(format!("{id}.jsonl"));
+            let before = fs::read(&saved).unwrap();
+            reject(
+                super::super::collect_range(&w, &id, CX, None, Some("child-1"), "4"),
+                "invalid_delegation",
+            );
+            assert_eq!(fs::read(&saved).unwrap(), before);
+            rebuild(&w);
         }
     }
 }
