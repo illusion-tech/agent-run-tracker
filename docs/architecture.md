@@ -714,7 +714,8 @@ same for every source. What the records prove depends on the source:
   Run with `missing_compaction_response`, even without a usage summary. In
   [CLI 0.179.0](sources/codex_cli_jsonl.md#context-compaction), `turn.completed`
   counts local summarization but can omit remote compaction without a visible
-  marker. Every Run with a CLI reading has `codex_compaction_unverified`.
+  marker. A CLI reading without an exhausted matching native interval
+  leaves `codex_compaction_unverified`.
   A precise counter share still gives only a lower bound on Agent work.
 - **Claude Code session transcript.** In measurements on `sdk-cli` 2.1.352 and
   on `claude-desktop` and the interactive CLI (`cli`) 2.1.353, the transcript
@@ -1079,7 +1080,7 @@ the instance, session and native planner request key. Raw identifiers
 stay local. Different observations retain separate immutable identities
 and times of first registration.
 
-Layout 32 indexes observations by Run, keeps the native request bounds
+Layout 33 indexes observations by Run, keeps the native request bounds
 before deduction, and resolves supplements only for reporting. For each
 field, take the one disclosed value if all witnesses agree. Omission
 provides no value. Explicit zero participates. Conflicting values withdraw
@@ -1094,6 +1095,29 @@ through the embedded registry. A different selection and report for one
 request count as a routing difference. Multiple canonical IDs in a single
 layer of that request mean conflict. Neither condition changes another
 request's attribution or its token count.
+
+#### Direct Codex process observations
+
+For [verified processes](sources/codex_cli_jsonl.md#verified-processes),
+a `codex_meter` fact binds a direct CLI Run to a provider instance,
+root thread, primary format and process. The two source anchors
+reserve the thread against legacy and T3 overlap. A third anchor
+identifies the metering scope across worktrees, business repositories
+and Runs. It fixes the primary channel. A verified distinct instance
+gets a distinct scope even when thread and response text coincide.
+Launch ownership, execution IDs, native ordinals, response references,
+the zero origin and each successor are exclusive claims. All cross-file
+checks run under the writer lock and again in offline validation.
+
+The append-only log separates exec turns, origin evidence, native
+intervals and whole-Run inventories. Only normalized counters and
+opaque references cross the evidence boundary. Layout 33 rebuilds
+derived request rows in causal order. An endpoint from another business
+repository enters only as context. Process chains are acyclic. Missing
+or regressing fields cannot carry an endpoint forward. Adding a native
+interval changes the workload projection independently of the raw CLI
+endpoint. A late inventory affects request coverage alone. A CLI
+aggregate has no model request identity in reports.
 
 ### 6.2 Source Anchor and Record Identity
 

@@ -526,8 +526,8 @@ pub struct RootRuntime {
     pub runtime_version: Option<String>,
 }
 
-/// Immutable facts that do not contribute usage. The variant fixes the
-/// subject and evidence basis so neither is free text.
+/// Immutable execution observations. A meter contributes only through its
+/// reconciled projection. The variant fixes the subject and evidence basis.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionFact {
@@ -540,6 +540,8 @@ pub enum ExecutionFact {
     OpenaiResponse(crate::observations::Response),
     /// A complete upstream enumeration for one closed Run.
     RunInventory(Box<crate::observations::Inventory>),
+    /// A generation-bound direct Codex exec or its matched native interval.
+    CodexMeter(Box<crate::codex_meter::Fact>),
 }
 
 impl ExecutionFact {

@@ -5,6 +5,8 @@ use std::{fs, process::Output};
 
 #[path = "hosted_evidence.rs"]
 mod evidence;
+#[path = "codex_meter.rs"]
+mod meter;
 
 const T3: &str = "t3tools/t3code/desktop";
 const CX: &str = "openai/codex";

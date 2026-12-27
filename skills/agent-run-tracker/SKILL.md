@@ -186,6 +186,11 @@ independently of the entry surface and model. For T3 Code Desktop check
 same combination with `ingest capabilities`. A release that lacks the
 surface cannot record that Run. Never substitute a direct entry point.
 
+For a direct Codex CLI Run, use [verified process metering](references/sources/codex_cli_jsonl.md#verified-process-metering)
+only if `process_meter` is advertised, the pin supports the facts and
+independent launch evidence is available. Keep one primary source per
+thread. A turn count cannot stand in for a request count.
+
 Respect `inspect_only`. For T3, preview an authorized explicit native
 file and range with the same host and engine. When the source advertises
 `guarded_import`, follow the [hosted procedure](references/ingestion.md#hosted-t3-requests).

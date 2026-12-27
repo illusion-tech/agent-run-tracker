@@ -1,5 +1,6 @@
 //! Explicit, local T3 launch observations. No directory probing, host database
 //! access, host-provided usage, automatic trust or inferred delegation.
+pub(super) mod meter;
 mod supplement;
 
 use std::borrow::Cow;
@@ -198,6 +199,30 @@ impl Guard {
     /// goes into the public evidence. The reader still sees the whole file to
     /// join late results and reject contradictions beyond the selected end.
     fn native(&self) -> Option<NativeSelection> {
+        let launch = &self.launch;
+        Self::window(
+            &self.snapshot,
+            &launch.session_id,
+            launch.thread_id.as_ref(),
+            launch
+                .native_delegation
+                .as_ref()
+                .map(|d| &d.parent_thread_id),
+            launch.from,
+            launch.to,
+            launch.requests.len(),
+        )
+    }
+
+    fn window(
+        snapshot: &str,
+        session_id: &String,
+        thread_id: Option<&String>,
+        parent: Option<&String>,
+        from: u64,
+        to: u64,
+        count: usize,
+    ) -> Option<NativeSelection> {
         #[derive(Deserialize)]
         struct Line<'a> {
             #[serde(rename = "type")]
@@ -234,21 +259,19 @@ impl Guard {
             parent_thread_id: Option<String>,
             response_id: String,
         }
-        let l = &self.launch;
         let mut digest = Sha256::new();
         let mut responses = BTreeMap::new();
         let mut meta = false;
         let mut version = None;
-        let parent = l.native_delegation.as_ref().map(|d| &d.parent_thread_id);
         let mut last = None;
         let mut selected = 0;
-        for raw in self.snapshot.lines() {
+        for raw in snapshot.lines() {
             let text = raw.trim_start_matches('\u{feff}').trim();
             if text.is_empty() {
                 continue;
             }
             let line: Line = serde_json::from_str(text).ok()?;
-            let position = if l.thread_id.is_some() {
+            let position = if thread_id.is_some() {
                 // Even beyond the selected end, a rollback changes the
                 // meaning of positions in this previously observed history.
                 if line.missing_initial_baseline
@@ -269,27 +292,27 @@ impl Guard {
                 return None;
             }
             last = Some(position);
-            if position > l.to {
+            if position > to {
                 // A second launch or history change is not an unrelated tail.
-                if l.thread_id.is_some() && line.kind == "session_meta" {
+                if thread_id.is_some() && line.kind == "session_meta" {
                     return None;
                 }
                 continue;
             }
             digest.update(raw.as_bytes());
             digest.update(b"\n");
-            if let Some(thread) = l.thread_id.as_ref() {
+            if let Some(thread) = thread_id {
                 match line.kind.as_str() {
                     "session_meta" => {
                         let m: Meta = serde_json::from_str(line.payload?.get()).ok()?;
                         if meta
                             || m.id != *thread
-                            || m.session_id.as_ref().unwrap_or(&m.id) != &l.session_id
+                            || m.session_id.as_ref().unwrap_or(&m.id) != session_id
                             || m.parent_thread_id.as_ref() != parent
                             || m.missing_initial_baseline
                             || m.history_base.is_some()
                             || m.forked_from_id.is_some()
-                            || (thread != &l.session_id && parent.is_none())
+                            || (thread != session_id && parent.is_none())
                         {
                             return None;
                         }
@@ -301,10 +324,10 @@ impl Guard {
                             .map(str::to_owned);
                         meta = true;
                     }
-                    "token_usage_record" if position >= l.from => {
+                    "token_usage_record" if position >= from => {
                         let r: Response = serde_json::from_str(line.payload?.get()).ok()?;
                         if !meta
-                            || r.session_id != l.session_id
+                            || &r.session_id != session_id
                             || r.thread_id != *thread
                             || r.parent_thread_id
                                 .as_ref()
@@ -318,7 +341,7 @@ impl Guard {
                     }
                     _ => (),
                 }
-            } else if position >= l.from && line.kind == "PLANNER_RESPONSE" {
+            } else if position >= from && line.kind == "PLANNER_RESPONSE" {
                 // The direct adapter historically defaults a missing status
                 // to success. Do not admit that fallback as a hosted result.
                 if line.status.is_none() || line.source.as_deref().is_some_and(|s| s != "MODEL") {
@@ -327,7 +350,7 @@ impl Guard {
                 selected += 1;
             }
         }
-        if selected != l.requests.len() || last? < l.to {
+        if selected != count || last? < to {
             return None;
         }
         Some(NativeSelection {
@@ -580,6 +603,28 @@ impl Batch {
 }
 
 impl Import {
+    pub(super) fn meter(
+        &self,
+        log: &SourceLog<'_>,
+        target: &RunTarget,
+        source: &str,
+        cli: &GlobalOpts,
+    ) -> Result<(), CliError> {
+        if self.runtime.as_deref() != Some(execution::CODEX) || self.agent_ref.is_some() {
+            return Err(meter::invalid(cli));
+        }
+        let (Some(proof), Some(expected)) = (&self.evidence_file, &self.expect_selection) else {
+            return Err(meter::invalid(cli));
+        };
+        meter::Input {
+            log,
+            target,
+            proof,
+            primary: meter::primary(source, cli)?,
+        }
+        .execute(Some(expected), cli)
+    }
+
     pub(super) fn ingest(
         self,
         log: SourceLog<'_>,

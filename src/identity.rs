@@ -1009,6 +1009,9 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     if retired_source(&event.ingest_event_id).is_some() {
         return out;
     }
+    if let Some(f) = crate::codex_meter::fact(event) {
+        out.extend(f.claims());
+    }
     if let Some(response) = crate::execution::member(event).and_then(|m| m.response.as_ref()) {
         out.push(Claim::Message {
             source: CODEX_DESKTOP.to_owned(),

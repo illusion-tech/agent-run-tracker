@@ -33,7 +33,7 @@ impl TelemetryDb {
         let inventories = self.observations(run, true)?;
         let mut proof = RunProof::default();
         if inventories.is_empty() {
-            return Ok(proof);
+            return self.meter_proof(run);
         }
         let bindings = || -> rusqlite::Result<_> {
             let mut stmt = self

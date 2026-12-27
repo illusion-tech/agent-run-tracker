@@ -23,6 +23,11 @@ are described on their GitHub Release pages.
   configuration, sampling choice and the model reported by the provider.
   A conflicting receipt keeps its own record and withholds the disputed
   exact value.
+- **Codex process metering** (#188). For a verified Codex 0.179.0 CLI
+  launch, reconcile stdout and native response details under one
+  primary source. Count later turns as increments and subtract a
+  verified resume prefix once. A recovered remote compaction increases
+  measured work while preserving the CLI endpoint for the next Run.
 
 ### Upgrading
 
@@ -33,7 +38,10 @@ are described on their GitHub Release pages.
 - T3 request counts now require independent coverage. Cost estimates and
   cost-bearing model groups for bound requests use provider evidence.
   An unconfirmed model can therefore leave a cost unknown. Direct imports
-  retain their existing interpretation.
+  retain their existing interpretation unless explicitly using the new
+  [process meter](docs/cli-design.md#verified-codex-process-metering).
+  It requires compatible readers and validators and a fresh layout 33
+  projection. Overlapping unscoped measurements are refused.
 - Codex logs with both session and thread metadata now check each identity
   separately. Contradictions, a self-parent and late re-keying are rejected.
   An overlapping CLI meter blocks T3 Codex attribution in either order.

@@ -269,6 +269,12 @@ fn a_foreign_database_at_the_catalog_path_keeps_its_bytes() {
 
 #[test]
 fn a_catalog_of_an_earlier_rule_is_never_used() {
+    for previous in [10, 11] {
+        assert_catalog_rebuilt(previous);
+    }
+}
+
+fn assert_catalog_rebuilt(previous: u32) {
     // The earlier reading names another owner, and a writer indexes the
     // file as it is now.
     let (root, a) = data();
@@ -291,9 +297,9 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
         )
         .unwrap();
     assert_eq!(changed, 1);
-    // The catalog of the version before: it kept results of the earlier
-    // rule for files that did not change.
-    conn.pragma_update(None, "user_version", 10).unwrap();
+    // Keep the old stream-rule regression and cover the last catalog
+    // that could not index the two native aliases of a Codex meter.
+    conn.pragma_update(None, "user_version", previous).unwrap();
     drop(conn);
     // A reader does not use it, and a writer rebuilds it.
     assert_eq!(report(&root), expected);
@@ -310,7 +316,7 @@ fn a_catalog_of_an_earlier_rule_is_never_used() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (11, 0));
+    assert_eq!((version, earlier), (12, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }

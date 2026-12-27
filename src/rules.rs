@@ -1118,7 +1118,7 @@ impl RunChecker {
                 .extend(found.into_iter().map(|violation| (line, violation)));
             return;
         }
-        if let Some((incoming, anchor)) = crate::execution::meter_anchors(event) {
+        for (incoming, anchor) in crate::execution::meter_anchors(event) {
             let source = self
                 .anchor_sources
                 .entry(anchor.to_owned())
@@ -1235,6 +1235,10 @@ impl RunChecker {
         }
         // Validate the complete set, including held members and facts,
         // for every writer and on cold validation.
+        if let Err(code) = crate::codex_meter::check_run(&self.identities) {
+            self.violations
+                .push((0, Violation::new(code, "Codex 计量范围或进程归属冲突")));
+        }
         if (self.t3 || self.hosted_line.is_some())
             && let Err(code) = crate::execution::check_run(self.t3, &self.identities)
         {

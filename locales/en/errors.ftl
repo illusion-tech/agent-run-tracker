@@ -68,6 +68,7 @@ check-harness = Unregistered harness { $id }. Check art registry lookup --harnes
 check-runtime = Unregistered runtime { $id }. Check art registry lookup --runtime <ID>.
 host-selection-required = T3 imports require a bounded selection and matching execution evidence. Preview with ingest inspect first.
 host-proof-invalid = The Run, actor, launch or native request range could not be verified. Check the evidence and preview again.
+codex-meter-invalid = Unable to verify the Codex process, primary source or metering scope. (invalid_codex_meter)
 host-selection-stale = The selected input or execution evidence changed. Preview the same range again before importing.
 host-read-failed = Cannot read the specified native file or local execution evidence.
 invalid-runtime-version = Supply three numeric version components or omit --runtime-version.

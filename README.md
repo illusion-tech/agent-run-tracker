@@ -236,7 +236,7 @@ itself.
 | Claude Code | Session transcript | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
 | Claude Code | OpenTelemetry logs, instead of the transcript | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
 | Claude Code in the cloud, such as a Claude project thread | Session events, read in the session | [`art ingest claude-code-events`](docs/sources/claude_code_session_events.md) |
-| Codex CLI | Event log | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
+| Codex CLI | Event log or [verified process with native response detail](docs/cli-design.md#verified-codex-process-metering) | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
 | Codex Desktop | Session log | [`art ingest codex`](docs/sources/codex_desktop_jsonl.md) |
 | GitHub Copilot CLI and App | OpenTelemetry file, enabled before the session starts | [`art ingest copilot-otel`](docs/sources/copilot_otel.md) |
 | Antigravity | Local transcript | [`art ingest antigravity`](docs/sources/antigravity_transcript.md) |

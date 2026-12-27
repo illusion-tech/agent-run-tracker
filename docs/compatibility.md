@@ -34,8 +34,8 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 32. Writers refresh the derived claim catalog at
-version 11. Existing v3 events, their identities and v1 link
+projection for layout 33. Writers refresh the derived claim catalog at
+version 12. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -61,6 +61,15 @@ previously used the native label can now be unknown. Its original label
 remains in legacy cohort comparisons. Direct imports keep their prior
 pricing rules. The documented [independent evidence procedure](cli-design.md#independent-request-evidence)
 requires a compatible writer, reader and validator.
+
+The optional [Codex process meter](cli-design.md#verified-codex-process-metering)
+also uses v3 `execution_evidence`. Upgrade all readers and validators
+before enabling it. Existing direct imports and historical snapshots
+retain their original semantics. New process facts require a dedicated
+direct CLI Run. An unscoped historical record cannot prove the instance,
+launch or continuity of a new meter. Overlap with an already reserved
+anchor is rejected in either order. Do not backfill an old Run by
+guessing those values. Earlier releases cannot reconstruct this projection.
 
 ## Harness formats are read at their named generations
 

@@ -86,6 +86,7 @@ pub struct RequestCoverage {
 /// remain opaque references and cannot equal a native record key.
 #[derive(Debug, Default)]
 pub(crate) struct RunProof {
+    pub requires_manifest: bool,
     pub manifests: Vec<BTreeSet<String>>,
 }
 
