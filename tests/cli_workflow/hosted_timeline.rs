@@ -202,6 +202,12 @@ fn observed(w: &Workspace, runs: &[String], requests: usize, input: u64, output:
     );
     assert!(task["request_coverage"]["exact_request_count"].is_null());
     assert!(task["total_tokens"].is_null(), "{task}");
+    assert!(task["member_work"]["total_tokens"].is_null());
+    assert!(task["member_work"]["assigned"]["tokens"].is_null());
+    assert_eq!(
+        task["member_work"]["assigned"]["observed_tokens"],
+        input + output
+    );
     assert_eq!(task["observed_input_tokens"], input, "{task}");
     assert_eq!(task["observed_output_tokens"], output, "{task}");
     success(command(

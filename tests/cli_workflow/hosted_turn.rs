@@ -186,6 +186,8 @@ fn active_prefix_stays_fixed_while_growing_and_closed_turn_adds_the_tail_once() 
     success(read(&w, &id, &active, key, &[]));
     let partial = task(&w);
     assert!(partial["total_tokens"].is_null());
+    assert!(partial["member_work"]["total_tokens"].is_null());
+    assert_eq!(partial["member_work"]["assigned"]["observed_tokens"], 400);
     assert_eq!(partial["observed_input_tokens"], 300);
     assert_eq!(partial["observed_output_tokens"], 100);
     let report = success(command(
@@ -238,6 +240,16 @@ fn a_missing_compaction_is_a_gap_beside_the_turn_not_an_extra_request() {
     let report = task(&w);
     assert_eq!(report["request_coverage"]["observed_request_count"], 1);
     assert!(report["total_tokens"].is_null());
+    assert!(report["member_work"]["total_tokens"].is_null());
+    let comparison = super::work::declared(
+        &w,
+        json!([{"role":"implementation","runtime_id":CX,"harness":T3}]),
+    );
+    for row in [&comparison["groups"][0], &comparison["all"]] {
+        assert!(row["member_work"]["total_tokens"].is_null());
+        assert_eq!(row["per_accepted"]["lower_bound"], true, "{row}");
+        assert_eq!(row["per_accepted"]["numerator"], 400);
+    }
     assert_eq!(report["observed_input_tokens"], 300);
     assert_eq!(report["observed_output_tokens"], 100);
     assert!(

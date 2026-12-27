@@ -328,7 +328,7 @@ impl TelemetryDb {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT t.owner FROM member_tasks t JOIN run_coverage r ON t.owner=r.run_id
+                "SELECT t.owner, r.harness_id, r.gap_reason, r.coverage_reason FROM member_tasks t JOIN run_coverage r ON t.owner=r.run_id
              WHERE t.task_id=?1 AND (?2 IS NULL OR t.owner=?2)
              AND (NOT ?3 OR r.status IN ('failed','cancelled','aborted'))
              AND (NOT ?4 OR r.coverage IS NULL OR r.coverage!='complete')",
@@ -336,6 +336,7 @@ impl TelemetryDb {
             .map_err(sql)?;
         let mut repo = None;
         let mut missing = false;
+        let mut usage_gap = false;
         for task in tasks {
             let item = crate::work_item::parse_work_item(task)?;
             if repo
@@ -353,12 +354,23 @@ impl TelemetryDb {
                         filter.failed_or_cancelled,
                         filter.incomplete
                     ],
-                    |row| row.get::<_, String>(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            super::measurements::report_missing_usage(
+                                &row.get::<_, String>(1)?,
+                                row.get::<_, Option<String>>(2)?.as_deref(),
+                                row.get::<_, Option<String>>(3)?.as_deref(),
+                            ),
+                        ))
+                    },
                 )
                 .map_err(sql)?;
             let mut found = false;
             for id in ids {
-                owners.insert(id.map_err(sql)?);
+                let (owner, gap) = id.map_err(sql)?;
+                usage_gap |= gap;
+                owners.insert(owner);
                 found = true;
             }
             missing |= !found;
@@ -561,6 +573,12 @@ impl TelemetryDb {
         out.gaps.results = out.analysis.gaps.clone();
         out.tasks = selected.into_iter().collect();
         out.assigned = assigned.finish();
+        if usage_gap
+            && let Some(n) = out.assigned.tokens.take()
+            && out.assigned.requests > 0
+        {
+            out.assigned.observed_tokens = Some(n);
+        }
         out.boundary = boundary.finish();
         let coverage = observed.for_runs(&proofs);
         out.observed_request_count = coverage.observed_request_count;
