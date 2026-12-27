@@ -545,6 +545,7 @@ fn missing_run_metadata_never_becomes_an_exact_total() {
     let targets = [run];
     let dry = success(ingest(&w, &targets, &p, &FILES[..1], None));
     assert_eq!(dry["turns"][3]["coverage"], "missing");
+    assert!(dry["turns"][3]["run_id"].is_null());
     success(ingest(
         &w,
         &targets,
@@ -692,4 +693,33 @@ fn a_restart_on_the_same_codex_instance_requires_a_distinct_run() {
     success(command(&w, &["validate"]));
     let report = success(command(&w, &["report", "task", &work_item("one")]));
     assert_eq!(report["request_coverage"]["observed_request_count"], 2);
+}
+
+#[test]
+fn only_a_terminal_claude_tail_is_settled_by_a_closed_host() {
+    let (w, runs, mut p) = fixture("timeline-tail");
+    let path = w.tree.join(FILES[1]);
+    let mut last: Value =
+        serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap()).unwrap();
+    last["message"]["stop_reason"] = json!("end_turn");
+    fs::write(&path, format!("{last}\n")).unwrap();
+    let closed = success(ingest(&w, &runs, &p, &FILES, None));
+    assert_eq!(closed["turns"][1]["requests"], 1);
+    assert_eq!(closed["turns"][1]["pending_requests"], 0);
+    p["recentRuns"][1]["status"] = json!("running");
+    p["thread"]["activeRunId"] = json!(host(2));
+    let live = success(ingest(&w, &runs, &p, &FILES, None));
+    assert_eq!(live["turns"][1]["pending_requests"], 1);
+    assert_eq!(live["turns"][1]["requests"], 0);
+    p["recentRuns"][1]["status"] = json!("interrupted");
+    p["thread"]["activeRunId"] = Value::Null;
+    last["message"]["stop_reason"] = Value::Null;
+    fs::write(&path, format!("{last}\n")).unwrap();
+    let open = success(ingest(&w, &runs, &p, &FILES, None));
+    assert_eq!(open["turns"][1]["pending_requests"], 1);
+    assert!(open["turns"][1]["observed_usage"].is_null());
+    reject(
+        ingest(&w, &runs, &p, &FILES, closed["selection"].as_str()),
+        "stale_selection",
+    );
 }
