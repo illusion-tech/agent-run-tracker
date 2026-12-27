@@ -313,7 +313,7 @@ impl TelemetryDb {
             }
             if l.kind == Kind::Repair
                 && matches!(l.scope, Scope::Run {})
-                && evidence.issue(l).is_none()
+                && matches!(evidence.issue(l), None | Some("shared_run"))
             {
                 out.repair_runs.insert(l.run.clone());
             }

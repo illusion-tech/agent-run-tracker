@@ -228,6 +228,9 @@ impl Text {
             };
             self.row("Output gaps", line);
         }
+        if g.missing_t3_turn {
+            self.row("Member gaps", "missing_t3_turn".to_owned());
+        }
         if g.unallocated_members + g.unresolved_agents + g.unmeasured_records == 0 {
             return;
         }

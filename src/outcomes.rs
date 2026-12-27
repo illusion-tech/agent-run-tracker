@@ -391,6 +391,9 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
     let mut scopes = HashMap::new();
     let mut launches = HashMap::new();
     let mut roots = HashMap::new();
+    // A Run has a single root binding. Guarded imports without a T3
+    // launch receipt still constrain every witnessed native prefix.
+    let mut root_positions = std::collections::BTreeMap::new();
     let mut turns = HashMap::new();
     let mut host_runs = HashMap::new();
     let mut windows = std::collections::BTreeMap::new();
@@ -413,6 +416,9 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                     } = &key
                 {
                     roots.insert(m.subject(), *n);
+                    if root_positions.insert(*n, m.subject()).is_some() {
+                        return Err("invalid_codex_turn");
+                    }
                 }
                 let log = m.history.as_ref().map(|h| &h.log);
                 launches.insert(
@@ -454,7 +460,12 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                 members,
             } => {
                 let mut cursor = *first;
-                if members.first() != Some(subject)
+                if first >= last
+                    || members.first() != Some(subject)
+                    || root_positions
+                        .range((*first + 1)..=*last)
+                        .map(|(_, id)| id)
+                        .ne(members.iter())
                     || !members.iter().all(|id| {
                         let Some(&n) = roots.get(id) else {
                             return false;

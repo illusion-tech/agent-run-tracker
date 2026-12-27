@@ -745,6 +745,16 @@ fn corrected_contributors_preserve_launch_holes_and_unfinished_runs() {
             assert_eq!(c["all"]["per_accepted"]["numerator"], 800);
             assert!(r["member_work"]["total_tokens"].is_null(), "{r}");
             assert!(r.to_string().contains("missing_t3_turn"));
+            for name in ["doctor", "summary"] {
+                let global = success(command(&w, &["report", name]));
+                assert!(
+                    global["request_coverage"]["exact_request_count"].is_null()
+                        && global["request_coverage"]["gaps"]
+                            .to_string()
+                            .contains("missing_t3_turn"),
+                    "{global}"
+                );
+            }
             single_launch(&w, "one", 2, false);
             rebuild(&w);
             assert_eq!(task(&w)["member_work"]["total_tokens"], 1200);
@@ -766,4 +776,160 @@ fn a_missing_launch_keeps_success_sample_only_until_another_task_explains_it() {
     let r = task(&w);
     assert_eq!(r["request_coverage"]["exact_request_count"], 2, "{r}");
     assert_eq!(r["total_tokens"], 800);
+}
+
+#[test]
+fn a_guarded_snapshot_cannot_add_an_unlisted_root_to_a_closed_turn() {
+    for reverse in [false, true] {
+        let (w, run) = started("closed-across-versions");
+        let mut alt = rows();
+        alt[6] = usage(6, TURN, "private-replacement");
+        alt[7] = message(7, ITEM);
+        let mut launch = super::super::cx(&run);
+        launch["from"] = json!(4);
+        launch["to"] = json!(8);
+        launch["requests"] = json!([
+            {"position":5,"response_id":"private-first"},
+            {"position":6,"response_id":"private-replacement"}]);
+        let done = proof(&run, true);
+        let call = |guarded, sel: Option<&str>| {
+            if guarded {
+                source(&w, &alt);
+                fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+                let mut args = vec!["ingest"];
+                if sel.is_none() {
+                    args.push("inspect");
+                }
+                args.extend([
+                    "codex",
+                    "--file",
+                    "cx.jsonl",
+                    "--evidence-file",
+                    "cx.json",
+                    "--from-ordinal",
+                    "4",
+                    "--to-ordinal",
+                    "8",
+                    "--run",
+                    &run,
+                    "--year-month",
+                    MONTH,
+                    "--runtime",
+                    CX,
+                ]);
+                if let Some(token) = sel {
+                    args.extend(["--expect-selection", token]);
+                } else {
+                    args.extend(["--harness", T3]);
+                }
+                command(&w, &args)
+            } else {
+                source(&w, &rows());
+                read(&w, &run, &done, sel, &[])
+            }
+        };
+        let first = success(call(reverse, None));
+        success(call(reverse, first["selection"].as_str()));
+        reject(call(!reverse, None), "invalid_codex_turn");
+        close(&w);
+        rebuild(&w);
+        assert_eq!(task(&w)["total_tokens"], 800);
+    }
+}
+
+#[test]
+fn a_receipt_preview_tracks_the_other_runs_in_the_same_thread() {
+    let w = Workspace::new("cross-run-preview");
+    w.declare(&w.tree);
+    let run = single_launch(&w, "one", 1, false);
+    let mut fact = receipt(json!({"object":"response","id":"private-first","status":"completed"}));
+    for key in ["thread_id", "session_id"] {
+        fact[key] = json!("private-session-1");
+    }
+    let inspect = |sel: Option<&str>| evidence(&w, &run, &fact, sel);
+    let old = success(inspect(None));
+    assert_eq!(
+        old["projected_run"]["request_coverage"]["exact_request_count"],
+        1
+    );
+    single_launch(&w, "one", 3, false);
+    let now = success(inspect(None));
+    assert_ne!(old["selection"], now["selection"]);
+    assert!(
+        now["projected_run"]["request_coverage"]
+            .to_string()
+            .contains("missing_t3_turn")
+    );
+    assert!(now["projected_run"]["request_coverage"]["exact_request_count"].is_null());
+    reject(inspect(old["selection"].as_str()), "stale_selection");
+    assert_eq!(
+        success(inspect(now["selection"].as_str()))["projected_run"],
+        now["projected_run"]
+    );
+    single_launch(&w, "two", 2, false);
+    assert_eq!(
+        success(inspect(None))["projected_run"]["request_coverage"]["exact_request_count"],
+        1
+    );
+}
+
+#[test]
+fn member_coverage_uses_effective_recipients_in_both_directions() {
+    let w = Workspace::new("explicit-member-span");
+    w.declare(&w.tree);
+    let first = single_launch(&w, "one", 1, false);
+    let middle = single_launch(&w, "two", 2, false);
+    single_launch(&w, "one", 3, false);
+    let window = json!({"schema_version":5,"run_id":first,
+        "thread":{"threadId":ROOT,"activeRunId":null,"runCount":3},
+        "fromOrdinal":1,"toOrdinal":3,"recentRuns":[],"items":[]});
+    let preview = success(super::super::timeline::ingest(
+        &w,
+        std::slice::from_ref(&first),
+        &window,
+        &[],
+        None,
+    ));
+    success(super::super::timeline::ingest(
+        &w,
+        std::slice::from_ref(&first),
+        &window,
+        &[],
+        preview["selection"].as_str(),
+    ));
+    for (i, (old, new)) in [("two", "one"), ("one", "two"), ("two", "one")]
+        .into_iter()
+        .enumerate()
+    {
+        let before = members::report(&w, old);
+        let row = before["member_work"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["storing_run"] == middle)
+            .unwrap();
+        let edit = members::edit(
+            row,
+            "tasks",
+            json!({"axis":"tasks","tasks":[work_item(new)],"shared":false}),
+        );
+        members::write(
+            &w,
+            &middle,
+            &members::change(&format!("move-{i}"), "correct", vec![edit]),
+        );
+        rebuild(&w);
+        let result = members::report(&w, "one");
+        let m = &result["member_work"];
+        if new == "one" {
+            assert_eq!(m["total_tokens"], 1200, "{m}");
+            assert_eq!(m["exact_request_count"], 3);
+        } else {
+            assert!(
+                m["total_tokens"].is_null() && m["exact_request_count"].is_null(),
+                "{m}"
+            );
+            assert_eq!(m["gaps"]["missing_t3_turn"], true);
+        }
+    }
 }

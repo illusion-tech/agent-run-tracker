@@ -641,14 +641,26 @@ impl Checked {
         if let Some(projection) = &self.member_impact {
             return Some(projection.clone());
         }
-        let mut db =
-            TelemetryDb::preview_in(&agent_run_tracker::layout::repos_dir(&target.root)).ok()?;
-        db.ingest_events(&self.events).ok()?;
-        let report = db.doctor_report().ok()?;
-        let models = report.model_evidence;
+        let repos = agent_run_tracker::layout::repos_dir(&target.root);
+        let mut db = TelemetryDb::preview_in(&repos).ok()?;
+        let (coverage, models) = if self
+            .events
+            .iter()
+            .any(|e| matches!(outcomes::fact(e), Some(Fact::T3Run(_))))
+        {
+            // Other files can add or settle an ordinal gap. Reuse the
+            // repository projection but keep the receipt scoped to this Run.
+            db.load_repo_dir(&repos.join(&target.repo)).ok()?;
+            db.ingest_events(&self.batch).ok()?;
+            db.run_evidence(&target.id).ok()?
+        } else {
+            db.ingest_events(&self.events).ok()?;
+            let report = db.doctor_report().ok()?;
+            (report.request_coverage, report.model_evidence)
+        };
         Some(json!({
-            "outcomes": db.run_outcomes(&self.batch.first()?.run_id,report.request_coverage.request_count_known).ok()?,
-            "request_coverage": report.request_coverage,
+            "outcomes": db.run_outcomes(&target.id,coverage.request_count_known).ok()?,
+            "request_coverage": coverage,
             "bound_requests": models.bound_requests,
             "routing_differences": models.routing_differences,
             "provider_conflicts": models.provider_reported.get("conflicting").map_or(0, |v| v.requests),
@@ -722,8 +734,8 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Result<Checked, Reason> {
         } else {
             state.push(line);
         }
-        // Receipt impact concerns the storing Run only. Its model and
-        // request coverage do not depend on assignments in other Runs.
+        // Standalone previews need only the storing Run. Timelines reload
+        // the dataset when computing coverage and the selection token.
         if attribution::change(&old).is_none() && agent_run_tracker::work::fact(&old).is_none() {
             events.push(old);
         }

@@ -17,6 +17,23 @@ pub struct Binding {
     pub send: Option<PublicAnchor>,
 }
 
+/// The tool key deliberately excludes the planner step. Otherwise a
+/// moved call could be charged twice when the response ID disappears.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub subject: PublicAnchor,
+    pub interval: Option<PublicAnchor>,
+    pub tools: Vec<PublicAnchor>,
+}
+
+pub(crate) fn origin(event: &EventEnvelope) -> Option<&Origin> {
+    match host_fact(event)? {
+        ExecutionFact::PlannerOrigin(o) => Some(o),
+        _ => None,
+    }
+}
+
 pub fn response(instance: &str, id: &str) -> PublicAnchor {
     let key = serde_json::to_string(&(instance, id)).expect("two strings");
     PublicAnchor::derive("art-gemini-response-v1", &key)
@@ -43,6 +60,42 @@ pub(super) fn check_bindings(
         {
             for subject in &run.subjects {
                 launches.insert(subject, &run.host_run);
+            }
+        }
+    }
+    let mut tools = HashMap::new();
+    let mut intervals = HashMap::new();
+    let mut segments = HashMap::new();
+    let mut owners = HashMap::new();
+    for o in records.values().filter_map(origin) {
+        if !subjects
+            .get(&o.subject)
+            .is_some_and(|m| m.runtime_id == crate::execution::ANTIGRAVITY_RUNTIME)
+        {
+            return Err("missing_hosted_member");
+        }
+        for tool in &o.tools {
+            if tools
+                .insert(tool, &o.subject)
+                .is_some_and(|id| id != &o.subject)
+            {
+                return Err("conflicting_response_binding");
+            }
+        }
+        if let Some(interval) = &o.interval {
+            if intervals
+                .insert(&o.subject, interval)
+                .is_some_and(|old| old != interval)
+            {
+                return Err("conflicting_response_binding");
+            }
+            if let Some(&host) = launches.get(&o.subject)
+                && (segments
+                    .insert(host, interval)
+                    .is_some_and(|old| old != interval)
+                    || owners.insert(interval, host).is_some_and(|old| old != host))
+            {
+                return Err("invalid_t3_timeline");
             }
         }
     }

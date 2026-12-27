@@ -195,7 +195,9 @@ fn explicit_empty_inventory_is_distinct_from_unobserved_and_late_work_reopens_it
     close(&w);
     let empty = inventory(&w, &run, vec![]);
     assert!(task(&w)["request_coverage"]["exact_request_count"].is_null());
+    assert!(task(&w)["member_work"]["total_tokens"].is_null());
     append(&w, &run, &empty);
+    assert_eq!(task(&w)["member_work"]["total_tokens"], 0);
     assert_eq!(task(&w)["request_coverage"]["exact_request_count"], 0);
     assert_eq!(task(&w)["request_count_known"], true);
     assert_eq!(task(&w)["request_latency_known"], false);

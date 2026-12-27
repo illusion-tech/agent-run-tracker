@@ -240,8 +240,74 @@ pub(super) struct Guard {
     proof_digest: String,
     pub snapshot: String,
     planners: BTreeMap<u64, planner::Planner>,
+    origins: BTreeMap<u64, PlannerOrigin>,
     planner_digest: Option<String>,
     acp_send: Option<PublicAnchor>,
+}
+
+#[derive(Default)]
+struct PlannerOrigin {
+    interval: Option<PublicAnchor>,
+    tools: Vec<PublicAnchor>,
+}
+
+// Read only the native identity fields before the guarded adapter
+// removes mutable tool payloads. Both ledger entry points use this join.
+fn planner_origins(raw: &str, launch: &Launch) -> Result<BTreeMap<u64, PlannerOrigin>, Reason> {
+    #[derive(Deserialize)]
+    struct Call {
+        #[serde(alias = "call_id")]
+        id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Step {
+        step_index: u64,
+        #[serde(rename = "type")]
+        kind: String,
+        tool_calls: Option<Vec<Call>>,
+    }
+    let scoped = |kind, key: &str| {
+        PublicAnchor::derive(
+            kind,
+            &serde_json::to_string(&(&launch.instance_id, &launch.session_id, key))
+                .expect("three strings"),
+        )
+    };
+    let mut interval = None;
+    let mut origins = BTreeMap::new();
+    for line in raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
+        let step: Step = serde_json::from_str(line).map_err(|_| Reason::Native)?;
+        if step.kind == "USER_INPUT" {
+            interval = Some(scoped("art-ag-interval-v1", &step.step_index.to_string()));
+        } else if step.kind == "PLANNER_RESPONSE"
+            && (launch.from..=launch.to).contains(&step.step_index)
+        {
+            let mut tools: Vec<_> = step
+                .tool_calls
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.id)
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| scoped("art-ag-tool-v1", &id))
+                .collect();
+            tools.sort_unstable();
+            tools.dedup();
+            if interval.is_some() || !tools.is_empty() {
+                origins.insert(
+                    step.step_index,
+                    PlannerOrigin {
+                        interval: interval.clone(),
+                        tools,
+                    },
+                );
+            }
+        }
+    }
+    Ok(origins)
 }
 
 impl Guard {
@@ -406,6 +472,7 @@ impl Guard {
             proof_digest: crate::content_digest(&proof),
             snapshot: String::new(),
             planners: BTreeMap::new(),
+            origins: BTreeMap::new(),
             planner_digest: None,
             acp_send: None,
         };
@@ -435,6 +502,9 @@ impl Guard {
 
     fn refresh(&mut self, raw: String, finalize: bool, cli: &GlobalOpts) -> Result<(), CliError> {
         let l = &self.launch;
+        if l.runtime_id == execution::ANTIGRAVITY_RUNTIME {
+            self.origins = planner_origins(&raw, l).map_err(|r| r.error(cli))?;
+        }
         if let Some(activity) = &self.activity {
             // A second occurrence of the chosen item, even in the tail,
             // invalidates the join. Resolve again under the Run lock.
@@ -888,6 +958,13 @@ impl Guard {
                 witness.usage_revision.as_ref(),
             )
             .map_err(|r| r.error(cli))?;
+            let origin = self.origins.get(&witness.position).map(|o| {
+                ExecutionFact::PlannerOrigin(Box::new(observations::planner::Origin {
+                    subject: member.subject(),
+                    interval: o.interval.clone(),
+                    tools: o.tools.clone(),
+                }))
+            });
             let binding = if member.runtime_id == execution::ANTIGRAVITY_RUNTIME {
                 selection.responses.get(&witness.position).map(|id| {
                     ExecutionFact::PlannerBinding(Box::new(observations::planner::Binding {
@@ -931,6 +1008,7 @@ impl Guard {
             for observation in std::iter::once(ExecutionFact::HostedMember(Box::new(member)))
                 .chain(sampling)
                 .chain(binding)
+                .chain(origin)
                 .chain(usage)
                 .chain(
                     outcomes
@@ -1001,7 +1079,36 @@ impl Guard {
                 checker.push(0, event);
             }
         }
-        let observed_usage =
+        // Re-evaluate any active transfers when a late call position
+        // arrives. Preserve the registered order of attribution changes.
+        if facts.iter().any(|e| {
+            matches!(
+                agent_run_tracker::outcomes::fact(e),
+                Some(agent_run_tracker::outcomes::Fact::CodexToolPosition { .. })
+            )
+        }) && known
+            .values()
+            .any(|e| agent_run_tracker::attribution::change(e).is_some())
+        {
+            let history = held
+                .lines()
+                .filter(|s| !s.trim().is_empty())
+                .map(serde_json::from_str::<EventEnvelope>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| Reason::Held.error(cli))?;
+            agent_run_tracker::attribution::preflight_append(
+                &target.root,
+                &target.repo,
+                &target.id,
+                &history,
+                records
+                    .iter()
+                    .chain(&facts)
+                    .filter(|e| !known.contains_key(&e.ingest_event_id)),
+            )
+            .map_err(|e| Reason::Rule(e).error(cli))?;
+        }
+        let (observed_usage, complete_usage) =
             turn::observed(records, &facts, known.values()).map_err(|r| r.error(cli))?;
         let payloads: Vec<_> = facts.iter().map(|f| &f.payload).collect();
         let bytes = serde_json::to_vec(&(
@@ -1013,6 +1120,7 @@ impl Guard {
             log.selection,
             &self.proof_digest,
             &observed_usage,
+            complete_usage,
             self.planner_digest.as_ref().unwrap_or(&selection.prefix),
             &payloads,
         ))
@@ -1021,6 +1129,7 @@ impl Guard {
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             members: records.len(),
             observed_usage,
+            complete_usage,
             turn: self.activity.as_ref().map(|a| {
                 let mut summary=json!({
                     "from": l.from, "to": l.to, "active_prefix": a.running()
@@ -1056,6 +1165,7 @@ struct NativeSelection {
 pub(super) struct Batch {
     pub selection: String,
     members: usize,
+    pub complete_usage: bool,
     observed_usage: agent_run_tracker::schema::NormalizedUsage,
     turn: Option<Value>,
     native_tools: Option<Value>,

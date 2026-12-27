@@ -203,6 +203,35 @@ pub(super) fn select(
     Ok((session, selected))
 }
 
+/// A separately witnessed range need not have any known tools. When
+/// a tool is visible in both sources, however, its slot must agree.
+pub(super) fn explicit(
+    raw: &str,
+    items: &[&Item],
+    instance: &str,
+    steps: &[super::Step],
+) -> Result<(String, Steps), Reason> {
+    let session = session(items, instance)?;
+    match select(raw, items, instance) {
+        Ok((_, matched))
+            if matched
+                .iter()
+                .any(|(n, _)| !steps.iter().any(|s| s.position == *n)) =>
+        {
+            return Err(Reason::Planner);
+        }
+        Ok(_) | Err(Reason::Activity) => (),
+        Err(err) => return Err(err),
+    }
+    Ok((
+        session,
+        steps
+            .iter()
+            .map(|s| (s.position, s.created_at_ms))
+            .collect(),
+    ))
+}
+
 /// Use the message step only to locate a user interval. The independent
 /// server receipt for each response must belong to the same send, in
 /// native order. Extra server calls (e.g. background work) have no charge.

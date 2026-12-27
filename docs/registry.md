@@ -32,6 +32,7 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `harness_id` of a Run's `run_started` record | Declared at `run start` | `art validate` fails a Run that names an unregistered harness (`unregistered_harness`). |
 | `art run start --runtime` and `root_runtime_declared` | Declared for the root agent | Both start and validation require an exact runtime ID. |
 | `t3_run` | A launch in an explicit T3 task interval | Each measured launch must agree with its Run's root engine and provider instance. Leave missing measurements unknown. |
+| `planner_origin` | Opaque Antigravity tool and user-input references | One tool identifies one native step. An input interval cannot identify different launches across imports. |
 | `planner_binding` | A verified Antigravity response and optional ACP send | Bind the response to a single step in its session. A send cannot identify two launches. |
 | `hosted_member` | An independent launch or T3 activity item matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |
 | `codex_meter` | A verified direct `openai/codex/cli` process running `openai/codex` 0.179.0 | Both native formats can describe one process. Its primary source establishes neither a different entry surface nor a provider model. |

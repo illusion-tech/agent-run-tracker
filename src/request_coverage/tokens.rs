@@ -111,16 +111,30 @@ pub fn reconcile<'a>(
     // A later disagreement within a part cannot erase an already
     // complete, independent total derived from the request list.
     let mut tree = main.sum(children)?;
+    let mut main_closed = main.exact.is_some();
+    let mut children_closed = children.exact.is_some();
     for s in summaries.iter().filter(|s| s.scope == scope) {
         let target = match s.part {
-            Some(Part::Main) => &mut main,
-            Some(Part::Descendants) => &mut children,
+            Some(Part::Main) => {
+                main_closed = true;
+                &mut main
+            }
+            Some(Part::Descendants) => {
+                children_closed = true;
+                &mut children
+            }
             None => &mut tree,
         };
         target.include(Some(s.tokens), Some(s.tokens));
     }
     let work = main.sum(children)?;
     tree.include(work.lower.or(work.exact), work.exact);
+    // If both parts have complete claims, a disputed part yields
+    // incompatible tree totals even after its own exact value was lost.
+    if main_closed && children_closed && work.conflict {
+        tree.conflict = true;
+        tree.exact = None;
+    }
     let mut assigned = 0_u64;
     for (_, amount) in members.values() {
         assigned = assigned

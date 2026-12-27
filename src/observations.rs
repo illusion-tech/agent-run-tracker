@@ -131,6 +131,9 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
         ExecutionFact::MemberChange(c) => c.valid(),
         ExecutionFact::WorkResult(f) => f.valid(),
         ExecutionFact::PlannerBinding(_) => true,
+        ExecutionFact::PlannerOrigin(o) => {
+            (o.interval.is_some() || !o.tools.is_empty()) && o.tools.windows(2).all(|w| w[0] < w[1])
+        }
         ExecutionFact::PlannerUsage(u) => u.valid(),
         ExecutionFact::GeminiResponse(r) => label(&r.model),
         ExecutionFact::CodexSampling(s) => {

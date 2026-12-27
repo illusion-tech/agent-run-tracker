@@ -18,7 +18,9 @@ pub(super) fn observed<'a>(
     records: &'a [EventEnvelope],
     facts: &'a [EventEnvelope],
     held: impl Iterator<Item = &'a EventEnvelope>,
-) -> Result<NormalizedUsage, Reason> {
+) -> Result<(NormalizedUsage, bool), Reason> {
+    let mut receipts = HashMap::<_, Vec<_>>::new();
+    let mut complete = true;
     let mut subjects = HashMap::new();
     let mut updates = HashMap::<_, Vec<_>>::new();
     for event in records.iter().chain(facts) {
@@ -30,6 +32,15 @@ pub(super) fn observed<'a>(
         }
     }
     for event in held.chain(records).chain(facts) {
+        if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::OpenaiResponse(r),
+        } = &event.payload
+        {
+            receipts
+                .entry(r.subject.clone())
+                .or_default()
+                .push(usage::fields(&r.usage()));
+        }
         if let EventPayload::ExecutionEvidence {
             fact: ExecutionFact::PlannerUsage(u),
         } = &event.payload
@@ -63,7 +74,12 @@ pub(super) fn observed<'a>(
             .get(&e.ingest_event_id)
             .and_then(|s| updates.remove(s))
             .unwrap_or_default();
-        let (amount, _) = observations::planner::reconcile(amount, rows, Vec::new(), semantics);
+        let provider = subjects
+            .get(&e.ingest_event_id)
+            .and_then(|s| receipts.remove(s))
+            .unwrap_or_default();
+        let (amount, _) = observations::planner::reconcile(amount, rows, provider, semantics);
+        complete &= amount.exact[usage::INPUT].is_some() && amount.exact[usage::OUTPUT].is_some();
         for (field, n) in sum.iter_mut().zip(amount.lower) {
             if let Some(v) = n {
                 *field = Some(
@@ -75,7 +91,7 @@ pub(super) fn observed<'a>(
             }
         }
     }
-    Ok(usage::usage_of(sum))
+    Ok((usage::usage_of(sum), complete))
 }
 
 #[derive(PartialEq)]

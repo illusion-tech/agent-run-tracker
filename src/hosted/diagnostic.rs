@@ -119,6 +119,8 @@ impl Reason {
         match message.as_str() {
             "conflicting_host_claim" => Self::Claim,
             "invalid_t3_timeline" => Self::Rule("invalid_t3_timeline"),
+            "conflicting_history" => Self::Rule("conflicting_history"),
+            "cyclic_history" => Self::Rule("cyclic_history"),
             "ambiguous_usage_overlap" => Self::Overlap,
             _ => Self::Held,
         }

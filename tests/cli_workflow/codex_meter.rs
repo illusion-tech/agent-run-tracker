@@ -845,6 +845,9 @@ fn cli_only_subsets_are_not_another_request_or_more_tokens() {
             let result = amount(&w, "one", 400);
             assert_eq!(result["total_tokens"], 400);
             assert!(!result.to_string().contains("usage_field_conflict"));
+            assert_eq!(result["member_work"]["gaps"]["unmeasured_records"], 0);
+            assert_eq!(result["member_work"]["exact_request_count"], 2);
+            assert_eq!(result["member_work"]["total_tokens"], 400);
         }
     }
 }
@@ -1021,4 +1024,95 @@ fn outcome_selection_accounts_for_a_predecessor_in_another_run() {
     success(command(&w, &["sync", "rebuild"]));
     let r = task(&w, "two");
     assert!(r["total_tokens"].is_null(), "{r}");
+}
+
+#[test]
+fn meter_inventory_waits_for_the_other_launch() {
+    for primary in [CLI, NATIVE] {
+        let w = Workspace::new("meter-late-inventory");
+        let run = closed(&w, "one");
+        for (i, name) in ["private-A", "private-B"].into_iter().enumerate() {
+            if primary == CLI {
+                if i == 0 {
+                    exec(&run, name, fresh(), &[(300, 100)]).append(&w);
+                } else {
+                    exec(&run, name, resume(), &[(600, 200)]).append(&w);
+                }
+            }
+            let mut native = rollout(&w, &run, &[(300, 100, false)]);
+            native.primary = primary;
+            native.proof["launch_id"] = json!(name);
+            let key = format!("private-response-{i}");
+            native.proof["evidence"]["requests"][0]["response_id"] = json!(key);
+            native.log = native.log.replace("private-response-0", &key);
+            if i > 0 {
+                native.proof["evidence"]["to"] = json!(2);
+                native.proof["evidence"]["requests"][0]["position"] = json!(2);
+                native.log = native.log.replace(r#""ordinal":1"#, r#""ordinal":2"#);
+            }
+            if i == 0 {
+                native.proof["evidence"]["run_inventory"]["response_ids"] =
+                    json!(["private-response-0", "private-response-1"]);
+            } else {
+                native.proof["evidence"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("run_inventory");
+            }
+            native.append(&w);
+            success(command(&w, &["sync", "rebuild"]));
+            let result = amount(&w, "one", 400 * (i + 1) as u64);
+            for view in [&result, &result["member_work"]] {
+                assert_eq!(
+                    view["total_tokens"],
+                    if i == 0 { Value::Null } else { json!(800) },
+                    "{view}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conflicting_subsets_at_the_parent_ceiling_stay_unknown_after_rebuild() {
+    for reverse in [false, true] {
+        let w = Workspace::new("meter-disputed-ceiling");
+        let run = closed(&w, "one");
+        let mut cli = exec(&run, "private-A", fresh(), &[(300, 100)]);
+        let mut native = rollout(&w, &run, &[(300, 100, false)]);
+        let add = |sample: &mut Sample, cache: u64, reasoning: u64| {
+            let mut lines = sample.log.lines();
+            let head = lines.next().unwrap();
+            let mut row: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            let usage = if row["type"] == "turn.completed" {
+                &mut row["usage"]
+            } else {
+                &mut row["payload"]["usage"]
+            };
+            usage["cached_input_tokens"] = json!(cache);
+            usage["reasoning_output_tokens"] = json!(reasoning);
+            sample.log = format!("{head}\n{row}\n");
+        };
+        add(&mut cli, 90, 20);
+        add(&mut native, 300, 100);
+        if reverse {
+            cli.primary = NATIVE;
+            native.primary = NATIVE;
+        }
+        for entry in if reverse {
+            [native, cli]
+        } else {
+            [cli, native]
+        } {
+            entry.append(&w);
+        }
+        success(command(&w, &["sync", "rebuild"]));
+        let r = amount(&w, "one", 400);
+        assert_eq!(r["total_tokens"], 400);
+        assert!(r.to_string().contains("usage_field_conflict"));
+        assert!(
+            r["cache_read_input_tokens"].is_null() && r["reasoning_output_tokens"].is_null(),
+            "{r}"
+        );
+    }
 }

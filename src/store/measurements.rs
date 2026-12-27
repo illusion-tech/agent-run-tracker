@@ -80,6 +80,7 @@ impl ResumedOutput {
 
 pub(super) struct Measurement {
     pub request_id: String,
+    pub subset_only: bool,
     pub runtime_id: Option<String>,
     pub agent_ref: Option<String>,
     pub hosted_models: Option<super::evidence::Models>,
@@ -395,7 +396,8 @@ impl TelemetryDb {
             .conn
             .prepare_cached(
                 "SELECT request_id FROM requests WHERE run_id=?1
-              AND instr(',' || gap_reason || ',', ',missing_usage,') > 0",
+              AND (instr(',' || gap_reason || ',', ',missing_usage,') > 0
+                OR instr(',' || gap_reason || ',', ',missing_terminal_usage,') > 0)",
             )
             .map_err(|e| e.to_string())?;
         let pending = rows
@@ -471,7 +473,8 @@ impl TelemetryDb {
                         lo_uncached_input_tokens, cost_basis, started_at_ms,
                         recorded_at_ms, ended_at_ms, hosted.runtime_id, hosted.agent_ref,
                         hosted.subject, native_bounds, meter.entity IS NOT NULL,
-                        EXISTS (SELECT 1 FROM unpaired_codex u WHERE u.request_id=projected_requests.request_id)
+                        EXISTS (SELECT 1 FROM unpaired_codex u WHERE u.request_id=projected_requests.request_id),
+                        COALESCE(meter.subset_only,0)
                  FROM projected_requests
                  LEFT JOIN hosted_members hosted ON hosted.entity = request_id
                  LEFT JOIN codex_meter_rows meter ON meter.entity = request_id
@@ -687,6 +690,7 @@ impl TelemetryDb {
                         .map(|s| format!("{run_id}:{s}")),
                 };
                 Ok(Measurement {
+                    subset_only: row.get(38)?,
                     request_id,
                     runtime_id: if metered {
                         Some(crate::execution::CODEX.to_owned())

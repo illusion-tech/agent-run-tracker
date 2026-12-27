@@ -272,6 +272,24 @@ pub fn check_other_claims_with_desktop<'a>(
         &crate::adapters::codex::Diagnostics,
     )],
 ) -> Result<(), String> {
+    check_timeline_claims(root, run, incoming, desktop, std::iter::empty())
+}
+
+/// Include pending targets when validating the final shape of a timeline.
+/// Claims against held files remain specific to the current destination.
+///
+/// # Errors
+/// Rejects conflicts in the combined plan before the first target is written.
+pub fn check_timeline_claims<'a>(
+    root: &Path,
+    run: &str,
+    incoming: impl Iterator<Item = &'a EventEnvelope>,
+    desktop: &[(
+        crate::adapters::codex::DesktopFilter,
+        &crate::adapters::codex::Diagnostics,
+    )],
+    planned: impl Iterator<Item = &'a EventEnvelope>,
+) -> Result<(), String> {
     use crate::layout::{ReadLayout, repo_sources, repos_dir};
     let repos = repos_dir(root);
     let mut layout = ReadLayout::new(&repos);
@@ -279,6 +297,9 @@ pub fn check_other_claims_with_desktop<'a>(
     let mut claims = HashSet::new();
     let mut meters = HashMap::new();
     let mut ownership = Ownership::default();
+    for event in planned {
+        ownership.observe(event)?;
+    }
     for event in incoming {
         ownership.observe(event)?;
         claims.extend(
@@ -348,7 +369,7 @@ pub(crate) fn check_run(
     let mut delegations = HashMap::new();
     let mut responses = HashSet::new();
     let mut native_root = None;
-    let mut branches = HashMap::new();
+    let mut branches = ownership::Branches::default();
     let mut positions = HashSet::new();
     let mut subjects = HashMap::new();
     for event in records.values() {
@@ -374,12 +395,8 @@ pub(crate) fn check_run(
             return Err("invalid_t3_timeline");
         }
         if let Some(h) = &m.history {
-            let origin = (&h.predecessor, &h.boundary, h.first, anchor, &m.instance);
-            if branches
-                .insert(&h.log, origin)
-                .is_some_and(|previous| previous != origin)
-                || !positions.insert((&h.log, h.ordinal))
-            {
+            branches.observe(h, anchor, &m.instance)?;
+            if !positions.insert((&h.log, h.ordinal)) {
                 return Err("conflicting_history");
             }
         }
@@ -451,27 +468,7 @@ pub(crate) fn check_run(
     {
         return Err("conflicting_native_parent");
     }
-    let mut done = HashSet::new();
-    for log in branches.keys() {
-        let mut path = HashSet::new();
-        let mut cursor = *log;
-        while let Some((previous, _, _, thread, instance)) = branches.get(cursor) {
-            if branches
-                .get(previous)
-                .is_some_and(|(_, _, _, parent, source)| thread != parent || instance != source)
-            {
-                return Err("conflicting_history");
-            }
-            if done.contains(cursor) {
-                break;
-            }
-            if !path.insert(cursor) {
-                return Err("cyclic_history");
-            }
-            cursor = previous;
-        }
-        done.extend(path);
-    }
+    branches.check()?;
     crate::observations::check_targets(records, &subjects, root)?;
     if records.values().any(|e| {
         e.source()

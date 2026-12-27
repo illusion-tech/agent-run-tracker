@@ -94,11 +94,11 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 39. For member changes and work results,
+  Refresh the projection to layout 40. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 15. Validation and rebuild
+  The claim catalog refreshes to version 16. Validation and rebuild
   reject attempts assigned to another Run's logical tool call. Before
   sharing Codex tool positions, verify that all readers support the new
   `codex_tool_position` observation. The writer advertises
@@ -123,8 +123,23 @@ are described on their GitHub Release pages.
   clear only the gaps they resolve. Rebuild to apply these rules to
   existing reports. A self-check cannot certify independent acceptance
   even when the repair has no measured usage.
+- **Rebuilding older reports.** Disputed cache and reasoning counts can
+  become unknown even when input and output totals are exact. A closed
+  inventory with a missing request withholds an exact metered total.
+  Corrections can transfer a missing turn to its current task or clear
+  it from a previous task. An empty assignment alone no longer proves
+  zero usage. A verified repair or the same native child under a new
+  label can change an independent acceptance to a self-check.
+- **Conflicting imports.** Validation and rebuild now reject conflicting
+  CLI thread aliases, contradictory revert histories and Desktop
+  reconnect revisions owned by different Runs. Check the source copies
+  before combining them. Retain the original files for investigation.
 - **Development snapshots.** The unpublished T3 format now records
   ordered Codex turn members and verified Antigravity response bindings.
+  Upgrade readers for `planner_origin` before importing more planner
+  steps. A gap in the host sequence or an unverified middle launch can
+  hide a switch. Give the next verified segment a separate ART Run.
+  Earlier trial Runs spanning such a gap may fail validation.
   For trial data from earlier drafts without the required turn members,
   collect again from authorized inputs into a fresh trial data root.
   Rebuilding cannot reconstruct missing identities.
