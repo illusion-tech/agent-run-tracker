@@ -91,7 +91,10 @@ fn joint_return_to_the_first_engine_keeps_two_edges_and_three_distinct_requests(
         if owner == &b {
             // The review has its own output. The previous patch's immutable
             // scope cannot be reused to designate the reviewer's work.
-            reject(evidence(&w, owner, &transfer, None));
+            reject(
+                evidence(&w, owner, &transfer, None),
+                "conflicting_work_scope",
+            );
             transfer["output_id"] = json!("private-review-B");
         }
         write(&w, owner, &transfer);
@@ -301,7 +304,10 @@ fn handoff_has_two_endpoints_and_rejects_stale_previews_cycles_and_dangling_hist
         &b,
         &change("review", "bind", vec![phase(&second, "review")]),
     );
-    reject(evidence(&w, &a, &forward, dry["selection"].as_str()));
+    reject(
+        evidence(&w, &a, &forward, dry["selection"].as_str()),
+        "stale_selection",
+    );
     write(&w, &a, &forward);
     let mut cycle = proof(
         &second,
@@ -309,15 +315,15 @@ fn handoff_has_two_endpoints_and_rejects_stale_previews_cycles_and_dangling_hist
         json!({"kind":"handoff","next":endpoint(&first)}),
     );
     cycle["output_id"] = json!("private-B");
-    reject(evidence(&w, &b, &cycle, None));
+    reject(evidence(&w, &b, &cycle, None), "handoff_cycle");
     let mut same = proof(
         &first,
         "loop",
         json!({"kind":"handoff","next":endpoint(&first)}),
     );
-    reject(evidence(&w, &a, &same, None));
+    reject(evidence(&w, &a, &same, None), "invalid_handoff");
     same["claim"]["next"]["record_id"] = json!("not-a-record");
-    reject(evidence(&w, &a, &same, None));
+    reject(evidence(&w, &a, &same, None), "missing_work_endpoint");
     rebuild(&w);
     let row = &task(&w)["member_work"]["analysis"]["handoffs"][0];
     assert_eq!(row["from_run"], a);
@@ -339,25 +345,29 @@ fn result_claims_reject_bad_scope_future_time_cross_task_and_reused_proof() {
     let data = rows(&w);
     let row = &data[0];
     let fact = proof(row, "work", json!({"kind":"adoption","status":"adopted"}));
-    for (k, v) in [
-        ("dataset", json!("other")),
-        ("task_id", json!(work_item("two"))),
-        ("occurred_at_ms", json!(i64::MAX)),
-        ("records", json!([])),
-        ("records", json!([row["record_id"], row["record_id"]])),
-        ("notes", json!("private-secret")),
+    for (k, v, reason) in [
+        ("dataset", json!("other"), "evidence_dataset_mismatch"),
+        ("task_id", json!(work_item("two")), "missing_work_endpoint"),
+        ("occurred_at_ms", json!(i64::MAX), "invalid_work_scope"),
+        ("records", json!([]), "invalid_execution_evidence"),
+        (
+            "records",
+            json!([row["record_id"], row["record_id"]]),
+            "invalid_execution_evidence",
+        ),
+        ("notes", json!("private-secret"), "invalid_evidence_format"),
     ] {
         let mut invalid = fact.clone();
         invalid[k] = v;
-        reject(evidence(&w, &run, &invalid, None));
+        reject(evidence(&w, &run, &invalid, None), reason);
     }
     write(&w, &run, &fact);
     let mut changed = fact.clone();
     changed["claim"]["status"] = json!("partial");
-    reject(evidence(&w, &run, &changed, None));
+    reject(evidence(&w, &run, &changed, None), "conflicting_evidence");
     changed["evidence_id"] = json!("private-else");
     changed["records"] = json!([data[1]["record_id"]]);
-    reject(evidence(&w, &run, &changed, None));
+    reject(evidence(&w, &run, &changed, None), "conflicting_work_scope");
     let other = change(
         "move",
         "correct",
@@ -391,10 +401,13 @@ fn gemini_requires_a_separate_step_join_and_does_not_reprice_a_conflict() {
     );
     let mut invalid = gemini();
     invalid["response"]["responseId"] = json!("private-unrelated");
-    reject(evidence(&w, &run, &invalid, None));
+    reject(
+        evidence(&w, &run, &invalid, None),
+        "evidence_response_mismatch",
+    );
     invalid = gemini();
     invalid["binding"]["step_index"] = json!(33);
-    reject(evidence(&w, &run, &invalid, None));
+    reject(evidence(&w, &run, &invalid, None), "missing_hosted_member");
     append(&w, &run, &gemini());
     assert_eq!(
         view()["analysis"]["by_reported_model"]["google/gemini-4-neon"]["tokens"],
@@ -428,14 +441,14 @@ fn work_publication_requires_the_reviewers_evidence_on_the_same_baseline() {
     let (w, a, b, first, second) = handoff_pair("work-publication");
     let _remote = baseline(&w);
     write(&w, &a, &proof(&first, "decision", accept(&second)));
-    reject(command(
-        &w,
-        &["publish", "--run", &a, "--via", "push", "--dry-run"],
-    ));
+    reject_other(
+        command(&w, &["publish", "--run", &a, "--via", "push", "--dry-run"]),
+        "missing_member_endpoint",
+    );
     let args = ["publish", "--via", "push", "--task", &work_item("one")];
     let dry = success(command(&w, &[&args[..], &["--dry-run"]].concat()));
     assert_eq!(dry["member_scope"]["required_runs"], json!([b]));
-    reject(command(&w, &args));
+    reject_other(command(&w, &args), "member_scope_changed");
     let sent = success(command(
         &w,
         &[
@@ -770,7 +783,10 @@ fn one_request_cannot_combine_the_engines_and_models_of_alternative_assignments(
     let mut plan: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     plan["groups"][0]["strategy"][0]["runtime_id"] = json!("other/unregistered");
     fs::write(&path, plan.to_string()).unwrap();
-    reject(command(&w, &["report", "compare", "--cohort", "plan.json"]));
+    reject_other(
+        command(&w, &["report", "compare", "--cohort", "plan.json"]),
+        "invalid_cohort",
+    );
 }
 
 #[test]

@@ -79,7 +79,14 @@ original interpretation. An incompatible late header fails the read.
 
 The independent request counts in reports are read-time projections.
 Older records can establish observed members even when no independent
-manifest exists. Keep the exact count unknown in that case.
+manifest exists. Keep the exact count unknown in that case. For example,
+a direct log with 37 requests can still have `single_model_requests=37`,
+top-level `request_count_known=true` and compact `count=37`. The default
+task display shows 37 observed and an unknown total. Its JSON counterpart
+is `request_coverage`, where `exact_request_count` is null and the nested
+`request_count_known` is false. Task reports and `report doctor` also
+surface missing assignments and unknown agents on historical members.
+Rebuilding preserves the native readings and cannot infer these links.
 
 The development reader accepts three additional v3 `execution_evidence`
 facts for T3 Runs. They are `run_inventory`, `codex_sampling` and

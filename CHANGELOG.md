@@ -23,6 +23,11 @@ are described on their GitHub Release pages.
   configuration, sampling choice and the model reported by the provider.
   A conflicting receipt keeps its own record and withholds the disputed
   exact value.
+- **Evidence diagnostics** (#188). A rejected launch, supplement or
+  process measurement now identifies the failed check. For example,
+  `evidence_thread_mismatch` and `evidence_response_mismatch` distinguish a
+  different thread from a different response. Read `code` in JSON or
+  follow the English or Chinese CLI hint. Private values stay local.
 - **Codex process metering** (#188). For a verified Codex 0.179.0 CLI
   launch, reconcile stdout and native response details under one
   primary source. Count later turns as increments and subtract a
@@ -65,13 +70,23 @@ are described on their GitHub Release pages.
   Compare the new member totals separately from historical Run labels.
   The claim catalog refreshes to version 13. Validation and rebuild
   reject attempts assigned to another Run's logical tool call.
-- T3 request counts now require independent coverage. Cost estimates and
-  cost-bearing model groups for bound requests use provider evidence.
-  An unconfirmed model can therefore leave a cost unknown. Direct imports
-  retain their existing interpretation unless explicitly using the new
-  [process meter](docs/cli-design.md#verified-codex-process-metering).
-  It requires compatible readers and validators and a fresh projection.
-  Overlapping unscoped measurements are refused.
+- **Historical reports change too.** Without an independent inventory,
+  the default `report task` display can change from a total of 37 requests
+  to 37 observed and an unknown total. The original records and token
+  counts stay intact. For direct imports, legacy JSON fields and the
+  compact `count` retain their record-based meaning. Use
+  `request_coverage.observed_request_count` and
+  `request_coverage.exact_request_count` for coverage. The latter can
+  be `null` even when the legacy count is known.
+- `report doctor` and task reports now flag members with no work item
+  assignment or no verified agent, including older Runs. These gaps can
+  persist after a rebuild. They do not imply that token records were lost.
+- Direct imports keep their previous pricing rules. For bound T3 requests,
+  cost estimates and cost-bearing model groups require provider evidence.
+  The optional [Codex process meter](docs/cli-design.md#verified-codex-process-metering)
+  records usage without a priced model. Upgrade readers and validators
+  and refresh the projection before using it. Overlapping unscoped
+  measurements are refused.
 - Codex logs with both session and thread metadata now check each identity
   separately. Contradictions, a self-parent and late re-keying are rejected.
   An overlapping CLI meter blocks T3 Codex attribution in either order.

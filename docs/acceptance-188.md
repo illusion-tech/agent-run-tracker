@@ -1,7 +1,7 @@
 # Execution attribution acceptance
 
 This is the local verification map for [issue 188](https://github.com/illusion-tech/agent-run-tracker/issues/188).
-The cases exercise synthetic, explicitly supplied records. No live T3
+The automated cases use synthetic, explicitly supplied records. No live T3
 database, user conversation, account, provider receipt or public data
 repository is required. Private launch and revision evidence is a reader
 contract. The tests cannot establish that a particular host exports it.
@@ -18,11 +18,12 @@ carries the 0.11.0 package version. Check capabilities before using it.
 cargo test --locked --test cli_workflow -- hosted:: registry:: t3_file_context validate_base::
 cargo test --locked --test request_coverage
 cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --no-fail-fast -- --test-threads=8
-cargo doc --locked --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 bash .github/scripts/release_test.sh
-cargo test --locked --release --jobs 6 --test context --test counter_projection -- --ignored --test-threads=1
+bash -c 'source .github/scripts/release.sh && VERSION=Unreleased release_notes < CHANGELOG.md'
+cargo test --locked --release --jobs 4 --test context --test counter_projection -- --ignored --test-threads=1
 ```
 
 The case IDs below follow section 5 of the issue in order. The table gives
@@ -32,19 +33,50 @@ assertions share a fixture. The 33 rows count scenarios, not test functions.
 
 ## Verification record
 
-On 2026-12-27 the local workspace run passed 1,145 tests with no
-failures. Both opt-in timing comparisons passed separately in release
-mode. A further return-handoff regression was then added and all 85
-hosted CLI tests passed together. These groups overlap. Formatting,
-Clippy with warnings denied, Rustdoc with warnings denied and release
-note generation passed. No live provider integration, platform CI or
-release was performed.
+The 2026-12-27 Windows workspace run passed 1,154 tests with no failures,
+including 526 CLI workflow tests. Both opt-in timing comparisons passed
+separately in release mode. The 89 hosted CLI tests are part of the
+workspace total. Formatting, Clippy and Rustdoc with warnings denied,
+the release note tests and generation of the Unreleased section passed.
+No release or publication of telemetry was part of this check.
 
-The rule that orders a review verdict against its reviewer's repair was
-revised later the same day. One hosted CLI test and four library tests
-were added. All 86 hosted CLI tests and 223 library tests passed, as did
-formatting, Clippy and Rustdoc with warnings denied. The full workspace
-run was not repeated for this revision.
+### Evidence rejections
+
+`launch_errors_match_in_preview_and_write` exercises 14 invalid launch
+observations. Both paths identify the same failed check, redact private
+values and preserve the original Run. `evidence_messages_localize` checks
+a malformed supplement in English and Simplified Chinese. The remaining
+hosted rejection cases check the specific code or existing diagnostic,
+including claims held by another Run, stale corrections and retry cycles.
+See [evidence rejection codes](cli-design.md#evidence-rejection-codes).
+
+### Host and reader limits
+
+- **Launch evidence.** The [T3 0.1.18 thread API](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L588-L632)
+  describes Runs and timeline items. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L6272-L6286)
+  accumulates usage by thread and turn. Neither establishes the required
+  per-response launch mapping. An authorized, read-only Codex 0.180.0
+  preview confirmed that the native reader can see requests. It produced
+  no bound selection. Only synthetic launch evidence exercised the guarded
+  writer. Other export mechanisms remain unverified.
+- **Tool ranges.** `codex_ranges_with_pending_or_completed_tools` rejects
+  both pending and completed calls with `unsupported_hosted_tools`.
+  A matched output without a structured status leaves a call pending
+  in a growing log. A separate synthetic 0.180.0 check reproduced this
+  with both function and custom tool outputs. Adding explicit success
+  moved the call from pending to completed and the range still failed.
+  The Run file remained unchanged.
+- **Claude Code.** The [T3 Claude adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L16648-L16667)
+  handles model usage. ART's `runtime_discovery_and_host_capabilities`
+  checks that `anthropic/claude-code` is unregistered as a runtime here.
+  A host-only Run can start and end with a gap. Direct transcript import
+  into that Run returned `unverified_host_selection` before reading a file.
+- **Codex process metering.** `a23_known_codex_work` keeps all 400 tokens
+  unassigned by model even after attaching a verified rollout and binding
+  the root agent. Both estimates are null. A model receipt is rejected
+  with `conflicting_codex_meter`. This scope is specific to the optional
+  0.179.0 process meter. The [Codex 0.180.0 protocol](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2497-L2507)
+  also describes the native label as the sampling choice.
 
 ## Request, attribution and result checks
 
@@ -142,6 +174,12 @@ earlier snapshot independently.
    synthetic Codex exec with 300 input and 100 output. Commit that data
    as the local baseline. Rebuild with the checkout and compare the old
    report. Both readings and the original JSONL were unchanged.
+   In a separate direct Desktop fixture, 37 responses of 300 input and
+   100 output tokens each yielded 14,800 tokens in both builds. The
+   original JSONL and all pre-existing task JSON fields were identical.
+   The default display changed from a total of 37 to 37 observed with
+   an unknown total. Compact `count=37` remained. Doctor reported 37
+   members with unknown agents. Both versions passed validation.
 3. Add a hosted request on a second task with 200 input and 50 output.
    Replay wrote zero events. The new reader passed `validate` and
    `validate --base <baseline>`. The old reader rejected the mixed

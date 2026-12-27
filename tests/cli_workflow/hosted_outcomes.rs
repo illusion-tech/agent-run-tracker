@@ -60,7 +60,7 @@ pub(super) fn partial_end(w: &Workspace) {
             || String::from_utf8_lossy(&status.stderr).contains("unresolved_tools_at_end"),
         "{status:?}"
     );
-    reject(status);
+    reject_other(status, "unresolved_tools_at_end");
     success(w.run(
         &w.tree,
         &[
@@ -116,7 +116,7 @@ fn a06_pending_late_failure_and_conflict_are_one_timed_attempt() {
     partial_end(&w);
     let old = preview(&w, &run, AG);
     planner(&w, &run, Some("DONE"), 1, &[generic("ERROR")], false);
-    reject(collect(&w, &run, AG, Some(&old)));
+    reject(collect(&w, &run, AG, Some(&old)), "stale_selection");
     ingest(&w, &run, AG);
     ingest(&w, &run, AG);
     rebuild(&w);
@@ -181,20 +181,26 @@ fn pending_or_ambiguous_native_result_needs_a_tool_gap_until_confirmed() {
     ingest(&w, &id, CX);
     let call = |state| tool("private-call", "private-attempt", None, state);
     append(&w, &id, &call(None));
-    reject(w.run(
-        &w.tree,
-        &[
-            "end",
-            "--status",
-            "succeeded",
-            "--completeness",
-            "partial",
-            "--gap-reason",
-            "missing_response_records",
-        ],
-    ));
+    reject_other(
+        w.run(
+            &w.tree,
+            &[
+                "end",
+                "--status",
+                "succeeded",
+                "--completeness",
+                "partial",
+                "--gap-reason",
+                "missing_response_records",
+            ],
+        ),
+        "unresolved_tools_at_end",
+    );
     submit(&w, &id, &call(Some("other")), 1);
-    reject(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    reject_other(
+        w.run(&w.tree, &["end", "--status", "succeeded"]),
+        "unresolved_tools_at_end",
+    );
     submit(&w, &id, &call(Some("success")), 1);
     close(&w);
     rebuild(&w);
@@ -453,28 +459,46 @@ fn a16_retry_layers_do_not_add_the_same_request_twice() {
 fn retry_requires_independent_valid_endpoints_and_cannot_rebind_calls() {
     let (w, run) = started("retry-edges");
     ingest(&w, &run, CX);
-    reject(evidence(&w, &run, &retry(root(), root()), None));
-    reject(evidence(&w, &run, &retry(root(), child()), None));
+    reject(
+        evidence(&w, &run, &retry(root(), root()), None),
+        "invalid_execution_evidence",
+    );
+    reject(
+        evidence(&w, &run, &retry(root(), child()), None),
+        "invalid_request_retry",
+    );
     ingest(&w, &run, AG);
     append(&w, &run, &retry(root(), child()));
-    reject(evidence(&w, &run, &retry(child(), root()), None));
+    reject(
+        evidence(&w, &run, &retry(child(), root()), None),
+        "retry_cycle",
+    );
     let call = tool("private-work", "1", None, None);
     append(&w, &run, &call);
     let path = w.runs().join(format!("{run}.jsonl"));
     let before = fs::read(&path).unwrap();
-    for other in [
-        tool("private-work", "3", Some("2"), None),
-        tool("private-other", "3", Some("1"), None),
-        tool("private-work", "1", Some("1"), None),
+    for (other, reason) in [
+        (
+            tool("private-work", "3", Some("2"), None),
+            "invalid_tool_retry",
+        ),
+        (
+            tool("private-other", "3", Some("1"), None),
+            "invalid_tool_retry",
+        ),
+        (
+            tool("private-work", "1", Some("1"), None),
+            "invalid_execution_evidence",
+        ),
     ] {
-        reject(evidence(&w, &run, &other, None));
+        reject(evidence(&w, &run, &other, None), reason);
     }
     let mut wrong = call.clone();
     wrong["thread_id"] = json!("private-other");
-    reject(evidence(&w, &run, &wrong, None));
+    reject(evidence(&w, &run, &wrong, None), "invalid_tool_scope");
     let mut wrong = call;
     wrong["tool"]["response_id"] = json!("private-absent");
-    reject(evidence(&w, &run, &wrong, None));
+    reject(evidence(&w, &run, &wrong, None), "invalid_tool_attempt");
     assert_eq!(fs::read(path).unwrap(), before);
 }
 
@@ -483,19 +507,20 @@ fn late_result_cannot_change_the_previewed_receipt_or_expose_raw_values() {
     let (w, run) = started("receipt-preview");
     ingest(&w, &run, CX);
     let dry = success(evidence(&w, &run, &terminal("completed"), None));
-    reject(evidence(
-        &w,
-        &run,
-        &terminal("failed"),
-        dry["selection"].as_str(),
-    ));
+    reject(
+        evidence(&w, &run, &terminal("failed"), dry["selection"].as_str()),
+        "stale_selection",
+    );
     let combined = receipt(
         json!({"object":"response","id":"private-response","status":"incomplete","usage":{"input_tokens":300,"output_tokens":100}}),
     );
     submit(&w, &run, &combined, 2);
     let mut foreign = tool("private-foreign", "1", None, Some("success"));
     foreign["tool"]["result"]["output"] = json!("private-output");
-    reject(evidence(&w, &run, &foreign, None));
+    reject(
+        evidence(&w, &run, &foreign, None),
+        "invalid_evidence_format",
+    );
     let report = task(&w);
     assert_eq!(report["outcomes"]["requests"]["incomplete"]["tokens"], 400);
     assert_eq!(report["total_tokens"], 400);
@@ -532,12 +557,10 @@ fn a16_late_retry_evidence_counts_existing_attempts_and_rejects_cycles() {
         &tool("private-call", "b", Some("a"), Some("success")),
         1,
     );
-    reject(evidence(
-        &w,
-        &run,
-        &tool("private-call", "a", Some("b"), None),
-        None,
-    ));
+    reject(
+        evidence(&w, &run, &tool("private-call", "a", Some("b"), None), None),
+        "retry_cycle",
+    );
     rebuild(&w);
     let after = task(&w);
     assert_eq!(after["outcomes"]["retries"]["tool_retries"], 1);
@@ -594,11 +617,11 @@ fn changing_a_private_input_invalidates_the_preview_and_replacing_a_slot_is_reje
     let selection = preview(&w, &run, AG);
     let changed = raw.replace("private-shell", "private-other");
     fs::write(&path, &changed).unwrap();
-    reject(collect(&w, &run, AG, Some(&selection)));
+    reject(collect(&w, &run, AG, Some(&selection)), "stale_selection");
     assert_eq!(task(&w)["request_coverage"]["observed_request_count"], 0);
     ingest(&w, &run, AG);
     fs::write(&path, changed.replace("private-0", "private-replacement")).unwrap();
-    reject(collect(&w, &run, AG, None));
+    reject(collect(&w, &run, AG, None), "conflicting_tool_call");
     let report = task(&w);
     assert_eq!(report["tool_logical_calls"], 1);
     assert_eq!(report["tool_total_attempts"], 1);

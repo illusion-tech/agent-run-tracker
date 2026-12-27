@@ -98,7 +98,7 @@ fn a13_an_inherited_response_does_not_become_a_second_charge() {
             .replace("private-new-response", "private-response");
         fs::write(path, copy).unwrap();
     }
-    reject(take(&w, &id, None));
+    reject(take(&w, &id, None), "duplicate_hosted_subject");
     close(&w);
     rebuild(&w);
     assert_eq!(task(&w)["total_tokens"], 400);
@@ -120,10 +120,13 @@ fn a13_invalid_history_and_changed_prefix_are_rejected_atomically() {
         let mut bad = good.clone();
         *bad.pointer_mut(key).unwrap() = val;
         fs::write(w.tree.join("cx.json"), bad.to_string()).unwrap();
-        reject(take(&w, &run, None));
+        reject(take(&w, &run, None), "invalid_native_history");
     }
     log(&w, &run, true, true);
-    reject(take(&w, &run, inspect["selection"].as_str()));
+    reject(
+        take(&w, &run, inspect["selection"].as_str()),
+        "stale_selection",
+    );
     assert_eq!(
         before,
         fs::read(w.runs().join(format!("{run}.jsonl"))).unwrap()

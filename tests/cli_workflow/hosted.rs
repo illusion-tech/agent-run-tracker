@@ -153,7 +153,8 @@ fn preview(w: &Workspace, run: &str, engine: &str) -> String {
     out["selection"].as_str().unwrap().to_owned()
 }
 
-fn reject(out: Output) {
+#[track_caller]
+fn rejection(out: Output) -> Value {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let bytes = if out.stdout.is_empty() {
         &out.stderr
@@ -162,6 +163,170 @@ fn reject(out: Output) {
     };
     let result: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(result["ok"], false, "{result}");
+    result
+}
+
+#[track_caller]
+fn reject(out: Output, code: &str) {
+    let result = rejection(out);
+    assert_eq!(result["kind"], "validation", "{result}");
+    assert_eq!(result["code"], code, "{result}");
+    assert!(result["error"].as_str().unwrap().contains(code), "{result}");
+}
+
+// Direct readers, validation, publication and Run commands keep their
+// original error envelopes. Check the specific reason there as well.
+#[track_caller]
+fn reject_other(out: Output, reason: &str) {
+    let result = rejection(out);
+    assert!(
+        ["error", "errors"]
+            .iter()
+            .any(|key| result[*key].to_string().contains(reason)),
+        "{reason}: {result}"
+    );
+}
+
+#[test]
+fn launch_errors_match_in_preview_and_write_without_exposing_input() {
+    let (w, run) = started("hosted-reasons");
+    let file = w.runs().join(format!("{run}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let selection = preview(&w, &run, CX);
+    for (field, value, code) in [
+        (
+            "/requests/0/response_id",
+            json!("private-other"),
+            "evidence_response_mismatch",
+        ),
+        (
+            "/thread_id",
+            json!("private-other"),
+            "evidence_thread_mismatch",
+        ),
+        (
+            "/session_id",
+            json!("private-other"),
+            "evidence_session_mismatch",
+        ),
+        (
+            "/requests/0/position",
+            json!(2),
+            "evidence_position_mismatch",
+        ),
+        ("/run_id", json!("private-other"), "evidence_run_mismatch"),
+        (
+            "/harness_id",
+            json!("private-other"),
+            "evidence_harness_mismatch",
+        ),
+        ("/runtime_id", json!(AG), "evidence_runtime_mismatch"),
+        ("/schema_version", json!(9), "unsupported_evidence_version"),
+        ("/from", json!(0), "evidence_range_mismatch"),
+        ("/requests", json!([]), "evidence_request_count_mismatch"),
+        ("/instance_id", json!(""), "invalid_provider_instance"),
+        ("/agent_ref", json!("child-1"), "evidence_agent_mismatch"),
+    ] {
+        let mut proof = cx(&run);
+        *proof.pointer_mut(field).unwrap() = value;
+        fs::write(w.tree.join("cx.json"), proof.to_string()).unwrap();
+        for token in [None, Some(selection.as_str())] {
+            reject(collect(&w, &run, CX, token), code);
+            assert_eq!(fs::read(&file).unwrap(), before);
+        }
+    }
+    let child = preview(&w, &run, AG);
+    let mut proof = ag(&run);
+    proof.as_object_mut().unwrap().remove("delegation");
+    fs::write(w.tree.join("ag.json"), proof.to_string()).unwrap();
+    for token in [None, Some(child.as_str())] {
+        reject(collect(&w, &run, AG, token), "invalid_delegation");
+    }
+    let mut proof = cx(&run);
+    proof["private-field"] = json!("private-content");
+    fs::write(w.tree.join("cx.json"), proof.to_string()).unwrap();
+    for token in [None, Some(selection.as_str())] {
+        reject(collect(&w, &run, CX, token), "invalid_evidence_format");
+    }
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
+fn codex_ranges_with_pending_or_completed_tools_explain_the_refusal() {
+    let (w, run) = started("hosted-tools");
+    let file = w.runs().join(format!("{run}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let selection = preview(&w, &run, CX);
+    let mut proof = cx(&run);
+    proof["to"] = json!(4);
+    proof["requests"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"position":4,"response_id":"private-next"}));
+    fs::write(w.tree.join("cx.json"), proof.to_string()).unwrap();
+    let second = CODEX
+        .lines()
+        .nth(1)
+        .unwrap()
+        .replace("\"ordinal\":1", "\"ordinal\":4")
+        .replace("private-response", "private-next");
+    let call = json!({"ordinal":2,"type":"response_item","payload":{"type":"function_call","call_id":"private-tool","name":"exec"}});
+    for tail in [
+        json!({"ordinal":3,"type":"turn_context","payload":{"model":"gpt-5.4"}}),
+        json!({"ordinal":3,"type":"response_item","payload":{"type":"function_call_output","call_id":"private-tool","success":true}}),
+    ] {
+        fs::write(
+            w.tree.join("cx.jsonl"),
+            format!("{CODEX}{call}\n{tail}\n{second}\n"),
+        )
+        .unwrap();
+        for token in [None, Some(selection.as_str())] {
+            reject(
+                collect_range(&w, &run, CX, token, None, "4"),
+                "unsupported_hosted_tools",
+            );
+        }
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
+#[test]
+fn evidence_messages_localize_the_hint_and_preserve_the_code() {
+    let (w, run) = started("hosted-language");
+    fs::write(
+        w.tree.join("proof.json"),
+        r#"{"private-field":"private-content"}"#,
+    )
+    .unwrap();
+    for (lang, hint) in [("en", "field types"), ("zh-CN", "字段类型")] {
+        let output = std::process::Command::new(super::art_bin())
+            .current_dir(&w.tree)
+            .env("ART_CONFIG", w.root.join("config.json"))
+            .args(["--lang", lang, "--repo", "demo", "--data-repo"])
+            .arg(&w.data)
+            .args([
+                "ingest",
+                "evidence",
+                "--run",
+                &run,
+                "--year-month",
+                MONTH,
+                "--evidence-file",
+                "proof.json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            message.contains("invalid_evidence_format") && message.contains(hint),
+            "{message}"
+        );
+        assert!(
+            !message.contains("private-") && !message.contains("proof.json"),
+            "{message}"
+        );
+    }
 }
 
 #[test]
@@ -188,7 +353,10 @@ fn a03_two_native_children_keep_one_root_session_and_disjoint_work() {
         proof["agent_ref"] = json!(alias);
         put(&child, &proof);
         let before = fs::read(&file).unwrap();
-        reject(collect_for(&w, &id, CX, None, Some(alias)));
+        reject(
+            collect_for(&w, &id, CX, None, Some(alias)),
+            "invalid_delegation",
+        );
         proof["native_delegation"] = json!({"parent_thread_id":SESSION,"child_thread_id":thread,"delegation_id":format!("private-delegate-{alias}")});
         put(&child, &proof);
         let inspected = success(collect_for(&w, &id, CX, None, Some(alias)));
@@ -202,7 +370,10 @@ fn a03_two_native_children_keep_one_root_session_and_disjoint_work() {
             ),
             &proof,
         );
-        reject(collect_for(&w, &id, CX, Some(token), Some(alias)));
+        reject(
+            collect_for(&w, &id, CX, Some(token), Some(alias)),
+            "invalid_delegation",
+        );
         assert_eq!(fs::read(&file).unwrap(), before);
         put(&child, &proof);
         assert_eq!(
@@ -213,7 +384,7 @@ fn a03_two_native_children_keep_one_root_session_and_disjoint_work() {
     let mut changed = cx(&id);
     changed["instance_id"] = json!("private-another-instance");
     put(CODEX, &changed);
-    reject(collect(&w, &id, CX, None));
+    reject(collect(&w, &id, CX, None), "conflicting_native_parent");
     put(CODEX, &cx(&id));
     success(collect(&w, &id, CX, Some(&root)));
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
@@ -264,7 +435,10 @@ fn concurrent_replays_keep_one_atomic_batch_and_block_an_alternate_owner() {
     changed["host_thread_id"] = json!("private-alternate-child");
     changed["delegation"] = json!({"parent_host_thread_id":ROOT,"child_host_thread_id":"private-alternate-child","delegation_id":"private-alias"});
     fs::write(w.tree.join("cx.json"), changed.to_string()).unwrap();
-    reject(collect_for(&w, &id, CX, None, Some("child-3")));
+    reject(
+        collect_for(&w, &id, CX, None, Some("child-3")),
+        "duplicate_hosted_subject",
+    );
     assert_eq!(fs::read(&file).unwrap(), original);
     success(command(&w, &["validate"]));
 }
@@ -336,14 +510,14 @@ fn a18_hosted_parent_and_child_keep_their_engines_in_either_order() {
             .collect::<Vec<_>>()
             .join("\n");
         fs::write(&file, stripped).unwrap();
-        reject(command(&w, &["validate"]));
+        reject_other(command(&w, &["validate"]), "missing_hosted_member");
         assert!(!command(&w, &["sync", "rebuild"]).status.success());
         fs::write(
             &file,
             published.replace("\"input_tokens\":500", "\"input_tokens\":501"),
         )
         .unwrap();
-        reject(command(&w, &["validate"]));
+        reject_other(command(&w, &["validate"]), "invalid_hosted_member");
         fs::write(&file, published).unwrap();
     }
 }
@@ -400,7 +574,7 @@ fn independent_data_copies_cannot_merge_conflicting_meters() {
                 String::from_utf8_lossy(&out.stdout).contains("anchor_source_conflict"),
                 "{out:?}"
             );
-            reject(out);
+            reject_other(out, "anchor_source_conflict");
         }
         let reload = command(&w, &["sync", "rebuild"]);
         assert!(!reload.status.success());
@@ -443,13 +617,13 @@ fn a04_possible_cli_overlap_blocks_the_second_channel_across_runs() {
         if native_first {
             success(native());
             let before = fs::read(&other_file).unwrap();
-            reject(direct());
+            reject_other(direct(), "anchor_source_conflict");
             assert_eq!(fs::read(&other_file).unwrap(), before);
         } else {
             success(direct());
             let before = fs::read(&file).unwrap();
-            reject(native());
-            reject(collect(&w, &id, CX, None));
+            reject(native(), "conflicting_host_claim");
+            reject(collect(&w, &id, CX, None), "conflicting_host_claim");
             assert_eq!(fs::read(&file).unwrap(), before);
             let split = success(command(
                 &w,
@@ -507,23 +681,32 @@ fn a03_session_and_thread_are_checked_independently() {
         assert_eq!(checked["requests"], 1);
         assert_ne!(checked["source_anchor"], root["source_anchor"], "{checked}");
         assert!(anchors.insert(checked["source_anchor"].clone()));
-        for changed in [
-            child.replace(
-                &format!("\"thread_id\":\"{id}\""),
-                "\"thread_id\":\"private-other\"",
+        for (changed, reason) in [
+            (
+                child.replace(
+                    &format!("\"thread_id\":\"{id}\""),
+                    "\"thread_id\":\"private-other\"",
+                ),
+                "单份 Codex Desktop 会话",
             ),
-            child.replacen(
-                "\"session_id\":\"private-session\"",
-                "\"session_id\":\"private-other\"",
-                1,
+            (
+                child.replacen(
+                    "\"session_id\":\"private-session\"",
+                    "\"session_id\":\"private-other\"",
+                    1,
+                ),
+                "单份 Codex Desktop 会话",
             ),
-            child.replace(
-                "\"parent_thread_id\":\"private-session\"",
-                &format!("\"parent_thread_id\":\"{id}\""),
+            (
+                child.replace(
+                    "\"parent_thread_id\":\"private-session\"",
+                    &format!("\"parent_thread_id\":\"{id}\""),
+                ),
+                "invalid_parent_thread",
             ),
         ] {
             fs::write(&file, changed).unwrap();
-            reject(inspect());
+            reject_other(inspect(), reason);
         }
     }
 }
@@ -554,23 +737,35 @@ fn bounded_batches_never_write_a_prefix_or_accept_unresolved_history() {
     let inspected = success(batch(None));
     assert_eq!(inspected["binding"]["members"], 2);
     let token = inspected["selection"].as_str().unwrap();
-    for changed in [
-        both.replace("private-another", "private-replaced"),
-        both.replace(
-            "\"cli_version\"",
-            "\"missing_initial_baseline\":true,\"cli_version\"",
+    for (changed, reason) in [
+        (
+            both.replace("private-another", "private-replaced"),
+            "evidence_response_mismatch",
         ),
-        both.replace(
-            "\"ordinal\":2",
-            "\"ordinal\":2,\"missing_initial_baseline\":true",
+        (
+            both.replace(
+                "\"cli_version\"",
+                "\"missing_initial_baseline\":true,\"cli_version\"",
+            ),
+            "invalid_native_history",
         ),
-        format!(
-            "{both}{{\"ordinal\":3,\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_rolled_back\"}}}}\n"
+        (
+            both.replace(
+                "\"ordinal\":2",
+                "\"ordinal\":2,\"missing_initial_baseline\":true",
+            ),
+            "invalid_native_history",
+        ),
+        (
+            format!(
+                "{both}{{\"ordinal\":3,\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_rolled_back\"}}}}\n"
+            ),
+            "invalid_native_history",
         ),
     ] {
         fs::write(&log, changed).unwrap();
-        reject(batch(None));
-        reject(batch(Some(token)));
+        reject(batch(None), reason);
+        reject(batch(Some(token)), reason);
         assert_eq!(fs::read(&file).unwrap(), before);
     }
     fs::write(&log, both).unwrap();
@@ -591,19 +786,28 @@ fn a_guarded_planner_request_requires_an_explicit_outcome_and_no_tools() {
     let file = w.runs().join(format!("{run}.jsonl"));
     let before = fs::read(&file).unwrap();
     let token = preview(&w, &run, AG);
-    for changed in [
-        ANTI.replace("\"status\":\"DONE\",", ""),
-        ANTI.replace("DONE", "PENDING"),
-        ANTI.replace("DONE", "UNKNOWN"),
-        ANTI.replace("\"MODEL\"", "\"USER\""),
-        ANTI.replace(
-            "\"model\"",
-            "\"tool_calls\":[{\"name\":\"run_command\"}],\"model\"",
+    for (changed, reason) in [
+        (
+            ANTI.replace("\"status\":\"DONE\",", ""),
+            "invalid_planner_evidence",
+        ),
+        (ANTI.replace("DONE", "PENDING"), "invalid_planner_evidence"),
+        (ANTI.replace("DONE", "UNKNOWN"), "invalid_planner_evidence"),
+        (
+            ANTI.replace("\"MODEL\"", "\"USER\""),
+            "invalid_planner_evidence",
+        ),
+        (
+            ANTI.replace(
+                "\"model\"",
+                "\"tool_calls\":[{\"name\":\"run_command\"}],\"model\"",
+            ),
+            "evidence_request_count_mismatch",
         ),
     ] {
         fs::write(&path, changed).unwrap();
-        reject(collect(&w, &run, AG, None));
-        reject(collect(&w, &run, AG, Some(&token)));
+        reject(collect(&w, &run, AG, None), reason);
+        reject(collect(&w, &run, AG, Some(&token)), reason);
         assert_eq!(fs::read(&file).unwrap(), before);
     }
     fs::write(&path, ANTI.replace("DONE", "ERROR")).unwrap();
@@ -627,22 +831,40 @@ fn a07_bound_preview_rejects_changed_input_or_delegation_and_accepts_an_unrelate
     let token = preview(&w, &run, CX);
     let child = preview(&w, &run, AG);
     let log = w.tree.join("cx.jsonl");
-    for changed in [
-        CODEX.replace(":300", ":301"),
-        CODEX.replace("private-response", "private-replaced"),
-        CODEX.replace("0.179.0", "0.178.0"),
-        CODEX.replace(
-            "\"thread_id\":\"private-session\"",
-            "\"thread_id\":\"private-next\"",
+    for (changed, reason) in [
+        (CODEX.replace(":300", ":301"), "stale_selection"),
+        (
+            CODEX.replace("private-response", "private-replaced"),
+            "evidence_response_mismatch",
         ),
-        CODEX.replace("\"cli_version\"", "\"history_base\":{},\"cli_version\""),
+        (CODEX.replace("0.179.0", "0.178.0"), "stale_selection"),
+        (
+            CODEX.replace(
+                "\"thread_id\":\"private-session\"",
+                "\"thread_id\":\"private-next\"",
+            ),
+            "invalid_native_input",
+        ),
+        (
+            CODEX.replace("\"cli_version\"", "\"history_base\":{},\"cli_version\""),
+            "invalid_native_input",
+        ),
     ] {
         fs::write(&log, changed).unwrap();
-        reject(collect(&w, &run, CX, Some(&token)));
+        reject(collect(&w, &run, CX, Some(&token)), reason);
         assert_eq!(fs::read(&file).unwrap(), original);
     }
     let path = w.tree.join("ag.json");
-    for case in 0..5 {
+    for (case, reason) in [
+        "stale_selection",
+        "invalid_delegation",
+        "invalid_evidence_format",
+        "invalid_planner_evidence",
+        "evidence_agent_mismatch",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut proof = ag(&run);
         match case {
             0 => proof["delegation"]["delegation_id"] = json!("private-alternate"),
@@ -652,7 +874,7 @@ fn a07_bound_preview_rejects_changed_input_or_delegation_and_accepts_an_unrelate
             _ => proof["agent_ref"] = json!("root"),
         }
         fs::write(&path, proof.to_string()).unwrap();
-        reject(collect(&w, &run, AG, Some(&child)));
+        reject(collect(&w, &run, AG, Some(&child)), reason);
         assert_eq!(fs::read(&file).unwrap(), original);
     }
     fs::write(&log, format!("{CODEX}{{\"ordinal\":2,\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5.4\"}}}}\n")).unwrap();
@@ -663,7 +885,7 @@ fn a07_bound_preview_rejects_changed_input_or_delegation_and_accepts_an_unrelate
     let mut wrong = ag(&run);
     wrong["delegation"]["parent_host_thread_id"] = json!("private-other");
     fs::write(&path, wrong.to_string()).unwrap();
-    reject(collect(&w, &run, AG, None));
+    reject(collect(&w, &run, AG, None), "conflicting_host_binding");
     fs::write(&path, ag(&run).to_string()).unwrap();
     assert_eq!(
         success(collect(&w, &run, AG, Some(&child)))["events_written"],

@@ -1,6 +1,7 @@
 //! Synthetic parent and delegate records. No transcript or network access.
 use super::super::{
-    AG, CHILD, CX, MONTH, ROOT, T3, Workspace, command, reject, started, success, work_item,
+    AG, CHILD, CX, MONTH, ROOT, T3, Workspace, command, reject, reject_other, started, success,
+    work_item,
 };
 use super::{close, evidence, ingest, rebuild};
 use serde_json::{Value, json};
@@ -101,12 +102,10 @@ fn a22_closed_run_corrects_only_one_member_and_preserves_old_links() {
     let row = rows(&w).into_iter().find(|r| r["runtime"] == CX).unwrap();
     let y = work(&["two"], false);
     let update = edit(&row, "tasks", y);
-    reject(evidence(
-        &w,
-        &p,
-        &change("bad", "bind", vec![update.clone()]),
-        None,
-    ));
+    reject(
+        evidence(&w, &p, &change("bad", "bind", vec![update.clone()]), None),
+        "unlinked_member_task",
+    );
     let correction = change("y", "correct", vec![update]);
     let receipt = write(&w, &p, &correction);
     assert_eq!(
@@ -358,28 +357,30 @@ fn a22_publication_confirms_whole_files_from_both_ends_and_rejects_stale_approva
         y["member_scope"]["affected_tasks"],
         json!([work_item("one"), work_item("two")])
     );
-    reject(publish("two", false, None));
-    reject(publish(
-        "two",
-        false,
-        x["member_scope"]["selection"].as_str(),
-    ));
+    reject_other(publish("two", false, None), "member_scope_changed");
+    reject_other(
+        publish("two", false, x["member_scope"]["selection"].as_str()),
+        "member_scope_changed",
+    );
     // A branch pointing at the same commit still needs its own review.
     crate::run_git(&w.data, &["push", "-q", "origin", "main:other"]);
-    reject(command(
-        &w,
-        &[
-            "publish",
-            "--via",
-            "push",
-            "--task",
-            &work_item("two"),
-            "--base-branch",
-            "other",
-            "--expect-scope",
-            y["member_scope"]["selection"].as_str().unwrap(),
-        ],
-    ));
+    reject_other(
+        command(
+            &w,
+            &[
+                "publish",
+                "--via",
+                "push",
+                "--task",
+                &work_item("two"),
+                "--base-branch",
+                "other",
+                "--expect-scope",
+                y["member_scope"]["selection"].as_str().unwrap(),
+            ],
+        ),
+        "member_scope_changed",
+    );
     assert_eq!(crate::run_git(&remote, &["rev-parse", "other"]), original);
     crate::run_git(
         &w.data,
@@ -389,7 +390,7 @@ fn a22_publication_confirms_whole_files_from_both_ends_and_rejects_stale_approva
             "another-local-repository",
         ],
     );
-    reject(publish("two", true, None));
+    reject_other(publish("two", true, None), "member_destination_mismatch");
     crate::run_git(&w.data, &["config", "--unset", "remote.origin.pushurl"]);
     let another = change(
         "phase",
@@ -401,11 +402,10 @@ fn a22_publication_confirms_whole_files_from_both_ends_and_rejects_stale_approva
         )],
     );
     write(&w, &p, &another);
-    reject(publish(
-        "two",
-        false,
-        y["member_scope"]["selection"].as_str(),
-    ));
+    reject_other(
+        publish("two", false, y["member_scope"]["selection"].as_str()),
+        "member_scope_changed",
+    );
     assert_eq!(head(), original);
     let reviewed = success(publish("two", true, None));
     let sent = success(publish(
@@ -451,7 +451,10 @@ fn a15_two_copies_cannot_choose_different_successors_even_after_a_cold_rebuild()
     let stale = success(evidence(&w, &p, &other, None));
     write(&w, &p, &first);
     let a = fs::read_to_string(&file).unwrap();
-    reject(evidence(&w, &p, &other, stale["selection"].as_str()));
+    reject(
+        evidence(&w, &p, &other, stale["selection"].as_str()),
+        "stale_member_binding",
+    );
     assert_eq!(a, fs::read_to_string(&file).unwrap());
     fs::write(&file, &base).unwrap();
     write(&w, &p, &other);
@@ -474,7 +477,7 @@ fn a15_two_copies_cannot_choose_different_successors_even_after_a_cold_rebuild()
                 "--dry-run",
             ],
         ] {
-            reject(command(&w, &args));
+            reject_other(command(&w, &args), "stale_member_binding");
         }
         assert!(!command(&w, &["sync", "rebuild"]).status.success());
     }
@@ -493,30 +496,53 @@ fn a15_batch_rejects_bad_digest_duplicates_unverified_members_and_wrong_reposito
     let file = w.runs().join(format!("{p}.jsonl"));
     let base = fs::read(&file).unwrap();
     let mut invalid = vec![];
-    for (path, bad) in [
-        ("/edits/1/before/digest", x["before"]["digest"].clone()),
-        ("/edits/1/record_id", x["record_id"].clone()),
-        ("/edits/1/after", work(&["gh:other/repo#2"], false)),
-        ("/edits/1/after", work(&["three", "three"], true)),
-        ("/edits/1/after", work(&["three"], true)),
-        ("/edits/1", x),
-        ("/dataset", json!("unrelated")),
+    for (path, bad, reason) in [
+        (
+            "/edits/1/before/digest",
+            x["before"]["digest"].clone(),
+            "stale_member_binding",
+        ),
+        (
+            "/edits/1/record_id",
+            x["record_id"].clone(),
+            "stale_member_binding",
+        ),
+        (
+            "/edits/1/after",
+            work(&["gh:other/repo#2"], false),
+            "invalid_member_task",
+        ),
+        (
+            "/edits/1/after",
+            work(&["three", "three"], true),
+            "invalid_execution_evidence",
+        ),
+        (
+            "/edits/1/after",
+            work(&["three"], true),
+            "invalid_execution_evidence",
+        ),
+        ("/edits/1", x, "stale_member_binding"),
+        ("/dataset", json!("unrelated"), "evidence_dataset_mismatch"),
     ] {
         let mut c = valid.clone();
         *c.pointer_mut(path).unwrap() = bad;
-        invalid.push(c);
+        invalid.push((c, reason));
     }
     let mut raw = valid.clone();
     raw["edits"][1]["after"]["text"] = json!("private-text");
-    invalid.push(raw);
-    for c in invalid {
-        reject(evidence(&w, &p, &c, None));
+    invalid.push((raw, "invalid_evidence_format"));
+    for (c, reason) in invalid {
+        reject(evidence(&w, &p, &c, None), reason);
         assert_eq!(fs::read(&file).unwrap(), base);
     }
     let preview = success(evidence(&w, &p, &valid, None));
     let mut changed = valid.clone();
     changed["evidence_id"] = json!("private-swapped");
-    reject(evidence(&w, &p, &changed, preview["selection"].as_str()));
+    reject(
+        evidence(&w, &p, &changed, preview["selection"].as_str()),
+        "stale_selection",
+    );
     assert_eq!(fs::read(&file).unwrap(), base);
     write(&w, &p, &valid);
     assert_eq!(report(&w, "one")["member_work"]["assigned"]["tokens"], 0);
@@ -532,22 +558,40 @@ fn a18_delegation_checks_direction_range_thread_and_publication_dependencies() {
     let wrong = register(&w, &child);
     let row = &rows(&w)[0];
     let good = transfer(row, &child, "valid");
-    for (field, bad) in [
-        ("parent_thread_id", json!(CHILD)),
-        ("child_thread_id", json!("private-other")),
-        ("delegation_id", json!("private-handoff")),
-        ("first", json!(4)),
-        ("last", json!(2)),
+    for (field, bad, reason) in [
+        (
+            "parent_thread_id",
+            json!(CHILD),
+            "invalid_execution_evidence",
+        ),
+        (
+            "child_thread_id",
+            json!("private-other"),
+            "invalid_delegation",
+        ),
+        (
+            "delegation_id",
+            json!("private-handoff"),
+            "invalid_delegation",
+        ),
+        ("first", json!(4), "invalid_execution_evidence"),
+        ("last", json!(2), "invalid_execution_evidence"),
     ] {
         let mut c = good.clone();
         c["delegation"][field] = bad;
-        reject(evidence(&w, &p, &c, None));
+        reject(evidence(&w, &p, &c, None), reason);
     }
-    reject(evidence(&w, &p, &transfer(row, &wrong, "other"), None));
-    reject(evidence(&w, &p, &transfer(row, &p, "self"), None));
+    reject(
+        evidence(&w, &p, &transfer(row, &wrong, "other"), None),
+        "invalid_member_endpoint",
+    );
+    reject(
+        evidence(&w, &p, &transfer(row, &p, "self"), None),
+        "invalid_delegation",
+    );
     let mut absent = good.clone();
     absent.as_object_mut().unwrap().remove("delegation");
-    reject(evidence(&w, &p, &absent, None));
+    reject(evidence(&w, &p, &absent, None), "missing_delegation");
     write(&w, &p, &good);
     let only_parent = ["publish", "--run", &p, "--via", "push", "--dry-run"];
     let missing = command(&w, &only_parent);
@@ -556,7 +600,7 @@ fn a18_delegation_checks_direction_range_thread_and_publication_dependencies() {
             || String::from_utf8_lossy(&missing.stdout).contains("missing_member_endpoint"),
         "{missing:?}"
     );
-    reject(missing);
+    reject_other(missing, "missing_member_endpoint");
     let all = success(command(
         &w,
         &[
@@ -578,7 +622,7 @@ fn a18_delegation_checks_direction_range_thread_and_publication_dependencies() {
         stored.replace("\"role\":\"review\"", "\"role\":\"triage\""),
     )
     .unwrap();
-    reject(command(&w, &["validate"]));
+    reject_other(command(&w, &["validate"]), "invalid_member_endpoint");
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }
 

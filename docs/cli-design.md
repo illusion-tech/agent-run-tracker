@@ -1194,6 +1194,9 @@ Run fails with `unverified_host_selection`. To bind native requests, see
 [guarded T3 imports](#guarded-t3-imports).
 T3 accepts the Codex App Server session format and the Antigravity
 transcript. An `exec --json` stream belongs to the direct Codex CLI path.
+The T3 harness alone can record a Run even when the runtime is unknown.
+This release has no T3 binding for Claude Code. Its direct transcript
+adapter cannot assign requests to a T3 Run.
 
 **Codex.** Both Codex sources report the `source` they identified. A nonempty
 log that is unrecognized or mixed exits with code `2`. A recognized log with no
@@ -1435,6 +1438,12 @@ requires a fresh preview. Validation errors exit 2 without appending any
 part of the batch. Inspect the final Run or task report for exact counts
 and coverage. Never publish the local witness, selection or private IDs.
 
+The process meter projects an unknown model even when a rollout
+contains a sampling label. A bound response can receive outcome evidence.
+A provider-model receipt is outside this meter's scope and fails with
+`conflicting_codex_meter`. The measured tokens stay available. No API
+price can be inferred for them.
+
 #### Guarded T3 imports
 
 Use this path only when the installed release advertises `guarded_import`
@@ -1584,6 +1593,33 @@ later response ordinals, such as 3 through 3. Check `binding.history`
 against the [source rules](sources/codex_desktop_jsonl.md#reverted-threads).
 Leave a gap if the new log cannot be identified. Keep the original
 log separate. This operation never opens its predecessor.
+
+#### Evidence rejection codes
+
+Guarded launch checks, process metering and `ingest evidence` return exit
+2 for invalid evidence. With `--json`, read `code` alongside `ok: false`
+and `kind: "validation"`. The human-readable CLI gives the same code with
+a localized hint. Neither response echoes the private value or parser
+diagnostic. Other commands and earlier argument checks keep their own
+error formats. Unreadable files still exit 1.
+
+| Code | What to check |
+| --- | --- |
+| `invalid_evidence_format`, `unsupported_evidence_version` | Verify the schema, field types and allowed fields for the selected source. |
+| `evidence_run_mismatch`, `evidence_harness_mismatch`, `evidence_runtime_mismatch` | Match the target Run, host and engine independently. |
+| `evidence_agent_mismatch`, `invalid_delegation` | Verify the subject and both endpoints of a delegation. |
+| `evidence_session_mismatch`, `evidence_thread_mismatch` | Match the native session and thread separately. |
+| `evidence_range_mismatch`, `evidence_request_count_mismatch` | Verify inclusive bounds and the complete ordered request list for those bounds. |
+| `evidence_position_mismatch`, `evidence_response_mismatch` | Compare each ordinal or step and each response ID with the independent record. |
+| `unsupported_hosted_tools` | The range has tool records or pending results. Preserve the gap. Keep the original range intact. |
+| `invalid_native_history`, `invalid_usage_revision` | Verify the history boundary or the predecessor of a usage correction. |
+| `conflicting_host_claim`, `missing_primary_source` | Check the owning Run and primary meter before writing. |
+| `stale_selection`, `stale_member_binding` | Review the current selection or predecessor and preview again. |
+
+A shared record or Run rule can supply its own code, such as
+`missing_hosted_member`, `invalid_inventory_scope` or `retry_cycle`.
+A failed check does not authorize changing the evidence. If a relationship
+cannot be verified, retain the gap.
 
 #### Independent request evidence
 

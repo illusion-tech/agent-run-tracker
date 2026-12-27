@@ -5034,7 +5034,7 @@ fn handle_ingest(
                     || cli.repo.is_none()
                     || cli.data_repo.is_none()
                 {
-                    return Err(hosted::invalid(cli));
+                    return Err(hosted::Reason::Context.error(cli));
                 }
                 let target = resolve_run_target(cwd, cfg, cli, Some(run.clone()), year_month)?;
                 let guard = hosted::Guard::read(
@@ -5080,7 +5080,7 @@ fn handle_ingest(
                 if from_locate {
                     locate::Error::InvalidLog.into()
                 } else if context.is_some() {
-                    hosted::invalid(cli)
+                    hosted::Reason::Native.error(cli)
                 } else {
                     e
                 }
@@ -5096,7 +5096,7 @@ fn handle_ingest(
             }
             let authorization = if let Some((target, guard)) = context {
                 if !violations.is_empty() {
-                    return Err(hosted::invalid(cli));
+                    return Err(hosted::Reason::Redaction.error(cli));
                 }
                 let batch = guard.bind(
                     &target,

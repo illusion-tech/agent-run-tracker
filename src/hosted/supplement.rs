@@ -1,15 +1,15 @@
 //! Read only a separately authorized, minimal export. A launch file or a
 //! count made from native usage rows is not an independent inventory.
 mod work_result;
-use super::{invalid, read, stale, usable};
+use super::{Reason, check_record, check_run, read, stale, usable};
 use crate::{CliError, GlobalOpts, RunTarget, UserConfig, resolve_run_target};
 use agent_run_tracker::{
     attribution,
     execution::{ANTIGRAVITY_RUNTIME, CODEX},
     identity::{ANTIGRAVITY, AntigravityPart, CODEX_DESKTOP, PublicAnchor, RecordKey, T3_DESKTOP},
     observations::{Inventory, Response, codex_response, instance, subject},
-    outcomes::{self, Basis, Fact, Reason, State},
-    rules::{RunChecker, record_violations},
+    outcomes::{self, Basis, Fact, Reason as RetryReason, State},
+    rules::RunChecker,
     schema::{EventEnvelope, EventPayload, ExecutionFact},
     store::TelemetryDb,
 };
@@ -58,7 +58,7 @@ enum Observation {
     RequestRetry {
         previous: Entry,
         next: Entry,
-        reason: Reason,
+        reason: RetryReason,
     },
     CodexTool {
         instance_id: String,
@@ -212,7 +212,7 @@ struct NativeTool {
     #[serde(rename = "ordinal")]
     _ordinal: Option<u64>,
     previous_attempt_id: Option<String>,
-    retry_reason: Option<Reason>,
+    retry_reason: Option<RetryReason>,
     response_id: Option<String>,
     result: Option<NativeResult>,
 }
@@ -278,7 +278,7 @@ impl NativeTool {
             facts.push(outcome(Fact::ToolRetry {
                 previous,
                 next: attempt.clone(),
-                reason: self.retry_reason.unwrap_or(Reason::ExplicitRetry),
+                reason: self.retry_reason.unwrap_or(RetryReason::ExplicitRetry),
             }));
         } else if self.retry_reason.is_some() {
             return None;
@@ -306,9 +306,9 @@ impl NativeTool {
 }
 
 impl Observation {
-    fn facts(self) -> Option<Vec<ExecutionFact>> {
+    fn facts(self) -> Result<Vec<ExecutionFact>, Reason> {
         match self {
-            Self::MemberChange { .. } | Self::WorkResult(_) => None,
+            Self::MemberChange { .. } | Self::WorkResult(_) => Err(Reason::Format),
             Self::GeminiGenerateContent { binding, response } => {
                 let StepJoin {
                     instance_id,
@@ -317,16 +317,18 @@ impl Observation {
                     response_id,
                 } = binding;
                 if !usable(&response_id) || response_id != response.response_id {
-                    return None;
+                    return Err(Reason::Response);
                 }
-                let key = serde_json::to_string(&(&instance_id, &response_id)).ok()?;
+                let key = serde_json::to_string(&(&instance_id, &response_id))
+                    .map_err(|_| Reason::Receipt)?;
                 let subject = Entry::Antigravity {
                     instance_id,
                     session_id,
                     step_index,
                 }
-                .reference()?;
-                Some(vec![ExecutionFact::GeminiResponse(Box::new(
+                .reference()
+                .ok_or(Reason::Receipt)?;
+                Ok(vec![ExecutionFact::GeminiResponse(Box::new(
                     agent_run_tracker::observations::GeminiResponse {
                         subject,
                         response: PublicAnchor::derive("art-gemini-response-v1", &key),
@@ -338,9 +340,9 @@ impl Observation {
                 previous,
                 next,
                 reason,
-            } => Some(vec![outcome(Fact::RequestRetry {
-                previous: previous.reference()?,
-                next: next.reference()?,
+            } => Ok(vec![outcome(Fact::RequestRetry {
+                previous: previous.reference().ok_or(Reason::Retry)?,
+                next: next.reference().ok_or(Reason::Retry)?,
                 reason,
             })]),
             Self::CodexTool {
@@ -348,14 +350,17 @@ impl Observation {
                 session_id,
                 thread_id,
                 tool,
-            } => tool.facts(&instance_id, &session_id, &thread_id),
+            } => tool
+                .facts(&instance_id, &session_id, &thread_id)
+                .ok_or(Reason::Tool),
             Self::OpenaiResponses {
                 instance_id,
                 session_id,
                 thread_id,
                 response,
             } => {
-                let target = codex_subject(&instance_id, &session_id, &thread_id, &response.id)?;
+                let target = codex_subject(&instance_id, &session_id, &thread_id, &response.id)
+                    .ok_or(Reason::Receipt)?;
                 let u = response.usage.unwrap_or_default();
                 if response.object != "response"
                     || u.total_tokens.is_some_and(|total| {
@@ -365,7 +370,7 @@ impl Observation {
                             != Some(total)
                     })
                 {
-                    return None;
+                    return Err(Reason::Receipt);
                 }
                 let mut facts = vec![];
                 if let Some(status) = response.status {
@@ -390,7 +395,7 @@ impl Observation {
                         reasoning_tokens: u.output_tokens_details.and_then(|d| d.reasoning_tokens),
                     }));
                 }
-                (!facts.is_empty()).then_some(facts)
+                (!facts.is_empty()).then_some(facts).ok_or(Reason::Receipt)
             }
             Self::UpstreamRunInventory {
                 inventory_id,
@@ -409,14 +414,15 @@ impl Observation {
                     || supersedes.as_ref().is_some_and(|s| !usable(s))
                     || !usable(&root_host_thread_id)
                 {
-                    return None;
+                    return Err(Reason::Inventory);
                 }
                 let mut members = entries
                     .into_iter()
                     .map(Entry::reference)
-                    .collect::<Option<Vec<_>>>()?;
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Reason::Inventory)?;
                 members.sort_unstable();
-                Some(vec![ExecutionFact::RunInventory(Box::new(Inventory {
+                Ok(vec![ExecutionFact::RunInventory(Box::new(Inventory {
                     inventory: PublicAnchor::derive("art-upstream-inventory-v1", &inventory_id),
                     supersedes: supersedes
                         .as_deref()
@@ -469,7 +475,12 @@ impl Transfer {
     }
 }
 
-fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) -> Option<Checked> {
+fn check_members(
+    target: &RunTarget,
+    held: &str,
+    raw: &str,
+    input: Observation,
+) -> Result<Checked, Reason> {
     use agent_run_tracker::{
         layout::repos_dir,
         store::RunFilter,
@@ -484,23 +495,26 @@ fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) 
         delegation,
     } = input
     else {
-        return None;
+        return Err(Reason::Format);
     };
-    if dataset != target.repo || !usable(&evidence_id) {
-        return None;
+    if dataset != target.repo {
+        return Err(Reason::Dataset);
     }
-    let mut db = TelemetryDb::open_in_memory().ok()?;
+    if !usable(&evidence_id) {
+        return Err(Reason::Identity);
+    }
+    let mut db = TelemetryDb::open_in_memory().map_err(|_| Reason::Projection)?;
     db.load_repo_dir(&repos_dir(&target.root).join(&dataset))
-        .ok()?;
-    let datasets = Datasets::load(&target.root).ok()?;
+        .map_err(|_| Reason::Held)?;
+    let datasets = Datasets::load(&target.root).map_err(|_| Reason::Held)?;
     let evidence = PublicAnchor::derive("art-member-proof-v1", &evidence_id);
     let mut tasks = BTreeSet::new();
     let mut prior = None;
     let mut events = vec![];
     for line in held.lines().filter(|s| !s.trim().is_empty()) {
-        let e: EventEnvelope = serde_json::from_str(line).ok()?;
+        let e: EventEnvelope = serde_json::from_str(line).map_err(|_| Reason::Held)?;
         if e.run_id != target.id {
-            return None;
+            return Err(Reason::Run);
         }
         if let EventPayload::TaskLinked { task_id } = &e.payload {
             tasks.insert(task_id.clone());
@@ -514,7 +528,7 @@ fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) 
         events.push(e);
     }
     let transfer = match delegation {
-        Some(d) => Some(d.verify(&db)?),
+        Some(d) => Some(d.verify(&db).ok_or(Reason::Delegation)?),
         None => None,
     };
     let mut change = attribution::Change {
@@ -538,7 +552,7 @@ fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) 
             .iter()
             .any(|t| work_item_violation(datasets.as_ref(), &target.repo, t).is_some())
     {
-        return None;
+        return Err(Reason::Task);
     }
     let filter = RunFilter {
         run_id: Some(&target.id),
@@ -550,17 +564,19 @@ fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) 
         for t in &items {
             let row = db
                 .member_work(std::slice::from_ref(t), false, filter)
-                .ok()?;
+                .map_err(|_| Reason::Projection)?;
             out.push(
                 json!({"task":t,"assigned":row.assigned,"shared":row.shared,"pooled":row.pooled,
                 "unassigned":row.unassigned,"by_agent":row.by_agent,"by_phase":row.by_phase}),
             );
         }
-        Some(out)
+        Ok::<_, Reason>(out)
     };
     let mut bindings = vec![];
     for task in &original_links {
-        let links = db.report_links(task, Some(&target.id), false).ok()?;
+        let links = db
+            .report_links(task, Some(&target.id), false)
+            .map_err(|_| Reason::Projection)?;
         for link in links.links {
             bindings.push(
                 json!({"task":task,"id":link.id,"binding":link.binding,"status":link.status}),
@@ -572,21 +588,20 @@ fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) 
     let at = if let Some((old, snapshot)) = prior {
         change.snapshot = snapshot;
         if attribution::change(&old) != Some(&change) {
-            return None;
+            return Err(Reason::Changed);
         }
-        old.recorded_at_ms?
+        old.recorded_at_ms.ok_or(Reason::Held)?
     } else {
         let reviewed =
             serde_json::to_string(&(&change.snapshot, &before, &bindings, &change.delegation))
-                .ok()?;
+                .map_err(|_| Reason::Projection)?;
         change.snapshot = PublicAnchor::derive("art-member-review-v1", &reviewed);
         crate::now_ms()
     };
     let event = ExecutionFact::MemberChange(Box::new(change)).event(&target.id, at);
-    if !record_violations(&event).is_empty() {
-        return None;
-    }
-    db.ingest_events(std::slice::from_ref(&event)).ok()?;
+    check_record(&event)?;
+    db.ingest_events(std::slice::from_ref(&event))
+        .map_err(Reason::projection)?;
     let after = project(&db)?;
     let selection = serde_json::to_vec(&(
         "art-member-selection-v1",
@@ -595,15 +610,15 @@ fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) 
         crate::content_digest(raw),
         &event.ingest_event_id,
     ))
-    .ok()?;
+    .map_err(|_| Reason::Projection)?;
     let impact = json!({
         "replayed":replay, "before":before, "after":after,
         "unchanged_run_links":original_links, "unchanged_link_bindings":bindings, "unchanged_measurements":true,
         "publication":{"whole_run":target.id,"year_month":target.month,"affected_tasks":items,
-            "requires_run":attribution::change(&event)?.delegation.as_ref().map(|d| &d.target_run)}
+            "requires_run":attribution::change(&event).ok_or(Reason::Projection)?.delegation.as_ref().map(|d| &d.target_run)}
     });
-    Some(Checked {
-        summary: json!(attribution::change(&event)?),
+    Ok(Checked {
+        summary: json!(attribution::change(&event).ok_or(Reason::Projection)?),
         selection: format!("sel_{}", crate::bytes_digest(&selection)),
         batch: vec![event],
         events: vec![],
@@ -641,10 +656,13 @@ impl Checked {
     }
 }
 
-fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
-    let input: Input = serde_json::from_str(raw).ok()?;
-    if input.schema_version != 1 || input.run_id != target.id {
-        return None;
+fn check(target: &RunTarget, held: &str, raw: &str) -> Result<Checked, Reason> {
+    let input: Input = serde_json::from_str(raw).map_err(|_| Reason::Format)?;
+    if input.schema_version != 1 {
+        return Err(Reason::Version);
+    }
+    if input.run_id != target.id {
+        return Err(Reason::Run);
     }
     if let Observation::WorkResult(proof) = input.observation {
         return work_result::check(target, held, raw, proof);
@@ -669,17 +687,15 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
                 json!({"source":"gemini_generate_content","provider_reported":super::preview_model(Some(&r.model))})
             }
             ExecutionFact::Outcome(f) => json!(f),
-            _ => return None,
+            _ => return Err(Reason::Format),
         };
         summaries.push(summary);
         let event = fact.event(&target.id, now);
-        if !record_violations(&event).is_empty() {
-            return None;
-        }
+        check_record(&event)?;
         batch.push(event);
     }
     let summary = if summaries.len() == 1 {
-        summaries.pop()?
+        summaries.pop().ok_or(Reason::Format)?
     } else {
         json!(summaries)
     };
@@ -689,10 +705,8 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
     let mut events = Vec::new();
     let mut replay = std::collections::HashSet::new();
     for (i, line) in held.lines().filter(|s| !s.trim().is_empty()).enumerate() {
-        let old: EventEnvelope = serde_json::from_str(line).ok()?;
-        if !record_violations(&old).is_empty() {
-            return None;
-        }
+        let old: EventEnvelope = serde_json::from_str(line).map_err(|_| Reason::Held)?;
+        check_record(&old)?;
         checker.push(i + 1, &old);
         started |= matches!(&old.payload, EventPayload::RunStarted{harness_id,..} if matches!(harness_id.as_str(),T3_DESKTOP|agent_run_tracker::codex_meter::HARNESS));
         if let Some(event) = batch
@@ -701,7 +715,7 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
         {
             event.recorded_at_ms = old.recorded_at_ms;
             if !event.same_record(&old) {
-                return None;
+                return Err(Reason::Changed);
             }
             replay.insert(event.ingest_event_id.clone());
         } else {
@@ -719,15 +733,16 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
             events.push(event.clone());
         }
     }
-    if !started || !checker.finish().is_empty() {
-        return None;
+    if !started {
+        return Err(Reason::Harness);
     }
+    check_run(checker)?;
     if batch
         .iter()
         .any(|e| matches!(outcomes::fact(e), Some(Fact::ToolAttempt { .. })))
     {
         agent_run_tracker::execution::check_other_claims(&target.root, &target.id, batch.iter())
-            .ok()?;
+            .map_err(Reason::claim)?;
     }
     if batch.iter().any(|e| {
         matches!(
@@ -737,10 +752,10 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
             }
         )
     }) {
-        let mut db = TelemetryDb::open_in_memory().ok()?;
+        let mut db = TelemetryDb::open_in_memory().map_err(|_| Reason::Projection)?;
         db.load_repo_dir(&agent_run_tracker::layout::repos_dir(&target.root).join(&target.repo))
-            .ok()?;
-        db.ingest_events(&batch).ok()?;
+            .map_err(|_| Reason::Held)?;
+        db.ingest_events(&batch).map_err(Reason::projection)?;
     }
     let payloads: Vec<_> = batch.iter().map(|e| &e.payload).collect();
     let bound = serde_json::to_vec(&(
@@ -752,8 +767,8 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
         payloads,
         state,
     ))
-    .ok()?;
-    Some(Checked {
+    .map_err(|_| Reason::Projection)?;
+    Ok(Checked {
         member_impact: None,
         batch,
         events,
@@ -770,12 +785,14 @@ impl Evidence {
         cfg: &UserConfig,
     ) -> Result<(), CliError> {
         if cli.repo.is_none() || cli.data_repo.is_none() {
-            return Err(invalid(cli));
+            return Err(Reason::Context.error(cli));
         }
         let target = resolve_run_target(cwd, cfg, cli, Some(self.run), self.year_month)?;
         let raw = read(&self.evidence_file, cli)?;
-        let checked = check(&target, &target.contents()?, &raw).ok_or_else(|| invalid(cli))?;
-        let impact = checked.impact().ok_or_else(|| invalid(cli))?;
+        let checked = check(&target, &target.contents()?, &raw).map_err(|r| r.error(cli))?;
+        let impact = checked
+            .impact()
+            .ok_or_else(|| Reason::Projection.error(cli))?;
         let mut result = json!({"ok":true, "run_id":target.id, "selection":checked.selection,
             "observation":checked.summary, "projected_run":impact, "dry_run":self.expect_selection.is_none()});
         if let Some(expected) = self.expect_selection {
@@ -786,7 +803,7 @@ impl Evidence {
                 |txn| {
                     let current = read(&self.evidence_file, cli)?;
                     let locked =
-                        check(&target, txn.contents(), &current).ok_or_else(|| invalid(cli))?;
+                        check(&target, txn.contents(), &current).map_err(|r| r.error(cli))?;
                     if locked.selection != expected {
                         return Err(stale(cli));
                     }
