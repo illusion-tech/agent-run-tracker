@@ -6,6 +6,8 @@ use super::{
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
+#[path = "hosted_codex_tools.rs"]
+mod codex_tools;
 #[path = "hosted_history.rs"]
 mod history;
 #[path = "hosted_members.rs"]

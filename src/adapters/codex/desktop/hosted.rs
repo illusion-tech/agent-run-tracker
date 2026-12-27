@@ -1,0 +1,120 @@
+//! Reuse the desktop reader's native joins without publishing its ordinal-only
+//! completion records. Output content and tool names never enter this projection.
+use super::{Call, Diagnostics, HostedScope, HostedTools, Position, Rollout, ToolKey, ToolStatus};
+use crate::outcomes::{self, Fact, Outcome, State, States};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(super) struct Results(BTreeMap<u64, BTreeSet<(State, Option<i64>)>>);
+
+fn state(status: ToolStatus) -> State {
+    match status {
+        ToolStatus::Succeeded => State::Succeeded,
+        ToolStatus::Failed => State::Failed,
+        ToolStatus::TimedOut => State::TimedOut,
+        ToolStatus::Cancelled => State::Cancelled,
+        ToolStatus::Unknown => State::Unknown,
+    }
+}
+
+impl Results {
+    pub(super) fn add(&mut self, call: &Call, at: Position, status: ToolStatus, pending: bool) {
+        // A timestamp on a statusless output is not a verified completion time.
+        let result = if pending && status == ToolStatus::Unknown {
+            (State::Pending, None)
+        } else {
+            (
+                state(status),
+                at.ms.filter(|_| status != ToolStatus::Unknown),
+            )
+        };
+        self.0.entry(call.at.ordinal).or_default().insert(result);
+    }
+}
+
+impl Rollout<'_> {
+    pub(super) fn project_tools(
+        &self,
+        scope: &HostedScope,
+        diag: &mut Diagnostics,
+    ) -> Option<HostedTools> {
+        let mut tools = HostedTools::default();
+        for (key, call) in &self.calls {
+            let ordinal = call.at.ordinal;
+            if !self.filter.includes(ordinal) {
+                continue;
+            }
+            // The public attempt key has no tool-kind component. Check the
+            // other namespace even when its initiation is in another range.
+            let (id, other) = match key {
+                ToolKey::Call(id) => (id, ToolKey::WebSearch(id.clone())),
+                ToolKey::WebSearch(id) => (id, ToolKey::Call(id.clone())),
+                ToolKey::Position(_) => return None,
+            };
+            if id.trim() != id
+                || id.is_empty()
+                || id.len() > 512
+                || id.chars().any(char::is_control)
+                || self.calls.contains_key(&other)
+            {
+                return None;
+            }
+            let logical = outcomes::call(&scope.scope, id);
+            let attempt = outcomes::native_attempt(&logical);
+            tools.facts.push(Fact::ToolAttempt {
+                scope: scope.scope.clone(),
+                call: logical,
+                attempt: attempt.clone(),
+                request: None,
+            });
+            tools.facts.push(Fact::CodexToolPosition {
+                thread: self.public_anchor.clone()?,
+                log: scope.log.clone(),
+                ordinal,
+                attempt: attempt.clone(),
+            });
+            let mut results = self
+                .observations
+                .0
+                .get(&ordinal)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(result) = call.outcome {
+                results.insert((state(result.status), result.ended_at_ms));
+            }
+            if results.is_empty() {
+                results.insert((State::Pending, None));
+            }
+            // Finalization can collapse an explicit pending and an
+            // indeterminate observation into the same immutable fact.
+            if self.filter.finalize && results.remove(&(State::Pending, None)) {
+                results.insert((State::Unknown, None));
+            }
+            let start = call.started_at_ms.filter(|&s| s >= 0);
+            let mut states = States::default();
+            let mut seen = BTreeSet::new();
+            for (state, end) in results {
+                let end = end.filter(|&e| e >= start.unwrap_or(0));
+                if !seen.insert((state, end)) {
+                    continue;
+                }
+                states.observe(state);
+                tools.facts.push(Fact::ToolResult {
+                    attempt: attempt.clone(),
+                    state,
+                    exit: None,
+                    started_at_ms: start,
+                    ended_at_ms: end,
+                });
+            }
+            tools.attempts += 1;
+            match states.resolve(Outcome::Pending) {
+                Outcome::Pending => diag.pending_tools += 1,
+                Outcome::Unknown => tools.unknown += 1,
+                Outcome::Conflict => tools.conflicts += 1,
+                _ => (),
+            }
+        }
+        Some(tools)
+    }
+}

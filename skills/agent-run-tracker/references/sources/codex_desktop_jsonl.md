@@ -11,6 +11,11 @@ import nothing, so update it first.
 For T3 Code Desktop use the [hosted procedure](../ingestion.md#hosted-t3-requests)
 with an authorized explicit file. Require native ordinals and a separate
 launch observation. The native version belongs in `identity.runtime_version`.
+Check `guarded_import.native_tools` for mixed ranges. A scoped attempt
+belongs to its initiation range. A statusless output counts as unknown
+on this path. Check `binding.native_tools` and re-preview for late results.
+An environment variable or a matching thread alone cannot identify the
+host's individual requests.
 
 For direct Codex Desktop use the commands below. [Locate the session](../locating.md)
 within an authorized `sessions` root. Verify the session and current thread

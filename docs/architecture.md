@@ -1212,6 +1212,24 @@ then the attempt counts without an inferred predecessor. Require
 matching predecessors and an acyclic graph. Request retry edges connect
 separate requests. They cannot supply a missing request or a tool result.
 
+For a guarded Codex selection, derive the logical call from the provider
+instance, native session, native thread and verified call or item ID.
+Use one initial attempt with the local label `native`. An extra attempt of
+that call needs a verified retry edge. A `codex_tool_position` observation
+reserves the original Desktop position or the verified post-revert log
+position for that attempt. It contributes no measurement. Another position
+in the same log can identify the same attempt. Another call cannot occupy
+that position. Reject reuse of one call ID across ambiguous branches.
+Check the scoped attempt against a bound thread and any suffix boundary
+on validation and cold rebuild.
+
+The verified launch supplies the agent and runtime for this thread.
+The tool's request reference stays empty without an independent link.
+A delegation for a tool must cover its own initiation positions.
+A request's position cannot substitute for them. Keep all distinct
+structured outcomes for the attempt. Pending or indeterminate observations
+do not erase a terminal, and incompatible terminals resolve to conflict.
+
 When writing a new end, resolve observed tool attempts under the Run
 lock. Require an explicit partial end with `unresolved_tool_results`
 for pending, unknown or conflicting attempts. Preserve the original end

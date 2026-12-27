@@ -1,0 +1,574 @@
+//! Guarded Codex tool joins use only synthetic numbered records.
+use super::super::{T3, cx};
+use super::outcomes::{partial_end, submit, tool};
+use super::*;
+
+fn request(n: u64, id: &str) -> Value {
+    let mut r: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
+    r["ordinal"] = json!(n);
+    r["payload"]["response_id"] = json!(id);
+    r
+}
+fn call(n: u64, id: &str, kind: &str) -> Value {
+    json!({"ordinal":n,"timestamp_ms":100,"type":"response_item","payload":{
+        "type":kind,"call_id":id,"name":"private-name","status":"completed",
+        "arguments":"private-arguments","input":"private-input"}})
+}
+fn result(n: u64, id: &str, kind: &str, success: Option<bool>) -> Value {
+    json!({"ordinal":n,"timestamp_ms":110,"type":"response_item","payload":{
+        "type":format!("{kind}_output"),"call_id":id,"success":success,
+        "output":"private-succeeded"}})
+}
+fn source(w: &Workspace, extra: &[Value]) {
+    let mut log = CODEX.replace("0.179.0", "0.180.0");
+    for row in extra {
+        log.push_str(&format!("{row}\n"));
+    }
+    fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+}
+fn proof(w: &Workspace, run: &str, from: u64, to: u64, responses: &[(u64, &str)]) {
+    let mut p = cx(run);
+    p["from"] = json!(from);
+    p["to"] = json!(to);
+    p["requests"] = responses
+        .iter()
+        .map(|(n, id)| json!({"position":n,"response_id":id}))
+        .collect();
+    fs::write(w.tree.join("cx.json"), p.to_string()).unwrap();
+}
+fn read(
+    w: &Workspace,
+    run: &str,
+    from: &str,
+    to: &str,
+    token: Option<&str>,
+    finalize: bool,
+) -> Output {
+    let mut args = vec!["ingest"];
+    if token.is_none() {
+        args.push("inspect");
+    }
+    args.extend([
+        "codex",
+        "--file",
+        "cx.jsonl",
+        "--evidence-file",
+        "cx.json",
+        "--from-ordinal",
+        from,
+        "--to-ordinal",
+        to,
+        "--run",
+        run,
+        "--year-month",
+        MONTH,
+        "--runtime",
+        CX,
+    ]);
+    if let Some(token) = token {
+        args.extend(["--expect-selection", token]);
+    } else {
+        args.extend(["--harness", T3]);
+    }
+    if finalize {
+        args.push("--finalize");
+    }
+    command(w, &args)
+}
+
+const CALL: &str = "function_call";
+const CUSTOM: &str = "custom_tool_call";
+
+#[test]
+fn native_calls_are_observed_without_assuming_success_or_a_neighboring_request() {
+    let (w, run) = started("cx-tool-join");
+    proof(
+        &w,
+        &run,
+        1,
+        6,
+        &[(1, "private-response"), (6, "private-second")],
+    );
+    let mut lines = vec![
+        call(2, "private-a", CALL),
+        call(3, "private-b", CUSTOM),
+        result(4, "private-b", CUSTOM, None),
+        call(5, "private-c", CALL),
+        request(6, "private-second"),
+        result(7, "private-c", CALL, Some(true)),
+    ];
+    source(&w, &lines);
+    let collect = |token: Option<&str>| read(&w, &run, "1", "6", token, false);
+    let file = w.runs().join(format!("{run}.jsonl"));
+    let start = fs::read(&file).unwrap();
+    let dry = success(collect(None));
+    assert_eq!(dry["requests"], 2);
+    assert_eq!(dry["tools"], 3);
+    assert_eq!(dry["pending_tools"], 1);
+    assert_eq!(
+        dry["binding"]["native_tools"],
+        json!({"attempts":3,"confirmed":1,"pending":1,"unknown":1,"conflicts":0})
+    );
+    assert_eq!(dry["binding"]["members"], 2);
+    assert_eq!(dry["request_coverage"]["observed_request_count"], 2);
+    assert_eq!(fs::read(&file).unwrap(), start);
+    let token = dry["selection"].as_str();
+    let first = success(collect(token));
+    assert_eq!(first["binding"], dry["binding"]);
+    assert_eq!(success(collect(token))["events_written"], 0);
+    let published = fs::read_to_string(&file).unwrap();
+    for private in ["private-", "sel_", "tool_call_completed"] {
+        assert!(!published.contains(private));
+    }
+    let warm = task(&w);
+    assert_eq!(warm["total_tokens"], 800);
+    assert_eq!(warm["outcomes"]["tools"]["unlinked_attempts"], 3);
+    assert_eq!(
+        warm["outcomes"]["tools"]["results"],
+        json!({"unknown":1,"succeeded":1,"pending":1})
+    );
+    assert_eq!(warm["outcomes"]["requests"]["unknown"]["tokens"], 800);
+    partial_end(&w);
+    rebuild(&w);
+    assert_eq!(task(&w)["outcomes"]["tools"], warm["outcomes"]["tools"]);
+    let members = members::report(&w, "one");
+    assert_eq!(
+        members["member_work"]["by_agent"][format!("{run}:root")]["tool_attempts"],
+        3,
+        "{members}"
+    );
+    // The unrelated tail can grow. A result of a selected call invalidates
+    // the old preview even though it lies beyond the upper bound.
+    let refreshed = success(collect(None));
+    let expected = refreshed["selection"].as_str();
+    lines.push(call(8, "private-outside", CALL));
+    source(&w, &lines);
+    assert_eq!(success(collect(expected))["events_written"], 0);
+    lines.push(
+        json!({"ordinal":9,"type":"event_msg","timestamp_ms":110,"payload":{
+        "type":"mcp_tool_call_end","call_id":"private-a","result":{"Ok":{"isError":true}}}}),
+    );
+    source(&w, &lines);
+    let baseline = fs::read(&file).unwrap();
+    reject(collect(expected), "stale_selection");
+    assert_eq!(fs::read(&file).unwrap(), baseline);
+    let second = success(collect(None));
+    assert_eq!(
+        success(collect(second["selection"].as_str()))["events_written"],
+        1
+    );
+    submit(
+        &w,
+        &run,
+        &tool("private-b", "native", None, Some("cancelled")),
+        1,
+    );
+    rebuild(&w);
+    let r = task(&w);
+    assert_eq!(r["tool_total_attempts"], 3);
+    assert_eq!(r["tool_logical_calls"], 3);
+    assert_eq!(r["tool_cumulative_time_ms"], 30);
+    assert_eq!(r["tool_active_time_ms"], 10);
+    assert_eq!(
+        r["outcomes"]["tools"]["results"],
+        json!({"failed":1,"cancelled":1,"succeeded":1})
+    );
+    assert_eq!(r["total_tokens"], 800);
+    assert_eq!(r["request_coverage"]["observed_request_count"], 2);
+}
+
+#[test]
+fn finalization_and_conflicting_native_results_never_invent_success() {
+    let (w, id) = started("cx-tool-conflict");
+    proof(&w, &id, 1, 2, &[(1, "private-response")]);
+    let mut log = vec![call(2, "private-a", CALL)];
+    source(&w, &log);
+    let dry = success(read(&w, &id, "1", "2", None, true));
+    assert_eq!(dry["binding"]["native_tools"]["unknown"], 1);
+    success(read(&w, &id, "1", "2", dry["selection"].as_str(), true));
+    log.extend([
+        result(3, "private-a", CALL, Some(false)),
+        result(4, "private-a", CALL, Some(true)),
+    ]);
+    source(&w, &log);
+    let dry = success(read(&w, &id, "1", "2", None, false));
+    assert_eq!(dry["binding"]["native_tools"]["conflicts"], 1);
+    success(read(&w, &id, "1", "2", dry["selection"].as_str(), false));
+    partial_end(&w);
+    rebuild(&w);
+    let report = task(&w);
+    assert_eq!(
+        report["outcomes"]["tools"]["results"],
+        json!({"conflict":1})
+    );
+    assert_eq!(report["total_tokens"], 400);
+    assert_eq!(report["tool_total_attempts"], 1);
+    assert_eq!(report["tool_cumulative_time_ms"], 10);
+}
+
+#[test]
+fn concurrent_replay_and_moved_native_position_keep_one_attempt() {
+    let (w, id) = started("cx-tool-concurrent");
+    proof(&w, &id, 1, 2, &[(1, "private-response")]);
+    source(
+        &w,
+        &[
+            call(2, "private-a", CUSTOM),
+            result(3, "private-a", CUSTOM, Some(true)),
+        ],
+    );
+    let out = success(read(&w, &id, "1", "2", None, false));
+    let barrier = std::sync::Barrier::new(2);
+    let mut writes = std::thread::scope(|s| {
+        let run = || {
+            barrier.wait();
+            success(read(&w, &id, "1", "2", out["selection"].as_str(), false))["events_written"]
+                .as_u64()
+                .unwrap()
+        };
+        let other = s.spawn(run);
+        [run(), other.join().unwrap()]
+    });
+    writes.sort();
+    assert_eq!(writes, [0, 5]);
+    proof(&w, &id, 1, 4, &[(1, "private-response")]);
+    source(
+        &w,
+        &[
+            call(4, "private-a", CUSTOM),
+            result(5, "private-a", CUSTOM, Some(true)),
+        ],
+    );
+    let dry = success(read(&w, &id, "1", "4", None, false));
+    assert_eq!(
+        success(read(&w, &id, "1", "4", dry["selection"].as_str(), false))["events_written"],
+        1
+    );
+    reject(
+        evidence(&w, &id, &tool("private-a", "other", None, None), None),
+        "invalid_tool_attempt",
+    );
+    close(&w);
+    rebuild(&w);
+    let r = task(&w);
+    assert_eq!(r["tool_logical_calls"], 1);
+    assert_eq!(r["tool_total_attempts"], 1);
+    assert_eq!(r["total_tokens"], 400);
+    assert_eq!(r["tool_cumulative_time_ms"], 10);
+}
+
+#[test]
+fn an_output_in_the_next_range_does_not_transfer_the_call() {
+    let (w, id) = started("cx-tool-next");
+    // A call can precede the first token_usage_record of a turn. The
+    // initiation bound determines ownership even with identical responses.
+    source(
+        &w,
+        &[
+            call(2, "private-call", CALL),
+            result(3, "private-call", CALL, Some(false)),
+            request(4, "private-next"),
+        ],
+    );
+    for (from, tools) in [(2, 1), (3, 0)] {
+        proof(&w, &id, from, 4, &[(4, "private-next")]);
+        let dry = success(read(&w, &id, &from.to_string(), "4", None, false));
+        assert_eq!(dry["requests"], 1);
+        assert_eq!(dry["tools"], tools);
+    }
+    proof(&w, &id, 1, 2, &[(1, "private-response")]);
+    source(&w, &[call(2, "private-call", CALL)]);
+    let dry = success(read(&w, &id, "1", "2", None, false));
+    success(read(&w, &id, "1", "2", dry["selection"].as_str(), false));
+    partial_end(&w);
+    let next = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            CX,
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("one"),
+        ],
+    ));
+    let other = next["run_id"].as_str().unwrap();
+    proof(&w, other, 3, 4, &[(4, "private-next")]);
+    source(
+        &w,
+        &[
+            call(2, "private-call", CALL),
+            result(3, "private-call", CALL, Some(false)),
+            request(4, "private-next"),
+        ],
+    );
+    let dry = success(read(&w, other, "3", "4", None, false));
+    assert_eq!(dry["tools"], 0);
+    success(read(&w, other, "3", "4", dry["selection"].as_str(), false));
+    close(&w);
+    assert_eq!(
+        task(&w)["outcomes"]["tools"]["results"],
+        json!({"pending":1})
+    );
+    proof(&w, &id, 1, 2, &[(1, "private-response")]);
+    let dry = success(read(&w, &id, "1", "2", None, false));
+    success(read(&w, &id, "1", "2", dry["selection"].as_str(), false));
+    rebuild(&w);
+    let r = task(&w);
+    assert_eq!(r["outcomes"]["tools"]["results"], json!({"failed":1}));
+    assert_eq!(r["total_tokens"], 800);
+    proof(&w, other, 4, 5, &[(4, "private-next")]);
+    source(
+        &w,
+        &[request(4, "private-next"), call(5, "private-call", CALL)],
+    );
+    for token in [None, dry["selection"].as_str()] {
+        reject(
+            read(&w, other, "4", "5", token, false),
+            if token.is_some() {
+                "stale_selection"
+            } else {
+                "conflicting_host_claim"
+            },
+        );
+    }
+}
+
+#[test]
+fn legacy_and_scoped_tool_imports_cannot_both_own_the_same_position() {
+    for hosted_first in [true, false] {
+        let (w, id) = started("cx-tool-legacy");
+        proof(&w, &id, 1, 2, &[(1, "private-response")]);
+        let mut c = call(2, "private-call", CALL);
+        c["payload"]["name"] = json!("exec");
+        source(&w, &[c, result(3, "private-call", CALL, Some(true))]);
+        let dry = success(read(&w, &id, "1", "2", None, false));
+        close(&w);
+        success(w.start_declared(&w.tree, "one"));
+        let direct = || {
+            command(
+                &w,
+                &[
+                    "ingest",
+                    "codex",
+                    "--file",
+                    "cx.jsonl",
+                    "--from-ordinal",
+                    "2",
+                    "--to-ordinal",
+                    "2",
+                ],
+            )
+        };
+        let hosted = || read(&w, &id, "1", "2", dry["selection"].as_str(), false);
+        if hosted_first {
+            success(hosted());
+            reject_other(direct(), "record_owned_by_other_run");
+        } else {
+            success(direct());
+            reject(
+                read(&w, &id, "1", "2", None, false),
+                "conflicting_host_claim",
+            );
+            reject(hosted(), "conflicting_host_claim");
+        }
+        rebuild(&w);
+        assert_eq!(task(&w)["tool_total_attempts"], 1);
+    }
+}
+
+#[test]
+fn ambiguous_tools_fail_closed_without_discarding_parts_of_a_batch() {
+    let (w, id) = started("cx-tool-unknown");
+    let old = preview(&w, &id, CX);
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    proof(&w, &id, 1, 2, &[(1, "private-response")]);
+    for (raw, reason) in [
+        (
+            vec![
+                json!({"ordinal":2,"type":"response_item","payload":{"type":"web_search_call","status":"completed"}}),
+            ],
+            "unsupported_hosted_tools",
+        ),
+        (vec![call(2, " ", CALL)], "unsupported_hosted_tools"),
+        (vec![call(2, "", CUSTOM)], "unsupported_hosted_tools"),
+        (
+            vec![
+                call(2, "private-x", CALL),
+                json!({"ordinal":3,"type":"response_item","payload":{
+                    "type":"web_search_call","id":"private-x","status":"completed"}}),
+            ],
+            "unsupported_hosted_tools",
+        ),
+        (
+            vec![
+                json!({"ordinal":2,"type":"response_item","payload":{
+                    "type":"web_search_call","id":"private-x","status":"queued"}}),
+                json!({"ordinal":3,"type":"response_item","payload":{
+                    "type":"web_search_call","id":"private-x","status":"searching","success":true}}),
+            ],
+            "invalid_native_input",
+        ),
+        (
+            vec![
+                call(2, "private-x", CALL),
+                json!({"ordinal":3,"type":"response_item","payload":{
+                   "type":"function_call_output","call_id":"private-x","status":"in_progress","success":true}}),
+            ],
+            "invalid_native_input",
+        ),
+        (
+            vec![call(2, "private-x", CALL), call(3, "private-x", CUSTOM)],
+            "invalid_native_input",
+        ),
+        (
+            vec![
+                call(2, "private-x", CUSTOM),
+                result(3, "private-x", CALL, Some(true)),
+            ],
+            "invalid_native_input",
+        ),
+    ] {
+        source(&w, &raw);
+        for token in [None, Some(old.as_str())] {
+            reject(read(&w, &id, "1", "2", token, false), reason);
+        }
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
+#[test]
+fn tool_positions_respect_reverted_logs_and_reject_ambiguous_call_reuse() {
+    let (w, id) = started("cx-revert");
+    proof(&w, &id, 1, 4, &[(1, "private-response")]);
+    source(
+        &w,
+        &[
+            call(4, "private-original", CALL),
+            result(5, "private-original", CALL, Some(true)),
+        ],
+    );
+    let dry = success(read(&w, &id, "1", "4", None, false));
+    success(read(&w, &id, "1", "4", dry["selection"].as_str(), false));
+    let mut launch = cx(&id);
+    let base = json!({"thread_id":SESSION,"end_ordinal_exclusive":2,"end_byte_offset":120});
+    launch["schema_version"] = json!(3);
+    launch["history"] = json!({"rollout_id":"private-suffix","base":base});
+    launch["from"] = json!(3);
+    launch["to"] = json!(4);
+    launch["requests"] = json!([{"position":3,"response_id":"private-next"}]);
+    fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+    let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
+    meta["payload"]["history_base"] = base;
+    meta["ordinal"] = json!(2);
+    let set = |key: &str| {
+        let rows = [
+            meta.clone(),
+            request(3, "private-next"),
+            call(4, key, CALL),
+            result(5, key, CALL, Some(false)),
+        ];
+        fs::write(
+            w.tree.join("cx.jsonl"),
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+    };
+    set("private-original");
+    reject(
+        read(&w, &id, "3", "4", None, false),
+        "conflicting_tool_call",
+    );
+    set("private-new-call");
+    let dry = success(read(&w, &id, "3", "4", None, false));
+    success(read(&w, &id, "3", "4", dry["selection"].as_str(), false));
+    close(&w);
+    rebuild(&w);
+    let r = task(&w);
+    assert_eq!(r["tool_total_attempts"], 2);
+    assert_eq!(r["tool_cumulative_time_ms"], 20);
+    assert_eq!(
+        r["outcomes"]["tools"]["results"],
+        json!({"succeeded":1,"failed":1})
+    );
+    assert_eq!(r["total_tokens"], 800);
+}
+
+#[test]
+fn a_growing_tail_can_finish_a_search_and_out_of_order_results_keep_their_call() {
+    let (w, id) = started("cx-web-search");
+    proof(&w, &id, 1, 4, &[(1, "private-response")]);
+    let search = |n: u64, status: &str| {
+        json!({"ordinal":n,"type":"response_item","payload":{
+        "type":"web_search_call","id":"private-web","status":status,"action":"private-query"}})
+    };
+    let mut lines = vec![
+        result(2, "private-later", CUSTOM, Some(true)),
+        call(3, "private-later", CUSTOM),
+        search(4, "in_progress"),
+    ];
+    source(&w, &lines);
+    let path = w.tree.join("cx.jsonl");
+    let growing = fs::read_to_string(&path).unwrap() + "{\"type\":\"response_item\",";
+    fs::write(&path, growing).unwrap();
+    let dry = success(read(&w, &id, "1", "4", None, false));
+    assert_eq!(dry["incomplete_tail"], true);
+    assert_eq!(dry["pending_tools"], 1);
+    reject(read(&w, &id, "1", "4", None, true), "invalid_native_input");
+    let key = dry["selection"].as_str();
+    success(read(&w, &id, "1", "4", key, false));
+    lines.push(search(5, "completed"));
+    source(&w, &lines);
+    reject(read(&w, &id, "1", "4", key, false), "stale_selection");
+    let after = success(read(&w, &id, "1", "4", None, false));
+    assert_eq!(after["binding"]["native_tools"]["confirmed"], 2);
+    success(read(&w, &id, "1", "4", after["selection"].as_str(), false));
+    close(&w);
+    rebuild(&w);
+    let t = task(&w);
+    assert_eq!(t["tool_logical_calls"], 2);
+    assert_eq!(t["tool_total_attempts"], 2);
+    assert_eq!(t["total_tokens"], 400);
+}
+
+#[test]
+fn the_same_native_call_id_on_two_child_threads_keeps_two_agents() {
+    let (w, id) = started("cx-tool-children");
+    for (thread, agent) in [("private-alpha", "child-1"), ("private-beta", "child-2")] {
+        let mut m: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
+        m["payload"]["id"] = json!(thread);
+        m["payload"]["parent_thread_id"] = json!(SESSION);
+        let mut q = request(1, "private-response");
+        q["payload"]["thread_id"] = json!(thread);
+        let mut p = cx(&id);
+        p["thread_id"] = json!(thread);
+        p["agent_ref"] = json!(agent);
+        p["to"] = json!(2);
+        p["native_delegation"] = json!({"parent_thread_id":SESSION,"child_thread_id":thread,"delegation_id":format!("private-{agent}")});
+        fs::write(w.tree.join("cx.json"), p.to_string()).unwrap();
+        let c = call(2, "private-same", CUSTOM);
+        let output = result(3, "private-same", CUSTOM, Some(true));
+        fs::write(
+            w.tree.join("cx.jsonl"),
+            format!("{m}\n{q}\n{c}\n{output}\n"),
+        )
+        .unwrap();
+        let take =
+            |token: Option<&str>| super::super::collect_range(&w, &id, CX, token, Some(agent), "2");
+        let dry = success(take(None));
+        success(take(dry["selection"].as_str()));
+    }
+    close(&w);
+    rebuild(&w);
+    let r = members::report(&w, "one");
+    assert_eq!(r["tool_logical_calls"], 2);
+    for agent in ["child-1", "child-2"] {
+        let group = &r["member_work"]["by_agent"][format!("{id}:{agent}")];
+        assert_eq!(group["tool_attempts"], 1);
+        assert_eq!(group["tokens"], 400);
+    }
+}

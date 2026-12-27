@@ -375,6 +375,9 @@ pub(super) fn execute(
                     "requires": ["--run", "--runtime", "--evidence-file", "--expect-selection","--repo","--data-repo"],
                     "range": if s.source == CODEX_DESKTOP { "ordinal" } else { "step_index" }
                 });
+                if s.source == CODEX_DESKTOP {
+                    value["guarded_import"]["native_tools"] = json!("scoped_attempts");
+                }
                 value["integration"] = json!(match s.source {
                     CODEX_DESKTOP => "app_server",
                     ANTIGRAVITY => "acp",

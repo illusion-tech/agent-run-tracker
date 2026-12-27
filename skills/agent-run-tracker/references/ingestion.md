@@ -74,6 +74,14 @@ For Antigravity check `position` and `created_at_ms`. A host child needs
 with `delegation_id`, `parent_thread_id` and `child_thread_id` instead.
 The root has neither. Do not add usage or free text.
 
+For a mixed Codex range require `guarded_import.native_tools` to be
+`scoped_attempts`. Keep the verified bounds. A call may start before the
+first usage row. Include only requests
+in the launch list. Compare `binding.native_tools` with the expected
+initiations. Inspect pending, unknown and conflicting results separately.
+Re-preview the same range when an output arrives later, even after a
+partial end. Never infer a response link or success from nearby text.
+
 For a Codex 0.179.0 revert, require version 3 in the advertised list.
 Use it only with a separately verified new `history.rollout_id`.
 Compare `history.base` to the native header's `history_base`, including
@@ -125,7 +133,10 @@ session and planner step to the provider's response ID. Supply only
 `binding` and the matching `responseId` and `modelVersion` in `response`
 for `source: gemini_generate_content`. Omit this observation if all you
 have is the planner label.
-For builds supporting outcomes, use `codex_tool` with the original
+For an attempt already observed in a guarded Codex file, use
+`attempt_id: "native"` for a matching result, without a response ID.
+A separate retry requires an explicit predecessor. For builds supporting
+outcomes, use `codex_tool` with the original
 thread, call ID and attempt ID. Omit an unverified request link. Reuse
 the attempt ID for late results. An ordinal alone is insufficient.
 Use `request_retry` or a tool's `previous_attempt_id` only with evidence

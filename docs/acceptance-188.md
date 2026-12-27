@@ -33,9 +33,9 @@ assertions share a fixture. The 33 rows count scenarios, not test functions.
 
 ## Verification record
 
-The 2026-12-27 Windows workspace run passed 1,154 tests with no failures,
-including 526 CLI workflow tests. Both opt-in timing comparisons passed
-separately in release mode. The 89 hosted CLI tests are part of the
+The 2026-12-27 Windows workspace run passed 1,162 tests with no failures,
+including 534 CLI workflow tests. Both opt-in timing comparisons passed
+separately in release mode. The 97 hosted CLI tests are part of the
 workspace total. Formatting, Clippy and Rustdoc with warnings denied,
 the release note tests and generation of the Unreleased section passed.
 No release or publication of telemetry was part of this check.
@@ -50,23 +50,87 @@ hosted rejection cases check the specific code or existing diagnostic,
 including claims held by another Run, stale corrections and retry cycles.
 See [evidence rejection codes](cli-design.md#evidence-rejection-codes).
 
-### Host and reader limits
+### T3 launch evidence
 
-- **Launch evidence.** The [T3 0.1.18 thread API](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L588-L632)
-  describes Runs and timeline items. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L6272-L6286)
-  accumulates usage by thread and turn. Neither establishes the required
-  per-response launch mapping. An authorized, read-only Codex 0.180.0
-  preview confirmed that the native reader can see requests. It produced
-  no bound selection. Only synthetic launch evidence exercised the guarded
-  writer. Other export mechanisms remain unverified.
-- **Tool ranges.** `codex_ranges_with_pending_or_completed_tools` rejects
-  both pending and completed calls with `unsupported_hosted_tools`.
-  A matched output without a structured status leaves a call pending
-  in a growing log. A separate synthetic 0.180.0 check reproduced this
-  with both function and custom tool outputs. Adding explicit success
-  moved the call from pending to completed and the range still failed.
-  The Run file remained unchanged.
-- **Claude Code.** The [T3 Claude adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L16648-L16667)
+For a guarded write, identify the ART Run, T3 thread, runtime instance,
+agent and native session and thread independently. Verify the ordered
+position and response ID of every selected request. A delegation has
+its own evidence. Repeating a native log as the launch record would
+make this check circular.
+
+- **Host.** The [T3 0.1.18 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L663)
+  exposes attempts and their provider. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L2014-L2019)
+  sets a [thread variable](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/preview/PortScanner.ts#L101)
+  in per-thread shell configuration. [Codex](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/exec_env.rs#L30-L47)
+  also identifies the native thread and session. The authorized read-only
+  check confirmed the pair for a command. The pair spanned multiple turns.
+  It supplies no bounds for the requests attributable to one attempt.
+- **Notifications.** The adapter handles [turn usage](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L6493-L6528)
+  and [hook notices](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L6594-L6618).
+  Neither exposed a response ID in the fixture below. Codex 0.180.0
+  marks [raw response completion](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/src/protocol/common.rs#L2214-L2217)
+  internal. Its [payload](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/bespoke_event_handling.rs#L1245-L1255)
+  lacks the rollout position. The generated experimental server
+  notification union omitted it. Raw completions in the authorized
+  sample did not identify the selected primary responses.
+- **Native observer.** The Codex 0.180.0 [post-request event](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/events/model_request.rs#L22-L35)
+  can include `response_id`. The [hook input](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/events/model_request.rs#L118-L143)
+  also names the generation, attempt number, session, thread and turn.
+  The ID can be [absent on failure or cancellation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/events/model_request.rs#L63-L99).
+  A hook observes native activity. It has no rollout ordinal or T3
+  attempt identity.
+
+To reproduce the observer check, use an empty temporary `CODEX_HOME`,
+an isolated working directory and a loopback Responses fixture. Register
+only a local `PostModelRequest` command in that home. Verify its declaration
+with `hooks/list`. Start an app-server thread with the adapter's
+`shell_environment_policy.set.T3CODE_THREAD_ID` override. Supply two
+completed responses around a synthetic dynamic tool reply in the first
+turn and one response in the next. Capture only the fields above and
+compare with `token_usage_record` in that fixture's rollout.
+
+All three distinct response IDs joined uniquely by native session, thread,
+turn and response ID. Repeating an ID within the first turn left only one
+unique join across the two turns. The hook saw a parent-process control
+variable in all three calls and the per-thread shell value in none.
+This check used a simulated client and fixed responses, without a T3
+launch or a live model. No hook was installed in the user's profile.
+
+The fixture's call began before the first usage record. Starting the
+read at that record yielded three requests and zero attempts. Starting
+at the verified turn boundary yielded the same requests and one attempt.
+The duplicate-ID fixture failed native validation.
+
+A future host export could bind a provider instance and T3 attempt to the
+native thread and turn. An independently collected hook stream could
+then identify responses. Deriving positions by exact unique joins needs
+a separately reviewed contract covering retries, children, resume,
+compaction, missing IDs and gaps. The current writer still requires the
+independent ordered launch record. No supported end-to-end exporter was
+established for these versions.
+
+### Guarded Codex ranges
+
+The nine [native tool tests](../tests/cli_workflow/hosted_codex_tools.rs)
+use synthetic launches and exercise the CLI through publication to local
+Run files, validation and rebuild. They cover missing or contradictory
+evidence, replay, partial ends, stale previews, late updates, concurrent
+writers, position ownership across direct and guarded imports, reverts
+and the same call ID on different child threads. A mixed range with two
+requests and three tools retains 800 tokens. Its three attempts remain
+unlinked to individual requests. Late results resolve those same attempts
+without adding requests.
+
+A separate authorized read-only check passed a bounded native sample to
+the guarded reader in memory with a synthetic scope. Function and custom
+calls with matched outputs but no structured execution status were
+unknown. Nested command and MCP identities did not establish a result
+for the outer calls. The check created no launch record, claim or Run.
+Only synthetic launches exercised the writer.
+
+### Other reader limits
+
+- **Claude Code.** The [T3 Claude adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L17159-L17175)
   handles model usage. ART's `runtime_discovery_and_host_capabilities`
   checks that `anthropic/claude-code` is unregistered as a runtime here.
   A host-only Run can start and end with a gap. Direct transcript import
@@ -75,7 +139,7 @@ See [evidence rejection codes](cli-design.md#evidence-rejection-codes).
   unassigned by model even after attaching a verified rollout and binding
   the root agent. Both estimates are null. A model receipt is rejected
   with `conflicting_codex_meter`. This scope is specific to the optional
-  0.179.0 process meter. The [Codex 0.180.0 protocol](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2497-L2507)
+  0.179.0 process meter. The [Codex 0.180.0 protocol](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2678-L2692)
   also describes the native label as the sampling choice.
 
 ## Request, attribution and result checks
@@ -146,7 +210,8 @@ earlier snapshot independently.
   `joint_tool_results` uses an explicit Codex attempt receipt and a
   native Antigravity planner snapshot. Two pending attempts resolve to
   one failure and one success with 20 ms cumulative time. Each result
-  stays on the Run where the attempt began. Automatic reconstruction of
+  stays on the Run where the attempt began. The [guarded Codex cases](#guarded-codex-ranges)
+  also cover native calls inside verified request ranges. Reconstruction of
   missing historical Codex initiations is outside this check.
 - [186](https://github.com/illusion-tech/agent-run-tracker/issues/186).
   The two partial ends retain 1,000 tokens and two observed requests.

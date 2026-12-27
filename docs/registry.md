@@ -180,7 +180,10 @@ Check the reader separately with `ingest capabilities`. For this surface
 `guarded_import.launch_versions` advertises versions 1 and 3 for Codex
 and versions 1 and 2 for Antigravity. The numbers describe private
 launch formats. They are independent of the registry and public event
-schema versions.
+schema versions. For mixed Codex ranges check for
+`guarded_import.native_tools = "scoped_attempts"` in addition to the
+launch version. This capability does not imply a T3 export or automatic
+discovery of sessions.
 
 ## 3. Model Registry
 

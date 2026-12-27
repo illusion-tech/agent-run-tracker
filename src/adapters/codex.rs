@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::AnchorResolver;
-use crate::identity::{CODEX_CLI, DesktopRecord, ExecutionDigest, RecordKey};
+use crate::identity::{CODEX_CLI, DesktopRecord, ExecutionDigest, PublicAnchor, RecordKey};
 use crate::schema::{
     Completeness, CounterStreamKey, EVENT_SCHEMA_VERSION, EffortTriple, EventEnvelope,
     EventPayload, MetricMode, MetricScope, NormalizedUsage, Provenance, RunStatus, ToolStatus,
@@ -134,6 +134,26 @@ pub(crate) fn source_anchor(provenance: &Provenance) -> &str {
     provenance.source_anchor.as_deref().unwrap_or_default()
 }
 
+/// Scope supplied by an independently checked launch. Never persisted as raw IDs.
+pub struct HostedScope {
+    pub scope: PublicAnchor,
+    pub log: Option<PublicAnchor>,
+}
+
+enum ReadMode {
+    Project,
+    Defer,
+    Hosted(HostedScope),
+}
+
+#[derive(Debug, Default)]
+pub struct HostedTools {
+    pub facts: Vec<crate::outcomes::Fact>,
+    pub attempts: usize,
+    pub unknown: usize,
+    pub conflicts: usize,
+}
+
 /// Non-sensitive diagnostics shared by preview and import.
 #[derive(Debug, Default, Serialize)]
 pub struct Diagnostics {
@@ -146,6 +166,9 @@ pub struct Diagnostics {
     pub first_ordinal: Option<u64>,
     pub last_ordinal: Option<u64>,
     pub pending_tools: usize,
+    /// Only a guarded native read supplies scoped attempts in place of legacy tools.
+    #[serde(skip)]
+    pub hosted_tools: Option<HostedTools>,
     pub incomplete_tail: bool,
     pub usage_summaries: usize,
     pub gap_reasons: BTreeSet<String>,
@@ -332,7 +355,7 @@ pub fn read_codex_jsonl(
         counter_start_time,
         reader,
         filter,
-        false,
+        ReadMode::Project,
     )
 }
 
@@ -357,7 +380,31 @@ pub fn read_codex_for_import(
         counter_start_time,
         reader,
         filter,
-        true,
+        ReadMode::Defer,
+    )
+}
+
+/// Project native usage and tool observations for a bounded hosted selection.
+/// The caller must verify the launch against the same snapshot before writing.
+///
+/// # Errors
+/// Rejects the same malformed inputs as the ordinary Desktop reader.
+pub fn read_hosted(
+    run_id: &str,
+    producer: &str,
+    anchor: Option<&str>,
+    reader: impl BufRead,
+    filter: &DesktopFilter,
+    scope: HostedScope,
+) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
+    read_jsonl(
+        run_id,
+        None,
+        (producer, anchor),
+        "0",
+        reader,
+        filter,
+        ReadMode::Hosted(scope),
     )
 }
 
@@ -369,7 +416,7 @@ fn read_jsonl(
     counter_start_time: &str,
     mut reader: impl BufRead,
     filter: &DesktopFilter,
-    defer_usage: bool,
+    mode: ReadMode,
 ) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
     if matches!((filter.from_ordinal, filter.to_ordinal), (Some(from), Some(to)) if from > to) {
         return Err("--from-ordinal 不能大于 --to-ordinal".into());
@@ -378,7 +425,13 @@ fn read_jsonl(
         producer_instance_id: producer_instance_id.to_owned(),
         ..Diagnostics::default()
     };
-    let mut desktop = desktop::Rollout::new(run_id, producer_instance_id, source_anchor, filter);
+    let defer_usage = matches!(mode, ReadMode::Defer);
+    let hosted = match mode {
+        ReadMode::Hosted(scope) => Some(scope),
+        _ => None,
+    };
+    let mut desktop =
+        desktop::Rollout::new(run_id, producer_instance_id, source_anchor, filter, hosted);
     let mut anchor = AnchorResolver::new(SOURCE_NAME, source_anchor);
     // Standard output carries no execution evidence of its own: a resumed
     // thread starts a new stream at record 0, so the caller names it.

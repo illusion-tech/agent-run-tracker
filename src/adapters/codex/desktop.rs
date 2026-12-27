@@ -15,7 +15,9 @@ use crate::schema::{
 };
 
 use super::totals::{INCOMPLETE_FIELDS, Totals};
-use super::{CodexUsage, DesktopFilter, Diagnostics};
+use super::{CodexUsage, DesktopFilter, Diagnostics, HostedScope, HostedTools};
+
+mod hosted;
 
 pub const SOURCE_NAME: &str = CODEX_DESKTOP;
 const ADAPTER_VERSION: &str = "codex-desktop-0.1";
@@ -215,6 +217,7 @@ struct ToolResult {
     call_kind: &'static str,
     status: ToolStatus,
     requires_call: bool,
+    pending: bool,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -249,6 +252,8 @@ pub(super) struct Rollout<'a> {
     responses: Vec<ObservedResponse>,
     calls: BTreeMap<ToolKey, Call>,
     tool_results: Vec<ToolResult>,
+    hosted: Option<HostedScope>,
+    observations: hosted::Results,
     snapshots: BTreeMap<u64, (Position, Context)>,
     totals: Totals,
 }
@@ -259,6 +264,7 @@ impl<'a> Rollout<'a> {
         producer: &'a str,
         explicit_anchor: Option<&str>,
         filter: &'a DesktopFilter,
+        hosted: Option<HostedScope>,
     ) -> Self {
         Self {
             preview: crate::adapters::preview::Evidence::default(),
@@ -283,6 +289,8 @@ impl<'a> Rollout<'a> {
             responses: Vec::new(),
             calls: BTreeMap::new(),
             tool_results: Vec::new(),
+            hosted,
+            observations: hosted::Results::default(),
             snapshots: BTreeMap::new(),
             totals: Totals::default(),
         }
@@ -538,6 +546,7 @@ impl<'a> Rollout<'a> {
                 call_kind: "function_call",
                 status,
                 requires_call: false,
+                pending: false,
             });
         }
         Ok(())
@@ -550,13 +559,15 @@ impl<'a> Rollout<'a> {
             "message" | "reasoning" => self.recognized = true,
             "function_call" | "custom_tool_call" => {
                 self.recognized = true;
-                let id = item
-                    .call_id
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| format!("Codex Desktop 序号 {ordinal} 缺少 call_id"))?;
-                let key = ToolKey::Call(id);
+                let key = match item.call_id.filter(|id| !id.is_empty()) {
+                    Some(id) => ToolKey::Call(id),
+                    // Preserve the reason for the guarded CLI. Its projection
+                    // rejects positional keys before authorizing this batch.
+                    None if selected && self.hosted.is_some() => ToolKey::Position(ordinal),
+                    None => return Err(format!("Codex Desktop 序号 {ordinal} 缺少 call_id")),
+                };
                 let name = item.name.unwrap_or_else(|| item.kind.clone());
-                if selected {
+                if selected && self.hosted.is_none() {
                     label(&name)?;
                 }
                 let call = Call {
@@ -574,6 +585,13 @@ impl<'a> Rollout<'a> {
                 let Some(id) = item.call_id else {
                     return missing_tool_call(ordinal, selected);
                 };
+                let pending = matches!(
+                    item.status.as_deref(),
+                    Some("in_progress" | "running" | "queued" | "pending")
+                );
+                if self.hosted.is_some() && pending && item.success.is_some() {
+                    return Err(format!("Codex Desktop 序号 {ordinal} 工具结果状态冲突"));
+                }
                 let status = tool_status(item.status.as_deref(), item.success, ordinal)?;
                 let call_kind = if item.kind == "function_call_output" {
                     "function_call"
@@ -586,6 +604,7 @@ impl<'a> Rollout<'a> {
                     call_kind,
                     status,
                     requires_call: true,
+                    pending,
                 });
             }
             "web_search_call" => {
@@ -594,13 +613,13 @@ impl<'a> Rollout<'a> {
             }
             "local_shell_call" | "tool_search_call" | "image_generation_call" => {
                 self.recognized = true;
-                let key = match item.kind.as_str() {
-                    "local_shell_call" => item
-                        .call_id
+                let key = if item.kind == "local_shell_call" || self.hosted.is_some() {
+                    item.call_id
                         .or(item.id)
                         .filter(|id| !id.is_empty())
-                        .map_or(ToolKey::Position(ordinal), ToolKey::Call),
-                    _ => ToolKey::Position(ordinal),
+                        .map_or(ToolKey::Position(ordinal), ToolKey::Call)
+                } else {
+                    ToolKey::Position(ordinal)
                 };
                 self.insert_call(
                     key,
@@ -641,7 +660,12 @@ impl<'a> Rollout<'a> {
                 continue;
             };
             if call.kind == result.call_kind {
-                call.settle(result.at, result.status)?;
+                if self.hosted.is_some() {
+                    self.observations
+                        .add(call, result.at, result.status, result.pending);
+                } else {
+                    call.settle(result.at, result.status)?;
+                }
             } else if result.requires_call
                 && !(call.kind == "local_shell_call" && result.call_kind == "function_call")
             {
@@ -654,10 +678,17 @@ impl<'a> Rollout<'a> {
     fn web_search(&mut self, at: Position, item: Item) -> Result<(), String> {
         let id = item.id.filter(|id| !id.is_empty());
         let pending = id.is_some()
-            && matches!(
+            && (matches!(
                 item.status.as_deref(),
                 Some("in_progress" | "queued" | "searching")
-            );
+            ) || (self.hosted.is_some()
+                && matches!(item.status.as_deref(), Some("pending" | "running"))));
+        if self.hosted.is_some() && pending && item.success.is_some() {
+            return Err(format!(
+                "Codex Desktop 序号 {} 工具结果状态冲突",
+                at.ordinal
+            ));
+        }
         let key = id.map_or(ToolKey::Position(at.ordinal), ToolKey::WebSearch);
         let status = match item.status.as_deref() {
             Some("completed") => Some("succeeded"),
@@ -666,10 +697,13 @@ impl<'a> Rollout<'a> {
         let status = tool_status(status, item.success, at.ordinal)?;
 
         if let Some(call) = self.calls.get_mut(&key) {
-            if !pending {
+            if self.hosted.is_some() {
+                self.observations.add(call, at, status, pending);
+            } else if !pending {
                 call.settle(at, status)?;
             }
-        } else if !self.filter.after_range(at.ordinal) {
+        } else if self.hosted.is_some() || !self.filter.after_range(at.ordinal) {
+            // The guarded reader checks ID reuse across the selection boundary.
             self.insert_call(
                 key,
                 Call {
@@ -946,13 +980,17 @@ impl<'a> Rollout<'a> {
             }
         }
         diag.preview = std::mem::take(&mut self.preview);
-        for (key, call) in &self.calls {
-            if self.filter.includes(call.at.ordinal) {
-                if self.filter.finalize || call.has_publishable_result(key) {
-                    events.push(self.tool_event(call));
-                    diag.desktop_tool_ordinals.insert(call.at.ordinal);
-                } else {
-                    diag.pending_tools += 1;
+        if let Some(scope) = &self.hosted {
+            diag.hosted_tools = self.project_tools(scope, diag);
+        } else {
+            for (key, call) in &self.calls {
+                if self.filter.includes(call.at.ordinal) {
+                    if self.filter.finalize || call.has_publishable_result(key) {
+                        events.push(self.tool_event(call));
+                        diag.desktop_tool_ordinals.insert(call.at.ordinal);
+                    } else {
+                        diag.pending_tools += 1;
+                    }
                 }
             }
         }
@@ -970,9 +1008,12 @@ impl<'a> Rollout<'a> {
                     .extend(reasons.split(',').map(str::to_owned));
             }
         }
-        if defer_usage || needs_coverage {
+        // Reuse the same measurements under the hosted writer lock. The
+        // catalog reserves tool positions through scoped outcome facts.
+        if defer_usage || needs_coverage || self.hosted.is_some() {
             diag.desktop_totals = Some(self.totals);
             if !defer_usage
+                && needs_coverage
                 && let Some(revision) =
                     diag.prepare_desktop_usage(self.filter, self.run, "", events)?
             {

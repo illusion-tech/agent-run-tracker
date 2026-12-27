@@ -83,8 +83,9 @@ import is supported. The direct CLI format is a different source.
 ordinals and per-request response evidence. A native child under the same
 host thread also needs matching parent and child thread references in an
 independent delegation observation. A rollback marker, a fork or a missing
-initial baseline blocks this write path. Unnumbered files, tool batches
-and usage summaries also remain outside it.
+initial baseline blocks this write path. Unnumbered files and usage
+summaries also remain outside it. See [guarded tool joins](#guarded-tool-joins)
+for calls between requests.
 
 ## Reverted threads
 
@@ -117,8 +118,41 @@ Use a stable call ID within the original instance, session and thread.
 A rollback can reuse an ordinal and a copied record can move to another
 ordinal. Neither change supplies a new call identity. An absent request
 association stays absent. The native usage row proves no success, even
-if a Run or turn completed. This procedure does not import mixed tool
-batches from the native file or change the direct reader described below.
+if a Run or turn completed.
+
+### Guarded tool joins
+
+When the Codex source advertises `guarded_import.native_tools` as
+`scoped_attempts`, the guarded reader accepts a verified request range
+containing tool calls. Read the authorized prefix and tail to find the
+initiations and their results. Only initiations in the inclusive range
+belong to it. Keep the independently verified bounds. An invocation can
+precede the first `token_usage_record`. Starting at that usage row would
+omit the invocation even if its output is inside the range.
+An unfinished last line can wait if the upper bound is
+already present. A matching late terminal changes the preview selection
+even beyond the bound.
+
+- Join function and custom calls by `call_id` and kind. A matching
+  `mcp_tool_call_end` can resolve a function call. Use the stable item ID
+  for web search updates. A position alone is insufficient. Preserve
+  identified local shell, tool search and image generation attempts as
+  unknown where the source lacks a supported result mapping.
+- The invocation status describes generation of the call. An output
+  without a structured execution result is unknown even if its text looks
+  successful. A missing output or an explicit running state is pending
+  until resolved or finalized. Finalization turns remaining pending
+  observations into unknowns. Keep contradictory terminals as a conflict.
+- Reuse the original instance, session, thread and call identity.
+  The `native` attempt and its positions are separate facts. Re-import
+  the original range to add results to a partially closed Run. Never
+  reassign a result to the Run that first sees the output.
+- Publish only scoped references, positions, states and available timing.
+  Do not copy a tool name, argument, command, output or raw identifier.
+  A verified thread can identify the agent even when there is no
+  association with an individual response.
+
+The direct reader retains the pending and completion policy below.
 
 ### Pending tools and the last line
 

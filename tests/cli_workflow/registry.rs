@@ -171,6 +171,11 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
         assert_eq!(source["locate"]["supported"], false);
         assert_eq!(source["inspect_only"], false);
         assert_eq!(source["guarded_import"]["scope"], "bounded_requests");
+        if source["source"] == "codex_desktop_jsonl" {
+            assert_eq!(source["guarded_import"]["native_tools"], "scoped_attempts");
+        } else {
+            assert!(source["guarded_import"].get("native_tools").is_none());
+        }
         assert_eq!(
             source["guarded_import"]["launch_versions"],
             if source["source"] == "codex_desktop_jsonl" {
